@@ -858,16 +858,7 @@ fn package_test(opts: &Opts, root: &Path, coord: &mut BuildCoordinator, wb: &Wor
     };
     crate::pkg::scope::instrument(&mut p, &policy);
     let live = crate::eval::itest_ids(c, &p);
-    // v1.2 Wave 3: a test that reaches `extern "C"` code runs natively (the
-    // evaluator cannot call C), with the packages' C code it reaches.
-    let native_tests: BTreeSet<(String, String)> = c
-        .resolved
-        .defs
-        .iter()
-        .filter(|d| !d.is_std && d.kind == DefKind::Test && scope.modules.contains(&d.module))
-        .filter(|d| !crate::ffi::reachable_externs(&c.resolved, &[d.id]).is_empty())
-        .map(|d| (c.sources.get(d.source).name.clone(), d.name.clone()))
-        .collect();
+    let mut native_tests = BTreeSet::new();
     let nopts = NativeOptions { sanitize: opts.has("--asan"), numerical: wb.graph.packages[&wb.graph.root].manifest.numerical, ..NativeOptions::default() };
     let native_profile = std::cell::OnceCell::new();
     let use_cache = !opts.has("--no-cache");
@@ -888,17 +879,34 @@ fn package_test(opts: &Opts, root: &Path, coord: &mut BuildCoordinator, wb: &Wor
     let mut dup: Vec<(String, String)> = Vec::new();
     let defs: Vec<_> = c.resolved.defs.iter().filter(|d| !d.is_std && matches!(d.kind, DefKind::Test | DefKind::Prop) && scope.modules.contains(&d.module)).map(|d| (d.id, d.source, d.name.clone(), d.kind)).collect();
     for (id, source, name, kind) in defs {
-        let ident = (c.sources.get(source).name.clone(), name);
+        if !selected(&name) {
+            continue;
+        }
+        let file = c.sources.get(source);
+        let ident = (file.name.clone(), name);
+        // Classify before cache lookup. Only ordinary tests have a native
+        // entry point. A property needs the evaluator's sampler and shrinker.
+        let native = !crate::ffi::reachable_externs(&c.resolved, &[id]).is_empty();
+        if native && kind == DefKind::Prop {
+            let lc = file.line_col(c.resolved.def(id).span.start);
+            let e = PkgError::at(
+                "E_NATIVE_PROPERTY_UNSUPPORTED", &file.name, lc.line, lc.col,
+                format!("property {:?} reaches `extern \"C\"` code. Native property sampling, shrinking and replay are unsupported. Use a unit test for the foreign call.", ident.1),
+            );
+            return pkg_fail(opts, "ker test", root, &e, out, err);
+        }
+        if native {
+            native_tests.insert(ident.clone());
+        }
         // v1.1: a test on a live device is an itest (never cached); one on
         // the deterministic oracle keys on the accelerator ABI and digests.
         let (mut foreign_lib_digests, live_device) = crate::device_checks::test_device_key(&c.resolved, id, &c.device_pins);
         let is_itest = (kind == DefKind::Test && live.contains(&ident)) || live_device;
-        let native = native_tests.contains(&ident);
         let backend = if native { "native" } else { "eval" };
         // Only selected cacheable native tests need a compiler probe. If
         // inputs cannot be resolved, skip both lookup and storage and let
         // the normal native build report its diagnostic for this test.
-        let cc_profile = if native && use_cache && !is_itest && selected(&ident.1) {
+        let cc_profile = if native && use_cache && !is_itest {
             let Ok((profile, inputs)) = native_profile.get_or_init(|| native_test_profile(wb, &nopts, &p)) else { continue };
             foreign_lib_digests.push(inputs.clone());
             profile.as_str()
@@ -924,6 +932,10 @@ fn package_test(opts: &Opts, root: &Path, coord: &mut BuildCoordinator, wb: &Wor
             dup.push(ident);
         }
     }
+    if nopts.sanitize && native_tests.is_empty() {
+        let e = PkgError::new("E_NO_NATIVE_TESTS", "`ker test --asan` requires a selected test that reaches C");
+        return pkg_fail(opts, "ker test", root, &e, out, err);
+    }
     for d in dup {
         keys.remove(&d);
     }
@@ -947,7 +959,7 @@ fn package_test(opts: &Opts, root: &Path, coord: &mut BuildCoordinator, wb: &Wor
     let mut hits: Vec<((String, String), String)> = Vec::new();
     if let Some(tc) = cache.as_mut() {
         for (ident, (key, itest)) in &keys {
-            if *itest || !selected(&ident.1) {
+            if *itest {
                 continue;
             }
             if let Ok(Some(r)) = tc.lookup(key) {
@@ -978,8 +990,11 @@ fn package_test(opts: &Opts, root: &Path, coord: &mut BuildCoordinator, wb: &Wor
     let mut report = crate::eval::run_tests(&p, &topts);
     if report.setup_error.is_none() {
         for ident in &native_tests {
-            let Some(t) = p.tests.iter().find(|t| crate::eval::test_identity(&p, t.source, &t.name) == *ident) else { continue };
-            if !selected(&ident.1) || hits.iter().any(|(h, _)| h == ident) || !topts.covers_source(&p, t.source) {
+            let Some(t) = p.tests.iter().find(|t| crate::eval::test_identity(&p, t.source, &t.name) == *ident && topts.covers_source(&p, t.source)) else {
+                let e = PkgError::new("E_NATIVE_BUILD", format!("missing native test entry for {:?}", ident.1));
+                return pkg_fail(opts, "ker test", root, &e, out, err);
+            };
+            if hits.iter().any(|(h, _)| h == ident) {
                 continue;
             }
             report.outcomes.push(run_native_test(&nopts, root, coord, t, ident, err));

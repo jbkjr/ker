@@ -665,6 +665,76 @@ fn native_test_cache_tracks_compiler_backend_and_resolved_defines() {
 }
 
 #[test]
+fn native_test_asan_instruments_c_and_separates_cached_passes() {
+    let t = Temp::new("native-asan");
+    write_native_pkg(
+        &t, "demo",
+        r#"pub extern "C" {
+  fn const_one() -> Int ! Foreign
+}
+pub total fn one() -> Int { const_one() }
+test "native" { assert(one() == 1) }
+test "plain" { assert(true) }
+"#,
+        "#include <stdint.h>\nint64_t const_one(void);\n",
+        r#"#include "x.h"
+#include <stdio.h>
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+int64_t const_one(void) {
+#if defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)
+    fputs("asan-on\n", stderr);
+#else
+    fputs("asan-off\n", stderr);
+#endif
+    return 1;
+}
+"#,
+    );
+    certify(&t, "demo", &[("one", "const_one", false)]);
+    let demo = t.path("demo");
+    let run = |args: &[&str]| ker(&demo, args);
+    run(&["test"]).ok().mentions("0 hit(s), 2 ran").mentions("asan-off");
+    run(&["test", "--asan"]).ok().mentions("1 hit(s), 1 ran").mentions("asan-on");
+    run(&["test", "--asan"]).ok().mentions("2 hit(s), 0 ran");
+    run(&["test"]).ok().mentions("2 hit(s), 0 ran");
+    run(&["test", "--asan", "--no-cache"]).ok().mentions("asan-on");
+    run(&["test", "--no-cache"]).ok().mentions("asan-off");
+    run(&["test", "--asan", "--filter", "plain"]).fails(1, "E_NO_NATIVE_TESTS");
+    let file = run(&["test", "--asan", "src/lib.ker"]);
+    assert_eq!(file.code, 2, "{}", file.dump());
+    file.mentions("needs a package directory");
+}
+
+#[test]
+fn native_test_rejects_selected_c_properties_before_sampling() {
+    let t = Temp::new("native-property");
+    write_native_pkg(
+        &t, "demo",
+        r#"pub extern "C" {
+  fn const_one() -> Int ! Foreign
+}
+pub total fn one() -> Int { const_one() }
+test "foreign" (x: Int) { if x == x { true } else { one() == 1 } }
+test "plain" (x: Int) { x == x }
+"#,
+        "#include <stdint.h>\nint64_t const_one(void);\n",
+        "#include \"x.h\"\nint64_t const_one(void) { return 1; }\n",
+    );
+    certify(&t, "demo", &[("one", "const_one", false)]);
+    let demo = t.path("demo");
+    ker(&demo, &["test", "--filter", "plain", "--exact", "--samples", "3"]).ok().mentions("1 ran");
+    let code = "E_NATIVE_PROPERTY_UNSUPPORTED";
+    ker(&demo, &["test"]).fails(1, code).mentions("foreign").mentions("shrinking");
+    let r = ker(&demo, &["test", "--asan", "--filter", "fore", "--no-cache", "--json"]);
+    r.fails(1, code);
+    let doc = ker::json::Json::parse(&r.out).unwrap();
+    assert_eq!(doc.get("code").unwrap().as_str(), Some(code));
+    assert_eq!(doc.get("ok").unwrap().as_bool(), Some(false));
+}
+
+#[test]
 fn externs_need_a_native_package() {
     let t = Temp::new("nonative");
     t.write("one.ker", "extern \"C\" {\n  fn cm_add(a: Int, b: Int) -> Int ! Foreign\n}\n\nfn main() -> () ! {Console, Foreign, Diverge} {\n  println(\"{cm_add(1, 2)}\")\n}\n");
