@@ -153,7 +153,7 @@ fn main() ! Console {
 
 A handle can escape, but its work cannot. Only the group that spawned it can use it. Joining an expired handle or joining an outer task from an inner group returns `InvalidTask` before running any work. This result never appears in the group's array. Cancelling such a handle has no effect. Use `task::try_cancel(t)` to check group membership as you cancel. It returns `false` for an invalid handle and `true` for a local one, even if it already finished.
 
-**Migration.** Keep the opaque `Task` returned by spawn. Code that constructed or matched `Task(i)` should keep its own index alongside the handle. Add `InvalidTask` to exhaustive `Outcome` matches. The `task::cancel` wrapper still returns `Unit`. The underlying `async_cancel` operation now returns `Bool`.
+**Migration.** Keep the opaque `Task` returned by spawn. Code that constructed or matched `Task(i)` should keep its own index alongside the handle. Use that index for comparisons, sorting and display within a group. The handle no longer exposes structural equality, ordering, formatting or arbitrary generation. Add `InvalidTask` to exhaustive `Outcome` matches. The `task::cancel` wrapper still returns `Unit`. The underlying `async_cancel` operation now returns `Bool`.
 
 ### 1.5 The network: `Net`
 
