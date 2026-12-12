@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exhaustive bitvector verification of the Ker contract prover.
 
-Run:  uv run --python 3.12 --with z3-solver python3 scripts/verify_prover_bv.py
+Run:  uv run --python 3.12 --with z3-solver==5.5.0.0 python3 scripts/verify_prover_bv.py
       (optionally followed by group names, e.g. `checks_iv checks_linear`;
       `--bv` puts every group in the bitvector encoding, which takes hours)
 
@@ -815,7 +815,7 @@ def _solve(hyps, goal, timeout_ms):
 def _report(name, ok, r, dt, extra=""):
     status = "PASS" if ok else ("FAIL (counterexample)" if r == sat else f"FAIL ({r})")
     print(f"{status:24} {dt:8.2f}s  {name}{extra}", flush=True)
-    RESULTS.append((name, ok))
+    RESULTS.append((name, "proof", ok))
 
 
 def _satisfiable(hyps, timeout_ms):
@@ -907,7 +907,7 @@ def witness(name, formula, timeout_ms=600_000):
             return v.as_signed_long() if hasattr(v, "as_signed_long") else v
 
         print("    instance:", sorted(((d.name(), show(m[d])) for d in m.decls()), key=lambda kv: kv[0]))
-    RESULTS.append((name, ok))
+    RESULTS.append((name, "witness", ok))
     return ok
 
 
@@ -1634,10 +1634,10 @@ def mutant(name, build, timeout_ms=600_000):
         s, r = _solve(hyps, goal, timeout_ms)
         if r == sat:
             print(f"{'MUTANT killed (sat)':24} {time.time() - t0:8.2f}s  {name}  [atom pattern {pat}]", flush=True)
-            RESULTS.append((name, True))
+            RESULTS.append((name, "mutant", True))
             return True
     print(f"{'FAIL (mutant survived)':24} {time.time() - t0:8.2f}s  {name}", flush=True)
-    RESULTS.append((name, False))
+    RESULTS.append((name, "mutant", False))
     return False
 
 
@@ -1735,7 +1735,9 @@ def main():
         print(f"== {group.__name__} ({mode} encoding)", flush=True)
         with encoding(mode):
             group()
-    failed = [n for n, ok in RESULTS if not ok]
+    if not RESULTS:
+        sys.exit("no Z3 checks ran")
+    failed = [n for n, _, ok in RESULTS if not ok]
     print(f"\n{len(RESULTS)} checks, {len(RESULTS) - len(failed)} as expected, {len(failed)} failed ({time.time() - t0:.1f}s)")
     for n in failed:
         print("FAILED:", n)
