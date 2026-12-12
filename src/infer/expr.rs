@@ -42,6 +42,11 @@ impl<'r> Infer<'r> {
             }
         }
         self.out.expr_types.insert(e.id, t.clone());
+        if let Some(c) = self.floor_div_comments.get_mut(&(self.source, e.span.end)) {
+            // Several nested expressions can end at the same byte. Use
+            // the outermost one and the nearest binding, including shadows.
+            c.operands = self.scope.iter().rev().find(|(_, n)| n == c.name).map(|(id, _)| (e.id, *id));
+        }
         t
     }
 
@@ -58,7 +63,11 @@ impl<'r> Infer<'r> {
             ValueRef::Def(d) => {
                 if let Some(sc) = self.out.schemes.get(&d).cloned() {
                     let open = matches!(r.def(d).kind, DefKind::Fn | DefKind::ImplMethod);
-                    let t = self.instantiate(&sc, e.span, name, open);
+                    let (t, args) = self.instantiate_with_args(&sc, e.span, name, open);
+                    // Annotated schemes can be referenced before their bodies.
+                    if let Some(vars) = self.out.generic_vars.get(&d).or_else(|| self.pre_schemes.get(&d).map(|(_, vs)| vs)) {
+                        self.generic_uses.extend(vars.iter().cloned().zip(args).map(|(v, a)| (v, a, e.span, self.source)));
+                    }
                     self.certified_call(d, t)
                 } else if let Some(t) = self.mono.get(&d).cloned() {
                     t
@@ -772,8 +781,14 @@ impl<'r> Infer<'r> {
                 Ty::bool()
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let mark = self.diags.len();
                 let lt = self.expr(l, None);
                 self.expr(rhs, Some(&lt));
+                if matches!(l.kind, ExprKind::Unary(UnOp::Not, _)) && self.diags.len() > mark && self.slice(l.span).starts_with("not") {
+                    if let Some(d) = self.diags[mark..].iter_mut().find(|d| d.code == "E_TYPE_MISMATCH" && d.hint.is_none()) {
+                        d.hint = Some("`not` binds before comparisons. To negate the comparison, write `not (a == b)`.".into());
+                    }
+                }
                 if matches!(op, BinOp::Eq | BinOp::Ne) && is_pure_path(l) && is_pure_path(rhs) && self.slice(l.span).trim() == self.slice(rhs.span).trim() {
                     self.self_cmps.push((lt.clone(), e.span, self.source, op == BinOp::Eq));
                 }
@@ -877,12 +892,63 @@ impl<'r> Infer<'r> {
         None
     }
 
+    // Follow only immutable, simple names. A var may change even while
+    // evaluating the arguments of the call.
+    fn immutable_expr(&self, mut e: &'r Expr) -> &'r Expr {
+        loop {
+            match &e.kind {
+                ExprKind::Block(b) if b.stmts.is_empty() => match b.tail.as_deref() {
+                    Some(t) => e = t,
+                    None => return e,
+                },
+                _ => {
+                    let Some(Res::Local(LocalId(id))) = self.r.res.get(&e.id) else { return e };
+                    let Some(value) = self.let_values.get(id) else { return e };
+                    e = value;
+                }
+            }
+        }
+    }
+
+    pub(super) fn slice_error(&self, site: &Expr, [x, starts, lengths]: [&'r Expr; 3]) -> Option<String> {
+        use crate::tensor::lang::{shape_axes, slice_error, static_size};
+        let dims = |e: &Expr| {
+            let Ty::Con(TyCon::Tensor, args) = self.out.expr_types.get(&e.id)? else { return None };
+            let shape = args.get(1)?;
+            // A whole shape parameter may still become a tuple.
+            if !matches!(shape, Ty::Con(..) | Ty::Tuple(_)) {
+                return None;
+            }
+            Some(shape_axes(shape).iter().map(|axis| static_size(self.r, axis)).collect::<Vec<_>>())
+        };
+        let entries = |e: &'r Expr| {
+            let ExprKind::Array(items) = &self.immutable_expr(e).kind else { return None };
+            Some(items.iter().map(|item| match &self.immutable_expr(item).kind {
+                ExprKind::Int(n) => Some(*n),
+                ExprKind::Unary(UnOp::Neg, inner) => match self.immutable_expr(inner).kind {
+                    ExprKind::Int(n) => n.checked_neg(),
+                    _ => None,
+                },
+                _ => None,
+            }).collect::<Vec<_>>())
+        };
+        slice_error(dims(x).as_deref(), dims(site).as_deref(), entries(starts).as_deref(), entries(lengths).as_deref())
+    }
+
     fn call(&mut self, e: &'r Expr, callee: &'r Expr, args: &[&'r Expr], expected: Option<&Ty>) -> Ty {
         let r = self.r;
         let callee_v = match r.res.get(&callee.id) {
             Some(Res::Value(v)) => Some(*v),
             _ => None,
         };
+        if let &[x, starts, lengths] = args {
+            if let Some(Res::Value(ValueRef::Builtin(b))) = r.res.get(&self.immutable_expr(callee).id) {
+                let op = &r.builtins[b.index()];
+                if op.module == Some("tensor") && op.name == "slice" {
+                    self.slice_sites.push((e, [x, starts, lengths], self.source));
+                }
+            }
+        }
         // `fs::open_read_dir`, `device::*`, `tensor::sized` and kin.
         if let Some(t) = self.special_builtin_call(e, callee, callee_v, args, expected) {
             return t;
@@ -1159,7 +1225,10 @@ impl<'r> Infer<'r> {
                 } else {
                     format!("`{}` is a `{}`, not a function, so it can't be called.", name, self.show(&other))
                 };
-                self.error("E_NOT_A_FUNCTION", callee.span, msg);
+                let d = self.error("E_NOT_A_FUNCTION", callee.span, msg);
+                if matches!(e.kind, ExprKind::Binary(BinOp::Pipe, ..)) && matches!(callee.kind, ExprKind::Binary(..)) {
+                    d.hint = Some("`|>` binds more loosely than every other operator. To compare the result, write `(x |> f) == y`.".into());
+                }
                 for a in args {
                     self.expr(a, None);
                 }
@@ -1339,9 +1408,14 @@ impl<'r> Infer<'r> {
                     let saved = self.s.clone();
                     if self.s.unify(exp, &Ty::unit()).is_err() {
                         self.s = saved;
-                        let msg = format!("This block ends with `;`, so it produces `()`, but `{}` is expected.", self.show(exp));
-                        let d = self.error("E_TYPE_MISMATCH", span, msg);
-                        d.hint = Some("Remove the final `;` to return the last expression.".into());
+                        let want = self.show(exp);
+                        if matches!(b.stmts.last(), Some(Stmt::Expr(_))) {
+                            let msg = format!("This block ends with `;`, so it produces `()`, but `{want}` is expected.");
+                            self.error("E_TYPE_MISMATCH", span, msg).hint = Some("Remove the final `;` to return the last expression.".into());
+                        } else {
+                            let msg = format!("This block has no final expression, so it produces `()`, but `{want}` is expected.");
+                            self.error("E_TYPE_MISMATCH", span, msg).hint = Some(format!("End the block with an expression of type `{want}`."));
+                        }
                     }
                 }
                 Ty::unit()
@@ -1521,6 +1595,7 @@ impl<'r> Infer<'r> {
             Ty::Var(v) => gens.iter().position(|g| g == v).map(|i| fresh[i].clone()),
             _ => None,
         });
+        self.generic_uses.extend(gens.into_iter().zip(fresh.iter().cloned()).map(|(v, a)| (Ty::Var(v), a, e.span, self.source)));
         self.out.local_insts.insert(e.id, fresh);
         inst
     }

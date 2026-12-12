@@ -4,7 +4,9 @@
  *   clang -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic \
  *     -fsanitize=address,undefined -fno-omit-frame-pointer \
  *     -fno-sanitize-recover=all -pthread \
- *     runtime/test_ffi_v12.c runtime/rt_ffi.c runtime/runtime_v2.c -o test_ffi_v12
+ *     runtime/test_ffi_v12.c runtime/rt_ffi.c runtime/runtime_v2.c -lm -o test_ffi_v12
+ *   env -u KER_MEM_LIMIT_MB ./test_ffi_v12
+ *   KER_MEM_LIMIT_MB=1024 ./test_ffi_v12
  *
  * Every C object below is either a slot of a static pool (whose drop count
  * proves "exactly once") or a malloc'd block freed by its drop function (so
@@ -364,7 +366,13 @@ static void test_out_and_bool(void) {
     expect_trap(c, out_negative_entry, NULL, KT_ERR_INVALID, "negative capacity");
     kt_ctx_free(c);
     c = kt_ctx_new();
-    assert(kt_ctx_run(c, out_huge_entry, NULL) == K_TRAP);
+    /* INT64_MAX equals SIZE_MAX/2 on 64-bit hosts. Force a Ker trap
+     * before the allocator, even under ASan with no environment limit. */
+    kt_ctx_set_memory_limit(c, 1024u * 1024u);
+    if ((uint64_t)INT64_MAX > SIZE_MAX / 2u)
+        expect_trap(c, out_huge_entry, NULL, KT_ERR_OVERFLOW, "buffer too large");
+    else
+        expect_trap(c, out_huge_entry, NULL, KT_ERR_OOM, "context memory limit");
     kt_ctx_free(c);
     c = kt_ctx_new();
     expect_trap(c, bad_bool_entry, NULL, KT_ERR_INVALID, "Bool");

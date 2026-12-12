@@ -9,7 +9,48 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
+  proofs:
+    name: Lean and Z3 arithmetic verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned proof tools in runner temp
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's|^leanprover/lean4:v||p' verification/lean-toolchain)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/lean.tar.zst" \
+            "https://github.com/leanprover/lean4/releases/download/v$version/lean-$version-linux.tar.zst"
+          tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/lean-$version-linux/bin" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/proofs"
+          "$RUNNER_TEMP/proofs/bin/python" -m pip install --only-binary=:all: -r verification/requirements.txt
+      - name: Audit all proof declarations and require all 201 Z3 results
+        run: '"$RUNNER_TEMP/proofs/bin/python" -B scripts/check_proofs.py'
+
+  runtime:
+    name: Standalone C suites with ASan and UBSan (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run all six harnesses including both CPU devices
+        run: CC=clang python3 scripts/check_runtime.py
+
   test:
     name: Test (${{ matrix.os }}, shard ${{ matrix.shard }}/3)
     timeout-minutes: 30

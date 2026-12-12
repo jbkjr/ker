@@ -1580,12 +1580,13 @@ total fn isolate__run(f: () -> a) -> Result[a, TrapInfo] where Send[a] {
   }
 }
 
+// Private Bytes slot: managed by the runtime, never raw handle bits.
 /// A cell holding one value that readers see atomically: `shared::read`
 /// returns the current value, `shared::swap` installs a new one and returns
 /// the old one. Native code backs it with the RCU cell of `rt_rcu`
-/// (lock-free reads; values are copied in and out). Every operation performs
+/// (reader registration locks; values are copied in and out). Every operation performs
 /// `Sync`: what a read returns depends on which swaps ran before it.
-pub opaque type Shared[a] = SharedCell(Int)
+pub opaque type Shared[a] = SharedCell(Bytes)
 
 /// Shared mutable state that other tasks, isolates and pool workers may
 /// change: the `std::shared` cell operations perform it. The runtime
@@ -1618,18 +1619,20 @@ total fn shared__swap(s: Shared[a], v: a) -> a ! Sync {
   prim::shared_swap(h, v)
 }
 
-/// A task of a `task::group`: its number in spawn order (from 0).
-pub type Task = Task(Int)
+/// A task in exactly one group. The scope is private, including the
+/// group's internal drain request, which no spawned handle can represent.
+pub opaque type Task = Task(Int, Int)
 
 /// How a task ended: `Done` with its value, or `Cancelled` before it ran
 /// (with the value of its `finally`, when it was spawned with one).
-pub type Outcome[a] = Done(a) | Cancelled(Option[a])
+/// A join outside the spawning group reports `InvalidTask` without running work.
+pub type Outcome[a] = Done(a) | Cancelled(Option[a]) | InvalidTask
 
 /// The operations of a `task::group` body. Prefer the `task::` wrappers.
 pub effect Async[a] {
   async_spawn(work: () -> a, fin: Option[() -> a]) -> Task
   async_join(t: Task) -> Outcome[a]
-  async_cancel(t: Task) -> Unit
+  async_cancel(t: Task) -> Bool
   async_yield() -> Unit
   async_sleep(ms: Int) -> Unit
   async_now() -> Int
@@ -1657,6 +1660,13 @@ total fn task__join(t: Task) -> Outcome[a] ! Async[a] {
 
 /// Cancel `t` if it has not run yet (its `finally` runs now); no effect otherwise.
 total fn task__cancel(t: Task) -> Unit ! Async[a] {
+  let _ = async_cancel(t)
+  ()
+}
+
+/// Like `cancel`, reporting whether the handle belongs to this group.
+/// A finished task is valid and its outcome stays unchanged.
+total fn task__try_cancel(t: Task) -> Bool ! Async[a] {
   async_cancel(t)
 }
 
@@ -1684,13 +1694,14 @@ total fn task__now() -> Int ! Async[a] {
 /// `finally` of each one spawned with `task::spawn_finally` still runs,
 /// newest first; `OneShot[e]` keeps a `multi` effect from running them twice.
 pub fn task__group(body: () -> r ! {Async[a] | e}) -> (r, Array[Outcome[a]]) ! e where OneShot[e] {
+  let scope = prim::task_scope()
   handle {
     let x = body()
     // `return` and `finally` cannot change handler state, so the body's
-    // end joins `Task(-1)` (every task still waiting) and commits that with
+    // end joins `Task(scope, -1)` (every task still waiting) and commits that with
     // `resume`: after a normal end `finally` finds no waiting task and never
     // runs a cleanup a second time
-    let _ = async_join(Task(-1))
+    let _ = async_join(Task(scope, -1))
     x
   } state st = ([], 0, 0) {
     return(x) => {
@@ -1704,21 +1715,28 @@ pub fn task__group(body: () -> r ! {Async[a] | e}) -> (r, Array[Outcome[a]]) ! e
     async_spawn(w, fin) => {
       let (slots, clock, next) = st
       st = (push(slots, Waiting(w, fin)), clock, next)
-      resume(Task(len(slots)))
+      resume(Task(scope, len(slots)))
     },
     async_join(t) => {
       let (slots, clock, next) = st
-      let Task(i) = t
-      // `Task(-1)` (never a spawned task) runs every task still waiting
-      let done = task_run_upto(slots, if i < 0 { len(slots) - 1 } else { i })
-      st = (done, clock, next)
-      resume(if i < 0 { Cancelled(None) } else { task_outcome_at(done, i) })
+      let Task(owner, i) = t
+      if owner != scope or i < -1 or i >= len(slots) {
+        resume(InvalidTask)
+      } else {
+        let done = task_run_upto(slots, if i == -1 { len(slots) - 1 } else { i })
+        st = (done, clock, next)
+        resume(if i == -1 { Cancelled(None) } else { task_outcome_at(done, i) })
+      }
     },
     async_cancel(t) => {
       let (slots, clock, next) = st
-      let Task(i) = t
-      st = (task_cancel_at(slots, i), clock, next)
-      resume(())
+      let Task(owner, i) = t
+      if owner != scope or i < 0 or i >= len(slots) {
+        resume(false)
+      } else {
+        st = (task_cancel_at(slots, i), clock, next)
+        resume(true)
+      }
     },
     async_yield() => {
       let (slots, clock, next) = st

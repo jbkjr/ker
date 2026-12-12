@@ -51,12 +51,16 @@ usage: ker <command> [options] <file.ker>\n\
 packages:\n\
   new NAME [--lib]             create a binary (or library) package in ./NAME\n\
   init [DIR] [--lib] [--name N] make DIR (default `.`) a package\n\
+  lock [--update] [DIR]        add new dependencies and prune unused pins in ker.lock (default: .)\n\
+                               --update reselects all versions and refreshes digests\n\
+  --git-cache DIR              vendored checkouts for package commands and lsp/kerd\n\
   build/run/check/test/hash/graph/iface/query/audit accept a package directory;\n\
                                dependencies compile once to .kiface + native objects under\n\
                                target/ (--target-dir DIR or KER_TARGET_DIR to move it);\n\
                                `ker build --json` reports the build; `ker test` caches passing\n\
                                tests by a 12-field hermetic key (--no-cache to rerun; `itest`s\n\
-                               always run)\n\
+                               always run). `ker test --asan` instruments selected native tests\n\
+                               reaching C with ASan and UBSan. Properties reaching C are unsupported.\n\
 \n\
 tools:\n\
   doc [--format md|html] [--out DIR] [--target-dir DIR] PATH\n\
@@ -249,16 +253,18 @@ fn run_with(args: &[String], passthrough: Option<Vec<std::ffi::OsString>>, out: 
         return crate::mutate::run_cli(&ker, rest, out, err);
     }
     let spec: (&[&str], &[&str]) = match cmd.as_str() {
-        "check" => (&["--json", "--release", "--strict", "--perf"], &["--contracts", "--target-dir"]),
-        "hash" | "audit" | "query" | "graph" | "iface" => (&["--json"], &["--target-dir"]),
+        "check" => (&["--json", "--release", "--strict", "--perf"], &["--contracts", "--git-cache", "--target-dir"]),
+        "hash" | "audit" | "query" | "graph" | "iface" => (&["--json"], &["--git-cache", "--target-dir"]),
         "fmt" => (&["--check", "--write"], &[]),
-        "ir" | "repl" | "lsp" | "kerd" => (&[], &[]),
+        "ir" | "repl" => (&[], &[]),
+        "lsp" | "kerd" => (&[], &["--git-cache"]),
+        "lock" => (&["--update"], &["--git-cache"]),
         "new" => (&["--lib"], &[]),
         "init" => (&["--lib"], &["--name"]),
-        "doc" => (&["--test", "--json"], &["--out", "--format", "--target-dir"]),
-        "run" => (&["--eval", "--native", "--native-only", "--allow-eval-fallback", "--no-reuse", "--stats", "--asan"], &["--opt", "--contracts", "--target-dir", "--record", "--replay", "--trace-mask"]),
-        "build" => (&["--no-reuse", "--asan", "--keep-c", "--stats", "--native-only", "--release", "--shared", "--json", "--emit-stablehlo"], &["--out", "--opt", "--contracts", "--emit-header", "--emit-python", "--target-dir"]),
-        "test" => (&["--json", "--exact", "--no-cache", "--release"], &["--seed", "--samples", "--filter", "--contracts", "--target-dir"]),
+        "doc" => (&["--test", "--json"], &["--out", "--format", "--git-cache", "--target-dir"]),
+        "run" => (&["--eval", "--native", "--native-only", "--allow-eval-fallback", "--no-reuse", "--stats", "--asan"], &["--opt", "--contracts", "--git-cache", "--target-dir", "--record", "--replay", "--trace-mask"]),
+        "build" => (&["--no-reuse", "--asan", "--keep-c", "--stats", "--native-only", "--release", "--shared", "--json", "--emit-stablehlo"], &["--out", "--opt", "--contracts", "--emit-header", "--emit-python", "--git-cache", "--target-dir"]),
+        "test" => (&["--json", "--exact", "--no-cache", "--release", "--asan"], &["--seed", "--samples", "--filter", "--contracts", "--git-cache", "--target-dir"]),
         "help" | "--help" | "-h" => {
             let _ = write!(out, "{}", USAGE);
             return 0;
@@ -344,7 +350,8 @@ fn run_with(args: &[String], passthrough: Option<Vec<std::ffi::OsString>>, out: 
     match cmd.as_str() {
         "new" | "init" => return v04::cmd_new_init(cmd, &opts, out, err),
         "doc" => return v04::cmd_doc(&opts, out, err),
-        "lsp" | "kerd" => return v04::cmd_lsp(err),
+        "lsp" | "kerd" => return v04::cmd_lsp(&opts, err),
+        "lock" => return v04::cmd_lock(&opts, out, err),
         _ => {}
     }
     if cmd == "build" && opts.has("--emit-stablehlo") {
@@ -395,6 +402,10 @@ fn run_with(args: &[String], passthrough: Option<Vec<std::ffi::OsString>>, out: 
         }
         if let Some(code) = v04::not_a_package(path, err) {
             return code;
+        }
+        if cmd == "test" && opts.has("--asan") {
+            let _ = writeln!(err, "error: `ker test --asan` needs a package directory with tests that reach C");
+            return 2;
         }
         if cmd == "build" && opts.has("--json") {
             let _ = writeln!(err, "error: `ker build --json` reports package builds; pass a package directory");

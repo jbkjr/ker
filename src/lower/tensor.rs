@@ -449,22 +449,15 @@ impl<'r> Lowerer<'r> {
                     (TensorOp::Permute, first.is_some() && input.iter().chain(&output).all(Option::is_some), bad)
                 } else {
                     let lengths = Self::const_int_array(&a(2), b);
-                    let bad_starts = first.as_ref().is_some_and(|starts| {
-                        starts.len() != rank || starts.iter().enumerate().any(|(i, &start)| {
-                            start < 0 || input[i].is_some_and(|d| start as u64 > d)
-                        })
-                    });
-                    let bad_lengths = lengths.as_ref().is_some_and(|lens| {
-                        lens.len() != rank || lens.iter().enumerate().any(|(i, &len)| {
-                            if len < 0 { return true }
-                            let len = len as u64;
-                            input[i].is_some_and(|d| {
-                                let start = first.as_ref().and_then(|s| s.get(i)).copied().unwrap_or(0) as u64;
-                                start.checked_add(len).is_none_or(|end| end > d)
-                            }) || (!free && output[i].is_some_and(|d| len != d))
-                        })
-                    });
-                    (TensorOp::Slice, first.is_some() && lengths.is_some() && input.iter().chain(&output).all(Option::is_some), bad_starts || bad_lengths)
+                    let known = |xs: &Vec<i64>| xs.iter().copied().map(Some).collect::<Vec<_>>();
+                    if let Some(msg) = crate::tensor::lang::slice_error(
+                        Some(&input), (!free).then_some(output.as_slice()),
+                        first.as_ref().map(known).as_deref(), lengths.as_ref().map(known).as_deref(),
+                    ) {
+                        self.mismatch(cx, span, msg);
+                        return Atom::Unit;
+                    }
+                    (TensorOp::Slice, first.is_some() && lengths.is_some() && input.iter().chain(&output).all(Option::is_some), false)
                 };
                 if bad {
                     let fmt_dims = |ds: &[Option<u64>]| {
@@ -514,6 +507,7 @@ impl<'r> Lowerer<'r> {
             (_, "sqrt") => op!(TensorOp::Unary(Uo::Sqrt), vec![a(0)]),
             (_, "tanh") => op!(TensorOp::Unary(Uo::Tanh), vec![a(0)]),
             (_, "relu") => op!(TensorOp::Unary(Uo::Relu), vec![a(0)]),
+            (_, "row_max_detached") => op!(TensorOp::RowMaxDetached, vec![a(0)]),
             (_, "softmax") => {
                 let rank = shape_axes(&Self::shape_of(&rt)).len().max(1);
                 op!(TensorOp::Softmax, vec![a(0), Atom::Int(rank as i64 - 1)])

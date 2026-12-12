@@ -3,7 +3,9 @@
 
 Standalone Lean 4 (core `Init` only: no Mathlib, no Lake). Check with
 
-    lean verification/ProverSoundness.lean
+    (cd verification && lean -DwarningAsError=true ProverSoundness.lean)
+
+For the complete declaration audit and Z3 gate, see verification/README.md.
 
 It must exit 0 with no warnings. The `#print axioms` audit at the end shows
 every main theorem rests only on Lean's built-in axioms (`propext`,

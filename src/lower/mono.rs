@@ -429,7 +429,7 @@ impl<'r> Lowerer<'r> {
                 }
             }
             IrType::Array(x) => format!("Array[{}]", self.type_name(x)),
-            IrType::Tuple(ts) => format!("({})", list(ts)),
+            IrType::Tuple(ts) => format!("({}{}", list(ts), crate::fmt::tuple_end(ts.len())),
             IrType::Record(fs) => format!("{{{}}}", fs.iter().map(|(n, x)| format!("{}: {}", n, self.type_name(x))).collect::<Vec<_>>().join(", ")),
             IrType::Fn(ps, r) => format!("({}) -> {}", list(ps), self.type_name(r)),
             IrType::Cont(ps, r) => format!("cont({}) -> {}", list(ps), self.type_name(r)),

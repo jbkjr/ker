@@ -497,19 +497,27 @@ fn gate_06_red_black_tree_scales_n_log_n() {
     let t = Temp::new("g6");
     let small = t.file("rb_small.ker", &rb_source(300));
     assert_eq!(parity(&small).0, "n = 300 black_height_ok = true sorted = true size = 300 has_last = true\n");
-    let mut secs = Vec::new();
-    for n in [10_000u32, 100_000] {
+    let cases = [10_000u32, 100_000].map(|n| {
         let f = t.file(&format!("rb_{n}.ker"), &rb_source(n));
         let bin = t.0.join(format!("rb_{n}"));
         build(&f, &bin, &["--release", "--opt", "2"]);
+        (n, bin)
+    });
+    let measure = |(n, bin): &(u32, PathBuf)| {
         let start = Instant::now();
-        let o = Command::new(&bin).output().unwrap();
-        secs.push(start.elapsed().as_secs_f64());
-        assert!(o.status.success(), "{}", text(&o.stderr));
+        let o = Command::new(bin).output().unwrap();
+        let secs = start.elapsed().as_secs_f64();
+        assert!(o.status.success(), "n = {n}: {}", text(&o.stderr));
         assert_eq!(text(&o.stdout), format!("n = {n} black_height_ok = true sorted = true size = {n} has_last = true\n"));
-    }
-    let ratio = secs[1] / secs[0].max(1e-3);
-    assert!(ratio < 25.0, "100k/10k insertion time ratio {ratio:.1} (times {secs:?}): worse than O(N log N)");
+        secs
+    };
+    // Pair adjacent runs so a single scheduling delay cannot decide the gate.
+    let pairs: [[f64; 2]; 5] = std::array::from_fn(|_| cases.each_ref().map(measure));
+    let mut ratios = pairs.map(|[small, large]| large / small.max(1e-3));
+    eprintln!("10k/100k times (seconds): {pairs:?}, 100k/10k ratios: {ratios:?}");
+    ratios.sort_by(f64::total_cmp);
+    let median = ratios[2];
+    assert!(median < 25.0, "median 100k/10k insertion time ratio {median}: worse than O(N log N)");
 }
 
 // ---------------------------------------------------------------------------

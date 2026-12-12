@@ -913,6 +913,7 @@ pub enum RtOp {
     Panic,
     /// v0.6 `std::shared`: an RCU cell (`rt_rcu`) by handle; values are
     /// copied in (borrowed) and out (owned).
+    TaskScope,
     SharedNew,
     SharedRead,
     SharedSwap,
@@ -1386,9 +1387,10 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::StrTrim => rt_spec(vec![s_b], vec![s_o], true, true, "kt_str_trim($c, $0)"),
         RtOp::StrFromCodepoint => rt_spec(vec![i], vec![s_o], true, true, "kt_str_from_codepoint($c, $0)"),
         RtOp::Panic => rt_spec(vec![s_b], vec![u], true, true, "kt_c6_panic($c, $0)"),
-        RtOp::SharedNew => rt_spec(vec![val_b], vec![i], true, true, "kt_c6_shared_new($c, $0)"),
-        RtOp::SharedRead => rt_spec(vec![i], vec![val_o], true, true, "kt_c6_shared_read($c, $0)"),
-        RtOp::SharedSwap => rt_spec(vec![i, val_b], vec![val_o], true, true, "kt_c6_shared_swap($c, $0, $1)"),
+        RtOp::TaskScope => rt_spec(vec![], vec![i], false, true, "kt_task_scope($c)"),
+        RtOp::SharedNew => rt_spec(vec![val_b], vec![o(T::Obj(O::Bytes))], true, true, "kt_rcu_handle_new($c, $0)"),
+        RtOp::SharedRead => rt_spec(vec![b(T::Obj(O::Bytes))], vec![val_o], true, true, "kt_rcu_handle_read($c, $0)"),
+        RtOp::SharedSwap => rt_spec(vec![b(T::Obj(O::Bytes)), val_b], vec![val_o], true, true, "kt_c6_shared_swap($c, $0, $1)"),
         RtOp::IsolateRun => rt_spec(vec![val_b], vec![bl, val_o, s_o, s_o], true, true, ""),
         RtOp::NetListen | RtOp::NetConnect => rt_spec(vec![s_b, i], vec![i32t, i, s_o, s_o], true, false, ""),
         RtOp::NetAccept => rt_spec(vec![i], vec![i32t, i, s_o, s_o], true, false, ""),
@@ -1574,6 +1576,7 @@ pub enum TRt {
     /// Consumes both operands (in place when one is unique and full-shape).
     Binary(u8),
     Compare(u8),
+    RowMaxDetached,
     Softmax,
     LayerNorm,
     MatMul,
@@ -1660,6 +1663,7 @@ pub fn tensor_spec(op: TRt) -> RtSpec {
         TRt::Unary(k) => sp(vec![to], to, &format!("kt_tg_unary($c, $0, {k})")),
         TRt::Binary(k) => sp(vec![to, to], to, &format!("kt_tg_binary($c, $0, $1, {k})")),
         TRt::Compare(k) => sp(vec![t, t], to, &format!("kt_tg_compare($c, $0, $1, {k})")),
+        TRt::RowMaxDetached => sp(vec![t], to, "kt_tg_row_max_detached($c, $0)"),
         TRt::Softmax => sp(vec![t, i], to, "kt_tg_softmax($c, $0, $1)"),
         TRt::LayerNorm => sp(vec![t, t, t, f], to, "kt_tg_layernorm($c, $0, $1, $2, $3)"),
         TRt::MatMul => sp(vec![t, t], to, "kt_tg_matmul($c, $0, $1)"),

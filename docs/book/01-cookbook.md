@@ -129,7 +129,7 @@ Notes:
 - `with_temp_dir` is a prelude handler that answers `ReadFS` and `WriteFS` from an in-memory directory. `run` cannot tell the difference, because it only ever asked the questions in its signature. The same function runs against the real disk when you call it directly from a `main` that declares `ReadFS`.
 - **Command-line arguments (v1.2).** `std::cli::parse` takes an `Array[String]`, so a parser can be tested exactly as above. A program reads its own arguments with `cli::parse_args(spec())` (or `args()`), which needs the `Args` effect: `ker run orders.ker -- --verbose orders.csv` passes everything after `--`, and a built binary passes its own `argv` (never the program name). `cli::with_args([...], fn() { ... })` supplies fixed arguments in a test. A `--shared` library cannot read them; its host passes them in.
 - **Boundary: no derived JSON codecs.** Ker 1.0 has no `derive(Encode, Decode)`; the derivable traits are `Eq`, `Ord`, `Show`, `Display`, `Arbitrary` and (for index sets) `Ix`. Decoding is written with the `std::json` combinators shown here, which report a JSON-Pointer-style path (`settings/min_qty`) on failure. `json::only_fields` rejects unknown fields, and `json::decode_checked` runs an invariant on the decoded value so decoding cannot build a value its constructor would refuse. `json::format` writes a `Json` value back out.
-- `std::csv` also parses incrementally (`csv::new_parser`, `csv::feed`, `csv::finish`) with memory bounded by the longest record.
+- `std::csv` also parses incrementally (`csv::new_parser`, `csv::feed`, `csv::finish`) in chunks. Each call to `feed` holds the chunk’s characters and returns a batch of completed records. The parser carries any unfinished record forward. Memory use depends on both chunk size and record size, plus input and output you retain.
 
 ---
 
@@ -319,7 +319,7 @@ A function with no effects cannot observe the order it runs in, so Ker can run i
 
 - `par_map(xs, f)` is `map(xs, f)` for a pure `f`. The native backend runs it on a work-stealing thread pool and returns results in input order; the evaluator runs it in order. The output is the same.
 - `isolate::run(f)` runs `f` in a fresh isolate (natively: its own context and thread, sharing no mutable state) and turns a trap inside it into `Err(TrapInfo)`. This is the only way to survive a trap, and it works at a boundary you choose, like a process boundary.
-- A `Shared[a]` cell holds one value that readers see atomically. Every operation on it performs the `Sync` effect, which marks the functions whose result can depend on scheduling. Native reads lock the registry for lookup and the cell for reader registration and removal. Only the snapshot load is lock-free. Reuse cells in long-running programs because the registry retains each cell and its current snapshot until exit, outside the caller's `live_bytes` count.
+- A `Shared[a]` cell holds one value that readers see atomically. Every operation on it performs the `Sync` effect, which marks the functions whose result can depend on scheduling. Native reads lock the cell for reader registration and removal. Only the snapshot load is lock-free. Handles keep the cell alive across transfers, and a registered reader can finish after the last handle is dropped. Check `shared_cells` and `snapshot_bytes` with `--stats`. A swap that would create a cycle of cells traps.
 
 ```ker
 /// Score one document: the number of words longer than four characters.

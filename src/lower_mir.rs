@@ -4565,14 +4565,15 @@ impl<'p> Lx<'p> {
                 let ut = self.t_prim("Unit");
                 (self.rt(RtOp::Panic, ut, vec![x], sp), IrType::Unit)
             }
+            B::TaskScope => (self.rt(RtOp::TaskScope, it, vec![], sp), IrType::Int),
             B::SharedNew => {
                 let (e, t) = vals[0].clone();
                 let x = self.boxv(sc, e, &t)?;
-                let it = self.t_prim("Int");
-                (self.rt(RtOp::SharedNew, it, vec![x], sp), IrType::Int)
+                let bt = self.tyx(sc, &IrType::Bytes)?;
+                (self.rt(RtOp::SharedNew, bt, vec![x], sp), IrType::Bytes)
             }
             B::SharedRead | B::SharedSwap => {
-                let h = a!(0, IrType::Int);
+                let h = a!(0, IrType::Bytes);
                 let mut args = vec![h];
                 if op == B::SharedSwap {
                     let (e, t) = vals[1].clone();
@@ -5192,7 +5193,7 @@ impl<'p> Lx<'p> {
                             let f = self.mk(xt, M::Field(av, i as u32), sp);
                             parts.push(self.show(&sc, f, x)?);
                         }
-                        parts.push(self.str_lit(")", sp));
+                        parts.push(self.str_lit(crate::fmt::tuple_end(ts.len()), sp));
                         self.cat_all(parts, sp)
                     }
                     IrType::Record(fs) => {
@@ -6652,6 +6653,7 @@ impl<'p> Lx<'p> {
                     O::Unary(u) => TRt::Unary(u as u8),
                     O::Binary(b) => TRt::Binary(b as u8),
                     O::Compare(c) => TRt::Compare(c as u8),
+                    O::RowMaxDetached => TRt::RowMaxDetached,
                     O::Softmax => TRt::Softmax,
                     O::MatMul => TRt::MatMul,
                     O::Bmm => TRt::Bmm,

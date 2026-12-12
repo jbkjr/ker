@@ -1,9 +1,11 @@
 /// std::json: RFC 8259 JSON values, a strict parser and formatter, typed
 /// field decoding, and JSON Schema generation.
 ///
-/// The parser accepts exactly RFC 8259 (no trailing commas, comments,
+/// The parser reads RFC 8259 JSON (no trailing commas, comments,
 /// leading zeros, bare control characters or duplicate keys) and limits
-/// nesting to 128 levels. Decoding goes through `field` / `as_int` / ...,
+/// nesting to 128 levels. Integer tokens must fit a signed 64-bit Int.
+/// Decimal and exponent forms are floats, even when integral.
+/// Decoding goes through `field` / `as_int` / ...,
 /// and `decode_checked` runs an opaque type's invariant on the decoded
 /// value, so decoding can never forge a value its constructor refuses.
 ///
@@ -165,14 +167,15 @@ fn parse_number(cs: Array[String], start: Int) -> Result[(Json, Int), JsonError]
     let text = join_range(cs, start, i)
     if not ok {
       Err(jerr("E_JSON_NUMBER", i, "`{text}` is not a number"))
+    } else if is_float {
+      match str::parse_float(text) {
+        Ok(x) => if float::is_finite(x) { Ok((JFloat(x), i)) } else { Err(jerr("E_JSON_NUMBER", start, "`{text}` is out of range")) },
+        Err(_) => Err(jerr("E_JSON_NUMBER", start, "`{text}` is not a number")),
+      }
     } else {
-      let as_int = if is_float { None } else { match str::parse_int(text) { Ok(n) => Some(n), Err(_) => None } }
-      match as_int {
-        Some(n) => Ok((JInt(n), i)),
-        None => match str::parse_float(text) {
-          Ok(x) => if float::is_finite(x) { Ok((JFloat(x), i)) } else { Err(jerr("E_JSON_NUMBER", start, "`{text}` is out of range")) },
-          Err(_) => Err(jerr("E_JSON_NUMBER", start, "`{text}` is not a number")),
-        },
+      match str::parse_int(text) {
+        Ok(n) => Ok((JInt(n), i)),
+        Err(_) => Err(jerr("E_JSON_NUMBER", start, "integer outside the signed 64-bit range")),
       }
     }
   }
@@ -359,8 +362,17 @@ fn format_float(x: Float) -> Result[String, JsonError] {
   }
 }
 
-/// Compact RFC 8259 text.
+/// Compact text preserving all fields in order, including duplicate keys.
 pub fn format(j: Json) -> Result[String, JsonError] {
+  render(j, false)
+}
+
+/// Like `format`, rejecting duplicate keys within any object as `parse` does.
+pub fn format_strict(j: Json) -> Result[String, JsonError] {
+  render(j, true)
+}
+
+fn render(j: Json, strict: Bool) -> Result[String, JsonError] {
   match j {
     JNull => Ok("null"),
     JBool(b) => Ok(if b { "true" } else { "false" }),
@@ -371,9 +383,11 @@ pub fn format(j: Json) -> Result[String, JsonError] {
       var parts = []
       var failure = None
       for x in xs {
-        match format(x) {
-          Ok(t) => { parts = push(parts, t) }
-          Err(e) => { failure = Some(e) }
+        if not strict or failure == None {
+          match render(x, strict) {
+            Ok(t) => { parts = push(parts, t) }
+            Err(e) => { failure = Some(e) }
+          }
         }
       }
       match failure {
@@ -384,11 +398,19 @@ pub fn format(j: Json) -> Result[String, JsonError] {
     JObj(fs) => {
       var parts = []
       var failure = None
+      var seen = set::empty()
       for (k, v) in fs {
-        match (escape(k), format(v)) {
-          (Ok(kt), Ok(vt)) => { parts = push(parts, "{kt}:{vt}") },
-          (Err(e), _) => { failure = Some(e) },
-          (_, Err(e)) => { failure = Some(e) }
+        if not strict or failure == None {
+          if strict and set::contains(seen, k) {
+            failure = Some(jerr("E_JSON_DUPLICATE_KEY", 0, "duplicate key `{k}`"))
+          } else {
+            if strict { seen = set::insert(seen, k) }
+            match (escape(k), render(v, strict)) {
+              (Ok(kt), Ok(vt)) => { parts = push(parts, "{kt}:{vt}") },
+              (Err(e), _) => { failure = Some(e) },
+              (_, Err(e)) => { failure = Some(e) }
+            }
+          }
         }
       }
       match failure {
@@ -536,7 +558,7 @@ fn schema_body(s: Schema) -> Array[(String, Json)] {
   match s {
     SNull => [("type", JStr("null"))],
     SBool => [("type", JStr("boolean"))],
-    SInt => [("type", JStr("integer"))],
+    SInt => [("type", JStr("integer")), ("minimum", JInt(-9223372036854775807 - 1)), ("maximum", JInt(9223372036854775807))],
     SNumber => [("type", JStr("number"))],
     SStr => [("type", JStr("string"))],
     SArray(x) => [("type", JStr("array")), ("items", JObj(schema_body(x)))],
@@ -587,6 +609,54 @@ test "json parse and format" {
   assert ok_bad
   let ok3 = round("\"é😀\"") == "\"é😀\"" and round("[]") == "[]" and round("0.5") == "0.5"
   assert ok3
+}
+
+test "json exact integer tokens and schema bounds" {
+  let lo = "-9223372036854775808"
+  let hi = "9223372036854775807"
+  let endpoints = round(lo) == lo and round(hi) == hi
+  assert endpoints
+  let exact = round("9007199254740993") == "9007199254740993"
+  assert exact
+  let zero = round("-0") == "0"
+  assert zero
+  for n in ["9223372036854775808", "9223372036854775809", "-9223372036854775809", "18446744073709551616"] {
+    let rejected = round("[ {n}]") == "<E_JSON_NUMBER@2>"
+    assert rejected
+  }
+  for n in ["1.0", "1e0", "-0E+2", "9223372036854775808.0", "1.5"] {
+    let ok = match parse(n) {
+      Ok(JFloat(x)) => match as_int(JFloat(x)) {
+        Err(e) => e.code == "E_DECODE_TYPE",
+        Ok(_) => false,
+      },
+      _ => false,
+    }
+    assert ok
+  }
+  let schema = to_json_schema(SInt)
+  let minimum = get(schema, "minimum") == Some(JInt(-9223372036854775807 - 1))
+  assert minimum
+  let maximum = get(schema, "maximum") == Some(JInt(9223372036854775807))
+  assert maximum
+}
+
+test "json strict output rejects duplicates per object" {
+  let dup = JObj([("a", JInt(1)), ("a", JInt(2))])
+  let nested = JObj([("x", JArr([dup]))])
+  let compatible = text(format(dup)) == "{{\"a\":1,\"a\":2}}"
+  assert compatible
+  let nested_compatible = text(format(nested)) == "{{\"x\":[{{\"a\":1,\"a\":2}}]}}"
+  assert nested_compatible
+  let duplicate = text(format_strict(dup)) == "<E_JSON_DUPLICATE_KEY>"
+  assert duplicate
+  let nested_duplicate = text(format_strict(nested)) == "<E_JSON_DUPLICATE_KEY>"
+  assert nested_duplicate
+  let unique = JObj([("z", JArr([JObj([("z", JInt(1))]), JObj([("z", JInt(2))])])), ("a", JNull)])
+  let ordered = text(format_strict(unique)) == "{{\"z\":[{{\"z\":1}},{{\"z\":2}}],\"a\":null}}"
+  assert ordered
+  let round_trip = parse(text(format_strict(unique))) == Ok(unique)
+  assert round_trip
 }
 
 test "json rejects what RFC 8259 rejects" {

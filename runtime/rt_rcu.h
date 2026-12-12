@@ -11,26 +11,25 @@
  * lifetime is independent of the writer's context. Retiring a snapshot frees
  * that heap in one step.
  *
- * Readers are wait-free: a read announces the current epoch in the reader's
- * own slot and loads the snapshot pointer (three seq_cst atomic operations,
- * no lock, no loop, no reference count on the hot path). The value it
- * returns is borrowed until the reader's next read or kt_rcu_read_end; to
- * keep it longer, copy it out with kt_rcu_read_copy (or retain and release
- * nodes only within the read).
+ * A registered reader pins the current snapshot in three seq_cst atomic
+ * operations, without locking, looping or reference counting. The borrowed
+ * value remains valid until the next read or kt_rcu_read_end.
  *
- * Writers never wait for readers: a swap exchanges the pointer, advances the
- * epoch and retires the old snapshot with the epoch it was replaced in.
- * Writers serialize among themselves on a mutex, and each swap frees the
- * retired snapshots that no reader can still hold: those replaced before
- * every active reader announced its epoch (epoch-based reclamation). */
+ * Writers exchange cur under the cell lock. A swap or reader removal frees
+ * unpinned retired snapshots unless a reader is mid-acquisition. A writer
+ * never waits for a read to finish. */
 #include "runtime_v2.h"
 
 typedef struct KtRcuCell KtRcuCell;
 typedef struct KtRcuReader KtRcuReader;
-enum { KT_RCU_OK = 0, KT_RCU_E_TRANSFER = 1, KT_RCU_E_NOMEM = 2, KT_RCU_E_TRAPPED = 3 };
+enum { KT_RCU_OK = 0, KT_RCU_E_TRANSFER = 1, KT_RCU_E_NOMEM = 2, KT_RCU_E_TRAPPED = 3, KT_RCU_E_CYCLE = 4 };
 
 /* A cell holding a copy of initial (borrowed from c). NULL with *err set. */
 KtRcuCell *kt_rcu_cell_new(KtCtx *c, KtValue initial, int *err);
+/* Returns a local managed box, or traps. */
+KtStorage *kt_rcu_handle_new(KtCtx *, KtValue);
+KtValue kt_rcu_handle_read(KtCtx *, const KtStorage *);
+KtRcuCell *kt_rcu_handle_cell(KtCtx *, const KtStorage *);
 /* Publishes a copy of v (borrowed from writer, a context of the calling
  * thread). Thread-safe among writers and readers. KT_RCU_OK, or an error
  * with the cell unchanged. */
@@ -40,10 +39,11 @@ int kt_rcu_swap(KtRcuCell *, KtCtx *writer, KtValue v);
  * packed under the writers' lock, between reading the current snapshot and
  * exchanging it, so of any number of concurrent swaps each gets a distinct
  * displaced value and none is lost or seen twice. KT_RCU_OK, or an error
- * with the cell unchanged and *old Unit; traps writer only when copying the
- * packed value into it runs out of memory (the swap has happened then). */
+ * with the cell unchanged and *old Unit. Reserving a cleanup guard can trap
+ * before publication. Unpacking can trap after publication. */
 int kt_rcu_swap_copy(KtRcuCell *, KtCtx *writer, KtValue v, KtValue *old);
-/* One reader per thread (or per concurrent read site); thread-safe. */
+/* Hold a live cell reference throughout registration and each swap.
+ * A registered reader has its own reference until kt_rcu_reader_free. */
 KtRcuReader *kt_rcu_reader_new(KtRcuCell *);
 void kt_rcu_reader_free(KtRcuReader *);
 /* Wait-free. The current snapshot's value, borrowed until this reader's next
@@ -57,7 +57,7 @@ void kt_rcu_read_end(KtRcuReader *);
 KtValue kt_rcu_read_copy(KtRcuReader *, KtCtx *dst);
 /* Snapshots retired but not yet freed (diagnostics and tests). */
 size_t kt_rcu_retired_count(KtRcuCell *);
-/* Frees the cell, every snapshot and every reader. No read, swap or reader
- * may still be in use. */
+/* Release the creator's reference. Existing readers remain valid.
+ * Last release reclaims all snapshots and inactive reader slots. */
 void kt_rcu_free(KtRcuCell *);
 #endif

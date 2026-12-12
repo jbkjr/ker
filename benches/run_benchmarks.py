@@ -415,15 +415,6 @@ def build_ker_package(
     return bin_path, res["wall_ms"]
 
 
-def prewarm_ker_runtimes(ker_bin: Path, work_dir: Path) -> None:
-    """Pre-build libkerrt.a once for reference and accelerate before parallel builds."""
-    tiny = 'fn main() ! Console {\n  println("warm")\n}\n'
-    build_ker_file(ker_bin, tiny, work_dir, "prewarm_ref", stats=False)
-    build_ker_file(ker_bin, tiny, work_dir, "prewarm_ref_st", stats=True)
-    if _IS_MACOS:
-        build_ker_package(ker_bin, tiny, work_dir, "prewarm_acc", "accelerate", stats=False)
-
-
 # ---------------------------------------------------------------------------
 # Timed execution & aggregation helper
 
@@ -1689,10 +1680,22 @@ def main() -> None:
         need_par_c = "par_map" in selected
         need_rust = any(s in selected for s in ["array_sort", "list_sort", "dict", "sorted_dict", "effects_fbip", "par_map"])
 
-        prewarm_ker_runtimes(ker_bin, tmp)
-
+        tiny = 'fn main() ! Console {\n  println("warm")\n}\n'
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
             prep_futs = []
+            if smoke:
+                # Stats changes the generated program, not the runtime cache key.
+                # Warm each backend once alongside the independent baselines.
+                prep_futs.append(ex.submit(build_ker_file, ker_bin, tiny, tmp, "prewarm_ref", stats=False))
+                if _IS_MACOS:
+                    prep_futs.append(ex.submit(build_ker_package, ker_bin, tiny, tmp, "prewarm_acc", "accelerate", stats=False))
+            else:
+                # Preserve the full benchmark's original preparation order.
+                build_ker_file(ker_bin, tiny, tmp, "prewarm_ref", stats=False)
+                build_ker_file(ker_bin, tiny, tmp, "prewarm_ref_st", stats=True)
+                if _IS_MACOS:
+                    build_ker_package(ker_bin, tiny, tmp, "prewarm_acc", "accelerate", stats=False)
+
             if need_c:
                 prep_futs.append(
                     ex.submit(

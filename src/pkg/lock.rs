@@ -287,6 +287,10 @@ impl Lockfile {
         Lockfile::parse(&super::read_text(&dir.join(LOCK_FILE), "E_LOCK_MISSING")?)
     }
 
+    fn load_if_present(dir: &Path) -> PkgResult<Option<Self>> {
+        super::input_is_file(&dir.join(LOCK_FILE)).then(|| Self::load(dir)).transpose()
+    }
+
     pub fn write(&self, dir: &Path) -> PkgResult<()> {
         super::write_atomic(&dir.join(LOCK_FILE), self.to_toml().as_bytes())
     }
@@ -386,11 +390,32 @@ pub fn sanitize_git_url(url: &str) -> String {
     url.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect()
 }
 
+/// Normal commands require the complete lock. Plain `ker lock` can add
+/// new names and drop unused ones, but never discards a retained pin.
+#[derive(Clone, Copy)]
+enum Pins<'a> {
+    Unlocked,
+    Strict(&'a Lockfile),
+    Reconcile(&'a Lockfile),
+}
+
+impl<'a> Pins<'a> {
+    fn get(self, name: &str) -> PkgResult<Option<&'a LockedPackage>> {
+        match self {
+            Self::Unlocked => Ok(None),
+            Self::Reconcile(lock) => Ok(lock.get(name)),
+            Self::Strict(lock) => lock.get(name).map(Some).ok_or_else(|| {
+                PkgError::new("E_LOCK_MISSING_ENTRY", format!("`{name}` is not in ker.lock; run `ker lock` to add it"))
+            }),
+        }
+    }
+}
+
 struct Resolver<'o> {
     opts: &'o ResolveOptions,
+    pins: Pins<'o>,
     root_dir: PathBuf,
     packages: BTreeMap<String, ResolvedPackage>,
-    order: Vec<String>,
     stack: Vec<String>,
 }
 
@@ -406,22 +431,53 @@ impl<'o> Resolver<'o> {
                 Ok((dir, LockSource::Path(rel)))
             }
             DepSource::Registry { registry, req } => {
-                let reg_dir = canonical(&declaring_dir.join(registry)).map_err(|e| PkgError::new("E_DEP_NOT_FOUND", format!("registry for `{}`: {}", dep.name, e.message)))?;
+                let mirror = declaring_dir.join(registry);
+                let reg_dir = canonical(&mirror).map_err(|e| {
+                    if super::input_allowed(&mirror) {
+                        super::record_read(&mirror.join(&dep.name), "registry:-".into());
+                    }
+                    PkgError::new("E_DEP_NOT_FOUND", format!("registry for `{}`: {}", dep.name, e.message))
+                })?;
                 if !super::input_allowed(&reg_dir) {
                     return Err(PkgError::new("E_WORKSPACE_CONFINED", format!("the registry for `{}` ({}) is outside the editor's authorized workspace roots", dep.name, reg_dir.display())));
                 }
                 let pkg_dir = reg_dir.join(&dep.name);
-                let mut best: Option<(Semver, PathBuf)> = None;
-                if let Ok(rd) = std::fs::read_dir(&pkg_dir) {
-                    for entry in rd.flatten() {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        let Ok(v) = Semver::parse(&name) else { continue };
-                        if req.matches(&v) && entry.path().join(super::manifest::MANIFEST_FILE).is_file() && best.as_ref().map(|(b, _)| v > *b).unwrap_or(true) {
-                            best = Some((v, entry.path()));
-                        }
-                    }
+                if !super::input_allowed(&pkg_dir) {
+                    return Err(PkgError::new("E_WORKSPACE_CONFINED", format!("registry package {} is outside the editor's authorized workspace roots", pkg_dir.display())));
                 }
-                let (dir_version, dir) = best.ok_or_else(|| PkgError::new("E_DEP_NOT_FOUND", format!("no version of `{}` matching {} in registry {}", dep.name, req, reg_dir.display())))?;
+                let source = LockSource::Registry(relative_path(&self.root_dir, &reg_dir));
+                // Never search for a replacement for a pinned name. Check
+                // every edge, including a second constraint on the same node.
+                let dir_version = if let Some(pin) = self.pins.get(&dep.name)? {
+                    // A path edge visited first can already name this exact
+                    // mirror directory. visit() still checks canonical identity.
+                    let path_alias = matches!(pin.source, LockSource::Path(_))
+                        && self.packages.get(&dep.name).is_some_and(|p| p.source == pin.source);
+                    if (pin.source != source && !path_alias) || !req.matches(&pin.version) {
+                        return Err(PkgError::new("E_LOCK_STALE", format!("{} pinned at {} ({}) does not satisfy {} ({})", dep.name, pin.version, pin.source.to_text(), req, source.to_text())));
+                    }
+                    pin.version.clone()
+                } else if let Some(path) = self.packages.get(&dep.name).filter(|p| {
+                    matches!(p.source, LockSource::Path(_)) && req.matches(&p.version)
+                        && pkg_dir.join(p.version.to_string()).canonicalize().is_ok_and(|dir| dir == p.dir)
+                }) {
+                    // A normal path has already selected this exact checkout.
+                    // A later registry alias must not move it during generation.
+                    path.version.clone()
+                } else {
+                    let versions = registry_versions(&pkg_dir);
+                    super::record_read(&pkg_dir, registry_stamp(&versions));
+                    versions?.into_iter().rev().find(|v| {
+                        req.matches(v) && super::input_is_file(&pkg_dir.join(v.to_string()).join(super::manifest::MANIFEST_FILE))
+                    }).ok_or_else(|| PkgError::new("E_DEP_NOT_FOUND", format!("no version of `{}` matching {} in registry {}", dep.name, req, reg_dir.display())))?
+                };
+                let dir = pkg_dir.join(dir_version.to_string());
+                if !super::input_allowed(&dir) {
+                    return Err(PkgError::new("E_WORKSPACE_CONFINED", format!("registry entry {} is outside the editor's authorized workspace roots", dir.display())));
+                }
+                if !super::input_is_file(&dir.join(super::manifest::MANIFEST_FILE)) {
+                    return Err(PkgError::new("E_DEP_NOT_FOUND", format!("locked package {} {} is unavailable at {}", dep.name, dir_version, dir.display())));
+                }
                 // The directory name selected the version; the manifest
                 // inside must agree on both name and version (audit A11).
                 let m = load_manifest(&dir)?;
@@ -434,7 +490,7 @@ impl<'o> Resolver<'o> {
                         format!("registry entry {} for `{}` declares version {} (directory {}, requirement {})", dir.display(), dep.name, m.version, dir_version, req),
                     ));
                 }
-                Ok((canonical(&dir)?, LockSource::Registry(relative_path(&self.root_dir, &reg_dir))))
+                Ok((canonical(&dir)?, source))
             }
             DepSource::Git { url, reference } => {
                 let cache = self.opts.git_cache.as_ref().ok_or_else(|| {
@@ -443,8 +499,15 @@ impl<'o> Resolver<'o> {
                 let r = match reference {
                     GitRef::Rev(r) | GitRef::Tag(r) => r,
                 };
-                let dir = cache.join(sanitize_git_url(url)).join(r);
-                if !dir.join(super::manifest::MANIFEST_FILE).is_file() {
+                let slug = sanitize_git_url(url);
+                if matches!(slug.as_str(), "" | "." | "..") || r == "." {
+                    return Err(PkgError::new("E_DEP_GIT_NOT_VENDORED", format!("invalid vendored directory for `{}`", dep.name)));
+                }
+                let dir = cache.join(slug).join(r);
+                if !super::input_allowed(&dir) {
+                    return Err(PkgError::new("E_WORKSPACE_CONFINED", format!("git checkout {} is outside the editor's authorized workspace roots", dir.display())));
+                }
+                if !super::input_is_file(&dir.join(super::manifest::MANIFEST_FILE)) {
                     return Err(PkgError::new("E_DEP_GIT_NOT_VENDORED", format!("git dependency `{}` is not vendored at {}", dep.name, dir.display())));
                 }
                 Ok((canonical(&dir)?, LockSource::Git { url: url.clone(), reference: reference.clone() }))
@@ -459,7 +522,10 @@ impl<'o> Resolver<'o> {
             return Err(PkgError::new("E_DEP_CYCLE", format!("dependency cycle: {}", cycle.join(" -> "))));
         }
         if let Some(existing) = self.packages.get(name) {
-            if existing.dir != dir {
+            // A path dependency may point at an already selected checkout.
+            // Keep the first source ID, as in version 1 locks.
+            let path_alias = matches!(existing.source, LockSource::Path(_)) || matches!(source, LockSource::Path(_));
+            if existing.dir != dir || (!path_alias && existing.source != source) {
                 return Err(PkgError::new(
                     "E_DEP_CONFLICT",
                     format!("`{}` resolves to two different sources: {} and {}", name, existing.dir.display(), dir.display()),
@@ -472,11 +538,13 @@ impl<'o> Resolver<'o> {
             return Err(PkgError::new("E_DEP_NAME_MISMATCH", format!("dependency `{}` at {} declares package name `{}`", name, dir.display(), manifest.name)));
         }
         self.stack.push(name.to_string());
-        let mut deps: BTreeMap<String, Dependency> = manifest.dependencies.clone();
-        if is_root && self.opts.include_dev {
-            deps.extend(manifest.dev_dependencies.clone());
-        }
-        for (dep_name, dep) in &deps {
+        // Source identity follows the first edge to a canonical checkout.
+        // Visit the entire normal closure before the root's dev edges, so
+        // a path alias in a dev subtree cannot change the production pin.
+        let dev = (is_root && self.opts.include_dev).then_some(&manifest.dev_dependencies);
+        let mut dep_names = Vec::new();
+        for (dep_name, dep) in manifest.dependencies.iter().chain(dev.into_iter().flatten()) {
+            dep_names.push(dep_name.clone());
             let (ddir, dsource) = self.locate(&dir, dep).map_err(|e| e.in_file(&dir.join(super::manifest::MANIFEST_FILE).display().to_string()))?;
             self.visit(dep_name, ddir, dsource, false)?;
         }
@@ -490,20 +558,78 @@ impl<'o> Resolver<'o> {
             None => None,
         };
         let version = manifest.version.clone();
-        let dep_names: Vec<String> = deps.keys().cloned().collect();
+        dep_names.sort();
         self.packages.insert(name.to_string(), ResolvedPackage { name: name.to_string(), version, source, dir, manifest, digest, deps: dep_names, native_digest });
-        self.order.push(name.to_string());
         Ok(())
     }
 }
 
-/// Resolve the dependency graph rooted at the package in `root_dir`.
+/// Sorted local versions. Record the listing for unlocked editor sessions
+/// so a newly installed version can change the selected manifest.
+fn registry_versions(dir: &Path) -> PkgResult<BTreeSet<Semver>> {
+    let io = |e| PkgError::new("E_DEP_NOT_FOUND", format!("registry {}: {}", dir.display(), e));
+    let mut versions = BTreeSet::new();
+    for entry in std::fs::read_dir(dir).map_err(io)? {
+        if let Ok(v) = Semver::parse(&entry.map_err(io)?.file_name().to_string_lossy()) {
+            versions.insert(v);
+        }
+    }
+    Ok(versions)
+}
+
+fn registry_stamp(versions: &PkgResult<BTreeSet<Semver>>) -> String {
+    let Ok(versions) = versions else { return "registry:-".into() };
+    let mut h = HashBuf::new("ker.registry-list/v1");
+    for version in versions {
+        h.str(&version.to_string());
+    }
+    format!("registry:{}", h.digest())
+}
+
+pub(crate) fn registry_listing_stamp(dir: &Path) -> String {
+    registry_stamp(&registry_versions(dir))
+}
+
+/// Resolve from manifests alone (initial generation or explicit update).
 pub fn resolve_workspace(root_dir: &Path, opts: &ResolveOptions) -> PkgResult<DepGraph> {
+    resolve(root_dir, opts, Pins::Unlocked)
+}
+
+/// Batch and editor resolution share both selection and verification.
+/// The working root may be edited. Every used dependency must still match.
+pub fn resolve_locked_workspace(root_dir: &Path, opts: &ResolveOptions) -> PkgResult<DepGraph> {
+    let lock = Lockfile::load_if_present(root_dir)?;
+    resolve(root_dir, opts, lock.as_ref().map_or(Pins::Unlocked, Pins::Strict))
+}
+
+/// Only the explicit lock writer may reconcile a changed graph. Validate
+/// the old file (including references to missing entries) before resolving.
+pub(crate) fn reconcile_workspace(root_dir: &Path, opts: &ResolveOptions) -> PkgResult<DepGraph> {
+    let lock = Lockfile::load_if_present(root_dir)?;
+    resolve(root_dir, opts, lock.as_ref().map_or(Pins::Unlocked, Pins::Reconcile))
+}
+
+fn resolve(root_dir: &Path, opts: &ResolveOptions, pins: Pins<'_>) -> PkgResult<DepGraph> {
     let root_dir = canonical(root_dir)?;
     let manifest = load_manifest(&root_dir)?;
-    let mut r = Resolver { opts, root_dir: root_dir.clone(), packages: BTreeMap::new(), order: Vec::new(), stack: Vec::new() };
+    let mut r = Resolver { opts, pins, root_dir: root_dir.clone(), packages: BTreeMap::new(), stack: Vec::new() };
     r.visit(&manifest.name, root_dir, LockSource::Root, true)?;
-    Ok(DepGraph { root: manifest.name, packages: r.packages, order: r.order })
+
+    // Preserve sorted DFS postorder for builds and reports independently
+    // of the normal-before-dev order used to select sources.
+    fn postorder(name: &str, packages: &BTreeMap<String, ResolvedPackage>, seen: &mut BTreeSet<String>, order: &mut Vec<String>) {
+        if seen.insert(name.to_string()) {
+            for dep in &packages[name].deps {
+                postorder(dep, packages, seen, order);
+            }
+            order.push(name.to_string());
+        }
+    }
+    let mut order = Vec::with_capacity(r.packages.len());
+    postorder(&manifest.name, &r.packages, &mut BTreeSet::new(), &mut order);
+    let graph = DepGraph { root: manifest.name, packages: r.packages, order };
+    graph.verify_pins(pins)?;
+    Ok(graph)
 }
 
 impl DepGraph {
@@ -545,11 +671,16 @@ impl DepGraph {
     /// Check every resolved package against `lock`: same version and
     /// source, and the same content digest (`E_LOCK_DIGEST_MISMATCH`).
     pub fn verify_against_lock(&self, lock: &Lockfile) -> PkgResult<()> {
+        self.verify_pins(Pins::Strict(lock))
+    }
+
+    fn verify_pins(&self, pins: Pins<'_>) -> PkgResult<()> {
+        let (Pins::Strict(lock) | Pins::Reconcile(lock)) = pins else { return Ok(()) };
         if lock.root != self.root {
             return Err(PkgError::new("E_LOCK_STALE", format!("ker.lock is for root `{}`, not `{}`", lock.root, self.root)));
         }
         for p in self.packages.values() {
-            let l = lock.get(&p.name).ok_or_else(|| PkgError::new("E_LOCK_MISSING_ENTRY", format!("`{}` is not in ker.lock; re-lock the workspace", p.name)))?;
+            let Some(l) = pins.get(&p.name)? else { continue };
             if l.version != p.version || l.source != p.source {
                 return Err(PkgError::new(
                     "E_LOCK_STALE",
@@ -576,6 +707,10 @@ impl DepGraph {
                 };
                 return Err(PkgError::new(code, format!("package `{}` {}", p.name, why)));
             }
+        }
+        if matches!(pins, Pins::Reconcile(_)) {
+            // Serializing the new graph will prune the old, unreachable names.
+            return Ok(());
         }
         // A lock written with the root's `[dev-dependencies]` also pins
         // them; a build that leaves them out does not make it stale.

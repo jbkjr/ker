@@ -950,3 +950,296 @@ fn perf_copy_in_loop_uses_binders_hops_and_match() {
         assert_eq!(r.all().contains("W_PERF_COPY_IN_LOOP"), want, "{name}: {}", r.all());
     }
 }
+
+#[test]
+fn offline_registry_pins_match_batch_and_editor_until_explicit_update() {
+    let t = Temp::new("registry");
+    base(&t);
+    let manifest = format!("{}lib = {{ registry = \"../mirror\", version = \"^0.1.0\" }}\n", mani("app", &[], &[]));
+    t.file("app/ker.toml", &manifest);
+    let install = |v: &str, body: &str| {
+        t.file(&format!("mirror/lib/{v}/ker.toml"), &mani("lib", &[], &[]).replace("0.1.0", v));
+        t.file(&format!("mirror/lib/{v}/src/lib.ker"), body);
+    };
+    let original = "pub fn twice(x: Int) -> Int = x * 2\n";
+    install("0.1.0", original);
+    let uri = t.uri("app/src/main.ker");
+    let mut db = KerdDb::new();
+    db.set_file(&uri, MAIN);
+    let check = |db: &mut KerdDb, why| agree(&t, db, &uri, why);
+    assert!(check(&mut db, "unlocked").is_empty());
+    assert!(!t.0.join("app/ker.lock").exists());
+    let lock = || std::fs::read_to_string(t.0.join("app/ker.lock")).unwrap();
+    assert_eq!(ker_in(&t, "app", &["lock"]).code, 0);
+    let initial = lock();
+    install("0.1.1", "pub fn other() -> Int = 3\n");
+    assert!(check(&mut db, "new incompatible API is ignored").is_empty());
+    for target in ["target", "../fresh"] {
+        let r = ker_in(&t, "app", &["run", "--target-dir", target]);
+        assert_eq!(r.out, "43\n", "{}", r.all());
+    }
+    assert_eq!(ker(&t, &["lock", "app"]).code, 0);
+    assert_eq!(lock(), initial);
+    t.file("app/ker.toml", &manifest.replace("^0.1.0", "=0.1.1"));
+    assert_eq!(check(&mut db, "incompatible"), ["E_LOCK_STALE"]);
+    t.file("app/ker.toml", &manifest);
+    std::fs::create_dir(t.0.join("elsewhere")).unwrap();
+    t.file("app/ker.toml", &manifest.replace("../mirror", "../elsewhere"));
+    assert_eq!(check(&mut db, "different source"), ["E_LOCK_STALE"]);
+    t.file("app/ker.toml", &manifest);
+    t.remove("mirror/lib/0.1.0/ker.toml");
+    assert_eq!(check(&mut db, "missing"), ["E_DEP_NOT_FOUND"]);
+    assert_ne!(ker(&t, &["lock", "app"]).code, 0);
+    install("0.1.0", "// changed\npub fn twice(x: Int) -> Int = x * 9\n");
+    assert_eq!(check(&mut db, "tampered"), ["E_LOCK_DIGEST_MISMATCH"]);
+    assert_ne!(ker(&t, &["lock", "app"]).code, 0);
+    assert_eq!(lock(), initial);
+    install("0.1.0", original);
+    assert!(check(&mut db, "restored").is_empty());
+    t.remove("mirror/lib/0.1.0/src/lib.ker");
+    assert_eq!(check(&mut db, "file removed"), ["E_LOCK_DIGEST_MISMATCH"]);
+    install("0.1.0", original);
+    assert!(check(&mut db, "file restored").is_empty());
+    assert_eq!(ker(&t, &["lock", "--update", "app"]).code, 0);
+    assert!(lock().contains("version = \"0.1.1\""));
+    assert!(!check(&mut db, "new API after update").is_empty());
+    t.remove("app/ker.lock");
+    assert!(!check(&mut db, "unlocked 0.1.1").is_empty());
+    install("0.1.2", original);
+    assert!(check(&mut db, "unlocked sees 0.1.2").is_empty());
+}
+
+#[test]
+fn lock_includes_dev_closure_and_git_cache_is_explicit() {
+    let t = Temp::new("git-lock");
+    base(&t);
+    let git = "lib = { git = \"https://example.invalid/lib\", rev = \"abcdef0\" }";
+    t.file("app/ker.toml", &format!("{}{git}\n[dev-dependencies]\nfixtures = {{ path = \"../fixtures\" }}\n", mani("app", &[], &[])));
+    t.file("fixtures/ker.toml", &mani("fixtures", &[("helper", "../helper")], &[]));
+    t.file("fixtures/src/lib.ker", "pub fn val() -> Int = 1\n");
+    t.file("helper/ker.toml", &mani("helper", &[], &[]));
+    t.file("helper/src/lib.ker", "pub fn val() -> Int = 1\n");
+    let run = |cmd| ker(&t, &[cmd, "--git-cache", "vendor", "app"]);
+    assert!(run("lock").err.contains("E_DEP_GIT_NOT_VENDORED"));
+    let uri = t.uri("app/src/main.ker");
+    let mut db = KerdDb::new();
+    db.set_file(&uri, MAIN);
+    db.set_git_cache(Some(t.0.join("vendor")));
+    assert_eq!(codes(&mut db, &uri), ["E_DEP_GIT_NOT_VENDORED"]);
+    let dir = "vendor/https___example.invalid_lib/abcdef0";
+    t.file(&format!("{dir}/ker.toml"), &mani("lib", &[], &[]));
+    t.file(&format!("{dir}/src/lib.ker"), "pub fn twice(x: Int) -> Int = x * 2\n");
+    assert!(codes(&mut db, &uri).is_empty());
+    for cmd in ["lock", "check", "test", "audit", "run"] {
+        let r = run(cmd);
+        assert_eq!(r.code, 0, "{cmd}: {}", r.all());
+    }
+    let lock = std::fs::read_to_string(t.0.join("app/ker.lock")).unwrap();
+    assert!(lock.contains("[package.helper]") && lock.contains("[package.fixtures]") && !lock.contains("vendor"));
+    assert!(ker(&t, &["check", "app"]).err.contains("E_DEP_GIT_NOT_VENDORED"));
+    t.file("helper/src/lib.ker", "// changed\n");
+    assert_eq!(run("check").code, 0);
+    for cmd in ["test", "audit", "lock"] {
+        assert!(run(cmd).err.contains("E_LOCK_DIGEST_MISMATCH"));
+    }
+}
+
+#[test]
+fn warm_contract_locations_follow_comment_only_edits_on_both_backends() {
+    let t = Temp::new("contract-location");
+    base(&t);
+    t.file("app/src/main.ker", "use lib\nfn main() { println(show(lib::pos(0))) }\n");
+    let run = |mode: &str, target: &str| ker_in(&t, "app", &["run", mode, "--target-dir", target]);
+    for (lines, line, span) in [(0, ":2:3", ":28..47]"), (7, ":9:3", ":105..124]")] {
+        t.file("lib/src/lib.ker", &format!("{}pub fn pos(x: Int) -> Int\n  spec requires x > 0\n{{ x }}\n", "// New doc\n".repeat(lines)));
+        for (mode, location) in [("--eval", line), ("--native-only", span)] {
+            let warm = run(mode, "target");
+            let cold = run(mode, &format!("../fresh-{mode}-{lines}"));
+            assert_eq!((warm.code, cold.code), (3, 3), "{} {}", warm.all(), cold.all());
+            assert_eq!(warm.err, cold.err);
+            assert!(warm.err.contains(location), "{}", warm.err);
+        }
+    }
+}
+
+fn mirror_lib(t: &Temp, version: &str, factor: i32) {
+    let dir = format!("mirror/lib/{version}");
+    t.file(&format!("{dir}/ker.toml"), &mani("lib", &[], &[]).replace("0.1.0", version));
+    t.file(&format!("{dir}/src/lib.ker"), &format!("pub fn twice(x: Int) -> Int = x * {factor}\n"));
+}
+
+const REGISTRY_LIB: &str = "lib = { registry = \"../mirror\", version = \"^0.1.0\" }\n";
+
+#[test]
+fn lock_normal_source_precedes_earlier_dev_alias_in_both_directions() {
+    use ker::pkg::lock::{resolve_locked_workspace, Lockfile, ResolveOptions};
+    let path = "lib = { path = \"../mirror/lib/0.1.0\" }\n";
+    for (normal, dev, source) in [
+        (REGISTRY_LIB, path, "registry+../mirror"),
+        (path, REGISTRY_LIB, "path+../mirror/lib/0.1.0"),
+    ] {
+        let t = Temp::new("lock-alias");
+        base(&t);
+        mirror_lib(&t, "0.1.0", 2);
+        t.file("app/ker.toml", &format!("{}{normal}[dev-dependencies]\na_dev = {{ path = \"../a_dev\" }}\n", mani("app", &[], &[])));
+        t.file("a_dev/ker.toml", &format!("{}{dev}", mani("a_dev", &[], &[])));
+        t.file("a_dev/src/lib.ker", "pub fn one() -> Int = 1\n");
+        let root = t.0.join("app");
+        let lock = ker(&t, &["lock", "app"]);
+        assert_eq!(lock.code, 0, "{}", lock.all());
+        let initial = Lockfile::load(&root).unwrap();
+        let check = ker_in(&t, "app", &["check"]);
+        assert_eq!(check.code, 0, "{source}: {}", check.all());
+        assert_eq!(initial.packages["lib"].source.to_text(), source);
+        assert_eq!(initial.packages["app"].dependencies, ["a_dev", "lib"]);
+        let graph = resolve_locked_workspace(&root, &ResolveOptions { include_dev: true, ..Default::default() }).unwrap();
+        assert_eq!(graph.order, ["lib", "a_dev", "app"]);
+        // Older locks could store the dev source ID. Replacing it requires
+        // explicit review even when both sources happen to share a directory.
+        let mut old = initial.clone();
+        old.packages.get_mut("lib").unwrap().source = ker::pkg::lock::LockSource::parse(
+            if normal == path { "registry+../mirror" } else { "path+../mirror/lib/0.1.0" }
+        ).unwrap();
+        old.write(&root).unwrap();
+        for cmd in ["check", "test", "lock"] {
+            assert!(ker_in(&t, "app", &[cmd]).err.contains("E_LOCK_STALE"));
+        }
+        assert_eq!(Lockfile::load(&root).unwrap(), old);
+        assert_eq!(ker_in(&t, "app", &["lock", "--update"]).code, 0);
+        assert_eq!(Lockfile::load(&root).unwrap(), initial);
+        mirror_lib(&t, "0.1.1", 3);
+        if normal == path {
+            // A new lock must still respect the selected normal path.
+            t.remove("app/ker.lock");
+            assert_eq!(ker_in(&t, "app", &["lock"]).code, 0);
+            assert_eq!(Lockfile::load(&root).unwrap(), initial);
+        }
+        let uri = t.uri("app/src/main.ker");
+        let mut db = KerdDb::new();
+        db.set_file(&uri, MAIN);
+        assert!(agree(&t, &mut db, &uri, "shared dev checkout").is_empty());
+        for cmd in ["lock", "build", "run", "test", "audit", "hash", "graph", "iface"] {
+            let r = ker_in(&t, "app", &[cmd]);
+            assert_eq!(r.code, 0, "{source} {cmd}: {}", r.all());
+            if cmd == "run" {
+                assert_eq!(r.out, "43\n");
+            }
+        }
+        assert_eq!(Lockfile::load(&root).unwrap(), initial);
+        mirror_lib(&t, "0.1.0", 9);
+        for cmd in ["check", "test", "lock"] {
+            assert!(ker_in(&t, "app", &[cmd]).err.contains("E_LOCK_DIGEST_MISMATCH"));
+        }
+        assert_eq!(Lockfile::load(&root).unwrap(), initial);
+    }
+}
+
+#[test]
+fn lock_reconciles_new_and_removed_names_without_upgrading_retained_pins() {
+    use ker::pkg::lock::Lockfile;
+    let t = Temp::new("lock-reconcile");
+    base(&t);
+    let manifest = format!("{}{REGISTRY_LIB}", mani("app", &[], &[]));
+    t.file("app/ker.toml", &manifest);
+    mirror_lib(&t, "0.1.0", 2);
+    let lock = || Lockfile::load(&t.0.join("app")).unwrap();
+    let relock = || {
+        let r = ker_in(&t, "app", &["lock"]);
+        assert_eq!(r.code, 0, "{}", r.all());
+    };
+    relock();
+    let first = lock();
+    mirror_lib(&t, "0.1.1", 3);
+    let uri = t.uri("app/src/main.ker");
+    let mut db = KerdDb::new();
+    db.set_file(&uri, MAIN);
+    assert!(agree(&t, &mut db, &uri, "original pin").is_empty());
+    for v in ["0.1.0", "0.1.2"] {
+        t.file(&format!("mirror/extra/{v}/ker.toml"), &mani("extra", &[], &[]).replace("0.1.0", v));
+        t.file(&format!("mirror/extra/{v}/src/lib.ker"), "pub fn val() -> Int = 4\n");
+    }
+    t.file("helper/ker.toml", &mani("helper", &[], &[]));
+    t.file("helper/src/lib.ker", "pub fn val() -> Int = 5\n");
+    t.file("fixtures/ker.toml", &mani("fixtures", &[("helper", "../helper")], &[]));
+    t.file("fixtures/src/lib.ker", "pub fn val() -> Int = 6\n");
+    let added = format!("{manifest}extra = {{ registry = \"../mirror\", version = \"^0.1.0\" }}\n[dev-dependencies]\nfixtures = {{ path = \"../fixtures\" }}\n");
+    t.file("app/ker.toml", &added);
+    assert_eq!(agree(&t, &mut db, &uri, "addition needs lock"), ["E_LOCK_MISSING_ENTRY"]);
+    assert_eq!(lock(), first);
+    relock();
+    let expanded = lock();
+    assert_eq!(expanded.packages["lib"], first.packages["lib"]);
+    assert_eq!(expanded.packages["extra"].version.to_string(), "0.1.2");
+    assert!(expanded.packages.contains_key("helper"));
+    // Migrate a v1 lock that was generated without root dev dependencies.
+    let app = t.0.join("app");
+    let prod = ker::pkg::lock::resolve_locked_workspace(&app, &Default::default()).unwrap();
+    prod.to_lockfile().write(&app).unwrap();
+    assert_eq!(ker_in(&t, "app", &["check"]).code, 0);
+    assert!(ker_in(&t, "app", &["test"]).err.contains("E_LOCK_MISSING_ENTRY"));
+    relock();
+    assert_eq!(lock(), expanded);
+    assert!(agree(&t, &mut db, &uri, "added").is_empty());
+    assert_eq!(ker_in(&t, "app", &["test"]).code, 0);
+    t.file("app/ker.toml", &manifest);
+    t.remove("mirror/extra/0.1.2/ker.toml");
+    assert_eq!(agree(&t, &mut db, &uri, "removal needs lock"), ["E_LOCK_STALE"]);
+    relock();
+    assert_eq!(lock(), first);
+    assert!(agree(&t, &mut db, &uri, "removed").is_empty());
+    assert_eq!(ker_in(&t, "app", &["run"]).out, "43\n");
+    assert_eq!(ker_in(&t, "app", &["lock", "--update"]).code, 0);
+    assert_eq!(lock().packages["lib"].version.to_string(), "0.1.1");
+    assert!(agree(&t, &mut db, &uri, "updated").is_empty());
+    assert_eq!(ker_in(&t, "app", &["run"]).out, "64\n");
+}
+
+#[test]
+fn lock_rejects_extra_positionals_without_writing() {
+    let t = Temp::new("lock-arity");
+    base(&t);
+    for args in [&["lock", "app", "lib"][..], &["lock", "--update", "app", "--", "lib"]] {
+        let r = ker(&t, args);
+        assert_eq!(r.code, 2, "{}", r.all());
+        assert!(r.err.contains("unexpected argument"));
+        assert!(!t.0.join("app/ker.lock").exists());
+    }
+}
+
+#[test]
+fn lock_graph_edits_never_replace_a_bad_retained_pin() {
+    let t = Temp::new("lock-retained");
+    base(&t);
+    let manifest = format!("{}{REGISTRY_LIB}", mani("app", &[], &[]));
+    t.file("app/ker.toml", &manifest);
+    mirror_lib(&t, "0.1.0", 2);
+    assert_eq!(ker_in(&t, "app", &["lock"]).code, 0);
+    mirror_lib(&t, "0.1.1", 3);
+    t.file("newlib/ker.toml", &mani("newlib", &[], &[]));
+    t.file("newlib/src/lib.ker", "pub fn val() -> Int = 1\n");
+    let edited = format!("{manifest}newlib = {{ path = \"../newlib\" }}\n");
+    let read = || std::fs::read_to_string(t.0.join("app/ker.lock")).unwrap();
+    let initial = read();
+    let reject = |code: &str| {
+        let before = read();
+        let r = ker_in(&t, "app", &["lock"]);
+        assert!(r.code != 0 && r.err.contains(code), "{}", r.all());
+        assert_eq!(read(), before);
+    };
+    t.file("app/ker.toml", &edited.replace("^0.1.0", "=0.1.1"));
+    reject("E_LOCK_STALE");
+    t.file("app/ker.toml", &edited.replace(REGISTRY_LIB, "lib = { path = \"../mirror/lib/0.1.0\" }\n"));
+    reject("E_LOCK_STALE");
+    t.file("app/ker.toml", &edited);
+    t.remove("mirror/lib/0.1.0/ker.toml");
+    reject("E_DEP_NOT_FOUND");
+    mirror_lib(&t, "0.1.0", 9);
+    reject("E_LOCK_DIGEST_MISMATCH");
+    mirror_lib(&t, "0.1.0", 2);
+    // A referenced package table missing from an existing lock is corruption.
+    t.file("app/ker.lock", initial.split_once("[package.lib]").unwrap().0);
+    reject("E_LOCK_SYNTAX");
+    t.file("app/ker.lock", &initial);
+    assert_eq!(ker_in(&t, "app", &["lock"]).code, 0);
+    assert_eq!(ker_in(&t, "app", &["run"]).out, "43\n");
+}

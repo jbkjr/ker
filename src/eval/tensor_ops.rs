@@ -323,6 +323,10 @@ impl<'p, 'h> Machine<'p, 'h> {
                 .map_err(|e| self.tensor_err(e))?;
                 self.t(st.mul(&t))?
             }
+            RowMaxDetached => {
+                let x = self.tval(&v[0])?;
+                self.t(x.row_max_detached())?
+            }
             Softmax => {
                 let t = self.tval(&v[0])?;
                 let ax = self.usize1(&v[1])?;

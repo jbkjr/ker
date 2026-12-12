@@ -296,6 +296,13 @@ fn rejects_static_shape_and_bounds_errors() {
              fn main() ! Console {{ println(show(f(tensor::zeros()))) }}"
         );
         let checked = ker::driver::check_str("shape.ker", &source);
+        if call.starts_with("tensor::slice") {
+            assert!(
+                checked.diagnostics.iter().any(|d| d.code == "E_TYPE_MISMATCH" && d.message.contains("tensor::slice")),
+                "{call}: {}", checked.render()
+            );
+            continue;
+        }
         assert!(checked.ok(), "{call}: {}", checked.render());
         let diagnostics = ker::lower::lower_program(&checked)
             .err()

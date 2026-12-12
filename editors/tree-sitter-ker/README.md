@@ -22,7 +22,8 @@ Tokens follow `src/lexer.rs`:
 - strings with `{expr}` interpolation and `{{` / `}}` escapes; raw strings
   `r"…"`, `r#"…"#` and `r##"…"##`;
 - `?name` holes, distinct from the postfix `?` operator;
-- `@attr`, `///` doc comments (not `////`), integers and floats with `_`.
+- matrix multiplication (`a @ b` and `a@b`) and annotations (`@kernel`, `@tag(1)`)
+- `///` doc comments (not `////`), integers and floats with `_`.
 
 ## Known approximations
 
@@ -35,5 +36,6 @@ Tokens follow `src/lexer.rs`:
 
 ```sh
 npx tree-sitter-cli generate                # src/parser.c, for Zed
+npx tree-sitter-cli test                    # parser corpus
 node --test test/grammar_check.mjs          # static checks, no CLI needed
 ```

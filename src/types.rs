@@ -1236,7 +1236,7 @@ impl<'a> TyPrinter<'a> {
             }
             Ty::Tuple(items) => {
                 let a: Vec<String> = items.iter().map(|x| self.ty_z(x)).collect();
-                format!("({})", a.join(", "))
+                format!("({}{}", a.join(", "), crate::fmt::tuple_end(a.len()))
             }
             Ty::Fn(p, r, e) => {
                 let a: Vec<String> = p.iter().map(|x| self.ty_z(x)).collect();

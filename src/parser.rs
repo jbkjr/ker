@@ -1692,9 +1692,11 @@ impl<'a> Parser<'a> {
             Tok::LParen => {
                 self.bump();
                 let mut items = Vec::new();
+                let mut trailing = false;
                 while !self.at(&Tok::RParen) {
                     items.push(self.ty()?);
-                    if !self.eat(&Tok::Comma) {
+                    trailing = self.eat(&Tok::Comma);
+                    if !trailing {
                         break;
                     }
                 }
@@ -1704,7 +1706,9 @@ impl<'a> Parser<'a> {
                     let row = if self.eat(&Tok::Bang) { Some(self.row()?) } else { None };
                     return Ok(TypeExpr::Fn { params: items, ret: Box::new(ret), row, span: Span::new(start, self.prev_end()), is_total: false });
                 }
-                if items.len() == 1 {
+                // Before an arrow these were parameters, so (T,) -> U
+                // stays unary. A singleton tuple parameter is ((T,)) -> U.
+                if items.len() == 1 && !trailing {
                     Ok(items.pop().unwrap())
                 } else {
                     Ok(TypeExpr::Tuple(items, Span::new(start, self.prev_end())))
@@ -2032,6 +2036,7 @@ impl<'a> Parser<'a> {
     fn binary(&mut self, min_prec: u8) -> PResult<Expr> {
         let mut lhs = self.unary()?;
         let mut chain = 0;
+        let mut comparisons = 0;
         loop {
             // A1: in a block, a line starting with anything but a
             // continuation operator (`|>`, `and`, `or`, `++`) starts a new
@@ -2039,10 +2044,28 @@ impl<'a> Parser<'a> {
             if self.stmt_break() && !matches!(self.peek(), Tok::PipeGt | Tok::Kw(Kw::And | Kw::Or) | Tok::PlusPlus) {
                 break;
             }
+            if self.at(&Tok::LArrow) && matches!(self.peek_at(1), Tok::Int(_) | Tok::BigInt(_) | Tok::Float(_)) {
+                self.diags.push(
+                    Diagnostic::error("E_PARSE", self.source, self.span(), "Ker reads `<-` as the binding arrow in `with x <- f()`.")
+                        .with_hint("To compare against a negative number, separate `<` and `-` with a space, as in `n < -1`."),
+                );
+                return Err(());
+            }
             let Some(op) = self.peek_binop() else { break };
             let prec = op.precedence();
             if prec < min_prec {
                 break;
+            }
+            // Parentheses start their own binary parse. Only flag an
+            // ungrouped chain, including the well-typed Bool case.
+            if prec == BinOp::Eq.precedence() {
+                comparisons += 1;
+                if comparisons == 2 {
+                    self.diags.push(
+                        Diagnostic::warning("W_CHAINED_COMPARISON", self.source, self.span(), "Comparisons associate to the left. This compares the first Bool result again.")
+                            .with_hint("Use `a < b and b < c` for two comparisons, or parenthesize the first result explicitly. Bind a computed middle value once."),
+                    );
+                }
             }
             // Each link nests the left operand one level deeper.
             chain += 1;

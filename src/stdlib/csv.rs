@@ -1,7 +1,8 @@
-//! `std::csv`: RFC 4180 CSV, streamed in bounded memory.
+//! `std::csv`: RFC 4180 CSV, streamed one record at a time.
 //!
-//! [`Reader`] pulls one record at a time from any `io::Read`, holding at
-//! most one record (capped by [`CsvOptions::max_record_bytes`]) in memory.
+//! [`Reader`] buffers input and builds one record at a time. Field storage
+//! also grows with the number of fields, including empty fields. A fold's
+//! accumulator or a caller collecting records may retain additional data.
 //! Quoted fields may contain the delimiter, `""` escapes and line breaks;
 //! records end at `\n`, `\r\n` or a lone `\r`. Malformed input (a stray quote
 //! inside an unquoted field, text after a closing quote, an unterminated
@@ -14,9 +15,9 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Read};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CsvOptions {
-    pub delimiter: u8,
-    /// Longest record accepted, in bytes (a guard against unbounded input).
+pub struct CsvOptions<D = u8> {
+    pub delimiter: D,
+    /// Field byte budget. Separators and field allocation overhead are excluded.
     pub max_record_bytes: usize,
     /// Require every record to have as many fields as the first.
     pub strict_width: bool,
@@ -30,7 +31,7 @@ impl Default for CsvOptions {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CsvError {
-    /// `E_CSV_QUOTE`, `E_CSV_EOF_IN_QUOTE`, `E_CSV_TOO_LONG`, `E_CSV_WIDTH`, `E_CSV_UTF8`, `E_IO`.
+    /// `E_CSV_DELIMITER`, `E_CSV_QUOTE`, `E_CSV_EOF_IN_QUOTE`, `E_CSV_TOO_LONG`, `E_CSV_WIDTH`, `E_CSV_UTF8`, `E_IO`.
     pub code: &'static str,
     /// 1-based physical line where the problem was found.
     pub line: usize,
@@ -47,18 +48,49 @@ impl fmt::Display for CsvError {
 
 impl std::error::Error for CsvError {}
 
+fn bad_delimiter() -> CsvError {
+    CsvError { code: "E_CSV_DELIMITER", line: 1, record: 1, message: "expected one Unicode scalar other than double quote, CR or LF".into() }
+}
+
+/// Keep ASCII byte callers and accept Unicode delimiters as UTF-8 text.
+pub trait Delimiter: Copy {
+    fn scalar(self) -> Result<char, CsvError>;
+}
+
+impl Delimiter for &str {
+    fn scalar(self) -> Result<char, CsvError> {
+        let mut chars = self.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) if !matches!(c, '"' | '\r' | '\n') => Ok(c),
+            _ => Err(bad_delimiter()),
+        }
+    }
+}
+
+impl Delimiter for u8 {
+    fn scalar(self) -> Result<char, CsvError> {
+        std::str::from_utf8(&[self]).map_err(|_| bad_delimiter())?.scalar()
+    }
+}
+
+impl CsvOptions {
+    pub fn with_delimiter(self, delimiter: &str) -> CsvOptions<&str> {
+        CsvOptions { delimiter, max_record_bytes: self.max_record_bytes, strict_width: self.strict_width }
+    }
+}
+
 /// A streaming RFC 4180 reader.
-pub struct Reader<R: Read> {
+pub struct Reader<R: Read, D = u8> {
     input: BufReader<R>,
-    opts: CsvOptions,
+    opts: CsvOptions<D>,
     line: usize,
     record: usize,
     width: Option<usize>,
     done: bool,
 }
 
-impl<R: Read> Reader<R> {
-    pub fn new(input: R, opts: CsvOptions) -> Reader<R> {
+impl<R: Read, D: Delimiter> Reader<R, D> {
+    pub fn new(input: R, opts: CsvOptions<D>) -> Reader<R, D> {
         Reader { input: BufReader::new(input), opts, line: 1, record: 0, width: None, done: false }
     }
 
@@ -78,10 +110,21 @@ impl<R: Read> Reader<R> {
         Ok(buf.first().copied())
     }
 
-    fn finish_field(&self, field: Vec<u8>, out: &mut Vec<String>) -> Result<(), CsvError> {
-        let s = String::from_utf8(field).map_err(|_| self.err("E_CSV_UTF8", "field is not valid UTF-8"))?;
-        out.push(s);
-        Ok(())
+    // A scalar may straddle several refills, even in the delimiter itself.
+    fn next_scalar(&mut self) -> Result<Option<char>, CsvError> {
+        let Some(first) = self.next_byte()? else { return Ok(None) };
+        let n = match first {
+            0..=127 => return Ok(Some(first as char)),
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => return Err(self.err("E_CSV_UTF8", "field is not valid UTF-8")),
+        };
+        let mut bytes = [first; 4];
+        for byte in &mut bytes[1..n] {
+            *byte = self.next_byte()?.ok_or_else(|| self.err("E_CSV_UTF8", "truncated UTF-8 scalar"))?;
+        }
+        std::str::from_utf8(&bytes[..n]).map(|s| s.chars().next()).map_err(|_| self.err("E_CSV_UTF8", "field is not valid UTF-8"))
     }
 
     /// The next record, `None` at end of input.
@@ -89,108 +132,63 @@ impl<R: Read> Reader<R> {
         if self.done {
             return Ok(None);
         }
-        let Some(first) = self.peek_byte()? else {
+        let d = self.opts.delimiter.scalar()?;
+        if self.peek_byte()?.is_none() {
             self.done = true;
             return Ok(None);
-        };
-        let _ = first;
+        }
         self.record += 1;
         let start_line = self.line;
         let mut fields = Vec::new();
-        let mut field: Vec<u8> = Vec::new();
         let mut size = 0usize;
-        let d = self.opts.delimiter;
         loop {
-            // Start of a field.
-            if self.peek_byte()? == Some(b'"') {
+            let mut field = String::new();
+            let quoted = self.peek_byte()? == Some(b'"');
+            if quoted {
                 self.next_byte()?;
-                loop {
-                    let Some(b) = self.next_byte()? else {
+            }
+            let separator = loop {
+                let Some(c) = self.next_scalar()? else {
+                    if quoted {
                         return Err(CsvError { code: "E_CSV_EOF_IN_QUOTE", line: start_line, record: self.record, message: "quoted field is not closed before end of input".into() });
-                    };
-                    size += 1;
-                    if size > self.opts.max_record_bytes {
-                        return Err(self.err("E_CSV_TOO_LONG", format!("record exceeds {} bytes", self.opts.max_record_bytes)));
                     }
-                    if b == b'"' {
-                        if self.peek_byte()? == Some(b'"') {
-                            self.next_byte()?;
-                            field.push(b'"');
-                            continue;
-                        }
-                        break;
-                    }
-                    if b == b'\n' || (b == b'\r' && self.peek_byte()? != Some(b'\n')) {
-                        self.line += 1;
-                    }
-                    field.push(b);
+                    break None;
+                };
+                if !quoted && (c == d || c == '\n' || c == '\r') {
+                    break Some(c);
                 }
-                // After a closing quote: delimiter, line end or input end.
-                match self.next_byte()? {
-                    Some(b) if b == d => {
-                        self.finish_field(std::mem::take(&mut field), &mut fields)?;
-                        continue;
-                    }
-                    Some(b'\n') => break,
-                    Some(b'\r') => {
-                        if self.peek_byte()? == Some(b'\n') {
-                            self.next_byte()?;
-                        }
-                        break;
-                    }
-                    None => break,
-                    Some(other) => return Err(self.err("E_CSV_QUOTE", format!("unexpected `{}` after a closing quote", other as char))),
+                if !quoted && c == '"' {
+                    return Err(self.err("E_CSV_QUOTE", "a quote inside an unquoted field (quote the whole field and double the quote)"));
                 }
-            }
-            // Unquoted field.
-            loop {
-                match self.next_byte()? {
-                    None => {
-                        self.done = true;
-                        break;
-                    }
-                    Some(b) if b == d => {
-                        self.finish_field(std::mem::take(&mut field), &mut fields)?;
-                        break;
-                    }
-                    Some(b'\n') => {
-                        self.finish_field(std::mem::take(&mut field), &mut fields)?;
-                        self.line += 1;
-                        return self.end_record(fields);
-                    }
-                    Some(b'\r') => {
-                        if self.peek_byte()? == Some(b'\n') {
-                            self.next_byte()?;
-                        }
-                        self.finish_field(std::mem::take(&mut field), &mut fields)?;
-                        self.line += 1;
-                        return self.end_record(fields);
-                    }
-                    Some(b'"') => return Err(self.err("E_CSV_QUOTE", "a quote inside an unquoted field (quote the whole field and double the quote)")),
-                    Some(b) => {
-                        size += 1;
-                        if size > self.opts.max_record_bytes {
-                            return Err(self.err("E_CSV_TOO_LONG", format!("record exceeds {} bytes", self.opts.max_record_bytes)));
-                        }
-                        field.push(b);
-                    }
+                size += c.len_utf8();
+                if size > self.opts.max_record_bytes {
+                    return Err(self.err("E_CSV_TOO_LONG", format!("record exceeds {} bytes", self.opts.max_record_bytes)));
                 }
+                if c == '"' {
+                    if self.peek_byte()? != Some(b'"') {
+                        break self.next_scalar()?;
+                    }
+                    self.next_byte()?;
+                }
+                if c == '\n' || (c == '\r' && self.peek_byte()? != Some(b'\n')) {
+                    self.line += 1;
+                }
+                field.push(c);
+            };
+            fields.push(field);
+            match separator {
+                Some(c) if c == d => continue,
+                Some('\r' | '\n') => {
+                    if separator == Some('\r') && self.peek_byte()? == Some(b'\n') {
+                        self.next_byte()?;
+                    }
+                    self.line += 1;
+                }
+                None => self.done = true,
+                Some(other) => return Err(self.err("E_CSV_QUOTE", format!("unexpected `{other}` after a closing quote"))),
             }
-            if self.done {
-                self.finish_field(std::mem::take(&mut field), &mut fields)?;
-                return self.end_record(fields);
-            }
-            // A delimiter ended the field: the next one starts (it may be quoted).
-            if self.peek_byte()?.is_none() {
-                // `a,` at end of input: a final empty field.
-                fields.push(String::new());
-                self.done = true;
-                return self.end_record(fields);
-            }
+            return self.end_record(fields);
         }
-        self.line += 1;
-        self.finish_field(field, &mut fields)?;
-        self.end_record(fields)
     }
 
     fn end_record(&mut self, fields: Vec<String>) -> Result<Option<Vec<String>>, CsvError> {
@@ -207,7 +205,7 @@ impl<R: Read> Reader<R> {
     }
 }
 
-impl<R: Read> Iterator for Reader<R> {
+impl<R: Read, D: Delimiter> Iterator for Reader<R, D> {
     type Item = Result<Vec<String>, CsvError>;
     fn next(&mut self) -> Option<Self::Item> {
         match self.read_record() {
@@ -222,7 +220,7 @@ impl<R: Read> Iterator for Reader<R> {
 }
 
 /// Parse a whole document.
-pub fn parse(text: &str, opts: &CsvOptions) -> Result<Vec<Vec<String>>, CsvError> {
+pub fn parse(text: &str, opts: &CsvOptions<impl Delimiter>) -> Result<Vec<Vec<String>>, CsvError> {
     Reader::new(text.as_bytes(), opts.clone()).collect()
 }
 
@@ -233,8 +231,8 @@ pub enum Flow<S> {
     Stop(S),
 }
 
-/// Fold over records in bounded memory; `f` may stop early.
-pub fn fold_records<R: Read, S>(input: R, opts: &CsvOptions, init: S, mut f: impl FnMut(S, usize, Vec<String>) -> Flow<S>) -> Result<S, CsvError> {
+/// Fold over records one at a time; `f` may stop early.
+pub fn fold_records<R: Read, S>(input: R, opts: &CsvOptions<impl Delimiter>, init: S, mut f: impl FnMut(S, usize, Vec<String>) -> Flow<S>) -> Result<S, CsvError> {
     let mut r = Reader::new(input, opts.clone());
     let mut acc = init;
     while let Some(rec) = r.read_record()? {
@@ -248,35 +246,48 @@ pub fn fold_records<R: Read, S>(input: R, opts: &CsvOptions, init: S, mut f: imp
 
 /// RFC 4180 field quoting: quote when the field holds the delimiter, a
 /// quote, a line break or leading/trailing space; double inner quotes.
-pub fn quote_field(field: &str, delimiter: u8) -> String {
-    let needs = field.bytes().any(|b| b == delimiter || b == b'"' || b == b'\n' || b == b'\r') || field.starts_with(' ') || field.ends_with(' ');
-    if needs {
+fn quote_valid(field: &str, delimiter: char) -> String {
+    if field.contains([delimiter, '"', '\n', '\r']) || field.starts_with(' ') || field.ends_with(' ') {
         format!("\"{}\"", field.replace('"', "\"\""))
     } else {
         field.to_string()
     }
 }
 
-/// One record, CRLF-terminated (RFC 4180 §2).
-pub fn format_record<S: AsRef<str>>(fields: &[S], delimiter: u8) -> String {
-    let mut out = fields.iter().map(|f| quote_field(f.as_ref(), delimiter)).collect::<Vec<_>>().join(&(delimiter as char).to_string());
+pub fn try_quote_field(field: &str, delimiter: impl Delimiter) -> Result<String, CsvError> {
+    Ok(quote_valid(field, delimiter.scalar()?))
+}
+
+pub fn quote_field(field: &str, delimiter: impl Delimiter) -> String {
+    try_quote_field(field, delimiter).unwrap_or_else(|e| panic!("{e}"))
+}
+
+pub fn try_format_record<S: AsRef<str>>(fields: &[S], delimiter: impl Delimiter) -> Result<String, CsvError> {
+    let d = delimiter.scalar()?;
+    let mut out = fields.iter().map(|f| quote_valid(f.as_ref(), d)).collect::<Vec<_>>().join(&d.to_string());
     out.push_str("\r\n");
-    out
+    Ok(out)
+}
+
+/// One CRLF-terminated record. Use try_format_record for untrusted delimiters.
+pub fn format_record<S: AsRef<str>>(fields: &[S], delimiter: impl Delimiter) -> String {
+    try_format_record(fields, delimiter).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// A writer that emits one CRLF-terminated record per call.
-pub struct Writer<W: io::Write> {
+pub struct Writer<W: io::Write, D = u8> {
     out: W,
-    delimiter: u8,
+    delimiter: D,
 }
 
-impl<W: io::Write> Writer<W> {
-    pub fn new(out: W, delimiter: u8) -> Writer<W> {
+impl<W: io::Write, D: Delimiter> Writer<W, D> {
+    pub fn new(out: W, delimiter: D) -> Writer<W, D> {
         Writer { out, delimiter }
     }
 
     pub fn write_record<S: AsRef<str>>(&mut self, fields: &[S]) -> io::Result<()> {
-        self.out.write_all(format_record(fields, self.delimiter).as_bytes())
+        let text = try_format_record(fields, self.delimiter).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        self.out.write_all(text.as_bytes())
     }
 
     pub fn into_inner(self) -> W {
@@ -391,6 +402,48 @@ mod tests {
         assert_eq!(p("é,ü\n"), rows(&[&["é", "ü"]]));
         let tab = CsvOptions { delimiter: b'\t', ..CsvOptions::default() };
         assert_eq!(parse("a\tb,c\n", &tab).unwrap(), rows(&[&["a", "b,c"]]));
+    }
+
+    #[test]
+    fn reject_invalid_delimiters_before_io() {
+        for d in ["", "||", "\"", "\r", "\n", "\r\n", "e\u{301}", "🙂🙂"] {
+            let opts = CsvOptions::default().with_delimiter(d);
+            assert_eq!(parse("", &opts).unwrap_err(), bad_delimiter());
+            assert_eq!(parse("a\n", &opts).unwrap_err(), bad_delimiter());
+            assert_eq!(try_quote_field("a", d).unwrap_err(), bad_delimiter());
+            assert_eq!(try_format_record::<&str>(&[], d).unwrap_err(), bad_delimiter());
+            let mut w = Writer::new(Vec::new(), d);
+            assert_eq!(w.write_record(&["a", "b"]).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert!(w.into_inner().is_empty());
+        }
+        for delimiter in [b'"', b'\r', b'\n', 0xff] {
+            let opts = CsvOptions { delimiter, ..CsvOptions::default() };
+            assert_eq!(parse("a", &opts).unwrap_err(), bad_delimiter());
+            assert_eq!(try_format_record(&["a"], delimiter).unwrap_err(), bad_delimiter());
+        }
+    }
+
+    #[test]
+    fn unicode_separator_across_single_byte_reads() {
+        struct OneByte<'a>(&'a [u8]);
+        impl Read for OneByte<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = buf.len().min(1);
+                self.0.read(&mut buf[..n])
+            }
+        }
+        let rec = ["猫", "a🙂b", "x\"y", ""];
+        let text = format_record(&rec, "🙂");
+        assert_eq!(text, "猫🙂\"a🙂b\"🙂\"x\"\"y\"🙂\r\n");
+        assert_eq!(quote_field("a🙂b", "🙂"), "\"a🙂b\"");
+        let opts = CsvOptions::default().with_delimiter("🙂");
+        let input = OneByte(text.as_bytes());
+        let records = Reader::new(input, opts.clone()).collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(records, rows(&[&rec]));
+        assert_eq!(parse(&text, &opts).unwrap(), records);
+        assert_eq!(parse("😄🙂\"x\"🙂", &opts).unwrap(), rows(&[&["😄", "x", ""]]));
+        assert_eq!(parse_bytes(b"\xf0\x9f\x99").unwrap_err().code, "E_CSV_UTF8");
+        assert_eq!(parse_bytes(b"\xed\xa0\x80").unwrap_err().code, "E_CSV_UTF8");
     }
 
     #[test]

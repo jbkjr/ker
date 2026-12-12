@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 
 use super::caps::{capabilities_for_label, Capability, CapsFile, TrustFile, CAPS_FILE, TRUST_FILE};
 use super::hash::{hash_package, hash_package_with_numerical, native_digest, HashEngine, HashReport, NativeDigest, PackageScope, ParamMode};
-use super::lock::{resolve_workspace, DepGraph, Lockfile, ResolveOptions, ResolvedPackage, LOCK_FILE};
+use super::lock::{resolve_locked_workspace, DepGraph, Lockfile, ResolveOptions, ResolvedPackage, LOCK_FILE};
 use super::scope::ScopePolicy;
 use super::{digest_of, guard_no_symlinks, write_atomic, HashBuf, PkgError, PkgResult, EDITION};
 use crate::ast::{Block, Expr, ExprKind, FnDecl, InterpPart, ItemKind, Param, PlaceSeg, Stmt};
@@ -503,6 +503,13 @@ impl Kiface {
     /// [`Kiface::encode`], failing with `E_KIFACE_TOO_LARGE` when a length
     /// does not fit the format's `u32` (never a truncated length).
     pub fn try_encode(&self) -> PkgResult<Vec<u8>> {
+        self.encode_parts(true)
+    }
+
+    /// Frontend reuse includes all interface metadata and module names.
+    /// Source text and its digest are location-sensitive, unlike the
+    /// semantic hashes. Only the full encoding is written to disk.
+    fn encode_parts(&self, with_source: bool) -> PkgResult<Vec<u8>> {
         let mut w = W { out: Vec::new(), overflow: false };
         w.out.extend_from_slice(KIFACE_MAGIC);
         w.u32(KIFACE_FORMAT_VERSION);
@@ -579,8 +586,10 @@ impl Kiface {
         w.len(self.templates.len());
         for t in &self.templates {
             w.str(&t.module);
-            w.str(&t.source);
-            w.str(&t.digest);
+            if with_source {
+                w.str(&t.source);
+                w.str(&t.digest);
+            }
         }
         w.strs(&self.capabilities);
         w.bool(self.native.is_some());
@@ -1486,7 +1495,7 @@ pub fn extract_kiface_from_source(pkg_id: &str, mod_id: &str, src: &str) -> PkgR
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildOutcome {
-    /// Inputs byte-identical to the last build: no frontend run.
+    /// Same package bytes and semantic dependency interfaces: no frontend run.
     Fresh,
     /// Inputs changed but the Tier 3 package hash did not: no recompile.
     Warm,
@@ -1928,18 +1937,18 @@ impl BuildCoordinator {
         Kiface::decode(&kbytes).ok()
     }
 
-    fn input_fingerprint(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>) -> String {
-        let mut h = HashBuf::new("ker.build.input/v1");
+    fn input_fingerprint(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>) -> PkgResult<String> {
+        let mut h = HashBuf::new("ker.build.input/v2");
         h.str(super::compiler_build_id()).str(&pkg.name).str(&pkg.digest).str(&pkg.manifest.edition);
         h.u64(deps.len() as u64);
         for (name, k) in deps {
-            h.str(name).str(&digest_of(&k.encode()));
+            h.str(name).str(&digest_of(&k.encode_parts(false)?));
         }
         if let Some(native) = &pkg.native_digest {
             h.str("native").str(native);
         }
         h.str("numerical").str(&super::hash::numerical_pin(pkg.manifest.numerical));
-        h.digest()
+        Ok(h.digest())
     }
 
     /// Compile `name` from `graph` if stale. `deps` must hold the `.kiface`
@@ -1947,7 +1956,7 @@ impl BuildCoordinator {
     pub fn compile_package_if_stale(&mut self, graph: &DepGraph, name: &str, deps: &BTreeMap<String, Kiface>) -> PkgResult<PackageBuild> {
         let pkg = graph.packages.get(name).ok_or_else(|| PkgError::new("E_DEP_NOT_FOUND", format!("`{}` is not in the dependency graph", name)))?;
         let dir = pkg.dir.display().to_string();
-        let fp = Self::input_fingerprint(pkg, deps);
+        let fp = Self::input_fingerprint(pkg, deps)?;
         // Fable rc2 High: nothing is read from or written to a build
         // directory reached through a symlink.
         self.guard_pkg_dir(name)?;
@@ -1973,36 +1982,30 @@ impl BuildCoordinator {
         let (c, scope) = checked?;
         let report = hash_package_with_numerical(&c, &scope, pkg.manifest.numerical);
         let cacheable = super::lock::tree_digest(&tree) == pkg.digest && super::lock::compute_tree_digest(&pkg.dir).is_ok_and(|d| d == pkg.digest);
-        // The package's C inputs (v0.6 `[native]`), hashed from disk: a C
-        // edit leaves the Ker semantic hash alone but must reach the
-        // `.kiface` (digests, `NativeFFI`) and every native build.
-        let (caps_now, native_now) = native_parts(pkg, package_capabilities(&c, &scope))?;
-        let devices_now = crate::device_checks::package_device_names(&c.resolved, &scope.modules);
-        let trusted_now = package_trusted(pkg)?;
+        // Always extract current source templates, even when no semantic
+        // work needs to be redone. Clients parse these to recover spans.
+        let mut kiface = extract_with_report(&c, &scope, &pkg.manifest.edition, &report);
+        kiface.attach_native(pkg)?;
+        kiface.numerical = pkg.manifest.numerical.as_str().to_string();
+        kiface.trusted = package_trusted(pkg)?;
+        let kbytes = kiface.try_encode()?;
         if let (Some(st), Some(k)) = (&prev, &intact) {
-            // A1 / Astra rc2 B1: the semantic hash covers every exported
-            // shape (parameter names, defaults, laws, trait-method and
-            // operation parameter names and defaults, `pub use`
-            // re-exports, the `test`/`itest` bit); the capability set is
-            // checked too, since `ker.caps` enforcement reads it from the
-            // `.kiface`. A `.kiface` another compiler build wrote is never
-            // reused (Astra rc2 M9): its build id would outlive the switch.
-            if st.semantic_dep_hash == report.semantic_dep_hash && k.capabilities == caps_now && k.devices == devices_now && k.native == native_now && k.numerical == pkg.manifest.numerical.as_str() && k.compiler_build_id == super::compiler_build_id() && k.trusted == trusted_now {
+            // Compare the entire semantic interface, including capabilities,
+            // trust, devices, native inputs and compiler build identity.
+            if st.semantic_dep_hash == report.semantic_dep_hash && k.encode_parts(false)? == kiface.encode_parts(false)? {
                 if cacheable {
-                    let new_state = BuildState { input_fingerprint: fp.clone(), ..st.clone() };
+                    let kiface_digest = digest_of(&kbytes);
+                    if kiface_digest != st.kiface_digest {
+                        write_atomic(&kiface_path, &kbytes)?;
+                    }
+                    let new_state = BuildState { input_fingerprint: fp.clone(), kiface_digest, ..st.clone() };
                     write_atomic(&self.state_path(name), new_state.to_text().as_bytes())?;
                 }
                 self.stats.entry(name.to_string()).or_default().warm += 1;
-                return Ok(PackageBuild { name: name.to_string(), outcome: BuildOutcome::Warm, kiface: k.clone(), kiface_path, artifact_path, hashes: Some(report), input_fingerprint: fp });
+                return Ok(PackageBuild { name: name.to_string(), outcome: BuildOutcome::Warm, kiface, kiface_path, artifact_path, hashes: Some(report), input_fingerprint: fp });
             }
         }
         let artifact = artifact_text(&c, &scope, &report)?;
-        let mut kiface = extract_with_report(&c, &scope, &pkg.manifest.edition, &report);
-        kiface.native = native_now;
-        kiface.capabilities = caps_now;
-        kiface.numerical = pkg.manifest.numerical.as_str().to_string();
-        kiface.trusted = trusted_now;
-        let kbytes = kiface.encode();
         if cacheable {
             write_atomic(&artifact_path, artifact.as_bytes())?;
             write_atomic(&kiface_path, &kbytes)?;
@@ -2055,7 +2058,7 @@ impl BuildCoordinator {
                 || root.manifest.dev_dependencies.contains_key(dep)
                 || *dep == graph.root
                 || with_dev
-                    .get_or_insert_with(|| resolve_workspace(&root.dir, &ResolveOptions { include_dev: true, ..opts.clone() }).map(|g| g.packages.into_keys().collect()).unwrap_or_default())
+                    .get_or_insert_with(|| resolve_locked_workspace(&root.dir, &ResolveOptions { include_dev: true, ..opts.clone() }).map(|g| g.packages.into_keys().collect()).unwrap_or_default())
                     .contains(dep);
             if !known {
                 return Err(PkgError::new("E_CAPS_UNKNOWN_DEP", format!("ker.caps grants `{}`, which is not a dependency of `{}`", dep, graph.root)));
@@ -2124,11 +2127,7 @@ impl BuildCoordinator {
     /// [`Self::build_workspace`]; without `include_root` only the root's
     /// dependencies are built (the root is checked separately).
     fn build_workspace_with(&mut self, root_dir: &Path, include_root: bool) -> PkgResult<WorkspaceBuild> {
-        let graph = resolve_workspace(root_dir, &self.resolve)?;
-        let root = &graph.packages[&graph.root];
-        if super::input_is_file(&root.dir.join(LOCK_FILE)) {
-            graph.verify_against_lock(&Lockfile::load(&root.dir)?)?;
-        }
+        let graph = resolve_locked_workspace(root_dir, &self.resolve)?;
         let mut built: BTreeMap<String, Kiface> = BTreeMap::new();
         let mut builds = Vec::new();
         for name in &graph.order {
@@ -2413,7 +2412,7 @@ impl NativeAudit {
 /// package whose native inputs fail to resolve (an escaping path, a
 /// symlink, a missing file) is an error, as in a build.
 pub fn native_audit(root_dir: &Path, opts: &ResolveOptions) -> PkgResult<Vec<NativeAudit>> {
-    let graph = resolve_workspace(root_dir, opts)?;
+    let graph = resolve_locked_workspace(root_dir, opts)?;
     let root = &graph.packages[&graph.root];
     let caps_path = root.dir.join(CAPS_FILE);
     let caps = if super::input_is_file(&caps_path) { CapsFile::load(&root.dir)? } else { CapsFile::default() };
@@ -2508,7 +2507,15 @@ impl BuildCoordinator {
         // or replaced output is rebuilt, never linked. Both files are named
         // by the object's digest, and the manifest is parsed from the bytes
         // that were verified.
-        let inputs = format!("{}\n{}\n{}\n", OBJECT_STAMP_HEADER, fp, policy.digest());
+        // Native objects may embed locations from specialized dependencies.
+        // Include exact template digests even on a frontend cache hit.
+        let mut locations = HashBuf::new("ker.object.locations/v1");
+        for dep in deps.values() {
+            for template in &dep.templates {
+                locations.str(&template.module).str(&template.digest);
+            }
+        }
+        let inputs = format!("{}\n{}:{}\n{}\n", OBJECT_STAMP_HEADER, fp, locations.digest(), policy.digest());
         if let Ok(stamp) = std::fs::read_to_string(&stamp_path) {
             if let Some(rest) = stamp.strip_prefix(inputs.as_str()) {
                 let mut lines = rest.lines();
@@ -2610,18 +2617,7 @@ impl BuildCoordinator {
         if !c.ok() {
             return Err(check_failed(&c, &format!("package `{}`", root.name)));
         }
-        // `[native]` C sources of every package (the root's too), after the
-        // capability check in `build_workspace` granted `NativeFFI`; v1.2
-        // Wave 3: first each package's externs against its headers.
-        let mut native_c = Vec::new();
-        for name in wb.graph.order.clone() {
-            let (externs, types) = if name == root_name { foreign_parts(&c, &scope) } else { built.get(&name).map(|k| (k.externs.clone(), k.foreign_types.clone())).unwrap_or_default() };
-            let protos = extern_prototypes(&externs, &types);
-            let pkg = wb.graph.packages[&name].clone();
-            if let Some(b) = self.ensure_native_c(&pkg, opts, &profile, &protos)? {
-                native_c.push(b);
-            }
-        }
+        let (native_c, _) = self.prepare_native_c(&wb, &c, &scope, opts, &profile)?;
         let root = &wb.graph.packages[&root_name];
         if let Some(h) = c.holes().first() {
             let f = c.sources.get(h.source);
@@ -2683,13 +2679,37 @@ impl BuildCoordinator {
         self.stats(name).native_c_builds
     }
 
+    /// Use the same verified prototype stamps and C objects for test
+    /// lookup and linking. Only called after the workspace capability check.
+    pub(crate) fn prepare_native_c(&mut self, wb: &WorkspaceBuild, c: &Checked, scope: &PackageScope, opts: &NativeOptions, profile: &str) -> PkgResult<(Vec<NativeCBuild>, String)> {
+        let mut builds = Vec::new();
+        let mut inputs = HashBuf::new("ker.native-compile-inputs/v1");
+        for name in &wb.graph.order {
+            let pkg = &wb.graph.packages[name];
+            if pkg.native_spec().is_none() {
+                continue;
+            }
+            let prototypes = if *name == wb.graph.root {
+                let (externs, types) = foreign_parts(c, scope);
+                extern_prototypes(&externs, &types)
+            } else {
+                let dep = wb.get(name).ok_or_else(|| PkgError::new("E_BUILD_STATE", format!("missing interface for {name}")))?;
+                extern_prototypes(&dep.kiface.externs, &dep.kiface.foreign_types)
+            };
+            if let Some(build) = self.ensure_native_c(pkg, opts, profile, &prototypes, &mut inputs)? {
+                builds.push(build);
+            }
+        }
+        Ok((builds, inputs.digest()))
+    }
+
     /// Compile `pkg`'s `[native]` C sources into content-addressed objects
     /// under `<target>/<pkg>/native/<profile>/c/` (reused while their
     /// inputs are unchanged; see [`compile_native_sources`]). The native
     /// inputs are re-hashed and must still match what resolution recorded
     /// (and `ker.lock` pinned), so a file edited after the capability check
     /// is refused rather than compiled.
-    fn ensure_native_c(&mut self, pkg: &ResolvedPackage, opts: &NativeOptions, profile: &str, prototypes: &[(String, String)]) -> PkgResult<Option<NativeCBuild>> {
+    fn ensure_native_c(&mut self, pkg: &ResolvedPackage, opts: &NativeOptions, profile: &str, prototypes: &[(String, String)], inputs: &mut HashBuf) -> PkgResult<Option<NativeCBuild>> {
         let Some(spec) = pkg.native_spec() else { return Ok(None) };
         let nd = native_digest(&pkg.dir, spec)?;
         if let Some(want) = &pkg.native_digest {
@@ -2743,6 +2763,7 @@ impl BuildCoordinator {
             pkg_config: pc,
             homebrew: hb,
         };
+        inputs.str(&pkg.name).str(&nd.digest).str(&input.homebrew.key_text()).str(&input.pkg_config.key_text());
         // v1.2 Wave 3: the package's externs against its own headers.
         if !prototypes.is_empty() {
             let mut headers = Vec::new();
@@ -2754,9 +2775,13 @@ impl BuildCoordinator {
             }
             let mut hin = input.clone();
             hin.include_dirs.insert(0, pkg.dir.clone());
-            crate::native::link::check_extern_headers(&hin, &headers, prototypes, opts, &out_dir).map_err(native_c_error)?;
+            inputs.str(&crate::native::link::checked_header_digest(&hin, &headers, prototypes, opts, &out_dir).map_err(native_c_error)?);
         }
         let objects = compile_native_sources(&input, opts, &out_dir).map_err(native_c_error)?;
+        inputs.u64(objects.len() as u64);
+        for object in &objects {
+            inputs.str(&object.key);
+        }
         let compiled = objects.iter().filter(|o| o.compiled).count() as u32;
         self.stats.entry(pkg.name.clone()).or_default().native_c_builds += compiled;
         Ok(Some(NativeCBuild {

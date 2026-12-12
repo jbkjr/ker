@@ -665,6 +665,76 @@ fn native_test_cache_tracks_compiler_backend_and_resolved_defines() {
 }
 
 #[test]
+fn native_test_asan_instruments_c_and_separates_cached_passes() {
+    let t = Temp::new("native-asan");
+    write_native_pkg(
+        &t, "demo",
+        r#"pub extern "C" {
+  fn const_one() -> Int ! Foreign
+}
+pub total fn one() -> Int { const_one() }
+test "native" { assert(one() == 1) }
+test "plain" { assert(true) }
+"#,
+        "#include <stdint.h>\nint64_t const_one(void);\n",
+        r#"#include "x.h"
+#include <stdio.h>
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+int64_t const_one(void) {
+#if defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)
+    fputs("asan-on\n", stderr);
+#else
+    fputs("asan-off\n", stderr);
+#endif
+    return 1;
+}
+"#,
+    );
+    certify(&t, "demo", &[("one", "const_one", false)]);
+    let demo = t.path("demo");
+    let run = |args: &[&str]| ker(&demo, args);
+    run(&["test"]).ok().mentions("0 hit(s), 2 ran").mentions("asan-off");
+    run(&["test", "--asan"]).ok().mentions("1 hit(s), 1 ran").mentions("asan-on");
+    run(&["test", "--asan"]).ok().mentions("2 hit(s), 0 ran");
+    run(&["test"]).ok().mentions("2 hit(s), 0 ran");
+    run(&["test", "--asan", "--no-cache"]).ok().mentions("asan-on");
+    run(&["test", "--no-cache"]).ok().mentions("asan-off");
+    run(&["test", "--asan", "--filter", "plain"]).fails(1, "E_NO_NATIVE_TESTS");
+    let file = run(&["test", "--asan", "src/lib.ker"]);
+    assert_eq!(file.code, 2, "{}", file.dump());
+    file.mentions("needs a package directory");
+}
+
+#[test]
+fn native_test_rejects_selected_c_properties_before_sampling() {
+    let t = Temp::new("native-property");
+    write_native_pkg(
+        &t, "demo",
+        r#"pub extern "C" {
+  fn const_one() -> Int ! Foreign
+}
+pub total fn one() -> Int { const_one() }
+test "foreign" (x: Int) { if x == x { true } else { one() == 1 } }
+test "plain" (x: Int) { x == x }
+"#,
+        "#include <stdint.h>\nint64_t const_one(void);\n",
+        "#include \"x.h\"\nint64_t const_one(void) { return 1; }\n",
+    );
+    certify(&t, "demo", &[("one", "const_one", false)]);
+    let demo = t.path("demo");
+    ker(&demo, &["test", "--filter", "plain", "--exact", "--samples", "3"]).ok().mentions("1 ran");
+    let code = "E_NATIVE_PROPERTY_UNSUPPORTED";
+    ker(&demo, &["test"]).fails(1, code).mentions("foreign").mentions("shrinking");
+    let r = ker(&demo, &["test", "--asan", "--filter", "fore", "--no-cache", "--json"]);
+    r.fails(1, code);
+    let doc = ker::json::Json::parse(&r.out).unwrap();
+    assert_eq!(doc.get("code").unwrap().as_str(), Some(code));
+    assert_eq!(doc.get("ok").unwrap().as_bool(), Some(false));
+}
+
+#[test]
 fn externs_need_a_native_package() {
     let t = Temp::new("nonative");
     t.write("one.ker", "extern \"C\" {\n  fn cm_add(a: Int, b: Int) -> Int ! Foreign\n}\n\nfn main() -> () ! {Console, Foreign, Diverge} {\n  println(\"{cm_add(1, 2)}\")\n}\n");
@@ -1396,4 +1466,45 @@ int64_t ktls_ctx_min_proto(void *ctx) { return (int64_t)SSL_CTX_get_min_proto_ve
     }
     let a = ker(&t.path("app"), &["audit", "."]);
     a.ok().mentions("  tlsv::ktls_ctx_new  C symbol `ktls_ctx_new`: void *ktls_ctx_new(void)").mentions("homebrew");
+}
+
+#[cfg(unix)]
+#[test]
+fn external_headers_invalidate_prototypes_and_native_test_results() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Temp::new("external-headers");
+    write_native_pkg(
+        &t, "demo",
+        "pub extern \"C\" {\n  fn const_one() -> Int ! Foreign\n}\npub total fn one() -> Int {\n  const_one()\n}\ntest \"native\" {\n  let x = one()\n  assert(x == 1)\n}\n",
+        "#include <stdint.h>\n#include <external.h>\nresult_t const_one(void);\n",
+        "#include <stdint.h>\n#include <value.h>\nint64_t const_one(void) { return VALUE; }\n",
+    );
+    t.write("demo/ker.toml", &format!("{}pkg_config = [\"fixture\"]\n", t.read("demo/ker.toml")));
+    t.write("include/external.h", "#include \"types.h\"\n");
+    t.write("include/types.h", "typedef int64_t result_t;\n");
+    t.write("include/value.h", "#define VALUE 1\n");
+    certify(&t, "demo", &[("one", "const_one", false)]);
+    let pc = t.write("bin/pkg-config", "#!/bin/sh\necho \"-I$INCLUDE\"\n");
+    fs::set_permissions(&pc, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(std::iter::once(t.path("bin")).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let run = |cmd: &str, target: &str| {
+        let o = Command::new(KER).current_dir(t.path("demo")).args([cmd, "."])
+            .env("PATH", &path).env("INCLUDE", t.path("include")).env("KER_TARGET_DIR", t.path(target)).output().unwrap();
+        Run { code: o.status.code().unwrap_or(-1), out: String::from_utf8_lossy(&o.stdout).into_owned(), err: String::from_utf8_lossy(&o.stderr).into_owned() }
+    };
+    run("test", "warm").ok().mentions("0 hit(s), 1 ran");
+    run("test", "warm").ok().mentions("1 hit(s), 0 ran");
+    run("build", "warm").ok();
+    t.write("include/types.h", "typedef int32_t result_t;\n");
+    for cmd in ["build", "test"] {
+        let warm = run(cmd, "warm");
+        let clean = run(cmd, "clean");
+        clean.fails(1, "E_EXTERN_SIG_MISMATCH");
+        warm.fails(1, "E_EXTERN_SIG_MISMATCH");
+    }
+    t.write("include/types.h", "typedef int64_t result_t;\n");
+    t.write("include/value.h", "#define VALUE 2\n");
+    for target in ["warm", "clean"] {
+        run("test", target).mentions("0 hit(s), 1 ran").mentions("1 failed");
+    }
 }

@@ -508,6 +508,17 @@ _Noreturn void kt_trap_uncaught_throw(KtCtx *c,uint32_t span,const KtHeader *msg
     if (!s) memcpy(buf,"Uncaught error",sizeof "Uncaught error");
     kt_trap(c,KT_ERR_UNCAUGHT_THROW,span,buf);
 }
+/* Task values can cross workers, isolates and separately emitted modules.
+ * Never recycle a scope, even at exhaustion. */
+int64_t kt_task_scope(KtCtx *c) {
+    static _Atomic int64_t last;
+    int64_t n = atomic_load_explicit(&last, memory_order_relaxed);
+    do {
+        if (n == INT64_MAX) kt_trap(c, KT_ERR_OVERFLOW, 0, "task scope exhausted");
+    } while (!atomic_compare_exchange_weak_explicit(&last, &n, n + 1, memory_order_relaxed, memory_order_relaxed));
+    return n + 1;
+}
+
 KtResource *kt_resource_reserve(KtCtx *c) {
     KtResource *r=mem_new(c,sizeof *r); *r=(KtResource){0}; return r;
 }
@@ -551,7 +562,17 @@ void kt_resource_drain(KtCtx *c) {
     }
     c->draining=0;
 }
-KtStats kt_stats(const KtCtx *c) { return c->slab->stats; }
+static _Atomic uint64_t shared_cells, snapshot_bytes;
+void kt_shared_account(int64_t cells, int64_t bytes) {
+    if (cells) atomic_fetch_add_explicit(&shared_cells, (uint64_t)cells, memory_order_relaxed);
+    if (bytes) atomic_fetch_add_explicit(&snapshot_bytes, (uint64_t)bytes, memory_order_relaxed);
+}
+KtStats kt_stats(const KtCtx *c) {
+    KtStats st = c->slab->stats;
+    st.shared_cells = atomic_load_explicit(&shared_cells, memory_order_relaxed);
+    st.snapshot_bytes = atomic_load_explicit(&snapshot_bytes, memory_order_relaxed);
+    return st;
+}
 void kt_ctx_set_sip_key(KtCtx *c,uint64_t k0,uint64_t k1) {
     if (c->slab->stats.live_blocks) kt_trap(c,KT_ERR_INVALID,0,"sip key already in use");
     c->sip_key[0]=k0; c->sip_key[1]=k1;
@@ -619,6 +640,31 @@ static void hdr(KtHeader *h,uint32_t d,uint16_t tag) {
 static KtHeader *cell(KtCtx *c,size_t bytes,uint32_t d,uint16_t tag) {
     KtHeader *h=mem_new(c,bytes); hdr(h,d,tag); return h;
 }
+/* Reserve all trapping allocations before taking ownership. Bulk cleanup
+ * runs the same release as normal destruction, even after a trap. */
+KtSharedBox *kt_shared_reserve(KtCtx *c) {
+    KtSharedBox *b = (KtSharedBox *)cell(c, sizeof *b, KT_D_STORAGE, 0);
+    KtStorage *s = &b->storage;
+    s->lease = NULL; s->data = NULL; s->bytes = s->capacity = s->epoch = 0;
+    atomic_init(&s->borrows, 0);
+    s->dtype = KT_DTYPE_BYTES; s->flags = KT_STORAGE_SHARED;
+    b->owner = NULL;
+    b->guard = kt_resource_reserve(c);
+    return b;
+}
+void kt_shared_bind(KtCtx *c, KtSharedBox *b, KtSharedOwner *owner) {
+    b->owner = owner;
+    kt_resource_arm(c, b->guard, kt_shared_release, owner);
+}
+void kt_shared_retain(KtSharedOwner *owner) {
+    atomic_fetch_add_explicit(&owner->refs, 1, memory_order_relaxed);
+}
+void kt_shared_release(void *p) {
+    KtSharedOwner *owner = p;
+    if (atomic_fetch_sub_explicit(&owner->refs, 1, memory_order_acq_rel) == 1)
+        owner->destroy(owner);
+}
+
 KtHeader *kt_alloc(KtCtx *c,uint32_t d,uint16_t tag) {
     const KtTypeDesc *t=desc(c,d);
     if (t->scan_kind!=KT_SCAN_FIXED || t->bytes<sizeof(KtHeader) ||
@@ -851,6 +897,11 @@ static void destroy(KtCtx *c,Block *work) {
         scan(c,h,drop_visit,&work);
         /* Inline data is freed with its header; outline data detaches & drops its atomic ref;
          * other external data belongs to its owner. */
+        if (h->desc_id==KT_D_STORAGE && (((KtStorage *)h)->flags & KT_STORAGE_SHARED)) {
+            KtSharedBox *box = (KtSharedBox *)h;
+            kt_resource_disarm(c, box->guard);
+            if (box->owner) kt_shared_release(box->owner);
+        }
         if (h->desc_id==KT_D_STORAGE) outline_detach_release(c,(KtStorage *)h);
         if (h->desc_id==KT_D_CONT_FRAME) frame_mem_free(c,h); else mem_free(c,h);
     }
@@ -4438,9 +4489,9 @@ void kt_host_bench_report_stats(const KtCtx *c, const KtStorage *label) {
     KtStats st = kt_stats(c);
     printf(" allocs=%" PRIu64 " adt_allocs=%" PRIu64 " reuses=%" PRIu64
            " adt_reuses=%" PRIu64 " frees=%" PRIu64 " live_bytes=%" PRIu64
-           " continuation_allocs=%" PRIu64 "\n",
+           " continuation_allocs=%" PRIu64 " shared_cells=%" PRIu64 " snapshot_bytes=%" PRIu64 "\n",
            st.allocations, st.adt_allocs, st.reuses, st.adt_reuses, st.frees, st.live_bytes,
-           st.cont_allocs);
+           st.cont_allocs, st.shared_cells, st.snapshot_bytes);
 }
 
 void kt_host_debug_trace(const KtStorage *label, const KtStorage *shown) {

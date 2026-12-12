@@ -838,14 +838,12 @@ static void run_open_loop(KtCtx *c, void *arg) {
 }
 
 static void test_verified_loader_and_mocks(void) {
-    char tmp_dir[PATH_MAX];
 #if defined(__APPLE__)
-    snprintf(tmp_dir, sizeof tmp_dir, "/private/tmp/ker_v11_loader_test_%ld", (long)getpid());
+    char tmp_dir[] = "/private/tmp/ker_v11_loader_test_XXXXXX";
 #else
-    snprintf(tmp_dir, sizeof tmp_dir, "/tmp/ker_v11_loader_test_%ld", (long)getpid());
+    char tmp_dir[] = "/tmp/ker_v11_loader_test_XXXXXX";
 #endif
-    CHECK(mkdir(tmp_dir, 0755) == 0);
-    CHECK(chmod(tmp_dir, 0755) == 0);
+    CHECK(mkdtemp(tmp_dir) != NULL);
 
     /* 1. Tampered byte -> E_DEVICE_PLUGIN_DIGEST_MISMATCH */
     char tampered[PATH_MAX + 64];

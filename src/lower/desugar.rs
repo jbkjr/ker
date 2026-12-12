@@ -663,72 +663,65 @@ impl<'r> Lowerer<'r> {
         self.bind_rhs(cx, IrRhs::Loop { id, body: Box::new(lbody) }, IrType::Unit, b)
     }
 
-    /// Calls with v0.2a shapes: `x |> f(a, _)`, a capability operation
-    /// `h.op(args)` (performed at the handle), a receiver dot-call
-    /// `x.f(args)`.
-    pub(super) fn special_call(&mut self, cx: &mut FnCx, e: &'r Expr, b: &mut Binds) -> Option<Atom> {
+    /// A call or a pipe, with source evaluation order separate from
+    /// parameter order (receiver first, input in its placeholder slot).
+    pub(super) fn lower_call(&mut self, cx: &mut FnCx, e: &'r Expr, b: &mut Binds) -> Atom {
         let r = self.r;
-        // A method is resolved on the whole call (or pipe), whereas
-        // `(x.f)(...)` reads a function field and stays indirect.
-        if let Some(dc) = self.t.dot_calls.get(&e.id).copied() {
-            let (callee, mut srcs) = e.resolved_call_parts(r)?;
-            let ExprKind::Field(base, ..) = &callee.kind else { return None };
-            // Evaluate the input once before the receiver, then reuse it
-            // in its parameter slot, as in the contract prover.
-            let piped = match &e.kind {
-                ExprKind::Binary(BinOp::Pipe, lhs, _) => Some((lhs.id, self.atom(cx, lhs, b))),
-                _ => None,
-            };
-            srcs.insert(0, base);
-            let mut atoms = Vec::with_capacity(srcs.len());
-            let mut tys = Vec::with_capacity(srcs.len());
-            for a in &srcs {
-                atoms.push(match &piped {
-                    Some((id, atom)) if *id == a.id => atom.clone(),
-                    _ => self.atom(cx, a, b),
-                });
-                tys.push(self.ety(cx, a));
+        let dot = self.t.dot_calls.get(&e.id).copied();
+        if dot.is_none() {
+            if let Some(a) = self.capability_call(cx, e, b) {
+                return a;
             }
-            self.verify_proved_call(cx, e, &srcs, &atoms, &tys, b);
-            let ret = self.ety(cx, e);
-            let v = match dc {
-                crate::infer::DotCall::Fn(v) => v,
-                crate::infer::DotCall::Method(tr, i) => ValueRef::Method(tr, i),
-            };
-            return Some(self.call_value(cx, callee, v, atoms, tys, ret, e.span, b));
         }
-        if let ExprKind::Binary(BinOp::Pipe, lhs, rhs) = &e.kind {
-            if !r.pipe_placeholders.contains(&e.id) {
-                return None;
-            }
-            let ExprKind::Call(f, args) = &rhs.kind else { return None };
-            let la = self.atom(cx, lhs, b);
-            let lt = self.ety(cx, lhs);
-            let is_name = matches!(f.kind, ExprKind::Var(_) | ExprKind::Ctor(_));
-            let pre = if is_name { None } else { Some(self.atom(cx, f, b)) };
-            let (mut atoms, mut tys, mut srcs) = (Vec::new(), Vec::new(), Vec::new());
-            for a in args {
-                if matches!(a.kind, ExprKind::Placeholder) {
-                    atoms.push(la.clone());
-                    tys.push(lt.clone());
-                    srcs.push(&**lhs);
-                } else {
-                    atoms.push(self.atom(cx, a, b));
-                    tys.push(self.ety(cx, a));
-                    srcs.push(a);
-                }
-            }
-            if pre.is_none() {
-                // Neon H4: a placeholder pipe's proved divisor / `dot`
-                // length / index gets its `verify-proved` guard too.
-                self.verify_proved_call(cx, e, &srcs, &atoms, &tys, b);
-            }
-            let ret = self.ety(cx, e);
-            return Some(match pre {
-                Some(c) => self.bind_rhs(cx, IrRhs::CallIndirect { callee: c, args: atoms }, ret, b),
-                None => self.call_resolved(cx, f, atoms, tys, ret, e.span, b),
+        let (callee, mut args) = e.resolved_call_parts(r).unwrap();
+        // Evaluate the input once, even when its parameter comes
+        // after other arguments. Match contracts::prover::call.
+        let piped = match &e.kind {
+            ExprKind::Binary(BinOp::Pipe, lhs, _) => Some((lhs.id, self.atom(cx, lhs, b))),
+            _ => None,
+        };
+        let pre_callee = if dot.is_some() {
+            // Only resolved methods take a receiver. Reading a
+            // function field in `(x.f)(...)` stays indirect.
+            let ExprKind::Field(base, ..) = &callee.kind else { unreachable!() };
+            args.insert(0, base);
+            None
+        } else {
+            // A later argument may overwrite a mutable function value.
+            let snapshot = piped.is_some() && matches!(r.res.get(&callee.id), Some(Res::Local(RLocal(id))) if r.var_binders.contains(id));
+            let named = matches!(callee.kind, ExprKind::Var(_) | ExprKind::Ctor(_));
+            (!named || snapshot).then(|| self.atom(cx, callee, b))
+        };
+        let mut atoms = Vec::with_capacity(args.len());
+        let mut tys = Vec::with_capacity(args.len());
+        for a in &args {
+            atoms.push(match &piped {
+                Some((id, atom)) if *id == a.id => atom.clone(),
+                _ => self.atom(cx, a, b),
             });
+            tys.push(self.ety(cx, a));
         }
+        let ret = self.ety(cx, e);
+        if let Some(c) = pre_callee {
+            self.bind_rhs(cx, IrRhs::CallIndirect { callee: c, args: atoms }, ret, b)
+        } else {
+            self.verify_proved_call(cx, e, &args, &atoms, &tys, b);
+            match dot {
+                Some(dc) => {
+                    let v = match dc {
+                        crate::infer::DotCall::Fn(v) => v,
+                        crate::infer::DotCall::Method(tr, i) => ValueRef::Method(tr, i),
+                    };
+                    self.call_value(cx, callee, v, atoms, tys, ret, e.span, b)
+                }
+                None => self.call_resolved(cx, callee, atoms, tys, ret, e.span, b),
+            }
+        }
+    }
+
+    /// A capability operation `h.op(args)` is performed at the handle.
+    fn capability_call(&mut self, cx: &mut FnCx, e: &'r Expr, b: &mut Binds) -> Option<Atom> {
+        let r = self.r;
         let ExprKind::Call(callee, args) = &e.kind else { return None };
         let ExprKind::Field(base, _, _) = &callee.kind else { return None };
         if let Some(Inst { target: Target::Value(ValueRef::Op(o)), ty }) = self.t.insts.get(&callee.id).cloned() {
@@ -765,6 +758,7 @@ pub(super) fn builtin_op(name: &str, module: Option<&str>) -> BuiltinOp {
         (Some("prim"), "bytes_to_str") => BytesToStr,
         (Some("prim"), "panic") => Panic,
         (Some("prim"), "isolate_run") => IsolateRun,
+        (Some("prim"), "task_scope") => TaskScope,
         (Some("prim"), "shared_new") => SharedNew,
         (Some("prim"), "shared_read") => SharedRead,
         (Some("prim"), "shared_swap") => SharedSwap,

@@ -110,20 +110,20 @@ pub total fn transformer_block(
   h + mlp_block(layernorm_3d(h, ln2_g, ln2_b, eps), up, up_b, down, down_b)
 }
 
-/// Mean NLL for one-hot targets. The softmax-weighted row mean is a stable
-/// shift: logsumexp(x) - dot(softmax(x), x) is entropy, bounded by log(V).
-/// The gradient is independent of the choice of shift.
+/// Mean NLL for one-hot targets. Keep both terms in shifted coordinates
+/// so even a row of equal, very large logits retains its log class count.
 pub total fn cross_entropy_loss(
   logits: Tensor[F32, (r, v)],
   targets: Tensor[F32, (r, v)],
   inv_rows: F32,
 ) -> F32 where Ix[r], Ix[v] {
-  let weights = ad::stop_gradient(tensor::softmax(logits))
+  let centered = logits - tensor::row_max_detached(logits)
   let ones: Tensor[F32, (v, Fin[1])] = tensor::ones()
-  let shift: Tensor[F32, (r, v)] = tensor::broadcast(weights * logits @ ones)
-  let centered = logits - ad::stop_gradient(shift)
   let lse: Tensor[F32, (r, Fin[1])] = tensor::log(tensor::exp(centered) @ ones)
-  let nll: Tensor[F32, (r, Fin[1])] = lse - centered * targets @ ones
+  // Even finite opposite extremes can subtract to -inf. Ignore zero labels
+  // before multiplying so an unselected class cannot contribute 0 * -inf.
+  let selected = tensor::select(tensor::gt(targets, tensor::zeros()), centered, tensor::zeros())
+  let nll: Tensor[F32, (r, Fin[1])] = lse - selected * targets @ ones
   tensor::reduce_sum(tensor::scale(inv_rows, nll))
 }
 

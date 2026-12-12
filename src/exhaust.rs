@@ -245,7 +245,7 @@ impl Checker<'_> {
                     }
                     Head::Bool(b) => b.to_string(),
                     Head::Unit => "()".into(),
-                    Head::Tuple(_) => format!("({})", sub.join(", ")),
+                    Head::Tuple(_) => format!("({}{}", sub.join(", "), crate::fmt::tuple_end(sub.len())),
                     Head::Record(names) => {
                         let fs: Vec<String> = names.iter().zip(&sub).map(|(n, s)| if s == "_" { n.clone() } else { format!("{}: {}", n, s) }).collect();
                         format!("{{{}}}", fs.join(", "))

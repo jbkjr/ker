@@ -1,8 +1,9 @@
 /// std::csv: RFC 4180 CSV parsing and writing, streamed.
 ///
-/// A `Parser` is fed text in chunks of any size (`feed`) and hands back
-/// each record as soon as it is complete, so memory stays bounded by the
-/// longest record however large the input. Quoted fields may contain the
+/// Each `feed` materializes the chunk's characters and returns all records
+/// completed by that chunk. The parser carries the unfinished record into
+/// the next call. Peak space depends on chunk size and record size, plus
+/// any input or output retained by the caller. Quoted fields may contain the
 /// delimiter, `""` escapes and line breaks; records end at `\n`, `\r\n` or
 /// a lone `\r`. Malformed input is a `CsvError` with its line and record
 /// number, never a silently repaired field.
@@ -26,8 +27,17 @@ fn st_unquoted() -> Int { 1 }
 fn st_quoted() -> Int { 2 }
 fn st_after_quote() -> Int { 3 }
 
+fn delimiter_error(delim: String) -> Option[CsvError] {
+  if str::char_len(delim) == 1 and delim != "\"" and delim != "\r" and delim != "\n" {
+    None
+  } else {
+    Some(CsvError { line: 1, record: 1, message: "E_CSV_DELIMITER: expected one Unicode scalar other than double quote, CR or LF" })
+  }
+}
+
+/// Invalid delimiters set the parser error even before the first chunk.
 pub fn new_parser(delim: String) -> Parser {
-  Parser { delim, state: 0, field: [], record: [], started: false, pending_cr: false, line: 1, records: 0, err: None }
+  Parser { delim, state: 0, field: [], record: [], started: false, pending_cr: false, line: 1, records: 0, err: delimiter_error(delim) }
 }
 
 fn take_field(p: Parser) -> Parser {
@@ -50,10 +60,24 @@ fn has_error(p: Parser) -> Bool {
   }
 }
 
-/// Feed one chunk; returns the parser and the records it completed.
+// Parser fields are public. Preserve the first error and check a delimiter
+// that may have changed since construction or the previous chunk.
+fn parser_error(p: Parser) -> Option[CsvError] {
+  match p.err {
+    Some(e) => Some(e),
+    None => match delimiter_error(p.delim) {
+      Some(e) => Some(CsvError { ..e, line: p.line, record: p.records + 1 }),
+      None => None,
+    },
+  }
+}
+
+/// Feed one chunk and return the parser and the records it completed.
 pub fn feed(p: Parser, chunk: String) -> (Parser, Array[Array[String]]) {
   var q = p
   var done = []
+  q.err = parser_error(p)
+  if has_error(q) { return (q, done) }
   let cs = str::chars(chunk)
   var i = 0
   while i < len(cs) and not has_error(q) {
@@ -105,7 +129,7 @@ pub fn feed(p: Parser, chunk: String) -> (Parser, Array[Array[String]]) {
 
 /// End of input: the last record (if unterminated), or the error.
 pub fn finish(p: Parser) -> Result[Array[Array[String]], CsvError] {
-  match p.err {
+  match parser_error(p) {
     Some(e) => Err(e),
     None => {
       if p.state == st_quoted() {
@@ -139,8 +163,8 @@ pub fn parse_with(text: String, delim: String) -> Result[Array[Array[String]], C
 
 pub fn parse(text: String) -> Result[Array[Array[String]], CsvError] { parse_with(text, ",") }
 
-/// Fold `f` over the records of a stream of chunks, one record in memory
-/// at a time.
+/// Fold `f` over each chunk's batch of records. The input array and
+/// accumulator also contribute to memory use.
 pub fn fold_records(chunks: Array[String], delim: String, init: b, f: (b, Array[String]) -> b ! e) -> Result[b, CsvError] ! e {
   var p = new_parser(delim)
   var acc = init
@@ -200,7 +224,7 @@ pub fn fold_chunks(text: String, size: Int, init: b, f: (b, Int, String) -> b ! 
 
 /// RFC 4180 quoting: quote a field holding the delimiter, a quote, a line
 /// break, or leading/trailing space; double inner quotes.
-pub fn quote_field(field: String, delim: String) -> String {
+fn quote_valid(field: String, delim: String) -> String {
   let needs = str::contains(field, delim) or str::contains(field, "\"") or str::contains(field, "\n") or str::contains(field, "\r") or str::starts_with(field, " ") or str::ends_with(field, " ")
   if needs {
     let inner = str::join(str::split(field, "\""), "\"\"")
@@ -210,14 +234,47 @@ pub fn quote_field(field: String, delim: String) -> String {
   }
 }
 
-/// One CRLF-terminated record (RFC 4180 §2).
-pub fn format_record(fields: Array[String], delim: String) -> String {
-  var parts = []
-  for f in fields {
-    parts = push(parts, quote_field(f, delim))
+/// Quote a field or report an invalid delimiter.
+pub fn try_quote_field(field: String, delim: String) -> Result[String, CsvError] {
+  match delimiter_error(delim) {
+    Some(e) => Err(e),
+    None => Ok(quote_valid(field, delim)),
   }
-  let body = str::join(parts, delim)
-  "{body}\r\n"
+}
+
+/// One CRLF-terminated record or a delimiter error.
+pub fn try_format_record(fields: Array[String], delim: String) -> Result[String, CsvError] {
+  match delimiter_error(delim) {
+    Some(e) => Err(e),
+    None => {
+      var parts = []
+      for f in fields {
+        parts = push(parts, quote_valid(f, delim))
+      }
+      let body = str::join(parts, delim)
+      Ok("{body}\r\n")
+    }
+  }
+}
+
+fn require_text(result: Result[String, CsvError]) -> String {
+  match result {
+    Ok(s) => s,
+    Err(e) => {
+      panic(e.message)
+      ""
+    }
+  }
+}
+
+/// Quote one field. Invalid delimiters trap. Use `try_quote_field` for user input.
+pub fn quote_field(field: String, delim: String) -> String {
+  require_text(try_quote_field(field, delim))
+}
+
+/// One CRLF-terminated record. Use `try_format_record` to handle invalid delimiters.
+pub fn format_record(fields: Array[String], delim: String) -> String {
+  require_text(try_format_record(fields, delim))
 }
 
 fn rows(r: Result[Array[Array[String]], CsvError]) -> Array[Array[String]] {
@@ -267,6 +324,46 @@ test "csv writer round trips" {
   assert ok
   let ok2 = rows(parse(line)) == [rec]
   assert ok2
+}
+
+test "csv invalid delimiters fail even without input" {
+  for d in ["", "||", "\"", "\r", "\n", "\r\n", "é", "🙂🙂"] {
+    let e = CsvError { line: 1, record: 1, message: "E_CSV_DELIMITER: expected one Unicode scalar other than double quote, CR or LF" }
+    let empty = parse_with("", d) == Err(e) and finish(new_parser(d)) == Err(e)
+    assert empty
+    let (p, recs) = feed(new_parser(d), "a\n")
+    assert recs == [] and p.err == Some(e)
+    let folded = fold_records([], d, 0, fn(n, r) { n + len(r) })
+    assert folded == Err(e)
+    let write = try_format_record(["a", "b"], d) == Err(e) and try_quote_field("a", d) == Err(e) and try_format_record([], d) == Err(e)
+    assert write
+  }
+}
+
+test "csv checks a changed delimiter before another chunk or finish" {
+  let (p, first) = feed(new_parser(","), "a,b\n")
+  assert first == [["a", "b"]]
+  var changed = p
+  changed.delim = "||"
+  let (q, recs) = feed(changed, "x||y\n")
+  assert recs == []
+  let rejected = match (finish(changed), finish(q)) {
+    (Err(e), Err(f)) => e == f and e.line == 2 and e.record == 2 and str::starts_with(e.message, "E_CSV_DELIMITER"),
+    _ => false,
+  }
+  assert rejected
+}
+
+test "csv Unicode scalar delimiter across chunks" {
+  let rec = ["猫", "a🙂b", "x\"y", ""]
+  let line = format_record(rec, "🙂")
+  assert line == "猫🙂\"a🙂b\"🙂\"x\"\"y\"🙂\r\n"
+  let whole = parse_with(line, "🙂")
+  assert whole == Ok([rec])
+  let chunks = fold_records(str::chars(line), "🙂", [], fn(acc, r) { push(acc, r) })
+  assert chunks == whole
+  let field = quote_field("a🙂b", "🙂")
+  assert field == "\"a🙂b\""
 }
 
 test "csv fold_lines and fold_chunks" {

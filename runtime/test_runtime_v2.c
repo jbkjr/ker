@@ -844,9 +844,8 @@ static void stats_and_globals_test(void) {
     KtCons *n1 = kt_cons(c, NULL, 1);
     KtStorage *lbl = kt_str_new(c, "my test/1", 9);
     int saved_out = dup(STDOUT_FILENO); assert(saved_out >= 0);
-    char stats_path[128];
-    snprintf(stats_path, sizeof stats_path, "/tmp/ker_stats_test_%ld.txt", (long)getpid());
-    int cap_fd = open(stats_path, O_RDWR | O_CREAT | O_TRUNC, 0600); assert(cap_fd >= 0);
+    char stats_path[] = "/tmp/ker_stats_test_XXXXXX";
+    int cap_fd = mkstemp(stats_path); assert(cap_fd >= 0);
     fflush(stdout);
     assert(dup2(cap_fd, STDOUT_FILENO) >= 0);
     /* Disabled by default -> no output */
@@ -867,7 +866,7 @@ static void stats_and_globals_test(void) {
     assert(strstr(sbuf, "STATS label=my%20test%2F1 allocs=") == sbuf);
     assert(strstr(sbuf, " adt_allocs=1 ") != NULL);
     assert(strstr(sbuf, " reuses=0 adt_reuses=0 frees=0 live_bytes=") != NULL);
-    assert(strstr(sbuf, " continuation_allocs=0\n") != NULL);
+    assert(strstr(sbuf, " continuation_allocs=0 shared_cells=0 snapshot_bytes=0\n") != NULL);
     kt_drop(c, &lbl->h);
     kt_drop(c, &n1->h);
     assert(kt_stats(c).live_blocks == 0 && kt_stats(c).live_bytes == 0);
@@ -1417,13 +1416,12 @@ static void host_and_dir_test(KtCtx *c) {
     kt_drop(c, &l1->h); kt_drop(c, &l2->h); kt_drop(c, &l3->h);
 
     /* Temp directory fixture for host file I/O and confined KtDir */
-    char base[128], root[160], outside[160], sym_file[192], sym_dir[192];
-    snprintf(base, sizeof base, "/tmp/ker_dir_test_%ld", (long)getpid());
+    char base[] = "/tmp/ker_dir_test_XXXXXX", root[160], outside[160], sym_file[192], sym_dir[192];
+    assert(mkdtemp(base) != NULL);
     snprintf(root, sizeof root, "%s/root", base);
     snprintf(outside, sizeof outside, "%s/outside.txt", base);
     snprintf(sym_file, sizeof sym_file, "%s/escape_link", root);
     snprintf(sym_dir, sizeof sym_dir, "%s/dir_link", root);
-    (void)mkdir(base, 0700);
     (void)mkdir(root, 0700);
 
     /* Host read_file / write_file (non-trapping on error!) */
@@ -1434,7 +1432,9 @@ static void host_and_dir_test(KtCtx *c) {
     assert(kt_host_read_file(c, p_out, &got, &err) == KT_IO_OK && !err);
     assert_str_eq_c(got, "outside-secret");
     kt_drop(c, &got->h); kt_drop(c, &p_content->h); kt_drop(c, &p_out->h);
-    KtStorage *p_missing = kt_str_new(c, "/tmp/ker_definitely_missing_file_xyz", 36);
+    char missing[160];
+    snprintf(missing, sizeof missing, "%s/missing", base);
+    KtStorage *p_missing = kt_str_new(c, missing, strlen(missing));
     assert(kt_host_read_file(c, p_missing, &got, &err) == KT_IO_NOT_FOUND && !got && err);
     kt_drop(c, &err->h); kt_drop(c, &p_missing->h);
 
@@ -2404,14 +2404,13 @@ static KtStorage *caps_probe_of(KtCtx *c, const char *dirs, const char *path) {
 }
 
 static void caps_probe_test(KtCtx *c) {
-    char base[128], data[160], ok[192], secret[192], fresh[192], escape[224], dirs[400];
-    snprintf(base, sizeof base, "/tmp/ker_caps_test_%ld", (long)getpid());
+    char base[] = "/tmp/ker_caps_test_XXXXXX", data[160], ok[192], secret[192], fresh[192], escape[224], dirs[400];
+    assert(mkdtemp(base) != NULL);
     snprintf(data, sizeof data, "%s/data", base);
     snprintf(ok, sizeof ok, "%s/ok.txt", data);
     snprintf(secret, sizeof secret, "%s/secret.txt", base);
     snprintf(fresh, sizeof fresh, "%s/new.txt", data);
     snprintf(escape, sizeof escape, "%s/../secret.txt", data);
-    (void)mkdir(base, 0700);
     (void)mkdir(data, 0700);
     FILE *f = fopen(ok, "w"); assert(f); fputs("fine\n", f); fclose(f);
     f = fopen(secret, "w"); assert(f); fputs("TOP\n", f); fclose(f);
@@ -2584,10 +2583,10 @@ static int v12_has(const KtStorage *s, const char *needle) {
 }
 static void v12_caps_dyn_test(void) {
     KtCtx *c=kt_ctx_new(); assert(c);
-    char base[128], adir[160], bdir[160], fa[192], fb[192];
-    snprintf(base,sizeof base,"/tmp/ker_caps_dyn_%ld",(long)getpid());
+    char base[] = "/tmp/ker_caps_dyn_XXXXXX", adir[160], bdir[160], fa[192], fb[192];
+    assert(mkdtemp(base) != NULL);
     snprintf(adir,sizeof adir,"%s/a",base); snprintf(bdir,sizeof bdir,"%s/b",base);
-    (void)mkdir(base,0700); (void)mkdir(adir,0700); (void)mkdir(bdir,0700);
+    (void)mkdir(adir,0700); (void)mkdir(bdir,0700);
     snprintf(fa,sizeof fa,"%s/x.txt",adir); snprintf(fb,sizeof fb,"%s/y.txt",bdir);
     FILE *f=fopen(fa,"w"); assert(f); fputs("a\n",f); fclose(f);
     f=fopen(fb,"w"); assert(f); fputs("b\n",f); fclose(f);

@@ -240,6 +240,10 @@ impl<'p, 'h> Machine<'p, 'h> {
                 };
                 self.g().mul(s, t)
             }
+            RowMaxDetached => {
+                let x = self.node(&v[0])?;
+                self.g().row_max_detached(x)
+            }
             Softmax => {
                 let x = self.node(&v[0])?;
                 let ax = self.usize_of(&v[1])?;

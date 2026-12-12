@@ -11,6 +11,12 @@ use crate::lexer::Comment;
 use crate::parser::parse_module;
 use crate::span::SourceId;
 
+/// A singleton needs the comma in source, diagnostics and both backends'
+/// `show` output. Function parameter lists never use this suffix.
+pub(crate) fn tuple_end(arity: usize) -> &'static str {
+    if arity == 1 { ",)" } else { ")" }
+}
+
 /// Format a source file. Fails (with the parse errors) on invalid input.
 pub fn format_source(src: &str) -> Result<String, Vec<Diagnostic>> {
     let mut next = 0;
@@ -350,7 +356,9 @@ impl<'a> Printer<'a> {
         self.last_end = self.last_end.max(end);
         if self.next < self.comments.len() {
             let c = &self.comments[self.next];
-            if c.span.start >= end && !self.src[end.min(self.src.len())..c.span.start.min(self.src.len())].contains('\n') {
+            // `let b = 2; a // b` belongs to `a`, even on the same line.
+            let gap = self.src.get(end..c.span.start);
+            if gap.is_some_and(|s| s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b';' | b','))) {
                 let text = c.text.trim_end().to_string();
                 let cend = c.span.end;
                 self.w(" ");
@@ -1046,7 +1054,7 @@ impl<'a> Printer<'a> {
                     }
                     self.ty(a);
                 }
-                self.w(")");
+                self.w(tuple_end(items.len()));
             }
             TypeExpr::Fn { params, ret, row, is_total, .. } => {
                 if *is_total {
@@ -1625,10 +1633,7 @@ impl<'a> Printer<'a> {
             ExprKind::Tuple(items) => {
                 self.w("(");
                 self.expr_list(items);
-                if items.len() == 1 {
-                    self.w(",");
-                }
-                self.w(")");
+                self.w(tuple_end(items.len()));
             }
             ExprKind::Ascribe(x, t) => {
                 self.w("(");
@@ -1745,10 +1750,7 @@ impl<'a> Printer<'a> {
                     }
                     self.pat(a);
                 }
-                if items.len() == 1 {
-                    self.w(",");
-                }
-                self.w(")");
+                self.w(tuple_end(items.len()));
             }
             PatKind::Record(fields, rest) => {
                 if fields.is_empty() && !*rest {

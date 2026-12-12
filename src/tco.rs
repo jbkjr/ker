@@ -17,9 +17,9 @@
 //!   jumps to its copy. Calls from outside the component still enter the
 //!   member functions, which now loop internally.
 //!
-//! Indirect and closure tail calls go through the portable trampoline (see
-//! `crate::c_emit_v2`), and tail recursion modulo cons is compiled by the C
-//! emitter on the shapes `trmc_sites` recognizes.
+//! After LIR verification, `crate::native_tail` selects trampoline steps
+//! and checks the TRMC and unique-parameter candidates proposed here.
+//! The C emitter consumes that plan.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -179,7 +179,7 @@ fn loopable(fun: &Fun, sigs: &[Signature]) -> bool {
 /// [`loopable`] for loops made by the C emitter (TRMC), after `verify_lir`:
 /// a unique parameter is fine there, since the verifier has already proved
 /// every recursive call passes it a unique value.
-fn loopable_in_c(fun: &Fun, sigs: &[Signature]) -> bool {
+pub(crate) fn loopable_in_c(fun: &Fun, sigs: &[Signature]) -> bool {
     let sig = &sigs[fun.sig.index()];
     if sig.status.suspend || sig.params.iter().any(|p| matches!(p.rep, Rep::Prompt | Rep::Token(_))) {
         return false;
@@ -733,11 +733,10 @@ fn trmc_tail(
     ok.then_some((hoist, alloc, layout, slot, consumed))
 }
 
-/// The emitter's loop sites of `me`: its TRMC sites plus, for a function
-/// with unique parameters (which [`form_tail_loops`] leaves alone, since a
-/// LIR loop header could not keep their uniqueness proof), its plain self
-/// tail calls. The emitter runs them as jumps back to the entry after
-/// `verify_lir` has checked every original call.
+/// Candidate native loops, before frame/trampoline selection and validation.
+/// In addition to TRMC this includes plain self calls with unique parameters.
+/// [`form_tail_loops`] leaves these alone because an ordinary LIR loop header
+/// would lose the call site's uniqueness proof.
 pub fn emitter_loop_sites(fun: &Fun, me: &Sym, sigs: &[Signature], layouts: &[LayoutDef]) -> Vec<TrmcSite> {
     let mut out = trmc_sites(fun, me, sigs, layouts);
     if sigs[fun.sig.index()].unique_params.is_empty() || !loopable_in_c(fun, sigs) {

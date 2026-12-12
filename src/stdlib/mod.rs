@@ -46,7 +46,7 @@ pub struct StdModule {
 
 /// Every embedded module, by import path.
 pub const MODULES: &[StdModule] = &[
-    StdModule { path: "std::bigint", file: "std/bigint.ker", source: include_str!("ker/bigint.ker"), effects: &[], summary: "arbitrary-precision integers: add, sub, mul, div_rem, pow, gcd, compare, decimal and hex" },
+    StdModule { path: "std::bigint", file: "std/bigint.ker", source: include_str!("ker/bigint.ker"), effects: &[], summary: "arbitrary-precision integers: add, sub, mul, div_rem, pow, gcd, compare, sort_numeric, decimal and hex" },
     StdModule { path: "std::regex", file: "std/regex.ker", source: include_str!("ker/regex.ker"), effects: &[], summary: "linear-time Thompson-NFA regular expressions: compile, is_match, find, find_all, captures, replace_all" },
     StdModule { path: "std::arena", file: "std/arena.ker", source: include_str!("ker/arena.ker"), effects: &[], summary: "Arena[T] with typed Id[T] handles for graphs and cyclic structures" },
     StdModule { path: "std::csv", file: "std/csv.ker", source: include_str!("ker/csv.ker"), effects: &[], summary: "RFC 4180 CSV parsing, writing and streaming folds" },

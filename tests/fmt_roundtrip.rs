@@ -47,8 +47,30 @@ fn singleton_tuples_survive_projection_and_indexing() {
   println(show(x))
   println(show(d[(1,)]))
 }"#,
-        Some("(42)\n42\n"),
+        Some("(42,)\n42\n"),
     );
+}
+
+#[test]
+fn singleton_tuple_types_are_distinct_from_grouping_and_unary_parameters() {
+    let src = r#"alias Solo[a] = (a,)
+fn unary(x: (Int)) -> Int = x + 1
+fn take(x: (Int,)) -> Int = x.0
+fn apply(f: (Int,) -> Int, g: ((Int,)) -> Int, x: Solo[Int]) -> (Int,) {
+    let (n,) = x
+    let y: (Int,) = (f(n),)
+    (g(y),)
+}
+fn main() ! Console {
+    let x = apply(unary, take, ((41,): (Int,)))
+    println(show((x, x.0, ((x,),).0.0.0)))
+}"#;
+    round_trip(src, Some("((42,), 42, 42)\n"));
+    assert!(formatted(src).contains("f: (Int) -> Int, g: ((Int,)) -> Int"));
+    let bad = driver::check_str("bad.ker", "fn wrong(x: (Int,)) -> Int = x");
+    assert!(bad.errors().any(|d| d.actual.as_deref() == Some("(Int,)")), "{}", bad.render());
+    let bad = driver::check_str("bad.ker", "fn wrong(x: (Int,)) -> Int = x.1");
+    assert!(bad.errors().any(|d| d.code == "E_TUPLE_INDEX"), "{}", bad.render());
 }
 
 #[test]

@@ -874,6 +874,8 @@ pub enum BuiltinOp {
     /// `prim::isolate_run(f)`: `f()` under a trap boundary, a trap becoming
     /// `Err((category, message))` (v0.6, behind `isolate::run`).
     IsolateRun,
+    /// Private identity, compared only by the task handler.
+    TaskScope,
     /// `prim::shared_new(v)` / `shared_read(h)` / `shared_swap(h, v)`: the
     /// RCU cell behind `std::shared` (v0.6).
     SharedNew,
@@ -1029,6 +1031,8 @@ pub enum TensorOp {
     Compare(crate::tensor::CmpDir),
     /// `(s: Float, t)`.
     Scale,
+    /// Each matrix row filled with its maximum. No gradient flows through it.
+    RowMaxDetached,
     /// `(t, axis)`: numerically stable softmax.
     Softmax,
     /// `(x, gamma, beta, eps: Float)`: over the last axis.
@@ -1066,7 +1070,7 @@ impl TensorOp {
     pub fn arity(self) -> usize {
         use TensorOp::*;
         match self {
-            ToArray | ToBytes | Shape | Numel | Cast(_) | Unary(_) | SumStrict | ReduceSum | MaxOpt | ArgmaxOpt | MeanOpt | ToScalar | FromScalar(_) => 1,
+            ToArray | ToBytes | Shape | Numel | Cast(_) | Unary(_) | SumStrict | ReduceSum | MaxOpt | ArgmaxOpt | MeanOpt | RowMaxDetached | ToScalar | FromScalar(_) => 1,
             Get(r) => 1 + r as usize,
             FromArray(_) | FromBytes(_) | Full(_) | Dim | Reshape | Permute | BroadcastTo | UnbroadcastTo | Binary(_) | Compare(_) | Scale | Softmax | MatMul | Bmm | Dot | SumAxes(_) => 2,
             Concat | Slice | Pad | Gather | Select | Conv2d => 3,
@@ -1111,7 +1115,7 @@ impl BuiltinOp {
             StrByteLen | StrCharLen | StrChars | OpenReadDir | OpenWriteDir | StrTrim | StrFromCodepoint | ParseInt | ParseFloat => 1,
             Panic | IsolateRun | SharedNew | SharedRead => 1,
             BytesFromArray | BytesToArray | BytesFromStr | BytesIsUtf8 | BytesToStr => 1,
-            DeviceTakeHandle | DeviceTakeErr | DeviceTakeTensor | DeviceTakeOutputs | DeviceTakeDev => 0,
+            TaskScope | DeviceTakeHandle | DeviceTakeErr | DeviceTakeTensor | DeviceTakeOutputs | DeviceTakeDev => 0,
             DeviceOpen | DeviceClose | DeviceSync | DeviceInfo => 1,
             DeviceCompile | DeviceRun => 3,
             Tensor(op) => op.arity(),
@@ -1586,7 +1590,7 @@ impl fmt::Display for IrType {
             IrType::Tuple(ts) => {
                 write!(f, "(")?;
                 list(f, ts)?;
-                write!(f, ")")
+                f.write_str(crate::fmt::tuple_end(ts.len()))
             }
             IrType::Record(fs) => {
                 write!(f, "{{")?;
@@ -1658,7 +1662,7 @@ impl Program {
                 let name = self.types.get(ty.index()).and_then(|t| t.ctors.get(*tag as usize)).map(|c| c.name.clone()).unwrap_or_else(|| format!("{}/{}", ty.0, tag));
                 write!(out, "{}({})", name, atoms(args)).unwrap()
             }
-            IrRhs::Tuple(xs) => write!(out, "({})", atoms(xs)).unwrap(),
+            IrRhs::Tuple(xs) => write!(out, "({}{}", atoms(xs), crate::fmt::tuple_end(xs.len())).unwrap(),
             IrRhs::Record(fs) => write!(out, "{{{}}}", fs.iter().map(|(n, a)| format!("{} = {}", n, a)).collect::<Vec<_>>().join(", ")).unwrap(),
             IrRhs::RecordUpdate { base, fields } => write!(out, "{{{} | {}}}", base, fields.iter().map(|(n, a)| format!("{} = {}", n, a)).collect::<Vec<_>>().join(", ")).unwrap(),
             IrRhs::ArrayLit(xs) => write!(out, "[{}]", atoms(xs)).unwrap(),

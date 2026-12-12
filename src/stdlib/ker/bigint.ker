@@ -2,9 +2,11 @@
 ///
 /// A `BigInt` is a sign and a magnitude of base-10^9 limbs, least
 /// significant first, with no leading zero limbs; zero is never negative.
-/// That canonical form makes the derived `==` numeric equality; use
-/// `compare` for numeric order. Division truncates toward zero (the
-/// remainder takes the dividend's sign), as in C, Rust and `int::quot`.
+/// Canonical values have numeric equality. Generic comparisons and `sort`
+/// use structural order (sign flag, then least-significant limb first).
+/// Use `compare` and `sort_numeric` for numeric order.
+/// Division truncates toward zero. The remainder takes the dividend's
+/// sign, as in C, Rust and `int::quot`.
 pub struct BigInt { neg: Bool, mag: Array[Int] }
 
 fn limb_base() -> Int { 1000000000 }
@@ -91,6 +93,37 @@ pub fn compare(a: BigInt, b: BigInt) -> Int {
   } else {
     cmp_mag(a.mag, b.mag)
   }
+}
+
+/// Stable ascending numeric order using `compare`. Merge adjacent sorted
+/// runs bottom-up, doubling the run length after each pass.
+pub fn sort_numeric(xs: Array[BigInt]) -> Array[BigInt] {
+  let n = len(xs)
+  var sorted = xs
+  var width = 1
+  while width < n {
+    var out = []
+    var start = 0
+    while start < n {
+      let mid = start + min(width, n - start)
+      let end = mid + min(width, n - mid)
+      var left = start
+      var right = mid
+      while left < mid or right < end {
+        if right == end or (left < mid and compare(sorted[left], sorted[right]) <= 0) {
+          out = push(out, sorted[left])
+          left += 1
+        } else {
+          out = push(out, sorted[right])
+          right += 1
+        }
+      }
+      start = end
+    }
+    sorted = out
+    width += min(width, n - width)
+  }
+  sorted
 }
 
 fn add_mag(a: Array[Int], b: Array[Int]) -> Array[Int] {
@@ -495,6 +528,19 @@ test "bigint gcd and compare" {
   assert ok3
   let ok4 = compare(from_int(-10), from_int(-9)) == -1
   assert ok4
+}
+
+test "bigint numeric sort handles signs and multiple limbs" {
+  let small = sort_numeric([]) == [] and sort_numeric([zero()]) == [zero()]
+  assert small
+  let xs = map(["1", "-2", "0", "1000000000", "999999999", "-1", "-1000000000", "-999999999", "1", "1000000000000000000000000000", "-1000000000000000000000000000"], big)
+  let ordered = sort_numeric(xs)
+  let values = map(ordered, to_string)
+  assert values == ["-1000000000000000000000000000", "-1000000000", "-999999999", "-2", "-1", "0", "1", "1", "999999999", "1000000000", "1000000000000000000000000000"]
+  let again = sort_numeric(ordered)
+  assert again == ordered
+  let structural = map(sort(map([1, 1000000000], from_int)), to_string)
+  assert structural == ["1000000000", "1"]
 }
 
 test "bigint hex" {

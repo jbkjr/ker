@@ -71,6 +71,7 @@ def main() -> int:
         default=None,
         help="C compiler override (default: clang on macOS, cc on Linux)",
     )
+    parser.add_argument("--cpu-only", action="store_true", help="Omit the macOS Metal plugin")
     args = parser.parse_args()
 
     plugins_dir = Path(__file__).resolve().parent
@@ -109,7 +110,7 @@ def main() -> int:
     built: list[tuple[str, Path]] = []
 
     # 1. Apple Silicon Metal / MPSGraph plugin (macOS only)
-    if is_macos:
+    if is_macos and not args.cpu_only:
         metal_out = out_dir / f"libker_metal{ext}"
         metal_src = plugins_dir / "ker_metal" / "ker_metal.m"
         metal_manifest = plugins_dir / "ker_metal" / "ker_metal.accel.toml"

@@ -55,6 +55,44 @@ pub fn shape_axes(t: &Ty) -> Vec<Ty> {
     }
 }
 
+/// Check only contradictions. A whole vector may have unknown rank, and
+/// each entry may independently be unknown. Used again after specialization.
+pub(crate) fn slice_error(
+    input: Option<&[Option<u64>]>,
+    output: Option<&[Option<u64>]>,
+    starts: Option<&[Option<i64>]>,
+    lengths: Option<&[Option<i64>]>,
+) -> Option<String> {
+    let mut ranks = [input.map(<[_]>::len), output.map(<[_]>::len), starts.map(<[_]>::len), lengths.map(<[_]>::len)].into_iter().flatten();
+    let rank = ranks.next()?;
+    if ranks.any(|n| n != rank) {
+        return Some("`tensor::slice` needs one start and length per input axis and preserves rank.".into());
+    }
+    for i in 0..rank {
+        let start = starts.and_then(|xs| xs[i]);
+        let len = lengths.and_then(|xs| xs[i]);
+        if start.is_some_and(|n| n < 0) || len.is_some_and(|n| n < 0) {
+            return Some(format!("`tensor::slice` needs nonnegative starts and lengths (axis {i})."));
+        }
+        let len = len.map(|n| n as u64);
+        let result = output.and_then(|xs| xs[i]);
+        if let (Some(n), Some(d)) = (len, result) {
+            if n != d {
+                return Some(format!("`tensor::slice` length {n} on axis {i} disagrees with result size {d}."));
+            }
+        }
+        // Even the smallest possible unknown start/length may not fit.
+        let lo = start.unwrap_or(0) as u64;
+        let size = len.or(result).unwrap_or(0);
+        if let Some(d) = input.and_then(|xs| xs[i]) {
+            if lo.checked_add(size).is_none_or(|end| end > d) {
+                return Some(format!("`tensor::slice` exceeds input size {d} on axis {i} (needs at least {lo} + {size})."));
+            }
+        }
+    }
+    None
+}
+
 /// Is `tid` a fieldless enum that derives `Ix`?
 pub fn is_ix_enum(r: &Resolved, tid: crate::ids::TypeId) -> bool {
     let ti = r.ty(tid);

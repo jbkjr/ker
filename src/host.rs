@@ -37,6 +37,9 @@ pub struct EvalStats {
     pub performs: u64,
     pub resumes: u64,
     pub handlers: u64,
+    /// Live gauges at the observation point, independent of stats reset.
+    pub shared_cells: u64,
+    pub snapshot_bytes: u64,
 }
 
 impl EvalStats {
@@ -48,14 +51,16 @@ impl EvalStats {
             performs: self.performs - mark.performs,
             resumes: self.resumes - mark.resumes,
             handlers: self.handlers - mark.handlers,
+            shared_cells: self.shared_cells,
+            snapshot_bytes: self.snapshot_bytes,
         }
     }
 
     /// One line: `[stats label] mode=eval steps=… calls=… …`.
     pub fn report_line(&self, label: &str) -> String {
         format!(
-            "[stats {}] mode=eval (reference evaluator; reuse counters need --native) steps={} calls={} allocs={} performs={} resumes={} handlers={}",
-            label, self.steps, self.calls, self.allocs, self.performs, self.resumes, self.handlers
+            "[stats {}] mode=eval (reference evaluator; reuse counters need --native) steps={} calls={} allocs={} performs={} resumes={} handlers={} shared_cells={} snapshot_bytes={}",
+            label, self.steps, self.calls, self.allocs, self.performs, self.resumes, self.handlers, self.shared_cells, self.snapshot_bytes
         )
     }
 }

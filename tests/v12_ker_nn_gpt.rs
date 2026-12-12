@@ -148,6 +148,75 @@ fn main() {
     assert_eq!(stat(&native, "live_bytes"), 0, "{native}");
 }
 
+#[test]
+fn cross_entropy_matches_analytic_loss_and_logit_gradients() {
+    let fixture = Fixture::new();
+    let nn = fixture.stage("ker-nn");
+    fs::write(nn.join("src/main.ker"), r#"
+use ker_nn::ops
+
+@kernel
+total fn loss(x: Tensor[F32, (Fin[1], Fin[3])]) -> F32 {
+  let y: Tensor[Float, (Fin[1], Fin[3])] = tensor::from_array([1.0, 0.0, 0.0])
+  let one: Tensor[F32, Fin[1]] = tensor::ones()
+  ops::cross_entropy_loss(x, tensor::cast_f32(y), one[0])
+}
+
+fn run() ! {DeviceOpen, Console, Throw[DeviceError]} {
+  with cpu <- device::open("reference")
+  let op = device::compile(cpu, ad::value_and_grad(loss))
+  for row in [
+    [0.0, 0.0, 0.0], [1e10, 1e10, 1e10], [-1e10, -1e10, -1e10],
+    [1e10, 10000001024.0, 1e10], [3e38, -3e38, 3e38], [1.0, -1e50, 1.0],
+    [1e50, 0.0, 0.0], [-1e50, -1e50, -1e50], [0.0, 0.0 / 0.0, 0.0],
+  ] {
+    let x: Tensor[F32, (Fin[1], Fin[3])] = tensor::cast_f32(tensor::from_array(row))
+    let (l, g) = ad::value_and_grad(loss)(x)
+    let (dl, dg) = op(device::to_device(cpu, x))
+    println(show(loss(x)))
+    println(show(l))
+    println(show(tensor::to_array(g)))
+    println(show(tensor::reduce_sum(device::to_host(cpu, dl))))
+    println(show(tensor::to_array(device::to_host(cpu, dg))))
+  }
+}
+fn main() ! {DeviceOpen, Console} {
+  handle { run() } { throw(e) => println(show(e)), }
+}
+"#).unwrap();
+    let equal = (3.0_f64.ln(), [-2.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]);
+    let tie = (2.0_f64.ln(), [-0.5, 0.0, 0.5]);
+    let invalid = (f64::NAN, [f64::NAN; 3]);
+    let expected = [
+        equal, equal, equal, (1024.0, [-1.0, 1.0, 0.0]), tie, tie,
+        invalid, invalid, invalid,
+    ];
+    for mode in ["--eval", "--native-only"] {
+        let out = success(&fixture.ker(&["run", mode], &nn, &[]));
+        let mut lines = out.lines();
+        for (loss, grad) in expected {
+            let check = |actual: &str, want: f64| {
+                let value: f64 = actual.trim().parse().unwrap();
+                assert!(
+                    (value - want).abs() < 2e-7 || (want.is_nan() && value.is_nan()),
+                    "{mode} expected {want}, got {value}\n{out}"
+                );
+            };
+            check(lines.next().unwrap(), loss);
+            for _ in 0..2 {
+                check(lines.next().unwrap(), loss);
+                let row = lines.next().unwrap().trim_matches(['[', ']']);
+                let values: Vec<_> = row.split(',').collect();
+                assert_eq!(values.len(), grad.len());
+                for (entry, want) in values.iter().zip(grad) {
+                    check(entry, want);
+                }
+            }
+        }
+        assert_eq!(lines.next(), None);
+    }
+}
+
 fn tiny_fixture(path: &Path) {
     fs::create_dir(path).unwrap();
     let mut vocab = vec![
