@@ -874,6 +874,8 @@ pub enum BuiltinOp {
     /// `prim::isolate_run(f)`: `f()` under a trap boundary, a trap becoming
     /// `Err((category, message))` (v0.6, behind `isolate::run`).
     IsolateRun,
+    /// Private identity, compared only by the task handler.
+    TaskScope,
     /// `prim::shared_new(v)` / `shared_read(h)` / `shared_swap(h, v)`: the
     /// RCU cell behind `std::shared` (v0.6).
     SharedNew,
@@ -1111,7 +1113,7 @@ impl BuiltinOp {
             StrByteLen | StrCharLen | StrChars | OpenReadDir | OpenWriteDir | StrTrim | StrFromCodepoint | ParseInt | ParseFloat => 1,
             Panic | IsolateRun | SharedNew | SharedRead => 1,
             BytesFromArray | BytesToArray | BytesFromStr | BytesIsUtf8 | BytesToStr => 1,
-            DeviceTakeHandle | DeviceTakeErr | DeviceTakeTensor | DeviceTakeOutputs | DeviceTakeDev => 0,
+            TaskScope | DeviceTakeHandle | DeviceTakeErr | DeviceTakeTensor | DeviceTakeOutputs | DeviceTakeDev => 0,
             DeviceOpen | DeviceClose | DeviceSync | DeviceInfo => 1,
             DeviceCompile | DeviceRun => 3,
             Tensor(op) => op.arity(),

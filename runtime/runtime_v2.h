@@ -205,6 +205,7 @@ _Noreturn void kt_trap(KtCtx *, uint32_t, uint32_t, const char *);
 /* Traps KT_ERR_UNCAUGHT_THROW with "Uncaught error: <msg>" (msg: a borrowed
  * String storage, or NULL when the thrown value is not a string). */
 _Noreturn void kt_trap_uncaught_throw(KtCtx *, uint32_t span, const KtHeader *msg);
+int64_t kt_task_scope(KtCtx *);
 KtResource *kt_resource_reserve(KtCtx *);
 void kt_resource_arm(KtCtx *, KtResource *, KtNativeRelease, void *);
 void kt_resource_arm_fd(KtCtx *, KtResource *, int);

@@ -913,6 +913,7 @@ pub enum RtOp {
     Panic,
     /// v0.6 `std::shared`: an RCU cell (`rt_rcu`) by handle; values are
     /// copied in (borrowed) and out (owned).
+    TaskScope,
     SharedNew,
     SharedRead,
     SharedSwap,
@@ -1386,6 +1387,7 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::StrTrim => rt_spec(vec![s_b], vec![s_o], true, true, "kt_str_trim($c, $0)"),
         RtOp::StrFromCodepoint => rt_spec(vec![i], vec![s_o], true, true, "kt_str_from_codepoint($c, $0)"),
         RtOp::Panic => rt_spec(vec![s_b], vec![u], true, true, "kt_c6_panic($c, $0)"),
+        RtOp::TaskScope => rt_spec(vec![], vec![i], false, true, "kt_task_scope($c)"),
         RtOp::SharedNew => rt_spec(vec![val_b], vec![i], true, true, "kt_c6_shared_new($c, $0)"),
         RtOp::SharedRead => rt_spec(vec![i], vec![val_o], true, true, "kt_c6_shared_read($c, $0)"),
         RtOp::SharedSwap => rt_spec(vec![i, val_b], vec![val_o], true, true, "kt_c6_shared_swap($c, $0, $1)"),

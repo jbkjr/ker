@@ -765,6 +765,7 @@ pub(super) fn builtin_op(name: &str, module: Option<&str>) -> BuiltinOp {
         (Some("prim"), "bytes_to_str") => BytesToStr,
         (Some("prim"), "panic") => Panic,
         (Some("prim"), "isolate_run") => IsolateRun,
+        (Some("prim"), "task_scope") => TaskScope,
         (Some("prim"), "shared_new") => SharedNew,
         (Some("prim"), "shared_read") => SharedRead,
         (Some("prim"), "shared_swap") => SharedSwap,

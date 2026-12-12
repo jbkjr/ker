@@ -132,6 +132,7 @@ fn deep(n: Int) -> Int {
 fn describe(o: Outcome[Int]) -> String {
   match o {
     Done(v) => "done {v}",
+    InvalidTask => "invalid task",
     Cancelled(None) => "cancelled",
     Cancelled(Some(v)) => "cancelled finally {v}",
   }

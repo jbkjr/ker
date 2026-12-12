@@ -4565,6 +4565,7 @@ impl<'p> Lx<'p> {
                 let ut = self.t_prim("Unit");
                 (self.rt(RtOp::Panic, ut, vec![x], sp), IrType::Unit)
             }
+            B::TaskScope => (self.rt(RtOp::TaskScope, it, vec![], sp), IrType::Int),
             B::SharedNew => {
                 let (e, t) = vals[0].clone();
                 let x = self.boxv(sc, e, &t)?;

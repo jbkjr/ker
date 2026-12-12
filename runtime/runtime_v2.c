@@ -508,6 +508,17 @@ _Noreturn void kt_trap_uncaught_throw(KtCtx *c,uint32_t span,const KtHeader *msg
     if (!s) memcpy(buf,"Uncaught error",sizeof "Uncaught error");
     kt_trap(c,KT_ERR_UNCAUGHT_THROW,span,buf);
 }
+/* Task values can cross workers, isolates and separately emitted modules.
+ * Never recycle a scope, even at exhaustion. */
+int64_t kt_task_scope(KtCtx *c) {
+    static _Atomic int64_t last;
+    int64_t n = atomic_load_explicit(&last, memory_order_relaxed);
+    do {
+        if (n == INT64_MAX) kt_trap(c, KT_ERR_OVERFLOW, 0, "task scope exhausted");
+    } while (!atomic_compare_exchange_weak_explicit(&last, &n, n + 1, memory_order_relaxed, memory_order_relaxed));
+    return n + 1;
+}
+
 KtResource *kt_resource_reserve(KtCtx *c) {
     KtResource *r=mem_new(c,sizeof *r); *r=(KtResource){0}; return r;
 }

@@ -431,6 +431,7 @@ pub(crate) struct Machine<'p, 'h> {
     /// first use; `u32::MAX` until then.
     fn_class: Vec<u32>,
     class_ids: HashMap<String, u32>,
+    pub(super) task_scope: i64,
     /// v0.6: the `std::shared` cells (`prim::shared_new` returns an index).
     pub(super) shared_cells: Vec<Value<'p>>,
     /// v1.1: the `std::device` sessions, tensors and kernels.
@@ -545,6 +546,7 @@ impl<'p, 'h> Machine<'p, 'h> {
             depth_limit: MAX_EVAL_FRAMES,
             fn_class: vec![u32::MAX; prog.functions.len()],
             class_ids: HashMap::new(),
+            task_scope: 0,
             shared_cells: Vec::new(),
             device: Default::default(),
             // The same test as native `par_map_prim`.

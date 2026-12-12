@@ -593,6 +593,7 @@ fn main() ! {Console} {
     match o {
       Done(v) => println("done {v}"),
       Cancelled(Some(v)) => println("cancelled, finally {v}"),
+      InvalidTask => println("invalid task"),
       Cancelled(None) => println("cancelled"),
     }
   }
@@ -659,5 +660,36 @@ fn native_process_timeout_kills_the_group_even_after_the_child_exits_and_shells_
         let pid = std::fs::read_to_string(&pidfile).expect("the grandchild wrote its pid");
         let alive = Command::new("kill").args(["-0", pid.trim()]).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
         assert!(!alive, "grandchild {pid} survived the timeout");
+    }
+}
+
+#[test]
+fn task_handles_are_scoped_before_work_or_cleanup() {
+    let t = TempDir::new("scope");
+    t.write("scope.ker", r#"fn main() ! Console {
+  let (expired, _) = task::group(fn() { task::spawn(fn() { 1 }) })
+  let (r, xs) = task::group(fn() {
+    let a = task::spawn(fn() { debug_trace("outer", 10) })
+    let (q, ys) = task::group(fn() {
+      let b = task::spawn_finally(fn() { debug_trace("wrong", 20) }, fn() { debug_trace("cleanup", -20) })
+      let invalid = task::join(a)
+      let rejected = task::try_cancel(a)
+      let _ = debug_trace("after rejection", 0)
+      let accepted = task::try_cancel(b)
+      task::cancel(b)
+      (invalid, rejected, accepted, task::join(b))
+    })
+    task::cancel(expired)
+    (q, ys, task::join(expired), task::join(a), task::join(a))
+  })
+  println(show(r))
+  println(show(xs))
+}
+"#);
+    let (out, eval, native) = parity_full(&t.0, "scope.ker");
+    assert_eq!(out, "((InvalidTask, false, true, Cancelled(Some(-20))), [Cancelled(Some(-20))], InvalidTask, Done(10), Done(10))\n[Done(10)]\n");
+    for err in [eval, native] {
+        let events: Vec<_> = err.lines().filter(|line| line.starts_with("[debug_trace]")).collect();
+        assert_eq!(events, ["[debug_trace] after rejection: 0", "[debug_trace] cleanup: -20", "[debug_trace] outer: 10"]);
     }
 }

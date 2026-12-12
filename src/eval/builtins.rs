@@ -549,6 +549,10 @@ impl<'p, 'h> Machine<'p, 'h> {
                     }
                 }
             }
+            TaskScope => {
+                self.task_scope = self.task_scope.checked_add(1).ok_or_else(|| self.internal("task scope exhausted"))?;
+                Value::Int(self.task_scope)
+            }
             SharedNew => {
                 self.shared_cells.push(a);
                 Value::Int(self.shared_cells.len() as i64 - 1)

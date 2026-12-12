@@ -119,6 +119,7 @@ A task cancelled before it runs reports `Cancelled(None)`, or `Cancelled(Some(v)
 fn describe(o: Outcome[Int]) -> String {
   match o {
     Done(v) => "done {v}",
+    InvalidTask => "invalid task",
     Cancelled(None) => "cancelled",
     Cancelled(Some(v)) => "cancelled, finally {v}",
   }
@@ -146,7 +147,9 @@ fn main() ! Console {
 }
 ```
 
-Task bodies are thunks, so the scope that spawns them owns them. A task cannot leak, and nothing in the language can detach one.
+A handle can escape, but its work cannot. Only the group that spawned it can use it. Joining an expired handle or joining an outer task from an inner group returns `InvalidTask` before running any work. This result never appears in the group's array. Cancelling such a handle has no effect. Use `task::try_cancel(t)` to check group membership as you cancel. It returns `false` for an invalid handle and `true` for a local one, even if it already finished.
+
+**Migration.** Keep the opaque `Task` returned by spawn. Code that constructed or matched `Task(i)` should keep its own index alongside the handle. Add `InvalidTask` to exhaustive `Outcome` matches. The `task::cancel` wrapper still returns `Unit`. The underlying `async_cancel` operation now returns `Bool`.
 
 ### 1.5 The network: `Net`
 
