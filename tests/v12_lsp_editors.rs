@@ -223,6 +223,8 @@ fn product(a: M, b: M) -> M = a @ b
 fn tight(a: M, b: M) -> M = a @b
 fn multi(a: M, b: M) -> M = (a
     @b)
+fn qualified(a: M) -> M = (a
+    @tensor::transpose(a))
 type Event = @tag(1) Idle {}
 ";
     let mut srv = server(None);
@@ -233,7 +235,7 @@ type Event = @tag(1) Idle {}
     let types = |word: &str| toks.iter().filter_map(|&(l, start, len, ty, _)| {
         (utf16_slice(text, l, start, len) == word).then_some(SEMANTIC_TOKEN_TYPES[ty])
     }).collect::<Vec<_>>();
-    assert_eq!(types("@"), ["decorator", "operator", "operator", "operator", "operator", "decorator"]);
+    assert_eq!(types("@"), ["decorator", "operator", "operator", "operator", "operator", "operator", "decorator"]);
     assert_eq!(types("kernel"), ["decorator"]);
     assert_eq!(types("tag"), ["decorator"]);
     assert_eq!(types("b"), ["parameter"; 8]);

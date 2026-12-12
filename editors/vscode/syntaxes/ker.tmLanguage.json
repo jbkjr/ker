@@ -47,7 +47,7 @@
         },
         {
           "comment": "Stacked annotations before a declaration.",
-          "match": "(@)([A-Za-z_][A-Za-z0-9_]*)(?=(?:\\([^()]*\\))?[ \\t]+(?:pub|total|fn|impl)\\b)",
+          "match": "(@)([A-Za-z_][A-Za-z0-9_]*)(?=(?:\\([^()]*\\))?[ \\t]+(?:@[A-Za-z_][A-Za-z0-9_]*(?:\\([^()]*\\))?[ \\t]+)*(?:pub|total|fn|impl|type|test)\\b)",
           "captures": {
             "1": { "name": "punctuation.definition.attribute.ker" },
             "2": { "name": "entity.name.function.decorator.ker" }

@@ -1962,6 +1962,7 @@ fn classify_tokens(text: &str, toks: &[crate::lexer::Token], classes: &Classes, 
             // Keep compact multiplication (`a@b`) from coloring both
             // the operator and the right operand as an annotation.
             Tok::At if matches!(next, Some(Tok::Lower(_)))
+                && !matches!(toks.get(i + 2).map(|t| &t.tok), Some(Tok::ColonColon))
                 && !classes.uses.contains_key(&toks[i + 1].span.end)
                 && (i == after_attribute || !prev.is_some_and(Tok::ends_value) || text[toks[i - 1].span.end..s].contains('\n')) =>
             {

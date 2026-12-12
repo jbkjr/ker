@@ -105,6 +105,8 @@ its first parameter and the input as its second.
 
 **Migrating existing code.** Earlier versions treated `(T,)` as `T`
 outside parameter lists. Remove the comma to keep the scalar type.
+In particular, `Tensor[F32, Fin[2]]` and `Tensor[F32, (Fin[2],)]`
+have different index types even though both have two elements.
 Update expected text for singleton tuples, since `show((42,))` now
 produces `"(42,)"`. Implicit pipes used to evaluate a computed callee
 before the input. To keep that order, bind `let f = make()` before

@@ -151,12 +151,13 @@ test("TextMate and Zed reserve decorator highlighting for annotations", () => {
   const attributes = repository.attributes.patterns.map((p) => new RegExp(p.match));
   const arithmetic = repository.operators.patterns.find((p) => p.name === "keyword.operator.arithmetic.ker");
   assert.ok(new RegExp(arithmetic.match).test("@"));
-  for (const s of ["a @ b", "a@b", "a @b", "a@ b", "a@b @ c", "(a)@kernel", "xs[0]@b"]) {
+  for (const s of ["a @ b", "a@b", "a @b", "a@ b", "a@b @ c", "a@b @c", "(a)@kernel", "xs[0]@b"]) {
     assert.ok(!attributes.some((r) => r.test(s)), s);
   }
   for (const s of ["@kernel total fn mm", "  @tco fn f", "type Event = @tag(1) Idle", "struct X { @codec n: Int }"]) {
     assert.ok(attributes.some((r) => r.exec(s)?.[1] === "@"), s);
   }
+  assert.equal(attributes[1].exec("@kernel @fbip(1) @tco fn f")?.[2], "kernel");
   const highlights = fs.readFileSync(path.join(queries, "highlights.scm"), "utf8");
   assert.match(highlights, /\(attribute\) @attribute/);
   assert.match(highlights, /\(matrix_operator\)[^\]]*\] @operator/);
