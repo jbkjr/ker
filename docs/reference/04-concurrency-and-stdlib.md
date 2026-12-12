@@ -397,13 +397,15 @@ A trace records the exact replies of `Args` and `Env`, so a replay sees the reco
 | `std::bigint` | arbitrary-precision integers: `from_int`, `parse`, `add`, `sub`, `mul`, `div_rem`, `pow`, `compare`, `to_string` |
 | `std::regex` | linear-time regular expressions (Thompson NFA, PikeVM): `compile`, `is_match`, `find`, `find_all`, `captures`, `replace_all` |
 | `std::arena` | `Arena[t]` with generational `Id[t]` handles for graphs and cyclic structures |
-| `std::csv` | RFC 4180 parsing (streaming `feed` / `finish`) and writing (`format_record`) |
+| `std::csv` | RFC 4180 parsing (streaming `feed` / `finish`) and writing (`format_record`, `try_format_record`) |
 | `std::json` | `parse`, `format`, `format_strict` and typed decoders (`as_int`, `field`, ...) with error paths |
 | `std::bytes` | fixed-width integer and float packing (`pack_int`, `unpack_float`, ...) in either byte order |
 | `std::fs` | path algebra (`normalize`, `join_within`, `extension`, ...) and text-file helpers |
 | `std::time` | `Instant`, `Duration`, ISO 8601 / RFC 3339 formatting and parsing |
 | `std::process` | argv-only processes (section 1.6) |
 | `std::cli` | declarative command-line parsing with generated help; `parse_args` reads the program's own arguments (`Args`), and `with_args` / `with_env` fake them in tests |
+
+CSV delimiters must be one Unicode scalar other than double quote, CR or LF. For a delimiter supplied at runtime, `csv::try_format_record` and `csv::try_quote_field` return a `CsvError` on invalid input, as do `csv::parse_with` and `csv::finish`. The string-returning `csv::format_record` and `csv::quote_field` trap on invalid delimiters. Each `feed` call materializes a chunk’s characters and a batch of completed records. `fold_records` takes an array of chunks and also retains its accumulator.
 
 JSON integer tokens must fit a signed 64-bit `Int` (−9223372036854775808 through 9223372036854775807). Overflow gives `E_JSON_NUMBER`. A decimal point or exponent makes a token a float, so `json::as_int` rejects `1.0` and `1e0` with `E_DECODE_TYPE`. The generated `SInt` schema includes both bounds. JSON Schema alone cannot distinguish these spellings from `1`.
 
