@@ -398,6 +398,27 @@ fn apply(text: &str, action: &Json, uri: &str, version: i64) -> String {
 }
 
 #[test]
+fn imported_hole_at_same_span_preserves_local_fill_actions() {
+    let t = Temp::new("hole-span");
+    t.file("ker.toml", "[package]\nname = \"ed\"\nversion = \"0.1.0\"\nedition = \"2026\"\n");
+    let main = "fn f(x: Int) -> Int { ?here }\nuse ed::{g}\nfn main() { println(show(g(1))) }\n";
+    let lib = "pub fn g(z: Int)->Int{?that }\n";
+    assert_eq!(main.find("?here"), lib.find("?that"));
+    t.file("src/lib.ker", lib);
+    t.file("src/main.ker", main);
+    let uri = t.uri("src/main.ker");
+    let mut srv = server(Some(&t.0));
+    let msgs = srv.handle(open(&uri, 1, main));
+    assert_eq!(published(&msgs, &uri), Some(vec!["H_HOLE".to_string()]));
+    for id in [1, 2] {
+        let acts = actions(&mut srv, id, &uri, main);
+        assert!(acts.iter().all(|a| !s(a, "title").contains("?that")), "{acts:?}");
+        let fill = acts.iter().find(|a| s(a, "title") == "Fill ?here with `x` : Int").unwrap_or_else(|| panic!("{acts:?}"));
+        assert_eq!(apply(main, fill, &uri, 1), main.replace("?here", "x"));
+    }
+}
+
+#[test]
 fn repair_edits_are_code_actions_labelled_by_applicability() {
     let mut srv = server(None);
     // machine-applicable: preferred, and applying it fixes the error.

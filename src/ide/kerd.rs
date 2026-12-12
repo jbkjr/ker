@@ -1187,16 +1187,17 @@ impl KerdDb {
             return vec![];
         };
         let c = &e.checked;
-        let spans: Vec<Span> = c
+        let local: Vec<_> = c
             .holes()
             .iter()
             .filter(|h| h.source == c.entry && h.span.end >= lo && h.span.start <= hi)
-            .map(|h| h.span)
             .collect();
-        let missing: Vec<&crate::diag::HoleGoal> = c
-            .holes()
+        // Spans are file-relative. Keep the filtered goals so that an
+        // imported hole at the same offsets cannot populate this cache.
+        let missing: Vec<_> = local
             .iter()
-            .filter(|h| spans.contains(&h.span) && !e.holes.borrow().contains_key(&(h.span.start, h.span.end)))
+            .copied()
+            .filter(|h| !e.holes.borrow().contains_key(&(h.span.start, h.span.end)))
             .collect();
         if !missing.is_empty() {
             let mut cache = e.holes.borrow_mut();
@@ -1205,7 +1206,7 @@ impl KerdDb {
             }
         }
         let cache = e.holes.borrow();
-        let out = spans.iter().filter_map(|s| cache.get(&(s.start, s.end)).cloned()).collect();
+        let out = local.iter().filter_map(|h| cache.get(&(h.span.start, h.span.end)).cloned()).collect();
         drop(cache);
         self.guard_dependents(uri, out)
     }
