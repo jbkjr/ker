@@ -408,7 +408,7 @@ pub fn format_pretty(v: &Json, indent: usize) -> Result<String, JsonError> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodeError {
-    /// `E_DECODE_TYPE`, `E_DECODE_MISSING`, `E_DECODE_UNKNOWN_FIELD`, `E_DECODE_RANGE`, `E_DECODE_INVARIANT`.
+    /// `E_DECODE_TYPE`, `E_DECODE_MISSING`, `E_DECODE_UNKNOWN_FIELD`, `E_DECODE_INVARIANT`.
     pub code: &'static str,
     /// JSON Pointer (RFC 6901) to the offending value.
     pub path: String,

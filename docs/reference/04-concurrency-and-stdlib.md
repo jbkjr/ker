@@ -413,6 +413,10 @@ JSON integer tokens must fit a signed 64-bit `Int` (−9223372036854775808 throu
 
 `json::parse` rejects repeated keys in an object. `json::format` preserves all fields in order, including duplicates. Use `json::format_strict` to reject duplicates with `E_JSON_DUPLICATE_KEY` at any nesting level. Separate objects may reuse a key.
 
+**Migration.** Encode unsigned IDs larger than `Int` as decimal strings to preserve every digit. Earlier versions silently rounded some of these IDs to floats. For CSV, replace multi-character separators such as `", "` with a single scalar such as `","`. Use the `try_` writers if the caller supplies the separator.
+
+In the evaluator, strict duplicate checking can take quadratic time in the number of keys in one object. For large objects that require strict checking, prefer native execution.
+
 ```ker
 use std::bigint
 use std::json
