@@ -394,7 +394,7 @@ A trace records the exact replies of `Args` and `Env`, so a replay sees the reco
 
 | Module | Contents |
 |--------|----------|
-| `std::bigint` | arbitrary-precision integers: `from_int`, `parse`, `add`, `sub`, `mul`, `div_rem`, `pow`, `compare`, `to_string` |
+| `std::bigint` | arbitrary-precision integers: `from_int`, `parse`, `add`, `sub`, `mul`, `div_rem`, `pow`, `compare`, `sort_numeric`, `to_string` |
 | `std::regex` | linear-time regular expressions (Thompson NFA, PikeVM): `compile`, `is_match`, `find`, `find_all`, `captures`, `replace_all` |
 | `std::arena` | `Arena[t]` with generational `Id[t]` handles for graphs and cyclic structures |
 | `std::csv` | RFC 4180 parsing (streaming `feed` / `finish`) and writing (`format_record`, `try_format_record`) |
@@ -404,6 +404,8 @@ A trace records the exact replies of `Args` and `Env`, so a replay sees the reco
 | `std::time` | `Instant`, `Duration`, ISO 8601 / RFC 3339 formatting and parsing |
 | `std::process` | argv-only processes (section 1.6) |
 | `std::cli` | declarative command-line parsing with generated help; `parse_args` reads the program's own arguments (`Args`), and `with_args` / `with_env` fake them in tests |
+
+Use `bigint::compare(a, b)` for numeric comparison (−1, 0, 1) and `bigint::sort_numeric(xs)` for ascending numeric order. For example, `bigint::sort_numeric(map([1, 1000000000, -2], bigint::from_int))` puts −2 first. Generic `sort` and comparison operators use structural order on `BigInt`, comparing the sign flag and then the array of base-10⁹ limbs starting at the least significant limb. This puts 1000000000 before 1.
 
 CSV delimiters must be one Unicode scalar other than double quote, CR or LF. For a delimiter supplied at runtime, `csv::try_format_record` and `csv::try_quote_field` return a `CsvError` on invalid input, as do `csv::parse_with` and `csv::finish`. The string-returning `csv::format_record` and `csv::quote_field` trap on invalid delimiters. Each `feed` call materializes a chunk’s characters and a batch of completed records. `fold_records` takes an array of chunks and also retains its accumulator.
 
