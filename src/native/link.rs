@@ -1261,7 +1261,9 @@ pub fn check_extern_headers(input: &NativeCompileInput, headers: &[PathBuf], pro
     flags.push(src.0.clone().into());
     let out = Command::new(&tc.argv[0]).args(&tc.argv[1..]).args(&flags).output().map_err(|e| NativeError::new("E_NATIVE_CC", format!("{}: {e}", tc.argv[0])))?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
+        // Give only this generated unit a stable name. Keep the compiler's
+        // line and column numbers and the paths of user headers intact.
+        let err = String::from_utf8_lossy(&out.stderr).replace(src.0.to_string_lossy().as_ref(), "<ker-extern-check.c>");
         let mut lines: Vec<&str> = err.lines().filter(|l| l.contains("error")).collect();
         lines.truncate(8);
         return Err(NativeError::new(
