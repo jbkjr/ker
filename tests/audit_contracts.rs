@@ -67,6 +67,49 @@ fn main() ! Console {
 }
 
 #[test]
+fn computed_pipes_evaluate_input_then_callee_then_other_arguments_once() {
+    for (src, want) in [
+        (r#"fn mark(n: Int) -> Int ! Console { println(show(n)); n }
+fn digits(x: Int, y: Int, z: Int) -> Int { 100 * x + 10 * y + z }
+fn main() ! Console {
+    println(show(mark(1) |> { println("callee"); digits }(mark(3), mark(4))))
+    println(show(mark(5) |> { println("callee"); digits }(mark(7), _, mark(8))))
+    println(show({ println("ordinary"); digits }(mark(1), mark(2), mark(3))))
+}"#, "1\ncallee\n3\n4\n134\n5\ncallee\n7\n8\n758\nordinary\n1\n2\n3\n123\n"),
+        (r#"fn add(x: Int, y: Int) -> Int = x + y
+fn sub(x: Int, y: Int) -> Int = x - y
+fn main() ! Console {
+    var f = sub
+    println(show({ f = add; 7 } |> f({ f = sub; 2 })))
+    println(show({ f = add; 7 } |> f({ f = sub; 2 }, _)))
+}"#, "9\n9\n"),
+    ] {
+        let c = checks(src);
+        for verify in [false, true] {
+            let p = ker::lower::lower_program_with(&c, false, verify).unwrap();
+            let mut host = ker::eval::CaptureHost::default();
+            ker::eval::run_main_with(&p, &mut host).unwrap();
+            assert_eq!(host.stdout, want);
+        }
+    }
+}
+
+#[test]
+fn computed_pipe_proofs_observe_callee_mutations_after_the_input() {
+    let src = "fn sum2(a: Int, b: Int) -> Int = a + b
+fn order() -> Int ensures result == 2 {
+    var x = 0
+    let _ = { x = 1; 0 } |> { x = 2; sum2 }(x)
+    x
+}";
+    for call in [src.to_string(), src.replace("sum2 }(x)", "sum2 }(x, _)")] {
+        let c = checks(&call);
+        assert!(c.contracts.iter().any(|r| r.fn_name == "order" && r.status == ContractStatus::Proved));
+        rejects(&call.replace("result == 2", "result == 1"), "E_CONTRACT_FAILS");
+    }
+}
+
+#[test]
 fn implicit_method_pipe_also_proves_input_before_receiver() {
     let src = "fn order() -> Int ensures result == 2 {
     var x = 0

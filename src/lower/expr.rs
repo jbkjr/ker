@@ -480,27 +480,7 @@ impl<'r> Lowerer<'r> {
             }
             ExprKind::Ascribe(x, _) => self.atom(cx, x, b),
             ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
-                if let Some(a) = self.special_call(cx, e, b) {
-                    self.evidence_last(cx, e.id, &a, b);
-                    return a;
-                }
-                let (callee, args) = e.call_parts().unwrap();
-                let mut atoms = Vec::new();
-                let mut tys = Vec::new();
-                let callee_is_name = matches!(callee.kind, ExprKind::Var(_) | ExprKind::Ctor(_));
-                let pre_callee = if callee_is_name { None } else { Some(self.atom(cx, callee, b)) };
-                for a in &args {
-                    atoms.push(self.atom(cx, a, b));
-                    tys.push(self.ety(cx, a));
-                }
-                if pre_callee.is_none() {
-                    self.verify_proved_call(cx, e, &args, &atoms, &tys, b);
-                }
-                let ret = self.ety(cx, e);
-                let res = match pre_callee {
-                    Some(c) => self.bind_rhs(cx, IrRhs::CallIndirect { callee: c, args: atoms }, ret, b),
-                    None => self.call_resolved(cx, callee, atoms, tys, ret, e.span, b),
-                };
+                let res = self.lower_call(cx, e, b);
                 self.evidence_last(cx, e.id, &res, b);
                 res
             }

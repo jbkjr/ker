@@ -2291,172 +2291,49 @@ impl<'r> Prover<'r> {
         // `src/lower/{expr,desugar}.rs`, tracking per-argument mutation marks so
         // an earlier argument is never queried symbolically after a later
         // subexpression mutates a local it mentions.
-        let mut all_args: Vec<&'r Expr> = Vec::new();
-        let mut vals: Vec<AV> = Vec::new();
-        let mut arg_marks: Vec<usize> = Vec::new();
-        let callee: &'r Expr;
-        let mut local_fn_id: Option<NodeId> = None;
-        let target: Option<ValueRef>;
-
-        if let Some(dc) = self.typed.dot_calls.get(&e.id).copied() {
-            let (c, args) = e.resolved_call_parts(self.r).unwrap();
-            callee = c;
-            // Evaluate a pipe's input once, before the receiver,
-            // and save its mutation mark for the actual argument slot.
-            let piped = match &e.kind {
-                ExprKind::Binary(BinOp::Pipe, lhs, _) => Some((lhs.id, env.mutations.len(), self.eval(lhs, env))),
-                _ => None,
-            };
+        let (callee, mut all_args) = e.resolved_call_parts(self.r).unwrap();
+        // The input's mark must precede any mutations in the callee or
+        // receiver, regardless of which parameter the input supplies.
+        let piped = match &e.kind {
+            ExprKind::Binary(BinOp::Pipe, lhs, _) => Some((lhs.id, env.mutations.len(), self.eval(lhs, env))),
+            _ => None,
+        };
+        let mut local_fn_id = None;
+        let target = if let Some(dc) = self.typed.dot_calls.get(&e.id).copied() {
             if let ExprKind::Field(base, _, _) = &callee.kind {
-                let m = env.mutations.len();
-                all_args.push(base);
-                vals.push(self.eval(base, env));
-                arg_marks.push(m);
+                all_args.insert(0, base);
             }
-            for &a in &args {
-                all_args.push(a);
-                if let Some((_, m, v)) = piped.as_ref().filter(|(id, _, _)| *id == a.id) {
-                    arg_marks.push(*m);
-                    vals.push(v.clone());
-                } else {
-                    arg_marks.push(env.mutations.len());
-                    vals.push(self.eval(a, env));
-                }
-            }
-            target = match dc {
+            match dc {
                 crate::infer::DotCall::Fn(v) => Some(v),
                 crate::infer::DotCall::Method(tr, idx) => Some(ValueRef::Method(tr, idx)),
-            };
-        } else if let ExprKind::Binary(BinOp::Pipe, lhs, rhs) = &e.kind {
-            if self.r.pipe_placeholders.contains(&e.id) {
-                if let ExprKind::Call(f, rhs_args) = &rhs.kind {
-                    callee = f;
-                    // `src/lower/desugar.rs`: evaluate `lhs` first, then non-name `f`, then non-placeholder args.
-                    let m_lhs = env.mutations.len();
-                    let lhs_v = self.eval(lhs, env);
-                    let f_is_name = matches!(f.kind, ExprKind::Var(_) | ExprKind::Ctor(_));
-                    if !f_is_name {
-                        self.eval(f, env);
-                        self.trap = true;
-                    }
-                    for a in rhs_args {
-                        if matches!(a.kind, ExprKind::Placeholder) {
-                            all_args.push(lhs);
-                            vals.push(lhs_v.clone());
-                            arg_marks.push(m_lhs);
-                        } else {
-                            let m = env.mutations.len();
-                            all_args.push(a);
-                            vals.push(self.eval(a, env));
-                            arg_marks.push(m);
-                        }
-                    }
-                    target = if !f_is_name {
-                        None
-                    } else {
-                        match self.r.res.get(&f.id) {
-                            Some(Res::Value(v)) => Some(*v),
-                            Some(Res::Local(LocalId(b))) if self.local_fns.contains_key(b) => {
-                                local_fn_id = Some(*b);
-                                None
-                            }
-                            _ => {
-                                self.trap = true;
-                                None
-                            }
-                        }
-                    };
-                } else {
-                    let (c, args) = e.call_parts().unwrap();
-                    callee = c;
-                    let callee_is_name = matches!(callee.kind, ExprKind::Var(_) | ExprKind::Ctor(_));
-                    if !callee_is_name {
-                        self.eval(callee, env);
-                        self.trap = true;
-                    }
-                    for &a in &args {
-                        let m = env.mutations.len();
-                        all_args.push(a);
-                        vals.push(self.eval(a, env));
-                        arg_marks.push(m);
-                    }
-                    target = if !callee_is_name {
-                        None
-                    } else {
-                        match self.r.res.get(&callee.id) {
-                            Some(Res::Value(v)) => Some(*v),
-                            Some(Res::Local(LocalId(b))) if self.local_fns.contains_key(b) => {
-                                local_fn_id = Some(*b);
-                                None
-                            }
-                            _ => {
-                                self.trap = true;
-                                None
-                            }
-                        }
-                    };
-                }
-            } else {
-                // Non-placeholder pipe lowers through `src/lower/expr.rs`: non-name callee first, then `lhs` and remaining args.
-                let (c, args) = e.call_parts().unwrap();
-                callee = c;
-                let callee_is_name = matches!(callee.kind, ExprKind::Var(_) | ExprKind::Ctor(_));
-                if !callee_is_name {
-                    self.eval(callee, env);
-                    self.trap = true;
-                }
-                for &a in &args {
-                    let m = env.mutations.len();
-                    all_args.push(a);
-                    vals.push(self.eval(a, env));
-                    arg_marks.push(m);
-                }
-                target = if !callee_is_name {
-                    None
-                } else {
-                    match self.r.res.get(&callee.id) {
-                        Some(Res::Value(v)) => Some(*v),
-                        Some(Res::Local(LocalId(b))) if self.local_fns.contains_key(b) => {
-                            local_fn_id = Some(*b);
-                            None
-                        }
-                        _ => {
-                            self.trap = true;
-                            None
-                        }
-                    }
-                };
             }
+        } else if !matches!(callee.kind, ExprKind::Var(_) | ExprKind::Ctor(_)) {
+            self.eval(callee, env);
+            self.trap = true;
+            None
         } else {
-            let (c, args) = e.call_parts().unwrap();
-            callee = c;
-            // `src/lower/expr.rs`: evaluate non-name `callee` BEFORE `args`.
-            let callee_is_name = matches!(callee.kind, ExprKind::Var(_) | ExprKind::Ctor(_));
-            if !callee_is_name {
-                self.eval(callee, env);
-                self.trap = true;
-            }
-            for &a in &args {
-                let m = env.mutations.len();
-                all_args.push(a);
-                vals.push(self.eval(a, env));
-                arg_marks.push(m);
-            }
-            target = if !callee_is_name {
-                None
-            } else {
-                match self.r.res.get(&callee.id) {
-                    Some(Res::Value(v)) => Some(*v),
-                    Some(Res::Local(LocalId(b))) if self.local_fns.contains_key(b) => {
-                        local_fn_id = Some(*b);
-                        None
-                    }
-                    _ => {
-                        self.trap = true;
-                        None
-                    }
+            match self.r.res.get(&callee.id) {
+                Some(Res::Value(v)) => Some(*v),
+                Some(Res::Local(LocalId(b))) if self.local_fns.contains_key(b) => {
+                    local_fn_id = Some(*b);
+                    None
                 }
-            };
+                _ => {
+                    self.trap = true;
+                    None
+                }
+            }
+        };
+        let mut vals = Vec::with_capacity(all_args.len());
+        let mut arg_marks = Vec::with_capacity(all_args.len());
+        for &a in &all_args {
+            if let Some((_, m, v)) = piped.as_ref().filter(|(id, _, _)| *id == a.id) {
+                arg_marks.push(*m);
+                vals.push(v.clone());
+            } else {
+                arg_marks.push(env.mutations.len());
+                vals.push(self.eval(a, env));
+            }
         }
 
         // A generic `std` function at a user type runs that type's impls
