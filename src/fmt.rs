@@ -83,6 +83,17 @@ pub fn format_module(m: &Module, comments: &[Comment], src: &str) -> String {
         }
         p.newline();
         p.item(item);
+        // Outside a block, a newline doesn't stop `@` from becoming matmul.
+        if matches!(item.kind, ItemKind::Let(_)) {
+            let starts_with_attr = match m.items.get(i + 1).map(|it| &it.kind) {
+                Some(ItemKind::Fn(f)) => !f.attrs.is_empty(),
+                Some(ItemKind::Impl(imp)) => !imp.unlawful.is_empty(),
+                _ => false,
+            };
+            if starts_with_attr {
+                p.w(";");
+            }
+        }
         p.trailing_comment(item.span.end);
         prev_use = is_use;
         i += 1;
@@ -185,6 +196,27 @@ fn exposes_struct_lit(e: &Expr) -> bool {
     }
 }
 
+/// A trailing constructor can consume the following function body as a struct literal.
+fn ends_in_ctor(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Ctor(_) => true,
+        ExprKind::Binary(_, _, x) | ExprKind::Unary(_, x) | ExprKind::Assert(x) | ExprKind::Return(Some(x))
+        | ExprKind::Comprehension { body: x, generator: true, .. } => ends_in_ctor(x),
+        _ => false,
+    }
+}
+
+/// In match arms newlines don't prevent a call or subtraction after a block.
+fn continues_arm(pat: &Pat) -> bool {
+    match &pat.kind {
+        PatKind::Unit | PatKind::Tuple(_) => true,
+        PatKind::Int(i) => *i < 0,
+        PatKind::Float(f) => f.is_sign_negative(),
+        PatKind::As(_, inner) => continues_arm(inner),
+        _ => false,
+    }
+}
+
 pub fn float_literal(f: f64) -> String {
     let s = format!("{:?}", f);
     if s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("NaN") {
@@ -220,6 +252,7 @@ const SIGNATURE_MAX: usize = 95;
 struct Printer<'a> {
     out: String,
     indent: usize,
+    single_line: bool,
     comments: &'a [Comment],
     next: usize,
     src: &'a str,
@@ -229,7 +262,7 @@ struct Printer<'a> {
 
 impl<'a> Printer<'a> {
     fn new(comments: &'a [Comment], src: &'a str) -> Printer<'a> {
-        Printer { out: String::new(), indent: 0, comments, next: 0, src, pending_blank: false, last_end: 0 }
+        Printer { out: String::new(), indent: 0, single_line: false, comments, next: 0, src, pending_blank: false, last_end: 0 }
     }
 
     fn w(&mut self, s: &str) {
@@ -239,6 +272,10 @@ impl<'a> Printer<'a> {
     fn newline(&mut self) {
         while self.out.ends_with(' ') {
             self.out.pop();
+        }
+        if self.single_line {
+            self.w(" ");
+            return;
         }
         if !self.out.is_empty() {
             self.out.push('\n');
@@ -334,7 +371,7 @@ impl<'a> Printer<'a> {
     }
 
     fn sub(&self) -> Printer<'a> {
-        Printer::new(&[], "")
+        Printer { single_line: self.single_line, ..Printer::new(&[], "") }
     }
 
     fn inline_expr(&self, e: &Expr) -> String {
@@ -379,13 +416,11 @@ impl<'a> Printer<'a> {
                                 s.push(')');
                             }
                             VariantFields::Tuple(_) => {}
+                            VariantFields::Named(fs) if fs.is_empty() => s.push_str(" {}"),
                             VariantFields::Named(fs) => {
                                 s.push_str(" { ");
                                 s.push_str(&fs.iter().map(field_def_to_string).collect::<Vec<_>>().join(", "));
                                 s.push_str(" }");
-                                if fs.is_empty() {
-                                    s = format!("{} {{}}", v.name);
-                                }
                             }
                         }
                         s
@@ -458,8 +493,9 @@ impl<'a> Printer<'a> {
                 self.w("alias ");
                 self.w(&r.name);
                 self.type_params(&r.params);
-                self.w(" = ");
-                self.row(&r.row);
+                self.w(" = {");
+                self.row_contents(&r.row);
+                self.w("}");
             }
             ItemKind::Alias(a) => {
                 self.w(a.vis.prefix());
@@ -467,7 +503,15 @@ impl<'a> Printer<'a> {
                 self.w(&a.name);
                 self.type_params(&a.params);
                 self.w(" = ");
+                // At the start of an alias, only `{field: ...}` is unambiguously a record.
+                let wrap = matches!(&a.ty, TypeExpr::Record { fields, .. } if fields.is_empty());
+                if wrap {
+                    self.w("(");
+                }
                 self.ty(&a.ty);
+                if wrap {
+                    self.w(")");
+                }
             }
             ItemKind::Effect(e) => {
                 self.w(e.vis.prefix());
@@ -953,12 +997,19 @@ impl<'a> Printer<'a> {
             self.w(" ");
         } else {
             self.indent += 2;
-            for c in &f.contracts {
+            for (i, c) in f.contracts.iter().enumerate() {
                 self.comments_before(c.span.start);
                 self.newline();
                 self.w(c.kind.as_str());
                 self.w(" ");
+                let wrap = i + 1 == f.contracts.len() && ends_in_ctor(&c.expr);
+                if wrap {
+                    self.w("(");
+                }
                 self.expr(&c.expr, 0);
+                if wrap {
+                    self.w(")");
+                }
                 self.trailing_comment(c.span.end);
             }
             self.indent -= 2;
@@ -1059,6 +1110,13 @@ impl<'a> Printer<'a> {
         if !bare {
             self.w("{");
         }
+        self.row_contents(r);
+        if !bare {
+            self.w("}");
+        }
+    }
+
+    fn row_contents(&mut self, r: &RowExpr) {
         for (i, l) in r.labels.iter().enumerate() {
             if i > 0 {
                 self.w(", ");
@@ -1080,11 +1138,8 @@ impl<'a> Printer<'a> {
             }
         }
         if let Some(v) = &r.rest {
-            self.w(" | ");
+            self.w(if r.labels.is_empty() { "| " } else { " | " });
             self.w(v);
-        }
-        if !bare {
-            self.w("}");
         }
     }
 
@@ -1126,10 +1181,15 @@ impl<'a> Printer<'a> {
         self.last_end = self.last_end.max(b.span.start + 1);
         self.indent += 2;
         let mut first = true;
-        for s in &b.stmts {
+        for (i, s) in b.stmts.iter().enumerate() {
             self.element_line(s.span().start, first);
             first = false;
             self.stmt(s);
+            // A final expression without `;` becomes the block's return value.
+            let last = i + 1 == b.stmts.len() && b.tail.is_none();
+            if (last && matches!(s, Stmt::Expr(_))) || (!last && self.single_line) {
+                self.w(";");
+            }
             self.trailing_comment(s.span().end);
         }
         if let Some(t) = &b.tail {
@@ -1201,7 +1261,7 @@ impl<'a> Printer<'a> {
     fn prec_of(e: &Expr) -> u8 {
         match &e.kind {
             ExprKind::Binary(op, ..) => op.precedence(),
-            ExprKind::Unary(..) => 8,
+            ExprKind::Unary(..) | ExprKind::Int(i64::MIN) => 8,
             ExprKind::Call(..) | ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Try(_) => 9,
             ExprKind::Lambda(..)
             | ExprKind::If(..)
@@ -1232,7 +1292,8 @@ impl<'a> Printer<'a> {
     fn index(&mut self, i: &Expr) {
         self.w("[");
         match &i.kind {
-            ExprKind::Tuple(items) => self.expr_list(items),
+            // `[i,]` is a scalar index; keep the parentheses in `[(i,)]`.
+            ExprKind::Tuple(items) if items.len() > 1 => self.expr_list(items),
             _ => self.expr(i, 0),
         }
         self.w("]");
@@ -1284,7 +1345,11 @@ impl<'a> Printer<'a> {
                     match part {
                         InterpPart::Lit(l) => push_source_str(&mut s, l),
                         InterpPart::Expr { expr: x, spec } => {
-                            let inner = self.inline_expr(x);
+                            // A literal newline terminates the surrounding string.
+                            let mut p = self.sub();
+                            p.single_line = true;
+                            p.expr(x, 0);
+                            let inner = p.out;
                             s.push('{');
                             if inner.starts_with('{') {
                                 s.push(' ');
@@ -1452,10 +1517,8 @@ impl<'a> Printer<'a> {
                 self.head(scrut);
                 self.w(" {");
                 self.indent += 2;
-                let mut first = true;
-                for a in arms {
-                    self.element_line(a.span.start, first);
-                    first = false;
+                for (i, a) in arms.iter().enumerate() {
+                    self.element_line(a.span.start, i == 0);
                     self.pat(&a.pat);
                     if let Some(g) = &a.guard {
                         self.w(" if ");
@@ -1463,7 +1526,11 @@ impl<'a> Printer<'a> {
                     }
                     self.w(" => ");
                     self.expr(&a.body, 0);
-                    self.arm_comma(&a.body);
+                    if arms.get(i + 1).is_some_and(|next| continues_arm(&next.pat)) {
+                        self.w(",");
+                    } else {
+                        self.arm_comma(&a.body);
+                    }
                     self.trailing_comment(a.span.end);
                 }
                 self.comments_before(e.span.end.saturating_sub(1));
@@ -1558,6 +1625,9 @@ impl<'a> Printer<'a> {
             ExprKind::Tuple(items) => {
                 self.w("(");
                 self.expr_list(items);
+                if items.len() == 1 {
+                    self.w(",");
+                }
                 self.w(")");
             }
             ExprKind::Ascribe(x, t) => {
