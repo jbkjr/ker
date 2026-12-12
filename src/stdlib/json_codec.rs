@@ -1,11 +1,14 @@
 //! `std::json`: a strict RFC 8259 codec, typed encode/decode, and JSON
 //! Schema (Draft 2020-12) generation.
 //!
-//! [`parse`] accepts exactly RFC 8259 JSON (no trailing commas, comments,
+//! [`parse`] reads RFC 8259 JSON (no trailing commas, comments,
 //! single quotes, leading zeros, bare control characters or lone
 //! surrogates), with depth and size limits, and reports errors with line
 //! and column. Values reuse [`crate::json::Json`]. [`format`] refuses
-//! non-finite floats, which JSON cannot carry.
+//! non-finite floats. [`format_strict`] also rejects duplicate keys.
+//! Integer tokens must fit an i64. Decimal and exponent forms are floats,
+//! even when integral. JSON Schema expresses the bounds but cannot enforce
+//! this lexical distinction.
 //!
 //! [`Encode`] / [`Decode`] map Rust types to and from JSON. Decoding an
 //! opaque type goes through [`decode_opaque`], which runs the type's
@@ -211,9 +214,13 @@ impl P<'_> {
         }
         let text = std::str::from_utf8(&self.s[start..self.i]).expect("ASCII number");
         if !is_float {
-            if let Ok(v) = text.parse::<i64>() {
-                return Ok(Json::Int(v));
-            }
+            return match text.parse::<i64>() {
+                Ok(v) => Ok(Json::Int(v)),
+                Err(_) => {
+                    self.i = start;
+                    self.err("E_JSON_NUMBER", "integer outside the signed 64-bit range")
+                }
+            };
         }
         match text.parse::<f64>() {
             Ok(v) if v.is_finite() => Ok(Json::Float(v)),
@@ -314,7 +321,7 @@ pub fn parse_with(text: &str, limits: &Limits) -> Result<Json, JsonError> {
     Ok(v)
 }
 
-fn write_value(v: &Json, out: &mut String, indent: Option<usize>, level: usize) -> Result<(), JsonError> {
+fn write_value(v: &Json, out: &mut String, indent: Option<usize>, level: usize, strict: bool) -> Result<(), JsonError> {
     let nl = |out: &mut String, level: usize| {
         if let Some(n) = indent {
             out.push('\n');
@@ -340,7 +347,7 @@ fn write_value(v: &Json, out: &mut String, indent: Option<usize>, level: usize) 
                     out.push(',');
                 }
                 nl(out, level + 1);
-                write_value(x, out, indent, level + 1)?;
+                write_value(x, out, indent, level + 1, strict)?;
             }
             if !xs.is_empty() {
                 nl(out, level);
@@ -349,7 +356,11 @@ fn write_value(v: &Json, out: &mut String, indent: Option<usize>, level: usize) 
         }
         Json::Object(fs) => {
             out.push('{');
+            let mut seen = std::collections::BTreeSet::new();
             for (i, (k, x)) in fs.iter().enumerate() {
+                if strict && !seen.insert(k) {
+                    return Err(JsonError { code: "E_JSON_DUPLICATE_KEY", line: 0, col: 0, message: format!("duplicate key `{k}`") });
+                }
                 if i > 0 {
                     out.push(',');
                 }
@@ -359,7 +370,7 @@ fn write_value(v: &Json, out: &mut String, indent: Option<usize>, level: usize) 
                 if indent.is_some() {
                     out.push(' ');
                 }
-                write_value(x, out, indent, level + 1)?;
+                write_value(x, out, indent, level + 1, strict)?;
             }
             if !fs.is_empty() {
                 nl(out, level);
@@ -370,18 +381,25 @@ fn write_value(v: &Json, out: &mut String, indent: Option<usize>, level: usize) 
     Ok(())
 }
 
-/// Compact RFC 8259 text.
-pub fn format(v: &Json) -> Result<String, JsonError> {
+fn render(v: &Json, indent: Option<usize>, strict: bool) -> Result<String, JsonError> {
     let mut out = String::new();
-    write_value(v, &mut out, None, 0)?;
+    write_value(v, &mut out, indent, 0, strict)?;
     Ok(out)
 }
 
-/// Indented RFC 8259 text.
+/// Compact text preserving all fields in order, including duplicate keys.
+pub fn format(v: &Json) -> Result<String, JsonError> {
+    render(v, None, false)
+}
+
+/// Like [`format`], rejecting duplicate keys within any object as [`parse`] does.
+pub fn format_strict(v: &Json) -> Result<String, JsonError> {
+    render(v, None, true)
+}
+
+/// Indented text preserving all fields in order, including duplicate keys.
 pub fn format_pretty(v: &Json, indent: usize) -> Result<String, JsonError> {
-    let mut out = String::new();
-    write_value(v, &mut out, Some(indent), 0)?;
-    Ok(out)
+    render(v, Some(indent), false)
 }
 
 // ---------------------------------------------------------------------------
@@ -492,8 +510,6 @@ impl Decode for i64 {
     fn decode(v: &Json) -> Result<i64, DecodeError> {
         match v {
             Json::Int(i) => Ok(*i),
-            Json::Float(f) if f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15 => Ok(*f as i64),
-            Json::Float(_) => Err(DecodeError::new("E_DECODE_RANGE", "expected an integer")),
             _ => Err(type_err("an integer", v)),
         }
     }
@@ -771,8 +787,6 @@ mod tests {
     fn strict_rfc8259_parsing() {
         let v = parse(r#" {"a": [1, -2.5e3, true, null, "x\u00e9\ud83d\ude00\n"], "b": {}} "#).unwrap();
         assert_eq!(format(&v).unwrap(), r#"{"a":[1,-2500.0,true,null,"xé😀\n"],"b":{}}"#);
-        assert_eq!(parse("9223372036854775807").unwrap(), Json::Int(i64::MAX));
-        assert!(matches!(parse("9223372036854775808").unwrap(), Json::Float(_)));
         for bad in ["", "[1,]", "{\"a\":1,}", "01", "1.", ".5", "-", "1e", "'x'", "[1 2]", "\"\\x\"", "\"a\nb\"", "\"\\ud800\"", "\"\\udc00\"", "nul", "1 2", "{a:1}", "// c\n1", "NaN", "1e999"] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
@@ -784,6 +798,40 @@ mod tests {
         assert_eq!((e.line, e.col), (3, 2));
         assert_eq!(format(&Json::Float(f64::NAN)).unwrap_err().code, "E_JSON_NONFINITE");
         assert_eq!(format_pretty(&parse(r#"{"a":[1,2],"b":{}}"#).unwrap(), 2).unwrap(), "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {}\n}");
+    }
+
+    #[test]
+    fn integer_tokens_are_exact_and_typed() {
+        for n in [i64::MIN, -9007199254740993, 0, 9007199254740993, i64::MAX] {
+            let text = n.to_string();
+            assert_eq!(from_str::<i64>(&text).unwrap(), n);
+            assert_eq!(format(&parse(&text).unwrap()).unwrap(), text);
+        }
+        for token in ["9223372036854775808", "9223372036854775809", "-9223372036854775809", "18446744073709551616"] {
+            let e = parse(&format!("[\n {token}]")).unwrap_err();
+            assert_eq!((e.code, e.line, e.col), ("E_JSON_NUMBER", 2, 2));
+        }
+        for token in ["1.0", "1e0", "-0E+2", "9223372036854775808.0", "1.5"] {
+            let v = parse(token).unwrap();
+            assert!(matches!(v, Json::Float(_)));
+            assert_eq!(i64::decode(&v).unwrap_err().code, "E_DECODE_TYPE");
+            assert!(matches!(parse(&format(&v).unwrap()), Ok(Json::Float(_))));
+        }
+        let schema = to_json_schema(&i64::schema(), &[]);
+        assert_eq!(schema.get("minimum"), Some(&Json::Int(i64::MIN)));
+        assert_eq!(schema.get("maximum"), Some(&Json::Int(i64::MAX)));
+    }
+
+    #[test]
+    fn strict_output_checks_keys_per_object() {
+        let opts = Limits { reject_duplicate_keys: false, ..Limits::default() };
+        let v = parse_with(r#"{"x":[{"a":1,"\u0061":2}]}"#, &opts).unwrap();
+        assert_eq!(format(&v).unwrap(), r#"{"x":[{"a":1,"a":2}]}"#);
+        assert!(format_pretty(&v, 2).is_ok());
+        assert_eq!(format_strict(&v).unwrap_err().code, "E_JSON_DUPLICATE_KEY");
+        let text = r#"{"z":[{"z":1},{"z":2}],"a":null}"#;
+        assert_eq!(format_strict(&parse(text).unwrap()).unwrap(), text);
+        assert_eq!(format_strict(&Json::Float(f64::INFINITY)).unwrap_err().code, "E_JSON_NONFINITE");
     }
 
     #[derive(Debug, PartialEq)]

@@ -398,12 +398,16 @@ A trace records the exact replies of `Args` and `Env`, so a replay sees the reco
 | `std::regex` | linear-time regular expressions (Thompson NFA, PikeVM): `compile`, `is_match`, `find`, `find_all`, `captures`, `replace_all` |
 | `std::arena` | `Arena[t]` with generational `Id[t]` handles for graphs and cyclic structures |
 | `std::csv` | RFC 4180 parsing (streaming `feed` / `finish`) and writing (`format_record`) |
-| `std::json` | `parse`, `format` and typed decoders (`as_int`, `field`, ...) with error paths |
+| `std::json` | `parse`, `format`, `format_strict` and typed decoders (`as_int`, `field`, ...) with error paths |
 | `std::bytes` | fixed-width integer and float packing (`pack_int`, `unpack_float`, ...) in either byte order |
 | `std::fs` | path algebra (`normalize`, `join_within`, `extension`, ...) and text-file helpers |
 | `std::time` | `Instant`, `Duration`, ISO 8601 / RFC 3339 formatting and parsing |
 | `std::process` | argv-only processes (section 1.6) |
 | `std::cli` | declarative command-line parsing with generated help; `parse_args` reads the program's own arguments (`Args`), and `with_args` / `with_env` fake them in tests |
+
+JSON integer tokens must fit a signed 64-bit `Int` (−9223372036854775808 through 9223372036854775807). Overflow gives `E_JSON_NUMBER`. A decimal point or exponent makes a token a float, so `json::as_int` rejects `1.0` and `1e0` with `E_DECODE_TYPE`. The generated `SInt` schema includes both bounds. JSON Schema alone cannot distinguish these spellings from `1`.
+
+`json::parse` rejects repeated keys in an object. `json::format` preserves all fields in order, including duplicates. Use `json::format_strict` to reject duplicates with `E_JSON_DUPLICATE_KEY` at any nesting level. Separate objects may reuse a key.
 
 ```ker
 use std::bigint
