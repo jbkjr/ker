@@ -1113,3 +1113,56 @@ fn effect_ops_are_newline_separated_and_never_is_abortive() {
     assert_eq!(fmt("effect E { get() -> Int, }"), "effect E { get() -> Int }\n");
     assert_eq!(fmt("effect E { stop(msg: String) -> Never }"), "effect E { stop(msg: String) -> Never }\n");
 }
+
+#[test]
+fn floor_div_identifier_needs_a_numeric_binding_in_scope() {
+    for (src, warn) in [
+        ("fn q(a: Int, b: Int) -> Int { a // b\n}", true),
+        ("fn q(a: Int) -> Int { let b = 2; a + 1 // b\n}", true),
+        ("fn q(a: Float, b: Float) -> Float { a//b\n}", true),
+        ("fn q(a: Int, b: String) -> Int { a // b\n}", false),
+        ("fn q(a: String, b: Int) -> String { a // b\n}", false),
+        ("fn q(a: Int, b: Int) -> Int { let b = false; a // b\n}", false),
+        ("fn q(a: Int, b: Int) -> Int { a // b is optional\n}", false),
+        ("fn q(a: Int, b: Int) -> Int { a\n // b\n}", false),
+        ("fn q(a: Int) -> Int { a // result\n}", false),
+        ("fn q(a: Int) -> Int { let b = a // b\n b }", false),
+    ] {
+        for text in [src, &fmt(src)] {
+            let c = driver::check_str("q.ker", text);
+            assert!(c.ok(), "{text}\n{}", c.render());
+            let ws: Vec<_> = c.user_diagnostics().filter(|d| d.code == "W_PYTHON_FLOOR_DIV").collect();
+            assert_eq!(ws.len(), usize::from(warn), "{text}\n{}", c.render());
+            if let Some(w) = ws.first() {
+                assert_eq!(w.severity, Severity::Warning);
+                assert!(text[w.span.start..w.span.end].starts_with("//"));
+                assert!(w.hint.as_deref().unwrap().contains("floor_div"));
+            }
+        }
+    }
+}
+
+#[test]
+fn operator_hints_preserve_valid_grouping_and_binding_arrows() {
+    let err = assert_error("fn f(n) { n<-1 }", "E_PARSE");
+    assert!(err.hint.unwrap().contains("n < -1"));
+    parse_ok("fn f(n) { with x <- g(n); x < -1 }");
+    for src in ["fn f() = 1 < 2 < 3", "fn f() = true == false == false"] {
+        let warning = |text| parse(text).1.iter().any(|d| d.code == "W_CHAINED_COMPARISON" && d.hint.as_deref().unwrap().contains("and"));
+        assert!(warning(src));
+        assert!(!warning(&fmt(src)));
+    }
+    for (src, hint) in [
+        ("fn f() = not 1 == 2", "not (a == b)"),
+        ("fn inc(n: Int) = n + 1\nfn f() = 1 |> inc == 2", "(x |> f) == y"),
+        ("fn f() -> Int { 1; }", "Remove the final"),
+    ] {
+        let c = driver::check_str("ops.ker", src);
+        assert!(c.errors().any(|d| d.hint.as_deref().is_some_and(|h| h.contains(hint))), "{}", c.render());
+    }
+    for body in ["{}", "{ let x = 1 }", "{ var x = 1; x += 1 }"] {
+        let c = driver::check_str("ops.ker", &format!("fn f() -> Int {body}"));
+        assert!(c.errors().any(|d| d.message.contains("no final expression")), "{}", c.render());
+        assert!(!c.render().contains("Remove the final"));
+    }
+}

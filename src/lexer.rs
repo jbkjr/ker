@@ -376,16 +376,7 @@ pub fn lex_range(src: &str, lo: usize, hi: usize, source: SourceId) -> Lexed {
             if !doc {
                 if let Some(prev) = out.tokens.last() {
                     if prev.tok.ends_value() && !src[prev.span.end..start].contains('\n') && looks_like_floor_div(&text[2..]) {
-                        let operand = text[2..].trim();
-                        out.diagnostics.push(
-                            Diagnostic::warning(
-                                "W_PYTHON_FLOOR_DIV",
-                                source,
-                                Span::new(start, start + text.len()),
-                                format!("`// {}` after a value is a comment in Ker, not Python floor division.", operand),
-                            )
-                            .with_hint("Use `floor_div(a, b)` for floor division (or `int::quot(a, b)` to truncate toward zero); if it really is a comment, reword it or move it to its own line."),
-                        );
+                        out.diagnostics.push(floor_div_warning(source, Span::new(start, start + text.len()), text[2..].trim()));
                     }
                 }
             }
@@ -764,10 +755,18 @@ fn skip_string(bytes: &[u8], mut i: usize, nesting: usize) -> Result<usize, usiz
     Err(i)
 }
 
-/// Does the text of a `//` comment that follows a value read like the right
-/// operand of Python's `a // b` (`2`, `n`, `(a + b)`, `len(xs) + 1`) rather
-/// than prose (`the total`)? One operand, then the end of the comment or an
-/// operator/closing punctuation.
+pub(crate) fn floor_div_warning(source: SourceId, span: Span, operand: &str) -> Diagnostic {
+    Diagnostic::warning(
+        "W_PYTHON_FLOOR_DIV",
+        source,
+        span,
+        format!("Ker reads `// {}` after a value as a comment.", operand),
+    )
+    .with_hint("Use `floor_div(a, b)` for floor division or `int::quot(a, b)` to truncate toward zero. Move an intentional comment to its own line.")
+}
+
+/// A literal or compound operand followed by punctuation or end of line.
+/// A lone identifier needs lexical scope and numeric types (see inference).
 fn looks_like_floor_div(body: &str) -> bool {
     let b = body.trim();
     let bytes = b.as_bytes();

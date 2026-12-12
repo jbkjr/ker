@@ -42,6 +42,11 @@ impl<'r> Infer<'r> {
             }
         }
         self.out.expr_types.insert(e.id, t.clone());
+        if let Some(c) = self.floor_div_comments.get_mut(&(self.source, e.span.end)) {
+            // Several nested expressions can end at the same byte. Use
+            // the outermost one and the nearest binding, including shadows.
+            c.operands = self.scope.iter().rev().find(|(_, n)| n == c.name).map(|(id, _)| (e.id, *id));
+        }
         t
     }
 
@@ -772,8 +777,14 @@ impl<'r> Infer<'r> {
                 Ty::bool()
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let mark = self.diags.len();
                 let lt = self.expr(l, None);
                 self.expr(rhs, Some(&lt));
+                if matches!(l.kind, ExprKind::Unary(UnOp::Not, _)) && self.diags.len() > mark && self.slice(l.span).starts_with("not") {
+                    if let Some(d) = self.diags[mark..].iter_mut().find(|d| d.code == "E_TYPE_MISMATCH" && d.hint.is_none()) {
+                        d.hint = Some("`not` binds before comparisons. To negate the comparison, write `not (a == b)`.".into());
+                    }
+                }
                 if matches!(op, BinOp::Eq | BinOp::Ne) && is_pure_path(l) && is_pure_path(rhs) && self.slice(l.span).trim() == self.slice(rhs.span).trim() {
                     self.self_cmps.push((lt.clone(), e.span, self.source, op == BinOp::Eq));
                 }
@@ -1159,7 +1170,10 @@ impl<'r> Infer<'r> {
                 } else {
                     format!("`{}` is a `{}`, not a function, so it can't be called.", name, self.show(&other))
                 };
-                self.error("E_NOT_A_FUNCTION", callee.span, msg);
+                let d = self.error("E_NOT_A_FUNCTION", callee.span, msg);
+                if matches!(e.kind, ExprKind::Binary(BinOp::Pipe, ..)) && matches!(callee.kind, ExprKind::Binary(..)) {
+                    d.hint = Some("`|>` binds more loosely than every other operator. To compare the result, write `(x |> f) == y`.".into());
+                }
                 for a in args {
                     self.expr(a, None);
                 }
@@ -1339,9 +1353,14 @@ impl<'r> Infer<'r> {
                     let saved = self.s.clone();
                     if self.s.unify(exp, &Ty::unit()).is_err() {
                         self.s = saved;
-                        let msg = format!("This block ends with `;`, so it produces `()`, but `{}` is expected.", self.show(exp));
-                        let d = self.error("E_TYPE_MISMATCH", span, msg);
-                        d.hint = Some("Remove the final `;` to return the last expression.".into());
+                        let want = self.show(exp);
+                        if matches!(b.stmts.last(), Some(Stmt::Expr(_))) {
+                            let msg = format!("This block ends with `;`, so it produces `()`, but `{want}` is expected.");
+                            self.error("E_TYPE_MISMATCH", span, msg).hint = Some("Remove the final `;` to return the last expression.".into());
+                        } else {
+                            let msg = format!("This block has no final expression, so it produces `()`, but `{want}` is expected.");
+                            self.error("E_TYPE_MISMATCH", span, msg).hint = Some(format!("End the block with an expression of type `{want}`."));
+                        }
                     }
                 }
                 Ty::unit()

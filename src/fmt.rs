@@ -356,7 +356,9 @@ impl<'a> Printer<'a> {
         self.last_end = self.last_end.max(end);
         if self.next < self.comments.len() {
             let c = &self.comments[self.next];
-            if c.span.start >= end && !self.src[end.min(self.src.len())..c.span.start.min(self.src.len())].contains('\n') {
+            // `let b = 2; a // b` belongs to `a`, even on the same line.
+            let gap = self.src.get(end..c.span.start);
+            if gap.is_some_and(|s| s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b';' | b','))) {
                 let text = c.text.trim_end().to_string();
                 let cend = c.span.end;
                 self.w(" ");

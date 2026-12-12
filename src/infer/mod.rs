@@ -495,6 +495,37 @@ pub(crate) fn for_each_stmt_from<'a>(b: &'a Block, start: usize, f: &mut dyn FnM
     }
 }
 
+/// A one-word trailing comment is usually prose. Index candidates by
+/// the preceding expression's end, resolve the word while its scope is
+/// live, then check both types after numeric defaulting.
+struct FloorDivComment<'r> {
+    name: &'r str,
+    span: Span,
+    operands: Option<(NodeId, NodeId)>,
+}
+
+fn floor_div_comments(r: &Resolved) -> HashMap<(SourceId, usize), FloorDivComment<'_>> {
+    let mut out = HashMap::new();
+    SOURCE_TEXT.with(|texts| {
+        let texts = texts.borrow();
+        for m in &r.modules {
+            let Some(src) = texts.get(&m.source) else { continue };
+            for c in &m.comments {
+                let Some(name) = c.text.strip_prefix("//").map(str::trim) else { continue };
+                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || name.as_bytes()[0].is_ascii_digit() {
+                    continue;
+                }
+                let Some(before) = src.get(..c.span.start) else { continue };
+                let before = before.trim_end_matches([' ', '\t']);
+                if !before.is_empty() && !before.ends_with(['\n', '}', ';']) {
+                    out.insert((m.source, before.len()), FloorDivComment { name, span: c.span, operands: None });
+                }
+            }
+        }
+    });
+    out
+}
+
 pub struct Infer<'r> {
     pub(super) r: &'r Resolved,
     pub(super) s: Subst,
@@ -528,6 +559,7 @@ pub struct Infer<'r> {
     /// Expression statements, checked once their types are known: a
     /// discarded value that is not `()` is `E_UNUSED_VALUE`.
     pub(super) unused: Vec<(Ty, Span, SourceId)>,
+    floor_div_comments: HashMap<(SourceId, usize), FloorDivComment<'r>>,
     pub(super) holes: Vec<HoleRec>,
     pub(super) mono: HashMap<DefId, Ty>,
     pub(super) sigs: HashMap<DefId, SigInfo>,
@@ -654,6 +686,7 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
         matches: Vec::new(),
         irrefutable: Vec::new(),
         unused: Vec::new(),
+        floor_div_comments: floor_div_comments(r),
         holes: Vec::new(),
         mono: HashMap::new(),
         sigs: HashMap::new(),
@@ -1571,6 +1604,13 @@ impl<'r> Infer<'r> {
         }
         for t in self.out.binder_types.values_mut() {
             *t = z(t);
+        }
+        for (&(source, _), c) in &self.floor_div_comments {
+            let Some((expr, binder)) = c.operands else { continue };
+            let numeric = |ty: Option<&Ty>| matches!(ty, Some(Ty::Con(con, _)) if con.is_numeric());
+            if numeric(self.out.expr_types.get(&expr)) && numeric(self.out.binder_types.get(&binder)) {
+                self.diags.push(crate::lexer::floor_div_warning(source, c.span, c.name));
+            }
         }
         for t in self.out.pat_types.values_mut() {
             *t = z(t);

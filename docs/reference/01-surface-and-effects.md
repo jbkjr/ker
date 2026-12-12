@@ -50,6 +50,68 @@ Law Zero governs comparisons. Even a pure function can distinguish equal floats 
 - `pub opaque struct Secret { ... }` hides fields outside its module and auto-derives nothing externally unless the owning module opts in via `derive(...)` or an `impl`.
 - `pub alias Name = ...` defines either a **type alias** or a **row alias** (e.g. `pub alias Console = {Stdout, Stderr, Stdin}`, `pub alias FS = {ReadFS, WriteFS}`) depending on its right-hand side.
 
+### 1.5 Singleton tuples and function parameters
+
+A comma makes a one-element tuple. In `let p: (Int,) = (42,)`, both
+`p.0` and the `n` in `let (n,) = p` give the integer 42. Without the
+comma, `(Int)` groups a type and `(42)` groups a value. The empty tuple
+`()` is unit.
+
+Immediately before `->`, parentheses list **parameters**. Both
+`(Int) -> Bool` and `(Int,) -> Bool` take one integer. Use
+`((Int,)) -> Bool` for one singleton tuple, and `(Int) -> (Bool,)` to
+return one.
+
+### 1.6 Operator precedence and line breaks
+
+From tightest to loosest, operators on the same line below share a level.
+Binary operators associate to the left.
+
+1. Postfix calls `f(x)`, indexing `xs[i]`, field access `x.name` and try `x?`
+2. Prefix `-` and `not`
+3. `*`, `/`, `%` and matrix multiplication `@`
+4. `+` and `-`
+5. `++`
+6. `==`, `!=`, `<`, `<=`, `>` and `>=`
+7. `and`
+8. `or`
+9. `|>`
+
+Write `not (x == y)` to negate a comparison and `(x |> f) == y` to
+compare the output of a pipe. Ker reads `a < b < c` as `(a < b) < c`.
+For a range check, write `a < b and b < c`. Bind a computed middle value
+to a local first so it runs once. Separate `<` and `-` in `n < -1`,
+since `<-` is the binding arrow in `with`. Two slashes always start a
+comment. Use `floor_div(a, b)` for integer floor division.
+
+In a block or an expression-bodied function, a newline after a complete
+expression ends it unless the next line starts with `.`, `|>`, `++`, `and`
+or `or`. A leading `-` starts a negation. For subtraction or matrix
+multiplication across lines, put the operator at the end of the first
+line or wrap the expression in parentheses. Newlines inside parentheses
+and brackets do not separate statements. A final expression supplies a
+block's value. A trailing `;` discards it. An empty block or a block
+ending with a declaration or assignment yields `()`.
+
+### 1.7 Pipe evaluation and migration
+
+The input runs once, then the computed function or method receiver,
+then the remaining arguments from left to right. In `x() |> make()(y())`,
+the call to `make` returns a function that receives the values of `x`
+and `y` in that order. In `x() |> make()(y(), _)`, evaluation still
+runs `x`, `make`, `y`. The placeholder changes the parameter position
+only. A method such as `x() |> receiver().f(y())` gets the receiver as
+its first parameter and the input as its second.
+
+**Migrating existing code.** Earlier versions treated `(T,)` as `T`
+outside parameter lists. Remove the comma to keep the scalar type.
+Update expected text for singleton tuples, since `show((42,))` now
+produces `"(42,)"`. Implicit pipes used to evaluate a computed callee
+before the input. To keep that order, bind `let f = make()` before
+`x() |> f(y())`. If an argument reassigns a mutable function variable,
+the pipe now uses the function selected immediately after the input.
+Bind the arguments and the desired function explicitly if order matters.
+
 ---
 
 ## 2. Local `var`, Loops, and `with`
