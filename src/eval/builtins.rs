@@ -70,7 +70,8 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             ("RuntimeStats", "bench_report_stats") => {
                 let label = str_arg(0).ok_or_else(|| bad(self))?;
-                let stats = self.stats.since(&self.bench_mark);
+                let mut stats = self.stats.since(&self.bench_mark);
+                (stats.shared_cells, stats.snapshot_bytes) = self.shared_stats.get();
                 self.host.bench_report_stats(&label, &stats);
                 Ok(Value::Unit)
             }
@@ -553,19 +554,14 @@ impl<'p, 'h> Machine<'p, 'h> {
                 self.task_scope = self.task_scope.checked_add(1).ok_or_else(|| self.internal("task scope exhausted"))?;
                 Value::Int(self.task_scope)
             }
-            SharedNew => {
-                self.shared_cells.push(a);
-                Value::Int(self.shared_cells.len() as i64 - 1)
-            }
+            SharedNew => Value::Shared(super::value::SharedValue::new(a, self.shared_stats.clone())
+                .ok_or_else(|| self.trap(TrapCategory::Internal, "E_TRAP_SHARED", "shared::new: the value cannot be shared"))?),
             SharedRead | SharedSwap => {
-                let h = self.int(&a)?;
-                let Some(slot) = usize::try_from(h).ok().filter(|i| *i < self.shared_cells.len()) else {
-                    return Err(self.internal("shared: not a cell handle"));
-                };
+                let Value::Shared(cell) = &a else { return Err(self.internal("shared: not a cell handle")) };
                 if op == SharedRead {
-                    self.shared_cells[slot].clone()
+                    cell.read()
                 } else {
-                    std::mem::replace(&mut self.shared_cells[slot], b)
+                    cell.swap(b).ok_or_else(|| self.trap(TrapCategory::Internal, "E_TRAP_SHARED", "shared::swap: cyclic or non-transferable snapshot"))?
                 }
             }
             StrSplit => {

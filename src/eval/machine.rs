@@ -432,8 +432,8 @@ pub(crate) struct Machine<'p, 'h> {
     fn_class: Vec<u32>,
     class_ids: HashMap<String, u32>,
     pub(super) task_scope: i64,
-    /// v0.6: the `std::shared` cells (`prim::shared_new` returns an index).
-    pub(super) shared_cells: Vec<Value<'p>>,
+    /// Counters only. Handles own the cells, including across nested calls.
+    pub(super) shared_stats: super::value::SharedStats,
     /// v1.1: the `std::device` sessions, tensors and kernels.
     pub(super) device: super::device::DeviceState<'p>,
     /// v1.0-final (Fable H1): the prelude's `par_map` instances (the
@@ -547,7 +547,7 @@ impl<'p, 'h> Machine<'p, 'h> {
             fn_class: vec![u32::MAX; prog.functions.len()],
             class_ids: HashMap::new(),
             task_scope: 0,
-            shared_cells: Vec::new(),
+            shared_stats: Default::default(),
             device: Default::default(),
             // The same test as native `par_map_prim`.
             par_map_fns: prog

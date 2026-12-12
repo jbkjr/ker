@@ -41,16 +41,17 @@ static void copy_msg(char *dst, size_t cap, const char *msg) {
  * ====================================================================== */
 
 #define XV6_MAGIC (KT_V6_EPOCH_DICT & ~UINT64_C(0xff))
-enum { XN_FIXED = 1, XN_STORAGE = 2, XN_ORD = 3, XN_V6 = 4, XN_SHAPE = 5, XN_TENSOR = 6 };
+enum { XN_FIXED = 1, XN_STORAGE = 2, XN_ORD = 3, XN_V6 = 4, XN_SHAPE = 5, XN_TENSOR = 6, XN_SHARED = 7 };
 typedef struct {
     uint32_t kind, desc_id;
     uint16_t tag, hflags, dtype, pad;
     uint32_t nwords;   /* FIXED: strong pointers; Val / V6 storage: 2 per scanned element */
     uint64_t nraw;     /* FIXED: trailing raw bytes; V6: capacity; ORD: code pointers; other storage: payload bytes */
-    uint64_t epoch;    /* V6: the node's collection magic */
+    uint64_t epoch;    /* V6: collection magic; TENSOR: offset; SHARED: owner index */
     size_t word_off, raw_off;
 } XNode;
 struct KtXfer {
+    KtSharedOwner **owners; size_t nowners, owners_cap;
     XNode *nodes; size_t nnodes, nodes_cap;
     uint64_t *words; size_t nwords, words_cap;
     unsigned char *raw; size_t nraw, raw_cap;
@@ -264,7 +265,13 @@ static uint32_t pack_emit(Packer *pk, const KtHeader *h) {
     } else {
         const KtStorage *s = (const KtStorage *)(const void *)h;
         n->kind = XN_STORAGE; n->dtype = s->dtype;
-        if (is_v6_node(s)) {
+        if (s->flags & KT_STORAGE_SHARED) {
+            KtSharedOwner *owner = ((const KtSharedBox *)s)->owner;
+            if (!grow((void **)&x->owners, &x->owners_cap, x->nowners + 1, sizeof *x->owners)) return KT_ERR_OOM;
+            n->kind = XN_SHARED; n->epoch = x->nowners;
+            kt_shared_retain(owner);
+            x->owners[x->nowners++] = owner;
+        } else if (is_v6_node(s)) {
             /* Scanned prefix as (tag, word) pairs; the whole capacity as raw
              * bytes with the prefix zeroed (Unit slots until unpack fills
              * them), so the raw columns past `bytes` travel unchanged. */
@@ -378,10 +385,16 @@ KtValue kt_xfer_unpack(KtCtx *dst, KtXfer *x) {
     for (size_t k = 0; k < x->nnodes; k++) x->built[k] = NULL;
     for (size_t k = 0; k < x->nnodes; k++) {
         const XNode *n = &x->nodes[k];
-        const uint64_t *w = x->words + n->word_off;
-        const unsigned char *raw = x->raw + n->raw_off;
+        const uint64_t *w = x->words ? x->words + n->word_off : NULL;
+        const unsigned char *raw = x->raw ? x->raw + n->raw_off : NULL;
         KtHeader *h;
-        if (n->kind == XN_ORD) {
+        if (n->kind == XN_SHARED) {
+            KtSharedBox *b = kt_shared_reserve(dst);
+            KtSharedOwner *owner = x->owners[n->epoch];
+            kt_shared_retain(owner);
+            kt_shared_bind(dst, b, owner);
+            h = &b->storage.h;
+        } else if (n->kind == XN_ORD) {
             KtCompare cmp; KtHash hash;
             memcpy(&cmp, raw, sizeof cmp);
             memcpy(&hash, raw + sizeof cmp, sizeof hash);
@@ -444,8 +457,14 @@ KtValue kt_xfer_unpack(KtCtx *dst, KtXfer *x) {
     return root;
 }
 
+size_t kt_xfer_owners(const KtXfer *x, KtSharedOwner *const **owners) {
+    *owners = x->owners;
+    return x->nowners;
+}
 void kt_xfer_free(KtXfer *x) {
     if (!x) return;
+    for (size_t i = 0; i < x->nowners; ++i) kt_shared_release(x->owners[i]);
+    free(x->owners);
     free(x->nodes); free(x->words); free(x->raw); free(x->built); free(x->scratch); free(x);
 }
 size_t kt_xfer_node_count(const KtXfer *x) { return x ? x->nnodes : 0; }

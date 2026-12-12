@@ -917,8 +917,108 @@ static void rcu_tests(void) {
     CHECK(live(c) == 0);
     kt_rcu_free(cell);
     kt_ctx_free(c);
-    printf("PASS v0.6 Shared@s[T] RCU: %d readers + %d writers, %d swaps + %llu wait-free reads, monotonic untorn snapshots, epoch reclamation, pinned snapshot survives (0 leaks)\n",
+    printf("PASS v0.6 Shared@s[T] RCU: %d readers + %d writers, %d swaps + %llu wait-free reads, monotonic untorn snapshots, pin reclamation, pinned snapshot survives (0 leaks)\n",
            RCU_READERS, RCU_WRITERS, RCU_WRITERS * RCU_SWAPS, (unsigned long long)reads);
+}
+
+typedef struct { KtRcuCell *cell; KtStorage *other; int result; } LinkAttempt;
+static void *rcu_link(void *arg) {
+    LinkAttempt *a = arg;
+    KtCtx *c = new_ctx();
+    a->result = kt_rcu_swap(a->cell, c, kt_ref(&a->other->h));
+    kt_ctx_free(c);
+    return NULL;
+}
+
+/* Neither writer may observe a stale acyclic graph and commit the
+ * second edge. Both handles remain borrowed until the writers join. */
+static void rcu_link_tests(KtCtx *c) {
+    KtStorage *a = kt_rcu_handle_new(c, kt_int(1)), *b = kt_rcu_handle_new(c, kt_int(2));
+    CHECK(kt_header_mark_shared(c, &a->h) && kt_header_mark_shared(c, &b->h));
+    LinkAttempt attempts[2] = { { kt_rcu_handle_cell(c, a), b, -1 }, { kt_rcu_handle_cell(c, b), a, -1 } };
+    pthread_t writers[2];
+    for (int i = 0; i < 2; ++i) CHECK(pthread_create(&writers[i], NULL, rcu_link, &attempts[i]) == 0);
+    for (int i = 0; i < 2; ++i) CHECK(pthread_join(writers[i], NULL) == 0);
+    int winner = attempts[0].result == KT_RCU_OK ? 0 : 1;
+    CHECK(attempts[winner].result == KT_RCU_OK && attempts[1 - winner].result == KT_RCU_E_CYCLE);
+    /* Removing the first edge must make the second legal again. */
+    CHECK(kt_rcu_swap(attempts[winner].cell, c, kt_unit()) == KT_RCU_OK);
+    CHECK(kt_rcu_swap(attempts[1 - winner].cell, c, kt_ref(&attempts[1 - winner].other->h)) == KT_RCU_OK);
+    kt_drop(c, &a->h);
+    kt_drop(c, &b->h);
+    CHECK(live(c) == 0 && kt_stats(c).shared_cells == 0 && kt_stats(c).snapshot_bytes == 0);
+}
+
+static void rcu_oom_read(KtCtx *c, void *arg) {
+    /* Reader and message guards succeed, unpacking the payload traps. */
+    kt_fail_after(c, 2);
+    (void)kt_rcu_handle_read(c, arg);
+}
+static void *rcu_free_on_thread(void *arg) {
+    kt_ctx_adopt(arg);
+    kt_ctx_free(arg);
+    return NULL;
+}
+
+/* Drop the creator, its context, and the destination, with a transfer
+ * message and a pinned reader taking turns as the last live owner. */
+static void rcu_lifetime_tests(void) {
+    KtCtx *c = new_ctx(), *dst = kt_ctx_new_child(c);
+    CHECK(dst && kt_stats(c).shared_cells == 0 && kt_stats(c).snapshot_bytes == 0);
+    KtValue v = snapshot_value(c, 17);
+    KtStorage *h = kt_rcu_handle_new(c, v);
+    kt_value_drop(c, v);
+    KtXfer *x = NULL;
+    CHECK(kt_xfer_pack(c, kt_ref(&h->h), &x) == 0);
+    kt_ctx_free(c); /* bulk teardown, without a normal drop */
+    CHECK(kt_stats(dst).shared_cells == 1);
+    KtCtx *broken = kt_ctx_new_child(dst);
+    CHECK(broken);
+    KtValue copy = kt_xfer_unpack(broken, x);
+    CHECK(kt_ctx_run(broken, rcu_oom_read, copy.u.p) == K_TRAP);
+    kt_ctx_free(broken);
+    KtValue alias = kt_xfer_unpack(dst, x);
+    kt_xfer_free(x);
+    KtRcuCell *cell = kt_rcu_handle_cell(dst, (KtStorage *)alias.u.p);
+    KtRcuReader *r = kt_rcu_reader_new(cell);
+    CHECK(r);
+    KtValue pinned = kt_rcu_read(r);
+    uint64_t bytes = kt_stats(dst).snapshot_bytes;
+    CHECK(bytes > 0 && kt_rcu_read_version(r) == 1);
+    for (int i = 0; i < 1000; ++i) {
+        v = snapshot_value(dst, i);
+        CHECK(kt_rcu_swap(cell, dst, v) == KT_RCU_OK);
+        kt_value_drop(dst, v);
+        CHECK(kt_rcu_retired_count(cell) == 1 && kt_stats(dst).snapshot_bytes == 2 * bytes);
+    }
+    KtCtx *observer = kt_ctx_new_child(dst);
+    CHECK(observer);
+    pthread_t destroyer;
+    CHECK(pthread_create(&destroyer, NULL, rcu_free_on_thread, dst) == 0);
+    CHECK(pthread_join(destroyer, NULL) == 0);
+    dst = observer;
+    CHECK(kt_stats(dst).shared_cells == 1);
+    check_snapshot(pinned);
+    CHECK(((KtValue *)((KtStorage *)pinned.u.p)->data)[0].u.i == 17);
+    kt_rcu_reader_free(r);
+    CHECK(kt_stats(dst).shared_cells == 0 && kt_stats(dst).snapshot_bytes == 0);
+
+    rcu_link_tests(dst);
+
+    /* Thousands of complete lifetimes on the same still-running context. */
+    for (int i = 0; i < 4096; ++i) {
+        KtStorage *inner = kt_rcu_handle_new(dst, kt_int(i));
+        KtStorage *outer = kt_rcu_handle_new(dst, kt_ref(&inner->h));
+        KtValue old;
+        CHECK(kt_rcu_swap_copy(kt_rcu_handle_cell(dst, inner), dst, kt_ref(&outer->h), &old) == KT_RCU_E_CYCLE);
+        CHECK(old.tag == KT_UNIT);
+        kt_drop(dst, &inner->h);
+        CHECK(kt_stats(dst).shared_cells == 2);
+        kt_drop(dst, &outer->h);
+        CHECK(live(dst) == 0 && kt_stats(dst).shared_cells == 0 && kt_stats(dst).snapshot_bytes == 0);
+    }
+    kt_ctx_free(dst);
+    puts("PASS Shared transfer, owner teardown, exact pin, cycle rejection and 4096 nested lifetimes");
 }
 
 /* FB2: `shared::swap` is kt_rcu_swap_copy, one atomic exchange. 8 threads
@@ -1382,8 +1482,14 @@ static void tensor_async_tests(void) {
     puts("PASS v0.8 tensor transfer: all 7 dtypes (inline+outline+strided) across xfer, par_map, isolate & RCU Shared (0 leaks)");
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0); /* progress survives an abort */
+    if (argc == 2 && !strcmp(argv[1], "--rcu-only")) {
+        rcu_lifetime_tests();
+        rcu_tests();
+        rcu_swap_tests();
+        return 0;
+    }
     KtCtx *c = new_ctx();
     mark_shared_tests(c);
     xfer_tests(c);
@@ -1393,6 +1499,7 @@ int main(void) {
     par_map_tests();
     async_tests();
     isolate_tests();
+    rcu_lifetime_tests();
     rcu_tests();
     rcu_swap_tests();
     net_tests();

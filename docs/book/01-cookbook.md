@@ -319,7 +319,7 @@ A function with no effects cannot observe the order it runs in, so Ker can run i
 
 - `par_map(xs, f)` is `map(xs, f)` for a pure `f`. The native backend runs it on a work-stealing thread pool and returns results in input order; the evaluator runs it in order. The output is the same.
 - `isolate::run(f)` runs `f` in a fresh isolate (natively: its own context and thread, sharing no mutable state) and turns a trap inside it into `Err(TrapInfo)`. This is the only way to survive a trap, and it works at a boundary you choose, like a process boundary.
-- A `Shared[a]` cell holds one value that readers see atomically. Every operation on it performs the `Sync` effect, which marks the functions whose result can depend on scheduling. Native reads lock the registry for lookup and the cell for reader registration and removal. Only the snapshot load is lock-free. Reuse cells in long-running programs because the registry retains each cell and its current snapshot until exit, outside the caller's `live_bytes` count.
+- A `Shared[a]` cell holds one value that readers see atomically. Every operation on it performs the `Sync` effect, which marks the functions whose result can depend on scheduling. Native reads lock the cell for reader registration and removal. Only the snapshot load is lock-free. Handles keep the cell alive across transfers, and a registered reader can finish after the last handle is dropped. Check `shared_cells` and `snapshot_bytes` with `--stats`. A swap that would create a cycle of cells traps.
 
 ```ker
 /// Score one document: the number of words longer than four characters.

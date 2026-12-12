@@ -48,7 +48,9 @@ fn main() ! Console {
 
 A continuation that reaches the pool at run time anyway (one the checker cannot see, hidden behind a destructuring `let`) traps with `par_map: a continuation cannot cross threads` on both backends, and `isolate::run` returns it as `Err(TrapInfo)` with category `"internal"`.
 
-The native pool starts one worker per online core. Set the `KER_THREADS` environment variable to an integer from 1 to 64 to choose the number of workers instead: values below 1 mean 1, values above 64 mean 64, and an empty or non-integer value falls back to the core count. The worker count changes only the schedule, never a `par_map` result.
+The native pool starts one worker per online core, up to 64. Set the `KER_THREADS` environment variable to an integer from 1 to 64 to choose the number of workers instead: values below 1 mean 1, values above 64 mean 64, and an empty or non-integer value falls back to the core count. The worker count changes only the schedule, never a `par_map` result.
+
+Only one map at a time can submit work to the pool. A map called on a worker, or while the pool is busy, runs sequentially on the calling thread. This lets an isolate launched by a worker finish a nested map even if every worker is waiting for an isolate. Empty maps and maps without a pool also take the sequential path.
 
 ### 1.2 `isolate::run`
 
@@ -90,7 +92,9 @@ A `Shared[a]` holds one value that readers see atomically:
 
 Every operation on a cell performs the `Sync` effect. A cell's value depends on when other code swapped it, so `Sync` marks the functions whose result can depend on the schedule. A `par_map` callback and an `isolate::run` thunk must be pure, so neither can touch a cell, and a `par_map` result never depends on how its work was scheduled. A top-level `let` cannot perform `Sync` either, so a cell is made at run time and passed to whoever needs it. `main` lists `Sync` like any other effect it allows. In a package, a dependency needs the `Sync` capability granted in `ker.caps`.
 
-Native `shared::read` locks the registry to look up the cell, then locks the cell to register a reader. The reader loads the snapshot without a lock using read-copy-update (RCU), copies the value out and takes the cell lock again to unregister.
+Passing or copying a handle keeps the same cell alive. A handle may travel through a worker, an isolate or another cell. A swap that would create a cycle of cell references traps before publication. For instance, if A contains B, B cannot store A until A drops its reference to B.
+
+Native `shared::read` takes the cell lock to register a reader, pins the snapshot without a lock using read-copy-update (RCU), copies the value out and takes the cell lock again to unregister. Writers serialize on the cell. Swaps that add or remove references to other cells also lock the graph of references during cycle checking and publication. A pinned snapshot survives swaps and the loss of the last handle. Swaps and reader removal reclaim retired snapshots once no reader can still use them. The cell is freed when its last handle, transfer and registered reader are gone. The evaluator shares immutable values by reference and releases the cell with the last handle.
 
 ```ker
 fn main() ! {Console, Sync} {
@@ -475,7 +479,7 @@ Every module of the standard library is held to at least 80% under `ker mutate`.
 - Top-level `let` values are computed once per run, also on the native backend: `par_map` workers and isolates read the program's values rather than computing their own.
 - Native `Dict`, `SortedDict` and `Set` have fast paths for scalar keys and values (`Int`, `Float`, `Bool`, `String` and `Bytes`). Other instantiations (tuple or record keys, say) use the generic prelude implementation, with the same results.
 - `TrapInfo.category` is identical on both backends; `TrapInfo.message` may differ.
-- The native registry retains each `Shared` cell and its current snapshot until process exit, even after the last handle is dropped. `live_bytes` counts allocations in the reporting context only. It excludes the registry and the separate snapshot heaps.
+- `--stats` and `runtime_stats::report` include live `shared_cells` and `snapshot_bytes`. These gauges survive a counter reset. Native counts are runtime-wide. Snapshot bytes include current and retired snapshot records, their handle lists and live allocations on their private heaps. `live_bytes` covers only the reporting context. The evaluator reports logical value slots and string, byte and tensor payloads per snapshot, counting shared backing data once within a snapshot. Neither measure includes allocator reserves or predicts process memory.
 - Task groups are deterministic and cooperative, so their output is identical on both backends.
 - `Net` and `Process` handles on the native backend are process-wide. A native `Net` handle is a random 63-bit token, so it reveals nothing about other sockets and cannot be guessed. A socket is closed when the context that opened it traps, and when `main` returns.
 - `--record` and `--replay` run on the evaluator.

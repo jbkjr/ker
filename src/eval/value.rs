@@ -1,7 +1,9 @@
 //! Runtime values, structural equality and comparison, `key_cmp`, `show`,
 //! and type-name rendering.
 
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::core_ir::{FnId, IrType, Program, TypeIdx};
@@ -34,6 +36,7 @@ pub enum Value<'p> {
     Str(Rc<str>),
     /// v1.2 `Bytes`: an immutable byte string (any byte values).
     Bytes(Rc<[u8]>),
+    Shared(Rc<SharedValue<'p>>),
     Tuple(Rc<[Value<'p>]>),
     /// Fields sorted by label.
     Record(Rc<[(&'p str, Value<'p>)]>),
@@ -52,12 +55,91 @@ pub enum Value<'p> {
     Traced(crate::tensor::NodeId),
 }
 
+pub(super) type SharedStats = Rc<Cell<(u64, u64)>>;
+
+#[derive(Debug)]
+pub struct SharedValue<'p> {
+    value: RefCell<Value<'p>>,
+    stats: SharedStats,
+    bytes: Cell<u64>,
+}
+
+impl<'p> SharedValue<'p> {
+    pub(super) fn new(value: Value<'p>, stats: SharedStats) -> Option<Rc<Self>> {
+        let bytes = snapshot_bytes(&value, None)?;
+        let (count, total) = stats.get();
+        stats.set((count + 1, total + bytes));
+        Some(Rc::new(Self { value: RefCell::new(value), stats, bytes: Cell::new(bytes) }))
+    }
+
+    pub(super) fn read(&self) -> Value<'p> {
+        self.value.borrow().clone()
+    }
+
+    pub(super) fn swap(&self, value: Value<'p>) -> Option<Value<'p>> {
+        let bytes = snapshot_bytes(&value, Some(self))?;
+        let (count, total) = self.stats.get();
+        self.stats.set((count, total - self.bytes.replace(bytes) + bytes));
+        Some(self.value.replace(value))
+    }
+}
+
+impl Drop for SharedValue<'_> {
+    fn drop(&mut self) {
+        let (count, total) = self.stats.get();
+        self.stats.set((count - 1, total - self.bytes.get()));
+    }
+}
+
+/// Logical payload per snapshot: value slots and string/byte/tensor data,
+/// visiting each backing allocation once. Other cells account for their own
+/// snapshots. On swap also walk through them to reject reference cycles.
+fn snapshot_bytes<'p>(root: &Value<'p>, target: Option<&SharedValue<'p>>) -> Option<u64> {
+    let mut seen = HashSet::new();
+    let mut children = Vec::new();
+    let mut visit = |value: &Value<'p>, children: &mut Vec<Rc<SharedValue<'p>>>| {
+        let mut bytes = 0;
+        let mut work = vec![value];
+        while let Some(v) = work.pop() {
+            bytes += std::mem::size_of::<Value>() as u64;
+            match v {
+                Value::Shared(cell) => {
+                    if target.is_some_and(|t| std::ptr::eq(t, cell.as_ref())) {
+                        return None;
+                    }
+                    if target.is_some() && seen.insert(Rc::as_ptr(cell).cast::<()>()) {
+                        children.push(cell.clone());
+                    }
+                }
+                Value::Cont(_) => return None,
+                Value::Tuple(xs) | Value::Ctor(_, _, xs) if seen.insert(Rc::as_ptr(xs) as *const ()) => work.extend(xs.iter()),
+                Value::Array(xs) if seen.insert(Rc::as_ptr(xs).cast()) => work.extend(xs.iter()),
+                Value::Record(fs) if seen.insert(Rc::as_ptr(fs) as *const ()) => work.extend(fs.iter().map(|(_, v)| v)),
+                Value::Closure(c) if seen.insert(Rc::as_ptr(c).cast()) => work.extend(c.captures.iter()),
+                Value::Str(s) if seen.insert(Rc::as_ptr(s) as *const ()) => bytes += s.len() as u64,
+                Value::Bytes(b) if seen.insert(Rc::as_ptr(b) as *const ()) => bytes += b.len() as u64,
+                Value::Tensor(t) if seen.insert(Rc::as_ptr(t).cast()) => {
+                    bytes += t.numel() as u64 * if t.dtype() == crate::tensor::DType::Bool { 1 } else { 8 };
+                }
+                _ => {}
+            }
+        }
+        Some(bytes)
+    };
+    let bytes = visit(root, &mut children)?;
+    while let Some(cell) = children.pop() {
+        visit(&cell.value.borrow(), &mut children)?;
+    }
+    Some(bytes)
+}
+
 /// Whether dropping `v` would recurse into a nested value only it owns.
 fn owns_nested(v: &Value) -> bool {
     match v {
         Value::Tuple(xs) | Value::Ctor(_, _, xs) => Rc::strong_count(xs) == 1 && xs.iter().any(is_nesting),
         Value::Record(fs) => Rc::strong_count(fs) == 1 && fs.iter().any(|(_, x)| is_nesting(x)),
         Value::Array(xs) => Rc::strong_count(xs) == 1 && xs.iter().any(is_nesting),
+        Value::Shared(c) => Rc::strong_count(c) == 1 && is_nesting(&c.value.borrow()),
         Value::Closure(c) => Rc::strong_count(c) == 1 && c.captures.iter().any(is_nesting),
         // rc2 (Neon LOW): a continuation's frames hold values too.
         Value::Cont(k) => Rc::strong_count(k) == 1 && k.holds_frames(),
@@ -67,7 +149,7 @@ fn owns_nested(v: &Value) -> bool {
 
 /// A value whose drop may recurse into further values.
 fn is_nesting(x: &Value) -> bool {
-    matches!(x, Value::Tuple(_) | Value::Record(_) | Value::Ctor(_, _, _) | Value::Array(_) | Value::Closure(_) | Value::Cont(_))
+    matches!(x, Value::Tuple(_) | Value::Record(_) | Value::Ctor(_, _, _) | Value::Array(_) | Value::Closure(_) | Value::Shared(_) | Value::Cont(_))
 }
 
 /// v0.3: dropping a value is iterative (an explicit stack), so a uniquely
@@ -103,6 +185,11 @@ impl<'p> Drop for Value<'p> {
                 Value::Array(xs) => {
                     if let Some(m) = Rc::get_mut(xs) {
                         m.iter_mut().for_each(&mut keep);
+                    }
+                }
+                Value::Shared(c) => {
+                    if let Some(m) = Rc::get_mut(c) {
+                        keep(m.value.get_mut());
                     }
                 }
                 Value::Closure(c) => {
@@ -459,7 +546,7 @@ pub fn show(prog: &Program, v: &Value) -> String {
                 Value::Poison => out.push_str("<poison>"),
                 Value::U64(n) => out.push_str(&n.to_string()),
                 Value::F32(x) => out.push_str(&format!("{:?}", x)),
-                Value::Prompt(_) => out.push_str("<handle>"),
+                Value::Prompt(_) | Value::Shared(_) => out.push_str("<handle>"),
                 Value::Shown(s) => out.push_str(s),
                 Value::Dir(_) => out.push_str("<dir>"),
                 Value::Bytes(b) => out.push_str(&show_bytes(b)),

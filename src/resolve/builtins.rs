@@ -56,9 +56,9 @@ pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
     ("bytes_to_str", Some("prim"), "(Bytes) -> String", &[], "Internal: valid UTF-8 bytes as text (behind `bytes::to_string`)."),
     ("isolate_run", Some("prim"), "(() -> a) -> Result[a, (String, String)]", &[], "Internal: run the thunk under a trap boundary; a trap becomes `Err((category, message))` (behind `isolate::run`)."),
     ("task_scope", Some("prim"), "() -> Int", &[], "Internal: fresh identity for one task group."),
-    ("shared_new", Some("prim"), "(a) -> Int ! {Sync}", &[], "Internal: a new RCU cell holding the value; its handle (behind `shared::new`)."),
-    ("shared_read", Some("prim"), "(Int) -> a ! {Sync}", &[], "Internal: the current value of an RCU cell (behind `shared::read`)."),
-    ("shared_swap", Some("prim"), "(Int, a) -> a ! {Sync}", &[], "Internal: atomically install a value in an RCU cell and return the one it replaced (behind `shared::swap`)."),
+    ("shared_new", Some("prim"), "(a) -> Bytes ! {Sync}", &[], "Internal: a new RCU cell holding the value; its handle (behind `shared::new`)."),
+    ("shared_read", Some("prim"), "(Bytes) -> a ! {Sync}", &[], "Internal: the current value of an RCU cell (behind `shared::read`)."),
+    ("shared_swap", Some("prim"), "(Bytes, a) -> a ! {Sync}", &[], "Internal: atomically install a value in an RCU cell and return the one it replaced (behind `shared::swap`)."),
     // ---- v0.8: std::tensor, std::ad, std::ix -------------------------------
     ("zeros", Some("tensor"), "() -> Tensor[t, s]", &[], "A tensor of zeros; its dtype and shape come from its type."),
     ("ones", Some("tensor"), "() -> Tensor[t, s]", &[], "A tensor of ones."),

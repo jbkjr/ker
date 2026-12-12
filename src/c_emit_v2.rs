@@ -2234,51 +2234,13 @@ KT_MAYBE_UNUSED _Noreturn static void kt_c6_panic_trap(KtCtx *kt_ctx, const KtSt
 KT_MAYBE_UNUSED static uint8_t kt_c6_panic(KtCtx *kt_ctx, const KtStorage *kt_m) {
     kt_c6_panic_trap(kt_ctx, kt_m);
 }
-/* `std::shared` cells: process-wide (a handle may cross isolates and pool
- * workers), never freed before exit. */
-static pthread_mutex_t kt_c6_cells_mu = PTHREAD_MUTEX_INITIALIZER;
-static KtRcuCell **kt_c6_cells;
-static size_t kt_c6_ncells, kt_c6_cells_cap;
-KT_MAYBE_UNUSED static KtRcuCell *kt_c6_cell(KtCtx *kt_ctx, int64_t kt_h) {
-    pthread_mutex_lock(&kt_c6_cells_mu);
-    KtRcuCell *kt_c = (kt_h >= 0 && (size_t)kt_h < kt_c6_ncells) ? kt_c6_cells[kt_h] : NULL;
-    pthread_mutex_unlock(&kt_c6_cells_mu);
-    if (!kt_c) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, "shared: not a cell handle");
-    return kt_c;
-}
-KT_MAYBE_UNUSED static int64_t kt_c6_shared_new(KtCtx *kt_ctx, KtValue kt_v) {
-    int kt_err = 0;
-    KtRcuCell *kt_c = kt_rcu_cell_new(kt_ctx, kt_v, &kt_err);
-    if (!kt_c) kt_trap(kt_ctx, kt_err == KT_RCU_E_TRANSFER ? KT_ERR_THREAD : KT_ERR_OOM, 0U, "shared::new: the value cannot be shared");
-    pthread_mutex_lock(&kt_c6_cells_mu);
-    if (kt_c6_ncells == kt_c6_cells_cap) {
-        size_t kt_n = kt_c6_cells_cap ? 2 * kt_c6_cells_cap : 16;
-        KtRcuCell **kt_g = realloc(kt_c6_cells, kt_n * sizeof *kt_g);
-        if (!kt_g) {
-            pthread_mutex_unlock(&kt_c6_cells_mu);
-            kt_trap(kt_ctx, KT_ERR_OOM, 0U, "shared::new: out of memory");
-        }
-        kt_c6_cells = kt_g;
-        kt_c6_cells_cap = kt_n;
-    }
-    int64_t kt_h = (int64_t)kt_c6_ncells;
-    kt_c6_cells[kt_c6_ncells++] = kt_c;
-    pthread_mutex_unlock(&kt_c6_cells_mu);
-    return kt_h;
-}
-KT_MAYBE_UNUSED static KtValue kt_c6_shared_read(KtCtx *kt_ctx, int64_t kt_h) {
-    KtRcuReader *kt_r = kt_rcu_reader_new(kt_c6_cell(kt_ctx, kt_h));
-    if (!kt_r) kt_trap(kt_ctx, KT_ERR_OOM, 0U, "shared::read: out of memory");
-    KtValue kt_v = kt_rcu_read_copy(kt_r, kt_ctx);
-    kt_rcu_reader_free(kt_r);
-    return kt_v;
-}
 /* v0.6-rc2 (FB2): one atomic step. The displaced value is copied out under
  * the cell's writer lock (kt_rcu_swap_copy), so concurrent swaps never
  * return the same old value or lose one (a read followed by a swap did). */
-KT_MAYBE_UNUSED static KtValue kt_c6_shared_swap(KtCtx *kt_ctx, int64_t kt_h, KtValue kt_v) {
+KT_MAYBE_UNUSED static KtValue kt_c6_shared_swap(KtCtx *kt_ctx, const KtStorage *kt_h, KtValue kt_v) {
     KtValue kt_old = kt_unit();
-    int kt_e = kt_rcu_swap_copy(kt_c6_cell(kt_ctx, kt_h), kt_ctx, kt_v, &kt_old);
+    int kt_e = kt_rcu_swap_copy(kt_rcu_handle_cell(kt_ctx, kt_h), kt_ctx, kt_v, &kt_old);
+    if (kt_e == KT_RCU_E_CYCLE) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, "shared::swap: cyclic snapshot");
     if (kt_e != KT_RCU_OK) {
         kt_trap(kt_ctx, kt_e == KT_RCU_E_NOMEM ? KT_ERR_OOM : KT_ERR_THREAD, 0U, "shared::swap: the value cannot be shared");
     }
@@ -7231,8 +7193,8 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         let device_init = if device { "    kt_device_register_pins(kt_ctx, kt_c11_device_pins, KT_C11_NPINS);\n" } else { "" };
         let stats_print = match (stats, device) {
             (false, _) => "",
-            (true, false) => "    {\n        KtStats kt_s = kt_stats(kt_ctx);\n        printf(\"STATS label=exit allocs=%\" PRIu64 \" adt_allocs=%\" PRIu64 \" reuses=%\" PRIu64 \" adt_reuses=%\" PRIu64 \" frees=%\" PRIu64 \" live_bytes=%\" PRIu64 \" continuation_allocs=%\" PRIu64 \"\\n\",\n               kt_s.allocations, kt_s.adt_allocs, kt_s.reuses, kt_s.adt_reuses, kt_s.frees, kt_s.live_bytes, kt_s.cont_allocs);\n        fflush(stdout);\n    }\n",
-            (true, true) => "    {\n        KtStats kt_s = kt_stats(kt_ctx);\n        KaStats kt_ds;\n        memset(&kt_ds, 0, sizeof kt_ds);\n        kt_device_ctx_stats(kt_ctx, &kt_ds);\n        printf(\"STATS label=exit allocs=%\" PRIu64 \" adt_allocs=%\" PRIu64 \" reuses=%\" PRIu64 \" adt_reuses=%\" PRIu64 \" frees=%\" PRIu64 \" live_bytes=%\" PRIu64 \" continuation_allocs=%\" PRIu64 \" device_live_bytes=%\" PRIu64 \" device_donations=%\" PRIu64 \" device_donation_misses=%\" PRIu64 \"\\n\",\n               kt_s.allocations, kt_s.adt_allocs, kt_s.reuses, kt_s.adt_reuses, kt_s.frees, kt_s.live_bytes, kt_s.cont_allocs, kt_ds.live_bytes, kt_ds.donations_hit, kt_ds.donations_miss);\n        fflush(stdout);\n    }\n",
+            (true, false) => "    {\n        KtStats kt_s = kt_stats(kt_ctx);\n        printf(\"STATS label=exit allocs=%\" PRIu64 \" adt_allocs=%\" PRIu64 \" reuses=%\" PRIu64 \" adt_reuses=%\" PRIu64 \" frees=%\" PRIu64 \" live_bytes=%\" PRIu64 \" continuation_allocs=%\" PRIu64 \" shared_cells=%\" PRIu64 \" snapshot_bytes=%\" PRIu64 \"\\n\",\n               kt_s.allocations, kt_s.adt_allocs, kt_s.reuses, kt_s.adt_reuses, kt_s.frees, kt_s.live_bytes, kt_s.cont_allocs, kt_s.shared_cells, kt_s.snapshot_bytes);\n        fflush(stdout);\n    }\n",
+            (true, true) => "    {\n        KtStats kt_s = kt_stats(kt_ctx);\n        KaStats kt_ds;\n        memset(&kt_ds, 0, sizeof kt_ds);\n        kt_device_ctx_stats(kt_ctx, &kt_ds);\n        printf(\"STATS label=exit allocs=%\" PRIu64 \" adt_allocs=%\" PRIu64 \" reuses=%\" PRIu64 \" adt_reuses=%\" PRIu64 \" frees=%\" PRIu64 \" live_bytes=%\" PRIu64 \" continuation_allocs=%\" PRIu64 \" shared_cells=%\" PRIu64 \" snapshot_bytes=%\" PRIu64 \" device_live_bytes=%\" PRIu64 \" device_donations=%\" PRIu64 \" device_donation_misses=%\" PRIu64 \"\\n\",\n               kt_s.allocations, kt_s.adt_allocs, kt_s.reuses, kt_s.adt_reuses, kt_s.frees, kt_s.live_bytes, kt_s.cont_allocs, kt_s.shared_cells, kt_s.snapshot_bytes, kt_ds.live_bytes, kt_ds.donations_hit, kt_ds.donations_miss);\n        fflush(stdout);\n    }\n",
         };
         let _ = write!(
             self.out,

@@ -4569,11 +4569,11 @@ impl<'p> Lx<'p> {
             B::SharedNew => {
                 let (e, t) = vals[0].clone();
                 let x = self.boxv(sc, e, &t)?;
-                let it = self.t_prim("Int");
-                (self.rt(RtOp::SharedNew, it, vec![x], sp), IrType::Int)
+                let bt = self.tyx(sc, &IrType::Bytes)?;
+                (self.rt(RtOp::SharedNew, bt, vec![x], sp), IrType::Bytes)
             }
             B::SharedRead | B::SharedSwap => {
-                let h = a!(0, IrType::Int);
+                let h = a!(0, IrType::Bytes);
                 let mut args = vec![h];
                 if op == B::SharedSwap {
                     let (e, t) = vals[1].clone();

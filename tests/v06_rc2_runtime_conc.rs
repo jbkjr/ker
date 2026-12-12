@@ -422,7 +422,10 @@ fn main() ! {Console} {
   var round = 0
   var acc = 0
   while round < 5 {
-    let r = par_map(array::range(0, 64), fn(x) { inner(x) })
+    let r = par_map(array::range(0, 64), fn(x) {
+      let direct = par_map([x, x + 1], fn(y) { y * 2 })
+      inner(x) + direct[1] - direct[0]
+    })
     acc += r[0] + r[63]
     round += 1
   }
@@ -434,8 +437,8 @@ fn main() ! {Console} {
 fn h1_par_map_isolate_par_map_on_one_pool_does_not_deadlock() {
     let t = TempDir::new("h1");
     t.write("nested.ker", NESTED);
-    // inner(x) = 2x + 2(x + 499) = 4x + 998; r[0] + r[63] = 998 + 1250
-    let want = format!("{}\n", 5 * (998 + 4 * 63 + 998));
+    // inner(x) = 4x + 998. A direct map in the worker adds two.
+    let want = format!("{}\n", 5 * (1000 + 4 * 63 + 1000));
     let e = ker_limit(&t.0, &["run", "--eval", "nested.ker"], Duration::from_secs(300));
     assert_ok("eval nested", &e);
     assert_eq!(text(&e.stdout), want);
@@ -692,4 +695,118 @@ fn task_handles_are_scoped_before_work_or_cleanup() {
         let events: Vec<_> = err.lines().filter(|line| line.starts_with("[debug_trace]")).collect();
         assert_eq!(events, ["[debug_trace] after rejection: 0", "[debug_trace] cleanup: -20", "[debug_trace] outer: 10"]);
     }
+}
+
+#[test]
+fn shared_lifetime_in_a_running_program_and_across_transfers() {
+    let t = TempDir::new("shared-lifetime");
+    t.write("cells.ker", r#"fn exercise(a: Array[Int]) ! {Sync, RuntimeStats, Console} {
+  var i = 0
+  var n = 0
+  while i < 512 {
+    let s = shared::new(a)
+    if i == 511 { runtime_stats::report("held") }
+    n += shared::read(s)[0]
+    i += 1
+  }
+  println(show(n))
+}
+
+fn aliases() ! {Console, Sync} {
+  let cell = shared::new(4)
+  let wrap = shared::new([cell])
+  let from_pool = par_map([cell, cell], fn(h) { isolate::run(fn() { h }) })
+  let inner = shared::read(wrap)[0]
+  match (from_pool[0], from_pool[1]) {
+    (Ok(a), Ok(b)) => {
+      println(show(shared::swap(a, 7)))
+      println(show(shared::read(inner)))
+      println(show(shared::read(b)))
+    },
+    _ => println("transfer failed"),
+  }
+}
+
+fn main() ! {Console, Sync, RuntimeStats} {
+  var a: Array[Int] = []
+  while len(a) < 8192 { a = push(a, len(a)) }
+  exercise(a)
+  runtime_stats::report("gone")
+  aliases()
+  runtime_stats::report("released")
+}
+"#);
+    for backend in ["--eval", "--asan"] {
+        let result = ker_in(&t.0, &["run", backend, "--stats", "cells.ker"]);
+        assert_ok(backend, &result);
+        let (out, err) = (text(&result.stdout), text(&result.stderr));
+        assert_clean(backend, &err);
+        assert_eq!(program_output(&out), "0\n4\n7\n7\n");
+        let stats = if backend == "--eval" { &err } else { &out };
+        let held = stats.lines().find(|line| line.contains("held")).unwrap();
+        assert!(held.contains("shared_cells=1 "), "{stats}");
+        let bytes: u64 = held.split("snapshot_bytes=").nth(1).unwrap().split_whitespace().next().unwrap().parse().unwrap();
+        assert!(bytes >= 8192 * 8, "{stats}");
+        for label in ["gone", "released", if backend == "--eval" { "total" } else { "exit" }] {
+            let line = stats.lines().find(|line| line.contains(label)).unwrap();
+            assert!(line.contains("shared_cells=0 snapshot_bytes=0"), "{stats}");
+        }
+        if backend == "--asan" {
+            assert_eq!(exit_stats(&out)["live_bytes"], 0);
+        }
+    }
+}
+
+#[test]
+fn shared_swap_rejects_indirect_cycles_and_native_traps_drain_handles() {
+    let t = TempDir::new("shared-cycle");
+    t.write("cycle.ker", r#"type Node = End | Link(Shared[Node])
+fn main() ! Sync {
+  let a = shared::new(End)
+  let b = shared::new(Link(a))
+  let _ = shared::swap(a, Link(b))
+  ()
+}
+"#);
+    for backend in ["--eval", "--asan"] {
+        let result = ker_in(&t.0, &["run", backend, "--stats", "cycle.ker"]);
+        let err = text(&result.stderr);
+        assert_clean(backend, &err);
+        assert_eq!(code(&result), 3, "{err}");
+        assert!(err.contains("shared::swap: cyclic"), "{err}");
+        if backend == "--asan" {
+            let stats = exit_stats(&text(&result.stdout));
+            assert_eq!((stats["live_bytes"], stats["shared_cells"], stats["snapshot_bytes"]), (0, 0, 0));
+        }
+    }
+}
+
+#[test]
+fn task_handles_from_workers_and_isolates_cannot_alias_a_local_task() {
+    let t = TempDir::new("scope-transfer");
+    t.write("transfer.ker", r#"fn expired(v: Int) -> Task {
+  let (t, _) = task::group(fn() { task::spawn(fn() { v }) })
+  t
+}
+fn main() ! Console {
+  let xs = par_map([1, 2, 3], expired)
+  let (q, ys) = task::group(fn() {
+    let t = task::spawn(fn() { 77 })
+    let other = isolate::run(fn() { expired(4) })
+    let old = match other {
+      Ok(u) => task::join(u),
+      Err(_) => Done(-1),
+    }
+    let r = task::join(xs[1])
+    let s = task::try_cancel(xs[0])
+    (r, s, old, task::join(t))
+  })
+  println(show(q))
+  println(show(ys))
+}
+"#);
+    assert_eq!(parity(&t.0, "transfer.ker"), "(InvalidTask, false, InvalidTask, Done(77))\n[Done(77)]\n");
+    t.write("private.ker", "fn forged() -> Task { Task(1, -1) }\n");
+    let check = ker_in(&t.0, &["check", "private.ker"]);
+    assert!(!check.status.success() && text(&check.stdout).contains("constructor named `Task`"));
 }

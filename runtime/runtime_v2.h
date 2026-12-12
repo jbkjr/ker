@@ -147,7 +147,7 @@ enum {
  * OUTLINE: payload is an independent 64B-aligned atomic-refcounted heap buffer
  * freed when the storage (and any cross-thread export) drops.
  * Otherwise data is externally owned (e.g. by the optional lease). */
-enum { KT_STORAGE_INLINE=1, KT_STORAGE_OUTLINE=2 };
+enum { KT_STORAGE_INLINE=1, KT_STORAGE_OUTLINE=2, KT_STORAGE_SHARED=4 };
 /* Tensor layout flags computed by kt_tensor_new:
  * INJECTIVE: no two distinct in-bounds coordinates map to the same byte offset.
  * CANONICAL: byte_offset == 0, C-contiguous positive strides matching dims,
@@ -186,6 +186,8 @@ typedef struct {
      * frames among them served from the context's frame cache. Both are also
      * counted in allocations. */
     uint64_t cont_allocs, cont_frame_reuses;
+    /* Runtime-wide gauges, independent of this context's slab counters. */
+    uint64_t shared_cells, snapshot_bytes;
 } KtStats;
 /* Runs entry under a trap boundary. When stack_low is 0 (a shared-library
  * host thread) it is set for the run from the thread's own stack bounds,
@@ -205,6 +207,23 @@ _Noreturn void kt_trap(KtCtx *, uint32_t, uint32_t, const char *);
 /* Traps KT_ERR_UNCAUGHT_THROW with "Uncaught error: <msg>" (msg: a borrowed
  * String storage, or NULL when the thrown value is not a string). */
 _Noreturn void kt_trap_uncaught_throw(KtCtx *, uint32_t span, const KtHeader *msg);
+/* A private, zero-length Bytes representation under opaque Shared. Each
+ * context owns a local Perceus box. Only the underlying owner is portable.
+ * The callback keeps runtime_v2 and rt_async linkable without rt_rcu. */
+typedef struct KtSharedOwner {
+    _Atomic size_t refs;
+    void (*destroy)(struct KtSharedOwner *);
+} KtSharedOwner;
+typedef struct {
+    KtStorage storage;
+    KtSharedOwner *owner;
+    KtResource *guard;
+} KtSharedBox;
+KtSharedBox *kt_shared_reserve(KtCtx *);
+void kt_shared_bind(KtCtx *, KtSharedBox *, KtSharedOwner *); /* consumes one reference */
+void kt_shared_retain(KtSharedOwner *);
+void kt_shared_release(void *);
+void kt_shared_account(int64_t cells, int64_t bytes);
 int64_t kt_task_scope(KtCtx *);
 KtResource *kt_resource_reserve(KtCtx *);
 void kt_resource_arm(KtCtx *, KtResource *, KtNativeRelease, void *);

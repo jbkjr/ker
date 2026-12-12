@@ -144,6 +144,9 @@ pub fn run_function_with(program: &Program, func: FnId, host: &mut dyn HostEnv) 
         let mut m = Machine::new(program, &moves, host);
         m.init_globals()?;
         let v = m.call(func, Vec::new())?;
-        Ok(RunOutcome { value: show(program, &v), stats: m.stats })
+        let value = show(program, &v);
+        drop(v);
+        (m.stats.shared_cells, m.stats.snapshot_bytes) = m.shared_stats.get();
+        Ok(RunOutcome { value, stats: m.stats })
     })
 }

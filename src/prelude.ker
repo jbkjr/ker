@@ -1580,12 +1580,13 @@ total fn isolate__run(f: () -> a) -> Result[a, TrapInfo] where Send[a] {
   }
 }
 
+// Private Bytes slot: managed by the runtime, never raw handle bits.
 /// A cell holding one value that readers see atomically: `shared::read`
 /// returns the current value, `shared::swap` installs a new one and returns
 /// the old one. Native code backs it with the RCU cell of `rt_rcu`
-/// (lock-free reads; values are copied in and out). Every operation performs
+/// (reader registration locks; values are copied in and out). Every operation performs
 /// `Sync`: what a read returns depends on which swaps ran before it.
-pub opaque type Shared[a] = SharedCell(Int)
+pub opaque type Shared[a] = SharedCell(Bytes)
 
 /// Shared mutable state that other tasks, isolates and pool workers may
 /// change: the `std::shared` cell operations perform it. The runtime

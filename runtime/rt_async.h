@@ -27,6 +27,9 @@ uint32_t kt_xfer_pack(KtCtx *src, KtValue v, KtXfer **out);
 /* The owned copy in dst; traps dst only on allocation failure. Not
  * reentrant on one message (it uses the message's scratch space). */
 KtValue kt_xfer_unpack(KtCtx *dst, KtXfer *x);
+/* Borrow the owner list while the message is live. The message retains
+ * each Shared cell independently of source and destination contexts. */
+size_t kt_xfer_owners(const KtXfer *, KtSharedOwner *const **);
 void kt_xfer_free(KtXfer *);
 size_t kt_xfer_node_count(const KtXfer *);
 
