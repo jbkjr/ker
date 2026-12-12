@@ -866,7 +866,7 @@ static void stats_and_globals_test(void) {
     assert(strstr(sbuf, "STATS label=my%20test%2F1 allocs=") == sbuf);
     assert(strstr(sbuf, " adt_allocs=1 ") != NULL);
     assert(strstr(sbuf, " reuses=0 adt_reuses=0 frees=0 live_bytes=") != NULL);
-    assert(strstr(sbuf, " continuation_allocs=0\n") != NULL);
+    assert(strstr(sbuf, " continuation_allocs=0 shared_cells=0 snapshot_bytes=0\n") != NULL);
     kt_drop(c, &lbl->h);
     kt_drop(c, &n1->h);
     assert(kt_stats(c).live_blocks == 0 && kt_stats(c).live_bytes == 0);
