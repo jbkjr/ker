@@ -155,7 +155,7 @@ Dual-licensed under **[MIT](LICENSE-MIT)** or **[Apache-2.0](LICENSE-APACHE)** a
 
 ## Examples
 
-All ten programs under [`examples/`](examples/) pass `ker fmt --check` and `ker check`. The nine runnable examples (`00`–`05` and `07`–`09`) pass `ker test` and produce identical stdout under `ker run --eval` and `ker run --native-only --asan --stats` with `live_bytes=0`.
+All ten programs under [`examples/`](examples/) pass `ker fmt --check` and `ker check`. The nine runnable examples (`00`–`05` and `07`–`09`) pass `ker test`. Stdout matches between `ker run --eval` and `ker run --native-only --asan --stats` after excluding the native `STATS` lines. The exit summary reports `live_bytes=0`.
 
 | File | Demonstrates | Tests | Notes |
 |---|---|---|---|

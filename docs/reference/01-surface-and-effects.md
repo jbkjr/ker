@@ -13,11 +13,13 @@ Five primitives carry the entire language:
 
 ## 1. Values, Numeric Rules, and Law Zero
 
-### 1.1 Law Zero (Substitutability of `==`)
-Every type implements one coherent equality and ordering model (`Ord : Eq`):
+### 1.1 Law Zero (Equality and ordering)
+For types with `Ord`, ordering must agree with equality (`Ord : Eq`).
+
 - `a == b` if and only if `cmp(a, b) == Equal`
 - `a < b` if and only if `cmp(a, b) == Less`
-- Whenever `a == b`, pure total functions preserve equality (with the documented sign-of-zero caveat on IEEE-754 hardware below).
+
+Law Zero governs comparisons. Even a pure function can distinguish equal floats by their representations.
 
 ### 1.2 Numbers
 - **`Int`** represents $\mathbb{Z}$ with a 64-bit signed machine limit (overflow traps with exit code `3` rather than silently wrapping). Fixed-width scalars `I8`, `I16`, `I32`, `U8`, `U16`, `U32`, `U64`, and `F32` are ordinary types; `Int == I64` and `Float == F64`.
@@ -29,7 +31,7 @@ Every type implements one coherent equality and ordering model (`Ord : Eq`):
   - Arithmetic (`+`, `-`, `*`, `/`, `sqrt`, `exp`, `log`) follows standard IEEE-754 hardware semantics (matching CPU/SIMD/BLAS/StableHLO).
   - **`==`, `!=`, `<`, `<=`, `>`, `>=`, and `Ord::cmp` use NumPy total order everywhere:** `-0.0 == 0.0`, `-inf < finite < +inf`, and all `NaN` values are equal to each other and sort strictly last. Comparing `NaN` never crashes and never corrupts trees or sorts.
   - Explicit IEEE-754 comparisons (`NaN != NaN`) live in `std::float`: `float::ieee_eq`, `float::ieee_ne`, `float::ieee_lt`, `float::ieee_le`, `float::ieee_gt`, `float::ieee_ge`, alongside `float::is_nan` and `float::is_finite`.
-  - *Documented hardware caveat:* the 5 sign-of-zero observers (`1.0 / ±0.0`, `atan2`, `copysign`, `signbit`, `to_bits`) can distinguish `-0.0` from `0.0`.
+  - `1.0 / x` and `show(x)` distinguish `-0.0` from `0.0`. For floating-point tensors, `tensor::to_bytes` preserves the sign of zero and the payload bits of NaNs.
 
 ### 1.3 Strings and Collections
 | Collection | Literal / Constructor | Ordering & Equality | Key Operations |

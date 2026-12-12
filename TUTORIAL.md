@@ -74,7 +74,7 @@ fn main() ! Console {
 ```
 
 ### Everyday syntax rules
-- **Newlines end statements** (`;` is optional on one line). Blocks use `{ ... }`, and the final expression is the block's value. Discarding a non-`Unit` value is a compile error — write `let _ = expr` when you mean to ignore it.
+- **Separate statements** with a newline or, on the same line, `;`. A block takes the value of its final expression without a trailing `;`. Braces also enclose records like `{ x: 1 }`. Discarding a non-`Unit` value is a compile error — write `let _ = expr` when you mean to ignore it.
 - **Booleans:** `and`, `or`, `not` (with `==`, `!=`, `<`, `<=`, `>`, `>=`).
 - **Division & modulo:** `/` is real (`Float`) division — `Int / Int` is a compile error. Use `floor_div(a, b)` for Python-style floored integer division and `%` for floored modulo (`-1 % 5 == 4`). Truncating division lives in `std::int` (`int::quot`, `int::rem`).
 - **Comments:** `// line comment` and `/// doc comment`.

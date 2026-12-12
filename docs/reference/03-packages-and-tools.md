@@ -242,9 +242,11 @@ fn area(w: Int, h: Int) -> Int {
 }
 ```
 
-`ker check --strict`, `ker build` and `ker test` refuse programs with holes, for files and packages alike; `ker run` runs a program up to its first hole. In package mode `check` takes `--strict` and `--release`, `build` takes `--release`, and every command takes `--contracts`, just as for a single file.
+`ker check --strict`, `ker build` and `ker test` refuse programs with holes. `ker run` runs a program up to its first hole. For both files and packages, `check`, `build` and `test` accept `--release`. Only `check`, `run`, `build` and `test` accept `--contracts`.
 
 ### 3.2 `ker doc` and `ker doc --test`
+
+Both commands use `--target-dir DIR` or `KER_TARGET_DIR` for package build artifacts. Use `--out DIR` for the rendered documentation.
 
 `ker doc PATH` renders the `///` documentation of a file or package as Markdown (`--format html` for HTML; `--out DIR` writes one file per module, and refuses with `E_TREE_SYMLINK` before writing anything when `DIR`, a directory leading to a relative `DIR`, or an output file is a symlink). `ker doc --test PATH` runs every fenced `ker` example in the documentation comments (or, for a `.md` file, in the Markdown) as a doctest: an example must check, its tests must pass and its `main` must run. Fences tagged `ker,ignore` are skipped and `ker,compile_fail` examples must fail to compile. An example compiles against the documented code: in a package it may `use` the package's own modules and its dependencies, and for a file the modules beside it. A Markdown file inside a package (a `ker.toml` in its directory or a parent) compiles against that package. With `--json` every outcome is a protocol-2 document on standard output, including a malformed manifest, an unreadable file or documented code that does not type-check (`ok: false`, with `phase`, `code` and `diagnostics`). A law whose `requires` guard accepts no sample fails with `E_PROP_VACUOUS` (category `property`).
 
@@ -473,4 +475,6 @@ test laws Sq for counted without state
 
 ### 4.4 `ker audit`
 
-`ker audit` prints a program's or package's capability manifest: which effects `main` and each public function may perform, with the call chain that brings each one in, the laws of every trait and effect with their status (`proved`, `tested`, `unlawful` or `unchecked`), and every `@unlawful` reason. Its header names the toolchain release (`ker 1.2.0`). On a package it also lists each dependency with the capabilities its `.kiface` requires and those the root's `ker.caps` grants (with the grant's `read_dirs`, `write_dirs` and `net_hosts`, and whether the grant pins the dependency's current digest). `--json` gives the same report as protocol v2 JSON, the dependencies under `"dependencies"`.
+`ker audit` prints a program's or package's capability manifest: which effects `main` and each public function may perform, with the call chain that brings each one in, the laws of every trait and effect with their status (`proved`, `tested`, `unlawful` or `unchecked`), and every `@unlawful` reason. Its header names the toolchain release (`ker 1.2.0`).
+
+For each dependency, `ker audit` lists the capabilities and devices (`required_devices`) in its `.kiface` alongside the root's `ker.caps` grant. It shows the grant's scopes (`read_dirs`, `write_dirs`, `net_hosts`, `env_vars`, `devices`) and whether the grant pins the current digest. `--json` puts these entries under `"dependencies"` in the protocol v2 report.

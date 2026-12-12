@@ -90,7 +90,7 @@ A `Shared[a]` holds one value that readers see atomically:
 
 Every operation on a cell performs the `Sync` effect. A cell's value depends on when other code swapped it, so `Sync` marks the functions whose result can depend on the schedule. A `par_map` callback and an `isolate::run` thunk must be pure, so neither can touch a cell, and a `par_map` result never depends on how its work was scheduled. A top-level `let` cannot perform `Sync` either, so a cell is made at run time and passed to whoever needs it. `main` lists `Sync` like any other effect it allows. In a package, a dependency needs the `Sync` capability granted in `ker.caps`.
 
-Native code backs the cell with the read-copy-update cell of the runtime: reads take no lock, and values are copied in and out.
+Native `shared::read` locks the registry to look up the cell, then locks the cell to register a reader. The reader loads the snapshot without a lock using read-copy-update (RCU), copies the value out and takes the cell lock again to unregister.
 
 ```ker
 fn main() ! {Console, Sync} {
@@ -472,7 +472,7 @@ Every module of the standard library is held to at least 80% under `ker mutate`.
 - Top-level `let` values are computed once per run, also on the native backend: `par_map` workers and isolates read the program's values rather than computing their own.
 - Native `Dict`, `SortedDict` and `Set` have fast paths for scalar keys and values (`Int`, `Float`, `Bool`, `String` and `Bytes`). Other instantiations (tuple or record keys, say) use the generic prelude implementation, with the same results.
 - `TrapInfo.category` is identical on both backends; `TrapInfo.message` may differ.
-- Native `Shared` cells live for the whole process.
+- The native registry retains each `Shared` cell and its current snapshot until process exit, even after the last handle is dropped. `live_bytes` counts allocations in the reporting context only. It excludes the registry and the separate snapshot heaps.
 - Task groups are deterministic and cooperative, so their output is identical on both backends.
 - `Net` and `Process` handles on the native backend are process-wide. A native `Net` handle is a random 63-bit token, so it reveals nothing about other sockets and cannot be guessed. A socket is closed when the context that opened it traps, and when `main` returns.
 - `--record` and `--replay` run on the evaluator.

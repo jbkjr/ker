@@ -57,9 +57,9 @@ None
 
 | Python | Ker | Notes |
 |---|---|---|
-| `x = 1`, then `x = 2` | `var x = 1`, then `x = 2` | `let` for names that never change. |
+| `x = 1`, then `x = 2` | `var x = 1; x = 2` | Use a newline or `;` between statements. Use `let` for names that never change. |
 | `f"{x:.2f}"` | `"{x:.2f}"` | Ordinary string literals interpolate (raw strings `r"..."` do not); write `{{` and `}}` for literal braces. Format specs follow Python's (`.4f`, `>8`, `04d`, `.1%`). |
-| `{}` / `{"a": 1}` | `[:]` / `["a": 1]` | Insertion-ordered, like Python 3.7+. `{ ... }` is always a block. |
+| `{}` / `{"a": 1}` | `[:]` / `["a": 1]` | Insertion-ordered, like Python 3.7+. Braces enclose blocks and records such as `{ x: 1 }`. |
 | `for k, v in d.items()` | `for (k, v) in d` | Iterating a `Dict` yields pairs. |
 | `d.get(k)` / `d.get(k, 0)` | `d.get(k)` / `d.get_or(k, 0)` | `get` returns `Option`: `Some(v)` or `None`. `d[k]` on a missing key is a run-time error in a plain `fn`. |
 | `-7 % 3 == 2`, `-7 // 2 == -4` | `-7 % 3 == 2`, `floor_div(-7, 2) == -4` | Same rounding as Python. `//` starts a comment in Ker. |
