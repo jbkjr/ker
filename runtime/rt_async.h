@@ -126,10 +126,12 @@ KtPoolStats kt_pool_last_stats(KtPool *);
  *     is copied into c (kt_xfer) and released in w.
  *   out_dtype: KT_DTYPE_I64 (results must be Int), KT_DTYPE_F64 (Float) or
  *     KT_DTYPE_VAL (any transferable value).
- * A trap in any worker cancels the remaining chunks and, after every worker
- * has stopped, is re-raised in c with the same code (fatal-trap rule: no
- * in-computation catch; contain it with kt_isolate_run). With pool NULL, or
- * from inside a worker (nested), the map runs sequentially in c. */
+ * For callback traps, the lowest failing input index wins. Workers finish
+ * lower indices and may skip higher indices between callbacks.
+ * After every worker has stopped, the trap is re-raised in c with the same
+ * code (fatal-trap rule: no in-computation catch; contain it with
+ * kt_isolate_run). With pool NULL, or from inside a worker (nested), the map
+ * runs sequentially in c. */
 typedef KtValue (*KtParMapFn)(KtCtx *w, KtValue elem, KtHeader *env, void *aux);
 KtStorage *kt_par_map(KtCtx *c, KtPool *pool, KtStorage *input, KtParMapFn fn,
                       KtHeader *env, void *aux, uint16_t out_dtype);
