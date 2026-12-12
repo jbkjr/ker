@@ -1145,6 +1145,20 @@ impl Expr {
             _ => None,
         }
     }
+
+    /// Arguments in parameter order for analyses on a resolved tree.
+    /// In `x |> f(y, _)`, `x` is evaluated first but binds the second
+    /// parameter. Keep the syntactic view in `call_parts` for hashing.
+    pub(crate) fn resolved_call_parts(&self, r: &crate::resolve::Resolved) -> Option<(&Expr, Vec<&Expr>)> {
+        if let ExprKind::Binary(BinOp::Pipe, lhs, rhs) = &self.kind {
+            if r.pipe_placeholders.contains(&self.id) {
+                let ExprKind::Call(f, args) = &rhs.kind else { return None };
+                let args = args.iter().map(|a| if matches!(a.kind, ExprKind::Placeholder) { lhs.as_ref() } else { a });
+                return Some((f, args.collect()));
+            }
+        }
+        self.call_parts()
+    }
 }
 
 // ---------------------------------------------------------------------------

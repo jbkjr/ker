@@ -302,6 +302,10 @@ impl<'r> Lowerer<'r> {
         let r = self.r;
         let (name, module) = (r.builtins[bi.index()].name, r.builtins[bi.index()].module.unwrap_or(""));
         let fty = self.conc(cx, inst);
+        if let Some(msg) = crate::infer::tensor_dtype_error(&r.builtins[bi.index()], &fty, r, &self.t.subst) {
+            self.terr(cx, "E_TENSOR_DTYPE", span, msg);
+            return Atom::Unit;
+        }
         let (ps, rt) = match &fty {
             Ty::Fn(ps, rt, _) => (ps.clone(), (**rt).clone()),
             _ => (vec![], Ty::Error),

@@ -108,6 +108,9 @@ impl<'r> Infer<'r> {
                     self.out.insts.insert(e.id, Inst { target: Target::Value(v), ty: Ty::Error });
                     return Ty::Error;
                 }
+                if bf.module == Some("tensor") {
+                    self.tensor_sites.push((e.id, e.span, self.source));
+                }
                 let sc = self.out.builtin_schemes[b.index()].clone();
                 self.instantiate(&sc, e.span, name, true)
             }

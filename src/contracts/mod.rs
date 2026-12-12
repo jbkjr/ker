@@ -553,6 +553,30 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
                     p.cur_decreases = None;
                 }
             }
+            (DefKind::Trait, ItemKind::Trait(t)) => {
+                // Defaults have no impl DefId. Check each body once with
+                // the same generic parameter binders as type inference.
+                let Some(tr) = d.trait_id else { continue };
+                for (i, method) in t.methods.iter().enumerate() {
+                    let Some(body) = &method.default_body else { continue };
+                    if method.is_total {
+                        if let Some((span, message)) = crate::totality::default_divergence(r, typed, tr, i as u32, method) {
+                            p.diags.push(Diagnostic::error("E_NOT_TOTAL", d.source, span, message));
+                        }
+                    }
+                    let mut env = Env::new();
+                    if let Some(params) = r.default_params.get(&(tr, i as u32)) {
+                        for &id in params {
+                            env.insert(id, AV::Top);
+                        }
+                    }
+                    p.in_total = method.is_total;
+                    p.cur_fn_name = method.name.clone();
+                    p.eval_fn_body(body, &mut env);
+                    p.in_total = false;
+                    p.cur_fn_name.clear();
+                }
+            }
             (DefKind::Let, ItemKind::Let(l)) => {
                 p.eval(&l.value, &mut env);
             }

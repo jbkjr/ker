@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 
 use crate::ast::*;
-use crate::resolve::{DefId, DefKind, LocalId, Res, Resolved, ValueRef};
+use crate::resolve::{DefId, DefKind, LocalId, Res, Resolved, TraitId, ValueRef};
 use crate::span::{SourceId, Span};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -86,6 +86,11 @@ pub fn analyze(r: &Resolved) -> HashMap<DivKey, DivReason> {
             (ItemKind::Let(l), DefKind::Let) => collect_local_expr(r, d.source, &l.value, &mut out),
             (ItemKind::Test(t), _) => collect_local(r, d.source, &t.body, &mut out),
             (ItemKind::Prop(p), _) => collect_local(r, d.source, &p.body, &mut out),
+            (ItemKind::Trait(t), DefKind::Trait) => {
+                for body in t.methods.iter().filter_map(|m| m.default_body.as_ref()) {
+                    collect_local(r, d.source, body, &mut out);
+                }
+            }
             _ => {}
         }
     }
@@ -93,12 +98,13 @@ pub fn analyze(r: &Resolved) -> HashMap<DivKey, DivReason> {
 }
 
 #[derive(Clone, Copy)]
-enum Target {
+enum Target<'a> {
     Def(DefId),
     Local(NodeId),
+    Default(&'a crate::infer::Typed, TraitId, u32),
 }
 
-impl Target {
+impl Target<'_> {
     /// `e` names the target: directly, or as a trait method (or operator)
     /// whose selected impl method is the target.
     fn matches(self, r: &Resolved, e: &Expr) -> bool {
@@ -106,6 +112,10 @@ impl Target {
             if r.dispatch_uses.get(&e.id).is_some_and(|u| u.direct == Some(d)) {
                 return true;
             }
+        }
+        if let Target::Default(typed, tr, i) = self {
+            return typed.insts.get(&e.id).is_some_and(|inst| inst.target == crate::infer::Target::Value(ValueRef::Method(tr, i)))
+                && r.dispatch_uses.get(&e.id).is_none_or(|u| u.direct.is_none());
         }
         match (self, r.res.get(&e.id)) {
             (Target::Def(d), Some(Res::Value(ValueRef::Def(x)))) => d == *x,
@@ -354,7 +364,7 @@ pub fn visit_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
     }
 }
 
-fn refers_to(r: &Resolved, b: &Block, t: Target) -> bool {
+fn refers_to(r: &Resolved, b: &Block, t: Target<'_>) -> bool {
     let mut found = false;
     visit_block(b, &mut |e| {
         if matches!(e.kind, ExprKind::Var(_)) && t.matches(r, e) {
@@ -403,18 +413,80 @@ fn non_total_message(name: &str, why: NonTotal) -> String {
     }
 }
 
+/// Defaults share a trait DefId, so a trait-level SCC cannot tell a
+/// sibling call from recursion. Follow the typed method references after
+/// dispatch, keeping explicit overrides separate from inherited bodies.
+pub(crate) fn default_divergence(
+    r: &Resolved,
+    typed: &crate::infer::Typed,
+    tr: TraitId,
+    i: u32,
+    method: &OpSig,
+) -> Option<(Span, String)> {
+    let body = method.default_body.as_ref()?;
+    let target = Target::Default(typed, tr, i);
+    let mut recursive = false;
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![(body, None)];
+    while let Some((block, via)) = pending.pop() {
+        let mut failure = None;
+        visit_block(block, &mut |e| {
+            if via.is_none() && matches!(e.kind, ExprKind::While { .. }) {
+                failure = Some((e.span, format!("`{}` contains a `while` loop, which might run forever.", method.name)));
+                return;
+            }
+            if target.matches(r, e) {
+                if let Some(span) = via {
+                    failure = Some((span, non_total_message(&method.name, NonTotal::ViaDispatch)));
+                } else {
+                    recursive = true;
+                }
+                return;
+            }
+            let Some(crate::infer::Target::Value(v)) = typed.insts.get(&e.id).map(|inst| inst.target) else { return };
+            let v = r.dispatch_uses.get(&e.id).and_then(|u| u.direct).map(ValueRef::Def).unwrap_or(v);
+            if !seen.insert(v) {
+                return;
+            }
+            let next = match v {
+                ValueRef::Def(d) => r.fn_decl(d).map(|f| &f.body),
+                ValueRef::Method(t, j) => r.trait_(t).methods.get(j as usize).and_then(|m| m.default_body.as_ref()),
+                _ => None,
+            };
+            if let Some(b) = next {
+                pending.push((b, via.or(Some(e.span))));
+            }
+        });
+        if failure.is_some() {
+            return failure;
+        }
+    }
+    if !recursive {
+        return None;
+    }
+    let params = r.default_params.get(&(tr, i)).map(Vec::as_slice).unwrap_or_default();
+    let (span, why) = non_structural_body(r, target, body, params.iter().copied(), method.span, false)?;
+    Some((span, non_total_message(&method.name, why)))
+}
+
 /// `None` when recursion is structural or justified by `decreases`;
 /// otherwise the span of an offending recursive reference and why.
-fn non_structural(r: &Resolved, f: &FnDecl, target: Target) -> Option<(Span, NonTotal)> {
+fn non_structural(r: &Resolved, f: &FnDecl, target: Target<'_>) -> Option<(Span, NonTotal)> {
+    let measured = f.contracts.iter().any(|c| c.kind == ContractKind::Decreases);
+    non_structural_body(r, target, &f.body, f.params.iter().map(|p| p.id), f.name_span, measured)
+}
+
+fn non_structural_body(r: &Resolved, target: Target<'_>, body: &Block, params: impl ExactSizeIterator<Item = NodeId>, name_span: Span, measured: bool) -> Option<(Span, NonTotal)> {
+    let arity = params.len();
     let mut env = SubEnv::new();
-    for (i, p) in f.params.iter().enumerate() {
-        env.insert(p.id, (i, false));
+    for (i, id) in params.enumerate() {
+        env.insert(id, (i, false));
     }
     let mut calls = Vec::new();
     let mut bad = None;
     let mut indirect = None;
     let mut w = Walk { r, t: target, calls: &mut calls, bad: &mut bad, indirect: &mut indirect, in_local_fn: false };
-    w.block(&f.body, &env);
+    w.block(body, &env);
     if let Some(span) = bad {
         // A first-class reference: neither structure nor a measure can
         // account for the calls made through it.
@@ -423,7 +495,7 @@ fn non_structural(r: &Resolved, f: &FnDecl, target: Target) -> Option<(Span, Non
     if let Some(span) = indirect {
         return Some((span, NonTotal::ViaDispatch));
     }
-    if f.contracts.iter().any(|c| c.kind == ContractKind::Decreases) {
+    if measured {
         // The measure is checked at every direct recursive call except
         // those made from a nested local `fn` or through trait dispatch
         // (the measure check is compiled into direct calls only).
@@ -436,9 +508,9 @@ fn non_structural(r: &Resolved, f: &FnDecl, target: Target) -> Option<(Span, Non
         // The function is recursive (the caller saw the edge), but no
         // recursive call was collected: fail closed rather than call it
         // structural.
-        return Some((f.name_span, NonTotal::NotStructural));
+        return Some((name_span, NonTotal::NotStructural));
     }
-    for i in 0..f.params.len() {
+    for i in 0..arity {
         if calls.iter().all(|c| c.args.get(i).copied().flatten() == Some((i, true))) {
             return None;
         }
@@ -522,7 +594,7 @@ fn arg_info(r: &Resolved, e: &Expr, env: &SubEnv) -> Option<(usize, bool)> {
 
 struct Walk<'a, 'r> {
     r: &'r Resolved,
-    t: Target,
+    t: Target<'r>,
     calls: &'a mut Vec<Call>,
     bad: &'a mut Option<Span>,
     /// A use that may reach the target through dispatch inside another
@@ -572,8 +644,12 @@ impl Walk<'_, '_> {
     fn expr(&mut self, e: &Expr, env: &SubEnv) {
         let r = self.r;
         let t = self.t;
-        if let Some((callee, args)) = e.call_parts() {
+        if let Some((callee, mut args)) = e.resolved_call_parts(r) {
             if t.matches(r, callee) {
+                // A method dot-call passes the receiver as parameter zero.
+                if let ExprKind::Field(base, _, _) = &callee.kind {
+                    args.insert(0, base);
+                }
                 let dispatched = !matches!(r.res.get(&callee.id), Some(Res::Value(ValueRef::Def(_)) | Res::Local(_)));
                 self.calls.push(Call { args: args.iter().map(|a| arg_info(r, a, env)).collect(), span: e.span, dispatched, in_local_fn: self.in_local_fn });
                 for a in args {

@@ -910,6 +910,11 @@ fn collect_expr_ids(r: &Resolved, d: DefId, out: &mut Vec<(NodeId, Span)>) {
         (DefKind::Let, ItemKind::Let(l)) => expr(&l.value, out),
         (DefKind::Test, ItemKind::Test(tt)) => block(&tt.body, out),
         (DefKind::Prop, ItemKind::Prop(p)) => block(&p.body, out),
+        (DefKind::Trait, ItemKind::Trait(t)) => {
+            for body in t.methods.iter().filter_map(|m| m.default_body.as_ref()) {
+                block(body, out);
+            }
+        }
         _ => {}
     }
 }

@@ -36,6 +36,21 @@ pub struct Inst {
     pub ty: Ty,
 }
 
+/// Check the instantiated builtin, including uses as a function value.
+/// Generic element types are checked again when lowering each specialization.
+pub(crate) fn tensor_dtype_error(b: &BuiltinFn, ty: &Ty, r: &Resolved, s: &Subst) -> Option<String> {
+    if b.module != Some("tensor") || !matches!(b.name, "exp" | "log" | "sqrt" | "tanh" | "softmax" | "layernorm") {
+        return None;
+    }
+    let Ty::Fn(params, _, _) = ty else { return None };
+    let Ty::Con(TyCon::Tensor, args) = params.first()? else { return None };
+    let elem = args.first()?;
+    if matches!(elem, Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::Error) || crate::tensor::lang::dtype_of_ty(elem).is_some_and(|d| d.is_float()) {
+        return None;
+    }
+    Some(format!("`tensor::{}` needs a floating-point tensor (Float, F32, BF16 or F16), but its element type is `{}`.", b.name, TyPrinter::new(r, s).ty(elem)))
+}
+
 /// How a receiver dot-call `x.f(args)` was resolved (PLAN_V1 §2.1).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DotCall {
@@ -567,6 +582,8 @@ pub struct Infer<'r> {
     /// span and source, whether it was `==`): a `Float` one is linted once
     /// types are known (`W_FLOAT_SELF_CMP`).
     pub(super) self_cmps: Vec<(Ty, Span, SourceId, bool)>,
+    /// Context can fix a tensor builtin's element type after its use.
+    tensor_sites: Vec<(NodeId, Span, SourceId)>,
     /// `ThreadSafe`/`OneShot` obligations on the definition's own flexible
     /// row: checked (and the row closed) when the definition is done.
     pub(super) deferred_rows: Vec<(Pred, Span, SourceId)>,
@@ -661,6 +678,7 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
         active_conts: Vec::new(),
         diverging: HashSet::new(),
         self_cmps: Vec::new(),
+        tensor_sites: Vec::new(),
         deferred_rows: Vec::new(),
         oneshot_tails: Vec::new(),
         pending_preds: Vec::new(),
@@ -1559,6 +1577,12 @@ impl<'r> Infer<'r> {
         }
         for i in self.out.insts.values_mut() {
             i.ty = z(&i.ty);
+        }
+        for &(id, span, source) in &self.tensor_sites {
+            let Some(Inst { target: Target::Value(ValueRef::Builtin(b)), ty }) = self.out.insts.get(&id) else { continue };
+            if let Some(msg) = tensor_dtype_error(&self.r.builtins[b.index()], ty, self.r, s) {
+                self.diags.push(Diagnostic::error("E_TENSOR_DTYPE", source, span, msg));
+            }
         }
         for t in self.out.def_types.values_mut() {
             *t = z(t);

@@ -987,7 +987,7 @@ impl<'r> Prover<'r> {
                         | (Some("array"), "dot")
                         | (Some("str"), "slice" | "split")
                         | (None, "set" | "bit_shl" | "bit_shr")
-                        | (Some("tensor"), "from_array" | "gather" | "scatter_add" | "cast_i64" | "cast_i32")
+                        | (Some("tensor"), "from_array" | "from_bytes" | "permute" | "slice" | "gather" | "scatter_add" | "cast_i64" | "cast_i32")
                 );
                 if domain_builtin {
                     let full = match bi.module {
@@ -1398,6 +1398,8 @@ impl<'r> Prover<'r> {
     /// rc2 (Neon H6): the v0.8 tensor builtins that trap at run time are
     /// domain obligations inside a `total fn` (`E_TOTAL_OBLIGATION`):
     /// - `tensor::from_array(xs)`: `len(xs)` is the result shape's size;
+    /// - `tensor::from_bytes(b)`: exact wire length and valid Bool bytes;
+    /// - `tensor::permute` / `slice`: valid axes or windows and matching result;
     /// - `tensor::refine_shape(xs, (r, c))`: `r * c == len(xs)`;
     /// - `tensor::window(t, start, len)`: `0 <= start`, `0 <= len` and
     ///   `start + len <= dim`;
@@ -1434,6 +1436,15 @@ impl<'r> Prover<'r> {
             None => self.cur_def.and_then(|d| self.r.fn_decl(d)).is_some_and(|f| self.kernel_only.contains(&f.id)),
         };
         let missing: Option<String> = match (name, args.len()) {
+            ("from_bytes", 1) => {
+                let want = self.tensor_wire_layout(site);
+                let ok = !stale(0) && want.is_some_and(|(len, boolean)| self.valid_tensor_bytes(args[0], len, boolean, env));
+                (!ok).then(|| match want {
+                    Some((n, true)) => format!("len({}) == {n} and every byte is 0 or 1", s_of(args[0])),
+                    Some((n, false)) => format!("len({}) == {n}", s_of(args[0])),
+                    None => "a known tensor dtype and byte count".to_string(),
+                })
+            }
             ("from_array", 1) => {
                 let want = tensor_parts(self.typed.expr_types.get(&site).map(|t| self.typed.subst.zonk(t)))
                     .and_then(|(_, s)| crate::tensor::lang::shape_axes(&s).iter().try_fold(1u64, |acc, a| acc.checked_mul(crate::tensor::lang::static_size(self.r, a)?)));
@@ -1520,7 +1531,7 @@ impl<'r> Prover<'r> {
                 });
                 (!ok).then(|| format!("every element of {} is finite and fits {}", s_of(args[0]), if name == "cast_i64" { "Int" } else { "I32" }))
             }
-            ("reshape" | "broadcast", 1) | ("concatenate", 2) | ("layernorm", 4) | ("conv2d", 2) => self.shape_obligation(site, name, args),
+            ("reshape" | "broadcast", 1) | ("concatenate" | "permute", 2) | ("slice", 3) | ("layernorm", 4) | ("conv2d", 2) => self.shape_obligation(site, name, args),
             _ => None,
         };
         let Some(miss) = missing else { return };
@@ -1538,12 +1549,72 @@ impl<'r> Prover<'r> {
             .with_hint(match name {
                 "gather" | "scatter_add" => "Index with literal rows (`tensor::from_array([...])`), export the function as a `@kernel` (whose module reports index validity), or drop `total`.".to_string(),
                 "from_array" => "Give the array a literal length that matches the shape, use `with x <- tensor::sized(xs)` for a size from data, or drop `total`.".to_string(),
+                "from_bytes" => "Supply exactly the bytes required by the result type. For Bool, prove every byte is 0 or 1. Otherwise drop `total`.".to_string(),
+                "permute" | "slice" => "Use literal arrays that fit the input and agree with the result shape, or drop `total`.".to_string(),
                 "reshape" | "broadcast" | "concatenate" | "layernorm" | "conv2d" => {
                     "Use shapes whose sizes the checker can match (static sizes, or the same index sets on both sides), or drop `total`.".to_string()
                 }
                 _ => format!("Guard the call (`if {miss} {{ ... }}`) where the prover can see it, compute in a form it can check, or drop `total`."),
             }),
         );
+    }
+
+    /// Only look through immutable bindings. A mutable slot can have
+    /// changed since initialization, including in a later argument.
+    fn tensor_arg<'a>(&'a self, e: &'a Expr) -> &'a Expr {
+        let e = unwrap_trivial(e);
+        let Some(id) = self.local(e) else { return e };
+        self.let_init(id).or_else(|| {
+            // During a partial-callee probe, cur_def still names the caller.
+            let probe = *self.domain_probing.last()?;
+            let f = self.local_fns.get(&probe).map(|&(f, _)| f).or_else(|| {
+                self.r.defs.iter().filter(|d| d.source == self.source).filter_map(|d| self.r.fn_decl(d.id)).find(|f| f.id == probe)
+            })?;
+            block_let_init(&f.body, id)
+        }).map(unwrap_trivial).unwrap_or(e)
+    }
+
+    fn literal_dims(&self, e: &Expr) -> Option<Vec<u64>> {
+        let ExprKind::Array(items) = &self.tensor_arg(e).kind else { return None };
+        items.iter().map(|x| match tlit(self.tensor_arg(x))? {
+            TLit::Int(n) => u64::try_from(n).ok(),
+            TLit::Float(_) => None,
+        }).collect()
+    }
+
+    /// Wire size and whether the element encoding restricts byte values.
+    fn tensor_wire_layout(&self, site: NodeId) -> Option<(u64, bool)> {
+        use crate::tensor::{lang, DType};
+        use crate::types::{Ty, TyCon};
+        let Ty::Con(TyCon::Tensor, args) = self.typed.expr_types.get(&site)? else { return None };
+        let dt = lang::dtype_of_ty(args.first()?)?;
+        let width = match dt {
+            DType::F64 | DType::I64 => 8,
+            DType::F32 | DType::I32 => 4,
+            DType::F16 | DType::BF16 => 2,
+            DType::Bool => 1,
+        };
+        let len = lang::shape_axes(args.get(1)?).iter().try_fold(width, |n: u64, a| n.checked_mul(lang::static_size(self.r, a)?))?;
+        Some((len, dt == DType::Bool))
+    }
+
+    fn valid_tensor_bytes(&self, e: &Expr, len: u64, boolean: bool, env: &Env) -> bool {
+        if (!boolean || len == 0) && self.array_len_is(e, len as i128, env) {
+            return true;
+        }
+        let Some((callee, args)) = self.tensor_arg(e).call_parts() else { return false };
+        let [arg] = args.as_slice() else { return false };
+        match self.r.res.get(&callee.id) {
+            Some(Res::Value(ValueRef::Def(d))) if self.r.def(*d).is_std && matches!(self.r.def(*d).name.as_str(), "bytes__from_string" | "bytes::from_string") => {
+                matches!(&self.tensor_arg(arg).kind, ExprKind::Str(s) if s.len() as u64 == len && (!boolean || s.bytes().all(|b| b <= 1)))
+            }
+            Some(Res::Value(ValueRef::Builtin(b))) => {
+                let bi = &self.r.builtins[b.index()];
+                bi.module == Some("tensor") && bi.name == "to_bytes"
+                    && self.tensor_wire_layout(arg.id).is_some_and(|(n, is_bool)| n == len && (!boolean || is_bool || n == 0))
+            }
+            _ => false,
+        }
     }
 
     /// v0.8-final (Fable H6): the shape builtins whose result shape the
@@ -1574,6 +1645,37 @@ impl<'r> Prover<'r> {
         let same = |a: &Ty, b: &Ty| a == b || matches!((size(a), size(b)), (Some(m), Some(n)) if m == n);
         let (x, s_x) = (arg_shape(0), crate::fmt::expr_to_string(args[0]));
         match name {
+            "permute" | "slice" => {
+                // A generic shape can specialize to a tuple of any rank.
+                let ok = axes(&x).zip(axes(&result)).is_some_and(|(xa, za)| {
+                    // A generalized result will acquire a shape from its caller.
+                    if let Some(t @ Ty::Var(v)) = &result {
+                        if self.typed.generic_vars.values().any(|vs| vs.contains(t)) || self.typed.local_schemes.values().any(|vs| vs.contains(v)) {
+                            return false;
+                        }
+                    }
+                    let rank = xa.len();
+                    if !xa.iter().all(|a| crate::tensor::lang::is_axis_set(r, a)) || (!free && za.len() != rank) {
+                        return false;
+                    }
+                    let Some(first) = self.literal_dims(args[1]).filter(|v| v.len() == rank) else { return false };
+                    if name == "permute" {
+                        let mut seen = vec![false; rank];
+                        first.iter().enumerate().all(|(i, &axis)| {
+                            let Ok(p) = usize::try_from(axis) else { return false };
+                            p < rank && !std::mem::replace(&mut seen[p], true) && (free || same(&xa[p], &za[i]))
+                        })
+                    } else {
+                        let Some(lens) = self.literal_dims(args[2]).filter(|v| v.len() == rank) else { return false };
+                        first.iter().zip(lens).enumerate().all(|(i, (&start, len))| {
+                            start.checked_add(len).zip(size(&xa[i])).is_some_and(|(end, dim)| end <= dim)
+                                && (free || size(&za[i]) == Some(len))
+                        })
+                    }
+                });
+                let condition = if name == "permute" { "a permutation of all axes" } else { "an in-bounds slice on every axis" };
+                (!ok).then(|| format!("{condition} of {s_x} (shape {}) giving the result shape {}", text(&x), text(&result)))
+            }
             "reshape" => {
                 // Equal sizes: the static axes multiply to the same number
                 // and the other axes are the same sets, as multisets.
@@ -1686,8 +1788,12 @@ impl<'r> Prover<'r> {
     /// The initializer of the immutable `let x = ...` binding `id` in the
     /// function the main walk is checking.
     fn let_init(&self, id: NodeId) -> Option<&'r Expr> {
-        let f = self.r.fn_decl(self.cur_def?)?;
-        block_let_init(&f.body, id)
+        let d = self.cur_def?;
+        if let ItemKind::Trait(t) = &self.r.item(d).kind {
+            // Binder ids are unique across the methods of a trait.
+            return t.methods.iter().filter_map(|m| m.default_body.as_ref()).find_map(|b| block_let_init(b, id));
+        }
+        block_let_init(&self.r.fn_decl(d)?.body, id)
     }
 
     /// Enforce static `decreases` proof on a recursive call inside a `total fn`.

@@ -85,6 +85,11 @@ pub(super) fn collect_local_fns<'a>(item: &'a Item, out: &mut HashMap<NodeId, &'
                 block(&f.body, out);
             }
         }
+        ItemKind::Trait(t) => {
+            for body in t.methods.iter().filter_map(|m| m.default_body.as_ref()) {
+                block(body, out);
+            }
+        }
         ItemKind::Let(l) => expr(&l.value, out),
         ItemKind::Test(t) => block(&t.body, out),
         ItemKind::Prop(pr) => block(&pr.body, out),
@@ -553,7 +558,7 @@ impl<'r> Prover<'r> {
     /// `array::len(x)` / `dict::len(x)` / ... call.
     pub(super) fn len_target<'a>(&self, e: &'a Expr) -> Option<&'a Expr> {
         let e = unwrap_trivial(e);
-        let (callee, args) = e.call_parts()?;
+        let (callee, args) = e.resolved_call_parts(self.r)?;
         if let Some(dc) = self.typed.dot_calls.get(&e.id) {
             let base = match &callee.kind {
                 ExprKind::Field(base, _, _) => base.as_ref(),
@@ -627,7 +632,7 @@ impl<'r> Prover<'r> {
     /// `Index::has(c, k)`. Returns `(coll_expr, key_expr, is_array_has)`.
     pub(super) fn membership_call<'a>(&self, e: &'a Expr) -> Option<(&'a Expr, &'a Expr, bool)> {
         let e = unwrap_trivial(e);
-        let (callee, args) = e.call_parts()?;
+        let (callee, args) = e.resolved_call_parts(self.r)?;
         let is_array = |expr: &Expr| {
             self.typed
                 .expr_types
@@ -677,7 +682,7 @@ impl<'r> Prover<'r> {
     /// Recognize `push(arr, v)` / `arr.push(v)`. Returns `arr`.
     pub(super) fn array_push_target<'a>(&self, e: &'a Expr) -> Option<&'a Expr> {
         let e = unwrap_trivial(e);
-        let (callee, args) = e.call_parts()?;
+        let (callee, args) = e.resolved_call_parts(self.r)?;
         if let Some(crate::infer::DotCall::Fn(ValueRef::Builtin(b))) = self.typed.dot_calls.get(&e.id) {
             let bi = &self.r.builtins[b.index()];
             if bi.name == "push" && args.len() == 1 {
@@ -699,7 +704,7 @@ impl<'r> Prover<'r> {
     /// Returns `(d_expr, k_expr)`.
     pub(super) fn dict_insert_target<'a>(&self, e: &'a Expr) -> Option<(&'a Expr, &'a Expr)> {
         let e = unwrap_trivial(e);
-        let (callee, args) = e.call_parts()?;
+        let (callee, args) = e.resolved_call_parts(self.r)?;
         let is_ins = |d: DefId| {
             self.r.def(d).is_std
                 && matches!(
@@ -725,7 +730,7 @@ impl<'r> Prover<'r> {
     /// Recognize integer division `floor_div(a, b)` or `int::quot(a, b)` -> `(a, b)`.
     pub(super) fn int_div_args<'a>(&self, e: &'a Expr) -> Option<(&'a Expr, &'a Expr)> {
         let e = unwrap_trivial(e);
-        let (callee, args) = e.call_parts()?;
+        let (callee, args) = e.resolved_call_parts(self.r)?;
         if args.len() != 2 {
             return None;
         }
@@ -747,7 +752,7 @@ impl<'r> Prover<'r> {
 
     /// `str::char_len(x)` / `x.char_len()`: `x`.
     fn char_len_target<'a>(&self, e: &'a Expr) -> Option<&'a Expr> {
-        let (callee, args) = e.call_parts()?;
+        let (callee, args) = e.resolved_call_parts(self.r)?;
         let is_char_len = |b: &crate::resolve::BuiltinId| {
             let bi = &self.r.builtins[b.index()];
             bi.module == Some("str") && bi.name == "char_len"
@@ -872,7 +877,7 @@ impl<'r> Prover<'r> {
     /// tensor of `len(xs)` elements, so `tensor::len(x) == len(xs)`: a
     /// `requires` or guard on either length bounds `tensor::window(x, ..)`.
     fn bind_sized_len(&self, id: NodeId, expr: &Expr, expr_mut: &HashSet<NodeId>, env: &mut Env) {
-        let Some((callee, args)) = unwrap_trivial(expr).call_parts() else { return };
+        let Some((callee, args)) = unwrap_trivial(expr).resolved_call_parts(self.r) else { return };
         let Some(Res::Value(ValueRef::Builtin(b))) = self.r.res.get(&callee.id) else { return };
         let bi = &self.r.builtins[b.index()];
         if bi.module != Some("tensor") || bi.name != "sized" || args.len() != 1 {
@@ -1262,7 +1267,7 @@ impl<'r> Prover<'r> {
         env: &mut Env,
     ) {
         let iter = unwrap_trivial(iter);
-        let Some((callee, args)) = iter.call_parts() else { return };
+        let Some((callee, args)) = iter.resolved_call_parts(self.r) else { return };
         let atom_invariant = |a: Atom| match a {
             Atom::Zero => true,
             Atom::Local(id) => !mut_val.contains(&id) && !iter_mut.contains(&id),
@@ -1549,6 +1554,9 @@ impl<'r> Prover<'r> {
                         }
                     }
                     if let Some(base) = root_base {
+                        // A self-insert uses the receiver value captured by the call.
+                        // Only writes during the RHS can make its key facts stale.
+                        let receiver_mutated = env2.mutations[m_val..].contains(&base);
                         env2.mutations.push(base);
                         if op.is_none() && target.segs.is_empty() {
                             // Whole reassignment: handle `xs = xs.push(v)` / `d = d.insert(k, v)` cleanly.
@@ -1572,6 +1580,9 @@ impl<'r> Prover<'r> {
                                 env2.insert(base, AV::Top);
                                 env2.invalidate_local(base);
                                 env2.invalidate_len(base);
+                                if receiver_mutated {
+                                    env2.invalidate_keys(base);
+                                }
                                 env2.add_edge(Atom::Zero, Atom::Len(base), -1);
                                 if let Some(ka) = ka {
                                     env2.add_has_key(base, ka);
@@ -2288,8 +2299,16 @@ impl<'r> Prover<'r> {
         let target: Option<ValueRef>;
 
         if let Some(dc) = self.typed.dot_calls.get(&e.id).copied() {
-            let (c, args) = e.call_parts().unwrap();
+            let (c, args) = e.resolved_call_parts(self.r).unwrap();
             callee = c;
+            // Evaluate a placeholder's input once, before the receiver,
+            // and save its mutation mark for the actual argument slot.
+            let piped = match &e.kind {
+                ExprKind::Binary(BinOp::Pipe, lhs, _) if self.r.pipe_placeholders.contains(&e.id) => {
+                    Some((lhs.id, env.mutations.len(), self.eval(lhs, env)))
+                }
+                _ => None,
+            };
             if let ExprKind::Field(base, _, _) = &callee.kind {
                 let m = env.mutations.len();
                 all_args.push(base);
@@ -2297,10 +2316,14 @@ impl<'r> Prover<'r> {
                 arg_marks.push(m);
             }
             for &a in &args {
-                let m = env.mutations.len();
                 all_args.push(a);
-                vals.push(self.eval(a, env));
-                arg_marks.push(m);
+                if let Some((_, m, v)) = piped.as_ref().filter(|(id, _, _)| *id == a.id) {
+                    arg_marks.push(*m);
+                    vals.push(v.clone());
+                } else {
+                    arg_marks.push(env.mutations.len());
+                    vals.push(self.eval(a, env));
+                }
             }
             target = match dc {
                 crate::infer::DotCall::Fn(v) => Some(v),
