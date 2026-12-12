@@ -916,7 +916,7 @@ pub struct NativeCompileInput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CObject {
     pub source: String,
-    /// `<out>/<stem>-<key prefix>.o`, named by its inputs.
+    /// `<out>/<stem>-<lookup key prefix>.o`, named by pre-discovery inputs.
     pub object_path: PathBuf,
     /// Digest of every input that shapes the object.
     pub key: String,
@@ -1066,18 +1066,24 @@ fn validate_and_hash_deps(src: &Path, deps: &[PathBuf], pkg_root: Option<&Path>,
                 format!("`{}` includes `{}` which resolves outside the package root", src.display(), canon.display()),
             ));
         }
-        if !out.contains_key(&canon) {
+        // Preserve the compiler's location so validation resolves external
+        // symlinks again on the next build.
+        let path = std::path::absolute(dep).map_err(io)?;
+        if let std::collections::btree_map::Entry::Vacant(entry) = out.entry(path) {
             let bytes = std::fs::read(&canon).map_err(io)?;
-            out.insert(canon, crate::sha256::sha256_hex(&bytes));
+            entry.insert(crate::sha256::sha256_hex(&bytes));
         }
     }
     Ok(out.into_iter().collect())
 }
 
-/// Check whether every dependency recorded in `<obj>.deps` still matches its
-/// on-disk digest and remains inside the allowed include boundary.
-fn cached_deps_valid(deps_sidecar: &Path, pkg_root: Option<&Path>, allowed_pc_inc: &[PathBuf]) -> bool {
-    let Ok(text) = std::fs::read_to_string(deps_sidecar) else { return false };
+fn deps_text(deps: &[(PathBuf, String)]) -> String {
+    deps.iter().map(|(p, sha)| format!("{sha}\t{}\n", p.display())).collect()
+}
+
+/// Objects and prototype checks share the compiler-discovered dependency
+/// format and revalidate both contents and location before reuse.
+fn cached_deps_valid(text: &str, pkg_root: Option<&Path>, allowed_pc_inc: &[PathBuf]) -> bool {
     let mut count = 0usize;
     for line in text.lines() {
         if line.is_empty() {
@@ -1172,6 +1178,17 @@ fn compile_c_file(
     Ok((start.elapsed().as_millis(), dep_hashes))
 }
 
+fn allowed_include_dirs(input: &NativeCompileInput) -> Vec<PathBuf> {
+    let mut allowed_pc_inc: Vec<PathBuf> = input.pkg_config.include_dirs.iter().map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())).collect();
+    for d in &input.homebrew.allowed_inc_dirs {
+        let c = d.canonicalize().unwrap_or_else(|_| d.clone());
+        if !allowed_pc_inc.contains(&c) {
+            allowed_pc_inc.push(c);
+        }
+    }
+    allowed_pc_inc
+}
+
 /// Compile a package's `[native]` C sources into content-addressed objects
 /// in `out_dir`: each object is named by the digest of its source, every
 /// header and include file the package declares, the include directories,
@@ -1188,13 +1205,7 @@ pub fn compile_native_sources(input: &NativeCompileInput, opts: &NativeOptions, 
     let mut include_dirs = input.include_dirs.clone();
     include_dirs.extend(input.homebrew.include_dirs.iter().cloned());
     include_dirs.extend(input.pkg_config.include_dirs.iter().cloned());
-    let mut allowed_pc_inc: Vec<PathBuf> = input.pkg_config.include_dirs.iter().map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())).collect();
-    for d in &input.homebrew.allowed_inc_dirs {
-        let c = d.canonicalize().unwrap_or_else(|_| d.clone());
-        if !allowed_pc_inc.contains(&c) {
-            allowed_pc_inc.push(c);
-        }
-    }
+    let allowed_pc_inc = allowed_include_dirs(input);
     let mut out = Vec::new();
     for src in &input.sources {
         let pkg_root = infer_pkg_root(src);
@@ -1205,20 +1216,18 @@ pub fn compile_native_sources(input: &NativeCompileInput, opts: &NativeOptions, 
         let deps_sidecar = out_dir.join(format!("{}-{}.o.deps", stem, &key[..16]));
         let have = std::fs::read(&obj).ok().map(|b| crate::sha256::sha256_hex(&b));
         let want = std::fs::read_to_string(&sidecar).ok();
-        let reused = matches!((&have, &want), (Some(h), Some(w)) if h == w.trim()) && cached_deps_valid(&deps_sidecar, pkg_root.as_deref(), &allowed_pc_inc);
+        let mut deps = std::fs::read_to_string(&deps_sidecar).unwrap_or_default();
+        let reused = matches!((&have, &want), (Some(h), Some(w)) if h == w.trim()) && cached_deps_valid(&deps, pkg_root.as_deref(), &allowed_pc_inc);
         if !reused {
             let (_, dep_hashes) = compile_c_file(&tc, opts, &src.path, &include_dirs, &input.pkg_config.defines, pkg_root.as_deref(), &allowed_pc_inc, &obj)?;
             let digest = std::fs::read(&obj).map(|b| crate::sha256::sha256_hex(&b)).map_err(io)?;
             crate::pkg::write_atomic(&sidecar, format!("{digest}\n").as_bytes()).map_err(|e| NativeError::new("E_IO", e.message))?;
-            let mut deps_text = String::new();
-            for (p, sha) in &dep_hashes {
-                deps_text.push_str(sha);
-                deps_text.push('\t');
-                deps_text.push_str(&p.display().to_string());
-                deps_text.push('\n');
-            }
-            crate::pkg::write_atomic(&deps_sidecar, deps_text.as_bytes()).map_err(|e| NativeError::new("E_IO", e.message))?;
+            deps = deps_text(&dep_hashes);
+            crate::pkg::write_atomic(&deps_sidecar, deps.as_bytes()).map_err(|e| NativeError::new("E_IO", e.message))?;
         }
+        // The on-disk lookup key precedes discovery. Return the complete
+        // input identity to the native test cache, including external files.
+        let key = crate::sha256::sha256_hex(format!("{key}\n{deps}").as_bytes());
         out.push(CObject { source: src.rel.clone(), object_path: obj, key: format!("sha256:{key}"), compiled: !reused });
     }
     Ok(out)
@@ -1232,8 +1241,12 @@ pub fn compile_native_sources(input: &NativeCompileInput, opts: &NativeOptions, 
 /// recorded (keyed by the unit, the toolchain and every input digest) so an
 /// unchanged package is not rechecked.
 pub fn check_extern_headers(input: &NativeCompileInput, headers: &[PathBuf], prototypes: &[(String, String)], opts: &NativeOptions, out_dir: &Path) -> Result<(), NativeError> {
+    checked_header_digest(input, headers, prototypes, opts, out_dir).map(|_| ())
+}
+
+pub(crate) fn checked_header_digest(input: &NativeCompileInput, headers: &[PathBuf], prototypes: &[(String, String)], opts: &NativeOptions, out_dir: &Path) -> Result<String, NativeError> {
     if prototypes.is_empty() {
-        return Ok(());
+        return Ok(String::new());
     }
     let tc = toolchain(opts)?;
     let names: Vec<String> = headers.iter().map(|h| h.display().to_string()).collect();
@@ -1254,10 +1267,21 @@ pub fn check_extern_headers(input: &NativeCompileInput, headers: &[PathBuf], pro
     let key = crate::sha256::sha256_hex(format!("{}\n{}\n{flags:?}\n{unit}", profile_key(opts, &tc), input.native_digest).as_bytes());
     std::fs::create_dir_all(out_dir).map_err(io)?;
     let stamp = out_dir.join(format!("hdrchk-{}.ok", &key[..16]));
-    if std::fs::read_to_string(&stamp).is_ok_and(|t| t.trim() == key) {
-        return Ok(());
+    // The coordinator prepends the package root for the generated unit.
+    let pkg_root = input.include_dirs.first().map(PathBuf::as_path);
+    let allowed = allowed_include_dirs(input);
+    if let Ok(text) = std::fs::read_to_string(&stamp) {
+        if let Some((saved, deps)) = text.split_once('\n') {
+            let digest = crate::sha256::sha256_hex(format!("{key}\n{deps}").as_bytes());
+            if saved == digest && cached_deps_valid(deps, pkg_root, &allowed) {
+                return Ok(digest);
+            }
+        }
     }
     let src = temporary_source(out_dir, "hdrchk", &unit)?;
+    let depfile = temporary_source(out_dir, "hdrdeps", "")?;
+    flags.extend(["-MMD", "-MT", "hdrchk", "-MF"].iter().map(OsString::from));
+    flags.push(depfile.0.clone().into());
     flags.push(src.0.clone().into());
     let out = Command::new(&tc.argv[0]).args(&tc.argv[1..]).args(&flags).output().map_err(|e| NativeError::new("E_NATIVE_CC", format!("{}: {e}", tc.argv[0])))?;
     if !out.status.success() {
@@ -1276,8 +1300,17 @@ pub fn check_extern_headers(input: &NativeCompileInput, headers: &[PathBuf], pro
             ),
         ));
     }
-    crate::pkg::write_atomic(&stamp, format!("{key}\n").as_bytes()).map_err(|e| NativeError::new("E_IO", e.message))?;
-    Ok(())
+    // The temporary unit itself is already covered by the key.
+    let mut files = parse_depfile(&std::fs::read_to_string(&depfile.0).map_err(io)?);
+    let generated = src.0.canonicalize().map_err(io)?;
+    files.retain(|p| !p.canonicalize().is_ok_and(|path| path == generated));
+    let deps = deps_text(&validate_and_hash_deps(&src.0, &files, pkg_root, &allowed)?);
+    if deps.is_empty() {
+        return Err(NativeError::new("E_NATIVE_CC", "missing compiler dependencies for extern header check"));
+    }
+    let digest = crate::sha256::sha256_hex(format!("{key}\n{deps}").as_bytes());
+    crate::pkg::write_atomic(&stamp, format!("{digest}\n{deps}").as_bytes()).map_err(|e| NativeError::new("E_IO", e.message))?;
+    Ok(digest)
 }
 
 /// What a binary links besides Ker code: `[native]` C objects, `-L`

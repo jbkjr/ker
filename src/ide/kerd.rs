@@ -202,10 +202,19 @@ impl PkgRoot {
 /// buffer or file a read sees now (`-` when missing; Fable rc5 B3: a
 /// buffer read is stamped too, so saving, reverting or closing it is seen),
 /// `l:<dir>` the list of files on disk in the package tree at `dir` (each
-/// file's content is an `f:` key of its own).
-fn input_stamp(key: &str, overlay: &HashMap<std::path::PathBuf, String>) -> String {
+/// file's content is an `f:` key of its own), and `r:<dir>` the available
+/// versions of an unlocked registry package.
+fn input_stamp(key: &str, overlay: &HashMap<std::path::PathBuf, String>, confine: &Confine) -> String {
+    if let Some((_, path)) = key.split_once(':') {
+        if confine.root_of(std::path::Path::new(path)).is_none() {
+            return "-".into();
+        }
+    }
     if let Some(p) = key.strip_prefix("f:") {
         return crate::pkg::input_stamp(std::path::Path::new(p), overlay);
+    }
+    if let Some(d) = key.strip_prefix("r:") {
+        return crate::pkg::lock::registry_listing_stamp(std::path::Path::new(d));
     }
     if let Some(d) = key.strip_prefix("l:") {
         // The disk alone: no editor overlay applies here.
@@ -325,16 +334,32 @@ fn overlay_digest(overlay: &HashMap<std::path::PathBuf, String>) -> String {
 /// content read; if a stamp no longer matches the disk afterwards the
 /// phase raced an edit (A→B→A included) and runs once more, and a result
 /// still mixed keeps the stamps that make it stale (Fable B3).
-fn package_setup(root: &PkgRoot, overlay: &HashMap<std::path::PathBuf, String>, digest: String, confine: &Confine) -> PkgSetup {
+fn package_setup(root: &PkgRoot, git_cache: Option<&std::path::Path>, overlay: &HashMap<std::path::PathBuf, String>, digest: String, confine: &Confine) -> PkgSetup {
     let listing = format!("l:{}", root.dir.display());
-    let listed = input_stamp(&listing, overlay);
+    let listed = input_stamp(&listing, overlay, confine);
     let mut retried = false;
     loop {
         // v1.2: the phase never invokes a compiler, `pkg-config` or a test
         // (it only checks), and reads only inside the authorized roots.
-        let (mut s, read) = crate::pkg::with_inputs_confined(overlay.clone(), confine.canonical_roots(), || crate::native::forbid_exec(|| package_phase(root)));
-        let read: Vec<(String, String)> = read.into_iter().map(|(p, h)| (format!("f:{}", p.display()), h)).collect();
-        if retried || read.iter().all(|(k, h)| input_stamp(k, overlay) == *h) {
+        let (mut s, read) = crate::pkg::with_inputs_confined(overlay.clone(), confine.canonical_roots(), || crate::native::forbid_exec(|| package_phase(root, git_cache, confine)));
+        // On a digest mismatch the graph is unavailable. Still track
+        // listings so restoring a missing file can clear the error.
+        if s.error.as_ref().is_some_and(|e| e.code == "E_LOCK_DIGEST_MISMATCH") {
+            for p in read.keys().filter(|p| p.ends_with(crate::pkg::manifest::MANIFEST_FILE)) {
+                if let Some(dir) = p.parent() {
+                    let key = format!("l:{}", dir.display());
+                    s.stamps.insert(key.clone(), input_stamp(&key, overlay, confine));
+                    if confine.root_of(dir).is_some() {
+                        s.dirs.extend(dir.canonicalize().ok());
+                    }
+                }
+            }
+        }
+        let read: Vec<(String, String)> = read.into_iter().map(|(p, h)| {
+            let kind = if h.starts_with("registry:") { "r" } else { "f" };
+            (format!("{kind}:{}", p.display()), h)
+        }).collect();
+        if retried || read.iter().all(|(k, h)| input_stamp(k, overlay, confine) == *h) {
             s.stamps.extend(read);
             s.stamps.insert(listing, listed);
             s.overlay = digest;
@@ -351,10 +376,10 @@ fn package_setup(root: &PkgRoot, overlay: &HashMap<std::path::PathBuf, String>, 
 /// package), so the LSP reports exactly what batch reports. When the phase
 /// fails, the dependencies that do compile are still loaded, so the
 /// document's own check stays useful for hover and definitions.
-fn package_phase(root: &PkgRoot) -> PkgSetup {
+fn package_phase(root: &PkgRoot, git_cache: Option<&std::path::Path>, confine: &Confine) -> PkgSetup {
     use crate::pkg::kiface::{BuildCoordinator, CheckMode};
     use crate::pkg::lock;
-    let opts = lock::ResolveOptions { include_dev: root.tests, ..Default::default() };
+    let opts = lock::ResolveOptions { include_dev: root.tests, git_cache: git_cache.map(std::path::PathBuf::from) };
     let target = std::env::var("KER_TARGET_DIR")
         .ok()
         .filter(|t| !t.is_empty())
@@ -375,7 +400,7 @@ fn package_phase(root: &PkgRoot) -> PkgSetup {
         Err(e) => {
             out.error = Some(e);
             // Best effort: load what compiles.
-            lock::resolve_workspace(&root.dir, &opts).ok().map(|g| {
+            lock::resolve_locked_workspace(&root.dir, &opts).ok().map(|g| {
                 let mut built = BTreeMap::new();
                 for name in g.order.iter().filter(|n| **n != g.root) {
                     let deps = BuildCoordinator::deps_ifaces(&g, name, &built);
@@ -396,7 +421,7 @@ fn package_phase(root: &PkgRoot) -> PkgSetup {
             if *name != g.root && crate::pkg::input_allowed(&p.dir) {
                 out.dep_uris.insert(name.clone(), dir_uri(&root.uri_prefix, &root.dir, &p.dir));
                 let listing = format!("l:{}", p.dir.display());
-                out.stamps.insert(listing.clone(), input_stamp(&listing, &HashMap::new()));
+                out.stamps.insert(listing.clone(), input_stamp(&listing, &HashMap::new(), confine));
                 out.dirs.extend(p.dir.canonicalize().ok());
             }
         }
@@ -484,6 +509,7 @@ pub(crate) fn sources_loader(c: &Checked) -> impl Fn(&[String]) -> Option<(Strin
 
 #[derive(Default)]
 pub struct KerdDb {
+    git_cache: Option<std::path::PathBuf>,
     files: BTreeMap<String, String>,
     entries: BTreeMap<String, Entry>,
     dirty: BTreeSet<String>,
@@ -712,6 +738,19 @@ impl KerdDb {
             return;
         }
         self.confine = confine;
+        self.invalidate_packages();
+    }
+
+    /// Select a local vendor directory without expanding workspace access.
+    pub fn set_git_cache(&mut self, cache: Option<std::path::PathBuf>) {
+        let cache = cache.map(|p| std::path::absolute(&p).unwrap_or(p));
+        if self.git_cache != cache {
+            self.git_cache = cache;
+            self.invalidate_packages();
+        }
+    }
+
+    fn invalidate_packages(&mut self) {
         self.entries.clear();
         self.setups.clear();
         self.dirty.extend(self.files.keys().cloned());
@@ -744,11 +783,11 @@ impl KerdDb {
         let key = (root.dir.clone(), root.tests);
         let digest = overlay_digest(overlay);
         if let Some(s) = self.setups.get(&key) {
-            if s.overlay == digest && s.stamps.iter().all(|(k, v)| input_stamp(k, overlay) == *v) {
+            if s.overlay == digest && s.stamps.iter().all(|(k, v)| input_stamp(k, overlay, &self.confine) == *v) {
                 return s.clone();
             }
         }
-        let s = std::rc::Rc::new(package_setup(root, overlay, digest, &self.confine));
+        let s = std::rc::Rc::new(package_setup(root, self.git_cache.as_deref(), overlay, digest, &self.confine));
         self.setups.insert(key, s.clone());
         s
     }
@@ -846,7 +885,7 @@ impl KerdDb {
         let (checked, imports, disk, package, pkg_dirs) = loop {
             let r = self.check_once(uri, &text, false);
             attempt += 1;
-            if attempt >= 4 || r.2.iter().all(|(k, v)| input_stamp(k, &overlay) == *v) {
+            if attempt >= 4 || r.2.iter().all(|(k, v)| input_stamp(k, &overlay, &self.confine) == *v) {
                 break r;
             }
         };
@@ -982,7 +1021,7 @@ impl KerdDb {
         let mut stale = Vec::new();
         for (uri, e) in &self.entries {
             let moved = e.imports.iter().any(|(path, old)| resolve_import(&self.files, uri, e.package.as_ref(), path, &self.confine) != *old);
-            if moved || e.disk.iter().any(|(k, old)| stamps.entry(k).or_insert_with(|| input_stamp(k, &overlay)) != old) {
+            if moved || e.disk.iter().any(|(k, old)| stamps.entry(k).or_insert_with(|| input_stamp(k, &overlay, &self.confine)) != old) {
                 stale.push(uri.clone());
             }
         }

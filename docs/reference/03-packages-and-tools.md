@@ -43,7 +43,23 @@ A manifest has no build scripts, procedural macros or hooks: keys such as `build
 
 ### 1.2 `ker.lock`
 
-`ker.lock` pins every package in the dependency graph to its name, version, source and the SHA-256 digest of its source tree. A dependency whose sources no longer match the locked digest is rejected (`E_LOCK_DIGEST_MISMATCH`), so two machines with the same lock build the same program. The resolver rejects dependency cycles (`E_DEP_CYCLE`) and conflicting sources for one package (`E_DEP_CONFLICT`).
+Run `ker lock [DIR]` in a package (or pass its directory) to write a deterministic `ker.lock`. Check it into version control. Locking only resolves local files. It includes the root's dependencies and dev-dependencies and their ordinary transitive dependencies. `ker test`, `ker audit` and language-server checks of files under `tests/` use the dev graph. Other builds can use the same lock without installing dev-only packages.
+
+```toml
+[dependencies]
+geometry = { registry = "../mirror", version = "^0.1.0" }
+colors = { git = "https://example.invalid/colors", rev = "abcdef0" }
+```
+
+* Without a lock, Ker selects the highest compatible version installed at `../mirror/geometry/<version>/ker.toml`. Ordinary commands leave the workspace unlocked.
+* With a lock, the CLI and language server use the exact version from the same mirror even after a newer version appears. The lock pins each package's name, version, source, SHA-256 tree digest and any declared native inputs. Missing entries or files, incompatible versions, changed sources and modified dependency trees fail resolution. The root digest is informational so you can edit your project.
+* After adding or removing dependencies, run `ker lock [DIR]`. It verifies each retained pin, selects the highest compatible installed registry version for new names, and removes packages the graph no longer needs. For example, adding `colors` keeps a locked `geometry` at 0.1.0 even if 0.1.1 is available. A missing checkout, changed source, incompatible constraint, digest mismatch or broken reference in the old lock stops the rewrite. Ordinary build and editor commands continue to report stale locks until you reconcile them.
+* Run `ker lock --update [DIR]` to deliberately reselect **all** dependencies and accept current contents. Review the changes, including path and Git digests. A failed resolution leaves the lock intact. Neither command changes `ker.caps` or `trust.ker`.
+* Supply `--git-cache DIR` on each invocation that needs Git packages, including `ker lock`, `ker check`, `ker doc` and `ker lsp` (alias `kerd`). Relative cache paths start at the process working directory. Place the checkout at `DIR/https___example.invalid_colors/abcdef0/` for the example above. Ker replaces each URL character outside ASCII letters, digits, dot and hyphen with `_`, then uses the lowercase revision or literal tag as the next directory. Ker trusts the supplied checkout on first lock and verifies its contents thereafter. It never calls Git or fetches missing files (`E_DEP_GIT_NOT_VENDORED`). The cache location is local and stays out of Git source IDs. For the language server, include mirrors and vendor directories in the editor's authorized workspace roots.
+
+**Migrating version 1 locks.** Run plain `ker lock` to fill in dev-dependencies omitted by an older lock. When a path and a registry or vendored Git edge name the same canonical checkout, normal dependencies take precedence over dev-only aliases. If an older lock recorded the dev source instead, verify the intended normal source and use `ker lock --update`. Review the full diff because other packages may also advance.
+
+The resolver rejects dependency cycles (`E_DEP_CYCLE`) and conflicting sources for one package (`E_DEP_CONFLICT`). Each version requirement must accept the selected version. A registry alias of an already selected path uses that checkout if compatible. Otherwise unlocked registry edges choose their highest match independently and report conflicts without backtracking.
 
 ### 1.3 Capabilities: `ker.caps` and `trust.ker`
 
@@ -163,6 +179,8 @@ Each dependency is compiled once into two artifacts under `target/<package>/`:
 
 A client is checked against its dependencies' `.kiface` files and never re-reads their sources. Only a narrow class of dependency functions is called through the linker: non-generic top-level functions whose compiled code does not depend on the translation unit's own numbering. Such a function takes and returns only scalars, performs no effect, allocates nothing, installs no handler, reads no global and calls only primitives and other such functions. Everything else, including generic code (`map_pair[a, b]`, `list::map`), effectful code, closures and anything that allocates, is compiled inside the client from the templates. The final executable links the client's own object, the dependency objects and the cached runtime library.
 
+A comment-only edit refreshes the dependency's source templates and their digests, so diagnostics use current locations. Unchanged semantic interfaces let clients skip frontend work. Native objects that can embed those locations also track the exact template digests.
+
 Objects are published atomically, and their stamp records the SHA-256 of the `.o` and its symbol manifest (and of the client object). An output that was corrupted or replaced is rebuilt, never linked. A warm rebuild (a change that leaves every hash below unchanged) also requires the package's capability set and the compiler build to be unchanged: a `.kiface` written by another `ker` executable is never reused. What clients compile against includes the set of importable modules (an empty `src/empty.ker` is still `use dep::empty`-able, so adding or removing one is never warm), `pub use` re-exports, the parameter names and default arguments of trait methods and effect operations, and whether a declaration is a `test` or an `itest`, so changing any of them is never warm.
 
 ### 2.2 Three-tier hashing
@@ -190,6 +208,8 @@ foreign_lib_digests  fixture_digests  seed  samples
 ```
 
 `ker test` runs the root package's own tests, properties and `itest`s (`src/**` and `tests/**`); a dependency's tests run only under `ker test` of that dependency, so a dependency's `itest` never runs, with its host effects, inside a client. `ker test --release` runs them under the release profile. A test whose key is unchanged is reported as `ok ... (cached)` without running. Changing anything the test's code depends on makes it run again, and so does changing the seed, the sample count, `--contracts`, `--release` or the compiler (whose build id includes a digest of the `ker` executable). The code a test depends on includes the impl methods its trait calls dispatch to, and every `impl` body of the package. Failures are never cached. `ker test --no-cache` runs everything. A test is identified by its module and its name, so two modules may each have a test called `"parses"`. `ker test` refuses a package with typed holes (`E_HOLE_IN_TEST`), as `ker build` does (`E_HOLE_IN_BUILD`).
+
+Before reusing a native test pass, Ker checks the workspace's C objects and extern prototypes. Both record the non-system files the compiler reports with `-MMD`, including transitive headers from local `pkg-config` and Homebrew include directories. Their contents enter the test key. A changed typedef that conflicts with a Ker declaration triggers `E_EXTERN_SIG_MISMATCH` on warm builds too. These host-specific inputs stay out of `ker.lock`. Use a fresh target and `--no-cache` after changing system headers or installing a library in place.
 
 **Integration tests are never cached.** An `itest` observes the outside world, so its result cannot be keyed by its code. It may use the host effects (`Console`, `FS`, `Clock`, `Rand`, `RuntimeStats`) without handling them (no `E_NONHERMETIC_TEST`). It runs on the real host, under the root's `ker.caps` scopes, and is never cached or skipped:
 

@@ -390,6 +390,9 @@ fn dependency_graph_detects_cycles_and_conflicts_and_resolves_registry_and_vendo
     let lock = g.to_lockfile();
     assert!(lock.get("util").unwrap().source.to_text().starts_with("registry+"));
     assert!(lock.get("vend").unwrap().source.to_text().ends_with("#rev=deadbeef"));
+    lock.write(&root.join("reg/app")).unwrap();
+    let locked = ker::pkg::lock::resolve_locked_workspace(&root.join("reg/app"), &opts).unwrap();
+    assert_eq!(locked.to_lockfile(), lock, "a path alias of the same mirror directory remains valid");
     // No matching registry version.
     write(root, "reg2/app/ker.toml", &manifest("app", &[]).replace("[dependencies]\n", "[dependencies]\nutil = { registry = \"../../reg/mirror\", version = \"^3.0.0\" }\n"));
     assert_eq!(err_code(resolve_workspace(&root.join("reg2/app"), &ResolveOptions::default())), "E_DEP_NOT_FOUND");
@@ -938,6 +941,11 @@ fn build_coordinator_compiles_pkg_a_once_and_rebuilds_exactly_what_is_stale() {
     let wb = co.build_workspace(&ws.pkg("pkg_b")).unwrap();
     assert_eq!((wb.get("pkg_a").unwrap().outcome, wb.get("pkg_b").unwrap().outcome), (BuildOutcome::Warm, BuildOutcome::Fresh));
     assert_eq!(co.rebuild_count("pkg_a"), 1);
+
+    let refreshed = Kiface::read(&co.kiface_path("pkg_a")).unwrap();
+    assert!(refreshed.templates.iter().any(|t| t.source.contains("/// (edited) Package A")));
+    assert_eq!(refreshed, wb.get("pkg_a").unwrap().kiface);
+    assert!(co.build_workspace(&ws.pkg("pkg_b")).unwrap().builds.iter().all(|b| b.outcome == BuildOutcome::Fresh));
 
     // A private non-generic body edit: A rebuilds; B and C stay warm.
     let (b_before, c_before) = (co.rebuild_count("pkg_b"), co.rebuild_count("pkg_c"));

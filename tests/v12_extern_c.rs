@@ -1467,3 +1467,44 @@ int64_t ktls_ctx_min_proto(void *ctx) { return (int64_t)SSL_CTX_get_min_proto_ve
     let a = ker(&t.path("app"), &["audit", "."]);
     a.ok().mentions("  tlsv::ktls_ctx_new  C symbol `ktls_ctx_new`: void *ktls_ctx_new(void)").mentions("homebrew");
 }
+
+#[cfg(unix)]
+#[test]
+fn external_headers_invalidate_prototypes_and_native_test_results() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Temp::new("external-headers");
+    write_native_pkg(
+        &t, "demo",
+        "pub extern \"C\" {\n  fn const_one() -> Int ! Foreign\n}\npub total fn one() -> Int {\n  const_one()\n}\ntest \"native\" {\n  let x = one()\n  assert(x == 1)\n}\n",
+        "#include <stdint.h>\n#include <external.h>\nresult_t const_one(void);\n",
+        "#include <stdint.h>\n#include <value.h>\nint64_t const_one(void) { return VALUE; }\n",
+    );
+    t.write("demo/ker.toml", &format!("{}pkg_config = [\"fixture\"]\n", t.read("demo/ker.toml")));
+    t.write("include/external.h", "#include \"types.h\"\n");
+    t.write("include/types.h", "typedef int64_t result_t;\n");
+    t.write("include/value.h", "#define VALUE 1\n");
+    certify(&t, "demo", &[("one", "const_one", false)]);
+    let pc = t.write("bin/pkg-config", "#!/bin/sh\necho \"-I$INCLUDE\"\n");
+    fs::set_permissions(&pc, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(std::iter::once(t.path("bin")).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let run = |cmd: &str, target: &str| {
+        let o = Command::new(KER).current_dir(t.path("demo")).args([cmd, "."])
+            .env("PATH", &path).env("INCLUDE", t.path("include")).env("KER_TARGET_DIR", t.path(target)).output().unwrap();
+        Run { code: o.status.code().unwrap_or(-1), out: String::from_utf8_lossy(&o.stdout).into_owned(), err: String::from_utf8_lossy(&o.stderr).into_owned() }
+    };
+    run("test", "warm").ok().mentions("0 hit(s), 1 ran");
+    run("test", "warm").ok().mentions("1 hit(s), 0 ran");
+    run("build", "warm").ok();
+    t.write("include/types.h", "typedef int32_t result_t;\n");
+    for cmd in ["build", "test"] {
+        let warm = run(cmd, "warm");
+        let clean = run(cmd, "clean");
+        clean.fails(1, "E_EXTERN_SIG_MISMATCH");
+        warm.fails(1, "E_EXTERN_SIG_MISMATCH");
+    }
+    t.write("include/types.h", "typedef int64_t result_t;\n");
+    t.write("include/value.h", "#define VALUE 2\n");
+    for target in ["warm", "clean"] {
+        run("test", target).mentions("0 hit(s), 1 ran").mentions("1 failed");
+    }
+}

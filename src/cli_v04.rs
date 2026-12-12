@@ -111,6 +111,27 @@ fn pkg_header(tool: &str, c: &Checked, scope: &PackageScope) -> Json {
     header(tool, c).with("package", scope.name.as_str())
 }
 
+/// Lock the full graph without compiling code or changing capability grants.
+pub(super) fn cmd_lock(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    use crate::pkg::lock::{reconcile_workspace, resolve_workspace, ResolveOptions, LOCK_FILE};
+    let root = Path::new(opts.file(0).unwrap_or("."));
+    if !root.join(MANIFEST_FILE).is_file() {
+        let _ = writeln!(err, "error: expected a package directory with {} at {}", MANIFEST_FILE, root.display());
+        return 2;
+    }
+    let resolve = if opts.has("--update") { resolve_workspace } else { reconcile_workspace };
+    let options = ResolveOptions { include_dev: true, git_cache: opts.value("--git-cache").map(PathBuf::from) };
+    let graph = match resolve(root, &options) {
+        Ok(graph) => graph,
+        Err(e) => return pkg_err(err, &e),
+    };
+    if let Err(e) = graph.to_lockfile().write(root) {
+        return pkg_err(err, &e);
+    }
+    let _ = writeln!(out, "locked {} package(s) in {}", graph.packages.len(), root.join(LOCK_FILE).display());
+    0
+}
+
 /// Commands that take a package directory.
 pub(super) const PACKAGE_COMMANDS: &[&str] = &["check", "build", "run", "test", "hash", "graph", "iface", "query", "audit"];
 
@@ -139,6 +160,7 @@ pub(super) fn package_stablehlo(opts: &Opts, root: &Path, out: &mut dyn Write, e
         Err(code) => return code,
     };
     let mut coord = BuildCoordinator::new(&target_dir(opts, root));
+    coord.resolve.git_cache = opts.value("--git-cache").map(PathBuf::from);
     coord.root_mode = match package_mode("build", opts, err) {
         Ok(m) => m,
         Err(code) => return code,
@@ -154,6 +176,7 @@ pub(super) fn package_stablehlo(opts: &Opts, root: &Path, out: &mut dyn Write, e
 pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let tool = format!("ker {}", cmd);
     let mut coord = BuildCoordinator::new(&target_dir(opts, root));
+    coord.resolve.git_cache = opts.value("--git-cache").map(PathBuf::from);
     coord.root_mode = match package_mode(cmd, opts, err) {
         Ok(m) => m,
         Err(code) => return code,
@@ -731,18 +754,16 @@ fn test_behaviour_hash(engine: &mut HashEngine, c: &Checked, test: crate::resolv
 /// All native tests link the workspace's C objects in dependency order.
 /// The manifest digests pin declared inputs, but host resolution can change
 /// independently (in particular, pkg-config can return different defines).
-fn native_test_profile(wb: &WorkspaceBuild, opts: &NativeOptions, program: &crate::core_ir::Program) -> Result<(String, String), crate::native::NativeError> {
+fn native_test_profile(coord: &mut BuildCoordinator, wb: &WorkspaceBuild, c: &Checked, scope: &PackageScope, opts: &NativeOptions, program: &crate::core_ir::Program) -> Result<(String, String), crate::native::NativeError> {
     use crate::native::link;
-    let profile = format!("{}:{}", link::object_profile(opts)?, opts.numerical.as_str());
-    let mut inputs = crate::pkg::HashBuf::new("ker.native-test-inputs/v1");
-    for name in &wb.graph.order {
-        let pkg = &wb.graph.packages[name];
-        let Some(spec) = pkg.native_spec() else { continue };
-        let host = spec.for_host();
-        let hb = link::resolve_homebrew(&host.homebrew)?;
-        let pc = link::resolve_pkg_config(&host.pkg_config)?;
-        inputs.str(name).str(pkg.native_digest.as_deref().unwrap_or("none")).str(&hb.key_text()).str(&pc.key_text());
-    }
+    let cc = link::object_profile(opts)?;
+    let profile = format!("{}:{}", cc, opts.numerical.as_str());
+    let lowering = crate::pkg::kiface::LoweringProfile::of(&coord.root_mode.opts);
+    let object_dir = format!("{}-{}", cc, lowering.tag());
+    let (_, digest) = coord.prepare_native_c(wb, c, scope, opts, &object_dir)
+        .map_err(|e| crate::native::NativeError::new(e.code, e.message))?;
+    let mut inputs = crate::pkg::HashBuf::new("ker.native-test-inputs/v2");
+    inputs.str(&digest);
     if let Some(dir) = crate::native::device_runtime(program)? {
         let (_, digest) = link::device_runtime_inputs(&dir)?;
         inputs.str(&digest);
@@ -907,7 +928,7 @@ fn package_test(opts: &Opts, root: &Path, coord: &mut BuildCoordinator, wb: &Wor
         // inputs cannot be resolved, skip both lookup and storage and let
         // the normal native build report its diagnostic for this test.
         let cc_profile = if native && use_cache && !is_itest {
-            let Ok((profile, inputs)) = native_profile.get_or_init(|| native_test_profile(wb, &nopts, &p)) else { continue };
+            let Ok((profile, inputs)) = native_profile.get_or_init(|| native_test_profile(coord, wb, c, scope, &nopts, &p)) else { continue };
             foreign_lib_digests.push(inputs.clone());
             profile.as_str()
         } else {
@@ -1185,6 +1206,7 @@ struct DocContext {
 /// dependencies' `.kiface` templates).
 fn package_doc_context(root: &Path, opts: &Opts) -> Result<(Checked, BTreeSet<usize>, DocLoader), PkgError> {
     let mut coord = BuildCoordinator::new(&target_dir(opts, root));
+    coord.resolve.git_cache = opts.value("--git-cache").map(PathBuf::from);
     coord.check_root(root).and_then(|(wb, c, scope)| {
         let built: BTreeMap<String, crate::pkg::kiface::Kiface> = wb.builds.iter().map(|b| (b.name.clone(), b.kiface.clone())).collect();
         let deps = BuildCoordinator::deps_ifaces(&wb.graph, &wb.graph.root, &built);
@@ -1417,11 +1439,13 @@ fn doc_test(mods: &[DocModule], context: &DocContext, json: bool, out: &mut dyn 
 // ---------------------------------------------------------------------------
 // lsp / kerd
 
-pub(super) fn cmd_lsp(err: &mut dyn Write) -> i32 {
+pub(super) fn cmd_lsp(opts: &Opts, err: &mut dyn Write) -> i32 {
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     let mut writer = std::io::stdout().lock();
-    match crate::ide::lsp::LspServer::new().run(&mut reader, &mut writer) {
+    let mut server = crate::ide::lsp::LspServer::new();
+    server.db.set_git_cache(opts.value("--git-cache").map(PathBuf::from));
+    match server.run(&mut reader, &mut writer) {
         Ok(true) => 0,
         Ok(false) => 1,
         Err(e) => {
