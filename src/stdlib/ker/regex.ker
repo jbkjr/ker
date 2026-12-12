@@ -524,7 +524,8 @@ fn run(re: Regex, cs: Array[String], start: Int) -> Option[Array[Int]] {
     if matched == None {
       clist = add_thread(re.prog, clist, 0, pos, fresh_slots(nslots), n)
     }
-    if len(clist.pcs) == 0 {
+    // A failed anchor can leave no threads even though a later start can match.
+    if len(clist.pcs) == 0 and (matched != None or pos == n) {
       done = true
     } else {
       let ch = if pos < n { cs[pos] } else { "" }
@@ -697,6 +698,19 @@ test "regex literals classes anchors and captures" {
   assert ok3
   let ok4 = find(re("é+"), "café é") == Some((3, 4)) and find(re("x*"), "aaa") == Some((0, 0))
   assert ok4
+}
+
+test "regex retries end anchors through the final character boundary" {
+  let end = find(re("$"), "éa🌊")
+  let groups = captures(re("($)"), "x")
+  let both = find_all(re("^|$"), "abc")
+  let replaced = replace_all(re("$"), "abc", "!")
+  assert end == Some((3, 3))
+  assert groups == Some([Some((1, 1)), Some((1, 1))])
+  assert both == [(0, 0), (3, 3)]
+  assert replaced == "abc!"
+  let ok = find(re("^$"), "x") == None and find_all(re("$"), "") == [(0, 0)]
+  assert ok
 }
 
 test "regex leftmost first, greedy and lazy" {

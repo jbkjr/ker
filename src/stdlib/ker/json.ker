@@ -408,8 +408,12 @@ pub struct DecodeError { code: String, path: String, message: String }
 
 fn derr(code: String, message: String) -> DecodeError { DecodeError { code, path: "", message } }
 
-/// Prefix the error's path with one segment.
-pub fn within(e: DecodeError, segment: String) -> DecodeError { DecodeError { ..e, path: "/{segment}{e.path}" } }
+/// Prefix the error's path with one escaped JSON Pointer segment.
+pub fn within(e: DecodeError, segment: String) -> DecodeError {
+  let tildes = str::join(str::split(segment, "~"), "~0")
+  let escaped = str::join(str::split(tildes, "/"), "~1")
+  DecodeError { ..e, path: "/{escaped}{e.path}" }
+}
 
 pub fn as_int(j: Json) -> Result[Int, DecodeError] {
   match j {
@@ -641,6 +645,15 @@ test "json typed decoding enforces invariants" {
   assert ok3
   let ok4 = decode_text("{{\"name\":\"x\",\"done\":1,\"tags\":[],\"extra\":1}}") == "E_DECODE_UNKNOWN_FIELD@/extra" and decode_text("{{\"done\":1,\"tags\":[]}}") == "E_DECODE_MISSING@"
   assert ok4
+}
+
+test "json pointer escapes each new segment once" {
+  let e = within(derr("E_DECODE_TYPE", "expected an integer"), "a/b~c")
+  assert e.path == "/a~1b~0c"
+  let nested = within(e, "~1//~")
+  let empty = within(e, "")
+  assert nested.path == "/~01~1~1~0/a~1b~0c"
+  assert empty.path == "//a~1b~0c"
 }
 
 test "json schema" {

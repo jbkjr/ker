@@ -570,18 +570,19 @@ impl CliSpec {
         let mut m = Matches::default();
         let mut positionals: Vec<String> = Vec::new();
         let mut i = 0;
-        let mut only_pos = false;
+        // Only the suffix after `--` may supply undeclared positionals.
+        let mut after_separator = 0;
         let lookup_long = |n: &str| self.args.iter().find(|a| a.name == n && !matches!(a.kind, ArgKind::Positional { .. }));
         let lookup_short = |c: char| self.args.iter().find(|a| a.short == Some(c));
         while i < argv.len() {
             let a = argv[i].as_ref();
             i += 1;
-            if only_pos || a == "-" || !a.starts_with('-') {
+            if after_separator > 0 || a == "-" || !a.starts_with('-') {
                 positionals.push(a.to_string());
                 continue;
             }
             if a == "--" {
-                only_pos = true;
+                after_separator = argv.len() - i;
                 continue;
             }
             if a == "--help" || a == "-h" {
@@ -655,7 +656,7 @@ impl CliSpec {
             }
         }
         m.rest = pos.collect();
-        if !m.rest.is_empty() && !only_pos {
+        if m.rest.len() > after_separator {
             return Err(cli_err("E_CLI_EXTRA", format!("unexpected argument `{}`", m.rest[0])));
         }
         Ok(CliOutcome::Matches(m))
@@ -724,6 +725,18 @@ mod tests {
             CliOutcome::Matches(m) => m,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_only_accepts_surplus_positionals_after_the_separator() {
+        for argv in [&["a", "b", "c", "--"][..], &["a", "-v", "b", "c", "--", "d"]] {
+            let err = spec().parse(argv).unwrap_err();
+            assert_eq!(err.code, "E_CLI_EXTRA");
+            assert_eq!(err.message, "unexpected argument `c`");
+        }
+        let m = matches(&["a", "--", "-b", "c", "--"]);
+        assert_eq!(m.value("extra"), Some("-b"));
+        assert_eq!(m.rest, ["c", "--"]);
     }
 
     #[test]

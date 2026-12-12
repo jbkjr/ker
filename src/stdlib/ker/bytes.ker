@@ -89,19 +89,30 @@ pub fn pack_int(w: Width, e: Endian, v: Int) -> Option[Array[Int]] {
   }
 }
 
-/// The integer of width `w` at `offset`; `None` when it overruns `buf`.
+/// Read exactly the requested bytes, rejecting values outside 0..255.
+fn read_bytes(buf: Array[Int], offset: Int, n: Int, e: Endian) -> Option[Array[Int]] {
+  if offset < 0 or n > len(buf) or offset > len(buf) - n { return None }
+  var raw = []
+  var i = 0
+  while i < n {
+    let b = buf[offset + i]
+    if b < 0 or b > 255 { return None }
+    raw = push(raw, b)
+    i += 1
+  }
+  Some(in_order(raw, e))
+}
+
+/// The integer of width `w` at `offset`; `None` for missing or invalid bytes.
 pub fn unpack_int(buf: Array[Int], offset: Int, w: Width, e: Endian) -> Option[Int] {
   let n = width_size(w)
-  if is_float_width(w) or offset < 0 or n > len(buf) or offset > len(buf) - n {
+  if is_float_width(w) {
     None
   } else {
-    var raw = []
-    var i = 0
-    while i < n {
-      raw = push(raw, bit_and(buf[offset + i], 255))
-      i += 1
+    let bs = match read_bytes(buf, offset, n, e) {
+      Some(bytes) => bytes,
+      None => { return None }
     }
-    let bs = in_order(raw, e)
     var v = 0
     if signed(w) and bs[0] >= 128 { v = -1 }
     var j = 0
@@ -226,19 +237,16 @@ fn infinity() -> Float {
   x
 }
 
-/// The float of width `w` at `offset`; `None` when it overruns `buf`.
+/// The float of width `w` at `offset`; `None` for missing or invalid bytes.
 pub fn unpack_float(buf: Array[Int], offset: Int, w: Width, e: Endian) -> Option[Float] {
   let n = width_size(w)
-  if not is_float_width(w) or offset < 0 or n > len(buf) or offset > len(buf) - n {
+  if not is_float_width(w) {
     None
   } else {
-    var raw = []
-    var i = 0
-    while i < n {
-      raw = push(raw, bit_and(buf[offset + i], 255))
-      i += 1
+    let bs = match read_bytes(buf, offset, n, e) {
+      Some(bytes) => bytes,
+      None => { return None }
     }
-    let bs = in_order(raw, e)
     let mbits = if n == 8 { 52 } else { 23 }
     let bias = if n == 8 { 1023 } else { 127 }
     let sign = bit_at(bs, 8 * n - 1, n)
@@ -294,6 +302,17 @@ test "bytes integers round trip at their bounds" {
   assert ok3
   let ok4 = unpack_int([1, 2, 3, 4], int_max(), I32, Big) == None and unpack_int([1], 0, U16, Big) == None and unpack_int([1, 2], 0, U16, Big) == Some(258)
   assert ok4
+}
+
+test "bytes unpack validates only the bytes it reads" {
+  let bad_int = unpack_int([256], 0, U8, Big) == None and unpack_int([0, 1, -1], 1, I16, Little) == None
+  let bad_float = unpack_float([256, 0, 0, 0], 0, F32, Big) == None and unpack_float([0, 0, 0, 0, -1, 0, 0, 0], 0, F64, Little) == None
+  let word = unpack_int([-1, 0, 255, 256], 1, U16, Big)
+  let number = unpack_float([256, 0, 0, 128, 63, -1], 1, F32, Little)
+  assert bad_int
+  assert bad_float
+  assert word == Some(255)
+  assert number == Some(1.0)
 }
 
 test "bytes floats are bit exact" {

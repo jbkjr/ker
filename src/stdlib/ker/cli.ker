@@ -117,20 +117,35 @@ pub fn help(s: CliSpec) -> String {
 
 /// Parse `argv` (without the program name).
 pub fn parse(s: CliSpec, argv: Array[String]) -> CliResult {
+  var names = set::empty()
+  var shorts = set::empty()
+  for a in s.args {
+    if set::contains(names, a.name) {
+      return Failed("E_CLI_SPEC", "argument name `{a.name}` is empty, reserved, flag-shaped or repeated")
+    }
+    names = set::insert(names, a.name)
+    if a.short != "" {
+      if set::contains(shorts, a.short) {
+        return Failed("E_CLI_SPEC", "short flag `-{a.short}` is reserved, invalid or repeated")
+      }
+      shorts = set::insert(shorts, a.short)
+    }
+  }
   var flags = []
   var values = [:]
   var pos = []
   var failure = None
   var wants_help = false
-  var only_pos = false
+  // Only the suffix after `--` may supply undeclared positionals.
+  var after_separator = 0
   var i = 0
   while i < len(argv) and failure == None and not wants_help {
     let a = argv[i]
     i += 1
-    if only_pos or a == "-" or not str::starts_with(a, "-") {
+    if after_separator > 0 or a == "-" or not str::starts_with(a, "-") {
       pos = push(pos, a)
     } else if a == "--" {
-      only_pos = true
+      after_separator = len(argv) - i
     } else if a == "--help" or a == "-h" {
       wants_help = true
     } else {
@@ -202,12 +217,12 @@ pub fn parse(s: CliSpec, argv: Array[String]) -> CliResult {
   } else {
     match failure {
       Some((code, msg)) => Failed(code, msg),
-      None => finish_parse(s, flags, values, pos, only_pos),
+      None => finish_parse(s, flags, values, pos, after_separator),
     }
   }
 }
 
-fn finish_parse(s: CliSpec, flags: Array[String], values0: Dict[String, String], pos: Array[String], only_pos: Bool) -> CliResult {
+fn finish_parse(s: CliSpec, flags: Array[String], values0: Dict[String, String], pos: Array[String], after_separator: Int) -> CliResult {
   var values = values0
   var next = 0
   var failure = None
@@ -235,7 +250,7 @@ fn finish_parse(s: CliSpec, flags: Array[String], values0: Dict[String, String],
   match failure {
     Some((code, msg)) => Failed(code, msg),
     None => {
-      if len(rest) > 0 and not only_pos {
+      if len(rest) > after_separator {
         Failed("E_CLI_EXTRA", "unexpected argument `{rest[0]}`")
       } else {
         Parsed(Matches { flags, values, rest })
@@ -304,6 +319,27 @@ test "cli is strict" {
   assert ok2
   let ok3 = code(parse(tool(), ["-v", "-v", "in"])) == "E_CLI_REPEAT" and code(parse(tool(), ["--verbose=1", "in"])) == "E_CLI_UNKNOWN"
   assert ok3
+}
+
+test "cli allows extra arguments only after the separator" {
+  let trailing = parse(tool(), ["a", "b", "c", "--"])
+  let mixed = code(parse(tool(), ["a", "-v", "b", "c", "--", "d"]))
+  assert trailing == Failed("E_CLI_EXTRA", "unexpected argument `c`")
+  assert mixed == "E_CLI_EXTRA"
+  let r = parse(tool(), ["a", "--", "-b", "c", "--"])
+  let extra = got(r, "extra")
+  assert extra == Some("-b")
+  let ok = match r { Parsed(m) => m.rest == ["c", "--"], _ => false }
+  assert ok
+}
+
+test "cli rejects duplicate names and short flags before parsing" {
+  let same_name = with_arg(tool(), option("input", "i", "", None))
+  let same_short = with_arg(tool(), flag("other", "o", ""))
+  let name_error = code(parse(same_name, ["a", "--input=b"]))
+  let short_error = code(parse(same_short, ["--help"]))
+  assert name_error == "E_CLI_SPEC"
+  assert short_error == "E_CLI_SPEC"
 }
 
 test "cli help" {
