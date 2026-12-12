@@ -2,7 +2,7 @@
  * through the FBIP in-place-or-copy paths of rt_tensor.c; everything that
  * accumulates (sums, contractions, convolutions, softmax, layernorm,
  * scatter) runs on a dense row-major f64/i64 copy with the reference
- * oracle's order and per-step rounding. */
+ * oracle's order and rounding rules. */
 #if defined(__clang__)
 # pragma STDC FP_CONTRACT OFF
 #endif
@@ -592,7 +592,8 @@ KtTensor *kt_tg_unbroadcast(KtCtx *c, KtTensor *t, KtStorage *dims) {
     int red[TG_MAX] = {0};
     uint32_t off = x.nd - tnd;
     for (uint32_t a = 0; a < x.nd; a++) red[a] = a < off || (td[a - off] == 1 && x.d[a] != 1);
-    sum_axes_dense(c, &x, red, 1, &y);
+    /* One fast reduction across all expanded axes, as in StableHLO. */
+    sum_axes_dense(c, &x, red, 0, &y);
     d_free(&x);
     D z;
     d_init(c, &z, y.dt, tnd, td);

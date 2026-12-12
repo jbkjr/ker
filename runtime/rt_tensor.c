@@ -2702,6 +2702,28 @@ KtTensor *kt_tensor_select(KtCtx *c, const KtTensor *cond, const KtTensor *a, co
     return out;
 }
 
+/* Same tree as pairwise_sum_f64 in the glue, reading the strided slice
+ * directly so the standalone runtime needs no glue or dense scratch copy.
+ * Each recursive call consumes n elements of the same row-major cursor. */
+static double unbroadcast_sum(const KtTensor *grad, const unsigned char *base,
+                              const int64_t *dims, int64_t *coord, uint64_t n) {
+    if (n > 4u) {
+        uint64_t mid = n / 2u;
+        double left = unbroadcast_sum(grad, base, dims, coord, mid);
+        return left + unbroadcast_sum(grad, base, dims, coord, n - mid);
+    }
+    uint16_t dtype = grad->storage->dtype;
+    size_t elem = kt_dtype_size(dtype);
+    const int64_t *strides = kt_tensor_strides(grad);
+    double acc = 0.0;
+    for (uint64_t k = 0; k < n; k++) {
+        double x = elem_read_f64(dtype, base + coord_byte_offset(grad->ndim, strides, coord, elem));
+        acc = k ? acc + x : x;
+        coord_next(grad->ndim, dims, coord);
+    }
+    return acc;
+}
+
 KtTensor *kt_tensor_unbroadcast(KtCtx *c, const KtTensor *grad, uint32_t target_ndim, const int64_t *target_dims) {
     check_tensor(c, grad);
     uint16_t dtype = grad->storage->dtype;
@@ -2721,7 +2743,29 @@ KtTensor *kt_tensor_unbroadcast(KtCtx *c, const KtTensor *grad, uint32_t target_
         return kt_tensor_contiguous(c, grad);
     }
 
-    /* Reduce leading axes first, then any axis where target_dims[i] == 1 && gd[lead+i] != 1. */
+    if (kt_tensor_dtype_is_float(dtype)) {
+        size_t count;
+        KtTensor *out = tensor_alloc_canonical(c, dtype, target_ndim, target_dims, NULL, &count);
+        if (!count || !kt_tensor_numel(grad)) return out;
+
+        /* Keep retained axes fixed while reducing all expanded axes together. */
+        int64_t rd[KT_TENSOR_MAX_NDIM], pos[KT_TENSOR_MAX_NDIM] = {0};
+        for (uint32_t i = 0; i < grad->ndim; i++)
+            rd[i] = i < lead || target_dims[i - lead] == 1 ? gd[i] : 1;
+        uint64_t n = compute_numel_checked(c, grad->ndim, rd);
+        size_t elem = kt_dtype_size(dtype);
+        unsigned char *dst = out->storage->data;
+        for (size_t k = 0; k < count; k++) {
+            ptrdiff_t off = coord_byte_offset(target_ndim, kt_tensor_strides(grad) + lead, pos, elem);
+            int64_t coord[KT_TENSOR_MAX_NDIM] = {0};
+            double sum = unbroadcast_sum(grad, tensor_base_const(grad) + off, rd, coord, n);
+            elem_write_f64(dtype, dst + k * elem, sum);
+            coord_next(target_ndim, target_dims, pos);
+        }
+        return out;
+    }
+
+    /* Preserve checked integer addition in the original axis order. */
     KtTensor *cur = kt_tensor_contiguous(c, grad);
     for (uint32_t i = 0; i < lead; i++) {
         KtTensor *next = kt_tensor_sum_axis_strict(c, cur, 0u, 0);

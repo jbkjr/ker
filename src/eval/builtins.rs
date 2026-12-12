@@ -339,6 +339,11 @@ impl<'p, 'h> Machine<'p, 'h> {
         }
         let [a, b, c] = operands;
         if self.tracer.is_some() {
+            // Both plain and formatted interpolation can render nested
+            // values. A branch on that text would get frozen at trace time.
+            if matches!(op, Show | FormatSpec) && super::trace::has_traced(&a) {
+                return Err(self.ad_unsupported("a traced value cannot be formatted with `show` or string interpolation".into()));
+            }
             // rc2 (Neon B4): a structural comparison reads a differentiated
             // value at any depth (`(x, 0.0) < (1.0, 0.0)`, `[x] == [0.0]`):
             // data-dependent control flow the derivative cannot follow.

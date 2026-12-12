@@ -184,9 +184,11 @@ fn main() ! Console {
 * `ad::vjp(f, x, ct)` is reverse mode: `f(x)` and the cotangent `ct` pulled back to `x`.
 * `ad::stop_gradient(x)` is `x`, with no gradient flowing through it.
 
-Broadcasts sum their gradient back over the axes they expanded, so a bias added to every row gets the sum of the rows' gradients. `ad::grad(ad::grad(f))` is the second derivative.
+Reverse-mode AD undoes a broadcast with one fast sum over all expanded axes, so a bias added to every row gets the sum of the rows' gradients. The CPU sums each output element's contributions pairwise in `f64` and rounds once to the gradient dtype. `ad::grad(ad::grad(f))` is the second derivative.
 
 The traced graph is straight-line, so the function's control flow must not depend on the values being differentiated. An `if`, `match` or `while` that tests a differentiated value (or compares one with `==` or `<`, directly or inside a tuple, record, constructor or array) is `E_AD_UNSUPPORTED`, and so are an array `sum` over differentiated values (build a tensor with `tensor::from_array` and reduce it instead) and a tensor whose size is known only at run time. Use `tensor::select` for a data-dependent choice.
+
+During AD and kernel tracing, `show` and string interpolation reject traced values even when nested inside a container. Formatting constants is allowed.
 
 ```ker
 total fn loss(p: (Tensor[Float, (Fin[3], Fin[2])], Tensor[Float, Fin[2]])) -> Float {

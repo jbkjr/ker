@@ -1346,16 +1346,16 @@ impl TensorVal {
         Ok(self.take_flat(&bcast_map(&self.shape, shape), shape.to_vec()))
     }
 
-    /// The adjoint of [`broadcast_to`](Self::broadcast_to): sum (strict
-    /// order) over every axis that broadcasting `shape` to `self.shape`
-    /// expanded, returning a tensor of exactly `shape`.
+    /// The adjoint of [`broadcast_to`](Self::broadcast_to): reduce all
+    /// expanded axes together. Floats use one pairwise `f64` sum per
+    /// output element, rounded once. Integer addition stays checked.
     pub fn unbroadcast_to(&self, shape: &[usize]) -> TResult<Self> {
         if !broadcasts_to(shape, &self.shape) {
             return shape_err(format!("cannot unbroadcast {:?} to {:?}", self.shape, shape));
         }
         let off = self.rank() - shape.len();
         let axes: Vec<usize> = (0..self.rank()).filter(|&a| a < off || (shape[a - off] == 1 && self.shape[a] != 1)).collect();
-        self.sum_axes(&axes, SumMode::Strict)?.reshape(shape)
+        self.reduce_sum(&axes)?.reshape(shape)
     }
 
     /// Join tensors along `axis` (all other dims equal).
