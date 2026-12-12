@@ -49,11 +49,38 @@ struct Expr {
 fn head(ty: &Ty) -> String {
     match ty {
         Ty::Con(c, _) => format!("C:{c:?}"),
-        Ty::Fn(..) => "fn".into(),
-        Ty::Tuple(..) => "tuple".into(),
+        Ty::Fn(ps, _, _) => format!("fn:{}", ps.len()),
+        Ty::Tuple(ts) => format!("tuple:{}", ts.len()),
         Ty::Record(..) => "record".into(),
         Ty::Var(_) | Ty::Gen(_) => "*".into(),
         _ => format!("{ty:?}"),
+    }
+}
+
+/// Fast zero-allocation conservative pre-filter before cloning `Subst`:
+/// returns `false` only when `goal` (already zonked) and `pat` cannot unify
+/// under any instantiation of `Var`/`Gen`.
+fn may_match(goal: &Ty, pat: &Ty) -> bool {
+    match (goal, pat) {
+        (Ty::Var(_) | Ty::Gen(_) | Ty::Error, _)
+        | (_, Ty::Var(_) | Ty::Gen(_) | Ty::Error) => true,
+        (Ty::Rigid(a), Ty::Rigid(b)) => a == b,
+        (Ty::Con(c1, a1), Ty::Con(c2, a2)) => {
+            c1 == c2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| may_match(x, y))
+        }
+        (Ty::Fn(p1, r1, _), Ty::Fn(p2, r2, _)) => {
+            p1.len() == p2.len()
+                && may_match(r1, r2)
+                && p1.iter().zip(p2).all(|(x, y)| may_match(x, y))
+        }
+        (Ty::Tuple(a1), Ty::Tuple(a2)) => {
+            a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| may_match(x, y))
+        }
+        (Ty::Record(_), Ty::Record(_)) => true,
+        (Ty::RowEmpty, Ty::RowEmpty)
+        | (Ty::RowExt(..), Ty::RowExt(..) | Ty::RowEmpty | Ty::Rigid(_))
+        | (Ty::RowEmpty | Ty::Rigid(_), Ty::RowExt(..)) => true,
+        _ => false,
     }
 }
 
@@ -146,6 +173,9 @@ impl<'a> Search<'a> {
             ("false", Ty::bool()),
             ("\"\"", Ty::string()),
         ] {
+            if !may_match(&goal, &ty) {
+                continue;
+            }
             let mut s = subst.clone();
             if s.unify(&goal, &ty).is_ok()
                 && constraints_possible(self.checked, &mut s, constraints)
@@ -167,6 +197,9 @@ impl<'a> Search<'a> {
                 break;
             }
             let b = &self.bindings[i];
+            if !may_match(&goal, &b.scheme.ty) {
+                continue;
+            }
             let mut s = subst.clone();
             let (ty, bounds) = instantiate(&b.scheme, &mut s);
             if s.unify(&goal, &ty).is_ok()
@@ -197,6 +230,12 @@ impl<'a> Search<'a> {
                 break;
             }
             let b = &self.bindings[i];
+            let Ty::Fn(scheme_params, scheme_ret, _) = &b.scheme.ty else {
+                continue;
+            };
+            if scheme_params.len() > 2 || !may_match(&goal, scheme_ret) {
+                continue;
+            }
             let mut s = subst.clone();
             let (ty, bounds) = instantiate(&b.scheme, &mut s);
             let Ty::Fn(params, ret, row) = ty else {
@@ -431,6 +470,9 @@ fn bounds_possible(c: &Checked, subst: &Subst, bounds: &[(crate::resolve::TraitI
                         let Some(head) = c.typed.impl_heads.get(&imp.id) else {
                             return false;
                         };
+                        if !may_match(&ty, &head.ty) {
+                            return false;
+                        }
                         let mut s = subst.clone();
                         let (instance, _) = instantiate(head, &mut s);
                         s.unify(&ty, &instance).is_ok()
