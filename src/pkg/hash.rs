@@ -79,6 +79,9 @@ pub struct PackageScope {
     /// The subset whose `pub` items are the package's exports (library
     /// modules; a binary's entry module exports nothing).
     pub export_modules: BTreeSet<usize>,
+    /// Impls have no `pub` flag, but their associated type bindings are
+    /// visible to clients through the module's interface template.
+    pub assoc_impls: BTreeSet<DefId>,
 }
 
 impl PackageScope {
@@ -97,6 +100,11 @@ impl PackageScope {
                 s.modules.insert(i);
             }
         }
+        for imp in &c.resolved.impls {
+            if s.export_modules.contains(&imp.module) && matches!(&c.resolved.item(imp.def).kind, ItemKind::Impl(i) if !i.assoc_types.is_empty()) {
+                s.assoc_impls.insert(imp.def);
+            }
+        }
         s
     }
 
@@ -105,7 +113,7 @@ impl PackageScope {
     }
 
     pub fn exports(&self, d: &DefInfo) -> bool {
-        self.export_modules.contains(&d.module) && d.is_pub && !matches!(d.kind, DefKind::Test | DefKind::Prop)
+        self.export_modules.contains(&d.module) && (d.is_pub || self.assoc_impls.contains(&d.id)) && !matches!(d.kind, DefKind::Test | DefKind::Prop)
     }
 }
 
@@ -331,6 +339,12 @@ impl<'c> HashEngine<'c> {
                     }
                     for m in &i.methods {
                         h.str(&m.name);
+                    }
+                    if !i.assoc_types.is_empty() {
+                        // The impl digest encodes the sorted bindings with
+                        // resolved types and canonical variables. Method
+                        // bodies have their own digests and are excluded.
+                        h.str("assoc").str(self.digests.def_digest(d));
                     }
                 }
             }

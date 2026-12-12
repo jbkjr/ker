@@ -982,6 +982,53 @@ fn build_coordinator_compiles_pkg_a_once_and_rebuilds_exactly_what_is_stale() {
 }
 
 #[test]
+fn impl_associated_types_are_order_independent_and_invalidate_warm_clients() {
+    let t = TempDir::new("assoc");
+    let root = t.path();
+    write(root, "dep/ker.toml", &manifest("dep", &[]));
+    write(root, "app/ker.toml", &manifest("app", &[("dep", "../dep")]));
+    write(root, "app/src/main.ker", "use dep::{Bag, get_first}\nfn main() -> Int { get_first(Bag(1)) }\n");
+    // Neither the method signature nor its body mentions the associated types.
+    let dep = r#"pub struct Bag { x: Int }
+pub trait Container[c] {
+  type Elem
+  type Key
+  fn first(self: c) -> Int
+}
+impl Container[Bag] {
+  type Elem = Int;
+  type Key = String;
+  fn first(b) { 1 }
+}
+pub fn get_first(c: c) -> Int where Container[c, Elem = Int] { first(c) }
+"#;
+    let app = t.join("app");
+    let mut warm = BuildCoordinator::new(&t.join("warm"));
+    write(root, "dep/src/lib.ker", dep);
+    warm.build_workspace(&app).unwrap();
+    let original = Kiface::read(&warm.kiface_path("dep")).unwrap();
+
+    let reordered = dep.replace("type Elem = Int;\n  type Key = String;", "type Key = String;\n  type Elem = Int;");
+    write(root, "dep/src/lib.ker", &reordered);
+    assert_eq!(warm.build_workspace(&app).unwrap().get("dep").unwrap().outcome, BuildOutcome::Warm);
+    let same = extract_kiface_from_source("dep", "dep", &reordered).unwrap();
+    assert_eq!(original.semantic_dep_hash, same.semantic_dep_hash);
+    assert_eq!(original.abi_iface_hash, same.abi_iface_hash);
+
+    let changed = reordered.replace("type Elem = Int;", "type Elem = String;");
+    write(root, "dep/src/lib.ker", &changed);
+    let mut cold = BuildCoordinator::new(&t.join("cold"));
+    for co in [&mut cold, &mut warm] {
+        let err = co.build_workspace(&app).unwrap_err();
+        assert_eq!(err.code, "E_BUILD_CHECK_FAILED");
+        assert!(err.to_string().contains("TYPE MISMATCH"), "{err}");
+        let rebuilt = Kiface::read(&co.kiface_path("dep")).unwrap();
+        assert_ne!(original.semantic_dep_hash, rebuilt.semantic_dep_hash);
+        assert_ne!(original.abi_iface_hash, rebuilt.abi_iface_hash);
+    }
+}
+
+#[test]
 fn build_coordinator_rejects_undeclared_and_ill_typed_packages() {
     let t = TempDir::new("undeclared");
     let root = t.path();

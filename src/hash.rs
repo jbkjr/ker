@@ -190,6 +190,18 @@ impl<'r> Enc<'r> {
                 for n in names {
                     self.s(n);
                 }
+                // An equality bound can observe a binding even when no
+                // method mentions it. Keep the old encoding for plain impls.
+                if !imp.assoc_types.is_empty() {
+                    self.tag("assoc");
+                    let mut bindings: Vec<_> = imp.assoc_types.iter().collect();
+                    bindings.sort_by(|a, b| a.0.cmp(&b.0));
+                    self.n(bindings.len() as u64);
+                    for (name, ty, _) in bindings {
+                        self.s(name);
+                        self.ty(ty);
+                    }
+                }
             }
             (ItemKind::Let(l), _) => {
                 self.n(vis_code(l.vis));
