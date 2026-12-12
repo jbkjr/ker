@@ -627,6 +627,43 @@ fn write_native_pkg(t: &Temp, name: &str, lib: &str, native_h: &str, native_c: &
     t.write(&format!("{name}/src/lib.ker"), lib);
 }
 
+#[cfg(unix)]
+#[test]
+fn native_test_cache_tracks_compiler_backend_and_resolved_defines() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Temp::new("native-test-cache");
+    write_native_pkg(
+        &t, "demo",
+        "pub extern \"C\" {\n  fn const_one() -> Int ! Foreign\n}\npub total fn one() -> Int {\n  const_one()\n}\ntest \"native\" {\n  let x = one()\n  assert(x == 1)\n}\ntest \"plain\" { assert(true) }\n",
+        "#include <stdint.h>\n#if WIDTH == 64\ntypedef int64_t result_t;\n#else\ntypedef int32_t result_t;\n#endif\nresult_t const_one(void);\n",
+        "#include \"x.h\"\nresult_t const_one(void) { return VALUE; }\n",
+    );
+    let manifest = format!("{}pkg_config = [\"fixture\"]\n", t.read("demo/ker.toml"));
+    t.write("demo/ker.toml", &manifest);
+    certify(&t, "demo", &[("one", "const_one", false)]);
+    let pc = t.write("bin/pkg-config", "#!/bin/sh\necho \"-DWIDTH=$WIDTH\"\n");
+    fs::set_permissions(&pc, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(std::iter::once(t.path("bin")).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let run = |cc: &str, width: &str, extra: &[&str]| {
+        let o = Command::new(KER).current_dir(t.path("demo")).args(["test", "."]).args(extra)
+            .env("PATH", &path).env("CC", cc).env("WIDTH", width).env("KER_MEM_LIMIT_MB", "1024").env_remove("KER_TARGET_DIR").output().unwrap();
+        Run { code: o.status.code().unwrap_or(-1), out: String::from_utf8_lossy(&o.stdout).into_owned(), err: String::from_utf8_lossy(&o.stderr).into_owned() }
+    };
+    let cc = "cc -DVALUE=1";
+    run(cc, "64", &[]).ok().mentions("0 hit(s), 2 ran");
+    run(cc, "64", &[]).ok().mentions("2 hit(s), 0 ran");
+    run("cc -DVALUE=2", "64", &[]).mentions("1 hit(s), 1 ran").mentions("1 failed");
+    run(cc, "32", &[]).mentions("1 hit(s), 1 ran").mentions("E_EXTERN_SIG_MISMATCH");
+    for profile in fs::read_dir(t.path("demo/target/demo/native")).unwrap().flatten() {
+        for f in fs::read_dir(profile.path().join("c")).unwrap().flatten() {
+            assert_ne!(f.path().extension().unwrap_or_default(), "c", "leftover check source: {:?}", f.path());
+        }
+    }
+    t.write("demo/ker.toml", &format!("{manifest}\n[numerical]\nbackend = \"accelerate\"\n"));
+    run("ker-no-such-compiler", "32", &["--filter", "plain"]).ok().mentions("1 hit(s), 0 ran");
+    run(cc, "64", &[]).ok().mentions("1 hit(s), 1 ran");
+}
+
 #[test]
 fn externs_need_a_native_package() {
     let t = Temp::new("nonative");

@@ -484,8 +484,8 @@ impl Drop for Scratch {
     }
 }
 
-/// The `.ker` sources of a package (relative path, text), outside
-/// `target/` and hidden directories, in path order.
+/// The `.ker` sources of a package (relative path, text), excluding package
+/// metadata, generated roots and hidden directories, in path order.
 fn package_sources(root: &Path) -> Result<Vec<(PathBuf, String)>, MutateError> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<(), MutateError> {
         let rd = std::fs::read_dir(dir).map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", dir.display())))?;
@@ -493,7 +493,10 @@ fn package_sources(root: &Path) -> Result<Vec<(PathBuf, String)>, MutateError> {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_dir() && !name.starts_with('.') && !(dir == root && (name == "target" || name == "ker-target")) {
+            if crate::cli::skip_source_entry(root, dir, &name, ft.is_dir()) {
+                continue;
+            }
+            if ft.is_dir() {
                 walk(root, &path, out)?;
             } else if ft.is_file() && name.ends_with(".ker") {
                 let text = std::fs::read_to_string(&path).map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", path.display())))?;

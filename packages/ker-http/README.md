@@ -50,7 +50,7 @@ net_hosts = ["api.example.com"]
 
 ## Example
 
-```ker
+```ker,no_run
 use ker_http
 
 fn main() -> () ! {Console, Net, Foreign, Diverge} {

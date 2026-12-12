@@ -19,7 +19,7 @@ use crate::json::Json;
 use crate::native::NativeOptions;
 use crate::pkg::cache::{HermeticTestKey, TestCache};
 use crate::pkg::hash::{hash_package_with_numerical, HashEngine, PackageScope};
-use crate::pkg::kiface::{extract_kiface_with_numerical, BuildCoordinator, WorkspaceBuild};
+use crate::pkg::kiface::{extract_package_kiface, BuildCoordinator, WorkspaceBuild};
 use crate::pkg::manifest::{ker_init, ker_new, ScaffoldKind, MANIFEST_FILE};
 use crate::pkg::PkgError;
 use crate::resolve::DefKind;
@@ -206,14 +206,21 @@ pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn
             if !c.ok() {
                 return not_ok(&c, out, err);
             }
-            let edition = wb.graph.packages.get(&wb.graph.root).map(|p| p.manifest.edition.clone()).unwrap_or_else(|| crate::pkg::EDITION.to_string());
-            let numerical = wb.graph.packages.get(&wb.graph.root).map(|p| p.manifest.numerical).unwrap_or_default();
-            let k = extract_kiface_with_numerical(&c, &scope, &edition, numerical);
+            let k = match extract_package_kiface(&c, &scope, &wb.graph.packages[&wb.graph.root]) {
+                Ok(k) => k,
+                Err(e) => return pkg_fail(opts, &tool, root, &e, out, err),
+            };
             if json {
                 let doc = pkg_header("ker iface", &c, &scope).with("kiface", k.to_json());
                 let _ = writeln!(out, "{}", doc.to_pretty());
             } else {
-                let _ = writeln!(out, "// package {} (edition {}), abi {}", scope.name, edition, k.abi_iface_hash);
+                let _ = writeln!(out, "// package {} (edition {}), abi {}", scope.name, k.edition, k.abi_iface_hash);
+                if let Some(n) = &k.native {
+                    let _ = writeln!(out, "// native: NativeFFI {}", n.digest);
+                }
+                for t in &k.trusted {
+                    let _ = writeln!(out, "// trusted: {} (symbol {}, thread_safe {})", t.wrapper, t.symbol, t.thread_safe);
+                }
                 let _ = write!(out, "{}", crate::tools::iface(&c));
             }
             0
@@ -311,6 +318,9 @@ struct DepCaps {
     read_dirs: Vec<String>,
     write_dirs: Vec<String>,
     net_hosts: Vec<String>,
+    env_vars: Vec<String>,
+    devices: Vec<String>,
+    required_devices: Vec<String>,
     /// v0.6: the dependency's `[native]` table, when it declares anything.
     native: Option<NativeAudit>,
 }
@@ -328,6 +338,9 @@ impl DepCaps {
             .with("read_dirs", self.read_dirs.clone())
             .with("write_dirs", self.write_dirs.clone())
             .with("net_hosts", self.net_hosts.clone())
+            .with("env_vars", self.env_vars.clone())
+            .with("devices", self.devices.clone())
+            .with("required_devices", self.required_devices.clone())
             .with("native", self.native.as_ref().map(NativeAudit::to_json).unwrap_or(Json::Null))
     }
 }
@@ -499,6 +512,9 @@ fn dependency_caps(wb: &WorkspaceBuild) -> Result<Vec<DepCaps>, PkgError> {
             read_dirs: g.map(|g| g.read_dirs.clone()).unwrap_or_default(),
             write_dirs: g.map(|g| g.write_dirs.clone()).unwrap_or_default(),
             net_hosts: g.map(|g| g.net_hosts.clone()).unwrap_or_default(),
+            env_vars: caps.env_vars(&name).to_vec(),
+            devices: caps.grant_devices.get(&name).cloned().unwrap_or_default(),
+            required_devices: b.kiface.devices.clone(),
         });
     }
     Ok(rows)
@@ -513,14 +529,17 @@ fn render_dependency_caps(deps: &[DepCaps]) -> String {
     for d in deps {
         out.push_str(&format!("  {} {}{}\n", d.name, d.version, if d.dev { " [dev-dependencies]" } else { "" }));
         out.push_str(&format!("    requires: {}\n", list(&d.required)));
+        if !d.required_devices.is_empty() {
+            out.push_str(&format!("    required_devices: {}\n", crate::diag::escape_controls(&list(&d.required_devices))));
+        }
         match &d.granted {
             None => out.push_str("    granted:  nothing (no ker.caps grant)\n"),
             Some(g) => {
                 let stale = if d.grant_current { "" } else { " (grant pins another digest)" };
                 out.push_str(&format!("    granted:  {}{}\n", list(g), stale));
-                for (k, v) in [("read_dirs", &d.read_dirs), ("write_dirs", &d.write_dirs), ("net_hosts", &d.net_hosts)] {
+                for (k, v) in [("read_dirs", &d.read_dirs), ("write_dirs", &d.write_dirs), ("net_hosts", &d.net_hosts), ("env_vars", &d.env_vars), ("devices", &d.devices)] {
                     if !v.is_empty() {
-                        out.push_str(&format!("    {}: {}\n", k, v.join(", ")));
+                        out.push_str(&format!("    {}: {}\n", k, crate::diag::escape_controls(&list(v))));
                     }
                 }
             }
@@ -709,11 +728,33 @@ fn test_behaviour_hash(engine: &mut HashEngine, c: &Checked, test: crate::resolv
     format!("sha256:{}", crate::sha256::sha256_hex(text.as_bytes()))
 }
 
+/// All native tests link the workspace's C objects in dependency order.
+/// The manifest digests pin declared inputs, but host resolution can change
+/// independently (in particular, pkg-config can return different defines).
+fn native_test_profile(wb: &WorkspaceBuild, opts: &NativeOptions, program: &crate::core_ir::Program) -> Result<(String, String), crate::native::NativeError> {
+    use crate::native::link;
+    let profile = format!("{}:{}", link::object_profile(opts)?, opts.numerical.as_str());
+    let mut inputs = crate::pkg::HashBuf::new("ker.native-test-inputs/v1");
+    for name in &wb.graph.order {
+        let pkg = &wb.graph.packages[name];
+        let Some(spec) = pkg.native_spec() else { continue };
+        let host = spec.for_host();
+        let hb = link::resolve_homebrew(&host.homebrew)?;
+        let pc = link::resolve_pkg_config(&host.pkg_config)?;
+        inputs.str(name).str(pkg.native_digest.as_deref().unwrap_or("none")).str(&hb.key_text()).str(&pc.key_text());
+    }
+    if let Some(dir) = crate::native::device_runtime(program)? {
+        let (_, digest) = link::device_runtime_inputs(&dir)?;
+        inputs.str(&digest);
+    }
+    Ok((profile, inputs.digest()))
+}
+
 /// v1.2 Wave 3: build and run one test natively (it reaches `extern "C"`
 /// code, which the evaluator cannot call). The binary's output goes to
 /// `err`, as an evaluator `itest`'s does; a trap or any other non-zero exit
 /// fails the test.
-fn run_native_test(opts: &Opts, root: &Path, coord: &mut BuildCoordinator, t: &crate::core_ir::TestDef, ident: &(String, String), err: &mut dyn Write) -> crate::eval::TestOutcome {
+fn run_native_test(opts: &NativeOptions, root: &Path, coord: &mut BuildCoordinator, t: &crate::core_ir::TestDef, ident: &(String, String), err: &mut dyn Write) -> crate::eval::TestOutcome {
     let fail_as = |category: crate::eval::TrapCategory, code: &str, message: String| crate::eval::TestOutcome {
         kind: crate::eval::TestKind::Test,
         name: t.name.clone(),
@@ -731,8 +772,7 @@ fn run_native_test(opts: &Opts, root: &Path, coord: &mut BuildCoordinator, t: &c
         Ok(d) => d,
         Err(e) => return fail("E_IO", format!("cannot create a temporary directory: {e}")),
     };
-    let numerical = crate::pkg::manifest::load_manifest(root).map(|m| m.numerical).unwrap_or_default();
-    let nopts = NativeOptions { output: dir.path.join("test"), sanitize: opts.has("--asan"), numerical, ..NativeOptions::default() };
+    let nopts = NativeOptions { output: dir.path.join("test"), ..opts.clone() };
     let nb = match coord.build_native_test(root, &nopts, ident) {
         Ok(nb) => nb,
         Err(e) => return fail(e.code, format!("building the native test failed: {}", e.message)),
@@ -820,25 +860,24 @@ fn package_test(opts: &Opts, root: &Path, coord: &mut BuildCoordinator, wb: &Wor
     let live = crate::eval::itest_ids(c, &p);
     // v1.2 Wave 3: a test that reaches `extern "C"` code runs natively (the
     // evaluator cannot call C), with the packages' C code it reaches.
-    let foreign = &c.resolved.foreign.policy;
-    let native_tests: BTreeMap<(String, String), Vec<String>> = c
+    let native_tests: BTreeSet<(String, String)> = c
         .resolved
         .defs
         .iter()
         .filter(|d| !d.is_std && d.kind == DefKind::Test && scope.modules.contains(&d.module))
-        .filter_map(|d| {
-            let reached = crate::ffi::reachable_externs(&c.resolved, &[d.id]);
-            if reached.is_empty() {
-                return None;
-            }
-            let libs: BTreeSet<String> = reached
-                .iter()
-                .filter_map(|x| crate::ffi::module_package(&c.resolved, foreign, c.resolved.def(*x).module))
-                .map(|pkg| format!("{}={}", pkg, foreign.native.get(&pkg).map(String::as_str).unwrap_or("none")))
-                .collect();
-            Some(((c.sources.get(d.source).name.clone(), d.name.clone()), libs.into_iter().collect()))
-        })
+        .filter(|d| !crate::ffi::reachable_externs(&c.resolved, &[d.id]).is_empty())
+        .map(|d| (c.sources.get(d.source).name.clone(), d.name.clone()))
         .collect();
+    let nopts = NativeOptions { sanitize: opts.has("--asan"), numerical: wb.graph.packages[&wb.graph.root].manifest.numerical, ..NativeOptions::default() };
+    let native_profile = std::cell::OnceCell::new();
+    let use_cache = !opts.has("--no-cache");
+    let filter = opts.value("--filter");
+    let exact = opts.has("--exact");
+    let selected = |n: &str| match filter {
+        None => true,
+        Some(f) if exact => n == f,
+        Some(f) => n.contains(f),
+    };
     let contract_mode = if c.opts.contracts_verify_proved { "verify-proved" } else { "default" };
     let profile = if c.opts.release { "release" } else { "debug" };
     // The package's tests and properties by identity, with their cache key.
@@ -852,14 +891,20 @@ fn package_test(opts: &Opts, root: &Path, coord: &mut BuildCoordinator, wb: &Wor
         let ident = (c.sources.get(source).name.clone(), name);
         // v1.1: a test on a live device is an itest (never cached); one on
         // the deterministic oracle keys on the accelerator ABI and digests.
-        let (accel_key, live_device) = crate::device_checks::test_device_key(&c.resolved, id, &c.device_pins);
+        let (mut foreign_lib_digests, live_device) = crate::device_checks::test_device_key(&c.resolved, id, &c.device_pins);
         let is_itest = (kind == DefKind::Test && live.contains(&ident)) || live_device;
-        // v1.2 Wave 3: a native test (it reaches `extern "C"`) keys on the C
-        // code it links (each package's [native] digest) and the backend.
-        let native = native_tests.get(&ident);
-        let backend = if native.is_some() { "native" } else { "eval" };
-        let mut foreign_lib_digests = accel_key;
-        foreign_lib_digests.extend(native.into_iter().flatten().cloned());
+        let native = native_tests.contains(&ident);
+        let backend = if native { "native" } else { "eval" };
+        // Only selected cacheable native tests need a compiler probe. If
+        // inputs cannot be resolved, skip both lookup and storage and let
+        // the normal native build report its diagnostic for this test.
+        let cc_profile = if native && use_cache && !is_itest && selected(&ident.1) {
+            let Ok((profile, inputs)) = native_profile.get_or_init(|| native_test_profile(wb, &nopts, &p)) else { continue };
+            foreign_lib_digests.push(inputs.clone());
+            profile.as_str()
+        } else {
+            "none"
+        };
         let key = HermeticTestKey {
             semantic_dep_hash: test_behaviour_hash(&mut engine, c, id),
             compiler_build_id: crate::pkg::compiler_build_id().to_string(),
@@ -867,7 +912,7 @@ fn package_test(opts: &Opts, root: &Path, coord: &mut BuildCoordinator, wb: &Wor
             target_triple: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
             backend: backend.to_string(),
             profile_opt_level: profile.to_string(),
-            cc_id_and_flags_incl_sanitizers: if native.is_some() && opts.has("--asan") { "asan".to_string() } else { "none".to_string() },
+            cc_id_and_flags_incl_sanitizers: cc_profile.to_string(),
             contract_mode: contract_mode.to_string(),
             foreign_lib_digests,
             fixture_digests: Vec::new(),
@@ -882,7 +927,6 @@ fn package_test(opts: &Opts, root: &Path, coord: &mut BuildCoordinator, wb: &Wor
     for d in dup {
         keys.remove(&d);
     }
-    let use_cache = !opts.has("--no-cache");
     let cache_dir = target_dir(opts, root).join("test-cache");
     if use_cache {
         if let Err(e) = crate::pkg::guard_no_symlinks(&target_dir(opts, root), &cache_dir) {
@@ -899,13 +943,6 @@ fn package_test(opts: &Opts, root: &Path, coord: &mut BuildCoordinator, wb: &Wor
         }
     } else {
         None
-    };
-    let filter = opts.value("--filter");
-    let exact = opts.has("--exact");
-    let selected = |n: &str| match filter {
-        None => true,
-        Some(f) if exact => n == f,
-        Some(f) => n.contains(f),
     };
     let mut hits: Vec<((String, String), String)> = Vec::new();
     if let Some(tc) = cache.as_mut() {
@@ -928,8 +965,8 @@ fn package_test(opts: &Opts, root: &Path, coord: &mut BuildCoordinator, wb: &Wor
         file: Some(root.display().to_string()),
         prop_param_names: crate::eval::prop_param_names(c),
         // Native tests run below, not on the evaluator.
-        skip_ids: hits.iter().map(|(n, _)| n.clone()).chain(native_tests.keys().cloned()).collect(),
-        live_ids: live.iter().filter(|id| !native_tests.contains_key(*id)).cloned().collect(),
+        skip_ids: hits.iter().map(|(n, _)| n.clone()).chain(native_tests.iter().cloned()).collect(),
+        live_ids: live.iter().filter(|id| !native_tests.contains(*id)).cloned().collect(),
         guarded_laws: crate::eval::guarded_laws(c),
         // Fable rc2 High: only the root package's own tests, properties
         // and `itest`s (`src/**`, `tests/**`) run. A dependency's tests run
@@ -940,12 +977,12 @@ fn package_test(opts: &Opts, root: &Path, coord: &mut BuildCoordinator, wb: &Wor
     };
     let mut report = crate::eval::run_tests(&p, &topts);
     if report.setup_error.is_none() {
-        for ident in native_tests.keys() {
+        for ident in &native_tests {
             let Some(t) = p.tests.iter().find(|t| crate::eval::test_identity(&p, t.source, &t.name) == *ident) else { continue };
             if !selected(&ident.1) || hits.iter().any(|(h, _)| h == ident) || !topts.covers_source(&p, t.source) {
                 continue;
             }
-            report.outcomes.push(run_native_test(opts, root, coord, t, ident, err));
+            report.outcomes.push(run_native_test(&nopts, root, coord, t, ident, err));
         }
     }
     let mut stored = 0usize;
@@ -1120,11 +1157,19 @@ fn enclosing_package(file: &Path) -> Option<PathBuf> {
     }
 }
 
+type DocLoader = Box<crate::driver::ModuleLoader<'static>>;
+
+/// A snippet must check imports under the same policy as the documented code.
+struct DocContext {
+    loader: DocLoader,
+    foreign: crate::ffi::ForeignPolicy,
+}
+
 /// Check the package at `root` and return the checked root, its modules and
 /// the loader its doctests compile against (its own modules and its
 /// dependencies' `.kiface` templates).
-fn package_doc_context(root: &Path) -> Result<(Checked, std::collections::BTreeSet<usize>, Box<crate::driver::ModuleLoader<'static>>), PkgError> {
-    let mut coord = BuildCoordinator::new(&root.join("target"));
+fn package_doc_context(root: &Path, opts: &Opts) -> Result<(Checked, BTreeSet<usize>, DocLoader), PkgError> {
+    let mut coord = BuildCoordinator::new(&target_dir(opts, root));
     coord.check_root(root).and_then(|(wb, c, scope)| {
         let built: BTreeMap<String, crate::pkg::kiface::Kiface> = wb.builds.iter().map(|b| (b.name.clone(), b.kiface.clone())).collect();
         let deps = BuildCoordinator::deps_ifaces(&wb.graph, &wb.graph.root, &built);
@@ -1138,7 +1183,7 @@ fn package_doc_context(root: &Path) -> Result<(Checked, std::collections::BTreeS
 /// `.kiface` templates, or the file's directory. A Markdown file inside a
 /// package (a `ker.toml` in its directory or above) compiles against that
 /// package (Astra rc2 M10).
-fn doc_modules(path: &str) -> Result<(Vec<DocModule>, Box<crate::driver::ModuleLoader<'static>>), DocFail> {
+fn doc_modules(path: &str, opts: &Opts) -> Result<(Vec<DocModule>, DocContext), DocFail> {
     let p = Path::new(path);
     if p.extension().and_then(|e| e.to_str()) == Some("md") {
         let text = std::fs::read_to_string(p).map_err(|e| {
@@ -1146,22 +1191,24 @@ fn doc_modules(path: &str) -> Result<(Vec<DocModule>, Box<crate::driver::ModuleL
             DocFail::setup(path, 2, "E_IO", msg.clone(), format!("error: {}\n", msg))
         })?;
         let summary = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim_start_matches('#').trim().to_string();
-        let loader: Box<crate::driver::ModuleLoader<'static>> = match enclosing_package(p) {
+        let context = match enclosing_package(p) {
             Some(root) => {
-                let (c, _, loader) = package_doc_context(&root).map_err(|e| DocFail::pkg(path, &e))?;
+                let (c, _, loader) = package_doc_context(&root, opts).map_err(|e| DocFail::pkg(path, &e))?;
                 if !c.ok() {
                     return Err(DocFail::check(&c));
                 }
-                loader
+                DocContext { loader, foreign: c.resolved.foreign.policy }
             }
-            None => Box::new(crate::driver::dir_loader(p.parent().map(Path::to_path_buf).unwrap_or_default())),
+            None => DocContext {
+                loader: Box::new(crate::driver::dir_loader(p.parent().map(Path::to_path_buf).unwrap_or_default())),
+                foreign: Default::default(),
+            },
         };
-        return Ok((vec![DocModule { name: path.to_string(), summary, items: Vec::new(), doctests: markdown_doctests(path, &text) }], loader));
+        return Ok((vec![DocModule { name: path.to_string(), summary, items: Vec::new(), doctests: markdown_doctests(path, &text) }], context));
     }
-    type Loader = Box<crate::driver::ModuleLoader<'static>>;
-    let (c, modules, loader): (Checked, Option<std::collections::BTreeSet<usize>>, Loader) = match package_root(Some(path)) {
+    let (c, modules, loader): (Checked, Option<BTreeSet<usize>>, DocLoader) = match package_root(Some(path)) {
         Some(root) => {
-            let (c, ms, loader) = package_doc_context(&root).map_err(|e| DocFail::pkg(path, &e))?;
+            let (c, ms, loader) = package_doc_context(&root, opts).map_err(|e| DocFail::pkg(path, &e))?;
             (c, Some(ms), loader)
         }
         None => {
@@ -1171,7 +1218,7 @@ fn doc_modules(path: &str) -> Result<(Vec<DocModule>, Box<crate::driver::ModuleL
                 return Err(DocFail::setup(path, code, "E_NOT_A_PACKAGE", h.lines().next().unwrap_or("").trim_start_matches("error: ").to_string(), h));
             }
             match crate::driver::load_path(p).map(crate::driver::check) {
-                Ok(c) => (c, None, Box::new(crate::driver::dir_loader(p.parent().map(Path::to_path_buf).unwrap_or_default())) as Loader),
+                Ok(c) => (c, None, Box::new(crate::driver::dir_loader(p.parent().map(Path::to_path_buf).unwrap_or_default()))),
                 Err(e) => {
                     let msg = crate::diag::escape_controls(&e).to_string();
                     return Err(DocFail::setup(path, 2, "E_IO", msg.clone(), format!("error: {}\n", msg)));
@@ -1186,7 +1233,7 @@ fn doc_modules(path: &str) -> Result<(Vec<DocModule>, Box<crate::driver::ModuleL
         Some(ms) => ms.iter().map(|m| docgen::extract_module(&c, *m)).collect(),
         None => docgen::extract_docs(&c),
     };
-    Ok((mods, loader))
+    Ok((mods, DocContext { loader, foreign: c.resolved.foreign.policy }))
 }
 
 pub(super) fn cmd_doc(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -1222,7 +1269,7 @@ pub(super) fn cmd_doc(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> 
     } else {
         None
     };
-    let (mods, loader) = match doc_modules(path) {
+    let (mods, context) = match doc_modules(path, opts) {
         Ok(m) => m,
         Err(f) => {
             // Astra rc2 L13 / Fable rc2: `--json` always gets a document on
@@ -1235,7 +1282,7 @@ pub(super) fn cmd_doc(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> 
         }
     };
     if is_test {
-        return doc_test(&mods, &*loader, opts.has("--json"), out);
+        return doc_test(&mods, &context, opts.has("--json"), out);
     }
     let render = |m: &DocModule| if format == "html" { docgen::render_module_html(m) } else { docgen::render_module_markdown(m) };
     match opts.value("--out") {
@@ -1294,10 +1341,10 @@ pub(super) fn cmd_doc(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> 
     0
 }
 
-fn doc_test(mods: &[DocModule], loader: &crate::driver::ModuleLoader<'_>, json: bool, out: &mut dyn Write) -> i32 {
+fn doc_test(mods: &[DocModule], context: &DocContext, json: bool, out: &mut dyn Write) -> i32 {
     let mut results = Vec::new();
     for m in mods {
-        results.extend(docgen::run_doctests_with_loader(m, loader));
+        results.extend(docgen::run_doctests_with_foreign(m, &*context.loader, &context.foreign));
     }
     let count = |s: DocTestStatus| results.iter().filter(|r| r.status == s).count();
     let (pass, fail, skip) = (count(DocTestStatus::Pass), count(DocTestStatus::Fail), count(DocTestStatus::Skipped));

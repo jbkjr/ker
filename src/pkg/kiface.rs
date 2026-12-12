@@ -1274,6 +1274,15 @@ pub fn extract_kiface_with_numerical(c: &Checked, scope: &PackageScope, edition:
     k
 }
 
+/// Include the same native inputs and trust records as a compiled package
+/// when reporting an already checked root without building its artifacts.
+pub(crate) fn extract_package_kiface(c: &Checked, scope: &PackageScope, pkg: &ResolvedPackage) -> PkgResult<Kiface> {
+    let mut k = extract_kiface_with_numerical(c, scope, &pkg.manifest.edition, pkg.manifest.numerical);
+    k.attach_native(pkg)?;
+    k.trusted = package_trusted(pkg)?;
+    Ok(k)
+}
+
 fn extract_with_report(c: &Checked, scope: &PackageScope, edition: &str, report: &HashReport) -> Kiface {
     let r = &c.resolved;
     let mut eng = HashEngine::new(c).with_lir_modes(&report.lir_modes);

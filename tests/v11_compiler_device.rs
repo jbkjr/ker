@@ -957,6 +957,35 @@ fn metal_test_reached_through_trait_is_not_cached() {
 }
 
 #[test]
+fn package_device_object_cache_repairs_bad_bytes_and_sidecars() {
+    use std::fs;
+    if ker::native::device_runtime_dir().is_none() {
+        return;
+    }
+    let t = Temp::new("device-cache");
+    t.file("ker.toml", &manifest("app", &[]));
+    t.file("src/main.ker", REFERENCE_E2E);
+    let build = || ok_out(&["build", "."], &t.0);
+    build();
+    let profile = fs::read_dir(t.path("target/app/native")).unwrap().next().unwrap().unwrap().path();
+    let obj = fs::read_dir(profile).unwrap().flatten().map(|e| e.path()).find(|p| {
+        p.file_name().unwrap().to_string_lossy().starts_with("rt_device-") && p.extension().is_some_and(|e| e == "o")
+    }).expect("device object");
+    let sidecar = obj.with_extension("o.sha256");
+    let verify = || assert_eq!(fs::read_to_string(&sidecar).unwrap().trim(), sha(&fs::read(&obj).unwrap()));
+    verify();
+    fs::write(&obj, b"bad object").unwrap();
+    build();
+    verify();
+    fs::write(&sidecar, b"wrong digest").unwrap();
+    build();
+    verify();
+    fs::remove_file(&sidecar).unwrap();
+    build();
+    verify();
+}
+
+#[test]
 fn package_tests_on_the_reference_device_run() {
     let t = Temp::new("pkgtest");
     t.file("app/ker.toml", &manifest("app", &[]));

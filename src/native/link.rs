@@ -1241,19 +1241,6 @@ pub fn check_extern_headers(input: &NativeCompileInput, headers: &[PathBuf], pro
     let mut include_dirs = input.include_dirs.clone();
     include_dirs.extend(input.homebrew.include_dirs.iter().cloned());
     include_dirs.extend(input.pkg_config.include_dirs.iter().cloned());
-    let mut key = format!("{}\n{}\n{}\n", profile_key(opts, &tc), input.native_digest, unit);
-    for d in &include_dirs {
-        key.push_str(&d.display().to_string());
-        key.push('\n');
-    }
-    let key = crate::sha256::sha256_hex(key.as_bytes());
-    std::fs::create_dir_all(out_dir).map_err(io)?;
-    let stamp = out_dir.join(format!("hdrchk-{}.ok", &key[..16]));
-    if std::fs::read_to_string(&stamp).is_ok_and(|t| t.trim() == key) {
-        return Ok(());
-    }
-    let src = out_dir.join(format!("hdrchk-{}.c", &key[..16]));
-    std::fs::write(&src, &unit).map_err(io)?;
     let mut flags: Vec<OsString> = ["-std=c11", "-x", "c", "-fsyntax-only", "-Werror", "-Wno-unused"].iter().map(Into::into).collect();
     for d in &include_dirs {
         flags.push("-I".into());
@@ -1262,7 +1249,16 @@ pub fn check_extern_headers(input: &NativeCompileInput, headers: &[PathBuf], pro
     for d in &input.pkg_config.defines {
         flags.push(format!("-D{d}").into());
     }
-    flags.push(src.clone().into());
+    // Stamp the actual ordered arguments (including -D), excluding the
+    // unique temporary filename, which has no bearing on the check.
+    let key = crate::sha256::sha256_hex(format!("{}\n{}\n{flags:?}\n{unit}", profile_key(opts, &tc), input.native_digest).as_bytes());
+    std::fs::create_dir_all(out_dir).map_err(io)?;
+    let stamp = out_dir.join(format!("hdrchk-{}.ok", &key[..16]));
+    if std::fs::read_to_string(&stamp).is_ok_and(|t| t.trim() == key) {
+        return Ok(());
+    }
+    let src = temporary_source(out_dir, "hdrchk", &unit)?;
+    flags.push(src.0.clone().into());
     let out = Command::new(&tc.argv[0]).args(&tc.argv[1..]).args(&flags).output().map_err(|e| NativeError::new("E_NATIVE_CC", format!("{}: {e}", tc.argv[0])))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -1369,19 +1365,38 @@ fn io(e: std::io::Error) -> NativeError {
     NativeError::new("E_IO", e.to_string())
 }
 
+struct TemporarySource(PathBuf);
+
+impl Drop for TemporarySource {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn temporary_source(dir: &Path, stem: &str, text: &str) -> Result<TemporarySource, NativeError> {
+    use std::io::Write;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!(".{stem}-{}-{n}.c", std::process::id()));
+        let mut file = match std::fs::File::create_new(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io(e)),
+        };
+        let source = TemporarySource(path);
+        file.write_all(text.as_bytes()).map_err(io)?;
+        return Ok(source);
+    }
+}
+
 /// Compile C text to an object file at `obj` (written atomically).
 fn compile_object(tc: &Toolchain, opts: &NativeOptions, c: &str, obj: &Path) -> Result<(u128, Vec<String>), NativeError> {
     let dir = obj.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(io)?;
-    // Unique per process and call: concurrent builds (and threads) sharing
-    // a target directory never write the same temporary file.
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let nonce = format!("{}-{}", COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed), nanos);
     let stem = obj.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "unit".into());
-    let c_path = dir.join(format!(".{}-{}-{}.c", stem, std::process::id(), nonce));
-    let tmp_obj = dir.join(format!(".{}-{}-{}.o", stem, std::process::id(), nonce));
-    std::fs::write(&c_path, c).map_err(io)?;
+    let source = temporary_source(dir, &stem, c)?;
+    let tmp_obj = source.0.with_extension("o");
     let mut flags: Vec<OsString> = ["-std=c11", "-x", "c", "-fstrict-aliasing"].iter().map(Into::into).collect();
     flags.push(format!("-O{}", opts.opt_level).into());
     if opts.sanitize {
@@ -1403,12 +1418,12 @@ fn compile_object(tc: &Toolchain, opts: &NativeOptions, c: &str, obj: &Path) -> 
         }
     }
     flags.push("-c".into());
-    flags.push(c_path.clone().into());
+    flags.push(source.0.clone().into());
     flags.push("-o".into());
     flags.push(tmp_obj.clone().into());
     let start = std::time::Instant::now();
     let result = Command::new(&tc.argv[0]).args(&tc.argv[1..]).args(&flags).output();
-    let _ = std::fs::remove_file(&c_path);
+    drop(source);
     let cc = tc.argv.join(" ");
     let result = result.map_err(|e| NativeError::new(if e.kind() == std::io::ErrorKind::NotFound { "E_CC_NOT_FOUND" } else { "E_CC_FAILED" }, format!("{cc}: {e}")))?;
     let ms = start.elapsed().as_millis();
@@ -1472,6 +1487,37 @@ pub fn object_profile(opts: &NativeOptions) -> Result<String, NativeError> {
     Ok(profile_key(opts, &tc))
 }
 
+/// The device runtime is read from the source tree at build time, unlike
+/// libkerrt's embedded sources. Its C unit also includes two C files.
+pub(crate) fn device_runtime_inputs(dir: &Path) -> Result<(String, String), NativeError> {
+    let source = std::fs::read_to_string(dir.join("rt_device.c")).map_err(io)?;
+    let mut key = crate::pkg::HashBuf::new("ker.rt-device/v1");
+    key.str(&source);
+    for file in [
+        "rt_device.h", "ker_accel_abi.h", "runtime_v2.h", "rt_tensor.h",
+        "../plugins/common/khlo_parse.c", "../plugins/common/khlo_parse.h",
+        "../plugins/common/khlo_eval.c", "../plugins/common/khlo_eval.h",
+    ] {
+        let path = dir.join(file);
+        let bytes = std::fs::read(&path).map_err(|e| NativeError::new("E_IO", format!("{}: {e}", path.display())))?;
+        key.str(file).str(&crate::sha256::sha256_hex(&bytes));
+    }
+    Ok((source, key.digest()))
+}
+
+/// Reuse a generated object only if its bytes match the digest recorded
+/// at compilation. A missing or damaged object or sidecar is a cache miss.
+fn cached_object(tc: &Toolchain, opts: &NativeOptions, c: &str, obj: &Path) -> Result<(bool, u128, Vec<String>), NativeError> {
+    let sidecar = obj.with_extension("o.sha256");
+    let digest = || std::fs::read(obj).map(|b| crate::sha256::sha256_hex(&b));
+    if matches!((digest(), std::fs::read_to_string(&sidecar)), (Ok(have), Ok(want)) if have == want.trim()) {
+        return Ok((true, 0, Vec::new()));
+    }
+    let (ms, warnings) = compile_object(tc, opts, c, obj)?;
+    crate::pkg::write_atomic(&sidecar, format!("{}\n", digest().map_err(io)?).as_bytes()).map_err(|e| NativeError::new("E_IO", e.message))?;
+    Ok((false, ms, warnings))
+}
+
 /// Build the executable of `program` (a package with `main`), linking the
 /// functions listed in `deps` from their objects. The client's own object
 /// is cached in `cache_dir` by the digest of its C text and profile, so an
@@ -1510,25 +1556,15 @@ pub fn build_linked_binary_with_native(program: &Program, opts: &NativeOptions, 
         }
     }
     let (c, report) = crate::c_emit_v2::emit_c11_linked(&lir, &[], &config).map_err(|e| super::lir_errors("C emission", e))?;
-    let digest = crate::sha256::sha256_hex(format!("{}\n{}", profile_key(opts, &tc), c).as_bytes());
-    let client_obj = cache_dir.join(format!("client-{}.o", &digest[..24]));
-    let mut compile_ms = 0;
-    let mut warnings = Vec::new();
-    // A12/F-M1: a cached client object is reused only while its bytes still
-    // have the SHA-256 recorded next to it when it was compiled.
-    let sidecar = cache_dir.join(format!("client-{}.o.sha256", &digest[..24]));
-    let obj_digest = |p: &Path| std::fs::read(p).ok().map(|b| crate::sha256::sha256_hex(&b));
-    let reused = match (obj_digest(&client_obj), std::fs::read_to_string(&sidecar)) {
-        (Some(have), Ok(want)) => have == want.trim(),
-        _ => false,
-    };
-    if !reused {
-        let (ms, w) = compile_object(&tc, opts, &c, &client_obj)?;
-        compile_ms = ms;
-        warnings = w;
-        let have = obj_digest(&client_obj).ok_or_else(|| NativeError::new("E_IO", format!("cannot read {}", client_obj.display())))?;
-        crate::pkg::write_atomic(&sidecar, format!("{}\n", have).as_bytes()).map_err(|e| NativeError::new("E_IO", e.message))?;
+    let device = device_dir.as_deref().map(device_runtime_inputs).transpose()?;
+    let mut profile = profile_key(opts, &tc);
+    if let Some((_, inputs)) = &device {
+        // The client includes rt_device.h too.
+        profile.push_str(inputs);
     }
+    let digest = crate::sha256::sha256_hex(format!("{profile}\n{c}").as_bytes());
+    let client_obj = cache_dir.join(format!("client-{}.o", &digest[..24]));
+    let (reused, mut compile_ms, mut warnings) = cached_object(&tc, opts, &c, &client_obj)?;
     let output = std::path::absolute(&opts.output).map_err(io)?;
     let mut flags: Vec<OsString> = Vec::new();
     if opts.sanitize {
@@ -1542,15 +1578,12 @@ pub fn build_linked_binary_with_native(program: &Program, opts: &NativeOptions, 
         }
     }
     // v1.1: only a `Device` program links the device runtime.
-    if let Some(d) = &device_dir {
-        let src = std::fs::read_to_string(d.join("rt_device.c")).map_err(io)?;
-        let key = crate::sha256::sha256_hex(format!("{}\n{}", profile_key(opts, &tc), src).as_bytes());
+    if let Some((src, _)) = device {
+        let key = crate::sha256::sha256_hex(profile.as_bytes());
         let dev_obj = cache_dir.join(format!("rt_device-{}.o", &key[..24]));
-        if !dev_obj.is_file() {
-            let (ms, w) = compile_object(&tc, opts, &src, &dev_obj)?;
-            compile_ms += ms;
-            warnings.extend(w);
-        }
+        let (_, ms, w) = cached_object(&tc, opts, &src, &dev_obj)?;
+        compile_ms += ms;
+        warnings.extend(w);
         flags.push(dev_obj.into());
     }
     let n_objects = native.objects.len();
@@ -1629,6 +1662,32 @@ pub fn build_linked_binary_with_native(program: &Program, opts: &NativeOptions, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_cache_covers_local_headers_and_included_sources() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("ker-device-inputs-{}", std::process::id()));
+        let dir = root.join("runtime");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(root.join("plugins/common")).unwrap();
+        let files = [
+            "rt_device.c", "rt_device.h", "ker_accel_abi.h", "runtime_v2.h", "rt_tensor.h",
+            "../plugins/common/khlo_parse.c", "../plugins/common/khlo_parse.h",
+            "../plugins/common/khlo_eval.c", "../plugins/common/khlo_eval.h",
+        ];
+        for file in files {
+            fs::write(dir.join(file), file).unwrap();
+        }
+        let digest = || device_runtime_inputs(&dir).unwrap().1;
+        let original = digest();
+        for file in files {
+            fs::write(dir.join(file), "changed").unwrap();
+            assert_ne!(original, digest(), "{file}");
+            fs::write(dir.join(file), file).unwrap();
+        }
+        assert_eq!(original, digest());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn pkg_config_output_accepts_only_search_paths_libraries_and_defines() {

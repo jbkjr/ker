@@ -627,13 +627,21 @@ fn run_snippet(program: &crate::core_ir::Program, sources: &crate::span::SourceM
     Ok(())
 }
 
-/// [`run_doctests_with`] under the name the CLI calls; the loader resolves
+/// Alias of [`run_doctests_with`]. The loader resolves
 /// the examples' `use` of sibling modules and packages.
 pub fn run_doctests_with_loader(m: &DocModule, loader: &ModuleLoader<'_>) -> Vec<DocTestResult> {
     run_doctests_with(m, loader)
 }
 
 pub fn run_doctests_with(m: &DocModule, loader: &ModuleLoader<'_>) -> Vec<DocTestResult> {
+    run_doctests_with_foreign(m, loader, &Default::default())
+}
+
+pub(crate) fn run_doctests_with_foreign(
+    m: &DocModule,
+    loader: &ModuleLoader<'_>,
+    foreign: &crate::ffi::ForeignPolicy,
+) -> Vec<DocTestResult> {
     // A Markdown page's examples are re-read with this module's fence
     // parser, so `.md` files get the same fence rules (`~~~`, longer
     // fences, attributes, unterminated fences) whoever built the module.
@@ -684,12 +692,13 @@ pub fn run_doctests_with(m: &DocModule, loader: &ModuleLoader<'_>) -> Vec<DocTes
             } else {
                 test.source.clone()
             };
-            let mut checked = driver::check_with(
+            let mut checked = driver::check_with_foreign(
                 driver::load(&name, &text, loader),
                 driver::CheckOptions {
                     strict: true,
                     ..Default::default()
                 },
+                foreign,
             );
             // `ker check` also reports `@tco` calls the backend cannot turn
             // into jumps, so a `compile_fail` example relying on that fails

@@ -59,9 +59,10 @@ packages:\n\
                                always run)\n\
 \n\
 tools:\n\
-  doc [--format md|html] [--out DIR] PATH\n\
+  doc [--format md|html] [--out DIR] [--target-dir DIR] PATH\n\
                                render `///` documentation of a file or package\n\
-  doc --test [--json] PATH     run fenced ```ker examples (in doc comments or a .md file)\n\
+  doc --test [--json] [--target-dir DIR] PATH\n\
+                               run fenced ```ker examples (in doc comments or a .md file)\n\
   mutate [--json] [--min-kill PCT] [--timeout SECS] FILE|PACKAGE_DIR\n\
                                mutation testing: mutate operators, literals and branches,\n\
                                rerun the tests, report the kill rate and every survivor\n\
@@ -79,7 +80,7 @@ commands:\n\
                                stdin, files, clock, randomness, network, processes) to a\n\
                                digest-sealed NDJSON trace, or rerun from a trace with no host\n\
                                access; masked effects stay live and are never recorded\n\
-  test [--seed N] [--samples N] [--filter TEXT [--exact]] [--contracts=default|verify-proved] [--json] FILE\n\
+  test [--seed N] [--samples N] [--filter TEXT [--exact]] [--contracts=default|verify-proved] [--release] [--json] FILE\n\
                                run every `test`, unit and property (seeded, shrinking, replayable);\n\
                                refuses programs with unfilled `?hole`s;\n\
                                --exact matches the whole name instead of a substring\n\
@@ -254,7 +255,7 @@ fn run_with(args: &[String], passthrough: Option<Vec<std::ffi::OsString>>, out: 
         "ir" | "repl" | "lsp" | "kerd" => (&[], &[]),
         "new" => (&["--lib"], &[]),
         "init" => (&["--lib"], &["--name"]),
-        "doc" => (&["--test", "--json"], &["--out", "--format"]),
+        "doc" => (&["--test", "--json"], &["--out", "--format", "--target-dir"]),
         "run" => (&["--eval", "--native", "--native-only", "--allow-eval-fallback", "--no-reuse", "--stats", "--asan"], &["--opt", "--contracts", "--target-dir", "--record", "--replay", "--trace-mask"]),
         "build" => (&["--no-reuse", "--asan", "--keep-c", "--stats", "--native-only", "--release", "--shared", "--json", "--emit-stablehlo"], &["--out", "--opt", "--contracts", "--emit-header", "--emit-python", "--target-dir"]),
         "test" => (&["--json", "--exact", "--no-cache", "--release"], &["--seed", "--samples", "--filter", "--contracts", "--target-dir"]),
@@ -516,7 +517,7 @@ fn run_with(args: &[String], passthrough: Option<Vec<std::ffi::OsString>>, out: 
         ),
         "test" if json => with_checked_opts(
             opts.file(0),
-            CheckOptions { release: false, strict: false, contracts_verify_proved: verify_proved, shared_exports: false },
+            CheckOptions { release: opts.has("--release"), strict: false, contracts_verify_proved: verify_proved, shared_exports: false },
             err,
             |c, err| {
                 // Review C5: `--json` callers always get a versioned document on stdout.
@@ -791,19 +792,28 @@ fn sorted_user_defs(c: &Checked) -> Vec<&crate::resolve::DefInfo> {
     defs
 }
 
-fn collect_ker_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+/// Directory tools skip package metadata and generated roots. Nested modules
+/// named `trust` or `target` are ordinary source code.
+pub(crate) fn skip_source_entry(root: &Path, dir: &Path, name: &str, is_dir: bool) -> bool {
+    let package = || dir.join(crate::pkg::manifest::MANIFEST_FILE).is_file();
+    if is_dir {
+        name.starts_with('.') || (matches!(name, "target" | "ker-target") && (dir == root || package()))
+    } else {
+        name == crate::pkg::caps::TRUST_FILE && package()
+    }
+}
+
+fn collect_ker_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?.filter_map(|e| e.ok().map(|e| e.path())).collect();
     entries.sort();
     for p in entries {
         let meta = std::fs::symlink_metadata(&p)?;
-        if meta.file_type().is_symlink() {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if meta.file_type().is_symlink() || skip_source_entry(root, dir, name, meta.is_dir()) {
             continue;
         }
         if meta.is_dir() {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name != "target" && !name.starts_with('.') {
-                collect_ker_files(&p, out)?;
-            }
+            collect_ker_files(root, &p, out)?;
         } else if p.extension().and_then(|e| e.to_str()) == Some("ker") {
             out.push(p);
         }
@@ -862,7 +872,7 @@ fn cmd_fmt(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             return 2;
         }
         let mut files = Vec::new();
-        if let Err(e) = collect_ker_files(Path::new(path), &mut files) {
+        if let Err(e) = collect_ker_files(Path::new(path), Path::new(path), &mut files) {
             let _ = writeln!(err, "error: cannot read directory {}: {}", path, e);
             return 2;
         }
@@ -1399,8 +1409,7 @@ fn collect_holes(c: &Checked, p: &Program) -> Vec<(String, u32, Span)> {
 
 /// The functions a `--shared` library exports: the entry module's `pub`
 /// non-generic functions (never private helpers or the prelude). An export
-/// runs without handlers around it, so one whose effect row is not empty is
-/// refused: `--shared` exports pure functions in v0.2b.
+/// may diverge and use runtime host effects except `Args` and `Env`.
 fn shared_exports(c: &Checked, p: &Program) -> Result<Program, Vec<String>> {
     use crate::resolve::DefKind;
     use crate::types::Ty;
@@ -1443,7 +1452,7 @@ fn shared_exports(c: &Checked, p: &Program) -> Result<Program, Vec<String>> {
             }
             if !labels.is_empty() {
                 errors.push(format!(
-                    "`pub fn {}` performs {{{}}}, which nothing handles at a --shared export boundary: v0.2b exports may use only host effects (make it private, or handle these effects inside a `pub fn` wrapper)",
+                    "`pub fn {}` performs {{{}}}, which nothing handles at a --shared export boundary (make it private, or handle these effects inside a `pub fn` wrapper)",
                     d.name,
                     labels.join(", ")
                 ));
