@@ -26,6 +26,9 @@ pub fn signature(c: &Checked, d: DefId) -> String {
 pub fn signature_params(c: &Checked, d: DefId) -> (String, Vec<(usize, usize)>) {
     let r = &c.resolved;
     let di = r.def(d);
+    if di.kind == DefKind::Impl {
+        return (di.name.clone(), Vec::new());
+    }
     let Some(sc) = c.typed.schemes.get(&d) else {
         let s = match c.typed.def_types.get(&d) {
             Some(t) => format!("{} {}: {}", di.kind.as_str(), di.name, TyPrinter::new(r, &c.typed.subst).ty(t)),
