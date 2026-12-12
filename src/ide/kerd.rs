@@ -1948,17 +1948,34 @@ impl Classes {
 /// expressions inside, lexed in place.
 fn classify_tokens(text: &str, toks: &[crate::lexer::Token], classes: &Classes, out: &mut Vec<(usize, usize, u32, u32)>, depth: usize) {
     use crate::lexer::{InterpTok, Tok};
+    let mut attribute_name = None;
+    let mut after_attribute = 0;
     for (i, t) in toks.iter().enumerate() {
         let prev = i.checked_sub(1).map(|p| &toks[p].tok);
         let next = toks.get(i + 1).map(|n| &n.tok);
-        let after_at = matches!(prev, Some(Tok::At)) && toks[i - 1].span.end == t.span.start;
         let (s, e) = (t.span.start, t.span.end);
         let class: Option<(Sem, u32)> = match &t.tok {
             Tok::Kw(_) | Tok::Bool(_) => Some((Sem::Keyword, 0)),
             Tok::Int(_) | Tok::BigInt(_) | Tok::Float(_) => Some((Sem::Number, 0)),
             Tok::Str(_) => Some((Sem::Str, 0)),
             Tok::Hole(_) => Some((Sem::Variable, 0)),
-            Tok::At => Some((Sem::Decorator, 0)),
+            // Keep compact multiplication (`a@b`) from coloring both
+            // the operator and the right operand as an annotation.
+            Tok::At if matches!(next, Some(Tok::Lower(_)))
+                && !classes.uses.contains_key(&toks[i + 1].span.end)
+                && (i == after_attribute || !prev.is_some_and(Tok::ends_value) || text[toks[i - 1].span.end..s].contains('\n')) =>
+            {
+                attribute_name = Some(i + 1);
+                after_attribute = i + 2;
+                // Attribute arguments are literals, with no nested calls.
+                if matches!(toks.get(i + 2).map(|t| &t.tok), Some(Tok::LParen)) {
+                    if let Some(end) = toks[i + 3..].iter().take_while(|t| t.tok != Tok::At).position(|t| t.tok == Tok::RParen) {
+                        after_attribute = i + 4 + end;
+                    }
+                }
+                Some((Sem::Decorator, 0))
+            }
+            Tok::At => Some((Sem::Operator, 0)),
             Tok::Interp(parts) => {
                 let mut cursor = s;
                 for p in parts {
@@ -1980,7 +1997,7 @@ fn classify_tokens(text: &str, toks: &[crate::lexer::Token], classes: &Classes, 
             }
             Tok::Lower(w) | Tok::Upper(w) => {
                 let upper = matches!(t.tok, Tok::Upper(_));
-                Some(if after_at {
+                Some(if attribute_name == Some(i) {
                     (Sem::Decorator, 0)
                 } else if let Some((ty, m)) = classes.decls.get(&(s, e)) {
                     (sem_from(*ty), *m)

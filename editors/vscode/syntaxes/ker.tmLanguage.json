@@ -38,8 +38,16 @@
     "attributes": {
       "patterns": [
         {
-          "comment": "`@attr` and `@attr(...)`: the `@` must touch the name.",
-          "match": "(@)([A-Za-z_][A-Za-z0-9_]*)",
+          "comment": "Attributes start declarations, variants or fields. After a value, a@b and a @b are multiplication.",
+          "match": "(?:^|(?<=[{;,=|}]))[ \\t]*(@)([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "punctuation.definition.attribute.ker" },
+            "2": { "name": "entity.name.function.decorator.ker" }
+          }
+        },
+        {
+          "comment": "Stacked annotations before a declaration.",
+          "match": "(@)([A-Za-z_][A-Za-z0-9_]*)(?=(?:\\([^()]*\\))?[ \\t]+(?:pub|total|fn|impl)\\b)",
           "captures": {
             "1": { "name": "punctuation.definition.attribute.ker" },
             "2": { "name": "entity.name.function.decorator.ker" }
@@ -220,7 +228,7 @@
         { "name": "keyword.operator.range.ker", "match": "\\.\\." },
         { "name": "punctuation.separator.namespace.ker", "match": "::" },
         { "name": "keyword.operator.effect.ker", "match": "!" },
-        { "name": "keyword.operator.arithmetic.ker", "match": "[+\\-*/%]" },
+        { "name": "keyword.operator.arithmetic.ker", "match": "[+\\-*/%@]" },
         { "name": "keyword.operator.comparison.ker", "match": "[<>]" },
         { "name": "keyword.operator.assignment.ker", "match": "=" },
         { "name": "punctuation.separator.ker", "match": "[,;:|.]" }

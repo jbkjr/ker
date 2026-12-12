@@ -215,6 +215,31 @@ fn framed_lifecycle_reports_v12_capabilities() {
 const SAMPLE: &str = "/// Adds two numbers.\nfn add(x: Int, y: Int) -> Int { x + y }\n\nfn main() ! {Console} {\n  let s = add(1, 2)\n  var t = \"🚀\"\n  println(\"{t} 🚀 {show(s)}\")\n  let o = Some(s)\n  // done 🚀\n}\n";
 
 #[test]
+fn semantic_tokens_distinguish_matrix_products_from_annotations() {
+    let uri = "file:///v12/matmul.ker";
+    let text = "alias M = Tensor[Float, (Fin[1], Fin[1])]
+@kernel total fn mm(a: M, b: M) -> M = a@b
+fn product(a: M, b: M) -> M = a @ b
+fn tight(a: M, b: M) -> M = a @b
+fn multi(a: M, b: M) -> M = (a
+    @b)
+type Event = @tag(1) Idle {}
+";
+    let mut srv = server(None);
+    let msgs = srv.handle(open(uri, 1, text));
+    assert_eq!(published(&msgs, uri), Some(vec![]), "{msgs:?}");
+    let reply = request(&mut srv, 5, "textDocument/semanticTokens/full", Json::obj().with("textDocument", td(uri)));
+    let toks = decode_tokens(arr(reply.get("data").unwrap()));
+    let types = |word: &str| toks.iter().filter_map(|&(l, start, len, ty, _)| {
+        (utf16_slice(text, l, start, len) == word).then_some(SEMANTIC_TOKEN_TYPES[ty])
+    }).collect::<Vec<_>>();
+    assert_eq!(types("@"), ["decorator", "operator", "operator", "operator", "operator", "decorator"]);
+    assert_eq!(types("kernel"), ["decorator"]);
+    assert_eq!(types("tag"), ["decorator"]);
+    assert_eq!(types("b"), ["parameter"; 8]);
+}
+
+#[test]
 fn semantic_tokens_are_utf16_exact_and_classified() {
     let uri = "file:///v12/tokens.ker";
     let mut srv = server(None);

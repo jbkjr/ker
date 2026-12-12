@@ -145,3 +145,19 @@ test("every lexer keyword is a token or a contextual keyword", () => {
   const listed = /const CONTEXTUAL_KEYWORDS = \[([^\]]*)\]/.exec(src)[1].match(/"[a-z_]+"/g).map((s) => s.slice(1, -1));
   assert.deepEqual([...listed].sort(), [...ctx, "itest"].sort());
 });
+
+test("TextMate and Zed reserve decorator highlighting for annotations", () => {
+  const { repository } = JSON.parse(fs.readFileSync(path.join(repo, "editors/vscode/syntaxes/ker.tmLanguage.json"), "utf8"));
+  const attributes = repository.attributes.patterns.map((p) => new RegExp(p.match));
+  const arithmetic = repository.operators.patterns.find((p) => p.name === "keyword.operator.arithmetic.ker");
+  assert.ok(new RegExp(arithmetic.match).test("@"));
+  for (const s of ["a @ b", "a@b", "a @b", "a@ b", "a@b @ c", "(a)@kernel", "xs[0]@b"]) {
+    assert.ok(!attributes.some((r) => r.test(s)), s);
+  }
+  for (const s of ["@kernel total fn mm", "  @tco fn f", "type Event = @tag(1) Idle", "struct X { @codec n: Int }"]) {
+    assert.ok(attributes.some((r) => r.exec(s)?.[1] === "@"), s);
+  }
+  const highlights = fs.readFileSync(path.join(queries, "highlights.scm"), "utf8");
+  assert.match(highlights, /\(attribute\) @attribute/);
+  assert.match(highlights, /\(matrix_operator\)[^\]]*\] @operator/);
+});

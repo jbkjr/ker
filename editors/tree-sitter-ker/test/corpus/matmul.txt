@@ -1,0 +1,47 @@
+==========================
+Infix @ and annotations
+==========================
+
+@kernel total fn mm(a, b) = a @ b
+@fbip(1) @tco fn f(a, b) = a@b @c
+type Event = @tag(1) Idle {}
+
+---
+
+(source_file
+  (attribute)
+  (identifier)
+  (function_head (identifier))
+  (parenthesized (identifier) (identifier))
+  (identifier)
+  (matrix_operator)
+  (identifier)
+  (attribute)
+  (parenthesized (integer))
+  (attribute)
+  (function_head (identifier))
+  (parenthesized (identifier) (identifier))
+  (identifier)
+  (matrix_operator)
+  (identifier)
+  (matrix_operator)
+  (identifier)
+  (type_head (type_identifier))
+  (attribute)
+  (parenthesized (integer))
+  (type_identifier)
+  (block))
+
+==========================
+Line break inside a product
+==========================
+
+(a
+ @b)
+
+---
+
+(source_file
+  (parenthesized
+    (identifier)
+    (identifier)))

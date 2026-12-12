@@ -36,7 +36,7 @@ const CONTEXTUAL_KEYWORDS = [
 
 const OPERATORS = [
   "->", "=>", "<-", "|>", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "++", "..", "::",
-  "+", "-", "*", "/", "%", "<", ">", "=", "!", "|", ".", ",", ";", ":", "?",
+  "+", "-", "*", "/", "%", "<", ">", "=", "!", "|", ".", ",", ";", ":", "@",
 ];
 
 module.exports = grammar({
@@ -53,21 +53,26 @@ module.exports = grammar({
 
     _tt: ($) =>
       choice(
+        // Keep annotation arguments with the attribute so a following
+        // `@tco` in `@fbip(1) @tco` can start another annotation.
+        prec.right(seq($.attribute, optional($.parenthesized))),
+        $._plain,
+      ),
+
+    // Parentheses, brackets and interpolations allow a product to
+    // continue on the next line. Only a nested block can start an item.
+    _plain: ($) =>
+      choice(
         $.function_head,
         $.type_head,
         $.test_head,
-        $.attribute,
-        $.block,
-        $.parenthesized,
-        $.bracketed,
-        $.string,
-        $.raw_string,
-        $.float,
-        $.integer,
-        $.boolean,
-        $.hole,
-        $.type_identifier,
-        $.identifier,
+        // After an operand, prefer even a tightly written infix `@` over
+        // `@name`. A newline ends this preference before the next item.
+        seq(
+          choice($.identifier, $.type_identifier, $.parenthesized, $.bracketed, $.block, $.string, $.raw_string,
+            $.float, $.integer, $.boolean, $.hole, "?"),
+          optional(choice($.matrix_operator, token(prec(1, /\n/)))),
+        ),
         ...KEYWORDS,
         ...OPERATORS,
       ),
@@ -80,18 +85,19 @@ module.exports = grammar({
     test_head: ($) => prec.right(1, seq("test", optional(field("name", $.string)))),
 
     // `@name`: the `@` touches the name.
-    attribute: ($) => seq("@", field("name", alias(token.immediate(/[A-Za-z_][A-Za-z0-9_]*/), $.identifier))),
+    attribute: (_) => token(/@[A-Za-z_][A-Za-z0-9_]*/),
+    matrix_operator: (_) => token(prec(1, "@")),
 
     block: ($) => seq("{", repeat($._tt), "}"),
-    parenthesized: ($) => seq("(", repeat($._tt), ")"),
-    bracketed: ($) => seq("[", repeat($._tt), "]"),
+    parenthesized: ($) => seq("(", repeat($._plain), ")"),
+    bracketed: ($) => seq("[", repeat($._plain), "]"),
 
     // `"..."` ends at the end of its line; `{expr}` interpolates and `{{` /
     // `}}` are literal braces.
     string: ($) => seq('"', repeat(choice($.string_content, $.escape_sequence, $.interpolation)), token.immediate('"')),
     string_content: (_) => token.immediate(prec(1, /[^"\\{}\n]+/)),
     escape_sequence: (_) => token.immediate(choice(/\\./, "{{", "}}")),
-    interpolation: ($) => seq("{", repeat($._tt), "}"),
+    interpolation: ($) => seq("{", repeat($._plain), "}"),
 
     // `r"..."`, `r#"..."#`, `r##"..."##`: no escapes, no interpolation,
     // may span lines, and end at the first `"`, `"#` or `"##`. (More `#`s

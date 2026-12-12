@@ -89,7 +89,7 @@
 (type_identifier) @type
 
 ; Attributes, holes.
-(attribute "@" @attribute name: (identifier) @attribute)
+(attribute) @attribute
 (hole) @variable.special
 
 ; Literals.
@@ -113,5 +113,5 @@
 ["," ";" ":" "." "::"] @punctuation.delimiter
 [
   "->" "=>" "<-" "|>" "==" "!=" "<=" ">=" "+=" "-=" "*=" "/=" "++" ".."
-  "+" "-" "*" "/" "%" "<" ">" "=" "!" "|" "?"
+  (matrix_operator) "@" "+" "-" "*" "/" "%" "<" ">" "=" "!" "|" "?"
 ] @operator
