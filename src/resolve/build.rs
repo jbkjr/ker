@@ -96,12 +96,15 @@ fn collect_items(r: &mut Resolved, own: &mut [ModScope], diags: &mut Vec<Diagnos
         let is_std = r.modules[m].is_std();
         let source = r.modules[m].source;
         let qual_prefix = if is_std || r.modules[m].path.is_empty() { String::new() } else { format!("{}::", r.modules[m].path.join("::")) };
-        let items = r.modules[m].ast.items.clone();
+        // Collection reads the current item directly and writes the tables.
+        // Park the item list here to avoid cloning every function body.
+        let items = std::mem::take(&mut r.modules[m].ast.items);
         for (idx, item) in items.iter().enumerate() {
             let cx = ItemCx { m, idx, source, is_std, qual_prefix: &qual_prefix };
             item_feature_gate(&item.kind, source, diags);
             collect_item(r, &mut own[m], &cx, item, diags);
         }
+        r.modules[m].ast.items = items;
     }
 }
 

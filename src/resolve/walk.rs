@@ -286,8 +286,8 @@ impl Walker<'_> {
     }
 
     fn walk_def(&mut self) {
-        let di = self.r.def(self.def).clone();
-        let item = self.r.item(self.def).clone();
+        let di = self.r.def(self.def);
+        let item = self.r.item(self.def);
         match (&item.kind, di.kind) {
             (ItemKind::Fn(f), DefKind::Fn) => self.walk_fn(f, false),
             (ItemKind::Impl(i), DefKind::ImplMethod) => {
