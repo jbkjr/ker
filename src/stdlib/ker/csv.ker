@@ -40,11 +40,8 @@ pub fn new_parser(delim: String) -> Parser {
   Parser { delim, state: 0, field: [], record: [], started: false, pending_cr: false, line: 1, records: 0, err: delimiter_error(delim) }
 }
 
-fn take_field(p: Parser) -> Parser {
-  var q = p
-  q.record = push(q.record, if len(q.field) == 1 { q.field[0] } else { str::join(q.field, "") })
-  q.field = []
-  q
+fn join_field(parts: Array[String]) -> String {
+  if len(parts) == 1 { parts[0] } else { str::join(parts, "") }
 }
 
 fn fail(p: Parser, msg: String) -> Parser {
@@ -90,25 +87,20 @@ fn delim_at(bs: Array[Int], i: Int, db: Array[Int]) -> Bool {
 
 /// Feed one chunk and return the parser and the records it completed.
 pub fn feed(p: Parser, chunk: String) -> (Parser, Array[Array[String]]) {
-  let (q, done) = feed_parts(p, chunk)
-  // Parser.field is public and holds one string per Unicode scalar. Only
-  // expand new runs of the unfinished field, preserving any caller prefix.
-  if len(q.field) == 0 { return (q, done) }
-  let continued = p.records == q.records and len(p.record) == len(q.record)
-  var field = if continued { p.field } else { [] }
-  var i = len(field)
-  while i < len(q.field) {
-    for c in str::chars(q.field[i]) { field = push(field, c) }
-    i += 1
-  }
-  (Parser { ..q, field }, done)
+  feed_parts(p, chunk, true)
 }
 
-fn feed_parts(p: Parser, chunk: String) -> (Parser, Array[Array[String]]) {
-  var q = p
+fn feed_parts(p: Parser, chunk: String, expose_field: Bool) -> (Parser, Array[Array[String]]) {
+  var q = Parser { ..p, err: parser_error(p) }
   var done = []
-  q.err = parser_error(p)
   if has_error(q) { return (q, done) }
+  // Separate the incoming field from this chunk's runs. Only the unfinished
+  // field returned by public feed needs one string per Unicode scalar.
+  var field = q.field
+  var record = q.record
+  q.field = []
+  q.record = []
+  var runs: Array[String] = []
   let raw = bytes::from_string(chunk)
   let bs = bytes::to_array(raw)
   let db = bytes::to_array(bytes::from_string(q.delim))
@@ -131,9 +123,9 @@ fn feed_parts(p: Parser, chunk: String) -> (Parser, Array[Array[String]]) {
         if bs[i] == 10 { q.line += 1 }
         i += 1
       }
-      q.field = push(q.field, text(raw, start, i))
+      runs = push(runs, text(raw, start, i))
     } else if q.state == st_after_quote() and b == 34 {
-      q.field = push(q.field, "\"")
+      runs = push(runs, "\"")
       q.state = st_quoted()
       i += 1
     } else if q.state == st_after_quote() and not newline and not delim_at(bs, i, db) {
@@ -141,21 +133,23 @@ fn feed_parts(p: Parser, chunk: String) -> (Parser, Array[Array[String]]) {
       q = fail(q, "unexpected `{c}` after a closing quote")
     } else if q.state == st_unquoted() and b == 34 {
       q = fail(q, "a quote inside an unquoted field (quote the whole field and double the quote)")
-    } else if delim_at(bs, i, db) {
-      q = take_field(q)
+    } else if newline or delim_at(bs, i, db) {
+      let parts = if len(field) == 0 { runs } else { field ++ runs }
+      record = push(record, join_field(parts))
+      field = []
+      runs = []
       q.state = st_field_start()
-      q.started = true
-      i += len(db)
-    } else if newline {
-      q = take_field(q)
-      done = push(done, q.record)
-      q.record = []
-      q.records += 1
-      q.line += 1
-      q.state = st_field_start()
-      q.started = false
-      q.pending_cr = b == 13
-      i += 1
+      q.started = not newline
+      if newline {
+        done = push(done, record)
+        record = []
+        q.records += 1
+        q.line += 1
+        q.pending_cr = b == 13
+        i += 1
+      } else {
+        i += len(db)
+      }
     } else if q.state == st_field_start() and b == 34 {
       q.state = st_quoted()
       q.started = true
@@ -163,15 +157,23 @@ fn feed_parts(p: Parser, chunk: String) -> (Parser, Array[Array[String]]) {
     } else {
       // A run of unquoted text up to a quote, line break or delimiter.
       let start = i
+      i += 1
       while i < n and bs[i] != 34 and bs[i] != 10 and bs[i] != 13 and not (bs[i] == db[0] and delim_at(bs, i, db)) {
         i += 1
       }
-      q.field = push(q.field, text(raw, start, i))
+      runs = push(runs, text(raw, start, i))
       q.state = st_unquoted()
       q.started = true
     }
   }
-  (q, done)
+  for run in runs {
+    if expose_field {
+      for c in str::chars(run) { field = push(field, c) }
+    } else {
+      field = push(field, run)
+    }
+  }
+  (Parser { ..q, field, record }, done)
 }
 
 /// End of input: the last record (if unterminated), or the error.
@@ -182,8 +184,7 @@ pub fn finish(p: Parser) -> Result[Array[Array[String]], CsvError] {
       if p.state == st_quoted() {
         Err(CsvError { line: p.line, record: p.records + 1, message: "quoted field is not closed before end of input" })
       } else if p.started {
-        let q = take_field(p)
-        Ok([q.record])
+        Ok([push(p.record, join_field(p.field))])
       } else {
         Ok([])
       }
@@ -201,7 +202,7 @@ fn append_all(xs: Array[Array[String]], ys: Array[Array[String]]) -> Array[Array
 
 /// Parse a whole document with delimiter `delim`.
 pub fn parse_with(text: String, delim: String) -> Result[Array[Array[String]], CsvError] {
-  let (p, recs) = feed_parts(new_parser(delim), text)
+  let (p, recs) = feed_parts(new_parser(delim), text, false)
   match finish(p) {
     Ok(last) => Ok(append_all(recs, last)),
     Err(e) => Err(e),
@@ -216,7 +217,7 @@ pub fn fold_records(chunks: Array[String], delim: String, init: b, f: (b, Array[
   var p = new_parser(delim)
   var acc = init
   for chunk in chunks {
-    let (q, recs) = feed_parts(p, chunk)
+    let (q, recs) = feed_parts(p, chunk, false)
     p = q
     for r in recs {
       acc = f(acc, r)
@@ -407,6 +408,9 @@ test "csv exposes the unfinished field as individual characters" {
   let (q, _) = feed(p, "b\"α")
   assert q.field == ["é", "λ", "🙂", "b"]
   assert has_error(q)
+  let (r, rows) = feed(p, "c\"\nz")
+  assert rows == [["a", "éλ🙂c"]] and r.field == ["z"]
+  assert p.field == ["é", "λ", "🙂"]
 }
 
 test "csv Unicode scalar delimiter across chunks" {
