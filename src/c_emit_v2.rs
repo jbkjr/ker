@@ -1470,6 +1470,7 @@ struct Emitter<'a> {
     exports: Vec<(Sym, String)>,
     label_keys: BTreeMap<Label, u64>,
     scoped_labels: BTreeSet<Label>,
+    uses_net: bool,
     cyclic_sigs: BTreeSet<Sig>,
     sig_order: Vec<Sig>,
     pod_order: Vec<Layout>,
@@ -1567,6 +1568,10 @@ impl<'a> Emitter<'a> {
                 next_label_key += 1;
             }
         }
+        let is_net = |op: &RtOp| matches!(op,
+            RtOp::NetListen | RtOp::NetConnect | RtOp::NetAccept | RtOp::NetRead | RtOp::NetWrite
+            | RtOp::NetPort | RtOp::NetClose | RtOp::NetDial | RtOp::NetReadBytes | RtOp::NetWriteBytes);
+        let mut uses_net = lir.host_effects.values().flatten().flatten().any(is_net);
         let mut immortal_singletons = BTreeSet::new();
         let mut tape_posts = BTreeSet::new();
         let mut closure_envs: BTreeMap<Sig, BTreeMap<Layout, Sym>> = BTreeMap::new();
@@ -1574,6 +1579,7 @@ impl<'a> Emitter<'a> {
             for block in &fun.blocks {
                 for (_, op, _) in &block.insts {
                     match op {
+                        Op::RtCall(rt, _) if is_net(rt) => uses_net = true,
                         Op::Mask(_, lbl) | Op::MaskBehind(_, lbl, _) | Op::DupEvidence(_, lbl) => {
                             if matches!(lbl.instance, Instance::Skolem(_)) {
                                 scoped_labels.insert(lbl.clone());
@@ -1668,6 +1674,7 @@ impl<'a> Emitter<'a> {
             exports,
             label_keys,
             scoped_labels,
+            uses_net,
             cyclic_sigs,
             sig_order,
             pod_order,
@@ -2293,6 +2300,9 @@ KT_MAYBE_UNUSED static const char *kt_c6_trap_message(const char *kt_msg) {
     return kt_msg;
 }
 
+"#);
+        if self.uses_net {
+            self.out.push_str(r#"
 /* ---- v0.6 host `Net`: blocking TCP over process-wide handles, matching
  * NetTable / net_addr in src/host.rs (the same handles, error kinds, paths
  * and messages). Each fallible operation returns a KT_IO_* status and sets
@@ -2816,6 +2826,9 @@ KT_MAYBE_UNUSED static int64_t kt_c6_net_port(int64_t kt_l) {
     if (kt_sa.ss_family == AF_INET6) return (int64_t)ntohs(((struct sockaddr_in6 *)(void *)&kt_sa)->sin6_port);
     return -1;
 }
+"#);
+        }
+        self.out.push_str(r#"
 KT_MAYBE_UNUSED static KtValue kt_c6_pm_tramp(KtCtx *kt_ctx, KtValue kt_e, KtHeader *kt_clo, void *kt_aux);
 KT_MAYBE_UNUSED static KtValue kt_c6_iso_tramp(KtCtx *kt_ctx, KtValue kt_in, void *kt_aux);
 
@@ -6046,7 +6059,16 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                     let key = self.label_keys[label];
                     format!("UINT64_C({key})")
                 };
-                if perform_ic(fun, self.cur_block, self.frame_active) {
+                // Only an executable has a closed set of prompts. Without
+                // an installer for this effect, the usual host fallback is
+                // unconditional. Keep its ownership and error paths shared.
+                if matches!(self.mode, EmitMode::Exe { .. })
+                    && !self.scoped_labels.contains(label)
+                    && self.lir.host_effects.contains_key(label)
+                    && self.lir.handlers.iter().all(|h| h.label.effect != label.effect)
+                {
+                    self.out.push_str("    {\n        KtPrompt *kt_pp = NULL;\n");
+                } else if perform_ic(fun, self.cur_block, self.frame_active) {
                     // v0.3: the prompt a perform finds depends only on its
                     // evidence (an entry parameter: fixed for this
                     // activation) and the prompt stack, identified by its
@@ -7186,6 +7208,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         };
         let device = self.lir.device.used || !self.lir.device.kernels.is_empty();
         let device_init = if device { "    kt_device_register_pins(kt_ctx, kt_c11_device_pins, KT_C11_NPINS);\n" } else { "" };
+        let net_close = if self.uses_net { "    kt_c6_net_close_owned(kt_ctx);\n" } else { "" };
         let stats_print = match (stats, device) {
             (false, _) => "",
             (true, false) => "    {\n        KtStats kt_s = kt_stats(kt_ctx);\n        printf(\"STATS label=exit allocs=%\" PRIu64 \" adt_allocs=%\" PRIu64 \" reuses=%\" PRIu64 \" adt_reuses=%\" PRIu64 \" frees=%\" PRIu64 \" live_bytes=%\" PRIu64 \" continuation_allocs=%\" PRIu64 \" shared_cells=%\" PRIu64 \" snapshot_bytes=%\" PRIu64 \"\\n\",\n               kt_s.allocations, kt_s.adt_allocs, kt_s.reuses, kt_s.adt_reuses, kt_s.frees, kt_s.live_bytes, kt_s.cont_allocs, kt_s.shared_cells, kt_s.snapshot_bytes);\n        fflush(stdout);\n    }\n",
@@ -7204,9 +7227,7 @@ static void kt_main_thunk(KtCtx *kt_ctx, void *kt_raw_arg) {{
     kt_finalizer_finish(kt_ctx);
     if (kt_ctx->status == K_OK) {{
 {drop_res}    }}
-    /* sockets `main` left open close here, releasing their resources */
-    kt_c6_net_close_owned(kt_ctx);
-}}
+{net_close}}}
 
 static void kt_cli_report_trap(uint32_t kt_code, const char *kt_msg) {{
     static const char *const kt_known[] = {{

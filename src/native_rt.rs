@@ -333,7 +333,7 @@ fn build_into(dir: &Path, opts: &RtBuildOpts) -> Result<(), String> {
         units.push((cn, c));
     }
     let mut objs = Vec::new();
-    for (name, text) in units {
+    let compile = |(name, text): (&str, &str)| -> Result<PathBuf, String> {
         let src = dir.join(name);
         fs::write(&src, text).map_err(|e| io(&format!("writing {name}"), e))?;
         let obj = dir.join(name.replace(".c", ".o"));
@@ -356,7 +356,24 @@ fn build_into(dir: &Path, opts: &RtBuildOpts) -> Result<(), String> {
                 String::from_utf8_lossy(&cc.stderr)
             ));
         }
-        objs.push(obj);
+        Ok(obj)
+    };
+    // Units share only the headers written above. Bound the fan-out and
+    // keep the archive and first reported error in source order. The
+    // scope joins every compiler before the staging directory can go away.
+    let jobs = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    for batch in units.chunks(jobs) {
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for &unit in batch {
+                workers.push(std::thread::Builder::new().spawn_scoped(scope, move || compile(unit))
+                    .map_err(|e| io("starting runtime compiler", e))?);
+            }
+            for worker in workers {
+                objs.push(worker.join().map_err(|_| "runtime compiler thread panicked")??);
+            }
+            Ok::<_, String>(())
+        })?;
     }
 
     let ar_prog = std::env::var("AR")
