@@ -7669,7 +7669,10 @@ impl Emitter<'_> {
             )]);
         }
         for (i, site) in ff.sites.iter().enumerate() {
-            let _ = writeln!(self.out, "typedef struct {{\n    uint64_t kt_pad;");
+            if !site.has_payload() {
+                continue;
+            }
+            self.out.push_str("typedef struct {\n");
             for &v in &site.saved {
                 let cty = self.c_type(fun.vals[v.index()].rep);
                 let _ = writeln!(self.out, "    {cty} v{};", v.0);
@@ -7868,6 +7871,11 @@ impl Emitter<'_> {
                 format!("(uint32_t)({})", flag_names.join(" | "))
             };
             let pl_ty = format!("KtFr_{fn_idx}_{i}");
+            let (drop_fn, bytes) = if site.has_payload() {
+                (format!("kt_dropfr_{fn_idx}"), format!("(uint32_t)sizeof({pl_ty})"))
+            } else {
+                ("NULL".to_string(), "0U".to_string())
+            };
             // ---- suspension
             let _ = writeln!(self.out, "kt_ys_{i}: ;");
             for claim_path in [true, false] {
@@ -7888,10 +7896,11 @@ impl Emitter<'_> {
                 }
                 let _ = writeln!(
                     self.out,
-                    "        KtContFrame *kt_yf = kt_cont_frame_new(kt_ctx, kt_resume_{fn_idx}, {unw}, kt_dropfr_{fn_idx}, UINT32_C({pc}), {flags}, (uint32_t)sizeof({pl_ty}));\n\
-                     \x20       {pl_ty} *kt_pl = ({pl_ty} *)kt_cont_frame_payload(kt_yf);\n\
-                     \x20       (void)kt_pl;"
+                    "        KtContFrame *kt_yf = kt_cont_frame_new(kt_ctx, kt_resume_{fn_idx}, {unw}, {drop_fn}, UINT32_C({pc}), {flags}, {bytes});"
                 );
+                if site.has_payload() {
+                    let _ = writeln!(self.out, "        {pl_ty} *kt_pl = ({pl_ty} *)kt_cont_frame_payload(kt_yf);");
+                }
                 for &v in &site.saved {
                     let _ = writeln!(self.out, "        kt_pl->v{0} = kt_v_{0};", v.0);
                     let keep = claim.is_some_and(|(_, _, live)| live.contains(&v));
@@ -7951,12 +7960,10 @@ impl Emitter<'_> {
                     continue;
                 }
                 let pc = 2 * i + usize::from(claim_path);
-                let _ = writeln!(
-                    self.out,
-                    "kt_rs_{pc}: {{\n\
-                     \x20   {pl_ty} *kt_pl = ({pl_ty} *)kt_cont_frame_payload(kt_rf);\n\
-                     \x20   (void)kt_pl;"
-                );
+                let _ = writeln!(self.out, "kt_rs_{pc}: {{");
+                if site.has_payload() {
+                    let _ = writeln!(self.out, "    {pl_ty} *kt_pl = ({pl_ty} *)kt_cont_frame_payload(kt_rf);");
+                }
                 for &p in own_prompts {
                     if self.prompt_caps_handler(fun, p).is_some() {
                         let _ = writeln!(self.out, "    kt_v_{0} = &kt_p_{0}.p;", p.0);
@@ -8199,6 +8206,9 @@ impl Emitter<'_> {
              \x20   switch (kt_f->pc >> 1) {{"
         );
         for (i, site) in ff.sites.iter().enumerate() {
+            if !site.has_payload() {
+                continue;
+            }
             let _ = writeln!(
                 self.out,
                 "    case {i}U: {{\n        KtFr_{fn_idx}_{i} *kt_pl = (KtFr_{fn_idx}_{i} *)kt_cont_frame_payload(kt_f);\n        (void)kt_pl;"
@@ -8285,6 +8295,14 @@ struct FrameSite {
     /// cancelled chain holding this frame must be resumed in cancel mode,
     /// never just dropped (`KT_FRAME_FLAG_OWNS_CONT`).
     owns_cont: bool,
+}
+
+impl FrameSite {
+    // Evidence is replayed and tokens are released before suspension.
+    // Only these three groups generate fields in the frame payload.
+    fn has_payload(&self) -> bool {
+        !self.saved.is_empty() || !self.foreign_prompts.is_empty() || !self.prompts.is_empty()
+    }
 }
 
 /// The yield sites of a frame function.
