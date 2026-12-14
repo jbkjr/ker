@@ -240,28 +240,7 @@ void kt_ctx_set_image(KtCtx *, const KtImage *); /* before allocating; custom id
 size_t kt_ctx_memory_limit(const KtCtx *);
 void kt_ctx_set_error(KtCtx *, uint32_t code, uint32_t span, const char *static_message);
 KtHeader *kt_alloc(KtCtx *, uint32_t, uint16_t);
-
-/* One definition for hot operations. Generated units see the bodies
- * even without LTO. runtime_v2.c still exports every ABI symbol. */
-#ifdef KT_RUNTIME_IMPL
-#define KT_RT_INLINE
-#else
-#define KT_RT_INLINE static inline
-#endif
-KT_RT_INLINE void kt_retain(KtCtx *c,KtHeader *h) {
-    if (!h) return;
-    int64_t r=atomic_load_explicit(&h->rc,memory_order_relaxed);
-    if (r>0) {
-        if (r==INT64_MAX) kt_trap(c,KT_ERR_OVERFLOW,0,"reference count");
-        atomic_store_explicit(&h->rc,r+1,memory_order_relaxed);
-    } else if (r<0) {
-        /* CAS, rather than unconditional fetch_sub, checks overflow even
-           with concurrent shared retains. */
-        do { if (r==INT64_MIN) kt_trap(c,KT_ERR_OVERFLOW,0,"reference count"); }
-        while (!atomic_compare_exchange_weak_explicit(&h->rc,&r,r-1,
-                    memory_order_relaxed,memory_order_relaxed));
-    }
-}
+void kt_retain(KtCtx *, KtHeader *);
 /* Is h a live object allocated by this context's heap (not freed, not a
  * reuse token, not another context's)? Never dereferences h before the
  * address is found inside one of the context's own allocations. Immortal
@@ -274,21 +253,10 @@ void kt_handle_issue(KtCtx *, const KtHeader *);
 /* Whether h is a handle the host may pass back to this context: a live heap
  * object it owns, or an issued immortal handle not yet dropped. */
 int kt_handle_valid(const KtCtx *, const KtHeader *);
+void kt_drop(KtCtx *, KtHeader *);
 void kt_drop_slow(KtCtx *, KtHeader *);
-static inline int kt_release(KtHeader *h) {
-    if (!h) return 0;
-    int64_t r=atomic_load_explicit(&h->rc,memory_order_relaxed);
-    if (r>0) {
-        if (r==1) return 1;
-        atomic_store_explicit(&h->rc,r-1,memory_order_relaxed);
-        return 0;
-    }
-    if (r<0) return atomic_fetch_add_explicit(&h->rc,1,memory_order_acq_rel)==-1;
-    return 0;
-}
-KT_RT_INLINE void kt_drop(KtCtx *c,KtHeader *h) { if (kt_release(h)) kt_drop_slow(c,h); }
 void kt_mark_shared(KtCtx *, KtHeader *); /* exclusive graph access */
-KT_RT_INLINE int kt_unique(const KtHeader *h) { return h && atomic_load_explicit(&h->rc,memory_order_relaxed)==1; }
+int kt_unique(const KtHeader *);
 KtHeader *kt_drop_reuse(KtCtx *, KtHeader *);
 KtHeader *kt_alloc_reuse(KtCtx *, KtHeader *, uint32_t, uint16_t);
 void kt_free_token(KtCtx *, KtHeader *);
@@ -309,12 +277,20 @@ uint64_t kt_rng_next(KtCtx *);
 uint64_t kt_float_canonical(double);
 uint64_t kt_float_order(double);
 uint64_t kt_siphash13(const uint64_t key[2], const void *, size_t);
+
+/* One definition for hot operations. Generated units see the bodies
+ * even without LTO. runtime_v2.c still exports every ABI symbol. */
+#ifdef KT_RUNTIME_IMPL
+#define KT_RT_INLINE
+#else
+#define KT_RT_INLINE static inline
+#endif
 KT_RT_INLINE KtValue kt_int(int64_t i) { return (KtValue){KT_INT,{.i=i}}; }
 KT_RT_INLINE KtValue kt_float(double f) { return (KtValue){KT_FLOAT,{.f=f}}; }
 KT_RT_INLINE KtValue kt_ref(KtHeader *p) { return (KtValue){KT_REF,{.p=p}}; }
 KT_RT_INLINE KtValue kt_unit(void) { return (KtValue){KT_UNIT,{.i=0}}; }
-KT_RT_INLINE void kt_value_retain(KtCtx *c,KtValue v) { if (v.tag==KT_REF) kt_retain(c,v.u.p); }
-KT_RT_INLINE void kt_value_drop(KtCtx *c,KtValue v) { if (v.tag==KT_REF) kt_drop(c,v.u.p); }
+void kt_value_retain(KtCtx *, KtValue);
+void kt_value_drop(KtCtx *, KtValue);
 typedef enum { KT_KEY_INT, KT_KEY_FLOAT, KT_KEY_STRING, KT_KEY_BYTES, KT_KEY_GENERIC } KtKeyKind;
 typedef int (*KtCompare)(KtValue, KtValue, const void *);
 typedef uint64_t (*KtHash)(const uint64_t[2], KtValue, const void *);

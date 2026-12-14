@@ -675,6 +675,7 @@ KtHeader *kt_alloc(KtCtx *c,uint32_t d,uint16_t tag) {
     if (d==KT_D_CONS || d>=KT_D_BUILTIN_COUNT) ++c->slab->stats.adt_allocs;
     return h;
 }
+int kt_unique(const KtHeader *h) { return h && atomic_load_explicit(&h->rc,memory_order_relaxed)==1; }
 int kt_ctx_owns_header(const KtCtx *c,const KtHeader *h) {
     if (!c || !h || !c->slab) return 0;
     uintptr_t a=(uintptr_t)h;
@@ -732,6 +733,33 @@ int32_t kt_handle_drop(KtCtx *c,KtOpaqueHandle *h) {
     if (!h) return (c->poisoned || c->status!=K_OK) ? K_TRAP : K_OK;
     return kt_ctx_run(c,handle_drop_entry,(void *)h);
 }
+void kt_retain(KtCtx *c,KtHeader *h) {
+    if (!h) return;
+    int64_t r=atomic_load_explicit(&h->rc,memory_order_relaxed);
+    if (r>0) {
+        if (r==INT64_MAX) kt_trap(c,KT_ERR_OVERFLOW,0,"reference count");
+        atomic_store_explicit(&h->rc,r+1,memory_order_relaxed);
+    } else if (r<0) {
+        /* CAS, rather than unconditional fetch_sub, checks overflow even
+           with concurrent shared retains. */
+        do { if (r==INT64_MIN) kt_trap(c,KT_ERR_OVERFLOW,0,"reference count"); }
+        while (!atomic_compare_exchange_weak_explicit(&h->rc,&r,r-1,
+                    memory_order_relaxed,memory_order_relaxed));
+    }
+}
+static int release(KtHeader *h) {
+    if (!h) return 0;
+    int64_t r=atomic_load_explicit(&h->rc,memory_order_relaxed);
+    if (r>0) {
+        if (r==1) return 1;
+        atomic_store_explicit(&h->rc,r-1,memory_order_relaxed);
+        return 0;
+    }
+    if (r<0) return atomic_fetch_add_explicit(&h->rc,1,memory_order_acq_rel)==-1;
+    return 0;
+}
+void kt_value_retain(KtCtx *c,KtValue v) { if (v.tag==KT_REF) kt_retain(c,v.u.p); }
+void kt_value_drop(KtCtx *c,KtValue v) { if (v.tag==KT_REF) kt_drop(c,v.u.p); }
 static uint64_t raw_value(KtValue v) {
     uint64_t raw;
     memcpy(&raw,&v.u,sizeof raw);
@@ -841,7 +869,7 @@ static void enqueue(Block **work,KtHeader *h) {
     Block *b=block(h); b->link=*work; *work=b;
 }
 static void drop_visit(KtCtx *c,KtHeader *h,void *a) {
-    (void)c; if (kt_release(h)) enqueue(a,h);
+    (void)c; if (release(h)) enqueue(a,h);
 }
 static int cont_park_or_unlink(KtCtx *,KtCont *);
 static void destroy(KtCtx *c,Block *work) {
@@ -875,6 +903,7 @@ static void destroy(KtCtx *c,Block *work) {
     }
 }
 void kt_drop_slow(KtCtx *c,KtHeader *h) { Block *w=NULL; enqueue(&w,h); destroy(c,w); }
+void kt_drop(KtCtx *c,KtHeader *h) { if (release(h)) kt_drop_slow(c,h); }
 /* Marking flips rc > 0 to -rc and queues the node; a node already shared
  * (rc < 0) or immortal (rc == 0) is neither flipped nor walked again. The
  * worklist threads through the nodes' own block links (no allocation). */
