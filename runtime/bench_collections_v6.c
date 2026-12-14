@@ -255,7 +255,7 @@ static void fill(int64_t *a, size_t n, int pat) {
 }
 static int cmp_i64(const void *a, const void *b) { int64_t x = *(const int64_t *)a, y = *(const int64_t *)b; return (x > y) - (x < y); }
 static void bench_sort(void) {
-    puts("\n== Array::sort (Timsort; ns/element) ==");
+    puts("\n== Array::sort (stable numeric sort, ns/element) ==");
     puts("  n          random   sorted  reverse  16-dups   qsort(random)   f64 random");
     const char *pn[4] = { "random", "sorted", "reverse", "dups" };
     const size_t sizes[2] = { 100000, 1000000 };

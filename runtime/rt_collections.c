@@ -1506,10 +1506,11 @@ int kt_v6_set_is_subset(KtCtx *c, const KtV6Set *a, const KtV6Set *bset) {
 }
 
 /* ==========================================================================
- * 4. Array::sort: Timsort (after CPython's listsort: natural runs,
- *    binary-insertion minruns, galloping merge_lo/merge_hi, the corrected
- *    merge_collapse invariant). Instantiated for i64, f64 bit patterns and
- *    KtValues. LT(st, a, b) is the strict order.
+ * 4. Array::sort. KtValues: Timsort (after CPython's listsort: natural
+ *    runs, binary-insertion minruns, galloping merge_lo/merge_hi, the
+ *    corrected merge_collapse invariant); LT(st, a, b) is the strict order.
+ *    Int and Float words: the same Timsort when the input is nearly
+ *    sorted, else a stable MSB radix sort on Law Zero keys.
  * ========================================================================== */
 #define V6_MIN_GALLOP 7
 #define V6_MAX_RUNS 128
@@ -1777,18 +1778,91 @@ V6_DEFINE_TIMSORT(v6ts_i64, int64_t, V6_LT_I64)
 V6_DEFINE_TIMSORT(v6ts_f64, uint64_t, V6_LT_F64) /* f64 bits: moves never touch an FPU */
 V6_DEFINE_TIMSORT(v6ts_val, KtValue, V6_LT_VAL)
 
-static int v6_sorted_already(KtCtx *c, const KtStorage *arr, const KtOrd *ord, size_t n) {
-    switch (arr->dtype) {
-    case KT_DTYPE_I64: { const int64_t *a = (const int64_t *)arr->data;
-        for (size_t i = 1; i < n; i++) if (a[i] < a[i - 1]) return 0;
-        return 1; }
-    case KT_DTYPE_F64: { const uint64_t *a = (const uint64_t *)arr->data;
-        for (size_t i = 1; i < n; i++) if (v6_ford(a[i]) < v6_ford(a[i - 1])) return 0;
-        return 1; }
-    default: { const KtValue *a = (const KtValue *)arr->data;
-        for (size_t i = 1; i < n; i++) if (v6_sort_vcmp(c, ord, a[i], a[i - 1]) < 0) return 0;
-        return 1; }
+/* Int (f = 0) and Float (f = 1) words by an unsigned key in their Law Zero
+ * order. Every pass is stable, so equal keys (-0.0/0.0, every NaN) keep
+ * their input order. The helpers are inlined with a constant f. */
+static inline uint64_t v6_nkey(uint64_t w, int f) { return f ? v6_ford(w) : w ^ V6_F_SIGN; }
+#define V6_ISORT_MAX 32
+#define V6_LONG_RUNS 16 /* Timsort when runs average this many words */
+static inline void v6_nisort(uint64_t *a, size_t n, int f) {
+    for (size_t i = 1; i < n; i++) {
+        uint64_t v = a[i], k = v6_nkey(v, f);
+        size_t j = i;
+        for (; j && v6_nkey(a[j - 1], f) > k; j--) a[j] = a[j - 1];
+        a[j] = v;
     }
+}
+/* MSB radix by key bytes sh, sh - 8, ..: the n words are in t when in_t,
+ * else in a; they end sorted in a, with t[0, n) as scratch. */
+static void v6_radix_i(uint64_t *a, uint64_t *t, size_t n, int sh, int in_t);
+static void v6_radix_f(uint64_t *a, uint64_t *t, size_t n, int sh, int in_t);
+static inline void v6_radix(uint64_t *a, uint64_t *t, size_t n, int sh, int in_t, int f) {
+    uint64_t *src = in_t ? t : a, *dst = in_t ? a : t;
+    size_t cnt[256], i, s;
+    unsigned b;
+    for (; n > V6_ISORT_MAX && sh >= 0; sh -= 8) { /* skip bytes the whole run shares */
+        memset(cnt, 0, sizeof cnt);
+        for (i = 0; i < n; i++) cnt[v6_nkey(src[i], f) >> sh & 255]++;
+        if (cnt[v6_nkey(src[0], f) >> sh & 255] != n) break;
+    }
+    if (n <= V6_ISORT_MAX || sh < 0) { /* small, or every key equal */
+        if (in_t) memcpy(a, t, n * sizeof *a);
+        if (sh >= 0) v6_nisort(a, n, f);
+        return;
+    }
+    for (b = 0, s = 0; b < 256; b++) { size_t k = cnt[b]; cnt[b] = s; s += k; }
+    for (i = 0; i < n; i++) { uint64_t v = src[i]; dst[cnt[v6_nkey(v, f) >> sh & 255]++] = v; }
+    for (b = 0, s = 0; b < 256; s = cnt[b++]) /* cnt[b] is now where bucket b ends */
+        if (cnt[b] > s) (f ? v6_radix_f : v6_radix_i)(a + s, t + s, cnt[b] - s, sh - 8, !in_t);
+}
+static void v6_radix_i(uint64_t *a, uint64_t *t, size_t n, int sh, int in_t) { v6_radix(a, t, n, sh, in_t, 0); }
+static void v6_radix_f(uint64_t *a, uint64_t *t, size_t n, int sh, int in_t) { v6_radix(a, t, n, sh, in_t, 1); }
+/* Sorts the n >= 2 words of arr (consumed; copied first when shared). One
+ * O(n) scan counts Timsort's natural runs and finds the key bits that vary:
+ * sorted input is returned as it is, strictly descending input reversed (no
+ * equal keys, so that is stable), long runs Timsorted. Otherwise each half
+ * is radix sorted with one scratch buffer of ceil(n/2) words and the halves
+ * merged (ties take the left half). */
+static inline KtStorage *v6_nsort(KtCtx *c, KtStorage *arr, size_t n, int shared, int f) {
+    const uint64_t *w = (const uint64_t *)arr->data;
+    uint64_t k = v6_nkey(w[0], f), y, diff = 0;
+    size_t runs = 1, i;
+    int desc = 0, fresh = 1; /* the current run is strictly descending; has one element */
+    for (i = 1; i < n; i++, k = y) {
+        y = v6_nkey(w[i], f);
+        int lt = y < k, brk = !fresh && lt != desc;
+        diff |= y ^ k; runs += (size_t)brk; desc = fresh ? lt : desc; fresh = brk;
+    }
+    if (runs == 1 && !desc) return arr; /* sorted: as it is, even when shared */
+    if (shared) {
+        KtStorage *q = f ? kt_array_new_f64(c, (const double *)arr->data, n) : kt_array_new_i64(c, (const int64_t *)arr->data, n);
+        v6_release(c, &arr->h);
+        arr = q;
+    }
+    uint64_t *a = (uint64_t *)arr->data;
+    if (runs == 1) {
+        for (i = 0; i < n / 2; i++) { y = a[i]; a[i] = a[n - 1 - i]; a[n - 1 - i] = y; }
+    } else if (n <= V6_ISORT_MAX || runs <= n / V6_LONG_RUNS) {
+        if (f) v6ts_f64_sort(c, NULL, a, n); else v6ts_i64_sort(c, NULL, (int64_t *)a, n);
+    } else {
+        int sh = 56;
+        size_t h = n / 2, j = h, o = 0;
+        while (!(diff >> sh & 255)) sh -= 8;
+        KtStorage *ts = v6_scratch_words(c, n - h);
+        uint64_t *t = (uint64_t *)ts->data;
+        v6_radix(a, t, h, sh, 0, f);
+        v6_radix(a + h, t, n - h, sh, 0, f);
+        if (v6_nkey(a[h], f) < v6_nkey(a[h - 1], f)) {
+            memcpy(t, a, h * sizeof *a);
+            for (i = 0; i < h; o++) {
+                int r = j < n && v6_nkey(a[j], f) < v6_nkey(t[i], f);
+                a[o] = r ? a[j] : t[i];
+                j += (size_t)r; i += (size_t)!r;
+            }
+        }
+        v6_release(c, &ts->h);
+    }
+    return arr;
 }
 KtStorage *kt_v6_array_sort(KtCtx *c, KtStorage *arr, const KtOrd *ord) {
     if (!arr) kt_trap(c, KT_ERR_INVALID, 0, "sort: null array");
@@ -1803,19 +1877,18 @@ KtStorage *kt_v6_array_sort(KtCtx *c, KtStorage *arr, const KtOrd *ord) {
         for (size_t i = 0; i < n; i++) v6_check_key(c, ord, a[i]);
     }
     if (n < 2) return arr;
-    if (c->storage_reuse_off || !kt_storage_donatable(arr)) {
-        if (v6_sorted_already(c, arr, ord, n)) return arr; /* shared and sorted: no copy */
-        KtStorage *q = dt == KT_DTYPE_VAL ? kt_array_new_val(c, (const KtValue *)arr->data, n)
-                     : dt == KT_DTYPE_I64 ? kt_array_new_i64(c, (const int64_t *)arr->data, n)
-                     : kt_array_new_f64(c, (const double *)arr->data, n);
+    int shared = c->storage_reuse_off || !kt_storage_donatable(arr);
+    if (dt != KT_DTYPE_VAL) return dt == KT_DTYPE_F64 ? v6_nsort(c, arr, n, shared, 1) : v6_nsort(c, arr, n, shared, 0);
+    if (shared) {
+        const KtValue *a = (const KtValue *)arr->data;
+        size_t i = 1;
+        while (i < n && v6_sort_vcmp(c, ord, a[i], a[i - 1]) >= 0) i++;
+        if (i == n) return arr; /* shared and sorted: no copy */
+        KtStorage *q = kt_array_new_val(c, a, n);
         v6_release(c, &arr->h);
         arr = q;
     }
-    switch (dt) {
-    case KT_DTYPE_I64: v6ts_i64_sort(c, ord, (int64_t *)arr->data, n); break;
-    case KT_DTYPE_F64: v6ts_f64_sort(c, ord, (uint64_t *)arr->data, n); break;
-    default: v6ts_val_sort(c, ord, (KtValue *)arr->data, n); break;
-    }
+    v6ts_val_sort(c, ord, (KtValue *)arr->data, n);
     return arr;
 }
 

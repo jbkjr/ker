@@ -877,7 +877,7 @@ pub enum RtOp {
     ArrayPushF64,
     ArrayPushI64,
     ArrayPushVal,
-    /// v0.6 `sort` / `array::sort` over `Array[Int]`: stable Timsort
+    /// v0.6 `sort` / `array::sort` over `Array[Int]`: stable numeric sort
     /// (`kt_v6_array_sort`), in place when the array is unique.
     ArraySortI64,
     /// The same over `Array[Float]`, by the Law Zero total order.

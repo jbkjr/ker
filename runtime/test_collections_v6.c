@@ -919,34 +919,96 @@ static void test_array_sort_i64(void) {
     CHECK(s != a && ((int64_t *)s->data)[0] == 1);
     kt_drop(C, &s->h);
     kt_ctx_set_storage_reuse(C, 1);
+    /* signed extremes, and a shared random array (sorted copy, original kept) */
+    {
+        const int64_t ext[] = { INT64_MIN, INT64_MIN + 1, -256, -1, 0, 1, 255, 256, INT64_MAX - 1, INT64_MAX };
+        const size_t n = 3000;
+        int64_t *x = malloc(n * sizeof *x), *ref = malloc(n * sizeof *ref);
+        CHECK(x && ref);
+        for (int round = 0; round < 2; round++) {
+            for (size_t i = 0; i < n; i++) x[i] = round ? (int64_t)rnd() : ext[rndn(10)];
+            memcpy(ref, x, n * sizeof *x);
+            qsort(ref, n, sizeof *ref, cmp_i64);
+            a = kt_array_new_i64(C, x, n);
+            kt_retain(C, &a->h);
+            s = kt_v6_array_sort(C, a, NULL);
+            CHECK(s != a && !memcmp(a->data, x, n * 8) && !memcmp(s->data, ref, n * 8));
+            kt_drop(C, &s->h);
+            s = kt_v6_array_sort(C, a, NULL); /* unique now: in place */
+            CHECK(s == a && !memcmp(s->data, ref, n * 8));
+            kt_drop(C, &s->h);
+        }
+        free(x); free(ref);
+    }
     CHECK(live() == base);
 }
 static void test_array_sort_f64(void) {
     uint64_t base = live();
-    const size_t n = 5000;
-    double *x = malloc(n * sizeof *x);
-    CHECK(x);
     const uint64_t sp[] = { 0, UINT64_C(0x8000000000000000), UINT64_C(0x7ff8000000000000), UINT64_C(0xfff8000000000001),
                             UINT64_C(0x7ff0000000000000), UINT64_C(0xfff0000000000000), UINT64_C(0x7ff0000000000005) };
-    for (size_t i = 0; i < n; i++) x[i] = rndn(4) ? (double)((int64_t)rndn(200) - 100) * 0.25 : dbits(sp[rndn(7)]);
-    KtStorage *a = kt_array_new_f64(C, x, n);
-    a = kt_v6_array_sort(C, a, NULL);
-    const uint64_t *r = (const uint64_t *)a->data;
-    /* reference: stable insertion by kt_float_order, checked by bits */
-    for (size_t i = 1; i < n; i++) CHECK(kt_float_order(dbits(r[i - 1])) <= kt_float_order(dbits(r[i])));
-    /* stability: within each equal class the original bit sequence is kept */
-    {
-        size_t j = 0;
-        for (size_t i = 0; i < n; i++) {
-            if (i && kt_float_order(dbits(r[i])) == kt_float_order(dbits(r[i - 1]))) continue;
-            uint64_t cls = kt_float_order(dbits(r[i]));
-            size_t q = i;
-            for (j = 0; j < n; j++) if (kt_float_order(x[j]) == cls) { CHECK(r[q] == fbits(x[j])); q++; }
+    const size_t sizes[] = { 2, 33, 200, 5000 };
+    /* mode 0 random (radix), 1 nearly sorted (Timsort), 2 random and shared (sorted copy) */
+    for (size_t si = 0; si < sizeof sizes / sizeof *sizes; si++)
+        for (int mode = 0; mode < 3; mode++) {
+            const size_t n = sizes[si];
+            double *x = malloc(n * sizeof *x);
+            CHECK(x);
+            for (size_t i = 0; i < n; i++)
+                x[i] = mode == 1 ? (rndn(30) ? (double)i * 0.25 - 100 : dbits(sp[rndn(7)]))
+                                 : rndn(4) ? (double)((int64_t)rndn(200) - 100) * 0.25 : dbits(sp[rndn(7)]);
+            /* A shared, already sorted input may be returned unchanged. */
+            if (mode == 2) { x[0] = 1.0; x[1] = -1.0; }
+            KtStorage *a = kt_array_new_f64(C, x, n);
+            if (mode == 2) kt_retain(C, &a->h);
+            KtStorage *s = kt_v6_array_sort(C, a, NULL);
+            CHECK(mode == 2 ? s != a && !memcmp(a->data, x, n * 8) : s == a);
+            const uint64_t *r = (const uint64_t *)s->data;
+            /* Check ordering and stability against the original bits. */
+            for (size_t i = 1; i < n; i++) CHECK(kt_float_order(dbits(r[i - 1])) <= kt_float_order(dbits(r[i])));
+            /* stability: within each equal class the original bit sequence is kept */
+            for (size_t i = 0; i < n; i++) {
+                if (i && kt_float_order(dbits(r[i])) == kt_float_order(dbits(r[i - 1]))) continue;
+                uint64_t cls = kt_float_order(dbits(r[i]));
+                size_t q = i;
+                for (size_t j = 0; j < n; j++) if (kt_float_order(x[j]) == cls) { CHECK(r[q] == fbits(x[j])); q++; }
+            }
+            kt_drop(C, &s->h);
+            if (mode == 2) kt_drop(C, &a->h);
+            free(x);
         }
-    }
-    kt_drop(C, &a->h);
-    free(x);
     CHECK(live() == base);
+}
+/* Int and Float sorts stay within the documented scratch of n/2 + 1 words:
+ * a context memory limit leaves just that much headroom (plus a header). */
+typedef struct { KtStorage *in, *out; } BudgetRun;
+static void budget_entry(KtCtx *c, void *arg) { BudgetRun *b = arg; b->out = kt_v6_array_sort(c, b->in, NULL); }
+static void test_array_sort_budget(void) {
+    const size_t n = 100001;
+    int64_t *x = malloc(n * sizeof *x);
+    CHECK(x);
+    for (int f = 0; f < 2; f++)
+        for (int pat = 0; pat < 4; pat++) { /* random, nearly sorted, sorted runs with noise, random shared */
+            KtCtx *c = kt_ctx_new();
+            fill_pattern(x, n, pat == 0 || pat == 3 ? 0 : pat == 1 ? 7 : 8);
+            if (f) for (size_t i = 0; i < n; i++) { double d = (double)x[i] * 0x1p-40; memcpy(&x[i], &d, 8); }
+            BudgetRun b;
+            b.in = f ? kt_array_new_f64(c, (const double *)(const void *)x, n) : kt_array_new_i64(c, x, n);
+            if (pat == 3) kt_retain(c, &b.in->h);
+            size_t head = (n / 2 + 1) * 8 + 1024 + (pat == 3 ? n * 8 + 1024 : 0);
+            kt_ctx_set_memory_limit(c, (size_t)kt_stats(c).live_bytes + head);
+            int ok = kt_ctx_run(c, budget_entry, &b) == K_OK;
+            CHECK(ok);
+            if (ok) {
+                const uint64_t *r = (const uint64_t *)b.out->data;
+                for (size_t i = 1; i < n; i++)
+                    CHECK(f ? kt_float_order(dbits(r[i - 1])) <= kt_float_order(dbits(r[i])) : (int64_t)r[i - 1] <= (int64_t)r[i]);
+                CHECK((pat == 3) == (b.out != b.in));
+                kt_drop(c, &b.out->h);
+                if (pat == 3) kt_drop(c, &b.in->h);
+            }
+            kt_ctx_free(c);
+        }
+    free(x);
 }
 static void test_array_sort_val(void) {
     uint64_t base = live();
@@ -1352,7 +1414,8 @@ int main(void) {
     test_set_misc();                              puts("ok  set: union / intersection / difference / subset / eq");
     test_array_sort_i64();
     test_array_sort_f64();
-    test_array_sort_val();                        puts("ok  Array::sort: i64/f64/val, patterns, stability, O(n) presorted, COW");
+    test_array_sort_val();
+    test_array_sort_budget();                     puts("ok  Array::sort: i64/f64/val, patterns, stability, O(n) presorted, COW, n/2 scratch");
     test_list_sort();
     test_list_sort_user_cells();                  puts("ok  List::sort: 0-alloc unique, stability, shared copy, user cells");
     test_search();                                puts("ok  Two-Way search: randomized vs naive, periodic, UTF-8/NUL, a^n b");

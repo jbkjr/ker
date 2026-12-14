@@ -5630,7 +5630,7 @@ impl<'p> Lx<'p> {
     }
 
     /// v0.6: the prelude's `sort` / `array::sort` at `Array[Int]` or
-    /// `Array[Float]` is the runtime's stable Timsort (`kt_v6_array_sort`)
+    /// `Array[Float]` is the runtime's adaptive numeric sort (`kt_v6_array_sort`)
     /// instead of the prelude merge sort. Both are stable sorts by the same
     /// total order (Law Zero for `Float`), so the results are identical.
     fn sort_prim(&self, f: FnId) -> Option<RtOp> {

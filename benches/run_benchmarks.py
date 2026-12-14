@@ -1232,7 +1232,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
 
     # 1. Array::sort
     if "array_sort" in suites:
-        lines.append("## 1. `Array::sort` (Timsort — Unique vs. Aliased Worst-Case)")
+        lines.append("## 1. `Array::sort` (Stable Numeric Sort — Unique vs. Aliased Worst-Case)")
         lines.append("")
         for n_str, data in suites["array_sort"]["sizes"].items():
             lines.append(f"### N = {int(n_str):,}")

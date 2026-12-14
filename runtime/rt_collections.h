@@ -150,8 +150,9 @@ int kt_v6_set_eq(KtCtx *, const KtV6Set *, const KtV6Set *);
 int kt_v6_set_is_subset(KtCtx *, const KtV6Set *a, const KtV6Set *b);
 
 /* ---- Sorting -------------------------------------------------------------
- * Array::sort: stable Timsort (natural runs, binary-insertion minruns,
- * galloping merges). O(n) on sorted and strictly reverse-sorted input,
+ * Array::sort uses stable radix sorting for disordered numeric arrays
+ * and Timsort for short inputs, long runs and general values.
+ * O(n) on sorted and strictly reverse-sorted input,
  * O(n log n) worst case. Consumes arr and returns it sorted: in place when
  * it is unique and unborrowed (one scratch buffer of n/2 + 1 elements,
  * none when the input is a single run), else a sorted copy (none when a

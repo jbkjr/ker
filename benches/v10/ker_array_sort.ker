@@ -1,4 +1,4 @@
-// Ker v1.0 Benchmark Suite 1: Array::sort (Timsort)
+// Ker v1.0 Benchmark Suite 1: Array::sort (stable numeric sort)
 // Exercises random, sorted, reverse, and duplicate-heavy distributions,
 // comparing unique (in-place FBIP) vs aliased worst-case (forced COW copy).
 
