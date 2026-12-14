@@ -202,6 +202,14 @@ pub(crate) fn needs_frames(sigs: &[Signature], fun: &Fun, yielding: &BTreeSet<Sy
         && fun.blocks.iter().any(|b| matches!(b.end.0, Term::Invoke { .. } | Term::Perform { .. }))
 }
 
+/// Can a handler of this operation let a yield through? Use every
+/// handler for the effect, since the active instance is dynamic.
+pub(crate) fn clause_yields(handlers: &[HandlerDesc], effect: &Sym, op: usize, yielding: &BTreeSet<Sym>) -> bool {
+    handlers.iter().any(|h| {
+        &h.label.effect == effect && h.clauses.get(op).is_some_and(|c| yielding.contains(c))
+    })
+}
+
 /// The functions a yield (a captured continuation) may be raised in or pass
 /// out of: a fixpoint over the call graph from every `YieldStart`. A
 /// `Perform` yields when a clause of some handler of its effect does; a
@@ -281,10 +289,7 @@ pub(crate) fn yielding_funcs(
                     _ => false,
                 }) || match &b.end.0 {
                     Term::Invoke { callee, .. } | Term::TailCall(callee, _) => target_yields(callee, &y),
-                    Term::Perform { label, op_idx, .. } => handlers.iter().any(|h| {
-                        h.label.effect == label.effect
-                            && h.clauses.get(*op_idx as usize).is_some_and(|c| y.contains(c))
-                    }),
+                    Term::Perform { label, op_idx, .. } => clause_yields(handlers, &label.effect, *op_idx as usize, &y),
                     _ => false,
                 }
             });

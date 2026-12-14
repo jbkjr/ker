@@ -2133,6 +2133,18 @@ KT_MAYBE_UNUSED KT_COLD _Noreturn static void kt_stack_overflow(KtCtx *kt_ctx) {
     kt_trap(kt_ctx, KT_ERR_STACK, 0U, "stack overflow: recursion too deep (native stack limit)");
 }
 
+KT_MAYBE_UNUSED KT_COLD static void kt_deferred_trap_begin(KtCtx *kt_ctx) {
+    if (kt_ctx->status == K_ABORT && kt_ctx->abort.packet != NULL)
+        kt_drop(kt_ctx, kt_ctx->abort.packet);
+    kt_ctx->abort = (KtAbort){0};
+    kt_ctx->status = K_TRAP;
+}
+
+KT_MAYBE_UNUSED KT_COLD static void kt_deferred_trap_finish(KtCtx *kt_ctx) {
+    if (!kt_ctx->poisoned && kt_ctx->prompts == NULL)
+        kt_finalizer_finish(kt_ctx);
+}
+
 KT_MAYBE_UNUSED static int64_t kt_val_as_i64(KtCtx *kt_ctx, KtValue kt_v) {
     if (kt_v.tag != KT_INT) kt_trap(kt_ctx, KT_ERR_CONVERSION, 0U, "conversion: expected an Int value");
     return kt_v.u.i;
@@ -4390,7 +4402,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             })
             .collect();
         let frames = if self.plan.framed(sym) {
-            Some(analyze_frames(self.lir, fun, &own_prompts)?)
+            Some(analyze_frames(self.plan, fun, &own_prompts)?)
         } else {
             None
         };
@@ -4721,14 +4733,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
     ) {
         let sig = &self.lir.sigs[fun.sig.index()];
         let z = self.zero_expr(sig.result.rep);
-        let _ = writeln!(
-            self.out,
-            "{indent}if (kt_ctx->status == K_ABORT && kt_ctx->abort.packet != NULL) {{\n\
-             {indent}    kt_drop(kt_ctx, kt_ctx->abort.packet);\n\
-             {indent}}}\n\
-             {indent}kt_ctx->abort = (KtAbort){{0}};\n\
-             {indent}kt_ctx->status = K_TRAP;"
-        );
+        let _ = writeln!(self.out, "{indent}kt_deferred_trap_begin(kt_ctx);");
         for &(pv, _) in active_prompts.iter().rev() {
             if fin_prompts.contains(&pv) {
                 let _ = writeln!(
@@ -4743,11 +4748,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                      {indent}        kt_ctx->abort = (KtAbort){{0}};\n\
                      {indent}        (void)kt_finalizer_run(kt_ctx, kt_uf, kt_ua);\n\
                      {indent}        if (!kt_ctx->poisoned) {{\n\
-                     {indent}            if (kt_ctx->status == K_ABORT && kt_ctx->abort.packet != NULL) {{\n\
-                     {indent}                kt_drop(kt_ctx, kt_ctx->abort.packet);\n\
-                     {indent}            }}\n\
-                     {indent}            kt_ctx->abort = (KtAbort){{0}};\n\
-                     {indent}            kt_ctx->status = K_TRAP;\n\
+                     {indent}            kt_deferred_trap_begin(kt_ctx);\n\
                      {indent}        }}\n\
                      {indent}    }}\n\
                      {indent}}}",
@@ -4762,13 +4763,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 pv.0
             );
         }
-        let _ = writeln!(
-            self.out,
-            "{indent}if (!kt_ctx->poisoned && kt_ctx->prompts == NULL && kt_ctx->finalizer_boundary == NULL && kt_ctx->finalizer_trapped) {{\n\
-             {indent}    kt_finalizer_finish(kt_ctx);\n\
-             {indent}}}\n\
-             {indent}return {z};"
-        );
+        let _ = writeln!(self.out, "{indent}kt_deferred_trap_finish(kt_ctx);\n{indent}return {z};");
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8340,9 +8335,10 @@ fn perform_ic(fun: &Fun, bi: usize, frames: bool) -> bool {
             if fun.blocks[fun.entry.index()].params.contains(evidence))
 }
 
-fn analyze_frames(lir: &Lir, fun: &Fun, own_prompts: &BTreeSet<V>) -> Result<FrameFn, Vec<String>> {
+fn analyze_frames(plan: &TailPlan<'_>, fun: &Fun, own_prompts: &BTreeSet<V>) -> Result<FrameFn, Vec<String>> {
     use crate::lower_lir::{lir_op_uses, lir_term_uses};
     let n = fun.blocks.len();
+    let lir = plan.lir();
     // Liveness at block entry.
     let mut live_in: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
     loop {
@@ -8439,6 +8435,9 @@ fn analyze_frames(lir: &Lir, fun: &Fun, own_prompts: &BTreeSet<V>) -> Result<Fra
         site_of_block: BTreeMap::new(),
     };
     for (bi, blk) in fun.blocks.iter().enumerate() {
+        if rpo_ix[bi] == usize::MAX || !plan.frame_site_needed(&blk.end.0) {
+            continue;
+        }
         let (invoke_result, call_args): (Option<Rep>, &[V]) = match &blk.end.0 {
             Term::Invoke { callee, args, .. } => {
                 let sig = match callee {
@@ -8455,9 +8454,6 @@ fn analyze_frames(lir: &Lir, fun: &Fun, own_prompts: &BTreeSet<V>) -> Result<Fra
             Term::Perform { .. } => (None, &[]),
             _ => continue,
         };
-        if rpo_ix[bi] == usize::MAX {
-            continue;
-        }
         let mut prompts = block_prompts[bi].clone();
         for (_, op, _) in &blk.insts {
             match op {

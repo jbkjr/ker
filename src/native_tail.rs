@@ -33,6 +33,7 @@ pub(crate) struct Backedge {
 pub(crate) struct TailPlan<'a> {
     lir: &'a Lir,
     frames: BTreeSet<Sym>,
+    yielding: BTreeSet<Sym>,
     bounce: BTreeSet<Sym>,
     closures: BTreeSet<Sig>,
     loops: BTreeMap<Sym, BTreeMap<usize, Backedge>>,
@@ -59,6 +60,7 @@ impl<'a> TailPlan<'a> {
         let mut plan = Self {
             lir,
             frames,
+            yielding,
             bounce,
             closures,
             loops: BTreeMap::new(),
@@ -100,6 +102,19 @@ impl<'a> TailPlan<'a> {
     }
     pub fn framed(&self, sym: &Sym) -> bool {
         self.frames.contains(sym)
+    }
+    /// A framed function can also have ordinary calls. Reuse the same
+    /// fixed point that selected the function. Keep indirect calls and
+    /// external targets conservative.
+    pub fn frame_site_needed(&self, term: &Term) -> bool {
+        match term {
+            Term::Invoke { callee: Target::Direct(g), .. } => self.yielding.contains(g),
+            Term::Invoke { .. } => true,
+            Term::Perform { label, op_idx, .. } => {
+                tco::clause_yields(&self.lir.handlers, &label.effect, *op_idx as usize, &self.yielding)
+            }
+            _ => false,
+        }
     }
     pub fn bounce(&self) -> &BTreeSet<Sym> {
         &self.bounce
