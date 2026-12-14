@@ -675,7 +675,6 @@ KtHeader *kt_alloc(KtCtx *c,uint32_t d,uint16_t tag) {
     if (d==KT_D_CONS || d>=KT_D_BUILTIN_COUNT) ++c->slab->stats.adt_allocs;
     return h;
 }
-int kt_unique(const KtHeader *h) { return h && atomic_load_explicit(&h->rc,memory_order_relaxed)==1; }
 int kt_ctx_owns_header(const KtCtx *c,const KtHeader *h) {
     if (!c || !h || !c->slab) return 0;
     uintptr_t a=(uintptr_t)h;
@@ -733,37 +732,6 @@ int32_t kt_handle_drop(KtCtx *c,KtOpaqueHandle *h) {
     if (!h) return (c->poisoned || c->status!=K_OK) ? K_TRAP : K_OK;
     return kt_ctx_run(c,handle_drop_entry,(void *)h);
 }
-void kt_retain(KtCtx *c,KtHeader *h) {
-    if (!h) return;
-    int64_t r=atomic_load_explicit(&h->rc,memory_order_relaxed);
-    if (r>0) {
-        if (r==INT64_MAX) kt_trap(c,KT_ERR_OVERFLOW,0,"reference count");
-        atomic_store_explicit(&h->rc,r+1,memory_order_relaxed);
-    } else if (r<0) {
-        /* CAS, rather than unconditional fetch_sub, checks overflow even
-           with concurrent shared retains. */
-        do { if (r==INT64_MIN) kt_trap(c,KT_ERR_OVERFLOW,0,"reference count"); }
-        while (!atomic_compare_exchange_weak_explicit(&h->rc,&r,r-1,
-                    memory_order_relaxed,memory_order_relaxed));
-    }
-}
-static int release(KtHeader *h) {
-    if (!h) return 0;
-    int64_t r=atomic_load_explicit(&h->rc,memory_order_relaxed);
-    if (r>0) {
-        if (r==1) return 1;
-        atomic_store_explicit(&h->rc,r-1,memory_order_relaxed);
-        return 0;
-    }
-    if (r<0) return atomic_fetch_add_explicit(&h->rc,1,memory_order_acq_rel)==-1;
-    return 0;
-}
-KtValue kt_int(int64_t i) { return (KtValue){KT_INT,{.i=i}}; }
-KtValue kt_float(double f) { return (KtValue){KT_FLOAT,{.f=f}}; }
-KtValue kt_ref(KtHeader *p) { return (KtValue){KT_REF,{.p=p}}; }
-KtValue kt_unit(void) { return (KtValue){KT_UNIT,{.i=0}}; }
-void kt_value_retain(KtCtx *c,KtValue v) { if (v.tag==KT_REF) kt_retain(c,v.u.p); }
-void kt_value_drop(KtCtx *c,KtValue v) { if (v.tag==KT_REF) kt_drop(c,v.u.p); }
 static uint64_t raw_value(KtValue v) {
     uint64_t raw;
     memcpy(&raw,&v.u,sizeof raw);
@@ -873,7 +841,7 @@ static void enqueue(Block **work,KtHeader *h) {
     Block *b=block(h); b->link=*work; *work=b;
 }
 static void drop_visit(KtCtx *c,KtHeader *h,void *a) {
-    (void)c; if (release(h)) enqueue(a,h);
+    (void)c; if (kt_release(h)) enqueue(a,h);
 }
 static int cont_park_or_unlink(KtCtx *,KtCont *);
 static void destroy(KtCtx *c,Block *work) {
@@ -907,7 +875,6 @@ static void destroy(KtCtx *c,Block *work) {
     }
 }
 void kt_drop_slow(KtCtx *c,KtHeader *h) { Block *w=NULL; enqueue(&w,h); destroy(c,w); }
-void kt_drop(KtCtx *c,KtHeader *h) { if (release(h)) kt_drop_slow(c,h); }
 /* Marking flips rc > 0 to -rc and queues the node; a node already shared
  * (rc < 0) or immortal (rc == 0) is neither flipped nor walked again. The
  * worklist threads through the nodes' own block links (no allocation). */
@@ -1893,14 +1860,6 @@ KtPrompt *kt_prompt_find(const KtCtx *c,uint64_t label_key,size_t skip_depth) {
     }
     return NULL;
 }
-KtValue kt_prompt_take(KtCtx *c,KtPrompt *p) {
-    if (!p->occupied) kt_trap(c,KT_ERR_INVALID,0,"empty state");
-    p->occupied=0; return p->state_slot;
-}
-void kt_prompt_resume(KtCtx *c,KtPrompt *p,KtValue v,KtValue state,KtValue *out) {
-    if (p->occupied) kt_trap(c,KT_ERR_INVALID,0,"occupied state");
-    p->state_slot=state; p->occupied=1; *out=v; c->status=K_OK;
-}
 void kt_abort_set(KtCtx *c,KtPrompt *p,uint32_t op,KtHeader *packet) {
     if (c->status!=K_OK || !p) kt_trap(c,KT_ERR_INVALID,0,"pending status");
     int live=0;
@@ -2317,12 +2276,6 @@ KtValue kt_run_tco(KtCtx *c,KtTailFn entry,void *env,const KtValue *args,uint32_
  * Checked/Fixed-Width Numerics, Host Effects, Confined Dirfd, Set
  * ========================================================================= */
 
-static int64_t u64_to_i64(uint64_t u) {
-    int64_t s;
-    memcpy(&s, &u, sizeof s);
-    return s;
-}
-
 static void free_heap_buf(void *p) {
     free(p);
 }
@@ -2385,15 +2338,6 @@ static KtStorage *storage_alloc(KtCtx *c, uint16_t dtype, size_t bytes, size_t c
     return s;
 }
 
-static size_t array_check_idx(KtCtx *c, const KtStorage *arr, uint16_t dtype, size_t elem_size, int64_t idx) {
-    if (!arr || arr->dtype != dtype || (arr->bytes % elem_size) != 0)
-        kt_trap(c, KT_ERR_INVALID, 0, "array dtype");
-    size_t len = (size_t)(arr->bytes / elem_size);
-    if (idx < 0 || (uint64_t)idx >= (uint64_t)len)
-        kt_trap(c, KT_ERR_BOUNDS, 0, "bounds: array index");
-    return (size_t)idx;
-}
-
 static size_t array_grow_elems(KtCtx *c, size_t cur_cap_elems, size_t need_elems, size_t elem_size) {
     size_t max_elems = SIZE_MAX / elem_size;
     if (need_elems > max_elems) kt_trap(c, KT_ERR_OVERFLOW, 0, "array capacity overflow");
@@ -2444,25 +2388,8 @@ size_t kt_array_len(const KtStorage *arr) {
     return elem ? (size_t)(arr->bytes / elem) : 0u;
 }
 
-double kt_array_get_f64(KtCtx *c, const KtStorage *arr, int64_t idx) {
-    size_t i = array_check_idx(c, arr, KT_DTYPE_F64, sizeof(double), idx);
-    return ((const double *)arr->data)[i];
-}
-
-int64_t kt_array_get_i64(KtCtx *c, const KtStorage *arr, int64_t idx) {
-    size_t i = array_check_idx(c, arr, KT_DTYPE_I64, sizeof(int64_t), idx);
-    return ((const int64_t *)arr->data)[i];
-}
-
-KtValue kt_array_get_val(KtCtx *c, const KtStorage *arr, int64_t idx) {
-    size_t i = array_check_idx(c, arr, KT_DTYPE_VAL, sizeof(KtValue), idx);
-    KtValue v = ((const KtValue *)arr->data)[i];
-    kt_value_retain(c, v);
-    return v;
-}
-
 KtStorage *kt_array_set_f64(KtCtx *c, KtStorage *arr, int64_t idx, double v) {
-    size_t i = array_check_idx(c, arr, KT_DTYPE_F64, sizeof(double), idx);
+    size_t i = kt_array_check_idx(c, arr, KT_DTYPE_F64, sizeof(double), idx);
     if (donate(c, arr)) {
         ((double *)arr->data)[i] = v;
         ++c->slab->stats.reuses;
@@ -2477,7 +2404,7 @@ KtStorage *kt_array_set_f64(KtCtx *c, KtStorage *arr, int64_t idx, double v) {
 }
 
 KtStorage *kt_array_set_i64(KtCtx *c, KtStorage *arr, int64_t idx, int64_t v) {
-    size_t i = array_check_idx(c, arr, KT_DTYPE_I64, sizeof(int64_t), idx);
+    size_t i = kt_array_check_idx(c, arr, KT_DTYPE_I64, sizeof(int64_t), idx);
     if (donate(c, arr)) {
         ((int64_t *)arr->data)[i] = v;
         ++c->slab->stats.reuses;
@@ -2684,7 +2611,7 @@ KtStorage *kt_array_range(KtCtx *c, int64_t lo, int64_t hi) {
     KtStorage *s = storage_alloc(c, KT_DTYPE_I64, bytes, bytes, 0);
     int64_t *p = (int64_t *)s->data;
     for (size_t i = 0; i < len; i++) {
-        p[i] = u64_to_i64((uint64_t)lo + (uint64_t)i);
+        p[i] = kt_u64_to_i64((uint64_t)lo + (uint64_t)i);
     }
     return s;
 }
@@ -2763,7 +2690,7 @@ KtValue kt_array_take_slot_val(KtCtx *c, KtStorage *unique_arr, int64_t idx) {
     if (!unique_arr || unique_arr->dtype != KT_DTYPE_VAL ||
         !kt_storage_donatable(unique_arr))
         kt_trap(c, KT_ERR_INVALID, 0, "take_slot requires unique unborrowed val array");
-    size_t i = array_check_idx(c, unique_arr, KT_DTYPE_VAL, sizeof(KtValue), idx);
+    size_t i = kt_array_check_idx(c, unique_arr, KT_DTYPE_VAL, sizeof(KtValue), idx);
     KtValue *elems = (KtValue *)unique_arr->data;
     KtValue v = elems[i];
     elems[i] = kt_unit();
@@ -2860,11 +2787,6 @@ KtStorage *kt_bytes_from_i64_array(KtCtx *c, const KtStorage *a) {
     unsigned char *dst = (unsigned char *)b->data;
     for (size_t i = 0; i < n; i++) dst[i] = (unsigned char)((uint64_t)src[i] & 0xffu);
     return b;
-}
-
-int64_t kt_bytes_get(const KtStorage *b, int64_t i) {
-    if (!b || b->dtype != KT_DTYPE_BYTES || i < 0 || (uint64_t)i >= b->bytes) return -1;
-    return ((const uint8_t *)b->data)[(size_t)i];
 }
 
 KtStorage *kt_bytes_slice(KtCtx *c, const KtStorage *b, int64_t start, int64_t len) {
@@ -3225,7 +3147,7 @@ int kt_parse_int(const KtStorage *s, int64_t *out) {
         if (acc > (limit - d) / 10ULL) return 0;
         acc = acc * 10ULL + d;
     }
-    if (out) *out = neg ? u64_to_i64(0ULL - acc) : (int64_t)acc;
+    if (out) *out = neg ? kt_u64_to_i64(0ULL - acc) : (int64_t)acc;
     return 1;
 }
 
@@ -4035,98 +3957,6 @@ KtStorage *kt_format_spec_bool(KtCtx *c, int v, const char *spec, size_t spec_le
 
 /* ---- 4. Checked & Fixed-Width Numeric Helpers -------------------------- */
 
-int kt_i64_checked_add(int64_t a, int64_t b, int64_t *out) {
-    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return 0;
-    if (out) *out = a + b;
-    return 1;
-}
-
-int kt_i64_checked_sub(int64_t a, int64_t b, int64_t *out) {
-    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return 0;
-    if (out) *out = a - b;
-    return 1;
-}
-
-int kt_i64_checked_mul(int64_t a, int64_t b, int64_t *out) {
-    if (a == 0 || b == 0) {
-        if (out) *out = 0;
-        return 1;
-    }
-    int neg = (a < 0) != (b < 0);
-    uint64_t ua = a < 0 ? (0ULL - (uint64_t)a) : (uint64_t)a;
-    uint64_t ub = b < 0 ? (0ULL - (uint64_t)b) : (uint64_t)b;
-    uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
-    if (ua > limit / ub) return 0;
-    uint64_t prod = ua * ub;
-    if (out) *out = neg ? u64_to_i64(0ULL - prod) : (int64_t)prod;
-    return 1;
-}
-
-int64_t kt_i64_add(KtCtx *c, int64_t a, int64_t b) {
-    int64_t r = 0;
-    if (!kt_i64_checked_add(a, b, &r)) kt_trap(c, KT_ERR_OVERFLOW, 0, "arithmetic: i64 add overflow");
-    return r;
-}
-
-int64_t kt_i64_sub(KtCtx *c, int64_t a, int64_t b) {
-    int64_t r = 0;
-    if (!kt_i64_checked_sub(a, b, &r)) kt_trap(c, KT_ERR_OVERFLOW, 0, "arithmetic: i64 sub overflow");
-    return r;
-}
-
-int64_t kt_i64_mul(KtCtx *c, int64_t a, int64_t b) {
-    int64_t r = 0;
-    if (!kt_i64_checked_mul(a, b, &r)) kt_trap(c, KT_ERR_OVERFLOW, 0, "arithmetic: i64 mul overflow");
-    return r;
-}
-
-int64_t kt_i64_neg(KtCtx *c, int64_t a) {
-    if (a == INT64_MIN) kt_trap(c, KT_ERR_OVERFLOW, 0, "arithmetic: i64 neg overflow");
-    return -a;
-}
-
-int64_t kt_i64_quot(KtCtx *c, int64_t a, int64_t b) {
-    if (b == 0) kt_trap(c, KT_ERR_DIVZERO, 0, "arithmetic: division by zero");
-    if (a == INT64_MIN && b == -1) kt_trap(c, KT_ERR_OVERFLOW, 0, "arithmetic: i64 quot overflow");
-    return a / b;
-}
-
-int64_t kt_i64_rem(KtCtx *c, int64_t a, int64_t b) {
-    if (b == 0) kt_trap(c, KT_ERR_DIVZERO, 0, "arithmetic: division by zero");
-    if (b == -1) return 0;
-    return a % b;
-}
-
-int64_t kt_i64_floor_mod(KtCtx *c, int64_t a, int64_t b) {
-    if (b == 0) kt_trap(c, KT_ERR_DIVZERO, 0, "arithmetic: division by zero");
-    if (b == -1) return 0;
-    int64_t r = a % b;
-    if (r != 0 && ((r < 0) != (b < 0))) r += b;
-    return r;
-}
-
-int64_t kt_i64_shl(KtCtx *c, int64_t a, int64_t b) {
-    if (b < 0 || b >= 64) kt_trap(c, KT_ERR_BOUNDS, 0, "bounds: shift");
-    return u64_to_i64((uint64_t)a << (unsigned)b);
-}
-
-int64_t kt_i64_shr(KtCtx *c, int64_t a, int64_t b) {
-    if (b < 0 || b >= 64) kt_trap(c, KT_ERR_BOUNDS, 0, "bounds: shift");
-    return u64_to_i64((uint64_t)a >> (unsigned)b);
-}
-
-int64_t kt_i64_wrapping_add(int64_t a, int64_t b) {
-    return u64_to_i64((uint64_t)a + (uint64_t)b);
-}
-
-int64_t kt_i64_wrapping_sub(int64_t a, int64_t b) {
-    return u64_to_i64((uint64_t)a - (uint64_t)b);
-}
-
-int64_t kt_i64_wrapping_mul(int64_t a, int64_t b) {
-    return u64_to_i64((uint64_t)a * (uint64_t)b);
-}
-
 int64_t kt_i64_saturating_add(int64_t a, int64_t b) {
     int64_t r = 0;
     if (kt_i64_checked_add(a, b, &r)) return r;
@@ -4460,7 +4290,7 @@ int64_t kt_host_rand_int(KtCtx *c, int64_t lo, int64_t hi) {
         while (x < threshold) x = kt_rng_next(c);
         x %= width;
     }
-    return u64_to_i64((uint64_t)lo + x);
+    return kt_u64_to_i64((uint64_t)lo + x);
 }
 
 void kt_host_bench_reset_stats(KtCtx *c) {

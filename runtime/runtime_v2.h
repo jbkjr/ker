@@ -31,6 +31,7 @@ int32_t kt_handle_drop(KtCtx *, KtOpaqueHandle *);
  * Generated C uses the default private ABI exposed below. */
 #ifndef KER_RT_EMBEDDER_ONLY
 #include <stdatomic.h>
+#include <string.h>
 #include <setjmp.h>
 #include <limits.h>
 #include <float.h>
@@ -239,7 +240,28 @@ void kt_ctx_set_image(KtCtx *, const KtImage *); /* before allocating; custom id
 size_t kt_ctx_memory_limit(const KtCtx *);
 void kt_ctx_set_error(KtCtx *, uint32_t code, uint32_t span, const char *static_message);
 KtHeader *kt_alloc(KtCtx *, uint32_t, uint16_t);
-void kt_retain(KtCtx *, KtHeader *);
+
+/* One definition for hot operations. Generated units see the bodies
+ * even without LTO. runtime_v2.c still exports every ABI symbol. */
+#ifdef KT_RUNTIME_IMPL
+#define KT_RT_INLINE
+#else
+#define KT_RT_INLINE static inline
+#endif
+KT_RT_INLINE void kt_retain(KtCtx *c,KtHeader *h) {
+    if (!h) return;
+    int64_t r=atomic_load_explicit(&h->rc,memory_order_relaxed);
+    if (r>0) {
+        if (r==INT64_MAX) kt_trap(c,KT_ERR_OVERFLOW,0,"reference count");
+        atomic_store_explicit(&h->rc,r+1,memory_order_relaxed);
+    } else if (r<0) {
+        /* CAS, rather than unconditional fetch_sub, checks overflow even
+           with concurrent shared retains. */
+        do { if (r==INT64_MIN) kt_trap(c,KT_ERR_OVERFLOW,0,"reference count"); }
+        while (!atomic_compare_exchange_weak_explicit(&h->rc,&r,r-1,
+                    memory_order_relaxed,memory_order_relaxed));
+    }
+}
 /* Is h a live object allocated by this context's heap (not freed, not a
  * reuse token, not another context's)? Never dereferences h before the
  * address is found inside one of the context's own allocations. Immortal
@@ -252,10 +274,21 @@ void kt_handle_issue(KtCtx *, const KtHeader *);
 /* Whether h is a handle the host may pass back to this context: a live heap
  * object it owns, or an issued immortal handle not yet dropped. */
 int kt_handle_valid(const KtCtx *, const KtHeader *);
-void kt_drop(KtCtx *, KtHeader *);
 void kt_drop_slow(KtCtx *, KtHeader *);
+static inline int kt_release(KtHeader *h) {
+    if (!h) return 0;
+    int64_t r=atomic_load_explicit(&h->rc,memory_order_relaxed);
+    if (r>0) {
+        if (r==1) return 1;
+        atomic_store_explicit(&h->rc,r-1,memory_order_relaxed);
+        return 0;
+    }
+    if (r<0) return atomic_fetch_add_explicit(&h->rc,1,memory_order_acq_rel)==-1;
+    return 0;
+}
+KT_RT_INLINE void kt_drop(KtCtx *c,KtHeader *h) { if (kt_release(h)) kt_drop_slow(c,h); }
 void kt_mark_shared(KtCtx *, KtHeader *); /* exclusive graph access */
-int kt_unique(const KtHeader *);
+KT_RT_INLINE int kt_unique(const KtHeader *h) { return h && atomic_load_explicit(&h->rc,memory_order_relaxed)==1; }
 KtHeader *kt_drop_reuse(KtCtx *, KtHeader *);
 KtHeader *kt_alloc_reuse(KtCtx *, KtHeader *, uint32_t, uint16_t);
 void kt_free_token(KtCtx *, KtHeader *);
@@ -276,25 +309,12 @@ uint64_t kt_rng_next(KtCtx *);
 uint64_t kt_float_canonical(double);
 uint64_t kt_float_order(double);
 uint64_t kt_siphash13(const uint64_t key[2], const void *, size_t);
-KtValue kt_int(int64_t);
-KtValue kt_float(double);
-KtValue kt_ref(KtHeader *);
-KtValue kt_unit(void);
-void kt_value_retain(KtCtx *, KtValue);
-void kt_value_drop(KtCtx *, KtValue);
-/* Inline value constructors (v0.3): generated code boxes a value without a
- * call into the runtime's translation unit. The runtime itself defines
- * KT_RUNTIME_IMPL and keeps the extern functions above as its ABI. */
-static inline KtValue kt_int_inline(int64_t i) { KtValue v; v.tag = KT_INT; v.u.i = i; return v; }
-static inline KtValue kt_float_inline(double f) { KtValue v; v.tag = KT_FLOAT; v.u.f = f; return v; }
-static inline KtValue kt_ref_inline(KtHeader *p) { KtValue v; v.tag = KT_REF; v.u.p = p; return v; }
-static inline KtValue kt_unit_inline(void) { KtValue v; v.tag = KT_UNIT; v.u.i = 0; return v; }
-#ifndef KT_RUNTIME_IMPL
-#define kt_int(i) kt_int_inline(i)
-#define kt_float(f) kt_float_inline(f)
-#define kt_ref(p) kt_ref_inline(p)
-#define kt_unit() kt_unit_inline()
-#endif
+KT_RT_INLINE KtValue kt_int(int64_t i) { return (KtValue){KT_INT,{.i=i}}; }
+KT_RT_INLINE KtValue kt_float(double f) { return (KtValue){KT_FLOAT,{.f=f}}; }
+KT_RT_INLINE KtValue kt_ref(KtHeader *p) { return (KtValue){KT_REF,{.p=p}}; }
+KT_RT_INLINE KtValue kt_unit(void) { return (KtValue){KT_UNIT,{.i=0}}; }
+KT_RT_INLINE void kt_value_retain(KtCtx *c,KtValue v) { if (v.tag==KT_REF) kt_retain(c,v.u.p); }
+KT_RT_INLINE void kt_value_drop(KtCtx *c,KtValue v) { if (v.tag==KT_REF) kt_drop(c,v.u.p); }
 typedef enum { KT_KEY_INT, KT_KEY_FLOAT, KT_KEY_STRING, KT_KEY_BYTES, KT_KEY_GENERIC } KtKeyKind;
 typedef int (*KtCompare)(KtValue, KtValue, const void *);
 typedef uint64_t (*KtHash)(const uint64_t[2], KtValue, const void *);
@@ -386,8 +406,14 @@ void kt_prompt_push(KtCtx *, KtPrompt *, uint64_t, KtEvidence, KtValue, const Kt
  * Count only equal labels, not unrelated prompts (Mask/Dup). */
 KtPrompt *kt_prompt_find(const KtCtx *, uint64_t label_key, size_t skip_depth);
 void kt_prompt_pop(KtCtx *, KtPrompt *);
-KtValue kt_prompt_take(KtCtx *, KtPrompt *);
-void kt_prompt_resume(KtCtx *, KtPrompt *, KtValue, KtValue, KtValue *);
+KT_RT_INLINE KtValue kt_prompt_take(KtCtx *c,KtPrompt *p) {
+    if (!p->occupied) kt_trap(c,KT_ERR_INVALID,0,"empty state");
+    p->occupied=0; return p->state_slot;
+}
+KT_RT_INLINE void kt_prompt_resume(KtCtx *c,KtPrompt *p,KtValue v,KtValue state,KtValue *out) {
+    if (p->occupied) kt_trap(c,KT_ERR_INVALID,0,"occupied state");
+    p->state_slot=state; p->occupied=1; *out=v; c->status=K_OK;
+}
 void kt_abort_set(KtCtx *, KtPrompt *, uint32_t, KtHeader *);
 KtHeader *kt_abort_claim(KtCtx *, KtPrompt *, uint32_t *);
 void kt_tape_push(KtCtx *, KtPrompt *, KtPost, KtValue *, size_t);
@@ -625,10 +651,29 @@ KtStorage *kt_array_new_i64(KtCtx *ctx, const int64_t *elems, size_t len);
  * owns one strong reference to every element. */
 KtStorage *kt_array_new_val(KtCtx *ctx, const KtValue *elems, size_t len);
 size_t kt_array_len(const KtStorage *arr);
-double kt_array_get_f64(KtCtx *ctx, const KtStorage *arr, int64_t idx);
-int64_t kt_array_get_i64(KtCtx *ctx, const KtStorage *arr, int64_t idx);
+static inline size_t kt_array_check_idx(KtCtx *c, const KtStorage *arr, uint16_t dtype, size_t elem_size, int64_t idx) {
+    if (!arr || arr->dtype != dtype || (arr->bytes % elem_size) != 0)
+        kt_trap(c, KT_ERR_INVALID, 0, "array dtype");
+    size_t len = (size_t)(arr->bytes / elem_size);
+    if (idx < 0 || (uint64_t)idx >= (uint64_t)len)
+        kt_trap(c, KT_ERR_BOUNDS, 0, "bounds: array index");
+    return (size_t)idx;
+}
+KT_RT_INLINE double kt_array_get_f64(KtCtx *c, const KtStorage *arr, int64_t idx) {
+    size_t i = kt_array_check_idx(c, arr, KT_DTYPE_F64, sizeof(double), idx);
+    return ((const double *)arr->data)[i];
+}
+KT_RT_INLINE int64_t kt_array_get_i64(KtCtx *c, const KtStorage *arr, int64_t idx) {
+    size_t i = kt_array_check_idx(c, arr, KT_DTYPE_I64, sizeof(int64_t), idx);
+    return ((const int64_t *)arr->data)[i];
+}
 /* Returns an owned retained KtValue. */
-KtValue kt_array_get_val(KtCtx *ctx, const KtStorage *arr, int64_t idx);
+KT_RT_INLINE KtValue kt_array_get_val(KtCtx *c, const KtStorage *arr, int64_t idx) {
+    size_t i = kt_array_check_idx(c, arr, KT_DTYPE_VAL, sizeof(KtValue), idx);
+    KtValue v = ((const KtValue *)arr->data)[i];
+    kt_value_retain(c, v);
+    return v;
+}
 /* Mutators consume arr (and owned v for _val); 0 allocations when unique and
  * unborrowed, COW clone when shared. */
 KtStorage *kt_array_set_f64(KtCtx *ctx, KtStorage *arr, int64_t idx, double v);
@@ -664,7 +709,10 @@ KtStorage *kt_bytes_new(KtCtx *ctx, const uint8_t *data, size_t len);
  * to an I64 array, from a string's UTF-8 bytes, whether the bytes are valid
  * UTF-8, and valid UTF-8 bytes as a string (traps KT_ERR_INVALID if not). */
 KtStorage *kt_bytes_from_i64_array(KtCtx *ctx, const KtStorage *arr_i64);
-int64_t kt_bytes_get(const KtStorage *bytes, int64_t i);
+KT_RT_INLINE int64_t kt_bytes_get(const KtStorage *b, int64_t i) {
+    if (!b || b->dtype != KT_DTYPE_BYTES || i < 0 || (uint64_t)i >= b->bytes) return -1;
+    return ((const uint8_t *)b->data)[(size_t)i];
+}
 KtStorage *kt_bytes_slice(KtCtx *ctx, const KtStorage *bytes, int64_t start, int64_t len);
 KtStorage *kt_bytes_to_i64_array(KtCtx *ctx, const KtStorage *bytes);
 KtStorage *kt_bytes_from_str(KtCtx *ctx, const KtStorage *s);
@@ -704,21 +752,107 @@ KtStorage *kt_format_spec_str(KtCtx *ctx, const KtStorage *v, const char *spec, 
 KtStorage *kt_format_spec_bool(KtCtx *ctx, int v, const char *spec, size_t spec_len);
 
 /* ---- Checked & Fixed-Width Numeric Helpers ------------------------------ */
-int64_t kt_i64_add(KtCtx *ctx, int64_t a, int64_t b);
-int64_t kt_i64_sub(KtCtx *ctx, int64_t a, int64_t b);
-int64_t kt_i64_mul(KtCtx *ctx, int64_t a, int64_t b);
-int64_t kt_i64_neg(KtCtx *ctx, int64_t a);
-int64_t kt_i64_quot(KtCtx *ctx, int64_t a, int64_t b);
-int64_t kt_i64_rem(KtCtx *ctx, int64_t a, int64_t b);
-int64_t kt_i64_floor_mod(KtCtx *ctx, int64_t a, int64_t b);
-int64_t kt_i64_shl(KtCtx *ctx, int64_t a, int64_t b);
-int64_t kt_i64_shr(KtCtx *ctx, int64_t a, int64_t b);
-int64_t kt_i64_wrapping_add(int64_t a, int64_t b);
-int64_t kt_i64_wrapping_sub(int64_t a, int64_t b);
-int64_t kt_i64_wrapping_mul(int64_t a, int64_t b);
-int kt_i64_checked_add(int64_t a, int64_t b, int64_t *out);
-int kt_i64_checked_sub(int64_t a, int64_t b, int64_t *out);
-int kt_i64_checked_mul(int64_t a, int64_t b, int64_t *out);
+static inline int64_t kt_u64_to_i64(uint64_t u) {
+    int64_t s;
+    memcpy(&s, &u, sizeof s);
+    return s;
+}
+KT_RT_INLINE int kt_i64_checked_add(int64_t a, int64_t b, int64_t *out) {
+#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 5)
+    int64_t r;
+    if (__builtin_add_overflow(a, b, &r)) return 0;
+    if (out) *out = r;
+#else
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return 0;
+    if (out) *out = a + b;
+#endif
+    return 1;
+}
+KT_RT_INLINE int kt_i64_checked_sub(int64_t a, int64_t b, int64_t *out) {
+#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 5)
+    int64_t r;
+    if (__builtin_sub_overflow(a, b, &r)) return 0;
+    if (out) *out = r;
+#else
+    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return 0;
+    if (out) *out = a - b;
+#endif
+    return 1;
+}
+KT_RT_INLINE int kt_i64_checked_mul(int64_t a, int64_t b, int64_t *out) {
+#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 5)
+    int64_t r;
+    if (__builtin_mul_overflow(a, b, &r)) return 0;
+    if (out) *out = r;
+#else
+    if (a == 0 || b == 0) {
+        if (out) *out = 0;
+        return 1;
+    }
+    int neg = (a < 0) != (b < 0);
+    uint64_t ua = a < 0 ? (0ULL - (uint64_t)a) : (uint64_t)a;
+    uint64_t ub = b < 0 ? (0ULL - (uint64_t)b) : (uint64_t)b;
+    uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
+    if (ua > limit / ub) return 0;
+    uint64_t prod = ua * ub;
+    if (out) *out = neg ? kt_u64_to_i64(0ULL - prod) : (int64_t)prod;
+#endif
+    return 1;
+}
+KT_RT_INLINE int64_t kt_i64_add(KtCtx *c, int64_t a, int64_t b) {
+    int64_t r = 0;
+    if (!kt_i64_checked_add(a, b, &r)) kt_trap(c, KT_ERR_OVERFLOW, 0, "arithmetic: i64 add overflow");
+    return r;
+}
+KT_RT_INLINE int64_t kt_i64_sub(KtCtx *c, int64_t a, int64_t b) {
+    int64_t r = 0;
+    if (!kt_i64_checked_sub(a, b, &r)) kt_trap(c, KT_ERR_OVERFLOW, 0, "arithmetic: i64 sub overflow");
+    return r;
+}
+KT_RT_INLINE int64_t kt_i64_mul(KtCtx *c, int64_t a, int64_t b) {
+    int64_t r = 0;
+    if (!kt_i64_checked_mul(a, b, &r)) kt_trap(c, KT_ERR_OVERFLOW, 0, "arithmetic: i64 mul overflow");
+    return r;
+}
+KT_RT_INLINE int64_t kt_i64_neg(KtCtx *c, int64_t a) {
+    if (a == INT64_MIN) kt_trap(c, KT_ERR_OVERFLOW, 0, "arithmetic: i64 neg overflow");
+    return -a;
+}
+KT_RT_INLINE int64_t kt_i64_quot(KtCtx *c, int64_t a, int64_t b) {
+    if (b == 0) kt_trap(c, KT_ERR_DIVZERO, 0, "arithmetic: division by zero");
+    if (a == INT64_MIN && b == -1) kt_trap(c, KT_ERR_OVERFLOW, 0, "arithmetic: i64 quot overflow");
+    return a / b;
+}
+KT_RT_INLINE int64_t kt_i64_rem(KtCtx *c, int64_t a, int64_t b) {
+    if (b == 0) kt_trap(c, KT_ERR_DIVZERO, 0, "arithmetic: division by zero");
+    if (b == -1) return 0;
+    return a % b;
+}
+KT_RT_INLINE int64_t kt_i64_floor_mod(KtCtx *c, int64_t a, int64_t b) {
+    if (b == 0) kt_trap(c, KT_ERR_DIVZERO, 0, "arithmetic: division by zero");
+    if (b == -1) return 0;
+    int64_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) r += b;
+    return r;
+}
+KT_RT_INLINE int64_t kt_i64_shl(KtCtx *c, int64_t a, int64_t b) {
+    if (b < 0 || b >= 64) kt_trap(c, KT_ERR_BOUNDS, 0, "bounds: shift");
+    return kt_u64_to_i64((uint64_t)a << (unsigned)b);
+}
+KT_RT_INLINE int64_t kt_i64_shr(KtCtx *c, int64_t a, int64_t b) {
+    if (b < 0 || b >= 64) kt_trap(c, KT_ERR_BOUNDS, 0, "bounds: shift");
+    return kt_u64_to_i64((uint64_t)a >> (unsigned)b);
+}
+KT_RT_INLINE int64_t kt_i64_wrapping_add(int64_t a, int64_t b) {
+    return kt_u64_to_i64((uint64_t)a + (uint64_t)b);
+}
+KT_RT_INLINE int64_t kt_i64_wrapping_sub(int64_t a, int64_t b) {
+    return kt_u64_to_i64((uint64_t)a - (uint64_t)b);
+}
+KT_RT_INLINE int64_t kt_i64_wrapping_mul(int64_t a, int64_t b) {
+    return kt_u64_to_i64((uint64_t)a * (uint64_t)b);
+}
+#undef KT_RT_INLINE
 int64_t kt_i64_saturating_add(int64_t a, int64_t b);
 int64_t kt_i64_saturating_sub(int64_t a, int64_t b);
 int64_t kt_i64_saturating_mul(int64_t a, int64_t b);

@@ -1411,7 +1411,7 @@ KT_MAYBE_UNUSED static int64_t kt_c11_dev_run(KtCtx *kt_ctx, int64_t kt_h, int64
     kt_d->take_out = kt_c11_dev_grow(kt_ctx, kt_d->take_out, &kt_d->captake_out, (size_t)kt_m + 1, sizeof(KtValue));
     for (uint32_t kt_i = 0; kt_i < kt_m; kt_i++) {
         KtDevBox *kt_o = kt_c11_dev_box(kt_ctx, kt_d, kt_h, kt_d->run_out[kt_i]);
-        kt_d->take_out[kt_i] = kt_ref_inline(&kt_o->h);
+        kt_d->take_out[kt_i] = kt_ref(&kt_o->h);
         kt_d->ntake_out = (size_t)kt_i + 1;
     }
     kt_d->ntake_out = kt_m;
