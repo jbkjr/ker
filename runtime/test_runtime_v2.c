@@ -1267,6 +1267,11 @@ static void string_and_format_test(KtCtx *c) {
     uint8_t raw_b[] = {0, 0xff, 0x80, 0x00};
     KtStorage *bs = kt_bytes_new(c, raw_b, sizeof raw_b);
     assert(bs->dtype == KT_DTYPE_BYTES && bs->bytes == 4 && memcmp(bs->data, raw_b, 4) == 0);
+    uint64_t before = kt_stats(c).allocations;
+    KtStorage *ints = kt_bytes_to_i64_array(c, bs);
+    assert(kt_stats(c).allocations == before + 1 && kt_array_len(ints) == sizeof raw_b);
+    for (size_t i = 0; i < sizeof raw_b; ++i) assert(kt_array_get_i64(c, ints, i) == raw_b[i]);
+    kt_drop(c, &ints->h);
     kt_drop(c, &bs->h);
 
     assert(kt_stats(c).live_blocks == 0 && kt_stats(c).live_bytes == 0);

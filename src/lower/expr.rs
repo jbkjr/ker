@@ -970,6 +970,13 @@ impl<'r> Lowerer<'r> {
     fn assign_stmt(&mut self, cx: &mut FnCx, target: &'r Place, op: Option<AssignOp>, value: &'r Expr, span: Span, b: &mut Binds) {
         let r = self.r;
         let Some(Res::Local(RLocal(root))) = r.res.get(&target.id).copied() else { return };
+        // A plain overwrite needs no read of the old value. Reading after
+        // the RHS keeps xs live across xs = push(xs, x), forcing a copy.
+        if target.segs.is_empty() && op.is_none() {
+            let v = self.atom(cx, value, b);
+            self.write_binder(cx, root, v, b);
+            return;
+        }
         let root_ty = self.t.binder_types.get(&root).map(|t| self.conc(cx, t)).unwrap_or(Ty::Error);
         // Index operands first, left to right, then the value.
         let mut steps: Vec<(PlaceStep, Ty, Ty)> = Vec::new();

@@ -2877,8 +2877,11 @@ KtStorage *kt_bytes_slice(KtCtx *c, const KtStorage *b, int64_t start, int64_t l
 KtStorage *kt_bytes_to_i64_array(KtCtx *c, const KtStorage *b) {
     if (!b || b->dtype != KT_DTYPE_BYTES) kt_trap(c, KT_ERR_INVALID, 0, "bytes_to_array dtype");
     size_t n = (size_t)b->bytes;
-    KtStorage *a = kt_array_new_i64(c, NULL, 0U);
-    for (size_t i = 0; i < n; i++) a = kt_array_push_i64(c, a, (int64_t)((const unsigned char *)b->data)[i]);
+    size_t bytes = mul(c, n, sizeof(int64_t));
+    KtStorage *a = storage_alloc(c, KT_DTYPE_I64, bytes, bytes, 0);
+    const uint8_t *src = b->data;
+    int64_t *dst = a->data;
+    for (size_t i = 0; i < n; i++) dst[i] = src[i];
     return a;
 }
 
