@@ -5890,15 +5890,17 @@ impl<'p> Lx<'p> {
     /// operation name and the collection.
     fn coll_prim(&self, f: FnId) -> Option<(String, RtColl)> {
         let func = &self.p.functions[f.index()];
-        if !func.captures.is_empty() {
+        if !func.captures.is_empty() || func.kind != ir::FnKind::Def
+            || self.p.sources.get(func.source as usize).map(String::as_str) != Some(crate::driver::PRELUDE_NAME)
+        {
             return None;
         }
         let base = func.name.split('<').next()?;
         let (module, op) = base.split_once("::")?;
         // Exactly the prelude functions over the representation.
         let kind = match (module, op) {
-            ("dict", "empty" | "insert" | "insert_new" | "get" | "contains" | "remove" | "len" | "entries" | "keys" | "values" | "same_bindings") => CollKind::Dict,
-            ("sorted_dict", "empty" | "insert" | "get" | "contains" | "remove" | "len" | "entries" | "keys" | "values" | "min_entry" | "max_entry" | "range") => CollKind::Sorted,
+            ("dict", "empty" | "insert" | "insert_new" | "get" | "get_or" | "contains" | "remove" | "len" | "entries" | "keys" | "values" | "same_bindings") => CollKind::Dict,
+            ("sorted_dict", "empty" | "insert" | "get" | "get_or" | "contains" | "remove" | "len" | "entries" | "keys" | "values" | "min_entry" | "max_entry" | "range") => CollKind::Sorted,
             ("set", "empty" | "insert" | "contains" | "remove" | "to_array" | "len" | "min" | "max" | "range") => CollKind::Set,
             _ => return None,
         };
@@ -6049,25 +6051,6 @@ impl<'p> Lx<'p> {
         Ok(self.wrap_lets(lets, lp, sp))
     }
 
-    /// `Option[t]` from a runtime `(found, value)` result (`unit` when absent).
-    fn coll_option(&mut self, sc: &Scope, call: E, t: &IrType) -> R<E> {
-        let sp = sc.sp;
-        let ot = self.std_ty(sc, "Option", vec![t.clone()])?;
-        let omt = self.tyx(sc, &ot)?;
-        let bt = self.t_prim("Bool");
-        let vt = self.t_value();
-        let (b, x) = (self.fresh_local(), self.fresh_local());
-        let none = self.ctor_sym(&ot, 0).map_err(|m| self.uns(sc, m))?;
-        let some = self.ctor_sym(&ot, 1).map_err(|m| self.uns(sc, m))?;
-        let xv = self.var(x, vt, sp);
-        let v = self.unbox(sc, xv, t)?;
-        let s = self.mk(omt, M::Construct(some, vec![v]), sp);
-        let n = self.mk(omt, M::Construct(none, vec![]), sp);
-        let bv = self.var(b, bt, sp);
-        let body = self.if_(bv, s, n, sp);
-        Ok(self.mk(omt, M::Match(call, vec![(Pattern::Tuple(vec![Pattern::Bind(b), Pattern::Bind(x)]), body)]), sp))
-    }
-
     /// `Option[t]` from a runtime `(found, key, value)` min/max result.
     fn coll_extreme(&mut self, sc: &Scope, call: E, c: &RtColl, entry: bool) -> R<E> {
         let sp = sc.sp;
@@ -6137,19 +6120,33 @@ impl<'p> Lx<'p> {
                 };
                 self.rt(o, ct, vec![arg(0)?, k], sp)
             }
-            (K::Dict | K::Sorted, "get") => {
-                let k = self.boxv(sc, arg(1)?, &key)?;
-                let o = if c.kind == K::Dict { RtOp::DictGet } else { RtOp::SortedGet };
-                let call = self.rt(o, pt, vec![arg(0)?, k], sp);
-                self.coll_option(sc, call, &val)?
-            }
-            (K::Dict | K::Sorted, "contains") => {
+            (K::Dict | K::Sorted, "get" | "get_or" | "contains") => {
                 let k = self.boxv(sc, arg(1)?, &key)?;
                 let o = if c.kind == K::Dict { RtOp::DictGet } else { RtOp::SortedGet };
                 let call = self.rt(o, pt, vec![arg(0)?, k], sp);
                 let (b, x) = (self.fresh_local(), self.fresh_local());
-                let bv = self.var(b, bt, sp);
-                self.mk(bt, M::Match(call, vec![(Pattern::Tuple(vec![Pattern::Bind(b), Pattern::Bind(x)]), bv)]), sp)
+                let found = self.var(b, bt, sp);
+                // All three consume the runtime's (found, value) directly.
+                // Only get constructs an Option. The default is an already
+                // evaluated argument, and a miss never unboxes the unit slot.
+                let body = if op == "contains" {
+                    found
+                } else {
+                    let xv = self.var(x, vt, sp);
+                    let v = self.unbox(sc, xv, &val)?;
+                    if op == "get_or" {
+                        self.if_(found, v, arg(2)?, sp)
+                    } else {
+                        let ot = self.std_ty(sc, "Option", vec![val])?;
+                        let omt = self.tyx(sc, &ot)?;
+                        let none = self.ctor_sym(&ot, 0).map_err(|m| self.uns(sc, m))?;
+                        let some = self.ctor_sym(&ot, 1).map_err(|m| self.uns(sc, m))?;
+                        let yes = self.mk(omt, M::Construct(some, vec![v]), sp);
+                        let no = self.mk(omt, M::Construct(none, vec![]), sp);
+                        self.if_(found, yes, no, sp)
+                    }
+                };
+                self.mk(self.ety(body), M::Match(call, vec![(Pattern::Tuple(vec![Pattern::Bind(b), Pattern::Bind(x)]), body)]), sp)
             }
             (K::Set, "contains") => {
                 let k = self.boxv(sc, arg(1)?, &key)?;
