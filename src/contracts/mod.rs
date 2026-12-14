@@ -250,6 +250,11 @@ struct Prover<'r> {
 /// recursively stay in the set.
 fn kernel_only_fns(r: &Resolved) -> HashSet<NodeId> {
     let is_kernel = |d: DefId| r.fn_decl(d).is_some_and(|f| f.attrs.iter().any(|a| a.kind == AttrKind::Kernel));
+    // Candidates: user functions reachable from a kernel.
+    let mut work: Vec<DefId> = r.defs.iter().filter(|d| !d.is_std && d.kind == DefKind::Fn && is_kernel(d.id)).map(|d| d.id).collect();
+    if work.is_empty() {
+        return HashSet::new();
+    }
     let n = r.graph.edges.len();
     let mut users: Vec<Vec<DefId>> = vec![Vec::new(); n];
     for (i, deps) in r.graph.edges.iter().enumerate() {
@@ -259,9 +264,7 @@ fn kernel_only_fns(r: &Resolved) -> HashSet<NodeId> {
             }
         }
     }
-    // Candidates: user functions reachable from a kernel.
     let mut set: HashSet<DefId> = HashSet::new();
-    let mut work: Vec<DefId> = r.defs.iter().filter(|d| !d.is_std && d.kind == DefKind::Fn && is_kernel(d.id)).map(|d| d.id).collect();
     while let Some(d) = work.pop() {
         if set.insert(d) {
             work.extend(r.graph.edges[d.index()].iter().copied().filter(|x| {

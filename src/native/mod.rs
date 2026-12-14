@@ -416,6 +416,21 @@ fn compiler_candidates(opts: &NativeOptions) -> Vec<Vec<String>> {
     }
 }
 
+fn select_runtime(opts: &NativeOptions, pic: bool) -> Result<(crate::native_rt::RtBuildOpts, crate::native_rt::RtArtifact, String), NativeError> {
+    use crate::native_rt::{default_cache_root, ensure_with_version, RtBuildOpts};
+    let root = default_cache_root();
+    let mut error = String::new();
+    for cc in compiler_candidates(opts) {
+        let config = RtBuildOpts { cc, opt_level: opts.opt_level, sanitize: opts.sanitize, pic, numerical: opts.numerical };
+        match ensure_with_version(&root, &config) {
+            Ok((rt, version)) => return Ok((config, rt, version)),
+            Err(e) => error = e,
+        }
+    }
+    let code = if error.contains("No such file") || error.contains("not found") { "E_CC_NOT_FOUND" } else { "E_CC_FAILED" };
+    Err(NativeError::new(code, format!("building libkerrt.a: {error}")))
+}
+
 pub(crate) fn with_dsym(p: &Path) -> PathBuf {
     let mut s = p.as_os_str().to_os_string();
     s.push(".dSYM");
@@ -500,20 +515,7 @@ pub fn build_binary(
     };
     let lowered = lower(program, opts)?;
     let c = &lowered.c;
-    let candidates = compiler_candidates(opts);
-    // The runtime archive, built once per compiler configuration.
-    let mut rt_opts = crate::native_rt::RtBuildOpts { cc: candidates[0].clone(), opt_level: opts.opt_level, sanitize: opts.sanitize, pic: opts.shared, numerical: opts.numerical };
-    let mut rt = crate::native_rt::ensure_libkerrt(&rt_opts);
-    if rt.is_err() && candidates.len() > 1 {
-        for cand in &candidates[1..] {
-            rt_opts.cc = cand.clone();
-            rt = crate::native_rt::ensure_libkerrt(&rt_opts);
-            if rt.is_ok() {
-                break;
-            }
-        }
-    }
-    let rt = rt.map_err(|e| NativeError::new(if e.contains("No such file") || e.contains("not found") { "E_CC_NOT_FOUND" } else { "E_CC_FAILED" }, format!("building libkerrt.a: {e}")))?;
+    let (rt_opts, rt, version_text) = select_runtime(opts, opts.shared)?;
     // A private fresh staging directory prevents accidental clobbering of
     // another invocation's C translation unit.
     let mut builder = fs::DirBuilder::new();
@@ -613,13 +615,6 @@ pub fn build_binary(
         flags.push("-ldl".into());
     }
     let argv = rt_opts.cc.clone();
-    let version_text = Command::new(&argv[0])
-        .args(&argv[1..])
-        .arg("--version")
-        .output()
-        .ok()
-        .and_then(|v| String::from_utf8(v.stdout).ok())
-        .unwrap_or_default();
     // GCC (not Clang) gives up var-tracking assignments for the large
     // functions the back end emits when debug info is on (`-g`, as under
     // `--sanitize`) and says so in a note with source context. Turning it

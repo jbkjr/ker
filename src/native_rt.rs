@@ -206,6 +206,11 @@ pub fn default_cache_root() -> PathBuf {
 
 /// [`ensure_libkerrt`] against an explicit cache root.
 pub fn ensure_libkerrt_in(cache_root: &Path, opts: &RtBuildOpts) -> Result<RtArtifact, String> {
+    ensure_with_version(cache_root, opts).map(|(rt, _)| rt)
+}
+
+/// The driver needs the same compiler identification used to key the archive.
+pub(crate) fn ensure_with_version(cache_root: &Path, opts: &RtBuildOpts) -> Result<(RtArtifact, String), String> {
     if opts.cc.is_empty() || opts.cc[0].trim().is_empty() {
         return Err("libkerrt: empty C compiler command".into());
     }
@@ -216,7 +221,11 @@ pub fn ensure_libkerrt_in(cache_root: &Path, opts: &RtBuildOpts) -> Result<RtArt
         ));
     }
     let version = cc_version(&opts.cc)?;
-    let key = cache_key(opts, &version);
+    let rt = ensure_cached(cache_root, opts, cache_key(opts, &version))?;
+    Ok((rt, version))
+}
+
+fn ensure_cached(cache_root: &Path, opts: &RtBuildOpts, key: String) -> Result<RtArtifact, String> {
     let rt_root = cache_root.join("rt");
     create_private_dir_all(&rt_root)?;
     let entry = rt_root.join(&key);

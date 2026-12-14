@@ -22,7 +22,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{compiler_candidates, compiler_warnings, is_gcc, tco_errors, NativeError, NativeOptions};
+use super::{compiler_warnings, is_gcc, tco_errors, NativeError, NativeOptions};
 use crate::core_ir::{FnKind, Program};
 use crate::mir::Sym;
 
@@ -1371,19 +1371,8 @@ fn toolchain(opts: &NativeOptions) -> Result<Toolchain, NativeError> {
     if opts.opt_level > 3 {
         return Err(NativeError::new("E_CC_FAILED", "optimization level must be 0–3"));
     }
-    let candidates = compiler_candidates(opts);
-    let mut rt_opts = crate::native_rt::RtBuildOpts { cc: candidates[0].clone(), opt_level: opts.opt_level, sanitize: opts.sanitize, pic: false, numerical: opts.numerical };
-    let mut rt = crate::native_rt::ensure_libkerrt(&rt_opts);
-    for cand in candidates.iter().skip(1) {
-        if rt.is_ok() {
-            break;
-        }
-        rt_opts.cc = cand.clone();
-        rt = crate::native_rt::ensure_libkerrt(&rt_opts);
-    }
-    let rt = rt.map_err(|e| NativeError::new(if e.contains("No such file") || e.contains("not found") { "E_CC_NOT_FOUND" } else { "E_CC_FAILED" }, format!("building libkerrt.a: {e}")))?;
+    let (rt_opts, rt, version) = super::select_runtime(opts, false)?;
     let argv = rt_opts.cc.clone();
-    let version = Command::new(&argv[0]).args(&argv[1..]).arg("--version").output().ok().and_then(|v| String::from_utf8(v.stdout).ok()).unwrap_or_default();
     Ok(Toolchain { gcc: is_gcc(&version), argv, rt_opts, rt })
 }
 
