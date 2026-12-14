@@ -332,6 +332,53 @@ impl<'p, 'h> Machine<'p, 'h> {
         })
     }
 
+    fn comparison(cmp: CmpOp, o: Option<Ordering>) -> Value<'p> {
+        Value::Bool(match cmp {
+            CmpOp::Eq => o == Some(Ordering::Equal),
+            CmpOp::Ne => o != Some(Ordering::Equal),
+            CmpOp::Lt => o == Some(Ordering::Less),
+            CmpOp::Le => matches!(o, Some(Ordering::Less | Ordering::Equal)),
+            CmpOp::Gt => o == Some(Ordering::Greater),
+            CmpOp::Ge => matches!(o, Some(Ordering::Greater | Ordering::Equal)),
+        })
+    }
+
+    pub(super) fn int_binary(&self, op: BuiltinOp, x: i64, y: i64) -> R<Option<Value<'p>>> {
+        use BuiltinOp::*;
+        Ok(Some(match op {
+            Compare(cmp) => Self::comparison(cmp, Some(x.cmp(&y))),
+            IntAdd => self.checked(x.checked_add(y), || format!("{} + {}", x, y))?,
+            IntSub => self.checked(x.checked_sub(y), || format!("{} - {}", x, y))?,
+            IntMul => self.checked(x.checked_mul(y), || format!("{} * {}", x, y))?,
+            IntQuot => {
+                if y == 0 {
+                    return Err(self.div_zero(format!("int::quot({}, 0)", x)));
+                }
+                self.checked(x.checked_div(y), || format!("int::quot({}, {})", x, y))?
+            }
+            IntRem => {
+                if y == 0 {
+                    return Err(self.div_zero(format!("int::rem({}, 0)", x)));
+                }
+                Value::Int(x.wrapping_rem(y))
+            }
+            WrappingAdd => Value::Int(x.wrapping_add(y)),
+            WrappingSub => Value::Int(x.wrapping_sub(y)),
+            WrappingMul => Value::Int(x.wrapping_mul(y)),
+            BitXor => Value::Int(x ^ y),
+            BitAnd => Value::Int(x & y),
+            BitShr => {
+                let n = self.shift(y, "bit_shr")?;
+                Value::Int(((x as u64) >> n) as i64)
+            }
+            BitShl => {
+                let n = self.shift(y, "bit_shl")?;
+                Value::Int(((x as u64) << n) as i64)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
     pub(super) fn builtin(&mut self, op: BuiltinOp, args: &'p [Atom], mv: Option<&[u32]>) -> R<Value<'p>> {
         use BuiltinOp::*;
         let mut operands: [Value<'p>; 3] = Default::default();
@@ -393,50 +440,13 @@ impl<'p, 'h> Machine<'p, 'h> {
             FloatSameBits => Value::Bool(self.float(&a)?.to_bits() == self.float(&b)?.to_bits()),
             AdStopGradient => a,
             AdGrad | AdValueAndGrad | AdJvp | AdVjp => return Err(self.internal("an `ad::` transform reached the evaluator untransformed")),
-            IntAdd => {
-                let (x, y) = (self.int(&a)?, self.int(&b)?);
-                self.checked(x.checked_add(y), || format!("{} + {}", x, y))?
-            }
-            IntSub => {
-                let (x, y) = (self.int(&a)?, self.int(&b)?);
-                self.checked(x.checked_sub(y), || format!("{} - {}", x, y))?
-            }
-            IntMul => {
-                let (x, y) = (self.int(&a)?, self.int(&b)?);
-                self.checked(x.checked_mul(y), || format!("{} * {}", x, y))?
-            }
             IntNeg => {
                 let x = self.int(&a)?;
                 self.checked(x.checked_neg(), || format!("-({})", x))?
             }
-            IntQuot => {
-                let (x, y) = (self.int(&a)?, self.int(&b)?);
-                if y == 0 {
-                    return Err(self.div_zero(format!("int::quot({}, 0)", x)));
-                }
-                self.checked(x.checked_div(y), || format!("int::quot({}, {})", x, y))?
-            }
-            IntRem => {
-                let (x, y) = (self.int(&a)?, self.int(&b)?);
-                if y == 0 {
-                    return Err(self.div_zero(format!("int::rem({}, 0)", x)));
-                }
-                Value::Int(x.wrapping_rem(y))
-            }
-            WrappingAdd => Value::Int(self.int(&a)?.wrapping_add(self.int(&b)?)),
-            WrappingSub => Value::Int(self.int(&a)?.wrapping_sub(self.int(&b)?)),
-            WrappingMul => Value::Int(self.int(&a)?.wrapping_mul(self.int(&b)?)),
-            BitXor => Value::Int(self.int(&a)? ^ self.int(&b)?),
-            BitAnd => Value::Int(self.int(&a)? & self.int(&b)?),
-            BitShr => {
-                let (x, n) = (self.int(&a)?, self.int(&b)?);
-                let n = self.shift(n, "bit_shr")?;
-                Value::Int(((x as u64) >> n) as i64)
-            }
-            BitShl => {
-                let (x, n) = (self.int(&a)?, self.int(&b)?);
-                let n = self.shift(n, "bit_shl")?;
-                Value::Int(((x as u64) << n) as i64)
+            IntAdd | IntSub | IntMul | IntQuot | IntRem | WrappingAdd | WrappingSub | WrappingMul | BitXor | BitAnd | BitShr | BitShl => {
+                self.int_binary(op, self.int(&a)?, self.int(&b)?)?
+                    .ok_or_else(|| self.internal("expected binary integer op"))?
             }
             FloatAdd => Value::Float(self.float(&a)? + self.float(&b)?),
             FloatSub => Value::Float(self.float(&a)? - self.float(&b)?),
@@ -461,14 +471,7 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             Compare(cmp) => {
                 let o = if self.core.is_empty() { compare_checked(&a, &b, false).map_err(|_| self.too_deep())? } else { self.compare_hooked(&a, &b, matches!(cmp, CmpOp::Eq | CmpOp::Ne))? };
-                Value::Bool(match cmp {
-                    CmpOp::Eq => o == Some(Ordering::Equal),
-                    CmpOp::Ne => o != Some(Ordering::Equal),
-                    CmpOp::Lt => o == Some(Ordering::Less),
-                    CmpOp::Le => matches!(o, Some(Ordering::Less | Ordering::Equal)),
-                    CmpOp::Gt => o == Some(Ordering::Greater),
-                    CmpOp::Ge => matches!(o, Some(Ordering::Greater | Ordering::Equal)),
-                })
+                Self::comparison(cmp, o)
             }
             TotalCmp => {
                 let o = if self.core.is_empty() { key_cmp_checked(&a, &b).map_err(|_| self.too_deep())? } else { self.total_cmp_hooked(&a, &b)? };

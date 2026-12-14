@@ -1373,7 +1373,39 @@ impl<'p, 'h> Machine<'p, 'h> {
         }
     }
 
+    // Integers own no references. Copy them straight from the activation
+    // without consulting the last-use map or building temporary Values.
+    fn local_int(&self, atom: &Atom) -> Option<i64> {
+        match atom {
+            Atom::Int(i) => Some(*i),
+            Atom::Local(l) => match self.env.get(l.index())? {
+                Value::Int(i) => Some(*i),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn eval_let(&mut self, var: LocalId, rhs: &'p IrRhs, body: &'p IrExpr) -> R<Step<'p>> {
+        let scalar = match rhs {
+            IrRhs::Atom(a) => self.local_int(a).map(Value::Int),
+            IrRhs::Assign { var: dst, value } => self.local_int(value).map(|n| {
+                self.bind(*dst, Value::Int(n));
+                Value::Unit
+            }),
+            IrRhs::Builtin { op, args, .. } => match args.as_slice() {
+                [a, b] => match (self.local_int(a), self.local_int(b)) {
+                    (Some(x), Some(y)) => self.int_binary(*op, x, y)?,
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(v) = scalar {
+            self.bind(var, v);
+            return Ok(Step::Eval(body));
+        }
         let tail_ret = self.tail && self.pending_ev.is_empty() && matches!(body, IrExpr::Atom(Atom::Local(l)) if *l == var);
         self.eval_rhs(var, rhs, body, tail_ret)
     }
