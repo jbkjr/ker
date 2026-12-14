@@ -763,6 +763,20 @@ static void test_scatter_new_intlike(KtCtx *c, void *arg) {
     kt_drop(c, &ids->h);
 }
 
+static void test_unused_stride(KtCtx *c, void *arg) {
+    (void)arg;
+    for (int width = 0; width <= 1; width++) {
+        /* No element uses the inner stride. Converting it to bytes would overflow. */
+        int64_t dims[] = {2, width}, strides[] = {1, INT64_MAX};
+        double data[] = {2.0, 3.0};
+        KtStorage *s = kt_storage_new(c, KT_DTYPE_F64, data, sizeof data);
+        KtShape *shape = kt_shape_new(c, 2, dims, strides);
+        KtTensor *t = kt_tensor_new(c, s, shape, 0);
+        CHECK(kt_tg_sum_f(c, t, 1) == (width ? 5.0 : 0.0));
+        kt_drop(c, &t->h);
+    }
+}
+
 int main(void) {
     expect_trap(trap_pad_negative, KT_ERR_BOUNDS);
     expect_trap(trap_pad_overflow, KT_ERR_OVERFLOW);
@@ -772,6 +786,7 @@ int main(void) {
     KtCtx *c = kt_ctx_new();
     CHECK(c != NULL);
     CHECK(kt_ctx_run(c, test_scatter_new_intlike, NULL) == K_OK);
+    CHECK(kt_ctx_run(c, test_unused_stride, NULL) == K_OK);
     CHECK(kt_stats(c).live_bytes == 0);
     kt_ctx_free(c);
     puts("GLUE_C_ASAN_OK");

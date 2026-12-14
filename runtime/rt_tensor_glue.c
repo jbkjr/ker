@@ -5,6 +5,8 @@
  * oracle's order and rounding rules. */
 #if defined(__clang__)
 # pragma STDC FP_CONTRACT OFF
+#elif defined(__GNUC__)
+# pragma GCC optimize ("fp-contract=off")
 #endif
 #include "rt_tensor_glue.h"
 
@@ -136,41 +138,73 @@ static void d_free(D *x) {
     x->i = NULL;
 }
 
-static void d_load(KtCtx *c, const KtTensor *t, D *x) {
-    uint32_t nd = kt_tensor_ndim(t);
-    d_init(c, x, kt_tensor_dtype(t), nd, kt_tensor_dims(t));
-    int64_t idx[TG_MAX] = {0};
-    for (size_t k = 0; k < x->n; k++) {
-        if (x->isint) x->i[k] = kt_tensor_get_i64(c, t, idx);
-        else x->f[k] = kt_tensor_get_f64(c, t, idx);
-        bump(nd, x->d, idx);
+/* The glue reads storage directly, so it applies rt_tensor.c's check_tensor
+ * before any rank-sized array or axis loop. */
+static void tg_check(KtCtx *c, const KtTensor *t) {
+    if (!t || !t->storage || !t->shape || !kt_tensor_dtype_valid(t->storage->dtype) ||
+        t->ndim != t->shape->ndim || t->ndim > TG_MAX) kt_trap(c, KT_ERR_INVALID, 0, "invalid tensor");
+}
+
+/* Row-major dense copy of t whose axis k is t's axis perm[k] (NULL: t's own
+ * order). Floats widen to f64, integers and Bool to i64. Each innermost row
+ * has one byte step, so views of any stride load in a tight typed loop. */
+static void d_load_perm(KtCtx *c, const KtTensor *t, const uint32_t *perm, D *x) {
+    tg_check(c, t);
+    uint32_t nd = t->ndim;
+    int64_t dims[TG_MAX] = {0}, st[TG_MAX] = {0}, idx[TG_MAX] = {0};
+    for (uint32_t k = 0; k < nd; k++) {
+        dims[k] = kt_tensor_dims(t)[perm ? perm[k] : k];
+        st[k] = kt_tensor_strides(t)[perm ? perm[k] : k];
+    }
+    d_init(c, x, t->storage->dtype, nd, dims);
+    if (!x->n) return;
+    /* Every axis is nonempty here. A size-1 axis may carry any stride: it is
+     * only ever multiplied by index 0, and never by the element size. */
+    ptrdiff_t es = (ptrdiff_t)kt_dtype_size(x->dt);
+    size_t row = nd ? (size_t)dims[nd - 1] : 1u;
+    ptrdiff_t step = row > 1u ? (ptrdiff_t)st[nd - 1] * es : 0;
+    const unsigned char *base = (const unsigned char *)t->storage->data + t->byte_offset;
+    for (size_t k = 0; k < x->n; k += row) {
+        ptrdiff_t off = 0;
+        for (uint32_t a = 0; a + 1u < nd; a++) off += (ptrdiff_t)idx[a] * (ptrdiff_t)st[a];
+        const unsigned char *p = base + off * es;
+#define TG_LOAD(T, dst, conv) \
+        for (size_t j = 0; j < row; j++) { T v; memcpy(&v, p + (ptrdiff_t)j * step, sizeof v); dst[k + j] = conv; } break
+        switch (x->dt) {
+        case KT_DTYPE_F64: TG_LOAD(double, x->f, v);
+        case KT_DTYPE_F32: TG_LOAD(float, x->f, (double)v);
+        case KT_DTYPE_BF16: TG_LOAD(uint16_t, x->f, (double)kt_bf16_to_f32(v));
+        case KT_DTYPE_F16: TG_LOAD(uint16_t, x->f, (double)kt_f16_to_f32(v));
+        case KT_DTYPE_I64: TG_LOAD(int64_t, x->i, v);
+        case KT_DTYPE_I32: TG_LOAD(int32_t, x->i, (int64_t)v);
+        default: TG_LOAD(uint8_t, x->i, v ? 1 : 0);
+        }
+#undef TG_LOAD
+        if (nd > 1u) bump(nd - 1u, dims, idx);
     }
 }
 
+static void d_load(KtCtx *c, const KtTensor *t, D *x) { d_load_perm(c, t, NULL, x); }
+
 /* Builds a tensor from x (rounding floats to the dtype); frees x. */
 static KtTensor *d_store(KtCtx *c, D *x) {
-    size_t es = kt_dtype_size(x->dt);
-    unsigned char *buf = (unsigned char *)tg_alloc(c, x->n, es);
-    for (size_t k = 0; k < x->n; k++) {
-        unsigned char *p = buf + k * es;
-        switch (x->dt) {
-        case KT_DTYPE_F64: { double v = x->f[k]; memcpy(p, &v, 8); break; }
-        case KT_DTYPE_F32: { float v = (float)x->f[k]; memcpy(p, &v, 4); break; }
-        case KT_DTYPE_BF16: { uint16_t v = kt_f32_to_bf16(tg_round_odd(x->f[k])); memcpy(p, &v, 2); break; }
-        case KT_DTYPE_F16: { uint16_t v = kt_f32_to_f16(tg_round_odd(x->f[k])); memcpy(p, &v, 2); break; }
-        case KT_DTYPE_I64: { int64_t v = x->i[k]; memcpy(p, &v, 8); break; }
-        case KT_DTYPE_I32: {
-            if (x->i[k] < INT32_MIN || x->i[k] > INT32_MAX) kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: value does not fit I32");
-            int32_t v = (int32_t)x->i[k];
-            memcpy(p, &v, 4);
-            break;
-        }
-        case KT_DTYPE_BOOL: p[0] = x->i[k] ? 1 : 0; break;
-        default: break;
-        }
+    for (size_t k = 0; x->dt == KT_DTYPE_I32 && k < x->n; k++) {
+        if (x->i[k] >= INT32_MIN && x->i[k] <= INT32_MAX) continue;
+        d_free(x);
+        kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: value does not fit I32");
     }
-    KtTensor *t = kt_tensor_from_data(c, x->dt, x->nd, x->d, buf, x->n * es);
-    free(buf);
+    KtTensor *t = kt_tensor_zeros(c, x->dt, x->nd, x->d);
+#define TG_STORE(T, conv) { T *p = (T *)t->storage->data; for (size_t k = 0; k < x->n; k++) p[k] = conv; } break
+    switch (x->dt) {
+    case KT_DTYPE_F64: TG_STORE(double, x->f[k]);
+    case KT_DTYPE_F32: TG_STORE(float, (float)x->f[k]);
+    case KT_DTYPE_BF16: TG_STORE(uint16_t, kt_f32_to_bf16(tg_round_odd(x->f[k])));
+    case KT_DTYPE_F16: TG_STORE(uint16_t, kt_f32_to_f16(tg_round_odd(x->f[k])));
+    case KT_DTYPE_I64: TG_STORE(int64_t, x->i[k]);
+    case KT_DTYPE_I32: TG_STORE(int32_t, (int32_t)x->i[k]);
+    default: TG_STORE(uint8_t, x->i[k] ? 1 : 0);
+    }
+#undef TG_STORE
     d_free(x);
     return t;
 }
@@ -997,86 +1031,106 @@ KtTensor *kt_tg_layernorm(KtCtx *c, KtTensor *t, KtTensor *gt, KtTensor *bt, dou
 
 /* ---- contractions ----------------------------------------------------- */
 
-static void dot_general_dense(KtCtx *c, D *a, D *b, uint32_t nb, const int64_t *lb, const int64_t *rb,
-                              uint32_t ncn, const int64_t *lc, const int64_t *rc, D *out) {
-    int64_t sa[TG_MAX] = {0}, sb[TG_MAX] = {0}, s = 1;
-    for (uint32_t k = a->nd; k-- > 0;) { sa[k] = s; s *= a->d[k]; }
-    s = 1;
-    for (uint32_t k = b->nd; k-- > 0;) { sb[k] = s; s *= b->d[k]; }
-    int64_t lf[TG_MAX] = {0}, rf[TG_MAX] = {0};
-    uint32_t nlf = 0, nrf = 0;
-    for (uint32_t k = 0; k < a->nd; k++) {
-        int used = 0;
-        for (uint32_t q = 0; q < nb; q++) used |= lb[q] == (int64_t)k;
-        for (uint32_t q = 0; q < ncn; q++) used |= lc[q] == (int64_t)k;
-        if (!used) lf[nlf++] = k;
-    }
-    for (uint32_t k = 0; k < b->nd; k++) {
-        int used = 0;
-        for (uint32_t q = 0; q < nb; q++) used |= rb[q] == (int64_t)k;
-        for (uint32_t q = 0; q < ncn; q++) used |= rc[q] == (int64_t)k;
-        if (!used) rf[nrf++] = k;
-    }
-    int64_t od[TG_MAX] = {0}, cd[TG_MAX] = {0};
-    uint32_t ond = 0;
-    for (uint32_t q = 0; q < nb; q++) od[ond++] = a->d[lb[q]];
-    for (uint32_t q = 0; q < nlf; q++) od[ond++] = a->d[lf[q]];
-    for (uint32_t q = 0; q < nrf; q++) od[ond++] = b->d[rf[q]];
-    for (uint32_t q = 0; q < ncn; q++) {
-        cd[q] = a->d[lc[q]];
-        if (cd[q] != b->d[rc[q]]) { d_free(a); d_free(b); kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: contracting dims differ"); }
-    }
-    for (uint32_t q = 0; q < nb; q++)
-        if (a->d[lb[q]] != b->d[rb[q]]) { d_free(a); d_free(b); kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: batch dims differ"); }
-    d_init(c, out, a->dt, ond, od);
-    size_t cn = numel_checked(c, ncn, cd);
-    int64_t oidx[TG_MAX] = {0};
-    for (size_t o = 0; o < out->n; o++) {
-        int64_t ab = 0, bb = 0;
-        for (uint32_t q = 0; q < nb; q++) { ab += oidx[q] * sa[lb[q]]; bb += oidx[q] * sb[rb[q]]; }
-        for (uint32_t q = 0; q < nlf; q++) ab += oidx[nb + q] * sa[lf[q]];
-        for (uint32_t q = 0; q < nrf; q++) bb += oidx[nb + nlf + q] * sb[rf[q]];
-        int64_t cidx[TG_MAX] = {0};
-        if (a->isint) {
-            int64_t acc = 0;
-            for (size_t k = 0; k < cn; k++) {
-                int64_t ai = ab, bi = bb, p = 0;
-                for (uint32_t q = 0; q < ncn; q++) { ai += cidx[q] * sa[lc[q]]; bi += cidx[q] * sb[rc[q]]; }
-                if (__builtin_mul_overflow(a->i[ai], b->i[bi], &p) ||
-                    (a->dt == KT_DTYPE_I32 && (p < INT32_MIN || p > INT32_MAX)) ||
-                    __builtin_add_overflow(acc, p, &acc) ||
-                    (a->dt == KT_DTYPE_I32 && (acc < INT32_MIN || acc > INT32_MAX))) {
-                    d_free(out); d_free(a); d_free(b);
-                    kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: dot_general");
-                }
-                bump(ncn, cd, cidx);
+static int tg_has(const int64_t *xs, uint32_t n, uint32_t v) {
+    for (uint32_t q = 0; q < n; q++) if (xs[q] == (int64_t)v) return 1;
+    return 0;
+}
+
+static size_t tg_prod(const int64_t *d, uint32_t n) {
+    size_t p = 1u;
+    for (uint32_t q = 0; q < n; q++) p *= (size_t)d[q];
+    return p;
+}
+
+/* C[M,N] += A[M,K] x B[K,N], each element summed in ascending k with no FMA:
+ * the same bits as the naive triple loop. The j loop has independent lanes,
+ * so it vectorizes without reordering any sum; K is tiled to keep the active
+ * rows of B in cache, and four terms go into a row of C per pass over it. */
+#define TG_GEMM_KT 64u
+static void gemm_exact(size_t M, size_t N, size_t K, const double *restrict A, const double *restrict B, double *restrict C) {
+    for (size_t k0 = 0; k0 < K; k0 += TG_GEMM_KT) {
+        size_t k1 = K - k0 < TG_GEMM_KT ? K : k0 + TG_GEMM_KT;
+        for (size_t i = 0; i < M; i++) {
+            const double *a = A + i * K;
+            double *ci = C + i * N;
+            size_t k = k0;
+            for (; k + 4u <= k1; k += 4u) {
+                const double *b0 = B + k * N, *b1 = b0 + N, *b2 = b1 + N, *b3 = b2 + N;
+                double a0 = a[k], a1 = a[k + 1u], a2 = a[k + 2u], a3 = a[k + 3u];
+                for (size_t j = 0; j < N; j++) ci[j] = (((ci[j] + a0 * b0[j]) + a1 * b1[j]) + a2 * b2[j]) + a3 * b3[j];
             }
-            out->i[o] = acc;
-        } else {
-            double acc = 0.0;
-            for (size_t k = 0; k < cn; k++) {
-                int64_t ai = ab, bi = bb;
-                for (uint32_t q = 0; q < ncn; q++) { ai += cidx[q] * sa[lc[q]]; bi += cidx[q] * sb[rc[q]]; }
-                acc += a->f[ai] * b->f[bi];
-                bump(ncn, cd, cidx);
+            for (; k < k1; k++) {
+                const double *b0 = B + k * N;
+                double a0 = a[k];
+                for (size_t j = 0; j < N; j++) ci[j] += a0 * b0[j];
             }
-            out->f[o] = dt_round(a->dt, acc);
         }
-        bump(ond, od, oidx);
     }
+}
+
+/* Engine dot_general. a loads as row-major [batch, free, contract] and b as
+ * [batch, contract, free], so every contraction is one [M,K] x [K,N] product
+ * per batch element whose k runs over the contracting multi-index in
+ * row-major order, as the oracle's does. Floats accumulate in f64 and d_store
+ * rounds once; integers check every product and partial sum. */
+static _Noreturn void dg_trap(KtCtx *c, D *a, D *b, D *o, uint32_t code, const char *msg) {
+    d_free(a);
+    d_free(b);
+    d_free(o);
+    kt_trap(c, code, 0, msg);
 }
 
 static KtTensor *dg(KtCtx *c, KtTensor *at, KtTensor *bt, uint32_t nb, const int64_t *lb, const int64_t *rb,
                     uint32_t ncn, const int64_t *lc, const int64_t *rc) {
-    D a, b, o;
-    d_load(c, at, &a);
-    d_load(c, bt, &b);
-    if (a.dt != b.dt || a.dt == KT_DTYPE_BOOL) {
-        d_free(&a);
-        d_free(&b);
-        kt_trap(c, KT_ERR_INVALID, 0, "E_TENSOR_DTYPE: invalid contraction dtype");
+    tg_check(c, at);
+    tg_check(c, bt);
+    uint32_t ar = at->ndim, br = bt->ndim, nlf = 0, nrf = 0;
+    uint32_t pa[2 * TG_MAX], pb[2 * TG_MAX];
+    if (nb > TG_MAX || ncn > TG_MAX - nb) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: dot_general dims");
+    for (uint32_t q = 0; q < nb; q++) { pa[q] = (uint32_t)lb[q]; pb[q] = (uint32_t)rb[q]; }
+    for (uint32_t k = 0; k < ar; k++) if (!tg_has(lb, nb, k) && !tg_has(lc, ncn, k)) pa[nb + nlf++] = k;
+    for (uint32_t q = 0; q < ncn; q++) { pa[nb + nlf + q] = (uint32_t)lc[q]; pb[nb + q] = (uint32_t)rc[q]; }
+    for (uint32_t k = 0; k < br; k++) if (!tg_has(rb, nb, k) && !tg_has(rc, ncn, k)) pb[nb + ncn + nrf++] = k;
+    /* Each side's batch and contracting axes are distinct and in range exactly when its counts add up. */
+    if (nb + nlf + ncn != ar || nb + ncn + nrf != br) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: dot_general dims");
+    D a, b, o = {0};
+    d_load_perm(c, at, pa, &a);
+    d_load_perm(c, bt, pb, &b);
+    if (a.dt != b.dt || a.dt == KT_DTYPE_BOOL) dg_trap(c, &a, &b, &o, KT_ERR_INVALID, "E_TENSOR_DTYPE: invalid contraction dtype");
+    for (uint32_t q = 0; q < ncn; q++)
+        if (a.d[nb + nlf + q] != b.d[nb + q]) dg_trap(c, &a, &b, &o, KT_ERR_BOUNDS, "E_TENSOR_SHAPE: contracting dims differ");
+    for (uint32_t q = 0; q < nb; q++)
+        if (a.d[q] != b.d[q]) dg_trap(c, &a, &b, &o, KT_ERR_BOUNDS, "E_TENSOR_SHAPE: batch dims differ");
+    int64_t od[2 * TG_MAX] = {0};
+    memcpy(od, a.d, (nb + nlf) * sizeof od[0]);
+    memcpy(od + nb + nlf, b.d + nb + ncn, nrf * sizeof od[0]);
+    d_init(c, &o, a.dt, nb + nlf + nrf, od);
+    /* The contracting extent keeps its own cap: an empty output does not excuse an overflowing K. */
+    size_t K = 0;
+    if (numel_try(ncn, a.d + nb + nlf, &K) != 0)
+        dg_trap(c, &a, &b, &o, KT_ERR_OVERFLOW, "E_TENSOR_OVERFLOW: tensor element count overflows");
+    if (o.n && K) {
+        size_t M = tg_prod(a.d + nb, nlf), N = tg_prod(b.d + nb + ncn, nrf);
+        int i32 = a.dt == KT_DTYPE_I32;
+        for (size_t t = 0; t < o.n / (M * N); t++) {
+            if (!a.isint) {
+                gemm_exact(M, N, K, a.f + t * M * K, b.f + t * K * N, o.f + t * M * N);
+                continue;
+            }
+            const int64_t *x = a.i + t * M * K, *y = b.i + t * K * N;
+            for (size_t i = 0; i < M; i++) {
+                for (size_t j = 0; j < N; j++) {
+                    int64_t acc = 0, p = 0;
+                    for (size_t k = 0; k < K; k++) {
+                        if (__builtin_mul_overflow(x[i * K + k], y[k * N + j], &p) || (i32 && (p < INT32_MIN || p > INT32_MAX)) ||
+                            __builtin_add_overflow(acc, p, &acc) || (i32 && (acc < INT32_MIN || acc > INT32_MAX)))
+                            dg_trap(c, &a, &b, &o, KT_ERR_OVERFLOW, "E_TENSOR_OVERFLOW: dot_general");
+                    }
+                    o.i[(t * M + i) * N + j] = acc;
+                }
+            }
+        }
     }
-    dot_general_dense(c, &a, &b, nb, lb, rb, ncn, lc, rc, &o);
     d_free(&a);
     d_free(&b);
     return d_store(c, &o);
