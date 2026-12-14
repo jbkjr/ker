@@ -442,18 +442,23 @@ static uint64_t *di_mut(KtCtx *c, DBody *b, uint64_t s) {
     KtStorage *lf = v6_mut_or_new(c, slot, V6N_ILEAF, 0, DI_LEAF * sizeof(uint64_t));
     return (uint64_t *)lf->data + (s - leaf * DI_LEAF);
 }
-/* The entry of key k, or the empty slot that ends its probe run. */
-static DProbe d_probe(const KtOrd *o, const DBody *b, KtValue k, uint32_t h32) {
-    DProbe r; uint64_t cap = b->cap, s = di_home(h32, cap);
+/* The entry of key k, or the empty slot that ends its probe run. For a
+ * lookup, borrow the adjacent value while the leaf is already in hand. */
+static DProbe d_probe(const KtOrd *o, const DBody *b, KtValue k, uint32_t h32, KtValue *value) {
+    uint64_t cap = b->cap, s = di_home(h32, cap);
     for (;;) {
         uint64_t base, end;
         const uint64_t *w = di_leaf(b->idx, b->idx_h, cap, s, &base, &end);
         for (; s < end; s++) {
             uint64_t e = w ? w[s - base] : 0;
-            if (!e) { r.slot = s; r.id = 0; r.found = 0; return r; }
+            if (!e) return (DProbe){s, 0, 0};
             if ((uint32_t)(e >> 32) == h32) {
                 uint64_t id = (e & UINT64_C(0xffffffff)) - 1;
-                if (v6_key_eq(o, de_at(b->ent, b->ent_h, id)[0], k)) { r.slot = s; r.id = id; r.found = 1; return r; }
+                const KtValue *entry = de_at(b->ent, b->ent_h, id);
+                if (v6_key_eq(o, entry[0], k)) {
+                    if (value) *value = entry[1];
+                    return (DProbe){s, id, 1};
+                }
             }
         }
         if (s == cap) s = 0;
@@ -579,24 +584,25 @@ KtV6Dict *kt_v6_dict_put(KtCtx *c, KtV6Dict *d, KtValue k, KtValue v) {
         return (KtV6Dict *)(void *)s;
     }
     uint32_t h32 = (uint32_t)v6_hash(c, o, k);
-    DProbe p = d_probe(o, b, k, h32);
+    DProbe p = d_probe(o, b, k, h32, NULL);
     if (p.found && !v6_unique(c, &s->h)) de_prefetch_path(b, p.id);
     s = d_mut(c, s); b = d_body(s);
     if (p.found) { d_overwrite(c, b, p.id, k, v); return (KtV6Dict *)(void *)s; }
-    if ((b->live + 1) * 2 > b->cap) { di_grow(c, b, di_next_cap(b->cap)); p = d_probe(o, b, k, h32); }
+    if ((b->live + 1) * 2 > b->cap) { di_grow(c, b, di_next_cap(b->cap)); p = d_probe(o, b, k, h32, NULL); }
     d_append(c, b, k, v, p.slot, h32, 0);
     return (KtV6Dict *)(void *)s;
 }
-static int d_find(const KtCtx *c, const DBody *b, KtValue k, uint64_t *id, uint64_t *slot) {
+static int d_find(const KtCtx *c, const DBody *b, KtValue k, uint64_t *id, uint64_t *slot, KtValue *value) {
     const KtOrd *o = d_ord(b);
     if (k.tag != b->key_kind || !b->live || !v6_key_ok(o, k)) return 0;
     if (b->ordered) {
         KtValue idv;
         if (!kt_v6_sdict_get(v6_sd(b->idx), k, &idv)) return 0;
         *id = (uint64_t)idv.u.i; *slot = 0;
+        if (value) *value = de_at(b->ent, b->ent_h, *id)[1];
         return 1;
     }
-    DProbe p = d_probe(o, b, k, (uint32_t)v6_hash(c, o, k));
+    DProbe p = d_probe(o, b, k, (uint32_t)v6_hash(c, o, k), value);
     *id = p.id; *slot = p.slot;
     return p.found;
 }
@@ -604,7 +610,7 @@ KtV6Dict *kt_v6_dict_remove(KtCtx *c, KtV6Dict *d, KtValue k) {
     KtStorage *s = d_check(c, d);
     DBody *b = d_body(s);
     uint64_t id, slot;
-    if (!d_find(c, b, k, &id, &slot)) return d;
+    if (!d_find(c, b, k, &id, &slot, NULL)) return d;
     s = d_mut(c, s); b = d_body(s);
     if (b->ordered) {
         KtV6SortedDict *ix = v6_sd(b->idx);
@@ -628,9 +634,7 @@ KtV6Dict *kt_v6_dict_remove(KtCtx *c, KtV6Dict *d, KtValue k) {
 int kt_v6_dict_get(const KtCtx *c, const KtV6Dict *d, KtValue k, KtValue *v) {
     const DBody *b = d_cbody(d);
     uint64_t id, slot;
-    if (!d_find(c, b, k, &id, &slot)) return 0;
-    if (v) *v = de_at(b->ent, b->ent_h, id)[1];
-    return 1;
+    return d_find(c, b, k, &id, &slot, v);
 }
 int kt_v6_dict_contains(const KtCtx *c, const KtV6Dict *d, KtValue k) { return kt_v6_dict_get(c, d, k, NULL); }
 size_t kt_v6_dict_size(const KtV6Dict *d) { return (size_t)d_cbody(d)->live; }
