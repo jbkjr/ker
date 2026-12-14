@@ -538,3 +538,28 @@ fn seeded_generated_programs_agree() {
     assert!(clean >= PROGRAMS * 4 / 5, "too many generated programs trapped: {:?}", results);
     assert!(results.iter().all(|r| r.2 >= 3), "every program prints several lines: {:?}", results);
 }
+
+#[test]
+fn get_or_evaluates_defaults_and_preserves_owned_values() {
+    let dir = TempDir::new("get_or");
+    let src = r#"
+fn fallback(n: Int) -> Array[Int] ! Console {
+  println(show(n))
+  [n]
+}
+fn main() ! Console {
+  var xs = [1]
+  let d = [0: xs]
+  let s = sorted_dict::insert(sorted_dict::empty(), 0, xs)
+  xs = push(xs, 2)
+  let a = d.get_or(0, fallback(3))
+  let b = sorted_dict::get_or(s, 0, fallback(4))
+  let c = d.get_or(1, fallback(5))
+  let e = sorted_dict::get_or(s, 1, fallback(6))
+  println(show((xs, a, b, c, e)))
+}
+"#;
+    let (out, end) = parity_src(&dir, "owned", src, true);
+    assert_eq!(end, Ending::Exit0);
+    assert_eq!(out, "3\n4\n5\n6\n([1, 2], [1], [1], [5], [6])\n");
+}
