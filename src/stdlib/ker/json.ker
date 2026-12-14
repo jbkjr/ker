@@ -20,36 +20,51 @@ fn max_depth() -> Int { 128 }
 
 fn jerr(code: String, pos: Int, message: String) -> JsonError { JsonError { code, pos, message } }
 
-fn at(cs: Array[String], i: Int) -> String {
-  if i >= 0 and i < len(cs) { cs[i] } else { "" }
+/// The byte at `i`, or -1 outside the input.
+fn at(bs: Array[Int], i: Int) -> Int {
+  if i >= 0 and i < len(bs) { bs[i] } else { -1 }
 }
 
-fn skip_ws(cs: Array[String], i0: Int) -> Int {
+/// The text of bytes `a..b`, or "" unless both are in range and on
+/// character boundaries.
+fn slice_text(raw: Bytes, a: Int, b: Int) -> String {
+  match bytes::slice(raw, a, b - a) {
+    Some(s) => match bytes::to_string(s) { Some(t) => t, None => "" },
+    None => "",
+  }
+}
+
+/// The character offset of byte offset `i` (past the end, one per byte).
+fn char_pos(bs: Array[Int], i: Int) -> Int {
+  var c = max(0, i - len(bs))
+  var k = 0
+  while k < min(i, len(bs)) {
+    if bit_and(bs[k], 192) != 128 { c += 1 }
+    k += 1
+  }
+  c
+}
+
+fn skip_ws(bs: Array[Int], i0: Int) -> Int {
   var i = i0
-  while at(cs, i) == " " or at(cs, i) == "\n" or at(cs, i) == "\r" or at(cs, i) == "\t" {
+  while i < len(bs) and (bs[i] == 32 or bs[i] == 10 or bs[i] == 13 or bs[i] == 9) {
     i += 1
   }
   i
 }
 
-fn is_digit(c: String) -> Bool { c >= "0" and c <= "9" and c != "" }
+fn is_digit(b: Int) -> Bool { b >= 48 and b <= 57 }
 
-fn hex_value(c: String) -> Int {
-  let digits = str::chars("0123456789abcdef")
-  let upper = str::chars("0123456789ABCDEF")
-  var v = -1
-  for k in digits.indices() {
-    if digits[k] == c or upper[k] == c { v = k }
-  }
-  v
+fn hex_value(b: Int) -> Int {
+  if is_digit(b) { b - 48 } else if b >= 97 and b <= 102 { b - 87 } else if b >= 65 and b <= 70 { b - 55 } else { -1 }
 }
 
-/// The value of four hex digits at `cs[i..i + 4]`, or -1.
-fn hex4(cs: Array[String], i: Int) -> Int {
+/// The value of four hex digits at `bs[i..i + 4]`, or -1.
+fn hex4(bs: Array[Int], i: Int) -> Int {
   var v = 0
   var k = 0
   while k < 4 {
-    let h = hex_value(at(cs, i + k))
+    let h = hex_value(at(bs, i + k))
     if h < 0 or v < 0 { v = -1 } else { v = v * 16 + h }
     k += 1
   }
@@ -63,49 +78,41 @@ fn push_codepoint(out: Array[String], v: Int) -> Array[String] {
   }
 }
 
-fn printable_ascii() -> Array[String] {
-  str::chars(" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{{|}}~")
-}
+/// Whether byte `b` may appear unescaped in a string: not `"`, `\` or a
+/// control character.
+fn plain(b: Int) -> Bool { b >= 32 and b != 34 and b != 92 }
 
-fn join_range(cs: Array[String], a: Int, b: Int) -> String {
-  var parts = []
-  var i = a
-  while i < b {
-    parts = push(parts, cs[i])
-    i += 1
-  }
-  str::join(parts, "")
-}
-
-fn parse_string(cs: Array[String], start: Int) -> Result[(String, Int), JsonError] {
+// The parser works on UTF-8 bytes; `parse` turns an error's byte offset into
+// a character offset.
+fn parse_string(raw: Bytes, bs: Array[Int], start: Int) -> Result[(String, Int), JsonError] {
   var i = start + 1
   var out = []
   var result = None
   while result == None {
-    let c = at(cs, i)
-    if c == "" {
+    let c = at(bs, i)
+    if c < 0 {
       result = Some(Err(jerr("E_JSON_SYNTAX", i, "unterminated string")))
-    } else if c == "\"" {
-      result = Some(Ok((str::join(out, ""), i + 1)))
-    } else if c == "\\" {
-      let e = at(cs, i + 1)
+    } else if c == 34 {
+      result = Some(Ok((if len(out) == 1 { out[0] } else { str::join(out, "") }, i + 1)))
+    } else if c == 92 {
+      let e = at(bs, i + 1)
       i += 2
-      if e == "\"" or e == "\\" or e == "/" {
-        out = push(out, e)
-      } else if e == "n" {
+      if e == 34 or e == 92 or e == 47 {
+        out = push(out, slice_text(raw, i - 1, i))
+      } else if e == 110 {
         out = push(out, "\n")
-      } else if e == "r" {
+      } else if e == 114 {
         out = push(out, "\r")
-      } else if e == "t" {
+      } else if e == 116 {
         out = push(out, "\t")
-      } else if e == "u" {
-        let v = hex4(cs, i)
+      } else if e == 117 {
+        let v = hex4(bs, i)
         i += 4
         if v < 0 {
           result = Some(Err(jerr("E_JSON_SYNTAX", i - 4, "bad \\u escape")))
         } else if v >= 55296 and v <= 56319 {
           // A high surrogate must be followed by `\u` and a low surrogate.
-          let lo = if at(cs, i) == "\\" and at(cs, i + 1) == "u" { hex4(cs, i + 2) } else { -1 }
+          let lo = if at(bs, i) == 92 and at(bs, i + 1) == 117 { hex4(bs, i + 2) } else { -1 }
           if lo >= 56320 and lo <= 57343 {
             i += 6
             out = push_codepoint(out, 65536 + (v - 55296) * 1024 + (lo - 56320))
@@ -117,18 +124,20 @@ fn parse_string(cs: Array[String], start: Int) -> Result[(String, Int), JsonErro
         } else {
           out = push_codepoint(out, v)
         }
-      } else if e == "b" {
+      } else if e == 98 {
         out = push_codepoint(out, 8)
-      } else if e == "f" {
+      } else if e == 102 {
         out = push_codepoint(out, 12)
       } else {
         result = Some(Err(jerr("E_JSON_SYNTAX", i - 2, "invalid escape")))
       }
-    } else if c < " " {
+    } else if c < 32 {
       result = Some(Err(jerr("E_JSON_SYNTAX", i, "control character in string (escape it)")))
     } else {
-      out = push(out, c)
-      i += 1
+      // A run of unescaped text.
+      let run = i
+      while i < len(bs) and plain(bs[i]) { i += 1 }
+      out = push(out, slice_text(raw, run, i))
     }
   }
   match result {
@@ -137,34 +146,34 @@ fn parse_string(cs: Array[String], start: Int) -> Result[(String, Int), JsonErro
   }
 }
 
-fn parse_number(cs: Array[String], start: Int) -> Result[(Json, Int), JsonError] {
+fn parse_number(raw: Bytes, bs: Array[Int], start: Int) -> Result[(Json, Int), JsonError] {
   var i = start
-  if at(cs, i) == "-" { i += 1 }
+  if at(bs, i) == 45 { i += 1 }
   let int_start = i
-  while is_digit(at(cs, i)) { i += 1 }
+  while is_digit(at(bs, i)) { i += 1 }
   if i == int_start {
     Err(jerr("E_JSON_NUMBER", i, "a number needs digits"))
-  } else if i - int_start > 1 and at(cs, int_start) == "0" {
+  } else if i - int_start > 1 and at(bs, int_start) == 48 {
     Err(jerr("E_JSON_NUMBER", int_start, "leading zeros are not allowed"))
   } else {
     var is_float = false
     var ok = true
-    if at(cs, i) == "." {
+    if at(bs, i) == 46 {
       i += 1
       is_float = true
       let f = i
-      while is_digit(at(cs, i)) { i += 1 }
+      while is_digit(at(bs, i)) { i += 1 }
       if i == f { ok = false }
     }
-    if ok and (at(cs, i) == "e" or at(cs, i) == "E") {
+    if ok and (at(bs, i) == 101 or at(bs, i) == 69) {
       i += 1
       is_float = true
-      if at(cs, i) == "+" or at(cs, i) == "-" { i += 1 }
+      if at(bs, i) == 43 or at(bs, i) == 45 { i += 1 }
       let x = i
-      while is_digit(at(cs, i)) { i += 1 }
+      while is_digit(at(bs, i)) { i += 1 }
       if i == x { ok = false }
     }
-    let text = join_range(cs, start, i)
+    let text = slice_text(raw, start, i)
     if not ok {
       Err(jerr("E_JSON_NUMBER", i, "`{text}` is not a number"))
     } else if is_float {
@@ -181,13 +190,9 @@ fn parse_number(cs: Array[String], start: Int) -> Result[(Json, Int), JsonError]
   }
 }
 
-fn lit(cs: Array[String], i: Int, word: String, v: Json) -> Result[(Json, Int), JsonError] {
-  let w = str::chars(word)
-  var ok = true
-  for k in w.indices() {
-    if at(cs, i + k) != w[k] { ok = false }
-  }
-  if ok { Ok((v, i + len(w))) } else { Err(jerr("E_JSON_SYNTAX", i, "invalid literal")) }
+fn lit(raw: Bytes, i: Int, word: String, v: Json) -> Result[(Json, Int), JsonError] {
+  let end = i + str::len(word)
+  if slice_text(raw, i, end) == word { Ok((v, end)) } else { Err(jerr("E_JSON_SYNTAX", i, "invalid literal")) }
 }
 
 fn has_key(fields: Array[(String, Json)], k: String) -> Bool {
@@ -198,53 +203,54 @@ fn has_key(fields: Array[(String, Json)], k: String) -> Bool {
   found
 }
 
-fn parse_value(cs: Array[String], i0: Int, depth: Int) -> Result[(Json, Int), JsonError] {
-  let i = skip_ws(cs, i0)
-  let c = at(cs, i)
-  if c == "" {
+fn parse_value(raw: Bytes, bs: Array[Int], i0: Int, depth: Int) -> Result[(Json, Int), JsonError] {
+  let i = skip_ws(bs, i0)
+  let c = at(bs, i)
+  if c < 0 {
     Err(jerr("E_JSON_SYNTAX", i, "unexpected end of input"))
-  } else if c == "n" {
-    lit(cs, i, "null", JNull)
-  } else if c == "t" {
-    lit(cs, i, "true", JBool(true))
-  } else if c == "f" {
-    lit(cs, i, "false", JBool(false))
-  } else if c == "\"" {
-    match parse_string(cs, i) {
+  } else if c == 110 {
+    lit(raw, i, "null", JNull)
+  } else if c == 116 {
+    lit(raw, i, "true", JBool(true))
+  } else if c == 102 {
+    lit(raw, i, "false", JBool(false))
+  } else if c == 34 {
+    match parse_string(raw, bs, i) {
       Ok((s, j)) => Ok((JStr(s), j)),
       Err(e) => Err(e),
     }
-  } else if c == "-" or is_digit(c) {
-    parse_number(cs, i)
-  } else if c == "[" or c == "{{" {
+  } else if c == 45 or is_digit(c) {
+    parse_number(raw, bs, i)
+  } else if c == 91 or c == 123 {
     if depth >= max_depth() {
       Err(jerr("E_JSON_DEPTH", i, "nesting deeper than 128"))
-    } else if c == "[" {
-      parse_array(cs, i, depth + 1)
+    } else if c == 91 {
+      parse_array(raw, bs, i, depth + 1)
     } else {
-      parse_object(cs, i, depth + 1)
+      parse_object(raw, bs, i, depth + 1)
     }
   } else {
-    Err(jerr("E_JSON_SYNTAX", i, "unexpected `{c}`"))
+    let width = if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+    Err(jerr("E_JSON_SYNTAX", i, "unexpected `{slice_text(raw, i, i + width)}`"))
   }
 }
 
-fn parse_array(cs: Array[String], start: Int, depth: Int) -> Result[(Json, Int), JsonError] {
-  var i = skip_ws(cs, start + 1)
+fn parse_array(raw: Bytes, bs: Array[Int], start: Int, depth: Int) -> Result[(Json, Int), JsonError] {
+  var i = skip_ws(bs, start + 1)
   var items = []
   var result = None
-  if at(cs, i) == "]" {
+  if at(bs, i) == 93 {
     result = Some(Ok((JArr([]), i + 1)))
   }
   while result == None {
-    match parse_value(cs, i, depth) {
+    match parse_value(raw, bs, i, depth) {
       Err(e) => { result = Some(Err(e)) }
       Ok((v, j)) => {
         items = push(items, v)
-        let k = skip_ws(cs, j)
-        if at(cs, k) == "," {
+        let k = skip_ws(bs, j)
+        if at(bs, k) == 44 {
           i = k + 1
-        } else if at(cs, k) == "]" {
+        } else if at(bs, k) == 93 {
           result = Some(Ok((JArr(items), k + 1)))
         } else {
           result = Some(Err(jerr("E_JSON_SYNTAX", k, "expected `,` or `]`")))
@@ -258,35 +264,35 @@ fn parse_array(cs: Array[String], start: Int, depth: Int) -> Result[(Json, Int),
   }
 }
 
-fn parse_object(cs: Array[String], start: Int, depth: Int) -> Result[(Json, Int), JsonError] {
-  var i = skip_ws(cs, start + 1)
+fn parse_object(raw: Bytes, bs: Array[Int], start: Int, depth: Int) -> Result[(Json, Int), JsonError] {
+  var i = skip_ws(bs, start + 1)
   var fields = []
   var result = None
-  if at(cs, i) == "}}" {
+  if at(bs, i) == 125 {
     result = Some(Ok((JObj([]), i + 1)))
   }
   while result == None {
-    let ks = skip_ws(cs, i)
-    if at(cs, ks) != "\"" {
+    let ks = skip_ws(bs, i)
+    if at(bs, ks) != 34 {
       result = Some(Err(jerr("E_JSON_SYNTAX", ks, "expected a string key")))
     } else {
-      match parse_string(cs, ks) {
+      match parse_string(raw, bs, ks) {
         Err(e) => { result = Some(Err(e)) }
         Ok((key, j)) => {
-          let colon = skip_ws(cs, j)
+          let colon = skip_ws(bs, j)
           if has_key(fields, key) {
             result = Some(Err(jerr("E_JSON_DUPLICATE_KEY", ks, "duplicate key `{key}`")))
-          } else if at(cs, colon) != ":" {
+          } else if at(bs, colon) != 58 {
             result = Some(Err(jerr("E_JSON_SYNTAX", colon, "expected `:`")))
           } else {
-            match parse_value(cs, colon + 1, depth) {
+            match parse_value(raw, bs, colon + 1, depth) {
               Err(e) => { result = Some(Err(e)) }
               Ok((v, after)) => {
                 fields = push(fields, (key, v))
-                let k = skip_ws(cs, after)
-                if at(cs, k) == "," {
+                let k = skip_ws(bs, after)
+                if at(bs, k) == 44 {
                   i = k + 1
-                } else if at(cs, k) == "}}" {
+                } else if at(bs, k) == 125 {
                   result = Some(Ok((JObj(fields), k + 1)))
                 } else {
                   result = Some(Err(jerr("E_JSON_SYNTAX", k, "expected `,` or `}}`")))
@@ -306,51 +312,43 @@ fn parse_object(cs: Array[String], start: Int, depth: Int) -> Result[(Json, Int)
 
 /// Parse exactly one JSON text.
 pub fn parse(text: String) -> Result[Json, JsonError] {
-  let cs = str::chars(text)
-  match parse_value(cs, 0, 0) {
+  let raw = bytes::from_string(text)
+  let bs = bytes::to_array(raw)
+  let r = match parse_value(raw, bs, 0, 0) {
     Err(e) => Err(e),
     Ok((v, j)) => {
-      let k = skip_ws(cs, j)
-      if k == len(cs) { Ok(v) } else { Err(jerr("E_JSON_SYNTAX", k, "trailing characters after the value")) }
+      let k = skip_ws(bs, j)
+      if k == len(bs) { Ok(v) } else { Err(jerr("E_JSON_SYNTAX", k, "trailing characters after the value")) }
     }
+  }
+  match r {
+    Err(e) => Err(JsonError { ..e, pos: char_pos(bs, e.pos) }),
+    Ok(v) => Ok(v),
   }
 }
 
-/// `\u00XX` for a control character (below U+0020).
-fn control_escape(c: String) -> String {
+/// `\u00XX` for a control character byte (below U+0020).
+fn control_escape(b: Int) -> String {
   let digits = str::chars("0123456789abcdef")
-  var out = ""
-  var k = 0
-  while k < 32 {
-    if str::from_codepoint(k) == Some(c) { out = "\\u00{digits[int::quot(k, 16)]}{digits[int::rem(k, 16)]}" }
-    k += 1
-  }
-  out
+  "\\u00{digits[int::quot(b, 16)]}{digits[int::rem(b, 16)]}"
 }
 
-fn escape(s: String) -> Result[String, JsonError] {
+fn escape(s: String) -> String {
+  let raw = bytes::from_string(s)
+  let bs = bytes::to_array(raw)
   var parts = ["\""]
-  var bad = false
-  for c in str::chars(s) {
-    if c == "\"" {
-      parts = push(parts, "\\\"")
-    } else if c == "\\" {
-      parts = push(parts, "\\\\")
-    } else if c == "\n" {
-      parts = push(parts, "\\n")
-    } else if c == "\r" {
-      parts = push(parts, "\\r")
-    } else if c == "\t" {
-      parts = push(parts, "\\t")
-    } else if c < " " {
-      let e = control_escape(c)
-      if e == "" { bad = true } else { parts = push(parts, e) }
-    } else {
-      parts = push(parts, c)
+  var i = 0
+  while i < len(bs) {
+    let run = i
+    while i < len(bs) and plain(bs[i]) { i += 1 }
+    if i > run { parts = push(parts, if i - run == len(bs) { s } else { slice_text(raw, run, i) }) }
+    if i < len(bs) {
+      let b = bs[i]
+      parts = push(parts, if b == 34 { "\\\"" } else if b == 92 { "\\\\" } else if b == 10 { "\\n" } else if b == 13 { "\\r" } else if b == 9 { "\\t" } else { control_escape(b) })
+      i += 1
     }
   }
-  parts = push(parts, "\"")
-  if bad { Err(jerr("E_JSON_UNSUPPORTED_ESCAPE", 0, "a control character needs the host JSON codec")) } else { Ok(str::join(parts, "")) }
+  str::join(push(parts, "\""), "")
 }
 
 fn format_float(x: Float) -> Result[String, JsonError] {
@@ -378,7 +376,7 @@ fn render(j: Json, strict: Bool) -> Result[String, JsonError] {
     JBool(b) => Ok(if b { "true" } else { "false" }),
     JInt(n) => Ok(show(n)),
     JFloat(x) => format_float(x),
-    JStr(s) => escape(s),
+    JStr(s) => Ok(escape(s)),
     JArr(xs) => {
       var parts = []
       var failure = None
@@ -405,10 +403,9 @@ fn render(j: Json, strict: Bool) -> Result[String, JsonError] {
             failure = Some(jerr("E_JSON_DUPLICATE_KEY", 0, "duplicate key `{k}`"))
           } else {
             if strict { seen = set::insert(seen, k) }
-            match (escape(k), render(v, strict)) {
-              (Ok(kt), Ok(vt)) => { parts = push(parts, "{kt}:{vt}") },
-              (Err(e), _) => { failure = Some(e) },
-              (_, Err(e)) => { failure = Some(e) }
+            match render(v, strict) {
+              Ok(vt) => { parts = push(parts, "{escape(k)}:{vt}") },
+              Err(e) => { failure = Some(e) }
             }
           }
         }

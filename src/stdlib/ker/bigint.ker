@@ -16,6 +16,7 @@ fn trim_mag(m: Array[Int]) -> Array[Int] {
   while n > 0 and m[n - 1] == 0 {
     n -= 1
   }
+  if n == len(m) { return m }
   var out = []
   var i = 0
   while i < n {
@@ -126,38 +127,34 @@ pub fn sort_numeric(xs: Array[BigInt]) -> Array[BigInt] {
   sorted
 }
 
+/// Sum into a copy of the longer magnitude; the carry stops at the first
+/// limb that does not overflow.
 fn add_mag(a: Array[Int], b: Array[Int]) -> Array[Int] {
-  var out = []
+  if len(a) < len(b) { return add_mag(b, a) }
+  var out = a
   var carry = 0
   var i = 0
-  let n = max(len(a), len(b))
-  while i < n {
-    var t = carry
-    if i < len(a) { t += a[i] }
+  while i < len(a) and (i < len(b) or carry > 0) {
+    var t = out[i] + carry
     if i < len(b) { t += b[i] }
-    out = push(out, t % limb_base())
-    carry = floor_div(t, limb_base())
+    carry = if t >= limb_base() { 1 } else { 0 }
+    out[i] = t - carry * limb_base()
     i += 1
   }
   if carry > 0 { out = push(out, carry) }
   out
 }
 
-/// `a - b` for `|a| >= |b|`.
+/// `a - b` for `|a| >= |b|`, into a copy of `a`.
 fn sub_mag(a: Array[Int], b: Array[Int]) -> Array[Int] {
-  var out = []
+  var out = a
   var borrow = 0
   var i = 0
-  while i < len(a) {
-    var t = a[i] - borrow
+  while i < len(a) and (i < len(b) or borrow > 0) {
+    var t = out[i] - borrow
     if i < len(b) { t -= b[i] }
-    if t < 0 {
-      t += limb_base()
-      borrow = 1
-    } else {
-      borrow = 0
-    }
-    out = push(out, t)
+    borrow = if t < 0 { 1 } else { 0 }
+    out[i] = t + borrow * limb_base()
     i += 1
   }
   trim_mag(out)
@@ -189,9 +186,12 @@ fn zeros(n: Int) -> Array[Int] {
   out
 }
 
+/// Schoolbook product; the outer loop runs over the shorter magnitude.
 fn mul_mag(a: Array[Int], b: Array[Int]) -> Array[Int] {
   if len(a) == 0 or len(b) == 0 {
     []
+  } else if len(a) > len(b) {
+    mul_mag(b, a)
   } else {
     var out = zeros(len(a) + len(b))
     var i = 0
@@ -200,15 +200,15 @@ fn mul_mag(a: Array[Int], b: Array[Int]) -> Array[Int] {
       var j = 0
       while j < len(b) {
         let t = out[i + j] + a[i] * b[j] + carry
-        out[i + j] = t % limb_base()
-        carry = floor_div(t, limb_base())
+        carry = int::quot(t, limb_base())
+        out[i + j] = t - carry * limb_base()
         j += 1
       }
       var k = i + len(b)
       while carry > 0 {
         let t = out[k] + carry
-        out[k] = t % limb_base()
-        carry = floor_div(t, limb_base())
+        carry = int::quot(t, limb_base())
+        out[k] = t - carry * limb_base()
         k += 1
       }
       i += 1
@@ -226,8 +226,8 @@ fn mul_small_add(m: Array[Int], k: Int, c: Int) -> Array[Int] {
   var i = 0
   while i < len(m) {
     let t = m[i] * k + carry
-    out = push(out, t % limb_base())
-    carry = floor_div(t, limb_base())
+    carry = int::quot(t, limb_base())
+    out = push(out, t - carry * limb_base())
     i += 1
   }
   while carry > 0 {
@@ -244,8 +244,8 @@ fn divmod_small(m: Array[Int], d: Int) -> (Array[Int], Int) {
   var i = len(m) - 1
   while i >= 0 {
     let cur = r * limb_base() + m[i]
-    q[i] = floor_div(cur, d)
-    r = cur % d
+    q[i] = int::quot(cur, d)
+    r = cur - q[i] * d
     i -= 1
   }
   (trim_mag(q), r)

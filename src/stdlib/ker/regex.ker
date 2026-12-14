@@ -438,66 +438,73 @@ pub fn compile(pattern: String) -> Result[Regex, RegexError] {
   compile_with_limit(pattern, 65536)
 }
 
-struct Threads { pcs: Array[Int], caps: Array[Array[Int]], seen: Array[Bool] }
+/// A thread list, allocated once per search and reused at every position:
+/// `pcs[0..n]` and `caps[0..n]` are the threads in priority order,
+/// `seen[pc] == pos` marks a pc already added at `pos`, and the `stack_`
+/// arrays are `add_thread`'s scratch. Each holds at most one entry per
+/// instruction.
+struct Threads { pcs: Array[Int], caps: Array[Array[Int]], n: Int, seen: Array[Int], stack_pc: Array[Int], stack_slots: Array[Array[Int]] }
 
-fn no_threads(n: Int) -> Threads {
-  var seen = []
-  var i = 0
-  while i < n {
-    seen = push(seen, false)
-    i += 1
-  }
-  Threads { pcs: [], caps: [], seen }
+fn no_threads(m: Int, blank: Array[Int]) -> Threads {
+  let ints = fresh_slots(m)
+  var caps = []
+  for _ in ints { caps = push(caps, blank) }
+  Threads { pcs: ints, caps, n: 0, seen: ints, stack_pc: ints, stack_slots: caps }
 }
 
 /// Add `pc0` and everything it reaches without consuming input, in
 /// priority order (an explicit stack, so deep programs cannot overflow).
-fn add_thread(prog: Array[Inst], list0: Threads, pc0: Int, pos: Int, slots0: Array[Int], n: Int) -> Threads {
-  var list = list0
-  var stack_pc = [pc0]
-  var stack_slots = [slots0]
-  var top = 1
-  while top > 0 {
-    top -= 1
-    var pc = stack_pc[top]
-    var slots = stack_slots[top]
+fn add_thread(prog: Array[Inst], list: Threads, pc0: Int, pos: Int, slots0: Array[Int], n: Int) -> Threads {
+  // Unpacked so each array is written in place (a write through a field
+  // would copy it).
+  let Threads { pcs: pcs0, caps: caps0, n: count0, seen: seen0, stack_pc: stack_pc0, stack_slots: stack_slots0 } = list
+  var pcs = pcs0
+  var caps = caps0
+  var count = count0
+  var seen = seen0
+  var stack_pc = stack_pc0
+  var stack_slots = stack_slots0
+  var top = 0
+  var pc = pc0
+  var slots = slots0
+  var going = true
+  while going {
     // A thread stops at the first instruction it has already visited: a
     // failed anchor or a consuming instruction stays put, so the next
-    // pass ends it.
-    var going = true
-    while going {
-      if list.seen[pc] {
+    // pass ends it. Then the latest pending split branch resumes.
+    if seen[pc] == pos {
+      if top == 0 {
         going = false
       } else {
-        list.seen[pc] = true
-        match prog[pc] {
-          IJmp(t) => { pc = t },
-          ISplit(a, b) => {
-            if top < len(stack_pc) {
-              stack_pc[top] = b
-              stack_slots[top] = slots
-            } else {
-              stack_pc = push(stack_pc, b)
-              stack_slots = push(stack_slots, slots)
-            }
-            top += 1
-            pc = a
-          },
-          ISave(s) => {
-            slots[s] = pos
-            pc += 1
-          },
-          IStart => { if pos == 0 { pc += 1 } },
-          IEnd => { if pos == n { pc += 1 } },
-          _ => {
-            list.pcs = push(list.pcs, pc)
-            list.caps = push(list.caps, slots)
-          },
-        }
+        top -= 1
+        pc = stack_pc[top]
+        slots = stack_slots[top]
+      }
+    } else {
+      seen[pc] = pos
+      match prog[pc] {
+        IJmp(t) => { pc = t },
+        ISplit(a, b) => {
+          stack_pc[top] = b
+          stack_slots[top] = slots
+          top += 1
+          pc = a
+        },
+        ISave(s) => {
+          slots[s] = pos
+          pc += 1
+        },
+        IStart => { if pos == 0 { pc += 1 } },
+        IEnd => { if pos == n { pc += 1 } },
+        _ => {
+          pcs[count] = pc
+          caps[count] = slots
+          count += 1
+        },
       }
     }
   }
-  list
+  Threads { pcs, caps, n: count, seen, stack_pc, stack_slots }
 }
 
 fn fresh_slots(k: Int) -> Array[Int] {
@@ -514,25 +521,25 @@ fn fresh_slots(k: Int) -> Array[Int] {
 /// `start` (char offsets), or `None`.
 fn run(re: Regex, cs: Array[String], start: Int) -> Option[Array[Int]] {
   let n = len(cs)
-  let m = len(re.prog)
-  let nslots = 2 * (re.groups + 1)
-  var clist = no_threads(m)
+  let blank = fresh_slots(2 * (re.groups + 1))
+  var clist = no_threads(len(re.prog), blank)
+  var nlist = no_threads(len(re.prog), blank)
   var matched = None
   var pos = start
   var done = start > n
   while not done {
     if matched == None {
-      clist = add_thread(re.prog, clist, 0, pos, fresh_slots(nslots), n)
+      clist = add_thread(re.prog, clist, 0, pos, blank, n)
     }
     // A failed anchor can leave no threads even though a later start can match.
-    if len(clist.pcs) == 0 and (matched != None or pos == n) {
+    if clist.n == 0 and (matched != None or pos == n) {
       done = true
     } else {
       let ch = if pos < n { cs[pos] } else { "" }
-      var nlist = no_threads(m)
+      nlist.n = 0
       var i = 0
       var cut = false
-      while i < len(clist.pcs) and not cut {
+      while i < clist.n and not cut {
         match re.prog[clist.pcs[i]] {
           IMatch => {
             matched = Some(clist.caps[i])
@@ -550,7 +557,9 @@ fn run(re: Regex, cs: Array[String], start: Int) -> Option[Array[Int]] {
       if ch == "" {
         done = true
       } else {
+        let used = clist
         clist = nlist
+        nlist = used
         pos += 1
       }
     }
