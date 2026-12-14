@@ -1783,7 +1783,7 @@ V6_DEFINE_TIMSORT(v6ts_val, KtValue, V6_LT_VAL)
  * their input order. The helpers are inlined with a constant f. */
 static inline uint64_t v6_nkey(uint64_t w, int f) { return f ? v6_ford(w) : w ^ V6_F_SIGN; }
 #define V6_ISORT_MAX 32
-#define V6_LONG_RUNS 16 /* Timsort when runs average this many words */
+#define V6_LONG_RUNS 16 /* Timsort on long runs or few out-of-order keys */
 static inline void v6_nisort(uint64_t *a, size_t n, int f) {
     for (size_t i = 1; i < n; i++) {
         uint64_t v = a[i], k = v6_nkey(v, f);
@@ -1792,15 +1792,17 @@ static inline void v6_nisort(uint64_t *a, size_t n, int f) {
         a[j] = v;
     }
 }
-/* MSB radix by key bytes sh, sh - 8, ..: the n words are in t when in_t,
+/* MSB radix over the bytes that differ: the n words are in t when in_t,
  * else in a; they end sorted in a, with t[0, n) as scratch. */
-static void v6_radix_i(uint64_t *a, uint64_t *t, size_t n, int sh, int in_t);
-static void v6_radix_f(uint64_t *a, uint64_t *t, size_t n, int sh, int in_t);
-static inline void v6_radix(uint64_t *a, uint64_t *t, size_t n, int sh, int in_t, int f) {
+static void v6_radix_i(uint64_t *a, uint64_t *t, size_t n, uint64_t diff, int in_t);
+static void v6_radix_f(uint64_t *a, uint64_t *t, size_t n, uint64_t diff, int in_t);
+static inline void v6_radix(uint64_t *a, uint64_t *t, size_t n, uint64_t diff, int in_t, int f) {
     uint64_t *src = in_t ? t : a, *dst = in_t ? a : t;
     size_t cnt[256], i, s;
     unsigned b;
-    for (; n > V6_ISORT_MAX && sh >= 0; sh -= 8) { /* skip bytes the whole run shares */
+    int sh;
+    for (sh = 56; n > V6_ISORT_MAX && sh >= 0; sh -= 8) {
+        if (!(diff >> sh & 255)) continue; /* constant across the entire array */
         memset(cnt, 0, sizeof cnt);
         for (i = 0; i < n; i++) cnt[v6_nkey(src[i], f) >> sh & 255]++;
         if (cnt[v6_nkey(src[0], f) >> sh & 255] != n) break;
@@ -1810,13 +1812,14 @@ static inline void v6_radix(uint64_t *a, uint64_t *t, size_t n, int sh, int in_t
         if (sh >= 0) v6_nisort(a, n, f);
         return;
     }
+    diff &= (UINT64_C(1) << sh) - 1; /* only lower bytes can vary within a bucket */
     for (b = 0, s = 0; b < 256; b++) { size_t k = cnt[b]; cnt[b] = s; s += k; }
     for (i = 0; i < n; i++) { uint64_t v = src[i]; dst[cnt[v6_nkey(v, f) >> sh & 255]++] = v; }
     for (b = 0, s = 0; b < 256; s = cnt[b++]) /* cnt[b] is now where bucket b ends */
-        if (cnt[b] > s) (f ? v6_radix_f : v6_radix_i)(a + s, t + s, cnt[b] - s, sh - 8, !in_t);
+        if (cnt[b] > s) (f ? v6_radix_f : v6_radix_i)(a + s, t + s, cnt[b] - s, diff, !in_t);
 }
-static void v6_radix_i(uint64_t *a, uint64_t *t, size_t n, int sh, int in_t) { v6_radix(a, t, n, sh, in_t, 0); }
-static void v6_radix_f(uint64_t *a, uint64_t *t, size_t n, int sh, int in_t) { v6_radix(a, t, n, sh, in_t, 1); }
+static void v6_radix_i(uint64_t *a, uint64_t *t, size_t n, uint64_t diff, int in_t) { v6_radix(a, t, n, diff, in_t, 0); }
+static void v6_radix_f(uint64_t *a, uint64_t *t, size_t n, uint64_t diff, int in_t) { v6_radix(a, t, n, diff, in_t, 1); }
 /* Sorts the n >= 2 words of arr (consumed; copied first when shared). One
  * O(n) scan counts Timsort's natural runs and finds the key bits that vary:
  * sorted input is returned as it is, strictly descending input reversed (no
@@ -1826,14 +1829,26 @@ static void v6_radix_f(uint64_t *a, uint64_t *t, size_t n, int sh, int in_t) { v
 static inline KtStorage *v6_nsort(KtCtx *c, KtStorage *arr, size_t n, int shared, int f) {
     const uint64_t *w = (const uint64_t *)arr->data;
     uint64_t k = v6_nkey(w[0], f), y, diff = 0;
-    size_t runs = 1, i;
-    int desc = 0, fresh = 1; /* the current run is strictly descending; has one element */
+    size_t runs = 1, far = 0, i;
+    /* Scan the initial nondecreasing run without tracking changes of direction. */
     for (i = 1; i < n; i++, k = y) {
         y = v6_nkey(w[i], f);
-        int lt = y < k, brk = !fresh && lt != desc;
-        diff |= y ^ k; runs += (size_t)brk; desc = fresh ? lt : desc; fresh = brk;
+        if (y < k) break;
+        diff |= y ^ k;
     }
-    if (runs == 1 && !desc) return arr; /* sorted: as it is, even when shared */
+    if (i == n) return arr;
+    int desc = 0, fresh = i == 1;
+    for (; i < n; i++, k = y) {
+        y = v6_nkey(w[i], f);
+        /* Local swaps make short runs even on nearly sorted data. Check
+         * progress one cache line back. Ties need not imply progress. */
+        if (i >= 8) far += y <= v6_nkey(w[i - 8], f);
+        int lt = y < k, brk = !fresh && lt != desc;
+        diff |= y ^ k;
+        runs += (size_t)brk;
+        desc = fresh ? lt : desc;
+        fresh = brk;
+    }
     if (shared) {
         KtStorage *q = f ? kt_array_new_f64(c, (const double *)arr->data, n) : kt_array_new_i64(c, (const int64_t *)arr->data, n);
         v6_release(c, &arr->h);
@@ -1842,16 +1857,14 @@ static inline KtStorage *v6_nsort(KtCtx *c, KtStorage *arr, size_t n, int shared
     uint64_t *a = (uint64_t *)arr->data;
     if (runs == 1) {
         for (i = 0; i < n / 2; i++) { y = a[i]; a[i] = a[n - 1 - i]; a[n - 1 - i] = y; }
-    } else if (n <= V6_ISORT_MAX || runs <= n / V6_LONG_RUNS) {
+    } else if (n <= V6_ISORT_MAX || runs <= n / V6_LONG_RUNS || far <= n / V6_LONG_RUNS) {
         if (f) v6ts_f64_sort(c, NULL, a, n); else v6ts_i64_sort(c, NULL, (int64_t *)a, n);
     } else {
-        int sh = 56;
         size_t h = n / 2, j = h, o = 0;
-        while (!(diff >> sh & 255)) sh -= 8;
         KtStorage *ts = v6_scratch_words(c, n - h);
         uint64_t *t = (uint64_t *)ts->data;
-        v6_radix(a, t, h, sh, 0, f);
-        v6_radix(a + h, t, n - h, sh, 0, f);
+        v6_radix(a, t, h, diff, 0, f);
+        v6_radix(a + h, t, n - h, diff, 0, f);
         if (v6_nkey(a[h], f) < v6_nkey(a[h - 1], f)) {
             memcpy(t, a, h * sizeof *a);
             for (i = 0; i < h; o++) {
