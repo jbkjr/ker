@@ -1008,11 +1008,11 @@ fn large_frames_trap_cleanly() {
             &format!("opt={opt} sanitize={sanitize}"),
         );
     }
-    // A frame larger than any fixed margin: 14,000 call sites make an
-    // unoptimized frame of more than 1 MiB (the C compiler confirms it),
-    // which a check of the frame pointer alone would step right over.
+    // Keep the unoptimized frame above 1 MiB (confirmed by the C compiler).
+    // Sharing the cold trap path halved Clang's per-call stack usage, so
+    // the original 14,000 calls now cover only about 550 KiB.
     let o = roomy(|| {
-        let p = source(&large_frame_source(14000));
+        let p = source(&large_frame_source(30_000));
         let t = Temp::new();
         let mut options = opts(t.0.join("program"), true, false, true);
         options.opt_level = 0;
