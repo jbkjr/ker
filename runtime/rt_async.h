@@ -113,6 +113,7 @@ typedef struct KtPool KtPool;
 typedef struct { uint64_t items, chunks, steals; unsigned workers_used; } KtPoolStats;
 /* nworkers 0 = online CPUs (at most 64). NULL on failure. */
 KtPool *kt_pool_new(unsigned nworkers);
+KtPool *kt_pool_new_stack(unsigned nworkers, size_t stack_bytes);
 /* Joins the workers. No job may be running. */
 void kt_pool_free(KtPool *);
 unsigned kt_pool_workers(const KtPool *);
@@ -129,6 +130,10 @@ KtPoolStats kt_pool_last_stats(KtPool *);
  *     is copied into c (kt_xfer) and released in w.
  *   out_dtype: KT_DTYPE_I64 (results must be Int), KT_DTYPE_F64 (Float) or
  *     KT_DTYPE_VAL (any transferable value).
+ *   check_send: nonzero when a result may hold a closure or continuation.
+ *     A sequential run then checks each result as the copy would, so a
+ *     result that cannot cross threads traps whatever the schedule; zero
+ *     promises that every result can cross.
  * For callback traps, the lowest failing input index wins. Workers finish
  * lower indices and may skip higher indices between callbacks.
  * After every worker has stopped, the trap is re-raised in c with the same
@@ -137,7 +142,7 @@ KtPoolStats kt_pool_last_stats(KtPool *);
  * runs sequentially in c. */
 typedef KtValue (*KtParMapFn)(KtCtx *w, KtValue elem, KtHeader *env, void *aux);
 KtStorage *kt_par_map(KtCtx *c, KtPool *pool, KtStorage *input, KtParMapFn fn,
-                      KtHeader *env, void *aux, uint16_t out_dtype);
+                      KtHeader *env, void *aux, uint16_t out_dtype, int check_send);
 
 /* ---- Supervised isolates --------------------------------------------------
  * kt_isolate_run copies input into a fresh context (kt_ctx_new_child: no

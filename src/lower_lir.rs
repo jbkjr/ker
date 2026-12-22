@@ -144,8 +144,7 @@ impl TypeEnv {
             | Rep::Ref(_)
             | Rep::Evidence
             | Rep::Prompt
-            | Rep::Token(_)
-            | Rep::FnPtr(_) => (8, 8),
+            | Rep::Token(_) => (8, 8),
             Rep::Erased => (16, 8),
             Rep::Pod(k) => {
                 let d = &self.layouts[k.index()];
@@ -159,7 +158,9 @@ impl TypeEnv {
         (v + (a - 1)) & !(a - 1)
     }
 
-    fn build_pod_layout(&mut self, fields: Vec<Val>, tag: u16) -> Layout {
+    /// A by-value (`Pod` or `Dual`) layout of `fields` in order, with the
+    /// one tag `tag`.
+    fn value_layout(&self, kind: LayoutKind, fields: Vec<Val>, tag: u16) -> LayoutDef {
         let mut offsets = Vec::with_capacity(fields.len());
         let mut cursor = 0u32;
         let mut max_align = 1u32;
@@ -170,27 +171,27 @@ impl TypeEnv {
             offsets.push(off);
             cursor = off + sz;
         }
-        let size = Self::align_up(cursor, max_align);
-        let id = Layout(self.layouts.len() as u32);
-        let map: Vec<u32> = (0..fields.len() as u32).collect();
-        self.layouts.push(LayoutDef {
-            kind: LayoutKind::Pod,
-            size,
+        LayoutDef {
+            kind,
+            size: Self::align_up(cursor, max_align),
             align: max_align,
+            tag_slots: LayoutDef::every_slot([tag], fields.len()),
             fields,
             offsets,
-            tags: BTreeSet::from([tag]),
             allocation_class: 0,
-        });
-        self.layout_field_maps.insert(id, map);
+        }
+    }
+
+    fn build_pod_layout(&mut self, fields: Vec<Val>, tag: u16) -> Layout {
+        let id = Layout(self.layouts.len() as u32);
+        self.layout_field_maps.insert(id, (0..fields.len() as u32).collect());
+        let d = self.value_layout(LayoutKind::Pod, fields, tag);
+        self.layouts.push(d);
         id
     }
 
-    fn build_heap_layout_from_fields(
-        &mut self,
-        mir_fields: &[Val],
-        tags: BTreeSet<u16>,
-    ) -> (Layout, Vec<u32>) {
+    /// A heap layout with the one tag 0 holding `mir_fields`.
+    fn build_heap_layout_from_fields(&mut self, mir_fields: &[Val]) -> (Layout, Vec<u32>) {
         // Pointers first (all Rep::Ref(_) before non-Ref fields).
         let mut ref_indices = Vec::new();
         let mut non_ref_indices = Vec::new();
@@ -225,9 +226,9 @@ impl TypeEnv {
             kind: LayoutKind::Heap,
             size,
             align: max_align,
+            tag_slots: LayoutDef::every_slot([0], ordered.len()),
             fields: ordered,
             offsets,
-            tags,
             allocation_class: cls,
         });
         self.layout_field_maps.insert(id, mir_to_lir.clone());
@@ -256,30 +257,108 @@ impl TypeEnv {
                 align: 8,
                 fields: vec![],
                 offsets: vec![],
-                tags: adt.variants.iter().map(|v| v.tag).collect(),
+                tag_slots: adt.variants.iter().map(|v| (v.tag, Vec::new())).collect(),
                 allocation_class: 0,
             });
             env.adt_layouts.insert(adt_sym.clone(), layout_id);
         }
 
-        // Phase 2: Resolve scalar and ADT-reference types first, then compounds.
-        let mut resolved = vec![false; mir.types.len()];
+        // Phase 2: Resolve types, finalizing Pod/Dual ADTs on demand in dependency order
+        // before any embedding tuple, record, or outer Pod/Heap layout reads their size/align.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum VisitState {
+            Unvisited,
+            Visiting,
+            Done,
+        }
+
+        let mut ty_state = vec![VisitState::Unvisited; mir.types.len()];
+        let mut pod_adt_state = vec![VisitState::Unvisited; mir.adts.len()];
+
+        fn finalize_pod_or_dual_adt(
+            mir: &Mir,
+            adt_sym: &Sym,
+            env: &mut TypeEnv,
+            ty_state: &mut [VisitState],
+            pod_adt_state: &mut [VisitState],
+            errors: &mut Vec<String>,
+        ) {
+            let layout_id = env.adt_layouts[adt_sym];
+            match pod_adt_state[layout_id.index()] {
+                VisitState::Done => return,
+                VisitState::Visiting => {
+                    errors.push(format!("cyclic Pod ADT {adt_sym:?}"));
+                    return;
+                }
+                VisitState::Unvisited => {}
+            }
+            let adt = &mir.adts[adt_sym];
+            let kind = match adt.repr {
+                AdtRepr::Heap => return,
+                AdtRepr::Dual => LayoutKind::Dual,
+                AdtRepr::Pod => LayoutKind::Pod,
+            };
+            pod_adt_state[layout_id.index()] = VisitState::Visiting;
+            if adt.variants.len() != 1 {
+                errors.push(format!("{kind:?} ADT {adt_sym:?} must have exactly 1 variant"));
+                pod_adt_state[layout_id.index()] = VisitState::Done;
+                return;
+            }
+            let v0 = &adt.variants[0];
+            let fvals: Vec<Val> = v0
+                .fields
+                .iter()
+                .map(|&ft| resolve_ty(mir, ft, env, ty_state, pod_adt_state, errors))
+                .collect();
+            let dual = vec![Val::copy(Rep::F64), Val::copy(Rep::F64)];
+            if kind == LayoutKind::Dual && fvals != dual {
+                errors.push(format!("Dual ADT {adt_sym:?} fields must be (F64, F64), got {fvals:?}"));
+            }
+            if kind == LayoutKind::Pod && fvals.iter().any(|v| v.mode != Mode::Copy) {
+                errors.push(format!("Pod ADT {adt_sym:?} cannot hold Owned fields"));
+                pod_adt_state[layout_id.index()] = VisitState::Done;
+                return;
+            }
+            let fields = if kind == LayoutKind::Dual { dual } else { fvals.clone() };
+            let fmap: Vec<u32> = (0..fields.len() as u32).collect();
+            env.layouts[layout_id.index()] = env.value_layout(kind, fields, v0.tag);
+            env.layout_field_maps.insert(layout_id, fmap.clone());
+            env.ctors.insert(
+                v0.name.clone(),
+                CtorInfo {
+                    layout: layout_id,
+                    kind,
+                    tag: v0.tag,
+                    field_map: fmap,
+                    mir_field_vals: fvals,
+                },
+            );
+            pod_adt_state[layout_id.index()] = VisitState::Done;
+        }
+
         fn resolve_ty(
             mir: &Mir,
             t: T,
             env: &mut TypeEnv,
-            resolved: &mut [bool],
+            ty_state: &mut [VisitState],
+            pod_adt_state: &mut [VisitState],
             errors: &mut Vec<String>,
         ) -> Val {
-            if resolved[t.index()] {
-                return env.type_vals[t.index()];
+            match ty_state[t.index()] {
+                VisitState::Done => return env.type_vals[t.index()],
+                VisitState::Visiting => {
+                    errors.push(format!("cyclic type definition {t:?}"));
+                    return Val::copy(Rep::Unit);
+                }
+                VisitState::Unvisited => {}
             }
+            ty_state[t.index()] = VisitState::Visiting;
             let val = match &mir.types[t.index()] {
                 Ty::Tuple(ts) if ts.is_empty() => Val::copy(Rep::Unit),
                 Ty::Tuple(ts) => {
                     let fvals: Vec<Val> = ts
                         .iter()
-                        .map(|&ft| resolve_ty(mir, ft, env, resolved, errors))
+                        .map(|&ft| resolve_ty(mir, ft, env, ty_state, pod_adt_state, errors))
                         .collect();
                     let unstorable = |v: &Val| {
                         v.rep == Rep::Erased
@@ -295,7 +374,7 @@ impl TypeEnv {
                         let l = env.build_pod_layout(fvals, 0);
                         Val::copy(Rep::Pod(l))
                     } else {
-                        let (l, _) = env.build_heap_layout_from_fields(&fvals, BTreeSet::from([0]));
+                        let (l, _) = env.build_heap_layout_from_fields(&fvals);
                         Val::owned(Rep::Ref(l))
                     }
                 }
@@ -312,14 +391,14 @@ impl TypeEnv {
                         sorted.sort_by(|a, b| a.0.cmp(&b.0));
                         let fvals: Vec<Val> = sorted
                             .iter()
-                            .map(|(_, ft)| resolve_ty(mir, *ft, env, resolved, errors))
+                            .map(|(_, ft)| resolve_ty(mir, *ft, env, ty_state, pod_adt_state, errors))
                             .collect();
                         if fvals.iter().all(|v| v.mode == Mode::Copy) {
                             let l = env.build_pod_layout(fvals, 0);
                             Val::copy(Rep::Pod(l))
                         } else {
                             let (l, _) =
-                                env.build_heap_layout_from_fields(&fvals, BTreeSet::from([0]));
+                                env.build_heap_layout_from_fields(&fvals);
                             Val::owned(Rep::Ref(l))
                         }
                     }
@@ -329,11 +408,13 @@ impl TypeEnv {
                 {
                     let obj = match runtime_nominal(sym, args) {
                         Some(Ok(o)) => o,
-                        Some(Err(elem)) => match resolve_ty(mir, elem, env, resolved, errors).rep {
-                            Rep::F64 => RtObj::ArrayF64,
-                            Rep::I64 => RtObj::ArrayI64,
-                            _ => RtObj::ArrayVal,
-                        },
+                        Some(Err(elem)) => {
+                            match resolve_ty(mir, elem, env, ty_state, pod_adt_state, errors).rep {
+                                Rep::F64 => RtObj::ArrayF64,
+                                Rep::I64 => RtObj::ArrayI64,
+                                _ => RtObj::ArrayVal,
+                            }
+                        }
                         None => RtObj::ArrayVal,
                     };
                     env.runtime_val(obj)
@@ -343,7 +424,17 @@ impl TypeEnv {
                         let repr = mir.adts[sym].repr;
                         match repr {
                             AdtRepr::Heap => Val::owned(Rep::Ref(layout_id)),
-                            AdtRepr::Pod | AdtRepr::Dual => Val::copy(Rep::Pod(layout_id)),
+                            AdtRepr::Pod | AdtRepr::Dual => {
+                                finalize_pod_or_dual_adt(
+                                    mir,
+                                    sym,
+                                    env,
+                                    ty_state,
+                                    pod_adt_state,
+                                    errors,
+                                );
+                                Val::copy(Rep::Pod(layout_id))
+                            }
                         }
                     } else if args.is_empty() {
                         match sym.2.path.last().map(String::as_str) {
@@ -382,9 +473,9 @@ impl TypeEnv {
                         params.push(Val::copy(Rep::Evidence));
                     }
                     for &p in ps {
-                        params.push(resolve_ty(mir, p, env, resolved, errors));
+                        params.push(resolve_ty(mir, p, env, ty_state, pod_adt_state, errors));
                     }
-                    let ret = resolve_ty(mir, *r, env, resolved, errors);
+                    let ret = resolve_ty(mir, *r, env, ty_state, pod_adt_state, errors);
                     let mut sig = Signature::normal(params, ret);
                     if eff {
                         sig.status = Status::ABORT;
@@ -408,13 +499,20 @@ impl TypeEnv {
                 }
             };
             env.type_vals[t.index()] = val;
-            resolved[t.index()] = true;
+            ty_state[t.index()] = VisitState::Done;
             val
         }
 
         for i in 0..mir.types.len() {
             if !matches!(mir.types[i], Ty::Fn(..)) {
-                resolve_ty(mir, T(i as u32), &mut env, &mut resolved, &mut errors);
+                resolve_ty(
+                    mir,
+                    T(i as u32),
+                    &mut env,
+                    &mut ty_state,
+                    &mut pod_adt_state,
+                    &mut errors,
+                );
             }
         }
         // Top-level function types (def signatures, lambdas, function-typed values):
@@ -423,189 +521,146 @@ impl TypeEnv {
         for i in 0..mir.types.len() {
             if matches!(mir.types[i], Ty::Fn(..)) {
                 let mut scratch = Vec::new();
-                resolve_ty(mir, T(i as u32), &mut env, &mut resolved, &mut scratch);
+                resolve_ty(
+                    mir,
+                    T(i as u32),
+                    &mut env,
+                    &mut ty_state,
+                    &mut pod_adt_state,
+                    &mut scratch,
+                );
                 if !scratch.is_empty() {
                     env.type_vals[i] = Val::copy(Rep::Unit);
                 }
             }
         }
 
-        // Phase 3: Finalize ADT LayoutDefs and constructor field maps.
+        // Phase 3a: Finalize any remaining Pod/Dual ADTs not reached from `mir.types`.
         for (adt_sym, adt) in &mir.adts {
-            let layout_id = env.adt_layouts[adt_sym];
-            match adt.repr {
-                AdtRepr::Dual => {
-                    let v0 = &adt.variants[0];
-                    let fvals: Vec<Val> = v0.fields.iter().map(|t| env.type_vals[t.index()]).collect();
-                    if fvals != vec![Val::copy(Rep::F64), Val::copy(Rep::F64)] {
-                        errors.push(format!(
-                            "Dual ADT {adt_sym:?} fields must be (F64, F64), got {fvals:?}"
-                        ));
-                    }
-                    env.layouts[layout_id.index()] = LayoutDef {
-                        kind: LayoutKind::Dual,
-                        size: 16,
-                        align: 8,
-                        fields: vec![Val::copy(Rep::F64), Val::copy(Rep::F64)],
-                        offsets: vec![0, 8],
-                        tags: BTreeSet::from([v0.tag]),
-                        allocation_class: 0,
-                    };
-                    env.layout_field_maps.insert(layout_id, vec![0, 1]);
-                    env.ctors.insert(
-                        v0.name.clone(),
-                        CtorInfo {
-                            layout: layout_id,
-                            kind: LayoutKind::Dual,
-                            tag: v0.tag,
-                            field_map: vec![0, 1],
-                            mir_field_vals: fvals,
-                        },
-                    );
-                }
-                AdtRepr::Pod => {
-                    if adt.variants.len() != 1 {
-                        errors.push(format!("Pod ADT {adt_sym:?} must have exactly 1 variant"));
-                        continue;
-                    }
-                    let v0 = &adt.variants[0];
-                    let fvals: Vec<Val> = v0.fields.iter().map(|t| env.type_vals[t.index()]).collect();
-                    if fvals.iter().any(|v| v.mode != Mode::Copy) {
-                        errors.push(format!("Pod ADT {adt_sym:?} cannot hold Owned fields"));
-                        continue;
-                    }
-                    let mut offsets = Vec::with_capacity(fvals.len());
-                    let mut cursor = 0u32;
-                    let mut max_align = 1u32;
-                    for f in &fvals {
-                        let (sz, al) = env.size_align(f.rep);
-                        max_align = max_align.max(al);
-                        let off = Self::align_up(cursor, al);
-                        offsets.push(off);
-                        cursor = off + sz;
-                    }
-                    let size = Self::align_up(cursor, max_align);
-                    let fmap: Vec<u32> = (0..fvals.len() as u32).collect();
-                    env.layouts[layout_id.index()] = LayoutDef {
-                        kind: LayoutKind::Pod,
-                        size,
-                        align: max_align,
-                        fields: fvals.clone(),
-                        offsets,
-                        tags: BTreeSet::from([v0.tag]),
-                        allocation_class: 0,
-                    };
-                    env.layout_field_maps.insert(layout_id, fmap.clone());
-                    env.ctors.insert(
-                        v0.name.clone(),
-                        CtorInfo {
-                            layout: layout_id,
-                            kind: LayoutKind::Pod,
-                            tag: v0.tag,
-                            field_map: fmap,
-                            mir_field_vals: fvals,
-                        },
-                    );
-                }
-                AdtRepr::Heap => {
-                    // Build unified pointers-first slot table across all variants of this ADT.
-                    // Strong Ref slots come first (0..n_refs), followed by non-Ref slots.
-                    let mut ref_slots: Vec<Val> = Vec::new();
-                    let mut nonref_slots: Vec<Val> = Vec::new();
-                    let mut variant_slot_assignments: Vec<Vec<(bool, usize)>> = Vec::new();
-
-                    for var in &adt.variants {
-                        let mut used_refs = vec![false; ref_slots.len()];
-                        let mut used_nonrefs = vec![false; nonref_slots.len()];
-                        let mut assign = Vec::with_capacity(var.fields.len());
-                        for &ft in &var.fields {
-                            let fv = env.type_vals[ft.index()];
-                            if matches!(fv.rep, Rep::Ref(_)) {
-                                if let Some(slot) = ref_slots
-                                    .iter()
-                                    .enumerate()
-                                    .position(|(si, &sv)| !used_refs[si] && sv == fv)
-                                {
-                                    used_refs[slot] = true;
-                                    assign.push((true, slot));
-                                } else {
-                                    let slot = ref_slots.len();
-                                    ref_slots.push(fv);
-                                    used_refs.push(true);
-                                    assign.push((true, slot));
-                                }
-                            } else if let Some(slot) = nonref_slots
-                                .iter()
-                                .enumerate()
-                                .position(|(si, &sv)| !used_nonrefs[si] && sv == fv)
-                            {
-                                used_nonrefs[slot] = true;
-                                assign.push((false, slot));
-                            } else {
-                                let slot = nonref_slots.len();
-                                nonref_slots.push(fv);
-                                used_nonrefs.push(true);
-                                assign.push((false, slot));
-                            }
-                        }
-                        variant_slot_assignments.push(assign);
-                    }
-
-                    let n_refs = ref_slots.len();
-                    let mut ordered = ref_slots;
-                    ordered.extend(nonref_slots);
-                    let mut offsets = Vec::with_capacity(ordered.len());
-                    let mut cursor = 16u32;
-                    let mut max_align = 8u32;
-                    for f in &ordered {
-                        let (sz, al) = env.size_align(f.rep);
-                        max_align = max_align.max(al);
-                        let off = Self::align_up(cursor, al);
-                        offsets.push(off);
-                        cursor = off + sz;
-                    }
-                    let size = Self::align_up(cursor.max(16), max_align);
-                    let cls = env.alloc_class_for(size, max_align);
-                    let tags: BTreeSet<u16> = adt.variants.iter().map(|v| v.tag).collect();
-                    env.layouts[layout_id.index()] = LayoutDef {
-                        kind: LayoutKind::Heap,
-                        size,
-                        align: max_align,
-                        fields: ordered,
-                        offsets,
-                        tags,
-                        allocation_class: cls,
-                    };
-
-                    for (var, assign) in adt.variants.iter().zip(variant_slot_assignments) {
-                        let fmap: Vec<u32> = assign
-                            .iter()
-                            .map(|&(is_ref, idx)| {
-                                if is_ref {
-                                    idx as u32
-                                } else {
-                                    (n_refs + idx) as u32
-                                }
-                            })
-                            .collect();
-                        let fvals: Vec<Val> =
-                            var.fields.iter().map(|t| env.type_vals[t.index()]).collect();
-                        if adt.variants.len() == 1 {
-                            env.layout_field_maps.insert(layout_id, fmap.clone());
-                        }
-                        env.ctors.insert(
-                            var.name.clone(),
-                            CtorInfo {
-                                layout: layout_id,
-                                kind: LayoutKind::Heap,
-                                tag: var.tag,
-                                field_map: fmap,
-                                mir_field_vals: fvals,
-                            },
-                        );
-                    }
-                }
+            if matches!(adt.repr, AdtRepr::Pod | AdtRepr::Dual) {
+                finalize_pod_or_dual_adt(
+                    mir,
+                    adt_sym,
+                    &mut env,
+                    &mut ty_state,
+                    &mut pod_adt_state,
+                    &mut errors,
+                );
             }
+        }
+
+        // Phase 3b: Finalize Heap ADT LayoutDefs and constructor field maps.
+        // All Pod/Dual ADTs and Tuple/Record layouts are finalized before this point.
+        for (adt_sym, adt) in &mir.adts {
+            if adt.repr != AdtRepr::Heap {
+                continue;
+            }
+            let layout_id = env.adt_layouts[adt_sym];
+            // Build unified pointers-first slot table across all variants of this ADT.
+            // Strong Ref slots come first (0..n_refs), followed by non-Ref slots.
+            let mut ref_slots: Vec<Val> = Vec::new();
+            let mut nonref_slots: Vec<Val> = Vec::new();
+            let mut variant_slot_assignments: Vec<Vec<(bool, usize)>> = Vec::new();
+
+            for var in &adt.variants {
+                let mut used_refs = vec![false; ref_slots.len()];
+                let mut used_nonrefs = vec![false; nonref_slots.len()];
+                let mut assign = Vec::with_capacity(var.fields.len());
+                for &ft in &var.fields {
+                    let fv = env.type_vals[ft.index()];
+                    if matches!(fv.rep, Rep::Ref(_)) {
+                        if let Some(slot) = ref_slots
+                            .iter()
+                            .enumerate()
+                            .position(|(si, &sv)| !used_refs[si] && sv == fv)
+                        {
+                            used_refs[slot] = true;
+                            assign.push((true, slot));
+                        } else {
+                            let slot = ref_slots.len();
+                            ref_slots.push(fv);
+                            used_refs.push(true);
+                            assign.push((true, slot));
+                        }
+                    } else if let Some(slot) = nonref_slots
+                        .iter()
+                        .enumerate()
+                        .position(|(si, &sv)| !used_nonrefs[si] && sv == fv)
+                    {
+                        used_nonrefs[slot] = true;
+                        assign.push((false, slot));
+                    } else {
+                        let slot = nonref_slots.len();
+                        nonref_slots.push(fv);
+                        used_nonrefs.push(true);
+                        assign.push((false, slot));
+                    }
+                }
+                variant_slot_assignments.push(assign);
+            }
+
+            let n_refs = ref_slots.len();
+            let mut ordered = ref_slots;
+            ordered.extend(nonref_slots);
+            let mut offsets = Vec::with_capacity(ordered.len());
+            let mut cursor = 16u32;
+            let mut max_align = 8u32;
+            for f in &ordered {
+                let (sz, al) = env.size_align(f.rep);
+                max_align = max_align.max(al);
+                let off = Self::align_up(cursor, al);
+                offsets.push(off);
+                cursor = off + sz;
+            }
+            let size = Self::align_up(cursor.max(16), max_align);
+            let cls = env.alloc_class_for(size, max_align);
+            let fmaps: Vec<Vec<u32>> = variant_slot_assignments
+                .iter()
+                .map(|assign| assign.iter().map(|&(is_ref, idx)| if is_ref { idx as u32 } else { (n_refs + idx) as u32 }).collect())
+                .collect();
+            let tag_slots = adt
+                .variants
+                .iter()
+                .zip(&fmaps)
+                .map(|(var, fmap)| {
+                    let mut slots = fmap.clone();
+                    slots.sort_unstable();
+                    (var.tag, slots)
+                })
+                .collect();
+            env.layouts[layout_id.index()] = LayoutDef {
+                kind: LayoutKind::Heap,
+                size,
+                align: max_align,
+                fields: ordered,
+                offsets,
+                tag_slots,
+                allocation_class: cls,
+            };
+
+            for (var, fmap) in adt.variants.iter().zip(fmaps) {
+                let fvals: Vec<Val> =
+                    var.fields.iter().map(|t| env.type_vals[t.index()]).collect();
+                if adt.variants.len() == 1 {
+                    env.layout_field_maps.insert(layout_id, fmap.clone());
+                }
+                env.ctors.insert(
+                    var.name.clone(),
+                    CtorInfo {
+                        layout: layout_id,
+                        kind: LayoutKind::Heap,
+                        tag: var.tag,
+                        field_map: fmap,
+                        mir_field_vals: fvals,
+                    },
+                );
+            }
+        }
+
+        // (`verify_lir` checks every layout and accepts none with such a field.)
+        let unknown = |d: &LayoutDef| d.fields.iter().any(|v| v.rep == Rep::Erased);
+        if env.layouts.iter().any(unknown) {
+            errors.push(format!("a record or a data type cannot hold {}", written_rep(Rep::Erased)));
         }
 
         if errors.is_empty() {
@@ -680,7 +735,7 @@ struct HandlerPlan {
 }
 
 fn is_diverge_label(lbl: &Label) -> bool {
-    if !lbl.args.is_empty() || lbl.instance != Instance::Ambient {
+    if !lbl.args.is_empty() {
         return false;
     }
     let Sym(pkg, mod_path, def) = &lbl.effect;
@@ -735,6 +790,38 @@ fn row_has_non_diverge(row: &Row) -> bool {
     row.tail.is_some() || row.labels.iter().any(|l| !is_diverge_label(l))
 }
 
+/// The name of an effect as the program wrote it: its symbol without the
+/// number (`#1`, `@1`) that tells its instances apart.
+fn written_name(effect: &Sym) -> String {
+    let p = effect.2.path.first().map_or("", String::as_str);
+    p.split(['#', '@']).next().unwrap_or(p).to_string()
+}
+
+/// The name of an operation as the program wrote it (`Effect.op`).
+fn written_op(op: &Sym) -> String {
+    match op.2.path.as_slice() {
+        [_, name] => format!("{}.{name}", written_name(op)),
+        _ => written_name(op),
+    }
+}
+
+/// What a value of representation `r` is, for a refusal.
+fn written_rep(r: Rep) -> &'static str {
+    match r {
+        Rep::Unit => "a `Unit`",
+        Rep::I64 => "an `Int`",
+        Rep::F64 => "a `Float`",
+        Rep::Bool => "a `Bool`",
+        Rep::Char => "a `Char`",
+        Rep::F32 | Rep::I8 | Rep::I16 | Rep::I32 | Rep::U8 | Rep::U16 | Rep::U32 | Rep::U64 => "a sized number",
+        Rep::Pod(_) => "a value stored without a heap cell",
+        Rep::Ref(_) => "a directory handle or a borrowed value",
+        Rep::Erased => "a value whose type is not known here",
+        Rep::Evidence | Rep::Prompt => "a handler's own record",
+        Rep::Token(_) => "a cell kept for reuse",
+    }
+}
+
 fn is_kt_value_marshalable(layouts: &[LayoutDef], rep: Rep) -> bool {
     match rep {
         Rep::Unit
@@ -755,7 +842,7 @@ fn is_kt_value_marshalable(layouts: &[LayoutDef], rep: Rep) -> bool {
             .get(k.index())
             .is_none_or(|d| d.kind != LayoutKind::Runtime(RtObj::Dir)),
         Rep::Pod(k) => layouts.get(k.index()).is_some_and(|d| d.align <= 64),
-        Rep::Evidence | Rep::Prompt | Rep::Token(_) | Rep::FnPtr(_) => false,
+        Rep::Evidence | Rep::Prompt | Rep::Token(_) => false,
     }
 }
 
@@ -852,14 +939,18 @@ fn collect_free_locals(mir: &Mir, e: E, bound: &mut BTreeSet<Local>, out: &mut B
         M::Prim(_, args)
         | M::Rt(_, args)
         | M::Construct(_, args)
-        | M::Perform(_, _, args)
         | M::CallExtern(_, args)
         | M::Continue(_, args) => {
             for &a in args {
                 collect_free_locals(mir, a, bound, out);
             }
         }
-        M::Field(a, _) | M::Break(_, a) | M::Mask(_, _, a) | M::Dup(_, a) => {
+        M::Perform(_, _, key, args) => {
+            for &a in key.iter().chain(args) {
+                collect_free_locals(mir, a, bound, out);
+            }
+        }
+        M::Field(a, _) | M::Break(_, a) | M::Mask(_, _, a) | M::Reindex(_, _, _, a) => {
             collect_free_locals(mir, *a, bound, out);
         }
         M::Match(a, arms) => {
@@ -900,7 +991,11 @@ fn collect_free_locals(mir: &Mir, e: E, bound: &mut BTreeSet<Local>, out: &mut B
                     added.push(l);
                 }
             }
+            let key_added = h.fresh.filter(|&key| bound.insert(key));
             collect_free_locals(mir, h.body, bound, out);
+            if let Some(key) = key_added {
+                bound.remove(&key);
+            }
             let r_added = bound.insert(h.ret.0);
             collect_free_locals(mir, h.ret.1, bound, out);
             if r_added {
@@ -962,14 +1057,14 @@ fn mir_children(op: &M) -> Vec<E> {
     match op {
         M::Lit(_) | M::Var(_) | M::Ref(..) | M::GetGlobal(_) => vec![],
         M::Let(_, a, b) => vec![*a, *b],
-        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Dup(_, b) => vec![*b],
+        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Reindex(_, _, _, b) => vec![*b],
         M::Call(f, args) => std::iter::once(*f).chain(args.iter().copied()).collect(),
         M::Prim(_, args)
         | M::Rt(_, args)
         | M::Construct(_, args)
-        | M::Perform(_, _, args)
         | M::CallExtern(_, args)
         | M::Continue(_, args) => args.clone(),
+        M::Perform(_, _, key, args) => key.iter().chain(args).copied().collect(),
         M::Match(a, arms) => std::iter::once(*a).chain(arms.iter().map(|(_, b)| *b)).collect(),
         M::Loop(_, bs, b) => bs.iter().map(|(_, a)| *a).chain(std::iter::once(*b)).collect(),
         M::Handle(h) => h
@@ -1099,6 +1194,29 @@ fn param_only_inspected(
     Some(aliases)
 }
 
+/// Which yielding effects an expression or definition may raise without
+/// handling them itself.
+#[derive(Clone, PartialEq, Eq)]
+enum DefYield {
+    /// Only operations of these effects (and without `Mask`/`Reindex` bypassing a
+    /// local handler), each with the local that holds its handler's key.
+    Effects(BTreeSet<(Sym, Option<Local>)>),
+    /// An unknown yielding effect (closure/indirect call, continuation resume,
+    /// `Mask`/`Reindex`, or open effect row).
+    Any,
+}
+
+fn merge_yield(a: Option<DefYield>, b: Option<DefYield>) -> Option<DefYield> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(DefYield::Any), _) | (_, Some(DefYield::Any)) => Some(DefYield::Any),
+        (Some(DefYield::Effects(mut x)), Some(DefYield::Effects(y))) => {
+            x.extend(y);
+            Some(DefYield::Effects(x))
+        }
+    }
+}
+
 /// What may yield (capture a continuation), for [`may_yield`].
 struct YieldInfo<'a> {
     /// Operations whose clause captures its continuation somewhere (by
@@ -1106,10 +1224,11 @@ struct YieldInfo<'a> {
     ops: &'a BTreeSet<(Sym, Sym)>,
     /// Effects with such a clause.
     effects: &'a BTreeSet<Sym>,
-    /// Definitions whose body may yield, transitively (rc2: a lowered call's
-    /// row names only the synthetic effect label, so a direct call is judged
-    /// by its callee instead).
-    defs: &'a BTreeSet<Sym>,
+    /// Definitions whose body may yield, transitively, with the yielding
+    /// effects they can let escape (rc2: a lowered call's row names only the
+    /// synthetic effect label, so a direct call is judged by its callee
+    /// instead).
+    defs: &'a BTreeMap<Sym, DefYield>,
     /// rc3 (Fable M1): the function types of every value a call through a
     /// function value may reach that may yield when called: a lambda whose
     /// body may, a reference to a yielding definition, a continuation. A
@@ -1128,8 +1247,8 @@ struct YieldInfo<'a> {
 /// The definitions of `mir` whose body may yield and the types of the
 /// function values that may (see [`YieldInfo::sources`]): a fixpoint over
 /// the call graph and the function values of the program, both growing.
-fn yielding_defs(mir: &Mir, ops: &BTreeSet<(Sym, Sym)>, effects: &BTreeSet<Sym>, conts: &BTreeSet<Local>) -> (BTreeSet<Sym>, BTreeSet<T>) {
-    let mut defs = BTreeSet::new();
+fn yielding_defs(mir: &Mir, ops: &BTreeSet<(Sym, Sym)>, effects: &BTreeSet<Sym>, conts: &BTreeSet<Local>) -> (BTreeMap<Sym, DefYield>, BTreeSet<T>) {
+    let mut defs: BTreeMap<Sym, DefYield> = BTreeMap::new();
     let mut sources = BTreeSet::new();
     if effects.is_empty() {
         return (defs, sources);
@@ -1137,13 +1256,16 @@ fn yielding_defs(mir: &Mir, ops: &BTreeSet<(Sym, Sym)>, effects: &BTreeSet<Sym>,
     loop {
         let mut grew = false;
         for (s, d) in &mir.defs {
-            if defs.contains(s) {
+            if matches!(defs.get(s), Some(DefYield::Any)) {
                 continue;
             }
-            let y = may_yield(mir, d.body, &YieldInfo { ops, effects, defs: &defs, sources: &sources, conts });
-            if y {
-                defs.insert(s.clone());
-                grew = true;
+            let y = may_yield_effects(mir, d.body, &YieldInfo { ops, effects, defs: &defs, sources: &sources, conts });
+            let merged = merge_yield(defs.get(s).cloned(), y);
+            if merged.as_ref() != defs.get(s) {
+                if let Some(m) = merged {
+                    defs.insert(s.clone(), m);
+                    grew = true;
+                }
             }
         }
         for x in &mir.exprs {
@@ -1155,7 +1277,7 @@ fn yielding_defs(mir: &Mir, ops: &BTreeSet<(Sym, Sym)>, effects: &BTreeSet<Sym>,
                     may_yield(mir, *body, &YieldInfo { ops, effects, defs: &defs, sources: &sources, conts })
                 }
                 M::Ref(s, _) if mir.externs.contains_key(s) => false,
-                M::Ref(s, _) if mir.defs.contains_key(s) => defs.contains(s),
+                M::Ref(s, _) if mir.defs.contains_key(s) => defs.contains_key(s),
                 M::Ref(..) => true,
                 M::Var(l) => conts.contains(l),
                 _ => false,
@@ -1168,6 +1290,13 @@ fn yielding_defs(mir: &Mir, ops: &BTreeSet<(Sym, Sym)>, effects: &BTreeSet<Sym>,
         if !grew {
             return (defs, sources);
         }
+    }
+}
+
+fn var_of(mir: &Mir, e: E) -> Option<Local> {
+    match mir.exprs[e.index()].op {
+        M::Var(l) => Some(l),
+        _ => None,
     }
 }
 
@@ -1206,81 +1335,133 @@ fn fn_types_may_meet(mir: &Mir, a: T, b: T, depth: u32) -> bool {
     }
 }
 
-/// v0.3: may evaluating `e` raise a yield (capture a continuation) that
-/// escapes `e`? A direct `perform` yields when its operation's clause is a
-/// captured-continuation clause somewhere (`y.ops`, by effect and op). A
-/// direct call yields when its callee's body may (`y.defs`, transitively);
-/// any other call (a closure, a continuation called as one, a function
-/// value) that is effectful may yield once anything captures a continuation.
-/// A row that is open or names an effect with such a clause yields too.
-/// Conservative: nested handlers are not credited with claiming their own
-/// yields.
-fn may_yield(mir: &Mir, e: E, y: &YieldInfo) -> bool {
-    let rec = |x: E| may_yield(mir, x, y);
+/// What is left of `y`, raised by the body of `h`, once `h` claims its own
+/// effect: with a key, only the operations that name this activation.
+fn subtract_handled_effect(y: Option<DefYield>, h: &Handler) -> Option<DefYield> {
+    match y {
+        Some(DefYield::Effects(mut es)) => {
+            es.remove(&(h.label.effect.clone(), h.fresh));
+            if es.is_empty() { None } else { Some(DefYield::Effects(es)) }
+        }
+        other => other,
+    }
+}
+
+/// v0.3: which yielding effects (if any) evaluating `e` may raise past `e`.
+/// A direct `perform` yields its effect when its operation's clause is a
+/// captured-continuation clause somewhere (`y.ops`); a direct call yields its
+/// callee's escaping effects (`y.defs`); a local `M::Handle(h)` claims its own
+/// effect from `h.body` whenever no `M::Mask`/`M::Reindex` (or unknown yield)
+/// could bypass `h`; `M::Mask`/`M::Reindex` promote any inner yield to
+/// `DefYield::Any` so enclosing handlers never subtract a masked effect.
+fn may_yield_effects(mir: &Mir, e: E, y: &YieldInfo) -> Option<DefYield> {
+    let rec = |x: E| may_yield_effects(mir, x, y);
     let expr = &mir.exprs[e.index()];
     let row_yields = |row: &Row| {
         row.tail.is_some() || row.labels.iter().any(|l| y.effects.contains(&l.effect))
     };
+    let fold_args = |acc: Option<DefYield>, args: &[E]| -> Option<DefYield> {
+        args.iter().fold(acc, |a, &x| merge_yield(a, rec(x)))
+    };
     match &expr.op {
-        M::Perform(l, op, args) => {
-            y.ops.contains(&(l.effect.clone(), op.clone())) || args.iter().any(|&a| rec(a))
+        M::Perform(l, op, key, args) => {
+            let own = if y.ops.contains(&(l.effect.clone(), op.clone())) {
+                Some(DefYield::Effects(BTreeSet::from([(l.effect.clone(), key.and_then(|k| var_of(mir, k)))])))
+            } else {
+                None
+            };
+            fold_args(own, args)
         }
         M::Call(f, args) => {
             let fx = &mir.exprs[f.index()];
             let callee = match &fx.op {
-                M::Ref(s, _) if mir.defs.contains_key(s) => y.defs.contains(s) || row_yields(&expr.row),
-                M::Ref(s, _) if mir.externs.contains_key(s) => row_yields(&expr.row),
+                M::Ref(s, _) if mir.defs.contains_key(s) => {
+                    if row_yields(&expr.row) {
+                        Some(DefYield::Any)
+                    } else {
+                        // A key the callee got as a parameter is this call's argument.
+                        let arg_of = |k: Local| mir.defs[s].params.iter().position(|p| *p == k).map_or(Some(k), |i| var_of(mir, args[i]));
+                        y.defs.get(s).cloned().map(|d| match d {
+                            DefYield::Effects(es) => DefYield::Effects(es.into_iter().map(|(l, k)| (l, k.and_then(arg_of))).collect()),
+                            DefYield::Any => DefYield::Any,
+                        })
+                    }
+                }
+                M::Ref(s, _) if mir.externs.contains_key(s) => {
+                    row_yields(&expr.row).then_some(DefYield::Any)
+                }
                 // A lambda called in place runs its body here.
                 M::Lambda(_, body) => rec(*body),
                 // rc3 (Fable M1): a function value yields only when a value
                 // that may yield can have its type (`YieldInfo::sources`).
-                _ if matches!(mir.types[fx.ty.index()], Ty::Fn(..)) => {
-                    y.sources.iter().any(|t| fn_types_may_meet(mir, *t, fx.ty, 0))
-                }
-                _ => (!y.effects.is_empty() && !expr.row.labels.is_empty()) || row_yields(&expr.row),
+                _ if matches!(mir.types[fx.ty.index()], Ty::Fn(..)) => y
+                    .sources
+                    .iter()
+                    .any(|t| fn_types_may_meet(mir, *t, fx.ty, 0))
+                    .then_some(DefYield::Any),
+                _ => ((!y.effects.is_empty() && !expr.row.labels.is_empty())
+                    || row_yields(&expr.row))
+                    .then_some(DefYield::Any),
             };
-            callee || rec(*f) || args.iter().any(|&a| rec(a))
+            fold_args(merge_yield(callee, rec(*f)), args)
         }
-        M::CallExtern(_, args) => row_yields(&expr.row) || args.iter().any(|&a| rec(a)),
+        M::CallExtern(_, args) => {
+            let own = row_yields(&expr.row).then_some(DefYield::Any);
+            fold_args(own, args)
+        }
         // A lambda's body runs where it is called (its row is the call's).
-        M::Lit(_) | M::GetGlobal(_) | M::Var(_) | M::Ref(..) | M::Lambda(..) => false,
-        M::Let(_, a, b) => rec(*a) || rec(*b),
-        M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Dup(_, b) => rec(*b),
+        M::Lit(_) | M::GetGlobal(_) | M::Var(_) | M::Ref(..) | M::Lambda(..) => None,
+        M::Let(_, a, b) => merge_yield(rec(*a), rec(*b)),
+        M::Field(b, _) | M::Break(_, b) => rec(*b),
+        M::Mask(_, _, b) | M::Reindex(_, _, _, b) => rec(*b).map(|_| DefYield::Any),
         M::Prim(_, args) | M::Rt(_, args) | M::Construct(_, args) | M::Continue(_, args) => {
-            args.iter().any(|&a| rec(a))
+            fold_args(None, args)
         }
-        M::Resume(k, v, st) => y.conts.contains(k) || row_yields(&expr.row) || rec(*v) || st.is_some_and(|s| rec(s)),
-        M::Match(a, arms) => rec(*a) || arms.iter().any(|(_, b)| rec(*b)),
-        M::Loop(_, bs, b) => bs.iter().any(|(_, a)| rec(*a)) || rec(*b),
+        M::Resume(k, v, st) => {
+            let own = (y.conts.contains(k) || row_yields(&expr.row)).then_some(DefYield::Any);
+            let acc = merge_yield(own, rec(*v));
+            match st {
+                Some(s) => merge_yield(acc, rec(*s)),
+                None => acc,
+            }
+        }
+        M::Match(a, arms) => arms.iter().fold(rec(*a), |acc, (_, b)| merge_yield(acc, rec(*b))),
+        M::Loop(_, bs, b) => {
+            let acc = bs.iter().fold(None, |a, (_, x)| merge_yield(a, rec(*x)));
+            merge_yield(acc, rec(*b))
+        }
         M::Handle(h) => {
-            h.state.is_some_and(|(_, i)| rec(i))
-                || rec(h.body)
-                || rec(h.ret.1)
-                || h.clauses.iter().any(|c| rec(c.body))
-                || h.finally.is_some_and(|f| rec(f))
+            let mut acc = h.state.and_then(|(_, i)| rec(i));
+            let body_y = subtract_handled_effect(rec(h.body), h);
+            acc = merge_yield(acc, body_y);
+            acc = merge_yield(acc, rec(h.ret.1));
+            for c in &h.clauses {
+                acc = merge_yield(acc, rec(c.body));
+            }
+            if let Some(f) = h.finally {
+                acc = merge_yield(acc, rec(f));
+            }
+            acc
         }
         M::Check(c) => rec(c.pred),
     }
+}
+
+fn may_yield(mir: &Mir, e: E, y: &YieldInfo) -> bool {
+    may_yield_effects(mir, e, y).is_some()
 }
 
 /// rc4 (Fable H1): may resuming a continuation captured by a clause of `h`
 /// yield past the resume? Resuming re-enters `h`'s body under `h`, so the
 /// body's own `h` operations are claimed there (unless it masks or
 /// duplicates a label); then `h`'s clauses, return clause and `finally` run
-/// as usual. Definitions and function values called in the body are judged
-/// as anywhere else (by `y.defs` and `y.sources`).
+/// as usual.
 fn resumed_may_yield(mir: &Mir, h: &Handler, y: &YieldInfo) -> bool {
     let full = |x: E| may_yield(mir, x, y);
     if h.clauses.iter().any(|c| full(c.body)) || full(h.ret.1) || h.finally.is_some_and(full) {
         return true;
     }
-    if mir_subexprs(mir, h.body).iter().any(|&x| matches!(mir.exprs[x.index()].op, M::Mask(..) | M::Dup(..))) {
-        return full(h.body);
-    }
-    let own = &h.label.effect;
-    let ops: BTreeSet<(Sym, Sym)> = y.ops.iter().filter(|(eff, _)| eff != own).cloned().collect();
-    let effects: BTreeSet<Sym> = y.effects.iter().filter(|eff| *eff != own).cloned().collect();
-    may_yield(mir, h.body, &YieldInfo { ops: &ops, effects: &effects, defs: y.defs, sources: y.sources, conts: y.conts })
+    subtract_handled_effect(may_yield_effects(mir, h.body, y), h).is_some()
 }
 
 fn contains_any_resume(mir: &Mir, e: E) -> bool {
@@ -1295,7 +1476,7 @@ fn contains_any_resume(mir: &Mir, e: E) -> bool {
         M::Resume(..) => true,
         M::Lit(_) | M::GetGlobal(_) | M::Var(_) | M::Ref(..) => false,
         M::Let(_, a, b) => contains_any_resume(mir, *a) || contains_any_resume(mir, *b),
-        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Dup(_, b) => {
+        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Reindex(_, _, _, b) => {
             contains_any_resume(mir, *b)
         }
         M::Call(f, args) => {
@@ -1304,7 +1485,7 @@ fn contains_any_resume(mir: &Mir, e: E) -> bool {
         M::Prim(_, args)
         | M::Rt(_, args)
         | M::Construct(_, args)
-        | M::Perform(_, _, args)
+        | M::Perform(_, _, _, args)
         | M::CallExtern(_, args)
         | M::Continue(_, args) => args.iter().any(|&a| contains_any_resume(mir, a)),
         M::Match(a, arms) => {
@@ -1327,20 +1508,20 @@ fn contains_any_resume(mir: &Mir, e: E) -> bool {
 
 /// Is `e` a `perform` of an abortive operation (declared `-> Never`)?
 fn is_abort_perform(mir: &Mir, e: E) -> bool {
-    let M::Perform(l, op, _) = &mir.exprs[e.index()].op else { return false };
+    let M::Perform(l, op, ..) = &mir.exprs[e.index()].op else { return false };
     mir.effects.get(&l.effect).is_some_and(|d| d.ops.iter().any(|o| o.name == *op && o.abort))
 }
 
 /// v1.0-rc2 (Sol task 11): does evaluating `e` always end in an abortive
 /// `perform` (so it never completes normally)? The `perform` itself, the
-/// same under its `Mask`/`Dup` evidence, a strict operation one of whose
+/// same under its `Mask`/`Reindex` evidence, a strict operation one of whose
 /// operands never completes (the value cast of the `perform`'s result,
 /// say: operands are evaluated first), or a `let` whose bound value or body
 /// never completes.
 fn never_completes(mir: &Mir, e: E) -> bool {
     match &mir.exprs[e.index()].op {
         M::Perform(..) => is_abort_perform(mir, e),
-        M::Mask(_, _, b) | M::Dup(_, b) => never_completes(mir, *b),
+        M::Mask(_, _, b) | M::Reindex(_, _, _, b) => never_completes(mir, *b),
         M::Rt(_, args) | M::Prim(_, args) | M::Construct(_, args) => args.iter().any(|&a| never_completes(mir, a)),
         M::Let(_, a, b) => never_completes(mir, *a) || never_completes(mir, *b),
         _ => false,
@@ -1377,9 +1558,9 @@ fn verify_tail_clause_shape(
             }
             Ok(())
         }
-        // v1.0-rc2 (Sol task 11): the same under its `Mask`/`Dup` evidence
+        // The same under its `Mask`/`Reindex` evidence
         // or the value cast of its (never produced) result.
-        M::Mask(..) | M::Dup(..) | M::Rt(..) | M::Prim(..) | M::Construct(..) if never_completes(mir, e) => {
+        M::Mask(..) | M::Reindex(..) | M::Rt(..) | M::Prim(..) | M::Construct(..) if never_completes(mir, e) => {
             if mentions_local(mir, e, k) {
                 return Err("continuation passed to an operation".into());
             }
@@ -1513,7 +1694,7 @@ fn is_strictly_pure_expr(
         M::Perform(..) => Err("expression performs an effect".into()),
         M::Handle(..) => Err("expression installs a handler".into()),
         M::Resume(..) => Err("expression invokes resume".into()),
-        M::Mask(..) | M::Dup(..) => Err("expression manipulates effect evidence".into()),
+        M::Mask(..) | M::Reindex(..) => Err("expression manipulates effect evidence".into()),
     }
 }
 
@@ -1574,7 +1755,7 @@ fn expr_crosses_finalizer(mir: &Mir, e: E, def_has_finally: &BTreeSet<Sym>) -> b
             expr_crosses_finalizer(mir, *a, def_has_finally)
                 || expr_crosses_finalizer(mir, *b, def_has_finally)
         }
-        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Dup(_, b) => {
+        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Reindex(_, _, _, b) => {
             expr_crosses_finalizer(mir, *b, def_has_finally)
         }
         M::Call(f, args) => {
@@ -1590,7 +1771,7 @@ fn expr_crosses_finalizer(mir: &Mir, e: E, def_has_finally: &BTreeSet<Sym>) -> b
         M::Prim(_, args)
         | M::Rt(_, args)
         | M::Construct(_, args)
-        | M::Perform(_, _, args)
+        | M::Perform(_, _, _, args)
         | M::CallExtern(_, args)
         | M::Continue(_, args) => args
             .iter()
@@ -1736,6 +1917,10 @@ struct RawFun {
     borrow_owners: BTreeMap<V, V>,
     /// Tracks immortal singleton values (0-field `AllocTag`) so reuse never targets them.
     immortal_vals: BTreeSet<V>,
+    /// The immortal closures of known functions (function, signature) made
+    /// here: calling one is a direct call of the function. Read only while
+    /// lowering, before any pass renumbers values.
+    known_fns: BTreeMap<V, (Sym, Sig)>,
 }
 
 impl RawFun {
@@ -1747,6 +1932,7 @@ impl RawFun {
             blocks: Vec::new(),
             borrow_owners: BTreeMap::new(),
             immortal_vals: BTreeSet::new(),
+            known_fns: BTreeMap::new(),
         }
     }
 
@@ -1788,8 +1974,6 @@ struct LoopFrame {
 }
 
 struct LowerCtx<'a> {
-    /// `(fn-pointer sig, closure layout) -> (env layout, thunk)` adapters.
-    fn_wrappers: BTreeMap<(Sig, Layout), (Layout, Sym)>,
     /// v0.3: immortal closures around known functions, by (function, closure layout).
     static_closures: BTreeMap<(Sym, Layout), (Layout, Sym)>,
     /// v0.3 borrow inference: per def, the locals matched out of (or
@@ -1834,13 +2018,20 @@ struct LowerCtx<'a> {
 }
 
 impl<'a> LowerCtx<'a> {
+    /// Is `sym`'s lowered body a stand-in the emitter never writes out?
+    /// `c_emit_v2` emits native `list::sort` itself and reads only the
+    /// comparator's call out of the body, so the body is neither copied into
+    /// callers nor changed.
+    fn emitter_writes_body(&self, sym: &Sym) -> bool {
+        self.mir.native_list_sorts.contains(sym)
+    }
+
     fn new(mir: &'a Mir) -> Result<Self, Vec<String>> {
         let mut ty_env = TypeEnv::build(mir)?;
         let sigs = std::mem::take(&mut ty_env.sigs);
         Ok(Self {
             mir,
             ty_env,
-            fn_wrappers: BTreeMap::new(),
             static_closures: BTreeMap::new(),
             inspect_by_def: BTreeMap::new(),
             inspect_locals: BTreeSet::new(),
@@ -1991,7 +2182,7 @@ impl<'a> LowerCtx<'a> {
                         has_finally,
                     );
                 }
-                M::Mask(_, _, b) | M::Dup(_, b) => {
+                M::Mask(_, _, b) | M::Reindex(_, _, _, b) => {
                     *any_effect_op = true;
                     scan_expr_effects(
                         mir,
@@ -2086,9 +2277,11 @@ impl<'a> LowerCtx<'a> {
                         has_finally,
                     );
                 }
-                M::Perform(lbl, _, args) => {
+                M::Perform(lbl, _, key, args) => {
                     *any_effect_op = true;
-                    if !handled.contains(lbl) {
+                    // With a key it never reaches a handler outside the
+                    // program's own, so the definition's row says enough.
+                    if key.is_none() && !handled.contains(lbl) {
                         *unhandled_perform = true;
                     }
                     for &a in args {
@@ -2253,6 +2446,17 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
+        // The typechecker keeps top-level `let`s pure, so a global initializer
+        // with an effect row is an internal slip.
+        for g in &self.mir.globals {
+            if let Ty::Fn(_, _, r) = &self.mir.types[self.mir.defs[&g.init].sig.ty.index()] {
+                if row_has_non_diverge(r) {
+                    let name = g.init.2.path.last().map(String::as_str).unwrap_or("global");
+                    errors.push(format!("global initializer `{name}` has effects"));
+                }
+            }
+        }
+
         // 3. Validate every M::Handle in the module and build HandlerPlans.
         let n_exprs = self.mir.exprs.len();
         // Types of every local by its uses (locals are unique program-wide),
@@ -2336,43 +2540,19 @@ impl<'a> LowerCtx<'a> {
                 // Also record any let-bound locals inside clause body for capture typing.
                 collect_let_types(self.mir, c.body, &mut local_tys);
 
-                // A captured continuation carries its arguments, resume value
-                // and answer as `KtValue`s.
-                let op_res_val = eff_decl
+                let op_multi = eff_decl
                     .and_then(|ed| ed.ops.get(op_idx as usize))
-                    .map(|od| self.val_of_ty(od.result));
-                let yield_ok = |what: &mut Vec<String>| {
-                    let mut ok = true;
-                    for v in arg_vals.iter().chain(op_res_val.iter()).chain(std::iter::once(&handler_res_val)) {
-                        if v.mode == Mode::Borrowed || !is_kt_value_marshalable(&self.ty_env.layouts, v.rep) {
-                            what.push(format!(
-                                "E_NATIVE_UNSUPPORTED: handler clause {:?} captures its continuation, but {v:?} is not KtValue-marshalable",
-                                c.op
-                            ));
-                            ok = false;
-                        }
-                    }
-                    if arg_vals.len() > 8 {
-                        what.push(format!(
-                            "E_NATIVE_UNSUPPORTED: handler clause {:?} captures its continuation with more than 8 operation arguments",
-                            c.op
-                        ));
-                        ok = false;
-                    }
-                    ok
-                };
+                    .is_some_and(|od| od.multi);
 
                 match c.shape {
                     ResumeKind::Many => {
-                        if yield_ok(&mut errors) {
-                            clause_plans.push(ClausePlan::Yield { op_idx, multi: true });
-                        }
+                        clause_plans.push(ClausePlan::Yield { op_idx, multi: true });
                     }
                     ResumeKind::Never => {
                         if c.k.is_some() || contains_any_resume(self.mir, c.body) {
                             errors.push(format!(
-                                "E_NATIVE_UNSUPPORTED: Never clause {:?} references resume",
-                                c.op
+                                "E_NATIVE_UNSUPPORTED: non-resuming clause `{}` references resume",
+                                written_op(&c.op)
                             ));
                             continue;
                         }
@@ -2402,18 +2582,15 @@ impl<'a> LowerCtx<'a> {
                                 || handler_res_val.mode == Mode::Borrowed)
                         {
                             errors.push(format!(
-                                "E_NATIVE_UNSUPPORTED: non-resuming clause {:?} of a handler whose result is generic or borrowed (it must run before inner `finally` clauses, and its answer cannot be carried past them natively)",
-                                c.op
+                                "E_NATIVE_UNSUPPORTED: non-resuming clause `{}` of a handler whose result is generic or borrowed (it must run before inner `finally` clauses, and its answer cannot be carried past them natively)",
+                                written_op(&c.op)
                             ));
                             continue;
                         }
                         if early {
                             let packet_layout = (handler_res_val.rep != Rep::Unit).then(|| {
                                 self.ty_env
-                                    .build_heap_layout_from_fields(
-                                        &[handler_res_val],
-                                        BTreeSet::from([0]),
-                                    )
+                                    .build_heap_layout_from_fields(&[handler_res_val])
                                     .0
                             });
                             clause_plans.push(ClausePlan::Never {
@@ -2432,8 +2609,8 @@ impl<'a> LowerCtx<'a> {
                             v.rep == Rep::Erased && mentions_local(self.mir, c.body, a)
                         }) {
                             errors.push(format!(
-                                "E_NATIVE_UNSUPPORTED: Never clause {:?} uses a dynamically typed argument",
-                                c.op
+                                "E_NATIVE_UNSUPPORTED: non-resuming clause `{}` uses a dynamically typed argument",
+                                written_op(&c.op)
                             ));
                             continue;
                         }
@@ -2444,7 +2621,7 @@ impl<'a> LowerCtx<'a> {
                         } else {
                             let (l, fm) = self
                                 .ty_env
-                                .build_heap_layout_from_fields(&kept, BTreeSet::from([0]));
+                                .build_heap_layout_from_fields(&kept);
                             let mut it = fm.into_iter();
                             let full = arg_vals
                                 .iter()
@@ -2468,16 +2645,16 @@ impl<'a> LowerCtx<'a> {
                     ResumeKind::Tail => {
                         let Some(k) = c.k else {
                             errors.push(format!(
-                                "E_NATIVE_UNSUPPORTED: Tail clause {:?} missing continuation",
-                                c.op
+                                "E_NATIVE_UNSUPPORTED: clause `{}` missing continuation",
+                                written_op(&c.op)
                             ));
                             continue;
                         };
                         if let Err(why) = verify_tail_clause_shape(self.mir, c.body, k, expect_state)
                         {
                             errors.push(format!(
-                                "E_NATIVE_UNSUPPORTED: Tail clause {:?}: {why}",
-                                c.op
+                                "E_NATIVE_UNSUPPORTED: clause `{}`: {why}",
+                                written_op(&c.op)
                             ));
                             continue;
                         }
@@ -2491,8 +2668,8 @@ impl<'a> LowerCtx<'a> {
                     ResumeKind::Once => {
                         let Some(k) = c.k else {
                             errors.push(format!(
-                                "E_NATIVE_UNSUPPORTED: Once clause {:?} missing continuation",
-                                c.op
+                                "E_NATIVE_UNSUPPORTED: clause `{}` missing continuation",
+                                written_op(&c.op)
                             ));
                             continue;
                         };
@@ -2557,9 +2734,7 @@ impl<'a> LowerCtx<'a> {
                                 clause_plans.push(p);
                             }
                             None => {
-                                if yield_ok(&mut errors) {
-                                    clause_plans.push(ClausePlan::Yield { op_idx, multi: false });
-                                }
+                                clause_plans.push(ClausePlan::Yield { op_idx, multi: op_multi });
                             }
                         }
                     }
@@ -2638,14 +2813,20 @@ impl<'a> LowerCtx<'a> {
                             _ => false,
                         };
                         if effectful && may_yield(self.mir, c.body, &YieldInfo { ops: &yield_ops, effects: &yield_effects, defs: &ydefs, sources: &ysources, conts: &yield_conts }) {
-                            *cp = ClausePlan::Yield { op_idx: cp.op_idx(), multi: false };
+                            let op_idx = cp.op_idx();
+                            let multi = c.shape == ResumeKind::Many
+                                || self.mir.effects.get(&h.label.effect).and_then(|ed| ed.ops.get(op_idx as usize)).is_some_and(|od| od.multi);
+                            *cp = ClausePlan::Yield { op_idx, multi };
                             plan_changed = true;
                         }
                     }
                     if plan.clauses.iter().any(|p| matches!(p, ClausePlan::Yield { .. })) {
-                        for cp in plan.clauses.iter_mut() {
+                        for (c, cp) in h.clauses.iter().zip(plan.clauses.iter_mut()) {
                             if matches!(cp, ClausePlan::LocalOnceTape { .. }) {
-                                *cp = ClausePlan::Yield { op_idx: cp.op_idx(), multi: false };
+                                let op_idx = cp.op_idx();
+                                let multi = c.shape == ResumeKind::Many
+                                    || self.mir.effects.get(&h.label.effect).and_then(|ed| ed.ops.get(op_idx as usize)).is_some_and(|od| od.multi);
+                                *cp = ClausePlan::Yield { op_idx, multi };
                                 plan_changed = true;
                             }
                         }
@@ -2666,6 +2847,46 @@ impl<'a> LowerCtx<'a> {
                     break;
                 }
             }
+            // Every final `ClausePlan::Yield` (initial or promoted by the
+            // fixpoint loop) carries its op arguments, resume value, answer
+            // and state as `KtValue`s (at most 8 op arguments).
+            for &e in &keys {
+                let M::Handle(h) = &self.mir.exprs[e.index()].op else { continue };
+                let Some(plan) = self.handler_plans.get(&e) else { continue };
+                let eff_decl = self.mir.effects.get(&h.label.effect);
+                let handler_res_val = self.val_of_ty(self.mir.exprs[h.ret.1.index()].ty);
+                let st_val = h.state.map(|(_, init_e)| self.val_of_ty(self.mir.exprs[init_e.index()].ty));
+                let op_map = self.effect_op_indices.get(&h.label.effect);
+                for cp in &plan.clauses {
+                    let ClausePlan::Yield { op_idx, .. } = cp else { continue };
+                    let op_name = h
+                        .clauses
+                        .iter()
+                        .find(|c| op_map.and_then(|m| m.get(&c.op)) == Some(op_idx))
+                        .map(|c| &c.op)
+                        .or_else(|| eff_decl.and_then(|ed| ed.ops.get(*op_idx as usize)).map(|od| &od.name))
+                        .map(written_op)
+                        .unwrap_or_default();
+                    let op_decl = eff_decl.and_then(|ed| ed.ops.get(*op_idx as usize));
+                    let arg_vals: Vec<Val> = op_decl
+                        .map(|od| od.params.iter().map(|&pt| self.val_of_ty(pt)).collect())
+                        .unwrap_or_default();
+                    let op_res_val = op_decl.map(|od| self.val_of_ty(od.result));
+                    for v in arg_vals.iter().chain(op_res_val.iter()).chain(std::iter::once(&handler_res_val)).chain(st_val.iter()) {
+                        if v.mode == Mode::Borrowed || !is_kt_value_marshalable(&self.ty_env.layouts, v.rep) {
+                            errors.push(format!(
+                                "E_NATIVE_UNSUPPORTED: handler clause `{op_name}` captures its continuation, but {} (an argument, the resumed value, the handler's result or its state) cannot be kept with it",
+                                written_rep(v.rep)
+                            ));
+                        }
+                    }
+                    if arg_vals.len() > 8 {
+                        errors.push(format!(
+                            "E_NATIVE_UNSUPPORTED: handler clause `{op_name}` captures its continuation with more than 8 operation arguments"
+                        ));
+                    }
+                }
+            }
             // A `finally` clause runs where its handler exits (normally, by
             // an abort, or while a dropped continuation unwinds); it is not
             // a suspension point, so it must not capture a continuation that
@@ -2675,7 +2896,7 @@ impl<'a> LowerCtx<'a> {
                 let M::Handle(h) = &self.mir.exprs[e.index()].op else { continue };
                 if let Some(f) = h.finally {
                     if may_yield(self.mir, f, &YieldInfo { ops: &yield_ops, effects: &yield_effects, defs: &ydefs, sources: &ysources, conts: &yield_conts }) {
-                        let name = h.label.effect.2.path.last().map(|p| p.split('#').next().unwrap_or(p).to_string()).unwrap_or_default();
+                        let name = written_name(&h.label.effect);
                         // rc3 (Fable L2): a handler with only a `finally` clause has
                         // a synthetic label named after its enclosing function.
                         let synthetic = h.label.effect.2.path.last().is_some_and(|p| p.split('#').any(|s| s == "finally"));
@@ -3009,7 +3230,7 @@ impl<'a> LowerCtx<'a> {
 
             let can_be_unique_res = sig.result.mode == Mode::Owned
                 && matches!(sig.result.rep, Rep::Ref(_))
-                && !sig.fbip;
+                && !self.emitter_writes_body(&sym);
             lowered_raw.push((sym, rf, can_be_unique_res));
         }
         self.inspect_locals.clear();
@@ -3034,9 +3255,18 @@ impl<'a> LowerCtx<'a> {
             let fun = self.finalize_raw_fun(rf)?;
             finalized.push((sym, fun, can_be_unique_res));
         }
+        let closure_sigs: BTreeSet<Sig> = self
+            .ty_env
+            .layouts
+            .iter()
+            .filter_map(|d| match d.kind {
+                LayoutKind::Runtime(RtObj::Closure(sid)) => Some(sid),
+                _ => None,
+            })
+            .collect();
         let mut unique_candidates = Vec::new();
         for (sym, fun, can_be_unique_res) in finalized {
-            if can_be_unique_res {
+            if can_be_unique_res && !closure_sigs.contains(&fun.sig) {
                 unique_candidates.push(sym.clone());
             }
             self.funcs.insert(sym, fun);
@@ -3045,51 +3275,37 @@ impl<'a> LowerCtx<'a> {
         // any other LIR).
         self.tail_loops = crate::tco::form_tail_loops(&mut self.funcs, &self.sigs, &self.ty_env.layouts, &self.handlers);
         crate::tco::form_indirect_tail_calls(&mut self.funcs, &self.sigs);
-        // Fixpoint inference of `unique_result` for internal fresh-constructing functions
-        // (e.g. `build_list`), verified independently afterwards by `verify_lir_for_emission`.
-        loop {
-            let mut changed = false;
-            for sym in &unique_candidates {
-                let sig_id = self.funcs[sym].sig;
-                if !self.sigs[sig_id.index()].unique_result
-                    && fun_returns_deep_unique(&self.funcs[sym], &self.sigs, &self.funcs, &BTreeSet::new())
-                {
-                    self.sigs[sig_id.index()].unique_result = true;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        // Then the conditional form: a function whose result is deeply unique
-        // whenever its owned `Ref` arguments are (an accumulator threaded into
-        // the result). Greatest fixpoint: assume it of every candidate, then
-        // drop the ones that fail until stable, so self-recursion through an
-        // accumulator (`build_list(n - 1, Cons(n, acc))`) proves itself.
-        let mut cond: Vec<Sym> = Vec::new();
+        // Greatest-fixpoint inference of `unique_result` for internal
+        // fresh-constructing and `@fbip(0)` functions (`make_list`, `bump`),
+        // and of the conditional `unique_result_from`: the result is deeply
+        // unique whenever these owned `Ref` arguments are (an accumulator
+        // threaded into the result). Assume both of every candidate, then drop
+        // what fails until stable, so self-recursion through an accumulator
+        // (`build_list(n - 1, Cons(n, acc))`) and a wrapper passing a fresh
+        // accumulator (`fn reverse(xs) { rev(xs, Nil) }`) prove themselves.
+        // Verified independently afterwards by
+        // `withhold_unprovable_unique_results` and `verify_lir_for_emission`.
         for sym in &unique_candidates {
             let sig = &mut self.sigs[self.funcs[sym].sig.index()];
-            if sig.unique_result {
-                continue;
-            }
-            let from: BTreeSet<usize> = sig
+            sig.unique_result = true;
+            sig.unique_result_from = sig
                 .params
                 .iter()
                 .enumerate()
                 .filter(|(i, v)| v.mode == Mode::Owned && matches!(v.rep, Rep::Ref(_)) && !sig.unique_params.contains(i))
                 .map(|(i, _)| i)
                 .collect();
-            if !from.is_empty() {
-                sig.unique_result_from = from;
-                cond.push(sym.clone());
-            }
         }
         loop {
             let mut changed = false;
-            for sym in &cond {
+            for sym in &unique_candidates {
                 let sig_id = self.funcs[sym].sig;
-                let from = self.sigs[sig_id.index()].unique_result_from.clone();
+                let sig = &self.sigs[sig_id.index()];
+                let from = sig.unique_result_from.clone();
+                if sig.unique_result && !fun_returns_deep_unique(&self.funcs[sym], &self.sigs, &self.funcs, &BTreeSet::new()) {
+                    self.sigs[sig_id.index()].unique_result = false;
+                    changed = true;
+                }
                 if !from.is_empty() && !fun_returns_deep_unique(&self.funcs[sym], &self.sigs, &self.funcs, &from) {
                     self.sigs[sig_id.index()].unique_result_from.clear();
                     changed = true;
@@ -3097,6 +3313,12 @@ impl<'a> LowerCtx<'a> {
             }
             if !changed {
                 break;
+            }
+        }
+        for sym in &unique_candidates {
+            let sig = &mut self.sigs[self.funcs[sym].sig.index()];
+            if sig.unique_result {
+                sig.unique_result_from.clear();
             }
         }
         self.unique_inferred = unique_candidates.into_iter().collect();
@@ -3137,7 +3359,7 @@ impl<'a> LowerCtx<'a> {
         let has_dup = |ctx: &Self, rf: &RawFun| finalized_has_dup(rf, &ctx.ty_env.layouts, &ctx.sigs, &ctx.handlers, &ctx.def_sigs, &ctx.funcs, &ctx.externs);
         let mut helpers: Vec<Option<Helper>> = vec![None; n];
         for i in order {
-            if emitter_writes_body(&lowered[i].0) {
+            if self.emitter_writes_body(&lowered[i].0) {
                 continue;
             }
             if !mutual[i] {
@@ -3240,9 +3462,10 @@ impl<'a> LowerCtx<'a> {
         let mut cands: BTreeSet<Sym> = self
             .funcs
             .iter()
-            .filter(|(_, f)| {
+            .filter(|(sym, f)| {
                 let sig = &self.sigs[f.sig.index()];
-                !sig.fbip
+                !self.emitter_writes_body(sym)
+                    && !sig.fbip
                     && sig.status == Status::NORMAL
                     && sig.unique_params.is_empty()
                     && !sig.params.iter().any(|v| matches!(v.rep, Rep::Evidence | Rep::Prompt))
@@ -3324,97 +3547,6 @@ impl<'a> LowerCtx<'a> {
         Ok(Val { rep, mode })
     }
 
-    /// Closure adapter around a first-order function pointer of signature `fs`,
-    /// for the uniform closure layout `cl` (signature `cs`).
-    fn fnptr_wrapper(
-        &mut self,
-        fs: Sig,
-        cl: Layout,
-        cs: Sig,
-        span: SpanId,
-    ) -> Result<(Layout, Sym), Vec<String>> {
-        if let Some(r) = self.fn_wrappers.get(&(fs, cl)) {
-            return Ok(r.clone());
-        }
-        let csig = self.sigs[cs.index()].clone();
-        let fsig = self.sigs[fs.index()].clone();
-        if fsig.params != csig.params
-            || fsig.result != csig.result
-            || (fsig.status.abort && !csig.status.abort)
-            || fsig.status.suspend
-            || !fsig.unique_params.is_empty()
-        {
-            return Err(vec![format!(
-                "cannot use function pointer of signature {fsig:?} as closure {csig:?}"
-            )]);
-        }
-        let (env, _) = self
-            .ty_env
-            .build_heap_layout_from_fields(&[Val::copy(Rep::FnPtr(fs))], BTreeSet::from([0]));
-        let mut tparams = vec![Val::borrowed(Rep::Ref(env))];
-        tparams.extend(csig.params.iter().copied());
-        let mut tsig = Signature::normal(tparams.clone(), csig.result);
-        tsig.status = csig.status;
-        let tsid = self.alloc_sig(tsig);
-        let sym = self.synth_sym("fnptr_closure");
-        let mut trf = RawFun::new(tsid);
-        let ps: Vec<V> = tparams.iter().map(|&p| trf.fresh_val(p)).collect();
-        let eb = trf.new_block(ps.clone(), false);
-        let fp = trf.fresh_val(Val::copy(Rep::FnPtr(fs)));
-        trf.emit(eb, vec![fp], RawOp::Lir(Op::Field(ps[0], 0)), span);
-        trf.terminate(eb, Term::TailCall(Target::Indirect(fp, fs), ps[1..].to_vec()), span);
-        let fun = self.finalize_raw_fun(trf)?;
-        self.funcs.insert(sym.clone(), fun);
-        self.fn_wrappers.insert((fs, cl), (env, sym.clone()));
-        Ok((env, sym))
-    }
-
-    fn coerce_one(
-        &mut self,
-        rf: &mut RawFun,
-        v: &mut V,
-        want: Val,
-        span: SpanId,
-        out: &mut Vec<(Vec<V>, RawOp, SpanId)>,
-    ) -> Result<(), Vec<String>> {
-        let (Rep::FnPtr(fs), Rep::Ref(cl)) = (rf.vals[v.index()].rep, want.rep) else {
-            return Ok(());
-        };
-        let LayoutKind::Runtime(RtObj::Closure(cs)) = self.ty_env.layouts[cl.index()].kind else {
-            return Ok(());
-        };
-        // v0.3: a known function needs no pointer in its closure: an
-        // empty-environment thunk calling it directly is immortal, so
-        // passing `f` (or a capture-free lambda) allocates nothing.
-        let known = rf.blocks.iter().flat_map(|b| b.insts.iter()).chain(out.iter()).find_map(|(outs, op, _)| match op {
-            RawOp::Lir(Op::FnRef(sym)) if outs.as_slice() == [*v] => Some(sym.clone()),
-            _ => None,
-        });
-        let (env, code, caps) = match known {
-            Some(sym) => {
-                let (env, code) = self.static_fn_closure(sym, fs, cl, cs, span)?;
-                (env, code, vec![])
-            }
-            None => {
-                let (env, code) = self.fnptr_wrapper(fs, cl, cs, span)?;
-                (env, code, vec![*v])
-            }
-        };
-        let w = rf.fresh_val(Val::owned(Rep::Ref(cl)));
-        out.push((
-            vec![w],
-            RawOp::Lir(Op::MakeClosure {
-                clo: cl,
-                env,
-                code,
-                caps,
-            }),
-            span,
-        ));
-        *v = w;
-        Ok(())
-    }
-
     /// The immortal closure (empty environment) of type `cl` for the known
     /// function `target` of signature `fs`.
     fn static_fn_closure(&mut self, target: Sym, fs: Sig, cl: Layout, cs: Sig, span: SpanId) -> Result<(Layout, Sym), Vec<String>> {
@@ -3431,7 +3563,7 @@ impl<'a> LowerCtx<'a> {
         {
             return Err(vec![format!("cannot use function of signature {fsig:?} as closure {csig:?}")]);
         }
-        let (env, _) = self.ty_env.build_heap_layout_from_fields(&[], BTreeSet::from([0]));
+        let (env, _) = self.ty_env.build_heap_layout_from_fields(&[]);
         let mut tparams = vec![Val::borrowed(Rep::Ref(env))];
         tparams.extend(csig.params.iter().copied());
         let mut tsig = Signature::normal(tparams.clone(), csig.result);
@@ -3448,91 +3580,7 @@ impl<'a> LowerCtx<'a> {
         Ok((env, sym))
     }
 
-    /// Wrap first-order function pointers that flow into closure-typed slots
-    /// (call arguments, constructor fields, join parameters and returns).
-    fn coerce_fn_values(&mut self, rf: &mut RawFun) -> Result<(), Vec<String>> {
-        let has_fnptr = rf.vals.iter().any(|v| matches!(v.rep, Rep::FnPtr(_)));
-        if !has_fnptr {
-            return Ok(());
-        }
-        let ret = self.sigs[rf.sig.index()].result;
-        for bi in 0..rf.blocks.len() {
-            let insts = std::mem::take(&mut rf.blocks[bi].insts);
-            let mut out = Vec::with_capacity(insts.len());
-            for (outs, mut op, span) in insts {
-                match &mut op {
-                    RawOp::ConstructHeap { layout, fields, .. } => {
-                        let fv = self.ty_env.layouts[layout.index()].fields.clone();
-                        for (idx, v) in fields.iter_mut() {
-                            self.coerce_one(rf, v, fv[*idx as usize], span, &mut out)?;
-                        }
-                    }
-                    RawOp::Lir(Op::Pack(k, vs)) => {
-                        let fv = self.ty_env.layouts[k.index()].fields.clone();
-                        for (v, w) in vs.iter_mut().zip(fv) {
-                            self.coerce_one(rf, v, w, span, &mut out)?;
-                        }
-                    }
-                    RawOp::Lir(Op::AllocTag(k, _, kvs)) => {
-                        let fv = self.ty_env.layouts[k.index()].fields.clone();
-                        for (idx, v) in kvs.iter_mut() {
-                            self.coerce_one(rf, v, fv[*idx as usize], span, &mut out)?;
-                        }
-                    }
-                    RawOp::Lir(Op::Call(t, args)) if !matches!(t, Target::Prim(_)) => {
-                        if let Some(sig) = target_sig_lookup(
-                            t,
-                            &self.sigs,
-                            &self.def_sigs,
-                            &self.funcs,
-                            &self.externs,
-                        ) {
-                            for (v, w) in args.iter_mut().zip(sig.params) {
-                                self.coerce_one(rf, v, w, span, &mut out)?;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                out.push((outs, op, span));
-            }
-            let mut end = rf.blocks[bi].end.take();
-            if let Some((term, span)) = &mut end {
-                let span = *span;
-                match term {
-                    Term::Return(v) => self.coerce_one(rf, v, ret, span, &mut out)?,
-                    Term::TailCall(t, args) | Term::Invoke { callee: t, args, .. } => {
-                        if let Some(sig) = target_sig_lookup(
-                            t,
-                            &self.sigs,
-                            &self.def_sigs,
-                            &self.funcs,
-                            &self.externs,
-                        ) {
-                            for (v, w) in args.iter_mut().zip(sig.params) {
-                                self.coerce_one(rf, v, w, span, &mut out)?;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                for e in lir_term_edges_mut(term) {
-                    let params = rf.blocks[e.0.index()].params.clone();
-                    let off = params.len().saturating_sub(e.1.len());
-                    for (i, v) in e.1.iter_mut().enumerate() {
-                        let want = rf.vals[params[off + i].index()];
-                        self.coerce_one(rf, v, want, span, &mut out)?;
-                    }
-                }
-            }
-            rf.blocks[bi].insts = out;
-            rf.blocks[bi].end = end;
-        }
-        Ok(())
-    }
-
     fn finalize_raw_fun(&mut self, mut rf: RawFun) -> Result<Fun, Vec<String>> {
-        self.coerce_fn_values(&mut rf)?;
         prune_unreachable(&mut rf);
         insert_fbip_reuse(&mut rf, &self.ty_env.layouts);
         let fun = insert_perceus_rc(
@@ -3557,12 +3605,16 @@ impl<'a> LowerCtx<'a> {
             })
             .collect();
         let mut host_effects = BTreeMap::new();
-        if !self.mir.host_effects.is_empty() {
+        let mut throw_effects = BTreeSet::new();
+        if !self.mir.host_effects.is_empty() || !self.mir.throw_effects.is_empty() {
             for f in self.funcs.values() {
                 for b in &f.blocks {
                     if let Term::Perform { label, .. } = &b.end.0 {
                         if let Some(ops) = self.mir.host_effects.get(&label.effect) {
                             host_effects.insert(label.clone(), ops.clone());
+                        }
+                        if self.mir.throw_effects.contains(&label.effect) {
+                            throw_effects.insert(label.clone());
                         }
                     }
                 }
@@ -3577,10 +3629,12 @@ impl<'a> LowerCtx<'a> {
             externs: self.externs,
             globals,
             host_effects,
+            throw_effects,
+            native_list_sorts: self.mir.native_list_sorts.clone(),
             trap_messages: self.mir.traps.iter().map(|(sp, (code, msg))| ((*code, *sp), msg.clone())).collect(),
             tco: self.mir.tco_defs.clone(),
             tail_cycles: self.tail_loops.looped,
-            export_tensor_params: BTreeMap::new(),
+            export_abis: BTreeMap::new(),
             device: Default::default(),
             entry_reads_args: false,
             ffi: Default::default(),
@@ -3614,7 +3668,7 @@ fn collect_let_types(mir: &Mir, e: E, out: &mut BTreeMap<Local, T>) {
             }
             collect_let_types(mir, *b, out);
         }
-        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Dup(_, b) => {
+        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Reindex(_, _, _, b) => {
             collect_let_types(mir, *b, out);
         }
         M::Call(f, args) => {
@@ -3626,7 +3680,7 @@ fn collect_let_types(mir: &Mir, e: E, out: &mut BTreeMap<Local, T>) {
         M::Prim(_, args)
         | M::Rt(_, args)
         | M::Construct(_, args)
-        | M::Perform(_, _, args)
+        | M::Perform(_, _, _, args)
         | M::CallExtern(_, args)
         | M::Continue(_, args) => {
             for &a in args {
@@ -3659,10 +3713,20 @@ fn collect_let_types(mir: &Mir, e: E, out: &mut BTreeMap<Local, T>) {
     }
 }
 
-/// Conservative check for whether a finalized `Fun` returns a provably deep-unique `Ref`
-/// (never calling `Op::Dup` on any returned root, never returning non-unique params/calls).
+/// Candidate check for whether a finalized `Fun` returns a deep-unique `Ref`
+/// (including tree-child extraction `Dup(Field(parent, _))` from deep-unique
+/// parents). Soundness is independently enforced by `verify_lir`'s
+/// `withhold_unprovable_unique_results` pass.
 fn fun_returns_deep_unique(fun: &Fun, sigs: &[Signature], funcs: &BTreeMap<Sym, Fun>, assume: &BTreeSet<usize>) -> bool {
     let mut is_deep = vec![false; fun.vals.len()];
+    let mut field_parent: Vec<Option<V>> = vec![None; fun.vals.len()];
+    for b in &fun.blocks {
+        for (outs, op, _) in &b.insts {
+            if let (Some(&dst), Op::Field(parent, _)) = (outs.first(), op) {
+                field_parent[dst.index()] = Some(*parent);
+            }
+        }
+    }
     // Fixpoint over SSA defs & block params.
     let mut preds: Vec<Vec<(B, usize)>> = vec![vec![]; fun.blocks.len()];
     for (bi, b) in fun.blocks.iter().enumerate() {
@@ -3701,10 +3765,11 @@ fn fun_returns_deep_unique(fun: &Fun, sigs: &[Signature], funcs: &BTreeMap<Sym, 
                     Op::Pack(_, vs) => vs.iter().all(|&v| {
                         fun.vals[v.index()].mode != Mode::Owned || is_deep[v.index()]
                     }),
-                    Op::AllocReuse(_, _, _, vs) => vs.iter().all(|&v| {
+                    Op::AllocReuse(_, _, _, kvs) => kvs.iter().all(|&(_, v)| {
                         fun.vals[v.index()].mode != Mode::Owned || is_deep[v.index()]
                     }),
                     Op::Call(Target::Direct(sym), args) => call_returns_deep_unique(sym, args, &is_deep, sigs, funcs),
+                    Op::Dup(v) => field_parent[v.index()].is_some_and(|p| is_deep[p.index()]),
                     _ => false,
                 };
                 is_deep[dst.index()] = d;
@@ -3757,7 +3822,7 @@ fn fun_returns_deep_unique(fun: &Fun, sigs: &[Signature], funcs: &BTreeMap<Sym, 
                         }
                     }
                 }
-                Term::Perform { ok, abort, .. } => {
+                Term::Perform { ok, abort, .. } | Term::ContClauseEnd { ok, abort, .. } => {
                     let ok_params = &fun.blocks[ok.0.index()].params;
                     is_deep[ok_params[0].index()] = false;
                     for (&arg, &p) in ok.1.iter().zip(ok_params.iter().skip(1)) {
@@ -3833,15 +3898,6 @@ fn fun_returns_deep_unique(fun: &Fun, sigs: &[Signature], funcs: &BTreeMap<Sym, 
         }
     }
 
-    // Also make sure any `Dup` in the function disqualifies `unique_result` conservatively.
-    if fun
-        .blocks
-        .iter()
-        .any(|b| b.insts.iter().any(|(_, op, _)| matches!(op, Op::Dup(_))))
-    {
-        return false;
-    }
-
     let mut any_ret = false;
     for b in &fun.blocks {
         match &b.end.0 {
@@ -3852,6 +3908,7 @@ fn fun_returns_deep_unique(fun: &Fun, sigs: &[Signature], funcs: &BTreeMap<Sym, 
                 }
             }
             Term::TailCall(Target::Direct(sym), args) => {
+                any_ret = true;
                 if !call_returns_deep_unique(sym, args, &is_deep, sigs, funcs) {
                     return false;
                 }
@@ -3868,9 +3925,12 @@ fn fun_returns_deep_unique(fun: &Fun, sigs: &[Signature], funcs: &BTreeMap<Sym, 
 fn call_returns_deep_unique(sym: &Sym, args: &[V], is_deep: &[bool], sigs: &[Signature], funcs: &BTreeMap<Sym, Fun>) -> bool {
     funcs.get(sym).is_some_and(|f| {
         let s = &sigs[f.sig.index()];
-        s.unique_result
-            || (!s.unique_result_from.is_empty()
-                && s.unique_result_from.iter().all(|&i| args.get(i).is_some_and(|a| is_deep[a.index()])))
+        s.unique_params
+            .iter()
+            .all(|&i| args.get(i).is_some_and(|a| is_deep[a.index()]))
+            && (s.unique_result
+                || (!s.unique_result_from.is_empty()
+                    && s.unique_result_from.iter().all(|&i| args.get(i).is_some_and(|a| is_deep[a.index()]))))
     })
 }
 
@@ -3932,9 +3992,13 @@ impl FnBuilder<'_, '_, '_> {
     fn current_abort_block(&mut self, span: SpanId) -> B {
         if let Some(&ab) = self.abort_stack.last() {
             ab
-        } else {
+        } else if self.ctx.sigs[self.rf.sig.index()].status.abort {
             let b = self.rf.new_block(vec![], false);
             self.rf.terminate(b, Term::Propagate, span);
+            b
+        } else {
+            let b = self.rf.new_block(vec![], true);
+            self.rf.terminate(b, Term::Trap(TrapCode::Explicit, span), span);
             b
         }
     }
@@ -4070,10 +4134,7 @@ impl FnBuilder<'_, '_, '_> {
                     .def_sigs
                     .get(sym)
                     .ok_or_else(|| vec![format!("unknown def {sym:?}")])?;
-                let dst = self.rf.fresh_val(Val::copy(Rep::FnPtr(sig_id)));
-                self.rf
-                    .emit(self.cur_b, vec![dst], RawOp::Lir(Op::FnRef(sym.clone())), span);
-                Ok(Some(dst))
+                self.known_fn_value(sym.clone(), sig_id, ty, span).map(Some)
             }
             M::Let(..) => {
                 // The let spine is lowered iteratively into one environment:
@@ -4148,11 +4209,7 @@ impl FnBuilder<'_, '_, '_> {
                 }
                 let fun = self.ctx.finalize_raw_fun(lrf)?;
                 self.ctx.funcs.insert(sym.clone(), fun);
-
-                let dst = self.rf.fresh_val(Val::copy(Rep::FnPtr(sig_id)));
-                self.rf
-                    .emit(self.cur_b, vec![dst], RawOp::Lir(Op::FnRef(sym)), span);
-                Ok(Some(dst))
+                self.known_fn_value(sym, sig_id, ty, span).map(Some)
             }
             M::Call(callee_e, arg_es) => {
                 // Fast direct call path when callee is M::Ref(sym, _).
@@ -4215,21 +4272,23 @@ impl FnBuilder<'_, '_, '_> {
                     let Some(fn_v) = self.lower_expr(*callee_e, env)? else {
                         return Ok(None);
                     };
-                    let callee_t = match self.rf.vals[fn_v.index()].rep {
-                        Rep::FnPtr(sig_id) => Target::Indirect(fn_v, sig_id),
+                    let fn_t = self.ctx.mir.exprs[callee_e.index()].ty;
+                    if let (Ty::Fn(ps, ..), &[v, st]) = (&self.ctx.mir.types[fn_t.index()], &arg_es[..]) {
+                        if ps.len() == 1 {
+                            return self.lower_cont_resume(fn_v, v, Some(st), env, span);
+                        }
+                    }
+                    let sig_id = match self.rf.vals[fn_v.index()].rep {
                         Rep::Ref(l) => match self.ctx.ty_env.layouts[l.index()].kind {
-                            LayoutKind::Runtime(RtObj::Closure(sig_id)) => {
-                                Target::Closure(fn_v, sig_id)
-                            }
+                            LayoutKind::Runtime(RtObj::Closure(sig_id)) => sig_id,
                             _ => return Err(vec!["indirect call requires a function value".into()]),
                         },
                         _ => return Err(vec!["indirect call requires a function value".into()]),
                     };
-                    let (Target::Indirect(_, sig_id) | Target::Closure(_, sig_id)) = callee_t
-                    else {
-                        unreachable!()
+                    let (callee_t, callee_sig) = match self.rf.known_fns.get(&fn_v) {
+                        Some((sym, fs)) => (Target::Direct(sym.clone()), self.ctx.sigs[fs.index()].clone()),
+                        None => (Target::Closure(fn_v, sig_id), self.ctx.sigs[sig_id.index()].clone()),
                     };
-                    let callee_sig = self.ctx.sigs[sig_id.index()].clone();
                     let takes_ev = callee_sig.params.first() == Some(&Val::copy(Rep::Evidence))
                         && callee_sig.params.len() == arg_es.len() + 1;
                     let mut arg_vs = Vec::with_capacity(callee_sig.params.len());
@@ -4527,9 +4586,8 @@ impl FnBuilder<'_, '_, '_> {
                     let Some(iv) = self.lower_expr(ie, env)? else {
                         return Ok(None);
                     };
-                    let pty = self.rf.vals[iv.index()];
                     init_vs.push(iv);
-                    param_vs.push(self.rf.fresh_val(pty));
+                    param_vs.push(self.rf.fresh_val(self.rf.vals[iv.index()]));
                 }
                 let header_b = self.rf.new_block(param_vs.clone(), false);
                 let exit_v = self.rf.fresh_val(res_val);
@@ -4622,13 +4680,13 @@ impl FnBuilder<'_, '_, '_> {
                 self.cur_ev = prev;
                 r
             }
-            M::Dup(label, body) => {
+            M::Reindex(label, map, tail_base, body) => {
                 let old_ev = self.ensure_evidence(span);
                 let new_ev = self.rf.fresh_val(Val::copy(Rep::Evidence));
                 self.rf.emit(
                     self.cur_b,
                     vec![new_ev],
-                    RawOp::Lir(Op::DupEvidence(old_ev, label.clone())),
+                    RawOp::Lir(Op::Reindex(old_ev, label.clone(), map.clone(), *tail_base)),
                     span,
                 );
                 let prev = self.cur_ev.replace(new_ev);
@@ -4636,8 +4694,15 @@ impl FnBuilder<'_, '_, '_> {
                 self.cur_ev = prev;
                 r
             }
-            M::Perform(label, op_sym, arg_es) => {
+            M::Perform(label, op_sym, key_e, arg_es) => {
                 let ev = self.ensure_evidence(span);
+                let key = match key_e {
+                    Some(k) => match self.lower_expr(*k, env)? {
+                        Some(v) => Some(v),
+                        None => return Ok(None),
+                    },
+                    None => None,
+                };
                 let mut arg_vs = Vec::with_capacity(arg_es.len());
                 for &ae in arg_es {
                     let Some(av) = self.lower_expr(ae, env)? else {
@@ -4697,6 +4762,7 @@ impl FnBuilder<'_, '_, '_> {
                             Term::Perform {
                                 evidence: ev,
                                 label: label.clone(),
+                                key,
                                 op_idx,
                                 args: arg_vs,
                                 result: res_val,
@@ -4723,6 +4789,7 @@ impl FnBuilder<'_, '_, '_> {
                     Term::Perform {
                         evidence: ev,
                         label: label.clone(),
+                        key,
                         op_idx,
                         args: arg_vs,
                         result: res_val,
@@ -4771,7 +4838,7 @@ impl FnBuilder<'_, '_, '_> {
                         span,
                     );
                 }
-                let rty = self.rf.vals[vv.index()];
+                let rty = self.ctx.sigs[self.rf.sig.index()].result;
                 let res_v = self.rf.fresh_val(rty);
                 self.rf.emit(
                     self.cur_b,
@@ -4825,6 +4892,25 @@ impl FnBuilder<'_, '_, '_> {
         }
     }
 
+    /// A known function `sym` (signature `fs`) used as a value of type `ty`:
+    /// its immortal closure with an empty environment, so making it
+    /// allocates nothing. A function value has this one representation.
+    fn known_fn_value(&mut self, sym: Sym, fs: Sig, ty: T, span: SpanId) -> Result<V, Vec<String>> {
+        let want = self.ctx.val_of_ty(ty);
+        let cl = match want.rep {
+            Rep::Ref(l) => l,
+            _ => return Err(vec![format!("function value of type {ty:?} has no closure representation")]),
+        };
+        let LayoutKind::Runtime(RtObj::Closure(cs)) = self.ctx.ty_env.layouts[cl.index()].kind else {
+            return Err(vec![format!("function value of type {ty:?} has no closure representation")]);
+        };
+        let (env, code) = self.ctx.static_fn_closure(sym.clone(), fs, cl, cs, span)?;
+        let dst = self.rf.fresh_val(want);
+        self.rf.emit(self.cur_b, vec![dst], RawOp::Lir(Op::MakeClosure { clo: cl, env, code, caps: vec![] }), span);
+        self.rf.known_fns.insert(dst, (sym, fs));
+        Ok(dst)
+    }
+
     /// Capturing lambda: a fresh single-tag env layout (pointers first) bound
     /// one-to-one to a synthesized thunk `(Borrowed Ref(env), params...) -> ret`,
     /// packaged as the uniform closure value via `Op::MakeClosure`.
@@ -4856,10 +4942,11 @@ impl FnBuilder<'_, '_, '_> {
                 .ok_or_else(|| vec![format!("unbound captured local {l:?}")])?;
             let w = self.rf.vals[v.index()];
             match w.rep {
-                Rep::Evidence | Rep::Prompt | Rep::Token(_) => {
+                // (A heap cell has no slot for an erased value.)
+                Rep::Evidence | Rep::Prompt | Rep::Token(_) | Rep::Erased => {
                     return Err(vec![format!(
-                        "E_NATIVE_UNSUPPORTED: closure capture of {:?} value",
-                        w.rep
+                        "a closure cannot capture {}",
+                        written_rep(w.rep)
                     )]);
                 }
                 Rep::Ref(k)
@@ -4885,7 +4972,7 @@ impl FnBuilder<'_, '_, '_> {
         let (env_l, m2l) = self
             .ctx
             .ty_env
-            .build_heap_layout_from_fields(&fvals, BTreeSet::from([0]));
+            .build_heap_layout_from_fields(&fvals);
         let mut caps = cap_vs.clone();
         for (mi, &li) in m2l.iter().enumerate() {
             caps[li as usize] = cap_vs[mi];
@@ -5062,7 +5149,8 @@ impl FnBuilder<'_, '_, '_> {
             Rep::Pod(k) if self.ctx.ty_env.layouts[k.index()].align <= 64 => Op::Box(k, v),
             r => {
                 return Err(vec![format!(
-                    "E_NATIVE_UNSUPPORTED: {r:?} cannot be passed as an erased runtime value"
+                    "E_NATIVE_UNSUPPORTED: {} cannot be passed as an erased runtime value",
+                    written_rep(r)
                 )])
             }
         };
@@ -5146,7 +5234,8 @@ impl FnBuilder<'_, '_, '_> {
                 Ok(out)
             }
             r => Err(vec![format!(
-                "E_NATIVE_UNSUPPORTED: an erased runtime value cannot be unboxed to {r:?}"
+                "E_NATIVE_UNSUPPORTED: an erased runtime value cannot be read as {}",
+                written_rep(r)
             )]),
         }
     }
@@ -5189,6 +5278,9 @@ impl FnBuilder<'_, '_, '_> {
                     },
                     span,
                 );
+            }
+            Rep::Erased => {
+                return Err(vec![format!("a tuple cannot hold {}", written_rep(Rep::Erased))]);
             }
             other => {
                 return Err(vec![format!("invalid tuple rep {other:?}")]);
@@ -5695,6 +5787,12 @@ impl FnBuilder<'_, '_, '_> {
             span,
         );
         self.store_clause_captures(hid, prompt_v, &clause_caps, span);
+        let mut body_env = env.clone();
+        if let Some(key) = h.fresh {
+            let key_v = self.rf.fresh_val(Val::copy(Rep::I64));
+            self.rf.emit(self.cur_b, vec![key_v], RawOp::Lir(Op::PromptKey(prompt_v)), span);
+            body_env.insert(key, key_v);
+        }
 
         // Optional finally arming.
         let mut fin_can_abort = false;
@@ -5733,7 +5831,7 @@ impl FnBuilder<'_, '_, '_> {
             self.rf.emit(
                 self.cur_b,
                 vec![],
-                RawOp::Lir(Op::ArmFinally(prompt_v, Target::Direct(fin_sym), cap_vs)),
+                RawOp::Lir(Op::ArmFinally(prompt_v, fin_sym, cap_vs)),
                 span,
             );
         }
@@ -5747,7 +5845,7 @@ impl FnBuilder<'_, '_, '_> {
         let mut yield_arms: Vec<(B, &Clause, Vec<V>, V, Option<V>)> = Vec::new();
 
         self.abort_stack.push(abort_b);
-        let body_res = self.lower_expr(h.body, env)?;
+        let body_res = self.lower_expr(h.body, &body_env)?;
         self.abort_stack.pop();
 
         // Check if `abort_b` actually has any predecessor in `self.rf`!
@@ -6176,35 +6274,58 @@ impl FnBuilder<'_, '_, '_> {
             self.abort_stack.push(cl_ab);
             let av_opt = self.lower_expr(clause.body, &cenv)?;
             self.abort_stack.pop();
-            if let Some(av) = av_opt {
-                let mut w = self.rf.vals[av.index()];
-                if w.mode == Mode::Borrowed {
-                    w.mode = Mode::Owned;
+            let fn_can_abort = self.ctx.sigs[self.rf.sig.index()].status.abort;
+            let make_abort_edge = |rf: &mut RawFun| -> Edge {
+                if let Some(&outer_ab) = self.abort_stack.last() {
+                    (outer_ab, vec![])
+                } else if fn_can_abort {
+                    let prop_b = rf.new_block(vec![], false);
+                    rf.terminate(prop_b, Term::Propagate, span);
+                    (prop_b, vec![])
+                } else {
+                    let trap_b = rf.new_block(vec![], true);
+                    rf.terminate(trap_b, Term::Trap(TrapCode::Explicit, span), span);
+                    (trap_b, vec![])
                 }
-                let av2 = self.rf.fresh_val(w);
-                self.rf.emit(
+            };
+            if let Some(mut av) = av_opt {
+                if self.rf.vals[av.index()].mode == Mode::Borrowed {
+                    let dup = self
+                        .rf
+                        .fresh_val(Val::owned(self.rf.vals[av.index()].rep));
+                    self.rf
+                        .emit(self.cur_b, vec![dup], RawOp::Lir(Op::Dup(av)), span);
+                    av = dup;
+                }
+                let ab_edge = make_abort_edge(&mut self.rf);
+                self.rf.terminate(
                     self.cur_b,
-                    vec![av2],
-                    RawOp::Lir(Op::ContClauseEnd(k_v, outer_ev, Some(av))),
+                    Term::ContClauseEnd {
+                        k: k_v,
+                        ev: outer_ev,
+                        answer: Some(av),
+                        result: res_val,
+                        ok: (merge_b, vec![]),
+                        abort: ab_edge,
+                    },
                     span,
                 );
-                merge_reached = true;
-                self.rf
-                    .terminate(self.cur_b, Term::Jump((merge_b, vec![av2])), span);
             }
             self.cur_b = cl_ab;
-            self.rf
-                .emit(cl_ab, vec![], RawOp::Lir(Op::ContClauseEnd(k_v, outer_ev, None)), span);
-            let fn_can_abort = self.ctx.sigs[self.rf.sig.index()].status.abort;
-            if let Some(&outer_ab) = self.abort_stack.last() {
-                self.rf.terminate(cl_ab, Term::Jump((outer_ab, vec![])), span);
-            } else if fn_can_abort {
-                self.rf.terminate(cl_ab, Term::Propagate, span);
-            } else {
-                self.rf.blocks[cl_ab.index()].cold = true;
-                self.rf
-                    .terminate(cl_ab, Term::Trap(TrapCode::Explicit, span), span);
-            }
+            let ab_edge = make_abort_edge(&mut self.rf);
+            merge_reached = true;
+            self.rf.terminate(
+                cl_ab,
+                Term::ContClauseEnd {
+                    k: k_v,
+                    ev: outer_ev,
+                    answer: None,
+                    result: res_val,
+                    ok: (merge_b, vec![]),
+                    abort: ab_edge,
+                },
+                span,
+            );
         }
 
         self.cur_ev = prev_ev.or(Some(outer_ev));
@@ -6917,7 +7038,7 @@ impl FnBuilder<'_, '_, '_> {
         collect_free_locals(mir, handle_e, &mut bound, &mut free);
         let free: Vec<Local> = free.into_iter().collect();
         // Neon rc1 LOW-1: also under an enclosing handler or evidence (a pure
-        // definition with nested handlers), so outer Mask/Dup evidence and a
+        // definition with nested handlers), so outer Mask/Reindex evidence and a
         // K_YIELD or K_ABORT out of the outlined handler are not lost.
         let effectful = self.ctx.sigs[self.rf.sig.index()].status.abort || !self.abort_stack.is_empty() || self.cur_ev.is_some();
         let mut params = Vec::with_capacity(free.len() + 1);
@@ -6933,8 +7054,8 @@ impl FnBuilder<'_, '_, '_> {
             let w = self.rf.vals[v.index()];
             if matches!(w.rep, Rep::Evidence | Rep::Prompt | Rep::Token(_)) {
                 return Err(vec![format!(
-                    "E_NATIVE_UNSUPPORTED: a handler that captures its continuation reads a {:?} value",
-                    w.rep
+                    "E_NATIVE_UNSUPPORTED: a handler that captures its continuation reads {}",
+                    written_rep(w.rep)
                 )]);
             }
             params.push(w);
@@ -7128,6 +7249,9 @@ pub(crate) fn lir_term_edges(t: &Term) -> Vec<&Edge> {
         }
         | Term::Perform {
             ok: a, abort: b, ..
+        }
+        | Term::ContClauseEnd {
+            ok: a, abort: b, ..
         } => vec![a, b],
         Term::Switch(_, arms, def) => arms
             .iter()
@@ -7166,6 +7290,9 @@ pub(crate) fn lir_term_edges_mut(t: &mut Term) -> Vec<&mut Edge> {
             ..
         }
         | Term::Perform {
+            ok: a, abort: b, ..
+        }
+        | Term::ContClauseEnd {
             ok: a, abort: b, ..
         } => vec![a, b],
         Term::Switch(_, arms, def) => arms
@@ -7279,29 +7406,22 @@ fn prune_unreachable(rf: &mut RawFun) {
 }
 
 pub(crate) fn remap_target_uses(t: &mut Target, m: &BTreeMap<V, V>) {
-    if let Target::Indirect(v, _) | Target::Closure(v, _) = t {
+    if let Target::Closure(v, _) = t {
         *v = m[v];
     }
 }
 
 pub(crate) fn remap_op_uses(op: &mut Op, m: &BTreeMap<V, V>) {
     match op {
-        Op::Const(_) | Op::FnRef(_) | Op::GetGlobal(_) | Op::AllocLit(_) => {}
+        Op::Const(_) | Op::GetGlobal(_) | Op::AllocLit(_) => {}
         Op::SetGlobal(_, v) | Op::ContResumeState(v) => *v = m[v],
-        Op::ContClauseEnd(k, ev, av) => {
-            *k = m[k];
-            *ev = m[ev];
-            if let Some(av) = av {
-                *av = m[av];
-            }
-        }
         Op::YieldStart { prompt, args, .. } => {
             *prompt = m[prompt];
             for v in args {
                 *v = m[v];
             }
         }
-        Op::PromptCap(_, v, _) => *v = m[v],
+        Op::PromptCap(_, v, _) | Op::PromptKey(v) => *v = m[v],
         Op::StorePromptCaps(_, prompt, caps) => {
             *prompt = m[prompt];
             for c in caps {
@@ -7331,12 +7451,12 @@ pub(crate) fn remap_op_uses(op: &mut Op, m: &BTreeMap<V, V>) {
         | Op::RunFinally(v)
         | Op::Mask(v, _)
         | Op::MaskBehind(v, _, _)
-        | Op::DupEvidence(v, _) => {
+        | Op::Reindex(v, _, _, _) => {
             *v = m[v];
         }
-        Op::AllocReuse(_, tok, _, vs) => {
+        Op::AllocReuse(_, tok, _, kvs) => {
             *tok = m[tok];
-            for v in vs {
+            for (_, v) in kvs {
                 *v = m[v];
             }
         }
@@ -7380,9 +7500,8 @@ pub(crate) fn remap_op_uses(op: &mut Op, m: &BTreeMap<V, V>) {
                 *p = m[p];
             }
         }
-        Op::ArmFinally(p, t, vs) => {
+        Op::ArmFinally(p, _, vs) => {
             *p = m[p];
-            remap_target_uses(t, m);
             for v in vs {
                 *v = m[v];
             }
@@ -7428,10 +7547,17 @@ pub(crate) fn remap_term_uses(t: &mut Term, m: &BTreeMap<V, V>) {
                 }
             }
         }
-        Term::Perform { evidence, args, .. } => {
+        Term::Perform { evidence, key, args, .. } => {
             *evidence = m[evidence];
-            for v in args {
+            for v in key.iter_mut().chain(args) {
                 *v = m[v];
+            }
+        }
+        Term::ContClauseEnd { k, ev, answer, .. } => {
+            *k = m[k];
+            *ev = m[ev];
+            if let Some(av) = answer {
+                *av = m[av];
             }
         }
         Term::TailCall(callee, args) => {
@@ -7567,21 +7693,12 @@ fn call_sccs(calls: &[Vec<usize>]) -> Vec<Vec<usize>> {
     out
 }
 
-/// Is `sym`'s lowered body a stand-in the emitter never writes out?
-/// `c_emit_v2` emits native `list::sort` itself and reads only the
-/// comparator's call out of the body, so the body is neither copied into
-/// callers nor changed.
-fn emitter_writes_body(sym: &Sym) -> bool {
-    sym.2.path.last().is_some_and(|n| n.contains("$ker_native_list_sort_"))
-}
-
 /// Does `op` build a heap cell that a reuse token could build instead (the
 /// sites `insert_fbip_reuse` matches)? A nullary constructor is a shared
 /// constant, not a cell.
 fn builds_cell(op: &RawOp, layouts: &[LayoutDef]) -> bool {
     matches!(op, RawOp::ConstructHeap { layout, fields, .. }
         if !fields.is_empty()
-            && fields.len() == layouts[layout.index()].fields.len()
             && layouts[layout.index()].kind == LayoutKind::Heap)
 }
 
@@ -7611,7 +7728,6 @@ fn small_helper_shape(rf: &RawFun, sig: &Signature, layouts: &[LayoutDef]) -> Op
                 RawOp::ConstructHeap { .. } => builds |= builds_cell(op, layouts),
                 RawOp::Lir(
                     Op::Const(_)
-                    | Op::FnRef(_)
                     | Op::Pack(..)
                     | Op::AllocTag(..)
                     | Op::Field(..)
@@ -7775,13 +7891,12 @@ fn raw_op_uses(op: &RawOp) -> Vec<V> {
 
 pub(crate) fn lir_op_uses(o: &Op) -> Vec<V> {
     match o {
-        Op::Const(_) | Op::FnRef(_) | Op::GetGlobal(_) | Op::AllocLit(_) => vec![],
+        Op::Const(_) | Op::GetGlobal(_) | Op::AllocLit(_) => vec![],
         Op::SetGlobal(_, v) | Op::ContResumeState(v) => vec![*v],
-        Op::ContClauseEnd(k, ev, av) => [*k, *ev].into_iter().chain(*av).collect(),
         Op::YieldStart { prompt, args, .. } => {
             std::iter::once(*prompt).chain(args.iter().copied()).collect()
         }
-        Op::PromptCap(_, v, _) => vec![*v],
+        Op::PromptCap(_, v, _) | Op::PromptKey(v) => vec![*v],
         Op::StorePromptCaps(_, prompt, caps) => {
             std::iter::once(*prompt).chain(caps.iter().copied()).collect()
         }
@@ -7802,8 +7917,10 @@ pub(crate) fn lir_op_uses(o: &Op) -> Vec<V> {
         | Op::RunFinally(v)
         | Op::Mask(v, _)
         | Op::MaskBehind(v, _, _)
-        | Op::DupEvidence(v, _) => vec![*v],
-        Op::AllocReuse(_, tok, _, vs) => std::iter::once(*tok).chain(vs.iter().copied()).collect(),
+        | Op::Reindex(v, _, _, _) => vec![*v],
+        Op::AllocReuse(_, tok, _, kvs) => {
+            std::iter::once(*tok).chain(kvs.iter().map(|(_, v)| *v)).collect()
+        }
         Op::PushPrompt {
             prompt,
             outer_evidence,
@@ -7839,17 +7956,10 @@ pub(crate) fn lir_op_uses(o: &Op) -> Vec<V> {
             }
             u
         }
-        Op::ArmFinally(p, t, vs) => {
-            let mut u = vec![*p];
-            if let Target::Indirect(v, _) = t {
-                u.push(*v);
-            }
-            u.extend(vs.iter().copied());
-            u
-        }
+        Op::ArmFinally(p, _, vs) => std::iter::once(*p).chain(vs.iter().copied()).collect(),
         Op::Call(t, vs) => {
             let mut u = Vec::new();
-            if let Target::Indirect(v, _) | Target::Closure(v, _) = t {
+            if let Target::Closure(v, _) = t {
                 u.push(*v);
             }
             u.extend(vs.iter().copied());
@@ -7865,15 +7975,17 @@ pub(crate) fn lir_term_uses(t: &Term) -> Vec<V> {
         Term::GuardDescriptor { value, .. } => vec![*value],
         Term::Invoke { callee, args, .. } | Term::TailCall(callee, args) => {
             let mut v = Vec::new();
-            if let Target::Indirect(fv, _) | Target::Closure(fv, _) = callee {
+            if let Target::Closure(fv, _) = callee {
                 v.push(*fv);
             }
             v.extend(args.iter().copied());
             v
         }
-        Term::Perform { evidence, args, .. } => std::iter::once(*evidence)
+        Term::Perform { evidence, key, args, .. } => std::iter::once(*evidence)
+            .chain(*key)
             .chain(args.iter().copied())
             .collect(),
+        Term::ContClauseEnd { k, ev, answer, .. } => [*k, *ev].into_iter().chain(*answer).collect(),
         _ => vec![],
     };
     for e in lir_term_edges(t) {
@@ -8163,7 +8275,9 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
             };
             let up = up.index();
             let through = match &rf.blocks[up].end {
-                Some((Term::Invoke { ok, .. }, _)) | Some((Term::Perform { ok, .. }, _)) => ok.0.index() == cur,
+                Some((Term::Invoke { ok, .. }, _))
+                | Some((Term::Perform { ok, .. }, _))
+                | Some((Term::ContClauseEnd { ok, .. }, _)) => ok.0.index() == cur,
                 Some((Term::Jump(..) | Term::Branch(..) | Term::Switch(..), _)) => true,
                 _ => false,
             };
@@ -8243,7 +8357,7 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
                         continue;
                     };
                     let dst = *dst;
-                    if fields.len() != layouts[dst.index()].fields.len()
+                    if fields.is_empty()
                         || !layouts_reuse_compatible(layouts, d.layout, dst)
                         || fields.iter().any(|&(_, fv)| fv == d.cell)
                     {
@@ -8272,7 +8386,9 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
             let mut frontier: VecDeque<usize> = VecDeque::from([bi]);
             while let Some(cur) = frontier.pop_front() {
                 let nexts: Vec<B> = match &rf.blocks[cur].end {
-                    Some((Term::Invoke { ok, .. }, _)) | Some((Term::Perform { ok, .. }, _)) => vec![ok.0],
+                    Some((Term::Invoke { ok, .. }, _))
+                    | Some((Term::Perform { ok, .. }, _))
+                    | Some((Term::ContClauseEnd { ok, .. }, _)) => vec![ok.0],
                     Some((Term::Jump(e), _)) => vec![e.0],
                     Some((Term::Branch(_, a, b), _)) => vec![a.0, b.0],
                     Some((Term::Switch(_, arms, def), _)) => arms.iter().map(|(_, e)| e.0).chain(std::iter::once(def.0)).collect(),
@@ -8316,7 +8432,7 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
                             continue;
                         };
                         let dst = *dst;
-                        if fields.len() != layouts[dst.index()].fields.len()
+                        if fields.is_empty()
                             || !layouts_reuse_compatible(layouts, d.layout, dst)
                             || fields.iter().any(|&(_, fv)| fv == d.cell)
                         {
@@ -8345,8 +8461,7 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
     // (highest index first, so earlier indices stay valid).
     for (&(kb, kj), &(tv, dst)) in &taken {
         if let RawOp::ConstructHeap { tag, fields, .. } = &rf.blocks[kb].insts[kj].1 {
-            let ordered: Vec<V> = fields.iter().map(|&(_, v)| v).collect();
-            rf.blocks[kb].insts[kj].1 = RawOp::Lir(Op::AllocReuse(dst, tv, *tag, ordered));
+            rf.blocks[kb].insts[kj].1 = RawOp::Lir(Op::AllocReuse(dst, tv, *tag, fields.clone()));
         }
     }
     for (bi, mut ins) in insertions.into_iter().enumerate() {
@@ -8366,7 +8481,7 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
             } = op
             {
                 let d = &layouts[layout.index()];
-                if d.tags.len() == 1 && fields.len() == d.fields.len() {
+                if d.tag_slots.len() == 1 && fields.len() == d.fields.len() {
                     let ordered: Vec<V> = fields.iter().map(|&(_, v)| v).collect();
                     *op = RawOp::Lir(Op::Pack(*layout, ordered));
                 } else {
@@ -8405,11 +8520,11 @@ fn raw_op_consumed_set(op: &RawOp, layouts: &[LayoutDef]) -> BTreeSet<V> {
                     }
                 }
             }
-            Op::AllocReuse(k, tok, _, vs) => {
+            Op::AllocReuse(k, tok, _, kvs) => {
                 set.insert(*tok);
                 let d = &layouts[k.index()];
-                for (&v, w) in vs.iter().zip(&d.fields) {
-                    if w.mode == Mode::Owned {
+                for &(idx, v) in kvs {
+                    if d.fields[idx as usize].mode == Mode::Owned {
                         set.insert(v);
                     }
                 }
@@ -8441,7 +8556,7 @@ fn raw_op_consumed_set(op: &RawOp, layouts: &[LayoutDef]) -> BTreeSet<V> {
             | Op::Call(_, caps) => {
                 set.extend(caps.iter().copied());
             }
-            Op::TapeFold { value, .. } | Op::ContResumeState(value) | Op::ContClauseEnd(_, _, Some(value)) => {
+            Op::TapeFold { value, .. } | Op::ContResumeState(value) => {
                 set.insert(*value);
             }
             Op::YieldStart { args, .. } => {
@@ -8488,7 +8603,7 @@ fn target_sig_lookup(
             .or_else(|| funcs.get(sym).map(|f| sigs[f.sig.index()].clone())),
         Target::Extern(sym) => externs.get(sym).map(|s| sigs[s.index()].clone()),
         Target::Prim(p) => primitive(*p).map(|pr| pr.sig),
-        Target::Indirect(_, sid) | Target::Closure(_, sid) => sigs.get(sid.index()).cloned(),
+        Target::Closure(_, sid) => sigs.get(sid.index()).cloned(),
     }
 }
 
@@ -8903,6 +9018,78 @@ fn insert_perceus_rc(
                     .iter()
                     .copied()
                     .filter(|v| !live_after_call.contains(v) && !has_live_borrow_of(*v, &term_reads, &borrow_owners))
+                    .collect();
+                for dv in pre_drops {
+                    owned.remove(&dv);
+                    new_insts.push(emit_cleanup_op(&vals, dv, term_span));
+                }
+                let res_val = *result;
+                reconcile_multi_edge(
+                    ok,
+                    &[res_val],
+                    &owned,
+                    &blocks,
+                    &live_in,
+                    &mut vals,
+                    &borrow_owners,
+                    orig_n,
+                    &mut trampolines,
+                    term_span,
+                );
+                reconcile_multi_edge(
+                    abort,
+                    &[],
+                    &owned,
+                    &blocks,
+                    &live_in,
+                    &mut vals,
+                    &borrow_owners,
+                    orig_n,
+                    &mut trampolines,
+                    term_span,
+                );
+            }
+            Term::ContClauseEnd {
+                k,
+                answer,
+                result,
+                ok,
+                abort,
+                ..
+            } => {
+                let mut live_after_call = BTreeSet::new();
+                if !is_cold_trap_block(&blocks, ok.0) {
+                    live_after_call.extend(&live_in[ok.0.index()]);
+                    live_after_call.extend(&ok.1);
+                }
+                if !is_cold_trap_block(&blocks, abort.0) {
+                    live_after_call.extend(&live_in[abort.0.index()]);
+                    live_after_call.extend(&abort.1);
+                }
+                if let Some(av) = answer.as_mut() {
+                    let cur = *av;
+                    if is_owned(&vals, cur) {
+                        let used_again = live_after_call.contains(&cur)
+                            || has_live_borrow_of(cur, &live_after_call, &borrow_owners);
+                        if used_again {
+                            let dup_v = V(vals.len() as u32);
+                            vals.push(vals[cur.index()]);
+                            new_insts.push((vec![dup_v], Op::Dup(cur), term_span));
+                            *av = dup_v;
+                        } else {
+                            owned.remove(&cur);
+                        }
+                    }
+                }
+                let k_val = *k;
+                let pre_drops: Vec<V> = owned
+                    .iter()
+                    .copied()
+                    .filter(|v| {
+                        *v != k_val
+                            && !live_after_call.contains(v)
+                            && !has_live_borrow_of(*v, &term_reads, &borrow_owners)
+                    })
                     .collect();
                 for dv in pre_drops {
                     owned.remove(&dv);
@@ -9358,14 +9545,14 @@ fn rewrite_consuming_op_operands(
                 );
             }
         }
-        Op::AllocReuse(_, tok, _, vs) => {
+        Op::AllocReuse(_, tok, _, kvs) => {
             // Token is strictly linear (never duped).
             owned.remove(tok);
-            let len = vs.len();
+            let len = kvs.len();
             for i in 0..len {
-                let rest: Vec<V> = vs[i + 1..].to_vec();
+                let rest: Vec<V> = kvs[i + 1..].iter().map(|&(_, v)| v).collect();
                 consume_or_dup_single(
-                    &mut vs[i],
+                    &mut kvs[i].1,
                     &rest,
                     vals,
                     owned,
@@ -9448,8 +9635,7 @@ fn rewrite_consuming_op_operands(
         Op::AbortPrompt {
             packet: Some(pkt), ..
         }
-        | Op::ContResumeState(pkt)
-        | Op::ContClauseEnd(_, _, Some(pkt)) => {
+        | Op::ContResumeState(pkt) => {
             consume_or_dup_single(pkt, &[], vals, owned, live_after, borrow_owners, span, out);
         }
         Op::YieldStart { args, .. } => {
@@ -9468,8 +9654,9 @@ fn rewrite_consuming_op_operands(
                 );
             }
         }
-        Op::ArmFinally(_, target, args) => {
-            let callee_sig = target_sig_lookup(target, sigs, def_sigs, funcs, externs);
+        Op::ArmFinally(_, fin, args) => {
+            let target = if externs.contains_key(fin) { Target::Extern(fin.clone()) } else { Target::Direct(fin.clone()) };
+            let callee_sig = target_sig_lookup(&target, sigs, def_sigs, funcs, externs);
             rewrite_call_args_owned(
                 args,
                 callee_sig.as_ref(),
@@ -9576,7 +9763,6 @@ mod tests {
         Label {
             effect: sym(eff_name),
             args: vec![],
-            instance: Instance::Ambient,
         }
     }
 
@@ -9697,6 +9883,7 @@ mod tests {
                             name: sym(n),
                             params,
                             result,
+                            multi: false,
                             abort: false,
                         })
                         .collect(),
@@ -10141,7 +10328,7 @@ mod tests {
         let perf_stop = b.expr_row(
             b.t_i64,
             vec![stop_lbl.clone()],
-            M::Perform(stop_lbl.clone(), sym("stop"), vec![]),
+            M::Perform(stop_lbl.clone(), sym("stop"), None, vec![]),
         );
         let mk_new = b.construct(t_cell, "Cell", vec![b.var(b.t_i64, x_l), b.var(b.t_i64, y_l)]);
         let s1 = b.call_direct("sum_cell", t_sum_fn, b.t_i64, vec![], vec![b.var(t_cell, c_live)]);
@@ -10595,13 +10782,13 @@ mod tests {
             let p_get = b.expr_row(
                 b.t_i64,
                 vec![st_lbl.clone()],
-                M::Perform(st_lbl.clone(), sym("get"), vec![]),
+                M::Perform(st_lbl.clone(), sym("get"), None, vec![]),
             );
             let s_plus_1 = b.prim(b.t_i64, "add_i64", vec![b.var(b.t_i64, s_l), b.lit_i64(1)]);
             let p_put = b.expr_row(
                 b.t_unit,
                 vec![st_lbl.clone()],
-                M::Perform(st_lbl.clone(), sym("put"), vec![s_plus_1]),
+                M::Perform(st_lbl.clone(), sym("put"), None, vec![s_plus_1]),
             );
             let step_body = b.let_(b.t_unit, s_l, p_get, p_put);
             let t_step = b.fn_ty(vec![], b.t_unit, vec![st_lbl.clone()]);
@@ -10707,7 +10894,7 @@ mod tests {
             let perf = b.expr_row(
                 b.t_i64,
                 vec![cs_lbl.clone()],
-                M::Perform(cs_lbl.clone(), sym("bump"), vec![b.lit_i64(3)]),
+                M::Perform(cs_lbl.clone(), sym("bump"), None, vec![b.lit_i64(3)]),
             );
             let next_i = b.prim(b.t_i64, "add_i64", vec![b.var(b.t_i64, i_l), b.lit_i64(1)]);
             let cont = b.expr(b.t_unit, M::Continue(lp, vec![next_i]));
@@ -10811,12 +10998,12 @@ mod tests {
         let p_tick = b.expr_row(
             b.t_unit,
             vec![ts_lbl.clone()],
-            M::Perform(ts_lbl.clone(), sym("tick"), vec![]),
+            M::Perform(ts_lbl.clone(), sym("tick"), None, vec![]),
         );
         let p_stop = b.expr_row(
             b.t_i64,
             vec![ts_lbl.clone()],
-            M::Perform(ts_lbl.clone(), sym("stop"), vec![]),
+            M::Perform(ts_lbl.clone(), sym("stop"), None, vec![]),
         );
         let witness_body = b.let_(b.t_i64, u_l, p_tick, p_stop);
 
@@ -10878,12 +11065,12 @@ mod tests {
         let p_ctick = b.expr_row(
             b.t_unit,
             vec![ct_lbl.clone()],
-            M::Perform(ct_lbl.clone(), sym("ctick"), vec![cap_cell]),
+            M::Perform(ct_lbl.clone(), sym("ctick"), None, vec![cap_cell]),
         );
         let p_bail = b.expr_row(
             b.t_i64,
             vec![oa_lbl.clone()],
-            M::Perform(oa_lbl.clone(), sym("bail"), vec![]),
+            M::Perform(oa_lbl.clone(), sym("bail"), None, vec![]),
         );
         let inner_body = b.let_(b.t_i64, u2, p_ctick, p_bail);
         let ret_in = b.fresh_local();
@@ -10949,9 +11136,9 @@ mod tests {
         let nt1 = b.fresh_local();
         let nt2 = b.fresh_local();
         let nt3 = b.fresh_local();
-        let pt1 = b.expr_row(b.t_unit, vec![ts_lbl.clone()], M::Perform(ts_lbl.clone(), sym("tick"), vec![]));
-        let pt2 = b.expr_row(b.t_unit, vec![ts_lbl.clone()], M::Perform(ts_lbl.clone(), sym("tick"), vec![]));
-        let pt3 = b.expr_row(b.t_unit, vec![ts_lbl.clone()], M::Perform(ts_lbl.clone(), sym("tick"), vec![]));
+        let pt1 = b.expr_row(b.t_unit, vec![ts_lbl.clone()], M::Perform(ts_lbl.clone(), sym("tick"), None, vec![]));
+        let pt2 = b.expr_row(b.t_unit, vec![ts_lbl.clone()], M::Perform(ts_lbl.clone(), sym("tick"), None, vec![]));
+        let pt3 = b.expr_row(b.t_unit, vec![ts_lbl.clone()], M::Perform(ts_lbl.clone(), sym("tick"), None, vec![]));
         let nb3 = b.let_(b.t_i64, nt3, pt3, b.lit_i64(10));
         let nb2 = b.let_(b.t_i64, nt2, pt2, nb3);
         let norm_body = b.let_(b.t_i64, nt1, pt1, nb2);
@@ -11045,6 +11232,7 @@ mod tests {
             M::Perform(
                 ad_lbl.clone(),
                 sym("step"),
+                None,
                 vec![b.var(b.t_f64, x_l), b.lit_f64(2.0), b.lit_f64(1.0)],
             ),
         );
@@ -11054,6 +11242,7 @@ mod tests {
             M::Perform(
                 ad_lbl.clone(),
                 sym("step"),
+                None,
                 vec![b.var(b.t_f64, x1_l), b.lit_f64(0.5), b.lit_f64(0.0)],
             ),
         );
@@ -11154,7 +11343,7 @@ mod tests {
             let b = MirBuilder::new();
             b.decl_effect("Flip", vec![("flip", vec![], b.t_bool)]);
             let fl = label("Flip");
-            let pf = b.expr_row(b.t_bool, vec![fl.clone()], M::Perform(fl.clone(), sym("flip"), vec![]));
+            let pf = b.expr_row(b.t_bool, vec![fl.clone()], M::Perform(fl.clone(), sym("flip"), None, vec![]));
             let body = b.if_(b.t_i64, pf, b.lit_i64(1), b.lit_i64(2));
             let rx = b.fresh_local();
             let re = b.var(b.t_i64, rx);
@@ -11197,7 +11386,7 @@ mod tests {
             let tl = label("Tick");
             let ll = label("Log");
             let u = b.fresh_local();
-            let pt = b.expr_row(b.t_unit, vec![tl.clone()], M::Perform(tl.clone(), sym("tick"), vec![]));
+            let pt = b.expr_row(b.t_unit, vec![tl.clone()], M::Perform(tl.clone(), sym("tick"), None, vec![]));
             let body = b.let_(b.t_i64, u, pt, b.lit_i64(10));
             let rx = b.fresh_local();
             let re = b.var(b.t_i64, rx);
@@ -11208,7 +11397,7 @@ mod tests {
             let plog = b.expr_row(
                 b.t_unit,
                 vec![ll.clone()],
-                M::Perform(ll.clone(), sym("log"), vec![b.var(b.t_i64, r)]),
+                M::Perform(ll.clone(), sym("log"), None, vec![b.var(b.t_i64, r)]),
             );
             let post = b.let_(b.t_i64, u2, plog, b.var(b.t_i64, r));
             let cbody = b.let_(b.t_i64, r, res_e, post);
@@ -11246,7 +11435,7 @@ mod tests {
             let tl = label("Tick");
             let il = label("Inner");
             let u = b.fresh_local();
-            let pt = b.expr_row(b.t_unit, vec![tl.clone()], M::Perform(tl.clone(), sym("tick"), vec![]));
+            let pt = b.expr_row(b.t_unit, vec![tl.clone()], M::Perform(tl.clone(), sym("tick"), None, vec![]));
             let in_body = b.let_(b.t_i64, u, pt, b.lit_i64(10));
             let irx = b.fresh_local();
             let ire = b.var(b.t_i64, irx);
@@ -11312,7 +11501,7 @@ mod tests {
             b.decl_effect("Tick", vec![("tick", vec![], b.t_unit)]);
             let tl = label("Tick");
             let u = b.fresh_local();
-            let pt = b.expr_row(b.t_unit, vec![tl.clone()], M::Perform(tl.clone(), sym("tick"), vec![]));
+            let pt = b.expr_row(b.t_unit, vec![tl.clone()], M::Perform(tl.clone(), sym("tick"), None, vec![]));
             let body = b.let_(b.t_i64, u, pt, b.lit_i64(5));
             let rx = b.fresh_local();
             let re = b.var(b.t_i64, rx);
@@ -11366,7 +11555,7 @@ mod tests {
             let pt = b.expr_row(
                 b.t_unit,
                 vec![tl.clone()],
-                M::Perform(tl.clone(), sym("tick"), vec![b.lit_bool(true)]),
+                M::Perform(tl.clone(), sym("tick"), None, vec![b.lit_bool(true)]),
             );
             let body = b.let_(b.t_i64, u, pt, b.lit_i64(5));
             let rx = b.fresh_local();
@@ -11428,7 +11617,7 @@ mod tests {
     // inside the masked region (`probe_q1`, `probe_q3`, `probe_q4`, nested Mask+Dup).
     // -------------------------------------------------------------------------
     #[test]
-    fn fable_high1_probe_q1_q3_q4_and_nested_mask_dup() {
+    fn a_mask_does_not_skip_handlers_installed_inside_it() {
         let b = MirBuilder::new();
         b.decl_effect("L", vec![("get", vec![], b.t_i64)]);
         let l_lbl = label("L");
@@ -11462,7 +11651,7 @@ mod tests {
         };
 
         let mk_perform = |row: Vec<Label>| -> E {
-            b.expr_row(b.t_i64, row, M::Perform(l_lbl.clone(), sym("get"), vec![]))
+            b.expr_row(b.t_i64, row, M::Perform(l_lbl.clone(), sym("get"), None, vec![]))
         };
 
         let t_i64_fn = b.fn_ty(vec![], b.t_i64, vec![]);
@@ -11513,7 +11702,7 @@ mod tests {
             b.def_fn("probe_q4", t_i64_fn, vec![], h100);
         }
 
-        // nested_mask_dup (normative eval.rs): handle[L->100]{ handle[L->50]{ dup<L>{ mask<L>{ perform L.get() } } } } -> 50
+        // nested_mask_contract (normative eval.rs): handle[L->100]{ handle[L->50]{ contract<L>{ mask<L>{ perform L.get() } } } } -> 50
         {
             let p = mk_perform(vec![l_lbl.clone()]);
             let m = b.expr_row(
@@ -11521,10 +11710,10 @@ mod tests {
                 vec![l_lbl.clone(), l_lbl.clone()],
                 M::Mask(l_lbl.clone(), 0, p),
             );
-            let d = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Dup(l_lbl.clone(), m));
+            let d = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Reindex(l_lbl.clone(), vec![0], 0, m));
             let h50 = mk_handle_const(50, d, vec![l_lbl.clone()]);
             let h100 = mk_handle_const(100, h50, vec![]);
-            b.def_fn("nested_mask_dup", t_i64_fn, vec![], h100);
+            b.def_fn("nested_mask_contract", t_i64_fn, vec![], h100);
         }
 
         // double_mask: handle[L->200]{ handle[L->100]{ handle[L->50]{ mask<L>{ mask<L>{ perform L.get() } } } } } -> 200
@@ -11566,12 +11755,12 @@ mod tests {
         }
 
         // Pack all 6 exact results into distinct decimal bands:
-        // q1(1)*1 + q3(1)*10 + q4(1100)*100 + dup(50)*1_000_000 + dm(200)*100_000_000 + il(100)*100_000_000_000
+        // q1(1)*1 + q3(1)*10 + q4(1100)*100 + contract(50)*1_000_000 + dm(200)*100_000_000 + il(100)*100_000_000_000
         // = 1 + 10 + 110_000 + 50_000_000 + 20_000_000_000 + 10_000_000_000_000 = 10_020_050_110_011!
         let r1 = b.call_direct("probe_q1", t_i64_fn, b.t_i64, vec![], vec![]);
         let r3 = b.call_direct("probe_q3", t_i64_fn, b.t_i64, vec![], vec![]);
         let r4 = b.call_direct("probe_q4", t_i64_fn, b.t_i64, vec![], vec![]);
-        let rd = b.call_direct("nested_mask_dup", t_i64_fn, b.t_i64, vec![], vec![]);
+        let rd = b.call_direct("nested_mask_contract", t_i64_fn, b.t_i64, vec![], vec![]);
         let rm = b.call_direct("double_mask", t_i64_fn, b.t_i64, vec![], vec![]);
         let ri = b.call_direct(
             "interleaved_mask_handle_mask",
@@ -11599,7 +11788,7 @@ mod tests {
         assert_eq!(
             stdout.trim(),
             "10020050110011",
-            "q1=1, q3=1, q4=1100, dup=50, double_mask=200, interleaved=100"
+            "q1=1, q3=1, q4=1100, contract=50, double_mask=200, interleaved=100"
         );
         assert!(c_code.contains("kt_ev_push_mask"));
         let (allocs, _reuses, _frees, live) = parse_stats(&stderr);
@@ -11618,7 +11807,7 @@ mod tests {
             let b = MirBuilder::new();
             b.decl_effect("E", vec![("op", vec![b.t_i64], b.t_i64)]);
             let el = label("E");
-            let p = b.expr_row(b.t_i64, vec![el.clone()], M::Perform(el.clone(), sym("op"), vec![]));
+            let p = b.expr_row(b.t_i64, vec![el.clone()], M::Perform(el.clone(), sym("op"), None, vec![]));
             let rx = b.fresh_local();
             let a = b.fresh_local();
             let k = b.fresh_local();
@@ -11658,7 +11847,7 @@ mod tests {
             let p = b.expr_row(
                 b.t_i64,
                 vec![el.clone()],
-                M::Perform(el.clone(), sym("op"), vec![b.lit_i64(1), b.lit_i64(2)]),
+                M::Perform(el.clone(), sym("op"), None, vec![b.lit_i64(1), b.lit_i64(2)]),
             );
             let rx = b.fresh_local();
             let a = b.fresh_local();
@@ -11699,7 +11888,7 @@ mod tests {
             let p = b.expr_row(
                 b.t_i64,
                 vec![el.clone()],
-                M::Perform(el.clone(), sym("op"), vec![b.lit_f64(3.5)]),
+                M::Perform(el.clone(), sym("op"), None, vec![b.lit_f64(3.5)]),
             );
             let rx = b.fresh_local();
             let a = b.fresh_local();
@@ -11740,7 +11929,7 @@ mod tests {
             let p = b.expr_row(
                 b.t_i64,
                 vec![el.clone()],
-                M::Perform(el.clone(), sym("op"), vec![b.lit_i64(42)]),
+                M::Perform(el.clone(), sym("op"), None, vec![b.lit_i64(42)]),
             );
             let rx = b.fresh_local();
             let a1 = b.fresh_local();
@@ -11958,10 +12147,10 @@ mod tests {
             b.decl_effect("B", vec![("b", vec![], b.t_i64)]);
             let al = label("A");
             let bl = label("B");
-            let pa = b.expr_row(b.t_i64, vec![al.clone()], M::Perform(al.clone(), sym("a"), vec![]));
+            let pa = b.expr_row(b.t_i64, vec![al.clone()], M::Perform(al.clone(), sym("a"), None, vec![]));
             let rx = b.fresh_local();
             let k = b.fresh_local();
-            let pb = b.expr_row(b.t_i64, vec![bl.clone()], M::Perform(bl.clone(), sym("b"), vec![]));
+            let pb = b.expr_row(b.t_i64, vec![bl.clone()], M::Perform(bl.clone(), sym("b"), None, vec![]));
             let cbody = b.expr_row(b.t_i64, vec![bl.clone()], M::Resume(k, pb, None));
             let pr = b.fresh_prompt();
             let h = b.expr_row(
@@ -11996,12 +12185,12 @@ mod tests {
             b.decl_effect("B", vec![("b", vec![], b.t_i64)]);
             let al = label("A");
             let bl = label("B");
-            let pa = b.expr_row(b.t_i64, vec![al.clone()], M::Perform(al.clone(), sym("a"), vec![]));
+            let pa = b.expr_row(b.t_i64, vec![al.clone()], M::Perform(al.clone(), sym("a"), None, vec![]));
             let rx = b.fresh_local();
             let k = b.fresh_local();
             let tmp = b.fresh_local();
             let r = b.fresh_local();
-            let pb = b.expr_row(b.t_i64, vec![bl.clone()], M::Perform(bl.clone(), sym("b"), vec![]));
+            let pb = b.expr_row(b.t_i64, vec![bl.clone()], M::Perform(bl.clone(), sym("b"), None, vec![]));
             let res_e = b.expr(b.t_i64, M::Resume(k, b.var(b.t_i64, tmp), None));
             let post = b.prim(b.t_i64, "add_i64", vec![b.var(b.t_i64, r), b.lit_i64(1)]);
             let inner = b.let_(b.t_i64, r, res_e, post);
@@ -12041,9 +12230,9 @@ mod tests {
             b.decl_effect("B", vec![("b", vec![], b.t_i64)]);
             let al = label("A");
             let bl = label("B");
-            let pa = b.expr_row(b.t_i64, vec![al.clone()], M::Perform(al.clone(), sym("a"), vec![]));
+            let pa = b.expr_row(b.t_i64, vec![al.clone()], M::Perform(al.clone(), sym("a"), None, vec![]));
             let rx = b.fresh_local();
-            let pb = b.expr_row(b.t_i64, vec![bl.clone()], M::Perform(bl.clone(), sym("b"), vec![]));
+            let pb = b.expr_row(b.t_i64, vec![bl.clone()], M::Perform(bl.clone(), sym("b"), None, vec![]));
             let pr = b.fresh_prompt();
             let h = b.expr_row(
                 b.t_i64,
@@ -12077,9 +12266,9 @@ mod tests {
             b.decl_effect("B", vec![("b", vec![], b.t_i64)]);
             let al = label("A");
             let bl = label("B");
-            let pa = b.expr_row(b.t_i64, vec![al.clone()], M::Perform(al.clone(), sym("a"), vec![]));
+            let pa = b.expr_row(b.t_i64, vec![al.clone()], M::Perform(al.clone(), sym("a"), None, vec![]));
             let rx = b.fresh_local();
-            let pb = b.expr_row(b.t_i64, vec![bl.clone()], M::Perform(bl.clone(), sym("b"), vec![]));
+            let pb = b.expr_row(b.t_i64, vec![bl.clone()], M::Perform(bl.clone(), sym("b"), None, vec![]));
             let pr = b.fresh_prompt();
             let h = b.expr_row(
                 b.t_i64,
@@ -12113,9 +12302,9 @@ mod tests {
             b.decl_effect("B", vec![("b", vec![], b.t_unit)]);
             let al = label("A");
             let bl = label("B");
-            let pa = b.expr_row(b.t_i64, vec![al.clone()], M::Perform(al.clone(), sym("a"), vec![]));
+            let pa = b.expr_row(b.t_i64, vec![al.clone()], M::Perform(al.clone(), sym("a"), None, vec![]));
             let rx = b.fresh_local();
-            let pb = b.expr_row(b.t_unit, vec![bl.clone()], M::Perform(bl.clone(), sym("b"), vec![]));
+            let pb = b.expr_row(b.t_unit, vec![bl.clone()], M::Perform(bl.clone(), sym("b"), None, vec![]));
             let pr = b.fresh_prompt();
             let h = b.expr_row(
                 b.t_i64,
@@ -12160,7 +12349,6 @@ mod tests {
                 },
             ),
             args: vec![],
-            instance: Instance::Ambient,
         };
 
         // Canonical built-in Div/Diverge -> true
@@ -12169,17 +12357,13 @@ mod tests {
         assert!(is_diverge_label(&mk_lbl("std", vec!["std"], vec!["Div"])));
         assert!(is_diverge_label(&mk_lbl("core@1", vec!["Core"], vec!["Diverge"])));
 
-        // User-defined my_mod::Div, non-builtin package, nested path, type args, skolem -> false!
+        // User-defined my_mod::Div, non-builtin package, nested path, type args -> false!
         assert!(!is_diverge_label(&mk_lbl("app@1", vec!["my_mod"], vec!["Div"])));
         assert!(!is_diverge_label(&mk_lbl("e2e@1", vec!["Test"], vec!["Div"])));
         assert!(!is_diverge_label(&mk_lbl("std", vec!["my_mod"], vec!["Div"])));
         assert!(!is_diverge_label(&mk_lbl("", vec![], vec!["my_mod", "Div"])));
         assert!(!is_diverge_label(&Label {
             args: vec![Arg::Type(T(0))],
-            ..mk_lbl("std", vec![], vec!["Div"])
-        }));
-        assert!(!is_diverge_label(&Label {
-            instance: Instance::Skolem(Binder(0)),
             ..mk_lbl("std", vec![], vec!["Div"])
         }));
 
@@ -12189,7 +12373,7 @@ mod tests {
             b.decl_effect("Tick", vec![("tick", vec![], b.t_unit)]);
             let tl = label("Tick");
             let u = b.fresh_local();
-            let pt = b.expr_row(b.t_unit, vec![tl.clone()], M::Perform(tl.clone(), sym("tick"), vec![]));
+            let pt = b.expr_row(b.t_unit, vec![tl.clone()], M::Perform(tl.clone(), sym("tick"), None, vec![]));
             let body = b.let_(b.t_i64, u, pt, b.lit_i64(10));
             let st_l = b.fresh_local();
             let rx = b.fresh_local();
@@ -12234,15 +12418,15 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // FABLE RE-VERIFICATION: ALL 4 Dup/Mask ordering parity probes
+    // Contraction and mask compose in nesting order (4 parity probes)
     //   Inside `handle[L->100]{ handle[L->50]{ ... } }`:
-    //     - probe_dm1: dup<L>{ mask<L>{ perform L } }                         -> 50
-    //     - probe_dm2: dup<L>{ lifted_masked() } (mask inside callee!)        -> 50
-    //     - probe_dm3: mask<L>{ dup<L>{ perform L } }                         -> 100
-    //     - probe_dm6: mask<L>{ handle[L->1]{ dup<L>{ mask<L>{ perform L } } } } -> 1
+    //     - probe_dm1: contract<L>{ mask<L>{ perform L } }                         -> 50
+    //     - probe_dm2: contract<L>{ lifted_masked() } (mask inside callee!)        -> 50
+    //     - probe_dm3: mask<L>{ contract<L>{ perform L } }                         -> 100
+    //     - probe_dm6: mask<L>{ handle[L->1]{ contract<L>{ mask<L>{ perform L } } } } -> 1
     // -------------------------------------------------------------------------
     #[test]
-    fn fable_dup_mask_ordering_probes_dm1_dm2_dm3_dm6() {
+    fn contraction_and_mask_compose_in_nesting_order() {
         let b = MirBuilder::new();
         b.decl_effect("L", vec![("get", vec![], b.t_i64)]);
         let l_lbl = label("L");
@@ -12276,7 +12460,7 @@ mod tests {
         };
 
         let mk_perform = |row: Vec<Label>| -> E {
-            b.expr_row(b.t_i64, row, M::Perform(l_lbl.clone(), sym("get"), vec![]))
+            b.expr_row(b.t_i64, row, M::Perform(l_lbl.clone(), sym("get"), None, vec![]))
         };
 
         let t_i64_fn = b.fn_ty(vec![], b.t_i64, vec![]);
@@ -12293,7 +12477,7 @@ mod tests {
             b.def_fn("lifted_masked", t_eff_fn, vec![], m);
         }
 
-        // probe_dm1: handle[L->100]{ handle[L->50]{ dup<L>{ mask<L>{ perform L } } } } -> 50
+        // probe_dm1: handle[L->100]{ handle[L->50]{ contract<L>{ mask<L>{ perform L } } } } -> 50
         {
             let p = mk_perform(vec![l_lbl.clone()]);
             let m = b.expr_row(
@@ -12301,13 +12485,13 @@ mod tests {
                 vec![l_lbl.clone(), l_lbl.clone()],
                 M::Mask(l_lbl.clone(), 0, p),
             );
-            let d = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Dup(l_lbl.clone(), m));
+            let d = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Reindex(l_lbl.clone(), vec![0], 0, m));
             let h50 = mk_handle_const(50, d, vec![l_lbl.clone()]);
             let h100 = mk_handle_const(100, h50, vec![]);
             b.def_fn("probe_dm1", t_i64_fn, vec![], h100);
         }
 
-        // probe_dm2: handle[L->100]{ handle[L->50]{ dup<L>{ lifted_masked() } } } -> 50
+        // probe_dm2: handle[L->100]{ handle[L->50]{ contract<L>{ lifted_masked() } } } -> 50
         {
             let call_m = b.call_direct(
                 "lifted_masked",
@@ -12316,16 +12500,16 @@ mod tests {
                 vec![l_lbl.clone(), l_lbl.clone()],
                 vec![],
             );
-            let d = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Dup(l_lbl.clone(), call_m));
+            let d = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Reindex(l_lbl.clone(), vec![0], 0, call_m));
             let h50 = mk_handle_const(50, d, vec![l_lbl.clone()]);
             let h100 = mk_handle_const(100, h50, vec![]);
             b.def_fn("probe_dm2", t_i64_fn, vec![], h100);
         }
 
-        // probe_dm3: handle[L->100]{ handle[L->50]{ mask<L>{ dup<L>{ perform L } } } } -> 100
+        // probe_dm3: handle[L->100]{ handle[L->50]{ mask<L>{ contract<L>{ perform L } } } } -> 100
         {
             let p = mk_perform(vec![l_lbl.clone()]);
-            let d = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Dup(l_lbl.clone(), p));
+            let d = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Reindex(l_lbl.clone(), vec![0], 0, p));
             let m = b.expr_row(
                 b.t_i64,
                 vec![l_lbl.clone(), l_lbl.clone()],
@@ -12336,7 +12520,7 @@ mod tests {
             b.def_fn("probe_dm3", t_i64_fn, vec![], h100);
         }
 
-        // probe_dm6: handle[L->100]{ handle[L->50]{ mask<L>{ handle[L->1]{ dup<L>{ mask<L>{ perform L } } } } } } -> 1
+        // probe_dm6: handle[L->100]{ handle[L->50]{ mask<L>{ handle[L->1]{ contract<L>{ mask<L>{ perform L } } } } } } -> 1
         {
             let p = mk_perform(vec![l_lbl.clone()]);
             let m_in = b.expr_row(
@@ -12344,7 +12528,7 @@ mod tests {
                 vec![l_lbl.clone(), l_lbl.clone()],
                 M::Mask(l_lbl.clone(), 0, p),
             );
-            let d_in = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Dup(l_lbl.clone(), m_in));
+            let d_in = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Reindex(l_lbl.clone(), vec![0], 0, m_in));
             let h1 = mk_handle_const(1, d_in, vec![]);
             let m_out = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Mask(l_lbl.clone(), 0, h1));
             let h50 = mk_handle_const(50, m_out, vec![l_lbl.clone()]);
@@ -12368,7 +12552,7 @@ mod tests {
 
         let mir = b.finish();
         let (_lir, c_code, code, stdout, stderr) =
-            compile_and_run_mir("fable_dup_mask_probes", &mir, "main");
+            compile_and_run_mir("contraction_mask_probes", &mir, "main");
         assert_eq!(code, 0, "stderr:\n{stderr}");
         assert_eq!(
             stdout.trim(),
@@ -12377,7 +12561,7 @@ mod tests {
         );
         assert!(c_code.contains("kt_ev_push_mask"));
         let (allocs, _reuses, _frees, live) = parse_stats(&stderr);
-        assert_eq!(allocs, 0, "Dup/Mask/Tail handle must perform 0 heap allocations");
+        assert_eq!(allocs, 0, "Reindex/Mask/Tail handle must perform 0 heap allocations");
         assert_eq!(live, 0);
     }
 
@@ -12686,7 +12870,7 @@ int main(void) {
         let t_mk_grid = b.fn_ty(vec![], t_grid, vec![]);
         b.def_fn("make_grid", t_mk_grid, vec![], grid);
 
-        // set2(g, i, j, v) = match take_slot(ensure_unique(g), i) { (g1, row) => put_slot(g1, i, row.set(j, v)) }
+        // set2(g, i, j, v) = match take_slot(ensure_unique(g), i) { (g1, row) => set(g1, i, row.set(j, v)) }
         let (g_l, i_l, j_l, v_l, g1_l, row_l) = (
             b.fresh_local(),
             b.fresh_local(),
@@ -12703,7 +12887,7 @@ int main(void) {
             RtOp::ArraySetF64,
             vec![b.var(t_row, row_l), b.var(b.t_i64, j_l), b.var(b.t_f64, v_l)],
         );
-        let put = rt(&b, t_grid, RtOp::ArrayPutSlotVal, vec![b.var(t_grid, g1_l), b.var(b.t_i64, i_l), set_row]);
+        let put = rt(&b, t_grid, RtOp::ArraySetVal, vec![b.var(t_grid, g1_l), b.var(b.t_i64, i_l), set_row]);
         let set2_body = b.expr(
             t_grid,
             M::Match(take, vec![(Pattern::Tuple(vec![Pattern::Bind(g1_l), Pattern::Bind(row_l)]), put)]),
@@ -12786,7 +12970,7 @@ int main(void) {
         let perform = b.expr_row(
             b.t_unit,
             vec![lbl.clone()],
-            M::Perform(lbl.clone(), sym("println"), vec![b.var(t_str, s_l)]),
+            M::Perform(lbl.clone(), sym("println"), None, vec![b.var(t_str, s_l)]),
         );
         let t_say = b.fn_ty(vec![t_str], b.t_unit, vec![lbl.clone()]);
         b.def_fn("say", t_say, vec![s_l], perform);
@@ -13167,7 +13351,7 @@ print("PY_BINDGEN_OK")
         let t_take = b.ty(Ty::Tuple(vec![t_grid, t_row]));
         let (g_l, g1_l, row_l) = (b.fresh_local(), b.fresh_local(), b.fresh_local());
         let take = rt(&b, t_take, RtOp::ArrayTakeSlotVal, vec![b.var(t_grid, g_l), b.lit_i64(0)]);
-        let put = rt(&b, t_grid, RtOp::ArrayPutSlotVal, vec![b.var(t_grid, g1_l), b.lit_i64(0), b.var(t_row, row_l)]);
+        let put = rt(&b, t_grid, RtOp::ArraySetVal, vec![b.var(t_grid, g1_l), b.lit_i64(0), b.var(t_row, row_l)]);
         let body = b.expr(
             t_grid,
             M::Match(take, vec![(Pattern::Tuple(vec![Pattern::Bind(g1_l), Pattern::Bind(row_l)]), put)]),
@@ -13181,5 +13365,59 @@ print("PY_BINDGEN_OK")
             errs.iter().any(|e| e.contains("requires a unique owner")),
             "unexpected errors: {errs:?}"
         );
+    }
+
+    #[test]
+    fn pod_layout_cycle_rejected_without_overflow() {
+        let b = MirBuilder::new();
+        let t_a = b.adt_ty("CycleA");
+        let t_b = b.adt_ty("CycleB");
+        b.decl_adt("CycleA", AdtRepr::Pod, vec![("CycleA", 0, vec![t_b])]);
+        b.decl_adt("CycleB", AdtRepr::Pod, vec![("CycleB", 0, vec![t_a])]);
+        let mir = b.finish();
+        verify_mir(&mir).expect("verify_mir");
+        let errs = lower_mir_to_lir(&mir).expect_err("cyclic Pod ADT must be rejected");
+        assert!(
+            errs.iter().any(|e| e.contains("cyclic")),
+            "unexpected errors: {errs:?}"
+        );
+    }
+
+    /// A global initializer with an effect row, which the typechecker never
+    /// produces, is an internal error rather than an `invalid global N`.
+    #[test]
+    fn effectful_global_initializer_is_an_internal_error() {
+        let mk_effect = |b: &MirBuilder| -> Label {
+            let eff_sym = sym("Ask");
+            b.inner.borrow_mut().mir.effects.insert(
+                eff_sym.clone(),
+                EffectDecl {
+                    ops: vec![EffectOpDecl {
+                        name: sym("ask"),
+                        params: vec![],
+                        result: b.t_i64,
+                        multi: false,
+                        abort: false,
+                    }],
+                },
+            );
+            Label {
+                effect: eff_sym,
+                args: vec![],
+            }
+        };
+
+        let b = MirBuilder::new();
+        let lbl = mk_effect(&b);
+        let t_init = b.fn_ty(vec![], b.t_i64, vec![lbl]);
+        b.def_fn("bad_row", t_init, vec![], b.lit_i64(1));
+        b.inner.borrow_mut().mir.globals.push(crate::mir::GlobalDef {
+            init: sym("bad_row"),
+            ty: b.t_i64,
+        });
+        let mir = b.finish();
+        verify_mir(&mir).expect("verify_mir");
+        let errs = lower_mir_to_lir(&mir).expect_err("effectful row on global must fail");
+        assert!(errs.iter().any(|e| e.contains("global initializer `bad_row` has effects")), "unexpected errors: {errs:?}");
     }
 }

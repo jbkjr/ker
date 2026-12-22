@@ -196,7 +196,7 @@ impl Norm<'_> {
                 self.atom(value);
             }
             IrRhs::Continue { id } => self.loop_id(id),
-            IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => self.rhs(body),
+            IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => self.rhs(body),
         }
     }
 }

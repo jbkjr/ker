@@ -120,6 +120,34 @@ fn audit_distinguishes_grants_from_checked_device_names() {
 }
 
 #[test]
+fn a_library_package_digest_follows_its_content_in_every_tool() {
+    let t = Temp::new("pkg-digest");
+    t.package("one", "", "pub fn one() -> Int { 1 }\n");
+    t.package("two", "", "pub fn two() -> Int { 2 }\n");
+    t.write("app/ker.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n");
+    t.write("app/src/main.ker", "fn main() -> Unit { () }\n");
+    let digest = |pkg: &str| {
+        let of = |tool: &str| Json::parse(&t.ker(&[tool, "--json", pkg], 0)).unwrap().get("source_digest").unwrap().as_str().unwrap().to_string();
+        let digest = of("audit");
+        for tool in ["check", "hash", "graph", "iface"] {
+            assert_eq!(of(tool), digest, "{pkg}: `ker {tool}` and `ker audit` name the same source");
+        }
+        assert!(t.ker(&["audit", pkg], 0).contains(&format!("source digest: {digest} ")));
+        digest
+    };
+    let one = digest("one");
+    assert_ne!(one, digest("two"));
+    t.write("one/src/util.ker", "pub fn util() -> Int { 3 }\n");
+    let added = digest("one");
+    assert_ne!(added, one, "adding a module changes the digest");
+    t.write("one/src/util.ker", "pub fn util() -> Int { 4 }\n");
+    assert_ne!(digest("one"), added, "editing a module changes the digest");
+    // A binary package's entry is its `main.ker`, and the digest is that file's.
+    let main = digest_of(&fs::read(t.0.join("app/src/main.ker")).unwrap());
+    assert_eq!(Some(digest("app").as_str()), main.strip_prefix("sha256:"));
+}
+
+#[test]
 fn http_readme_compiles_the_https_example_without_running_it() {
     use ker::ide::docgen::{markdown_doctests, DocTestMode};
     let t = Temp::new("http-doc");
@@ -169,4 +197,31 @@ fn package_docs_and_iface_include_checked_foreign_metadata() {
     assert_eq!(k.get("trusted").unwrap().as_array().unwrap()[0].get("wrapper").unwrap().as_str(), Some("one"));
     let text = t.ker(&["iface", "math"], 0);
     assert!(text.contains(native) && text.contains("trusted: one"), "{text}");
+}
+
+#[test]
+fn a_package_query_reads_names_in_its_root_module_and_through_its_name() {
+    let t = Temp::new("query-scope");
+    t.package("units", "", "pub use units::dim::{Meter}\npub use units::qty::{Qty, val}\n");
+    t.write("units/src/dim.ker", "pub struct Meter {}\npub effect Tick { step() -> Unit }\npub total fn step_once() -> Unit ! {Tick} { step() }\n");
+    t.write(
+        "units/src/qty.ker",
+        "pub struct Qty[u] { v: Float }\npub fn val(q: Qty[u]) -> Float = q.v\npub effect Tick { tick() -> Unit }\npub alias Clocked = {Tick}\npub total fn tick_twice() -> Unit ! {Tick} { tick(); tick() }\n",
+    );
+    for q in ["(Qty[Meter]) -> Float", "(units::Qty[units::Meter]) -> Float", "(units::qty::Qty[units::dim::Meter]) -> Float"] {
+        assert!(t.ker(&["query", q, "units"], 0).contains("fn val(q: Qty[u]) -> Float"), "{q}");
+    }
+    // Two effects named `Tick` stay apart, and an alias's `Tick` is the one
+    // in scope where the alias is declared.
+    for (q, hit, miss) in [
+        ("! {units::qty::Tick}", "tick_twice", "step_once"),
+        ("! {units::dim::Tick}", "step_once", "tick_twice"),
+        ("! {units::qty::Clocked}", "tick_twice", "step_once"),
+        ("exact ! {units::qty::Tick}", "tick_twice", "step_once"),
+        ("subset ! {units::dim::Tick}", "step_once", "tick_twice"),
+    ] {
+        let out = t.ker(&["query", q, "units"], 0);
+        assert!(out.contains(hit) && !out.contains(miss), "{q}: {out}");
+    }
+    t.ker(&["query", "(units::Nope) -> Float", "units"], 2);
 }

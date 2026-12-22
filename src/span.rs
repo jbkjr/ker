@@ -50,21 +50,64 @@ pub struct SourceFile {
     /// Module path, e.g. `[]` for the entry file, `["std"]` for the prelude.
     pub module: Vec<String>,
     pub text: String,
-    line_starts: Vec<usize>,
+    lines: LineIndex,
     digest: String,
+}
+
+/// Where the lines of a text start.
+#[derive(Clone, Debug)]
+pub struct LineIndex {
+    starts: Vec<usize>,
+}
+
+impl LineIndex {
+    pub fn new(text: &str) -> LineIndex {
+        let mut starts = vec![0];
+        starts.extend(text.bytes().enumerate().filter(|&(_, b)| b == b'\n').map(|(i, _)| i + 1));
+        LineIndex { starts }
+    }
+
+    /// The 0-based line holding byte `offset`.
+    pub fn line(&self, offset: usize) -> usize {
+        match self.starts.binary_search(&offset) {
+            Ok(i) => i,
+            Err(i) => i - 1,
+        }
+    }
+
+    /// The byte offset where 0-based line `line` starts.
+    pub fn start(&self, line: usize) -> Option<usize> {
+        self.starts.get(line).copied()
+    }
+
+    /// How many lines the text has (at least one).
+    pub fn count(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// The editor position of byte `offset` of `text` (the text indexed):
+    /// a 0-based line and a column in UTF-16 code units, as LSP counts
+    /// them, with a line's closing `\r` not counted.
+    pub fn utf16_position(&self, text: &str, offset: usize) -> (usize, usize) {
+        let mut offset = offset.min(text.len());
+        while !text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        let line = self.line(offset);
+        let mut before = &text[self.starts[line]..offset];
+        if matches!(text.as_bytes().get(offset), None | Some(b'\n')) {
+            before = before.strip_suffix('\r').unwrap_or(before);
+        }
+        (line, before.encode_utf16().count())
+    }
 }
 
 impl SourceFile {
     pub fn new(id: SourceId, name: impl Into<String>, module: Vec<String>, text: impl Into<String>) -> SourceFile {
         let text = text.into();
-        let mut line_starts = vec![0];
-        for (i, b) in text.bytes().enumerate() {
-            if b == b'\n' {
-                line_starts.push(i + 1);
-            }
-        }
+        let lines = LineIndex::new(&text);
         let digest = sha256_hex(text.as_bytes());
-        SourceFile { id, name: name.into(), module, text, line_starts, digest }
+        SourceFile { id, name: name.into(), module, text, lines, digest }
     }
 
     /// Lowercase hex SHA-256 of the exact file bytes.
@@ -74,28 +117,25 @@ impl SourceFile {
 
     pub fn line_col(&self, offset: usize) -> LineCol {
         let offset = offset.min(self.text.len());
-        let line_idx = match self.line_starts.binary_search(&offset) {
-            Ok(i) => i,
-            Err(i) => i - 1,
-        };
-        let start = self.line_starts[line_idx];
+        let line_idx = self.lines.line(offset);
+        let start = self.lines.starts[line_idx];
         let col = self.text.get(start..offset).map(|s| s.chars().count()).unwrap_or(offset - start) + 1;
         LineCol { line: line_idx + 1, col }
     }
 
     /// Text of 1-based line `line` without the trailing newline.
     pub fn line_text(&self, line: usize) -> &str {
-        if line == 0 || line > self.line_starts.len() {
+        if line == 0 || line > self.lines.count() {
             return "";
         }
-        let start = self.line_starts[line - 1];
-        let end = self.line_starts.get(line).map(|e| e - 1).unwrap_or(self.text.len());
+        let start = self.lines.starts[line - 1];
+        let end = self.lines.start(line).map(|e| e - 1).unwrap_or(self.text.len());
         let s = &self.text[start..end.max(start)];
         s.strip_suffix('\r').unwrap_or(s)
     }
 
     pub fn line_count(&self) -> usize {
-        self.line_starts.len()
+        self.lines.count()
     }
 
     pub fn slice(&self, span: Span) -> &str {
@@ -104,8 +144,7 @@ impl SourceFile {
 
     /// Byte offset of the start of the line containing `offset`.
     pub fn line_start_of(&self, offset: usize) -> usize {
-        let lc = self.line_col(offset);
-        self.line_starts[lc.line - 1]
+        self.lines.starts[self.lines.line(offset.min(self.text.len()))]
     }
 }
 

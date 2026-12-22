@@ -44,7 +44,7 @@ pub fn with_stdin(spec: ProcessSpec, text: String) -> ProcessSpec { ProcessSpec 
 
 /// Programs that run their arguments as code.
 pub fn shells() -> Array[String] {
-  ["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "cmd", "cmd.exe", "powershell", "pwsh", "env"]
+  ["sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "csh", "tcsh", "cmd", "powershell", "pwsh", "env"]
 }
 
 fn ascii_lower(s: String) -> String {
@@ -63,7 +63,9 @@ fn ascii_lower(s: String) -> String {
 
 fn base_name(p: String) -> String {
   let parts = str::split(p, "/")
-  ascii_lower(parts[len(parts) - 1])
+  let sub = str::split(parts[len(parts) - 1], "\\")
+  let name = ascii_lower(sub[len(sub) - 1])
+  if str::ends_with(name, ".exe") { str::slice(name, 0, str::char_len(name) - 4) } else { name }
 }
 
 fn contains_str(xs: Array[String], x: String) -> Bool {

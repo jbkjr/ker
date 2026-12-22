@@ -207,10 +207,12 @@ pub trait Concat[a] {
 
 // ---------------------------------------------------------------------------
 // Collections (v0.2a): a `for` loop walks an `Iterable`, `e[i]` reads
-// through `Index` and `e[i] = v` writes through `IndexSet`. Arrays, `List`,
-// maps and the `std::dict` types have built-in instances.
+// through `Index` and `e[i] = v` writes through `IndexSet`. Arrays and the
+// `std::dict` types have built-in `Index` instances; the `Iterable`
+// instances are the impls below.
 
-/// A position in a built-in collection (its `Iterable` cursor).
+/// A position in an `Array` or a `List` (the `Iterable` cursor of the
+/// built-in collections).
 pub opaque type Cursor[c] = Cursor(c, Int)
 
 /// One step of iteration: the next item and the rest, or `None`.
@@ -224,6 +226,73 @@ pub trait Iterable[c] {
   type Item
   type Iter
   total fn iter(self: c) -> Iter
+}
+
+impl Iterable[Array[a]] {
+  type Item = a
+  type Iter = Cursor[Array[a]]
+
+  fn iter(self) {
+    Cursor(self, 0)
+  }
+}
+
+impl Iterator[Cursor[Array[a]]] {
+  type Item = a
+
+  fn next(self) {
+    let Cursor(xs, i) = self
+    if i < len(xs) { Some((xs[i], Cursor(xs, i + 1))) } else { None }
+  }
+}
+
+impl Iterable[List[a]] {
+  type Item = a
+  type Iter = Cursor[List[a]]
+
+  fn iter(self) {
+    Cursor(self, 0)
+  }
+}
+
+impl Iterator[Cursor[List[a]]] {
+  type Item = a
+
+  fn next(self) {
+    let Cursor(xs, i) = self
+    match xs {
+      Cons(x, rest) => Some((x, Cursor(rest, i + 1))),
+      Nil => None,
+    }
+  }
+}
+
+/// A map walks a snapshot of its entries, a set one of its elements.
+impl Iterable[Dict[k, v]] {
+  type Item = (k, v)
+  type Iter = Cursor[Array[(k, v)]]
+
+  fn iter(self) {
+    Cursor(dict__entries(self), 0)
+  }
+}
+
+impl Iterable[SortedDict[k, v]] {
+  type Item = (k, v)
+  type Iter = Cursor[Array[(k, v)]]
+
+  fn iter(self) {
+    Cursor(sorted_dict__entries(self), 0)
+  }
+}
+
+impl Iterable[Set[k]] {
+  type Item = k
+  type Iter = Cursor[Array[k]]
+
+  fn iter(self) {
+    Cursor(set__to_array(self), 0)
+  }
 }
 
 /// `c[k]` (a missing key or an out-of-range index traps).
@@ -452,8 +521,24 @@ pub total fn seeded(seed: Int, action: () -> a ! {Rand | e}) -> a ! e {
       resume(to_float(bit_shr(splitmix_mix(s), 11)) * 1.1102230246251565e-16)
     }
     rand_int(lo, hi) => {
+      if lo > hi {
+        prim::bounds_trap("rand_int: the range is empty (lo > hi).")
+      }
       s = wrapping_add(s, -7046029254386353131)
-      resume(lo + int::rem(bit_shr(splitmix_mix(s), 1), hi - lo + 1))
+      let raw = splitmix_mix(s)
+      let span = wrapping_sub(hi, lo)
+      let v = if span == -1 {
+        raw
+      } else if span == 9223372036854775807 {
+        wrapping_add(lo, bit_shr(raw, 1))
+      } else if span >= 0 {
+        wrapping_add(lo, int::rem(bit_shr(raw, 1), span + 1))
+      } else {
+        let width = wrapping_add(span, 1)
+        let off = if raw < 0 and raw >= width { wrapping_sub(raw, width) } else { raw }
+        wrapping_add(lo, off)
+      }
+      resume(v)
     }
   }
 }
@@ -594,6 +679,12 @@ total fn float__is_finite(x: Float) -> Bool {
   x < float_inf() and x > 0.0 - float_inf()
 }
 
+/// `x` truncated toward zero, or `None` when `x` is `NaN`, infinite or
+/// outside the `Int` range `[-2^63, 2^63)`: the total form of `to_int`.
+total fn float__checked_to_int(x: Float) -> Option[Int] {
+  if x >= -9223372036854775808.0 and x < 9223372036854775808.0 { Some(to_int(x)) } else { None }
+}
+
 /// IEEE-754 `==`: false whenever either side is `NaN`; `-0.0 == 0.0`.
 total fn float__ieee_eq(a: Float, b: Float) -> Bool {
   not float__is_nan(a) and not float__is_nan(b) and a == b
@@ -646,7 +737,7 @@ pub effect Throw[e] { throw(err: e) -> Never }
 
 /// The standard error type: a message (`error::new("...")`,
 /// `e.message()`). Opaque, so it can grow fields without breaking callers.
-pub opaque type Error = Error(String) derive(Eq, Ord, Show, Display)
+pub opaque type Error = Error(String) derive(Eq, Ord, Show, Display, Arbitrary)
 
 /// An error carrying `msg`.
 total fn error__new(msg: String) -> Error {
@@ -672,7 +763,7 @@ pub type IoErrorKind =
 /// (`e.kind()`, `e.path()`, `e.message()`). Opaque.
 pub opaque type IoError =
   | IoError(IoErrorKind, String, String)
-  derive(Eq, Ord, Show, Display)
+  derive(Eq, Ord, Show, Display, Arbitrary)
 
 /// An I/O error of `kind` on `path`.
 total fn io_error__new(kind: IoErrorKind, path: String, msg: String) -> IoError {
@@ -700,7 +791,7 @@ total fn io_error__message(e: IoError) -> String {
 /// Conversion into `Error`: a function declaring `Throw[Error]` accepts
 /// `Throw[t]` in its body whenever `ToError[t]` holds.
 pub trait ToError[e] {
-  fn to_error(self: e) -> Error
+  total fn to_error(self: e) -> Error
 }
 
 impl ToError[Error] {
@@ -870,17 +961,18 @@ pub total fn last(xs: Array[a]) -> a
 // order: `d1 == d2` exactly when `d1.entries() == d2.entries()`, and
 // `Ord[Dict]` is lexicographic on the entries. `dict::same_bindings(a, b)`
 // ignores the order. `SortedDict` and `Set` keep keys sorted by `cmp`, so
-// equal contents are equal values.
+// equal contents are equal values. `ker test` builds a generated one with
+// its `from_array` (so `derive(Arbitrary)` here never forges the order).
 
-pub opaque type Dict[k, v] = DictRepr(Array[(k, v)]) derive(Eq, Ord, Show, Display)
+pub opaque type Dict[k, v] = DictRepr(Array[(k, v)]) derive(Eq, Ord, Show, Display, Arbitrary)
 
 /// A set: one canonical sorted representation (`==` ignores how it was
 /// built; iteration and `to_array` are ascending).
-pub opaque type Set[k] = SetRepr(Array[k]) derive(Eq, Ord, Show, Display)
+pub opaque type Set[k] = SetRepr(Array[k]) derive(Eq, Ord, Show, Display, Arbitrary)
 
 pub opaque type SortedDict[k, v] =
   | SortedDictRepr(Array[(k, v)])
-  derive(Eq, Ord, Show, Display)
+  derive(Eq, Ord, Show, Display, Arbitrary)
 
 fn dict_index_from(es: Array[(k, v)], key: k, i: Int) -> Int where Ord[k]
   decreases len(es) - i
@@ -1474,18 +1566,33 @@ total fn range__to_array(r: Range) -> Array[Int] {
 
 total fn range__to_list(r: Range) -> List[Int] {
   let Range(cur, end) = r
-  range_list_from(end - 1, cur, Nil)
+  if cur >= end {
+    Nil
+  } else if cur >= 0 or end <= 0 {
+    range_list_from(end - 1, cur, Nil)
+  } else {
+    range_list_from(-1, cur, range_list_from(end - 1, 0, Nil))
+  }
 }
 
 fn range_list_from(i: Int, lo: Int, acc: List[Int]) -> List[Int]
-  decreases i - lo + 1
+  decreases i - lo
 {
-  if i < lo { acc } else { range_list_from(i - 1, lo, Cons(i, acc)) }
+  let next = Cons(i, acc)
+  if i <= lo { next } else { range_list_from(i - 1, lo, next) }
 }
 
 total fn range__fold(r: Range, init: b, f: (b, Int) -> b ! e) -> b ! e {
   let Range(cur, end) = r
-  range_fold_from(cur, end, init, f)
+  if cur >= end {
+    init
+  } else if cur >= 0 or end <= -1 {
+    range_fold_from(cur, end, init, f)
+  } else {
+    let acc1 = if cur < -1 { range_fold_from(cur, -1, init, f) } else { init }
+    let acc2 = f(acc1, -1)
+    if end > 0 { range_fold_from(0, end, acc2, f) } else { acc2 }
+  }
 }
 
 fn range_fold_from(i: Int, end: Int, acc: b, f: (b, Int) -> b ! e) -> b ! e
@@ -1506,7 +1613,19 @@ total fn range__filter(r: Range, keep: (Int) -> Bool ! e) -> Array[Int] ! e {
 
 total fn range__any(r: Range, p: (Int) -> Bool ! e) -> Bool ! e {
   let Range(cur, end) = r
-  range_any_from(cur, end, p)
+  if cur >= end {
+    false
+  } else if cur >= 0 or end <= -1 {
+    range_any_from(cur, end, p)
+  } else if cur < -1 and range_any_from(cur, -1, p) {
+    true
+  } else if p(-1) {
+    true
+  } else if end > 0 {
+    range_any_from(0, end, p)
+  } else {
+    false
+  }
 }
 
 fn range_any_from(i: Int, end: Int, p: (Int) -> Bool ! e) -> Bool ! e
@@ -1523,7 +1642,19 @@ fn range_any_from(i: Int, end: Int, p: (Int) -> Bool ! e) -> Bool ! e
 
 total fn range__all(r: Range, p: (Int) -> Bool ! e) -> Bool ! e {
   let Range(cur, end) = r
-  range_all_from(cur, end, p)
+  if cur >= end {
+    true
+  } else if cur >= 0 or end <= -1 {
+    range_all_from(cur, end, p)
+  } else if cur < -1 and not range_all_from(cur, -1, p) {
+    false
+  } else if not p(-1) {
+    false
+  } else if end > 0 {
+    range_all_from(0, end, p)
+  } else {
+    true
+  }
 }
 
 fn range_all_from(i: Int, end: Int, p: (Int) -> Bool ! e) -> Bool ! e
@@ -1546,9 +1677,11 @@ fn range_all_from(i: Int, end: Int, p: (Int) -> Bool ! e) -> Bool ! e
 /// work-stealing pool; results in input order whatever the schedule) and in
 /// order by the evaluator. `f` is pure, so both give the same array; a trap
 /// in `f` ends the program on both (contain it with `isolate::run`). The
-/// elements, the results and everything `f` captures cross to pool threads,
-/// so they must be `Send` (no continuation, no thread-affine capability).
-pub fn par_map(xs: Array[a], f: (a) -> b) -> Array[b] where Send[a], Send[b] {
+/// elements, the results and `f` with everything it captures cross to pool
+/// threads, so they must be `Send` (no continuation, no thread-affine
+/// capability), and `f` performs no effect (`Pure[e]`); the call finishes
+/// only if `f` does.
+pub total fn par_map(xs: Array[a], f: (a) -> b ! e) -> Array[b] ! e where Pure[e], Send[a], Send[b], Send[(a) -> b ! e] {
   map(xs, f)
 }
 
@@ -1569,8 +1702,9 @@ pub fn panic(msg: String) -> Unit {
 /// (division by zero, an out-of-bounds index, `panic`, stack overflow, ...)
 /// is contained and returned as `Err(TrapInfo)`; the caller carries on.
 /// What `f` captures and its result cross the isolate boundary, so they
-/// must be `Send`.
-total fn isolate__run(f: () -> a) -> Result[a, TrapInfo] where Send[a] {
+/// must be `Send`, and `f` performs no effect (`Pure[e]`). A loop is not a
+/// trap: the call finishes only if `f` does, so it carries `f`'s `Diverge`.
+total fn isolate__run(f: () -> a ! e) -> Result[a, TrapInfo] ! e where Pure[e], Send[a], Send[() -> a ! e] {
   match prim::isolate_run(f) {
     Ok(v) => Ok(v),
     Err(p) => {
@@ -1602,7 +1736,7 @@ pub effect Sync {}
 pub effect Foreign {}
 
 /// A new cell holding `v`.
-total fn shared__new(v: a) -> Shared[a] ! Sync {
+total fn shared__new(v: a) -> Shared[a] ! Sync where Send[a] {
   SharedCell(prim::shared_new(v))
 }
 
@@ -1614,7 +1748,7 @@ total fn shared__read(s: Shared[a]) -> a ! Sync {
 
 /// Install `v` and return the previous value, atomically: of any number of
 /// concurrent swaps, each returns a different value.
-total fn shared__swap(s: Shared[a], v: a) -> a ! Sync {
+total fn shared__swap(s: Shared[a], v: a) -> a ! Sync where Send[a] {
   let SharedCell(h) = s
   prim::shared_swap(h, v)
 }
@@ -1643,13 +1777,13 @@ type TaskSlot[a] = Waiting(() -> a, Option[() -> a]) | Finished(Outcome[a])
 
 /// Start `work` in the enclosing group; it runs no later than the group's end.
 /// `work` and its result must be `Send` (it may not capture a continuation).
-total fn task__spawn(work: () -> a) -> Task ! Async[a] where Send[a] {
+total fn task__spawn(work: () -> a) -> Task ! Async[a] where Send[a], Send[() -> a] {
   async_spawn(work, None)
 }
 
 /// Like `task::spawn`; if the task is cancelled before it runs, `fin` runs
 /// instead and its value is reported as `Cancelled(Some(v))`.
-total fn task__spawn_finally(work: () -> a, fin: () -> a) -> Task ! Async[a] where Send[a] {
+total fn task__spawn_finally(work: () -> a, fin: () -> a) -> Task ! Async[a] where Send[a], Send[() -> a] {
   async_spawn(work, Some(fin))
 }
 
@@ -1693,7 +1827,7 @@ total fn task__now() -> Int ! Async[a] {
 /// uncaught `Throw`, say), the tasks still waiting never run, but the
 /// `finally` of each one spawned with `task::spawn_finally` still runs,
 /// newest first; `OneShot[e]` keeps a `multi` effect from running them twice.
-pub fn task__group(body: () -> r ! {Async[a] | e}) -> (r, Array[Outcome[a]]) ! e where OneShot[e] {
+pub fn task__group(body: () -> r ! {Async[a] | e}) -> (r, Array[Outcome[a]]) ! e where OneShot[e], Send[a] {
   let scope = prim::task_scope()
   handle {
     let x = body()

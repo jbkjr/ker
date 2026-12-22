@@ -586,6 +586,16 @@ fn quot_fn(a: Int, b: Int) -> Int {
 fn fdiv_fn(a: Int, b: Int) -> Int {
   floor_div(a, b)
 }
+
+trait Base[a] { fn value(x: a, v: Int) -> Int }
+trait Sub[a]: Base[a] { fn ok(x: a) -> Bool }
+struct W[a] { x: a }
+impl Base[W[a]] { fn value(x, v) { v + 1 } }
+impl Sub[W[a]] where Send[a] { fn ok(x) { true } }
+fn work(y: a, v: Int) -> Int where Sub[a] { value(y, v) }
+fn through_supertrait(v: Int) -> Int { work(W { x: 1 }, v) }
+fn inferred_via(x, v) { work(W { x: x }, v) }
+fn calls_inferred_via(v: Int) -> Int { inferred_via(1, v) }
 ";
     let c = check(src);
     assert!(c.ok(), "64-bit overflow must NOT trigger E_TOTAL_OBLIGATION:\n{}", c.render());
@@ -606,7 +616,8 @@ fn fdiv_fn(a: Int, b: Int) -> Int {
     }
 
     // Overflowing functions (direct & transitive): may_overflow=true.
-    for name in ["sum_squares", "abs_val", "calls_abs", "trunc_int", "quot_fn", "fdiv_fn"] {
+    // A conditional impl's supertrait runs through its subtrait's bound.
+    for name in ["sum_squares", "abs_val", "calls_abs", "trunc_int", "quot_fn", "fdiv_fn", "through_supertrait", "inferred_via", "calls_inferred_via"] {
         assert!(jbool(def(name), "may_overflow"), "{} may_overflow should be true", name);
     }
 
@@ -769,21 +780,11 @@ fn h1_condition_side_effects_do_not_leave_stale_facts() {
 }
 
 #[test]
-fn h1_assert_with_side_effect_does_not_prove_later_index() {
-    // In a plain `fn` the assert stays a runtime check; the index after it
-    // must not be marked as proved (it would be erased).
+fn an_assert_that_assigns_a_var_is_rejected() {
+    // It would change what the assert just proved about a later index.
     let src = "fn f(xs0: Array[Int], i: Int) -> Int { var xs = xs0; assert 0 <= i and i < len(xs) and { xs = []; true }; xs[i] }\nfn main() -> Int = f([1], 0)\n";
     let c = check(src);
-    assert!(c.ok(), "{}", c.render());
-    // The index is still checked at run time (with or without
-    // `--contracts=verify-proved`): it traps instead of reading garbage.
-    let dir = TempDir::new("h1-assert");
-    dir.write("main.ker", src);
-    for args in [&["run", "main.ker"][..], &["run", "--contracts=verify-proved", "main.ker"][..]] {
-        let o = ker_in(&dir.0, args);
-        assert_eq!(code(&o), 3, "stdout:\n{}\nstderr:\n{}", stdout(&o), stderr(&o));
-        assert!(!stderr(&o).contains("E_PROVER_SOUNDNESS_BUG"), "{}", stderr(&o));
-    }
+    assert!(c.errors().any(|d| d.code == "E_IMPURE_CONTRACT"), "{}", c.render());
 }
 
 #[test]

@@ -236,12 +236,12 @@ fn an_instantiated_eq_impl_never_covers_another_instantiation() {
     let p = t.file("ok.ker", &format!("{IB}fn main() ! Console {{\n  println(show(Box {{ x: 1 }} == Box {{ x: 3 }}))\n  println(show(Box {{ x: \"a\" }} == Box {{ x: \"b\" }}))\n}}\n"));
     let r = ker(&t, "", &["run", p.to_str().unwrap()]);
     assert_eq!((r.code, r.out.as_str()), (0, "true\nfalse\n"), "{}", r.all());
-    // Inside a container the runtime cannot tell the instantiations apart:
-    // refused rather than answered with the wrong impl.
+    // Inside a container too, each instantiation finds its own impl.
     let p = t.file("arr.ker", &format!("{IB}fn main() ! Console {{\n  println(show([Box {{ x: 1 }}] == [Box {{ x: 3 }}]))\n  println(show([Box {{ x: \"a\" }}] == [Box {{ x: \"b\" }}]))\n}}\n"));
-    let r = ker(&t, "", &["run", p.to_str().unwrap()]);
-    assert_ne!(r.code, 0);
-    assert!(r.all().contains("UNSUPPORTED RUNTIME"), "{}", r.all());
+    for b in ["--eval", "--native"] {
+        let r = ker(&t, "", &["run", b, p.to_str().unwrap()]);
+        assert_eq!((r.code, r.out.as_str()), (0, "true\nfalse\n"), "{b}: {}", r.all());
+    }
     // Laws: a `Box[String]` state is compared field by field.
     let r = test_file(
         &t,
@@ -262,6 +262,70 @@ fn an_instantiated_eq_impl_decides_handler_state_on_its_own() {
     );
     assert_eq!(r.code, 0, "{}", r.all());
     passes(&r, "law State::put_put for h");
+}
+
+#[test]
+fn equality_calls_eq_and_never_an_ord_impl() {
+    // `Row` orders by `k` alone and derives `Eq`: `==` compares every field,
+    // at the top and inside an array, tuple and dict, directly and through
+    // a bound, whether or not other code orders `Row`.
+    let t = Temp::new("eqord");
+    let row = "struct Row { k: Int, note: Int }\nimpl Ord[Row] { total fn cmp(a: Row, b: Row) -> Ordering { cmp(a.k, b.k) } }\nfn gen(a: t, b: t) -> Bool where Eq[t] { a == b }\nfn main() ! Console {\n  let a = Row { k: 1, note: 1 }\n  let b = Row { k: 1, note: 2 }\n";
+    let eqs = "  println(\"{a == b} {[a] == [b]} {gen(a, b)} {gen((a, 0), (b, 0))} {[a: 0] == [b: 0]} {a != b}\")\n}\n";
+    let plain = t.file("plain.ker", &format!("{row}{eqs}"));
+    let ordered = t.file("ordered.ker", &format!("{row}  println(show(([a] < [b], cmp(a, b))))\n{eqs}"));
+    let row_eqs = "false false false false false true\n";
+    for b in ["--eval", "--native"] {
+        let r = ker(&t, "", &["run", b, plain.to_str().unwrap()]);
+        assert_eq!((r.code, r.out.as_str()), (0, row_eqs), "{b}: {}", r.all());
+        let r = ker(&t, "", &["run", b, ordered.to_str().unwrap()]);
+        assert_eq!((r.code, r.out.as_str()), (0, format!("(false, Equal)\n{row_eqs}").as_str()), "{b} beside an order: {}", r.all());
+    }
+    // So an `@exact` function that only compares `X`s for equality never
+    // runs the fast reduction in `X`'s order, and one that shows a `Wrap`
+    // never runs `X`'s `Show`, which `Wrap`'s own `Show` doesn't call.
+    let fast = "total fn fast() -> Float { let v: Tensor[Float, Fin[2]] = tensor::from_array([1.0, 2.0]); tensor::reduce_sum(v) }\n";
+    let exact = t.file(
+        "exact.ker",
+        &format!(
+            "{fast}struct X {{ x: Int }}\nstruct Wrap {{ v: X }}\nimpl Ord[X] {{ total fn cmp(a: X, b: X) -> Ordering {{ let _ = fast(); cmp(a.x, b.x) }} }}\nimpl Show[X] {{ total fn show(a: X) -> String {{ let _ = fast(); \"x\" }} }}\nimpl Show[Wrap] {{ total fn show(w: Wrap) -> String = \"hidden\" }}\n@exact\nfn same(a: X, b: X) -> Bool {{ [a] == [b] }}\n@exact\nfn hidden(a: X) -> String {{ show([Wrap {{ v: a }}]) }}\nfn main() ! Console {{\n  println(show(same(X {{ x: 1 }}, X {{ x: 1 }})))\n  println(hidden(X {{ x: 1 }}))\n  println(show(([X {{ x: 2 }}] < [X {{ x: 3 }}], [X {{ x: 2 }}])))\n}}\n"
+        ),
+    );
+    for b in ["--eval", "--native"] {
+        let r = ker(&t, "", &["run", b, exact.to_str().unwrap()]);
+        assert_eq!((r.code, r.out.as_str()), (0, "true\n[hidden]\n(true, [x])\n"), "{b}: {}", r.all());
+    }
+}
+
+#[test]
+fn float_leaves_answer_the_same_beside_an_unrelated_core_impl() {
+    // NaN and signed zero under every comparison, bare and inside an array,
+    // tuple, record and data type. A hand-written impl elsewhere in the
+    // program (so structural sites run its walker) must not change a thing.
+    let t = Temp::new("floatleaves");
+    let body = r#"struct W { f: Float }
+fn row(x: t, y: t) -> String where Eq[t], Ord[t] = show((x == y, x != y, x < y, x <= y, x > y, x >= y, cmp(x, y)))
+fn rows(a: Float, b: Float) ! Console {
+  println(row(a, b) ++ " " ++ row([a], [b]) ++ " " ++ row((a, 1), (b, 1)) ++ " " ++ row({ x: a }, { x: b }) ++ " " ++ row(W { f: a }, W { f: b }))
+}
+fn main() ! Console {
+  let nan = 0.0 / 0.0
+  rows(nan, nan)
+  rows(nan, 1.0)
+  rows(1.0, nan)
+  rows(0.0, -0.0)
+  rows(-0.0, 0.0)
+"#;
+    let (eq, gt, lt) = ("(true, false, false, true, false, true, Equal)", "(false, true, false, false, true, true, Greater)", "(false, true, true, true, false, false, Less)");
+    let table: String = [eq, gt, lt, eq, eq].iter().map(|r| format!("{}\n", [*r; 5].join(" "))).collect();
+    let plain = t.file("plain.ker", &format!("{body}}}\n"));
+    let other = t.file("other.ker", &format!("struct Other {{ n: Int }}\nimpl Eq[Other] {{ total fn eq(a: Other, b: Other) -> Bool = true }}\n{body}  println(show([Other {{ n: 1 }}] == [Other {{ n: 2 }}]))\n}}\n"));
+    for b in ["--eval", "--native"] {
+        let r = ker(&t, "", &["run", b, plain.to_str().unwrap()]);
+        assert_eq!((r.code, r.out.as_str()), (0, table.as_str()), "{b}: {}", r.all());
+        let r = ker(&t, "", &["run", b, other.to_str().unwrap()]);
+        assert_eq!((r.code, r.out.as_str()), (0, format!("{table}true\n").as_str()), "{b} beside an impl: {}", r.all());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -318,7 +382,7 @@ fn cross_module_laws_qualify_function_type_effect_rows() {
     // The client declares its own, unrelated `Ask`.
     let r = test_file(&t, "main.ker", "use aa\neffect Ask { other() -> Int }\nimpl aa::Rule[Int] { fn pick(x: Int) -> Int = x }\n");
     assert_eq!(r.code, 0, "{}", r.all());
-    passes(&r, "law Rule[Int]::annot");
+    passes(&r, "law aa::Rule[Int]::annot");
 }
 
 // ---------------------------------------------------------------------------

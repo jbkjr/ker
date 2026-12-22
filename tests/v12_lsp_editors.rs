@@ -283,6 +283,44 @@ fn semantic_tokens_are_utf16_exact_and_classified() {
 }
 
 #[test]
+fn semantic_tokens_unterminated_interp_backslash_eof_does_not_panic() {
+    // A 4-byte `"{"\` must not produce an out-of-bounds token span (end = 5)
+    // or panic inside `semantic_tokens`.
+    for text in ["\"{\"\\", "\"{\"\\é", "\"{\"\\\n", "\"{\"a\\"] {
+        let lexed = ker::lexer::lex(text, ker::span::SourceId(0));
+        for t in &lexed.tokens {
+            assert!(t.span.end <= text.len(), "span {:?} exceeds len {} for {:?}", t.span, text.len(), text);
+            assert!(text.is_char_boundary(t.span.start) && text.is_char_boundary(t.span.end));
+        }
+        let uri = "file:///v12/interp_backslash.ker";
+        let mut srv = server(None);
+        srv.handle(open(uri, 1, text));
+        let reply = request(&mut srv, 5, "textDocument/semanticTokens/full", Json::obj().with("textDocument", td(uri)));
+        assert!(reply.get("data").is_some(), "{reply:?}");
+    }
+}
+
+#[test]
+fn semantic_tokens_single_long_line_is_linear() {
+    // A 200 KB single line of tokens must tokenize in linear time, not
+    // O(T * L) from rescanning UTF-16 columns from line start per token.
+    let mut text = String::from("fn f() { ");
+    for _ in 0..50_000 {
+        text.push_str("1+");
+    }
+    text.push_str("1 }\n");
+    let uri = "file:///v12/long_line.ker";
+    let mut srv = server(None);
+    srv.handle(open(uri, 1, &text));
+    let start = std::time::Instant::now();
+    let reply = request(&mut srv, 5, "textDocument/semanticTokens/full", Json::obj().with("textDocument", td(uri)));
+    let elapsed = start.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(2), "semanticTokens/full took {elapsed:?}");
+    let data = arr(reply.get("data").unwrap());
+    assert!(data.len() >= 100_000 * 5, "expected >=100k tokens, got {} ints", data.len());
+}
+
+#[test]
 fn inlay_hints_signature_help_references_hover_completion() {
     let t = Temp::new("queries");
     let util = "/// Increments.\npub fn inc(x: Int) -> Int { x + 1 }\n";
@@ -504,6 +542,241 @@ fn repair_edits_are_code_actions_labelled_by_applicability() {
     let acts = actions(&mut srv, 8, uri, text);
     let fills: Vec<(&str, Option<bool>)> = acts.iter().filter(|a| s(a, "title").starts_with("Fill ?answer")).map(|a| (s(a, "title"), a.get("isPreferred").and_then(Json::as_bool))).collect();
     assert_eq!(fills, [("Fill ?answer with `h` : H", Some(true))], "{acts:?}");
+}
+
+#[test]
+fn signature_spans_for_repairs_and_inlay_hints() {
+    let mut srv = server(None);
+    // Parenthesized function return type: row repair goes after `)`, not inside `(...)`.
+    let cases = [
+        (
+            "file:///v12/row_paren_fn.ker",
+            "fn f() -> (() -> Int) {\n  println(\"hi\")\n  fn() { 1 }\n}\n",
+            "allow Stdout in the signature",
+            "fn f() -> (() -> Int) ! {Stdout} {\n  println(\"hi\")\n  fn() { 1 }\n}\n",
+        ),
+        (
+            "file:///v12/row_paren_int.ker",
+            "fn f() -> (Int) {\n  println(\"hi\")\n  1\n}\n",
+            "allow Stdout in the signature",
+            "fn f() -> (Int) ! {Stdout} {\n  println(\"hi\")\n  1\n}\n",
+        ),
+        (
+            "file:///v12/row_unparen_fn.ker",
+            "fn f() -> () -> Int {\n  println(\"hi\")\n  fn() { 1 }\n}\n",
+            "allow Stdout in the signature",
+            "fn f() -> (() -> Int) ! {Stdout} {\n  println(\"hi\")\n  fn() { 1 }\n}\n",
+        ),
+        (
+            "file:///v12/bound_paren.ker",
+            "fn f(x: a) -> (() -> String) {\n  let s = show(x)\n  fn() { s }\n}\n",
+            "add the bound `Show[a]`",
+            "fn f(x: a) -> (() -> String) where Show[a] {\n  let s = show(x)\n  fn() { s }\n}\n",
+        ),
+    ];
+    for (idx, (uri, text, title_prefix, want)) in cases.iter().enumerate() {
+        srv.handle(open(uri, 1, text));
+        let acts = actions(&mut srv, (idx as i64) + 10, uri, text);
+        let fix = acts.iter().find(|a| s(a, "title").starts_with(title_prefix)).unwrap_or_else(|| panic!("{uri}: {acts:?}"));
+        let fixed = apply(text, fix, uri, 1);
+        assert_eq!(fixed, *want, "{uri}");
+        let msgs = srv.handle(change(uri, 2, &fixed));
+        assert_eq!(published(&msgs, uri), Some(vec![]), "{uri} after repair: {msgs:?}");
+    }
+
+    // Inlay hints: parenthesized return type and `)` inside a comment in params.
+    let uri_paren = "file:///v12/hint_paren.ker";
+    let text_paren = "fn f(n: Int) -> (Int) { f(n) }\n";
+    srv.handle(open(uri_paren, 1, text_paren));
+    let hints = request(
+        &mut srv,
+        30,
+        "textDocument/inlayHint",
+        Json::obj().with("textDocument", td(uri_paren)).with("range", Json::obj().with("start", Json::obj().with("line", 0i64).with("character", 0i64)).with("end", Json::obj().with("line", 1i64).with("character", 0i64))),
+    );
+    let pos = arr(&hints).first().and_then(|h| h.get("position")).unwrap_or_else(|| panic!("{hints:?}"));
+    assert_eq!(pos.get("line").and_then(Json::as_i64), Some(0));
+    assert_eq!(pos.get("character").and_then(Json::as_i64), Some(21), "{hints:?}");
+
+    let uri_cmt = "file:///v12/hint_cmt.ker";
+    let text_cmt = "fn f(\n  x: Int // comment )\n) { f(x) }\n";
+    srv.handle(open(uri_cmt, 1, text_cmt));
+    let hints = request(
+        &mut srv,
+        31,
+        "textDocument/inlayHint",
+        Json::obj().with("textDocument", td(uri_cmt)).with("range", Json::obj().with("start", Json::obj().with("line", 0i64).with("character", 0i64)).with("end", Json::obj().with("line", 3i64).with("character", 0i64))),
+    );
+    let pos = arr(&hints).first().and_then(|h| h.get("position")).unwrap_or_else(|| panic!("{hints:?}"));
+    assert_eq!(pos.get("line").and_then(Json::as_i64), Some(2), "{hints:?}");
+    assert_eq!(pos.get("character").and_then(Json::as_i64), Some(1), "{hints:?}");
+}
+
+#[test]
+fn handle_missing_op_repair_inserts_comma_when_needed() {
+    let mut srv = server(None);
+    let cases = [
+        (
+            "file:///v12/handle_no_comma.ker",
+            "effect E {\n  a() -> Int\n  b() -> Int\n}\nfn f() -> Int {\n  handle { E::a() + E::b() } { a() => resume(1) }\n}\n",
+            "effect E {\n  a() -> Int\n  b() -> Int\n}\nfn f() -> Int {\n  handle { E::a() + E::b() } { a() => resume(1), b() => resume(?todo) }\n}\n",
+        ),
+        (
+            "file:///v12/handle_trailing_comma.ker",
+            "effect E {\n  a() -> Int\n  ctl b() -> Int\n}\nfn f() -> Int {\n  handle { E::a() + E::b() } { a() => resume(1), }\n}\n",
+            "effect E {\n  a() -> Int\n  ctl b() -> Int\n}\nfn f() -> Int {\n  handle { E::a() + E::b() } { a() => resume(1), b() => ?todo, }\n}\n",
+        ),
+    ];
+    for (idx, (uri, text, want)) in cases.iter().enumerate() {
+        srv.handle(open(uri, 1, text));
+        let acts = actions(&mut srv, (idx as i64) + 40, uri, text);
+        let fix = acts.iter().find(|a| s(a, "title").starts_with("add the missing clauses")).unwrap_or_else(|| panic!("{uri}: {acts:?}"));
+        let fixed = apply(text, fix, uri, 1);
+        assert_eq!(fixed, *want, "{uri}");
+        let msgs = srv.handle(change(uri, 2, &fixed));
+        assert_eq!(published(&msgs, uri), Some(vec!["H_HOLE".to_string()]), "{uri} after repair: {msgs:?}");
+    }
+}
+
+#[test]
+fn hole_fills_preserve_caller_types_tco_and_dependents() {
+    let mut srv = server(None);
+    let single_cases = [
+        ("file:///v12/infer_ret.ker", "fn f(x: Int) = ?h\nfn g() -> Int = f(1) + 1\n"),
+        ("file:///v12/infer_param.ker", "fn f(x) -> Int = ?h\nfn g() -> Int = f(1)\n"),
+        ("file:///v12/tco_mutual.ker", "fn inc(x: Int) -> Int = x + 1\n@tco\nfn f(n: Int) -> Int {\n  if n <= 0 { 0 } else { inc(?h) }\n}\nfn g(n: Int) -> Int { f(n - 1) }\n"),
+    ];
+    for (idx, (uri, text)) in single_cases.iter().enumerate() {
+        srv.handle(open(uri, 1, text));
+        let acts = actions(&mut srv, (idx as i64) + 50, uri, text);
+        let fills: Vec<&Json> = acts.iter().filter(|a| s(a, "title").starts_with("Fill ?h")).collect();
+        assert!(!fills.is_empty(), "{uri}: expected at least one valid fill");
+        for (j, fill) in fills.iter().enumerate() {
+            let filled = apply(text, fill, uri, 1);
+            let mut check_srv = server(None);
+            let msgs = check_srv.handle(open(uri, 1, &filled));
+            assert_eq!(published(&msgs, uri), Some(vec![]), "{uri} fill #{j} ({}): {filled}\n{msgs:?}", s(fill, "title"));
+        }
+    }
+
+    // Cross-module unannotated pub fn: fills that break an open importer are dropped.
+    let t = Temp::new("hole-dep");
+    let h_src = "pub fn f(x: Int) = ?h\n";
+    let m_src = "use hmod::{f}\nfn g() -> Int = f(1) + 1\n";
+    t.file("hmod.ker", h_src);
+    t.file("mmod.ker", m_src);
+    let h_uri = t.uri("hmod.ker");
+    let m_uri = t.uri("mmod.ker");
+    let mut srv = server(Some(&t.0));
+    srv.handle(open(&h_uri, 1, h_src));
+    srv.handle(open(&m_uri, 1, m_src));
+    let acts = actions(&mut srv, 60, &h_uri, h_src);
+    let fills: Vec<&Json> = acts.iter().filter(|a| s(a, "title").starts_with("Fill ?h")).collect();
+    assert!(!fills.is_empty(), "expected valid Int fills for hmod.ker");
+    for (j, fill) in fills.iter().enumerate() {
+        let filled = apply(h_src, fill, &h_uri, 1);
+        let mut check_srv = server(Some(&t.0));
+        check_srv.handle(open(&h_uri, 1, &filled));
+        let msgs = check_srv.handle(open(&m_uri, 1, m_src));
+        assert_eq!(published(&msgs, &m_uri), Some(vec![]), "hmod fill #{j} ({}) broke mmod: {filled}\n{msgs:?}", s(fill, "title"));
+    }
+}
+
+#[test]
+fn normalized_file_uris_update_workspace_folders_and_package_mode() {
+    let t = Temp::new("uri-norm");
+    // Part A: package-mode file opened through a `..` URI segment.
+    t.file("pkg/ker.toml", "[package]\nname = \"lspdot\"\nversion = \"0.1.0\"\nedition = \"2026\"\n");
+    t.file("pkg/src/helper.ker", "pub fn val() -> Int = 42\n");
+    let lib_src = "use lspdot::helper::{val}\npub fn answer() -> Int = val()\n";
+    t.file("pkg/src/lib.ker", lib_src);
+    std::fs::create_dir_all(t.0.join("pkg/src/sub")).unwrap();
+    let dot_uri = format!("file://{}/pkg/src/sub/../lib.ker", t.0.display());
+    let mut srv = server(Some(&t.0));
+    let msgs = srv.handle(open(&dot_uri, 1, lib_src));
+    assert_eq!(published(&msgs, &dot_uri), Some(vec![]), "package mode should resolve with `..` in URI: {msgs:?}");
+
+    // Part B: workspace folder added via `..` or symlink is removed by canonical URI.
+    t.file("real_ws/helper.ker", "pub fn x() -> Int = 7\n");
+    let main_src = "use helper::{x}\nfn f() -> Int = x()\n";
+    t.file("real_ws/main.ker", main_src);
+    std::fs::create_dir_all(t.0.join("sub")).unwrap();
+    let dot_root = format!("file://{}/sub/../real_ws", t.0.display());
+    let canon_root = t.uri("real_ws");
+    let main_uri = t.uri("real_ws/main.ker");
+
+    let mut srv_dot = LspServer::new();
+    let params = Json::obj()
+        .with("capabilities", Json::obj())
+        .with("workspaceFolders", Json::Array(vec![Json::obj().with("uri", dot_root).with("name", "ws")]));
+    let r = srv_dot.handle(rpc("initialize", Some(0), params));
+    assert!(r[0].get("result").is_some(), "{r:?}");
+    srv_dot.handle(rpc("initialized", None, Json::obj()));
+    srv_dot.handle(rpc(
+        "workspace/didChangeWorkspaceFolders",
+        None,
+        Json::obj().with(
+            "event",
+            Json::obj()
+                .with("added", Json::Array(vec![]))
+                .with("removed", Json::Array(vec![Json::obj().with("uri", canon_root.clone()).with("name", "ws")])),
+        ),
+    ));
+    let msgs = srv_dot.handle(open(&main_uri, 1, main_src));
+    assert!(
+        published(&msgs, &main_uri).is_some_and(|codes| codes.iter().any(|c| c == "E_UNKNOWN_MODULE")),
+        "removed workspace folder must no longer resolve disk modules: {msgs:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        let sym_path = t.0.join("sym_ws");
+        std::os::unix::fs::symlink(t.0.join("real_ws"), &sym_path).unwrap();
+        let sym_root = uri_of(&sym_path);
+        let mut srv_sym = LspServer::new();
+        let params = Json::obj()
+            .with("capabilities", Json::obj())
+            .with("workspaceFolders", Json::Array(vec![Json::obj().with("uri", sym_root).with("name", "ws")]));
+        let r = srv_sym.handle(rpc("initialize", Some(0), params));
+        assert!(r[0].get("result").is_some(), "{r:?}");
+        srv_sym.handle(rpc("initialized", None, Json::obj()));
+        srv_sym.handle(rpc(
+            "workspace/didChangeWorkspaceFolders",
+            None,
+            Json::obj().with(
+                "event",
+                Json::obj()
+                    .with("added", Json::Array(vec![]))
+                    .with("removed", Json::Array(vec![Json::obj().with("uri", canon_root).with("name", "ws")])),
+            ),
+        ));
+        let msgs = srv_sym.handle(open(&main_uri, 1, main_src));
+        assert!(
+            published(&msgs, &main_uri).is_some_and(|codes| codes.iter().any(|c| c == "E_UNKNOWN_MODULE")),
+            "removed symlinked workspace folder must no longer resolve disk modules: {msgs:?}"
+        );
+    }
+}
+
+#[test]
+fn completion_offers_only_what_a_dependency_exports_to_other_packages() {
+    let t = Temp::new("pubpkg-completion");
+    let mani = |name: &str, deps: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n{deps}");
+    t.file("dep/ker.toml", &mani("dep", ""));
+    t.file("dep/src/lib.ker", "pub(pkg) fn internal_helper() -> Int = 4\npub fn number() -> Int = internal_helper()\n");
+    t.file("app/ker.toml", &mani("app", "dep = { path = \"../dep\" }\n"));
+    let main_src = "use dep\nfn main() ! Console { println(show(dep::number())) }\n";
+    t.file("app/src/main.ker", main_src);
+    let main = t.uri("app/src/main.ker");
+    let mut srv = server(Some(&t.0));
+    let msgs = srv.handle(open(&main, 1, main_src));
+    assert_eq!(published(&msgs, &main), Some(vec![]), "{msgs:?}");
+    for (id, col) in [(2, 0), (3, 40)] {
+        let items = request(&mut srv, id, "textDocument/completion", at(&main, 1, col));
+        let labels: Vec<&str> = arr(&items).iter().map(|i| s(i, "label")).collect();
+        assert!(labels.contains(&"dep::number"), "{labels:?}");
+        assert!(!labels.iter().any(|l| l.contains("internal_helper")), "{labels:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -12,8 +12,8 @@ use crate::ast::*;
 use crate::diag::Diagnostic;
 use crate::driver::{self, Checked};
 use crate::resolve::{ModRef, Res, ValueRef};
-use crate::span::Span;
-use crate::types::{Scheme, Ty, TyPrinter};
+use crate::span::{LineIndex, Span};
+use crate::types::{Scheme, Ty, TyCon, TyPrinter};
 
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
@@ -261,13 +261,10 @@ fn package_root(uri: &str, confine: &Confine) -> Option<PkgRoot> {
     if depth < 2 || !(top == "src" || top == "tests") {
         return None;
     }
-    let mut prefix = uri;
-    for _ in 0..depth {
-        prefix = prefix.rsplit_once('/')?.0;
-    }
+    let prefix = dir_uri(uri, path, dir);
     let text = crate::pkg::read_text(&dir.join(crate::pkg::manifest::MANIFEST_FILE), "E_IO").ok()?;
     let name = crate::pkg::manifest::parse_manifest(&text).map(|m| m.name).unwrap_or_default();
-    Some(PkgRoot { dir: dir.to_path_buf(), uri_prefix: prefix.to_string(), name, tests: top == "tests" })
+    Some(PkgRoot { dir: dir.to_path_buf(), uri_prefix: prefix, name, tests: top == "tests" })
 }
 
 /// The package phase of a package-mode document, computed exactly as
@@ -299,13 +296,21 @@ fn uri_segment(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-/// The URI of `dir` spelled from `base_uri`, the URI of `base` (both
-/// directories): `../lib` from `file:///w/app` is `file:///w/lib`, keeping
-/// the client's spelling of the common ancestor and encoding the rest
-/// (`my lib` is `my%20lib`; Fable B6 / Astra E).
+/// The URI of directory `dir` spelled from `base_uri`, the URI of `base`
+/// (a file or a directory): `../lib` from `file:///w/app` is
+/// `file:///w/lib`, keeping the client's spelling of the common ancestor
+/// and encoding the rest (`my lib` is `my%20lib`). When either path is not
+/// on disk, it is `dir` itself under `base_uri`'s authority (`file://` or
+/// `file://localhost`).
 fn dir_uri(base_uri: &str, base: &std::path::Path, dir: &std::path::Path) -> String {
     let segments = |cs: &[std::path::Component]| cs.iter().filter(|c| matches!(c, std::path::Component::Normal(_))).map(|c| format!("/{}", uri_segment(&c.as_os_str().to_string_lossy()))).collect::<String>();
-    let fallback = || format!("file://{}", segments(&dir.components().collect::<Vec<_>>()));
+    let fallback = || {
+        let auth = base_uri.strip_prefix("file://").map_or("file://", |rest| &base_uri[.."file://".len() + rest.find('/').unwrap_or(rest.len())]);
+        match segments(&dir.components().collect::<Vec<_>>()) {
+            s if s.is_empty() => format!("{auth}/"),
+            s => format!("{auth}{s}"),
+        }
+    };
     let (Ok(b), Ok(d)) = (base.canonicalize(), dir.canonicalize()) else { return fallback() };
     let bc: Vec<_> = b.components().collect();
     let dc: Vec<_> = d.components().collect();
@@ -391,7 +396,7 @@ fn package_phase(root: &PkgRoot, git_cache: Option<&std::path::Path>, confine: &
     let mut out = PkgSetup { deps: BTreeMap::new(), dep_uris: BTreeMap::new(), error: None, checked: None, dirs: Vec::new(), stamps: BTreeMap::new(), overlay: String::new() };
     let graph = match coord.check_root(&root.dir) {
         Ok((wb, mut c, _)) => {
-            driver::check_tco_backend(&mut c);
+            driver::check_backend(&mut c);
             out.checked = Some(c);
             let built: BTreeMap<String, crate::pkg::kiface::Kiface> = wb.builds.iter().map(|b| (b.name.clone(), b.kiface.clone())).collect();
             out.deps = BuildCoordinator::deps_ifaces(&wb.graph, &wb.graph.root, &built);
@@ -441,7 +446,8 @@ fn package_diagnostics(uri: &str, pkg: &PkgRoot, setup: &PkgSetup) -> Option<Vec
         return Some(vec![Diagnostic::error(e.code, crate::span::SourceId(0), Span::new(0, 0), message)]);
     }
     let c = setup.checked.as_ref()?;
-    let rel = std::path::Path::new(&file_path(uri)?).strip_prefix(&pkg.dir).ok()?.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect::<Vec<_>>().join("/");
+    let local = lexical_normalize(std::path::Path::new(&file_path(uri)?))?;
+    let rel = local.strip_prefix(&pkg.dir).ok()?.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect::<Vec<_>>().join("/");
     let name = format!("pkg:{}/{}", pkg.name, rel);
     let source = c.sources.files().iter().find(|f| f.name == name)?.id;
     let mut seen = std::collections::HashSet::new();
@@ -464,9 +470,9 @@ fn dep_module(
     setup: &PkgSetup,
     path: &[String],
     confine: &Confine,
-) -> Option<(String, String)> {
+) -> Option<driver::ModuleSource> {
     let dep = path.first()?;
-    let module = path.join("::");
+    let mut src = setup.deps.get(dep)?.module_source(path)?;
     let file_uri = setup.dep_uris.get(dep).map(|prefix| {
         let rel = if path.len() == 1 { "src/lib.ker".to_string() } else { format!("src/{}.ker", path[1..].join("/")) };
         format!("{prefix}/{rel}")
@@ -474,16 +480,15 @@ fn dep_module(
     if let Some(fu) = &file_uri {
         let open = files.get_key_value(fu).or_else(|| files.get_key_value(open_by_path.get(&confine.canonical(fu)?)?));
         if let Some((u, t)) = open {
-            return Some((u.clone(), t.clone()));
+            src.name = u.clone();
+            src.text = t.clone();
+            return Some(src);
+        }
+        if confine.path(fu).is_some_and(|p| std::path::Path::new(&p).is_file()) {
+            src.name = fu.clone();
         }
     }
-    let k = setup.deps.get(dep)?;
-    let t = k.template(&module)?;
-    let name = match &file_uri {
-        Some(fu) if confine.path(fu).is_some_and(|p| std::path::Path::new(&p).is_file()) => fu.clone(),
-        _ => format!("kiface:{}/{}", k.pkg_id, module),
-    };
-    Some((name, t.source.clone()))
+    Some(src)
 }
 
 /// The module an import names, as [`KerdDb::recheck`] resolves it.
@@ -494,17 +499,28 @@ fn resolve_import(files: &BTreeMap<String, String>, root: &str, pkg: Option<&Pkg
     let uri = pkg.module_uri(path)?;
     (files.contains_key(&uri) || confine.path(&uri).is_some_and(|p| std::path::Path::new(&p).is_file())).then_some(uri)
 }
-/// A loader over a check's own sources by module path, for rechecking an
-/// edited entry against exactly the modules it loaded.
-pub(crate) fn sources_loader(c: &Checked) -> impl Fn(&[String]) -> Option<(String, String)> {
-    let files: Vec<(Vec<String>, String, String)> = c
-        .sources
-        .files()
+/// A loader over a check's own modules by path, for rechecking an edited
+/// file against exactly the modules the check loaded.
+pub(crate) fn sources_loader(c: &Checked) -> impl Fn(&[String]) -> Option<driver::ModuleSource> {
+    let modules: Vec<(Vec<String>, driver::ModuleSource)> = c
+        .resolved
+        .modules
         .iter()
-        .filter(|f| f.id != c.entry && f.name != driver::PRELUDE_NAME)
-        .map(|f| (f.module.clone(), f.name.clone(), f.text.clone()))
+        .filter(|m| m.source != c.entry && !m.is_std())
+        .map(|m| {
+            let f = c.sources.get(m.source);
+            (m.path.clone(), driver::ModuleSource { name: f.name.clone(), text: f.text.clone(), origin: m.origin.clone(), companions: vec![] })
+        })
         .collect();
-    move |path: &[String]| files.iter().find(|(m, _, _)| m == path).map(|(_, n, t)| (n.clone(), t.clone()))
+    move |path: &[String]| modules.iter().find(|(p, _)| p == path).map(|(_, s)| s.clone())
+}
+
+/// The file `source` of a check with new `text`, as the entry of a recheck
+/// that loads every module the check loaded.
+pub(crate) fn edited_entry(c: &Checked, source: crate::span::SourceId, text: String) -> driver::ModuleSource {
+    let origin = c.resolved.modules.iter().find(|m| m.source == source).map(|m| m.origin.clone()).unwrap_or_default();
+    let companions = c.resolved.modules.iter().filter(|m| m.source != c.entry && m.source != source && !m.is_std()).map(|m| m.path.clone()).collect();
+    driver::ModuleSource { name: c.sources.get(source).name.clone(), text, origin, companions }
 }
 
 #[derive(Default)]
@@ -587,7 +603,7 @@ pub fn file_uri_path(uri: &str) -> Option<String> {
 
 /// `path` with `.` and `..` resolved lexically (no file system access);
 /// `None` for a relative path or one climbing above `/`.
-fn lexical_normalize(path: &std::path::Path) -> Option<std::path::PathBuf> {
+pub(crate) fn lexical_normalize(path: &std::path::Path) -> Option<std::path::PathBuf> {
     use std::path::Component;
     let mut out = std::path::PathBuf::new();
     for c in path.components() {
@@ -669,11 +685,12 @@ impl Confine {
         roots.iter().any(|r| canon.starts_with(&r.canonical)).then_some(bound)
     }
 
-    /// The local path of `uri` when the disk may be read there.
+    /// The normalized local path of `uri` when the disk may be read there.
     pub fn path(&self, uri: &str) -> Option<String> {
         let p = file_uri_path(uri)?;
-        self.root_of(std::path::Path::new(&p))?;
-        Some(p)
+        let norm = lexical_normalize(std::path::Path::new(&p))?;
+        self.root_of(&norm)?;
+        norm.to_str().map(str::to_owned)
     }
 
     /// The canonical path of `uri` when the disk may be read there.
@@ -829,18 +846,23 @@ impl KerdDb {
                 // Package mode (Fable rc2 "LSP in package mode"): the
                 // package's own modules by URI, dependencies from their
                 // compiled `.kiface` templates, as `ker check` loads them.
-                (Some(pkg), Some(setup)) => driver::load(uri, text, &|path| {
-                    if path.first() == Some(&pkg.name) {
-                        let target = resolve_import(files, uri, Some(pkg), path, &confine);
-                        imports.borrow_mut().insert(path.to_vec(), target.clone());
-                        return target.and_then(&read);
-                    }
-                    dep_module(files, &open_by_path, setup, path, &confine)
-                }),
+                (Some(pkg), Some(setup)) => {
+                    let origin = driver::Origin { package: Some(pkg.name.clone()), is_dep: false };
+                    let entry = driver::ModuleSource { name: uri.to_string(), text: text.to_string(), origin: origin.clone(), companions: vec![] };
+                    driver::load_entry(entry, &|path| {
+                        if path.first() == Some(&pkg.name) {
+                            let target = resolve_import(files, uri, Some(pkg), path, &confine);
+                            imports.borrow_mut().insert(path.to_vec(), target.clone());
+                            let (name, text) = target.and_then(&read)?;
+                            return Some(driver::ModuleSource { name, text, origin: origin.clone(), companions: vec![] });
+                        }
+                        dep_module(files, &open_by_path, setup, path, &confine)
+                    })
+                }
                 _ => driver::load(uri, text, &|path| {
                     let target = resolve_uri(files, uri, path, &confine);
                     imports.borrow_mut().insert(path.to_vec(), target.clone());
-                    target.and_then(&read)
+                    target.and_then(&read).map(|(name, text)| driver::ModuleSource::file(name, text))
                 }),
             }
         });
@@ -855,9 +877,7 @@ impl KerdDb {
         // The IDE never shows the frontend's own hole candidates (it runs
         // its own validated search), so skip computing them.
         let mut checked = holes::quietly(|| crate::native::forbid_exec(|| driver::check(front)));
-        // The batch `check` also reports `@tco` calls the backend cannot
-        // turn into jumps (Fable F-H2).
-        driver::check_tco_backend(&mut checked);
+        driver::check_backend(&mut checked);
         let mut pkg_dirs = Vec::new();
         if let (false, Some(pkg), Some(setup)) = (quick, &package, &setup) {
             // Exactly what batch reports for this file, and nothing from
@@ -892,18 +912,14 @@ impl KerdDb {
         let module = checked.resolved.entry_module();
         let m = &checked.resolved.modules[module];
         let source = checked.sources.get(checked.entry);
-        let mut nodes = Nodes::default();
-        nodes.source = source.text.clone();
-        for item in &m.ast.items {
-            nodes.item(item);
-        }
+        let nodes = entry_nodes(&checked);
         let mut symbols = Vec::new();
         let mut interface = Vec::new();
         for item in &m.ast.items {
             if let Some((kind, vis, selection_span)) = docgen::item_info(item) {
                 let signature = docgen::item_signature(&checked, item, source, module);
                 let doc = docgen::doc_text(&docgen::attached(source, &m.comments, item.span.start));
-                if vis.is_pub() {
+                if vis.is_pkg_visible() {
                     interface.push(signature.clone());
                     if let ItemKind::Fn(f) = &item.kind {
                         interface.push(crate::fmt::fn_signature(f));
@@ -915,16 +931,19 @@ impl KerdDb {
                 }
                 let (info, foreign) = item_facts(&checked, item, module);
                 let signature = if foreign && !signature.starts_with("extern") { format!("extern \"C\" {signature}") } else { signature };
-                symbols.push(Symbol {
-                    name: item.kind.name(),
-                    kind: kind.into(),
-                    signature,
-                    span: item.span,
-                    selection_span,
-                    doc,
-                    info,
-                    foreign,
-                });
+                let sym_name = item.kind.name();
+                if !crate::resolve::is_synthetic_name(&sym_name) {
+                    symbols.push(Symbol {
+                        name: sym_name,
+                        kind: kind.into(),
+                        signature,
+                        span: item.span,
+                        selection_span,
+                        doc,
+                        info,
+                        foreign,
+                    });
+                }
             } else if matches!(&item.kind, ItemKind::Impl(_) | ItemKind::Use(_)) {
                 // Impl selection, reexports and imports are part of the
                 // interface: a private `use x::{T}` decides which `T` a pub
@@ -1176,12 +1195,20 @@ impl KerdDb {
                 .map(|d| (d.code.clone(), d.span.start, d.span.end))
                 .collect()
         };
+        let sig_can_change = self.entries.get(uri).is_some_and(|e| {
+            let m = &e.checked.resolved.modules[e.checked.resolved.entry_module()];
+            m.ast.items.iter().any(|it| match &it.kind {
+                ItemKind::Fn(f) => f.vis.is_pub() && holes::has_inferred_sig(f),
+                ItemKind::Let(l) => l.vis.is_pub() && l.ty.as_ref().is_none_or(holes::type_has_infer),
+                _ => false,
+            })
+        });
         let dependents: Vec<(String, String)> = self
             .entries
             .iter()
             .filter(|(u, e)| {
                 u.as_str() != uri
-                    && e.body_sensitive
+                    && (e.body_sensitive || sig_can_change)
                     && e.dependencies.iter().any(|d| d == uri || (me.is_some() && canon(d) == me))
             })
             .filter_map(|(u, _)| Some((u.clone(), self.files.get(u)?.clone())))
@@ -1332,7 +1359,7 @@ impl KerdDb {
                 span: s.selection_span,
             });
         }
-        let target = target_for(e, e.nodes.at(offset)?.id)?;
+        let target = type_ref_at(e, offset).or_else(|| target_for(e, e.nodes.at(offset)?.id))?;
         match target {
             Target::Local(span) => Some(Location {
                 uri: uri.into(),
@@ -1397,6 +1424,24 @@ impl KerdDb {
                 .collect();
         }
         let r = &c.resolved;
+        // Dot-receiver completion (`p.` or `p.x_`): offer the receiver's
+        // fields and what a dot call on it can reach, not every global.
+        let before_prefix = &file.text[..offset.saturating_sub(prefix.len())];
+        let trimmed_before = before_prefix.trim_end_matches([' ', '\t']);
+        if trimmed_before.ends_with('.') && !trimmed_before.ends_with("..") {
+            let dot_pos = trimmed_before.len() - 1;
+            let view = self.receiver_check(uri, dot_pos);
+            let (c, nodes) = match &view {
+                Some((c, nodes)) => (c, nodes),
+                None => (&self.entries[uri].checked, &self.entries[uri].nodes),
+            };
+            let items = receiver_type(c, nodes, dot_pos).map(|recv| dot_completions(c, &recv)).unwrap_or_default();
+            return items
+                .into_iter()
+                .filter(|(label, _)| label.starts_with(prefix))
+                .map(|(label, (detail, kind, documentation))| Completion { label, detail, kind, documentation })
+                .collect();
+        }
         // label -> (detail, LSP kind, documentation)
         let mut values: BTreeMap<String, (String, i64, String)> = BTreeMap::new();
         for (label, v) in visible_values(c) {
@@ -1485,12 +1530,13 @@ impl KerdDb {
         }
         classify_tokens(&text, &lexed.tokens, &classes, &mut raw, 0);
         raw.sort();
-        let lines = LineIndex::new(&text);
+        let mut cursor = LineCursor::new(&text);
         let mut out = Vec::new();
         let mut last_end = 0;
         for (start, end, ty, mods) in raw {
+            let end = end.min(text.len());
             // Tokens never overlap; skip anything that would.
-            if start < last_end || end <= start {
+            if start < last_end || end <= start || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
                 continue;
             }
             last_end = end;
@@ -1499,7 +1545,7 @@ impl KerdDb {
                 let line_end = text[a..end].find('\n').map(|i| a + i).unwrap_or(end);
                 let piece = text[a..line_end].trim_end_matches('\r');
                 if !piece.is_empty() {
-                    let (line, col) = lines.position(&text, a);
+                    let (line, col) = cursor.advance(a);
                     out.push(SemToken { line, start: col, len: piece.encode_utf16().count(), ty, mods });
                 }
                 a = line_end + 1;
@@ -1558,6 +1604,25 @@ impl KerdDb {
         out
     }
 
+    /// A check to read the receiver of the `.` at `dot_pos` from, when the
+    /// document's own check typed no expression ending there (`p.` alone,
+    /// or a call `xs.push(` still being typed, does not parse): the text
+    /// with the rest of that line replaced by a placeholder member. `None`
+    /// when the document's own check has the receiver.
+    fn receiver_check(&mut self, uri: &str, dot_pos: usize) -> Option<(Checked, Nodes)> {
+        let e = self.query(uri)?;
+        let text = &e.checked.sources.get(e.checked.entry).text;
+        let recv_end = text.get(..dot_pos)?.trim_end_matches([' ', '\t']).len();
+        if typed_expr_ending_at(&e.checked, &e.nodes, recv_end).is_some() {
+            return None;
+        }
+        let line_end = text[dot_pos..].find('\n').map_or(text.len(), |i| dot_pos + i);
+        let patched = format!("{}.{RECEIVER_PLACEHOLDER}{}", &text[..dot_pos], &text[line_end..]);
+        let checked = self.check_once(uri, &patched, true).0;
+        let nodes = entry_nodes(&checked);
+        Some((checked, nodes))
+    }
+
     /// The signature of the call whose argument list contains the position:
     /// a local or imported function, a builtin, an effect operation or an
     /// `extern "C"` declaration, with the argument the cursor is in.
@@ -1604,23 +1669,70 @@ impl KerdDb {
         segs.reverse();
         let last = segs.last()?.clone();
         let name = segs.join("::");
-        let e = self.query(uri)?;
-        let c = &e.checked;
+        let is_dot = segs.len() == 1 && j > 0 && toks[j - 1].tok == Tok::Dot;
+        let dot_pos = if is_dot { Some(toks[j - 1].span.start) } else { None };
+        let view = dot_pos.and_then(|dp| self.receiver_check(uri, dp));
+        let (c, nodes) = match &view {
+            Some((c, nodes)) => (c, nodes),
+            None => {
+                let e = self.query(uri)?;
+                (&e.checked, &e.nodes)
+            }
+        };
         let r = &c.resolved;
         let mut doc = String::new();
         let mut label = None;
         // A definition's parameter byte ranges, recorded as its label is
         // built; other labels are printed types, split at top-level commas.
         let mut spans = Vec::new();
-        if segs.len() == 1 {
-            if let Some(b) = e.nodes.locals(offset).into_iter().rev().find(|b| b.name == name) {
+        let mut resolved_val: Option<ValueRef> = None;
+        // Whether a dot call passes its receiver as the callee's first
+        // parameter (a capability's operation `h.op(...)` doesn't).
+        let mut receiver_param = false;
+        if let Some(dp) = dot_pos {
+            // `xs.push(|1)` shows the receiver's dot-call target, never an
+            // unrelated free function of the same name.
+            let call_at = toks[open].span.start;
+            let dot_target = nodes
+                .nodes
+                .iter()
+                .filter(|n| contains(n.span, call_at))
+                .min_by_key(|n| n.span.len())
+                .and_then(|n| {
+                    c.typed.dot_calls.get(&n.id).map(|dc| match *dc {
+                        crate::infer::DotCall::Fn(v) => v,
+                        crate::infer::DotCall::Method(t, i) => ValueRef::Method(t, i),
+                    })
+                });
+            // `h.op(|)`: the operation the callee `h.op` resolved to.
+            let cap_op = || {
+                nodes.nodes.iter().filter(|n| n.span.end == call_at).find_map(|n| match c.typed.insts.get(&n.id) {
+                    Some(crate::infer::Inst { target: crate::infer::Target::Value(v @ ValueRef::Op(_)), .. }) => Some(*v),
+                    _ => None,
+                })
+            };
+            let (v, receiver) = if let Some(v) = dot_target {
+                (v, true)
+            } else if let Some(v) = cap_op() {
+                (v, false)
+            } else {
+                let recv = receiver_type(c, nodes, dp)?;
+                let z = c.typed.subst.zonk(&recv);
+                (dot_call_candidates(c, &z).get(&last).copied()?, true)
+            };
+            (resolved_val, receiver_param) = (Some(v), receiver);
+        } else if segs.len() == 1 {
+            if let Some(b) = nodes.locals(offset).into_iter().rev().find(|b| b.name == name) {
                 if let Some(ty) = c.typed.binder_types.get(&b.id) {
                     label = Some(format!("{name}{}", TyPrinter::new(r, &c.typed.subst).ty(ty)));
                 }
             }
         }
         if label.is_none() {
-            let v = *visible_values(c).get(&name)?;
+            let v = match resolved_val {
+                Some(v) => v,
+                None => *visible_values(c).get(&name)?,
+            };
             match v {
                 ValueRef::Def(d) if r.fn_decl(d).is_some() => {
                     let f = r.fn_decl(d)?;
@@ -1645,7 +1757,7 @@ impl KerdDb {
         } else {
             spans
         };
-        let active_parameter = commas.min(params.len().saturating_sub(1));
+        let active_parameter = (commas + usize::from(receiver_param)).min(params.len().saturating_sub(1));
         Some(SignatureHelp { label, params, doc, active_parameter })
     }
 
@@ -1659,6 +1771,8 @@ impl KerdDb {
             let Some(offset) = byte_offset(&file.text, line, col) else { return vec![] };
             if let Some(s) = e.symbols.iter().find(|s| contains(s.selection_span, offset)) {
                 Target::Named { uri: uri.into(), name: s.name.clone(), member: None, fallback: s.selection_span }
+            } else if let Some(t) = type_ref_at(e, offset) {
+                t
             } else {
                 match e.nodes.at(offset).and_then(|n| target_for(e, n.id)) {
                     Some(t) => t,
@@ -1680,6 +1794,11 @@ impl KerdDb {
             for n in &e.nodes.nodes {
                 if target_for(e, n.id).is_some_and(|t| t.same(&target)) && !e.nodes.binders.contains_key(&n.id) {
                     out.push(Location { uri: u.clone(), span: name_tail(&e.nodes.source, n.span) });
+                }
+            }
+            for ((src, sp), t) in &e.checked.typed.type_refs {
+                if *src == e.checked.entry && type_target(e, *t).is_some_and(|t| t.same(&target)) {
+                    out.push(Location { uri: u.clone(), span: name_tail(&e.nodes.source, *sp) });
                 }
             }
             if let Target::Named { uri: tu, name, member: None, .. } = &target {
@@ -1726,7 +1845,7 @@ impl KerdDb {
         let (mtext, _) = crate::pkg::with_inputs_confined(overlay.clone(), self.confine.canonical_roots(), || crate::pkg::read_text(&mani, "E_IO").ok());
         let Some(mtext) = mtext else { return Some(vec![]) };
         let name = manifest::parse_manifest(&mtext).map(|m| m.name).unwrap_or_default();
-        let root = PkgRoot { dir, uri_prefix: uri.rsplit_once('/')?.0.to_string(), name, tests: false };
+        let root = PkgRoot { uri_prefix: dir_uri(uri, std::path::Path::new(&local), &dir), dir, name, tests: false };
         let setup = self.setup_for(&root, &overlay);
         Some(match &setup.error {
             Some(e) if concerns(e, file) => vec![config_diagnostic(&text, e)],
@@ -1741,7 +1860,7 @@ fn row_hint_offset(source: &str, f: &FnDecl) -> Option<usize> {
     if f.row.is_some() {
         return None;
     }
-    if f.ret.is_some() {
+    if f.ret.is_some() || f.params_end > 0 {
         return Some(f.signature_end());
     }
     let from = f.signature_end();
@@ -1788,9 +1907,12 @@ fn config_diagnostic(text: &str, e: &crate::pkg::PkgError) -> ConfigDiagnostic {
 /// The last `::` segment of a path expression's span (a reference to
 /// `util::inc` highlights `inc`).
 fn name_tail(text: &str, span: Span) -> Span {
-    match text.get(span.start..span.end).and_then(|s| s.rfind("::")) {
-        Some(i) => Span::new(span.start + i + 2, span.end),
-        None => span,
+    let Some(s) = text.get(span.start..span.end) else { return span };
+    // A constructor pattern's name ends at its fields: `Some(x)`, `P { x }`.
+    let end = s.find(|c: char| c == '(' || c == '{' || c.is_whitespace()).unwrap_or(s.len());
+    match s[..end].rfind("::") {
+        Some(i) => Span::new(span.start + i + 2, span.start + end),
+        None => Span::new(span.start, span.start + end),
     }
 }
 
@@ -1901,20 +2023,37 @@ fn item_facts(c: &Checked, item: &Item, module: usize) -> (String, bool) {
     }
 }
 
-/// Byte offset to LSP position, with line starts computed once.
-struct LineIndex {
-    starts: Vec<usize>,
+/// Monotonic byte offset to LSP `(line, utf16_col)` cursor, scanning each byte
+/// of the document at most once across sorted semantic tokens.
+struct LineCursor<'a> {
+    text: &'a str,
+    byte: usize,
+    line: usize,
+    col: usize,
 }
 
-impl LineIndex {
-    fn new(text: &str) -> LineIndex {
-        let mut starts = vec![0];
-        starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
-        LineIndex { starts }
+impl<'a> LineCursor<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { text, byte: 0, line: 0, col: 0 }
     }
-    fn position(&self, text: &str, offset: usize) -> (usize, usize) {
-        let line = self.starts.partition_point(|s| *s <= offset) - 1;
-        (line, text[self.starts[line]..offset].encode_utf16().count())
+
+    fn advance(&mut self, offset: usize) -> (usize, usize) {
+        debug_assert!(offset >= self.byte);
+        while self.byte < offset {
+            if let Some(nl) = self.text[self.byte..offset].find('\n') {
+                self.line += 1;
+                self.col = 0;
+                self.byte += nl + 1;
+            } else {
+                let mut seg = &self.text[self.byte..offset];
+                if matches!(self.text.as_bytes().get(offset), None | Some(b'\n')) {
+                    seg = seg.strip_suffix('\r').unwrap_or(seg);
+                }
+                self.col += seg.encode_utf16().count();
+                self.byte = offset;
+            }
+        }
+        (self.line, self.col)
     }
 }
 
@@ -2142,24 +2281,129 @@ pub fn byte_offset(text: &str, line: usize, col: usize) -> Option<usize> {
     (units == col).then_some(start + row.len())
 }
 
+/// The LSP position of byte `offset` (see [`LineIndex::utf16_position`]);
+/// for several positions in one text, index it once.
 pub fn position(text: &str, offset: usize) -> (usize, usize) {
-    let mut offset = offset.min(text.len());
-    while !text.is_char_boundary(offset) {
-        offset -= 1;
-    }
-    let before = &text[..offset];
-    let line = before.bytes().filter(|b| *b == b'\n').count();
-    let col = before
-        .rsplit('\n')
-        .next()
-        .unwrap_or("")
-        .encode_utf16()
-        .count();
-    (line, col)
+    LineIndex::new(text).utf16_position(text, offset)
 }
 
 fn contains(span: Span, offset: usize) -> bool {
     span.start <= offset && offset < span.end
+}
+
+/// The member [`KerdDb::receiver_check`] puts after a dot.
+const RECEIVER_PLACEHOLDER: &str = "ker_receiver_placeholder";
+
+/// The nodes of a check's entry module.
+fn entry_nodes(checked: &Checked) -> Nodes {
+    let mut nodes = Nodes { source: checked.sources.get(checked.entry).text.clone(), ..Nodes::default() };
+    for item in &checked.resolved.modules[checked.resolved.entry_module()].ast.items {
+        nodes.item(item);
+    }
+    nodes
+}
+
+/// The type of the receiver before the `.` at `dot_pos`: the checked
+/// expression ending there, else the local or global it names.
+fn receiver_type(c: &Checked, nodes: &Nodes, dot_pos: usize) -> Option<Ty> {
+    let text = &c.sources.get(c.entry).text;
+    let recv_end = text.get(..dot_pos)?.trim_end_matches([' ', '\t']).len();
+    if let Some(ty) = typed_expr_ending_at(c, nodes, recv_end) {
+        return Some(ty.clone());
+    }
+    let toks = crate::lexer::lex(&text[..recv_end], crate::span::SourceId(0)).tokens;
+    let crate::lexer::Tok::Lower(name) = &toks.iter().rev().find(|t| t.tok != crate::lexer::Tok::Eof)?.tok else { return None };
+    if let Some(b) = nodes.locals(dot_pos).into_iter().rev().find(|b| b.name == *name) {
+        return c.typed.binder_types.get(&b.id).cloned();
+    }
+    visible_values(c).get(name).and_then(|v| c.typed.scheme_of(*v)).map(|sc| sc.ty.clone())
+}
+
+/// The type of the largest checked expression ending at byte `end`.
+fn typed_expr_ending_at<'c>(c: &'c Checked, nodes: &Nodes, end: usize) -> Option<&'c Ty> {
+    nodes.nodes.iter().filter(|n| n.span.end == end).max_by_key(|n| n.span.len()).and_then(|n| c.typed.expr_types.get(&n.id))
+}
+
+/// The fields of a receiver of type `recv` and what a dot call on it can
+/// reach: label, then detail, LSP kind and documentation.
+fn dot_completions(c: &Checked, recv: &Ty) -> BTreeMap<String, (String, i64, String)> {
+    let r = &c.resolved;
+    let mut items = BTreeMap::new();
+    let z = c.typed.subst.zonk(recv);
+    let mut pr = TyPrinter::new(r, &c.typed.subst);
+    match &z {
+        Ty::Con(TyCon::Adt(tid), args) => {
+            let ti = r.ty(*tid);
+            if !ti.opaque || ti.module == r.entry_module() {
+                if let [cid] = ti.ctors.as_slice() {
+                    if let Some(names) = &r.ctor(*cid).field_names {
+                        let ftys = match c.typed.ctor_schemes[cid.index()].ty.instantiate(args) {
+                            Ty::Fn(ps, _, _) => ps,
+                            _ => vec![],
+                        };
+                        for (idx, fname) in names.iter().enumerate() {
+                            let detail = ftys.get(idx).map(|t| pr.ty(t)).unwrap_or_default();
+                            items.insert(fname.clone(), (detail, 5, String::new()));
+                        }
+                    }
+                }
+            }
+        }
+        Ty::Record(row) => {
+            let (fields, _) = row.row_parts();
+            for (fname, fargs) in fields {
+                let detail = fargs.first().map(|t| pr.ty(t)).unwrap_or_default();
+                items.insert(fname, (detail, 5, String::new()));
+            }
+        }
+        _ => {}
+    }
+    for (name, v) in dot_call_candidates(c, &z) {
+        if let Some(sc) = c.typed.scheme_of(v) {
+            let detail = TyPrinter::new(r, &c.typed.subst).with_gen_names(sc.names.clone()).ty(&sc.ty);
+            let kind = match v {
+                ValueRef::Method(..) => 2,
+                _ => 3,
+            };
+            items.entry(name).or_insert((detail, kind, String::new()));
+        }
+    }
+    items
+}
+
+/// Functions and trait methods callable as `x.f(...)` on a receiver of type
+/// `z`: those of the scopes the checker looks a dot call up in
+/// ([`crate::resolve::Resolved::dot_call_scopes`]) whose first parameter
+/// can take `z`, and the trait methods in scope.
+fn dot_call_candidates(c: &Checked, z: &Ty) -> BTreeMap<String, ValueRef> {
+    let r = &c.resolved;
+    let entry = r.entry_module();
+    let (scopes, std_builtins) = r.dot_call_scopes(z, entry);
+    let head_matches = |p: &Ty| match (z, p) {
+        (_, Ty::Gen(_) | Ty::Var(_)) => true,
+        (Ty::Con(a, _), Ty::Con(b, _)) => a == b,
+        (Ty::Tuple(a), Ty::Tuple(b)) => a.len() == b.len(),
+        _ => false,
+    };
+    let takes_z = |v: ValueRef| matches!(c.typed.scheme_of(v).map(|s| &s.ty), Some(Ty::Fn(ps, _, _)) if ps.first().is_some_and(head_matches));
+    let builtins = r.scopes[r.std_module].values.iter().filter(|_| std_builtins).filter(|(_, v)| matches!(v, ValueRef::Builtin(_)));
+    let mut out = BTreeMap::new();
+    for (name, &v) in scopes.iter().flat_map(|sc| sc.values.iter()).chain(builtins) {
+        let callable = match v {
+            ValueRef::Def(d) => matches!(r.def(d).kind, crate::resolve::DefKind::Fn),
+            ValueRef::Builtin(_) => true,
+            _ => false,
+        };
+        if callable && takes_z(v) {
+            out.entry(name.clone()).or_insert(v);
+        }
+    }
+    for (name, &v) in &r.scopes[entry].values {
+        if matches!(v, ValueRef::Method(..)) {
+            out.entry(name.clone()).or_insert(v);
+        }
+    }
+    out
 }
 
 pub(crate) fn visible_values(c: &Checked) -> BTreeMap<String, ValueRef> {
@@ -2168,7 +2412,7 @@ pub(crate) fn visible_values(c: &Checked) -> BTreeMap<String, ValueRef> {
     let mut values: BTreeMap<_, _> = scope.values.iter().map(|(n, v)| (n.clone(), *v)).collect();
     for (qual, modu) in &scope.modules {
         let s = match modu {
-            ModRef::Module(i) => &r.exports[*i],
+            ModRef::Module(i) => r.visible_exports(r.entry_module(), *i),
             ModRef::StdSub(i) => &r.std_subs[*i as usize].1,
         };
         for (name, v) in &s.values {
@@ -2235,16 +2479,22 @@ fn target_for(e: &Entry, id: NodeId) -> Option<Target> {
                 .unwrap_or(d.span),
         })
     };
+    let ctor = |c: crate::ids::CtorId| {
+        let ct = r.ctor(c);
+        let ti = r.ty(ct.type_id);
+        let is_struct = ti.def.is_some_and(|d| matches!(r.item(d).kind, ItemKind::Struct(_)));
+        def(ti.def?, (!is_struct).then(|| ct.name.clone()), Some(ct.span))
+    };
     if let Some(binder) = e.nodes.binders.get(&id) {
         return Some(Target::Local(binder.span));
+    }
+    if let Some(&c) = r.pat_ctor.get(&id) {
+        return ctor(c);
     }
     match r.res.get(&id)? {
         Res::Local(id) => e.nodes.binders.get(&id.0).map(|b| Target::Local(b.span)),
         Res::Value(ValueRef::Def(d)) => def(*d, None, None),
-        Res::Value(ValueRef::Ctor(c)) => {
-            let ct = r.ctor(*c);
-            def(r.ty(ct.type_id).def?, Some(ct.name.clone()), Some(ct.span))
-        }
+        Res::Value(ValueRef::Ctor(c)) => ctor(*c),
         Res::Value(ValueRef::Op(o)) => {
             let op = r.op(*o);
             def(
@@ -2260,6 +2510,32 @@ fn target_for(e: &Entry, id: NodeId) -> Option<Target> {
         }
         Res::Value(ValueRef::Builtin(_)) => None,
     }
+}
+
+/// The declaration of the type named at `offset` in the entry file, as the
+/// checker resolved it.
+fn type_ref_at(e: &Entry, offset: usize) -> Option<Target> {
+    let entry = e.checked.entry;
+    let (_, t) = e.checked.typed.type_refs.iter().find(|((src, sp), _)| *src == entry && contains(*sp, offset))?;
+    type_target(e, *t)
+}
+
+fn type_target(e: &Entry, t: crate::resolve::TypeRef) -> Option<Target> {
+    let c = &e.checked;
+    let r = &c.resolved;
+    let def_id = match t {
+        crate::resolve::TypeRef::Type(tid) => r.ty(tid).def?,
+        crate::resolve::TypeRef::Alias(aid) => r.aliases[aid.index()].def,
+    };
+    let d = r.def(def_id);
+    let f = c.sources.get(d.source);
+    let item = r.item(d.id);
+    Some(Target::Named {
+        uri: f.name.clone(),
+        name: item.kind.name(),
+        member: None,
+        fallback: docgen::item_info(item).map(|(_, _, s)| s).unwrap_or(d.span),
+    })
 }
 
 /// The span a definition of item `name` (or its `member`: a variant,
@@ -2360,7 +2636,7 @@ impl Nodes {
         match &p.kind {
             PatKind::Var(n) => self.binder(p.id, n, p.span, scope),
             PatKind::As(n, sub) => {
-                self.binder(p.id, n, self.name_span(p.span, n), scope);
+                self.binder(p.id, n, self.name_span(Span::new(sub.span.end, p.span.end), n), scope);
                 self.pat(sub, scope);
             }
             PatKind::Ctor(_, ps) | PatKind::Tuple(ps) => {
@@ -2508,7 +2784,13 @@ impl Nodes {
                     self.expr(a);
                 }
             }
-            Field(a, ..) | Unary(_, a) | Ascribe(a, _) | Assert(a) | Try(a) => self.expr(a),
+            Field(a, ..) | Unary(_, a) | Ascribe(a, _) | Assert(a) | Try(a) | NamedArg { value: a, .. } => self.expr(a),
+            Comprehension { binders, body, .. } => {
+                for p in binders {
+                    self.pat(p, body.span);
+                }
+                self.expr(body);
+            }
             Index(a, b) | Binary(_, a, b) => {
                 self.expr(a);
                 self.expr(b);

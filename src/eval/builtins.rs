@@ -5,12 +5,12 @@
 use std::cmp::Ordering;
 use std::rc::Rc;
 
-use crate::core_ir::{Atom, BuiltinOp, CmpOp, EffectDef, IrType, NumOp, ScalarKind};
-use crate::host::{DirValue, HostIoError};
+use crate::core_ir::{Atom, BuiltinOp, CmpOp, CoreTrait, EffectDef, IrType, NumOp, ScalarKind};
+use crate::host::{DirValue, HostEnv, HostIoError, IoKind, CAPS_DENIED_PREFIX};
 
 use super::machine::{Machine, R};
 use super::trap::{EvalError, TrapCategory};
-use super::value::{compare_checked, key_cmp_checked, show, show_float, Value};
+use super::value::{compare_checked, show, show_float, Value};
 
 impl<'p, 'h> Machine<'p, 'h> {
     // ---- host effects ---------------------------------------------------
@@ -22,7 +22,7 @@ impl<'p, 'h> Machine<'p, 'h> {
         Ok(())
     }
 
-    pub(super) fn host_op(&mut self, e: &'p EffectDef, op: u32, args: Vec<Value<'p>>) -> R<Value<'p>> {
+    pub(super) fn host_op(&mut self, e: &'p EffectDef, op: u32, args: Vec<Value<'p>>, spawn_inherit: Option<Vec<String>>) -> R<Value<'p>> {
         let ename = e.name.rsplit("::").next().unwrap_or(&e.name);
         let oname = e.ops.get(op as usize).map(|o| o.name.as_str()).unwrap_or("?");
         let str_arg = |i: usize| -> Option<Rc<str>> {
@@ -77,12 +77,12 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             ("ReadFS", "read_file") => {
                 let p = str_arg(0).ok_or_else(|| bad(self))?;
-                let r = self.host.read_file(&p).map(|s| Value::Str(Rc::from(s)));
+                let r = self.unless_denied(&p, |m| format!("ker.caps: {m}"), |h| h.read_file(&p)).map(|s| Value::Str(Rc::from(s)));
                 self.io_result(r, &p)
             }
             ("WriteFS", "write_file") => {
                 let (p, c) = (str_arg(0).ok_or_else(|| bad(self))?, str_arg(1).ok_or_else(|| bad(self))?);
-                let r = self.host.write_file(&p, &c).map(|()| Value::Unit);
+                let r = self.unless_denied(&p, |m| format!("ker.caps: {m}"), |h| h.write_file(&p, &c)).map(|()| Value::Unit);
                 self.io_result(r, &p)
             }
             ("Clock", "now_ms") => Ok(Value::Int(self.host.now_ms())),
@@ -103,13 +103,13 @@ impl<'p, 'h> Machine<'p, 'h> {
             // host answers (see `HostEnv::env_var`).
             ("Env", "env_var") => {
                 let name = str_arg(0).ok_or_else(|| bad(self))?;
-                let r = self.host.env_var(&name);
+                let r = self.unless_denied(&name, str::to_string, |h| h.env_var(&name));
                 let Some(ot) = self.prog.std_type("Option") else { return Err(self.internal("std Option is missing")) };
                 let r = r.map(|v| match v {
                     None => Value::Ctor(ot, 0, self.empty.clone()),
                     Some(s) => Value::Ctor(ot, 1, Rc::from(vec![Value::Str(Rc::from(s))])),
                 });
-                let shown = if name.starts_with(crate::host::CAPS_DENIED_PREFIX) { String::new() } else { name.to_string() };
+                let shown = if name.starts_with(CAPS_DENIED_PREFIX) { String::new() } else { name.to_string() };
                 self.io_result(r, &shown)
             }
             // v1.2 `ker.caps` scope checks (synthetic, never handled or
@@ -124,17 +124,18 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             ("CapsScope", "scope_spawn") => {
                 let spec = str_arg(0).ok_or_else(|| bad(self))?;
-                self.host.check_spawn_scope(&spec);
+                self.spawn_inherit = crate::host::caps_scope_spawn(&spec);
                 Ok(Value::Unit)
             }
             // Wave 6A (DB-1): the dynamic scope (`crate::pkg::scope`).
             ("CapsScope", "scope_enter") => {
                 let spec = str_arg(0).ok_or_else(|| bad(self))?;
-                let next = crate::host::caps_dyn_union(&self.caps_dyn, &spec);
-                Ok(Value::Str(Rc::from(std::mem::replace(&mut self.caps_dyn, next))))
+                let token = self.caps_scope.enter(spec);
+                Ok(Value::Str(Rc::from(token.to_string())))
             }
             ("CapsScope", "scope_leave") => {
-                self.caps_dyn = str_arg(0).ok_or_else(|| bad(self))?.to_string();
+                let token = str_arg(0).and_then(|t| t.parse().ok()).ok_or_else(|| bad(self))?;
+                self.caps_scope.leave(token);
                 Ok(Value::Unit)
             }
             ("CapsScope", "scope_path") => {
@@ -143,21 +144,21 @@ impl<'p, 'h> Machine<'p, 'h> {
                 // probes of an instrumented site (a refused path stays
                 // refused).
                 let mut cur = path.to_string();
-                let active: Vec<String> = self.caps_dyn.split('\u{1}').filter(|p| !p.is_empty()).map(str::to_string).collect();
-                for pkg in active {
-                    let Some(entry) = crate::host::caps_table_entry(&table, &pkg) else { continue };
+                for pkg in self.caps_scope.packages() {
+                    let Some(entry) = crate::host::caps_table_entry(&table, pkg) else { continue };
                     let dirs = entry.split_once('\u{1}').map_or("", |(_, d)| d);
-                    let probe = format!("{}{}\u{1}{}\u{1}{}\u{1}{}", crate::host::CAPS_PROBE_MAGIC, pkg, mode, dirs, cur);
-                    cur = match self.host.read_file(&probe) {
-                        Ok(s) => s,
-                        Err(_) => format!("{}dependency `{}`: the scope probe failed", crate::host::CAPS_DENIED_PREFIX, pkg),
-                    };
+                    let spec = format!("{}\u{1}{}\u{1}{}", pkg, mode, dirs);
+                    cur = self.host.check_path_scope(&spec, &cur);
                 }
                 Ok(Value::Str(Rc::from(cur)))
             }
             ("CapsScope", "scope_view") => {
                 let table = str_arg(0).ok_or_else(|| bad(self))?;
-                Ok(Value::Str(Rc::from(crate::host::caps_dyn_view(&self.caps_dyn, &table))))
+                Ok(Value::Str(Rc::from(crate::host::caps_scope_view(&self.caps_scope.packages(), &table))))
+            }
+            ("CapsScope", "scope_probe") => {
+                let (spec, path) = (str_arg(0).ok_or_else(|| bad(self))?, str_arg(1).ok_or_else(|| bad(self))?);
+                Ok(Value::Str(Rc::from(self.host.check_path_scope(&spec, &path))))
             }
             ("Net", _) => {
                 use crate::json::Json;
@@ -171,7 +172,9 @@ impl<'p, 'h> Machine<'p, 'h> {
                         _ => Json::Null,
                     })
                     .collect();
-                let r = self.host.net(oname, &jargs);
+                // `net_connect`, `net_listen` and `net_dial` name the host first.
+                let host = str_arg(0).unwrap_or_else(|| Rc::from(""));
+                let r = self.unless_denied(&host, |m| format!("E_NET_DENIED: ker.caps: {m}"), |h| h.net(oname, &jargs));
                 match oname {
                     "net_port" => Ok(Value::Int(r.ok().and_then(|j| j.as_i64()).unwrap_or(-1))),
                     "net_close" => Ok(Value::Unit),
@@ -180,19 +183,18 @@ impl<'p, 'h> Machine<'p, 'h> {
                         let r = r.and_then(|j| {
                             crate::host::hex_bytes(j.as_str().unwrap_or("x"))
                                 .map(|b| Value::Bytes(Rc::from(b)))
-                                .ok_or_else(|| crate::host::HostIoError { kind: crate::host::IoKind::Other, message: "E_NET_IO: malformed byte reply".into() })
+                                .ok_or_else(|| HostIoError { kind: IoKind::Other, message: "E_NET_IO: malformed byte reply".into() })
                         });
                         self.io_result(r, "")
                     }
                     "net_write_bytes" => self.io_result(r.map(|j| Value::Int(j.as_i64().unwrap_or(-1))), ""),
                     _ => {
-                        let host = str_arg(0).map(|s| s.to_string()).unwrap_or_default();
-                        let host = if host.starts_with(crate::host::CAPS_DENIED_PREFIX) { String::new() } else { host };
-                        self.io_result(r.map(|j| Value::Int(j.as_i64().unwrap_or(-1))), &host)
+                        let shown = if host.starts_with(CAPS_DENIED_PREFIX) { "" } else { &host };
+                        self.io_result(r.map(|j| Value::Int(j.as_i64().unwrap_or(-1))), shown)
                     }
                 }
             }
-            ("Process", "spawn") => self.process_spawn(e, op, &args),
+            ("Process", "spawn") => self.process_spawn(e, op, &args, spawn_inherit),
             _ => Err(self.trap(TrapCategory::UnhandledEffect, "E_UNHANDLED_EFFECT", format!("the runtime does not provide `{}.{}`", e.name, oname))),
         };
         self.check_host_fatal()?;
@@ -201,9 +203,10 @@ impl<'p, 'h> Machine<'p, 'h> {
 
     /// `std::process` `Process.spawn(spec, timeout_ms)` on the host: the
     /// spec struct (`program`, `args`, `env`, `clear_env`, `cwd`, `stdin`)
-    /// as JSON, the reply as `Result[ProcessOutput, ProcessError]` (types
-    /// read off the operation's declared result).
-    fn process_spawn(&mut self, e: &'p EffectDef, op: u32, args: &[Value<'p>]) -> R<Value<'p>> {
+    /// as JSON, plus `inherit` for a restricted package's spawn, the reply
+    /// as `Result[ProcessOutput, ProcessError]` (types read off the
+    /// operation's declared result).
+    fn process_spawn(&mut self, e: &'p EffectDef, op: u32, args: &[Value<'p>], inherit: Option<Vec<String>>) -> R<Value<'p>> {
         use crate::json::Json;
         let bad = |m: &Self| m.internal("`Process.spawn` received arguments of the wrong type");
         let ret = e.ops.get(op as usize).map(|o| &o.ret);
@@ -233,7 +236,7 @@ impl<'p, 'h> Machine<'p, 'h> {
             Some(Value::Ctor(_, _, inner)) if !inner.is_empty() => s(&inner[0]),
             _ => Json::Null,
         };
-        let req = Json::obj()
+        let mut req = Json::obj()
             .with("program", f.first().map(s).unwrap_or(Json::Null))
             .with("args", f.get(1).map(strs).unwrap_or(Json::Array(vec![])))
             .with("env", env)
@@ -244,6 +247,9 @@ impl<'p, 'h> Machine<'p, 'h> {
                 Some(Value::Int(n)) => *n,
                 _ => 0,
             }));
+        if let Some(names) = inherit {
+            req = req.with("inherit", Json::Array(names.into_iter().map(Json::Str).collect()));
+        }
         let (rt, out_t, err_t) = (*rt, *out_t, *err_t);
         Ok(match self.host.process(&req) {
             Ok(j) => {
@@ -379,8 +385,9 @@ impl<'p, 'h> Machine<'p, 'h> {
         }))
     }
 
-    pub(super) fn builtin(&mut self, op: BuiltinOp, args: &'p [Atom], mv: Option<&[u32]>) -> R<Value<'p>> {
+    pub(super) fn builtin(&mut self, op: BuiltinOp, args: &'p [Atom], arg_types: &'p [IrType], mv: Option<&[u32]>) -> R<Value<'p>> {
         use BuiltinOp::*;
+        let ty0 = arg_types.first();
         let mut operands: [Value<'p>; 3] = Default::default();
         for (i, x) in args.iter().enumerate().take(3) {
             operands[i] = self.arg(x, mv);
@@ -470,11 +477,16 @@ impl<'p, 'h> Machine<'p, 'h> {
                 Value::Bool((x - y).abs() <= tol)
             }
             Compare(cmp) => {
-                let o = if self.core.is_empty() { compare_checked(&a, &b, false).map_err(|_| self.too_deep())? } else { self.compare_hooked(&a, &b, matches!(cmp, CmpOp::Eq | CmpOp::Ne))? };
+                let o = if self.core.is_empty() {
+                    compare_checked(&a, &b, false).map_err(|_| self.too_deep())?
+                } else {
+                    let hook = if matches!(cmp, CmpOp::Eq | CmpOp::Ne) { CoreTrait::Eq } else { CoreTrait::Ord };
+                    Some(self.cmp_hooked(&a, &b, hook, ty0)?)
+                };
                 Self::comparison(cmp, o)
             }
             TotalCmp => {
-                let o = if self.core.is_empty() { key_cmp_checked(&a, &b).map_err(|_| self.too_deep())? } else { self.total_cmp_hooked(&a, &b)? };
+                let o = self.cmp_hooked(&a, &b, CoreTrait::Ord, ty0)?;
                 let Some(ty) = self.ordering_ty else { return Err(self.internal("std Ordering is missing")) };
                 let tag = match o {
                     Ordering::Less => 0,
@@ -484,7 +496,7 @@ impl<'p, 'h> Machine<'p, 'h> {
                 Value::Ctor(ty, tag, self.empty.clone())
             }
             Show if !self.core.is_empty() => {
-                let v = self.shown(&a)?;
+                let v = self.shown(&a, ty0)?;
                 Value::Str(Rc::from(show(self.prog, &v)))
             }
             Show => Value::Str(Rc::from(show(self.prog, &a))),
@@ -542,6 +554,10 @@ impl<'p, 'h> Machine<'p, 'h> {
                 let m = self.string(&a)?;
                 return Err(self.trap(TrapCategory::Panic, "E_TRAP_PANIC", m.to_string()));
             }
+            BoundsTrap => {
+                let m = self.string(&a)?;
+                return Err(self.trap(TrapCategory::Bounds, "E_TRAP_BOUNDS", m.to_string()));
+            }
             IsolateRun => {
                 let r = self.isolate_call(&a)?;
                 let Some(rt) = self.prog.std_type("Result") else { return Err(self.internal("std Result is missing")) };
@@ -557,14 +573,20 @@ impl<'p, 'h> Machine<'p, 'h> {
                 self.task_scope = self.task_scope.checked_add(1).ok_or_else(|| self.internal("task scope exhausted"))?;
                 Value::Int(self.task_scope)
             }
-            SharedNew => Value::Shared(super::value::SharedValue::new(a, self.shared_stats.clone())
-                .ok_or_else(|| self.trap(TrapCategory::Internal, "E_TRAP_SHARED", "shared::new: the value cannot be shared"))?),
+            SharedNew => Value::Shared(
+                Some(a)
+                    .filter(|v| !self.thread_bound(v))
+                    .and_then(|v| super::value::SharedValue::new(v, self.shared_stats.clone()))
+                    .ok_or_else(|| self.trap(TrapCategory::Internal, "E_TRAP_SHARED", "shared::new: the value cannot be shared"))?,
+            ),
             SharedRead | SharedSwap => {
                 let Value::Shared(cell) = &a else { return Err(self.internal("shared: not a cell handle")) };
                 if op == SharedRead {
                     cell.read()
+                } else if self.thread_bound(&b) {
+                    return Err(self.trap(TrapCategory::Internal, "E_TRAP_SHARED", "shared::swap: the value cannot be shared"));
                 } else {
-                    cell.swap(b).ok_or_else(|| self.trap(TrapCategory::Internal, "E_TRAP_SHARED", "shared::swap: cyclic or non-transferable snapshot"))?
+                    cell.swap(b).ok_or_else(|| self.trap(TrapCategory::Internal, "E_TRAP_SHARED", "shared::swap: the value refers back to this cell, so storing it would make a cycle"))?
                 }
             }
             StrSplit => {
@@ -689,7 +711,8 @@ impl<'p, 'h> Machine<'p, 'h> {
                     Value::Bool(b) => crate::fmt_spec::FmtVal::Bool(*b),
                     Value::Str(s) => crate::fmt_spec::FmtVal::Str(s),
                     other => {
-                        shown = show(self.prog, other);
+                        let s = self.shown(other, ty0)?;
+                        shown = self.string(&s)?.to_string();
                         crate::fmt_spec::FmtVal::Str(&shown)
                     }
                 };
@@ -700,17 +723,19 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             DebugTrace => {
                 let label = self.string(&a)?;
-                let line = format!("[debug_trace] {}: {}\n", label, show(self.prog, &b));
+                let shown = if self.core.is_empty() { b.clone() } else { self.shown(&b, arg_types.get(1))? };
+                let line = format!("[debug_trace] {}: {}\n", label, show(self.prog, &shown));
                 self.host.eprint(&line);
                 self.check_host_fatal()?;
                 b
             }
             OpenReadDir | OpenWriteDir => {
                 let path = self.string(&a)?;
+                let denied = |m: &str| format!("cannot open directory: ker.caps: {m}");
                 let r = if op == OpenReadDir {
-                    self.host.open_read_dir(&path).map(|h| Value::Dir(DirValue::Read(h)))
+                    self.unless_denied(&path, denied, |h| h.open_read_dir(&path)).map(|h| Value::Dir(DirValue::Read(h)))
                 } else {
-                    self.host.open_write_dir(&path).map(|h| Value::Dir(DirValue::Write(h)))
+                    self.unless_denied(&path, denied, |h| h.open_write_dir(&path)).map(|h| Value::Dir(DirValue::Write(h)))
                 };
                 self.check_host_fatal()?;
                 // `Err(IoError)` on failure: the lowering throws it.
@@ -732,6 +757,14 @@ impl<'p, 'h> Machine<'p, 'h> {
     /// `Option`; `saturating_*` clamp.
     fn num(&self, op: NumOp, kind: ScalarKind, a: Value<'p>, b: Value<'p>) -> R<Value<'p>> {
         if kind.is_float() {
+            if kind == ScalarKind::F32 && op == NumOp::FromInt {
+                return match &a {
+                    Value::Int(n) => Ok(Value::F32(*n as f32)),
+                    Value::Float(x) => Ok(Value::F32(*x as f32)),
+                    Value::F32(x) => Ok(Value::F32(*x)),
+                    _ => Err(self.internal("expected a float")),
+                };
+            }
             let f = |v: &Value| -> R<f64> {
                 match v {
                     Value::Float(x) => Ok(*x),
@@ -885,6 +918,19 @@ impl<'p, 'h> Machine<'p, 'h> {
         };
         self.check_host_fatal()?;
         self.io_result(r, &p)
+    }
+
+    /// `call` on the host, unless `arg` is a `ker.caps` denial marker: a
+    /// path, environment name or host that an instrumented scope check
+    /// refused ([`crate::pkg::scope`]). That is refused here with
+    /// `PermissionDenied`, worded by `denied`, and no host is called: no
+    /// `HostEnv` ever sees a denied argument, so none can record, replay or
+    /// act on one.
+    fn unless_denied<T>(&mut self, arg: &str, denied: fn(&str) -> String, call: impl FnOnce(&mut dyn HostEnv) -> Result<T, HostIoError>) -> Result<T, HostIoError> {
+        match arg.strip_prefix(CAPS_DENIED_PREFIX) {
+            Some(m) => Err(HostIoError { kind: IoKind::PermissionDenied, message: denied(m) }),
+            None => call(&mut *self.host),
+        }
     }
 
     /// A host I/O outcome as the program's `Result[_, IoError]`.

@@ -150,10 +150,19 @@ impl EvalError {
         }
     }
 
+    /// The heading of the rendered error. A tensor shape mismatch shares the
+    /// category `bounds` with an index out of range, not its heading.
+    fn title(&self) -> String {
+        match self.code.as_str() {
+            "E_TENSOR_SHAPE" => "RUNTIME ERROR: TENSOR SHAPE".into(),
+            _ => self.category.title(),
+        }
+    }
+
     /// Plain-English rendering, with a source snippet when `sources` is given.
     pub fn render(&self, prog_sources: &[String], sources: Option<&SourceMap>) -> String {
         let mut out = String::new();
-        let header = format!("-- {} ", self.category.title());
+        let header = format!("-- {} ", self.title());
         let loc = self.location(prog_sources, sources).map(|l| format!(" {}", crate::diag::escape_controls(&l))).unwrap_or_default();
         let dashes = 72usize.saturating_sub(header.len() + loc.len()).max(3);
         out.push_str(&header);

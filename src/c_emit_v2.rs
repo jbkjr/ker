@@ -9,7 +9,7 @@
 //!   `gcc -std=c11 -O2 -Wall -Wextra -Werror -Wmisleading-indentation -fstrict-aliasing`
 
 use crate::lir::*;
-use crate::mir::{Instance, Label, Literal, Sym};
+use crate::mir::{Label, Literal, SpanId, Sym};
 pub use crate::native_tail::tco_violations;
 use crate::native_tail::{Backedge, TailPlan};
 use crate::verify_lir::verify_lir_for_emission;
@@ -1041,7 +1041,29 @@ fn validate_extern_c_name(sym: &Sym) -> Result<String, String> {
 
 fn validate_export_suffix(sym: &Sym) -> Result<String, String> {
     let name = raw_symbol_name(sym);
-    validate_c11_ident_base("export", sym, &name)?;
+    if sym.2.path.is_empty() || sym.2.path.iter().any(|s| s.is_empty()) || name.is_empty() {
+        return Err(format!("export symbol {sym:?} produces empty C identifier"));
+    }
+    if name.starts_with('_') {
+        return Err(format!(
+            "export symbol `{name}` uses reserved leading `_` C11 identifier"
+        ));
+    }
+    if name.contains("__") {
+        return Err(format!(
+            "export symbol `{name}` contains reserved `__` sequence"
+        ));
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphabetic()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return Err(format!(
+            "export symbol `{name}` is not a valid ASCII C11 identifier"
+        ));
+    }
     Ok(name)
 }
 
@@ -1080,8 +1102,7 @@ fn size_align(lir: &Lir, r: Rep) -> (u32, u32) {
         | Rep::Ref(_)
         | Rep::Evidence
         | Rep::Prompt
-        | Rep::Token(_)
-        | Rep::FnPtr(_) => (8, 8),
+        | Rep::Token(_) => (8, 8),
         Rep::Erased => (16, 8),
         Rep::Pod(k) => {
             let d = &lir.layouts[k.index()];
@@ -1116,7 +1137,7 @@ fn is_zst(lir: &Lir, r: Rep) -> bool {
 
 struct FinSite {
     id: usize,
-    target: Target,
+    fin: Sym,
     args: Vec<V>,
 }
 
@@ -1471,8 +1492,6 @@ struct Emitter<'a> {
     label_keys: BTreeMap<Label, u64>,
     scoped_labels: BTreeSet<Label>,
     uses_net: bool,
-    cyclic_sigs: BTreeSet<Sig>,
-    sig_order: Vec<Sig>,
     pod_order: Vec<Layout>,
     immortal_singletons: BTreeSet<(Layout, u16)>,
     tape_posts: BTreeSet<Sym>,
@@ -1556,7 +1575,7 @@ impl<'a> Emitter<'a> {
         // ambient labels (static injective interned keys starting at 1, bit 63 always 0).
         let mut scoped_labels = BTreeSet::new();
         for h in &lir.handlers {
-            if h.scoped_instance || matches!(h.label.instance, Instance::Skolem(_)) {
+            if h.scoped_instance {
                 scoped_labels.insert(h.label.clone());
             }
         }
@@ -1580,12 +1599,8 @@ impl<'a> Emitter<'a> {
                 for (_, op, _) in &block.insts {
                     match op {
                         Op::RtCall(rt, _) if is_net(rt) => uses_net = true,
-                        Op::Mask(_, lbl) | Op::MaskBehind(_, lbl, _) | Op::DupEvidence(_, lbl) => {
-                            if matches!(lbl.instance, Instance::Skolem(_)) {
-                                scoped_labels.insert(lbl.clone());
-                            } else if !scoped_labels.contains(lbl)
-                                && !label_keys.contains_key(lbl)
-                            {
+                        Op::Mask(_, lbl) | Op::MaskBehind(_, lbl, _) | Op::Reindex(_, lbl, _, _) => {
+                            if !scoped_labels.contains(lbl) && !label_keys.contains_key(lbl) {
                                 label_keys.insert(lbl.clone(), next_label_key);
                                 next_label_key += 1;
                             }
@@ -1608,7 +1623,7 @@ impl<'a> Emitter<'a> {
                                 closure_envs.entry(cs).or_default().insert(*env, code.clone());
                             }
                             if caps.is_empty() {
-                                let tag = lir.layouts[env.index()].tags.iter().next().copied();
+                                let tag = lir.layouts[env.index()].tag_slots.keys().next().copied();
                                 immortal_singletons.insert((*env, tag.unwrap_or(0)));
                             }
                         }
@@ -1624,9 +1639,7 @@ impl<'a> Emitter<'a> {
                     closure_envs.entry(*cs).or_default();
                 }
                 if let Term::Perform { label, .. } = &block.end.0 {
-                    if matches!(label.instance, Instance::Skolem(_)) {
-                        scoped_labels.insert(label.clone());
-                    } else if !scoped_labels.contains(label) && !label_keys.contains_key(label) {
+                    if !scoped_labels.contains(label) && !label_keys.contains_key(label) {
                         label_keys.insert(label.clone(), next_label_key);
                         next_label_key += 1;
                     }
@@ -1662,7 +1675,6 @@ impl<'a> Emitter<'a> {
             }
         }
 
-        let (sig_order, cyclic_sigs) = compute_sig_order(lir);
         let pod_order = compute_pod_order(lir);
 
         Self {
@@ -1675,8 +1687,6 @@ impl<'a> Emitter<'a> {
             label_keys,
             scoped_labels,
             uses_net,
-            cyclic_sigs,
-            sig_order,
             pod_order,
             immortal_singletons,
             tape_posts,
@@ -1784,6 +1794,20 @@ impl<'a> Emitter<'a> {
         reps.iter().map(|r| self.rep_bytes(*r)).fold(256u64, u64::saturating_add)
     }
 
+    /// Stack bytes for by-value `Pod` copies: at `-O0` clang may keep a
+    /// stack temporary for every use of a `Pod` value, by an operation, a
+    /// terminator or a block edge, so each use counts twice its size.
+    fn pod_operand_bytes(&self, fun: &Fun) -> u64 {
+        use crate::lower_lir::{lir_op_uses, lir_term_uses};
+        fun.blocks
+            .iter()
+            .flat_map(|b| b.insts.iter().flat_map(|(_, op, _)| lir_op_uses(op)).chain(lir_term_uses(&b.end.0)))
+            .map(|v| fun.vals[v.index()].rep)
+            .filter(|r| matches!(r, Rep::Pod(_)))
+            .map(|r| self.rep_bytes(r).saturating_mul(2))
+            .fold(0, u64::saturating_add)
+    }
+
     fn c_type(&self, rep: Rep) -> String {
         match rep {
             Rep::Unit | Rep::U8 | Rep::Bool => "uint8_t".to_string(),
@@ -1801,7 +1825,6 @@ impl<'a> Emitter<'a> {
             Rep::Erased => "KtValue".to_string(),
             Rep::Evidence => "KtEvidence".to_string(),
             Rep::Prompt => "KtPrompt *".to_string(),
-            Rep::FnPtr(s) => format!("KtFn_{}", s.0),
         }
     }
 
@@ -1821,13 +1844,6 @@ impl<'a> Emitter<'a> {
             Rep::Ref(_) | Rep::Token(_) | Rep::Prompt => "NULL".to_string(),
             Rep::Evidence => "(KtEvidence)NULL".to_string(),
             Rep::Erased => "kt_unit()".to_string(),
-            Rep::FnPtr(s) => {
-                if self.cyclic_sigs.contains(&s) {
-                    format!("(KtFn_{}){{NULL}}", s.0)
-                } else {
-                    "NULL".to_string()
-                }
-            }
         }
     }
 
@@ -1876,7 +1892,6 @@ impl<'a> Emitter<'a> {
             self.emit_device_support();
         }
         self.emit_pod_forward_decls();
-        self.emit_sig_typedefs();
         self.emit_layouts();
         self.emit_immortal_singletons();
         self.emit_image_table();
@@ -1903,6 +1918,7 @@ impl<'a> Emitter<'a> {
             self.emit_stack_policy();
             self.emit_exports_cli()?;
         } else {
+            self.out.push_str("KT_MAYBE_UNUSED static size_t kt_program_worker_stack(void) { return (size_t)8 << 20; }\n\n");
             self.emit_exports();
         }
         if let EmitMode::Exe { entry } = self.mode.clone() {
@@ -1946,7 +1962,6 @@ r#"/* Generated by Ker v0.2b LIR -> C11 emitter (c_emit_v2.rs). */
 #define KT_XSTR(x) KT_STR_(x)
 
 _Static_assert(KT_D_BUILTIN_COUNT == 10, "builtin descriptor count mismatch");
-_Static_assert(sizeof(void (*)(void)) <= sizeof(uint64_t), "fnptr ABI");
 
 KT_MAYBE_UNUSED static inline double kt_f64_from_bits(uint64_t kt_bits) {
     double kt_d;
@@ -2253,22 +2268,31 @@ KT_MAYBE_UNUSED _Noreturn static void kt_c6_panic_trap(KtCtx *kt_ctx, const KtSt
 KT_MAYBE_UNUSED static uint8_t kt_c6_panic(KtCtx *kt_ctx, const KtStorage *kt_m) {
     kt_c6_panic_trap(kt_ctx, kt_m);
 }
+KT_MAYBE_UNUSED _Noreturn static void kt_c6_bounds_trap_do(KtCtx *kt_ctx, const KtStorage *kt_m) {
+    static _Thread_local char kt_buf[512];
+    snprintf(kt_buf, sizeof kt_buf, "bounds: %.*s", (int)(kt_m->bytes > 480 ? 480 : kt_m->bytes), (const char *)kt_m->data);
+    kt_trap(kt_ctx, KT_ERR_BOUNDS, 0U, kt_buf);
+}
+KT_MAYBE_UNUSED static uint8_t kt_c6_bounds_trap(KtCtx *kt_ctx, const KtStorage *kt_m) {
+    kt_c6_bounds_trap_do(kt_ctx, kt_m);
+}
 /* v0.6-rc2 (FB2): one atomic step. The displaced value is copied out under
  * the cell's writer lock (kt_rcu_swap_copy), so concurrent swaps never
  * return the same old value or lose one (a read followed by a swap did). */
 KT_MAYBE_UNUSED static KtValue kt_c6_shared_swap(KtCtx *kt_ctx, const KtStorage *kt_h, KtValue kt_v) {
     KtValue kt_old = kt_unit();
     int kt_e = kt_rcu_swap_copy(kt_rcu_handle_cell(kt_ctx, kt_h), kt_ctx, kt_v, &kt_old);
-    if (kt_e == KT_RCU_E_CYCLE) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, "shared::swap: cyclic snapshot");
+    if (kt_e == KT_RCU_E_CYCLE) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, "shared::swap: the value refers back to this cell, so storing it would make a cycle");
     if (kt_e != KT_RCU_OK) {
         kt_trap(kt_ctx, kt_e == KT_RCU_E_NOMEM ? KT_ERR_OOM : KT_ERR_THREAD, 0U, "shared::swap: the value cannot be shared");
     }
     return kt_old;
 }
 /* The process-wide work-stealing pool behind `par_map` (one per program). */
+static size_t kt_program_worker_stack(void);
 static pthread_once_t kt_c6_pool_once = PTHREAD_ONCE_INIT;
 static KtPool *kt_c6_pool_v;
-static void kt_c6_pool_init(void) { kt_c6_pool_v = kt_pool_new(0U); }
+static void kt_c6_pool_init(void) { kt_c6_pool_v = kt_pool_new_stack(0U, kt_program_worker_stack()); }
 KT_MAYBE_UNUSED static KtPool *kt_c6_pool(void) {
     pthread_once(&kt_c6_pool_once, kt_c6_pool_init);
     return kt_c6_pool_v;
@@ -2541,29 +2565,6 @@ static int kt_c6_utf8_ok(const unsigned char *kt_s, size_t kt_n) {
     return 1;
 }
 
-/* A strict dotted-quad IPv4 literal: exactly four decimal octets of one to
- * three digits, each at most 255, and no leading zeros (`010.0.0.1` is
- * rejected rather than read as decimal or octal, as Rust's parser does). */
-static int kt_c6_ipv4(const char *kt_s, struct in_addr *kt_out) {
-    uint32_t kt_v = 0;
-    for (int kt_part = 0; kt_part < 4; kt_part++) {
-        if (kt_part > 0 && *kt_s++ != '.') return 0;
-        if (*kt_s < '0' || *kt_s > '9') return 0;
-        if (kt_s[0] == '0' && kt_s[1] >= '0' && kt_s[1] <= '9') return 0;
-        unsigned kt_o = 0;
-        int kt_d = 0;
-        while (*kt_s >= '0' && *kt_s <= '9') {
-            if (++kt_d > 3) return 0;
-            kt_o = kt_o * 10U + (unsigned)(*kt_s++ - '0');
-        }
-        if (kt_o > 255U) return 0;
-        kt_v = (kt_v << 8) | kt_o;
-    }
-    if (*kt_s != '\0') return 0;
-    kt_out->s_addr = htonl(kt_v);
-    return 1;
-}
-
 /* net_addr: E_NET_DENIED for a refused scope probe, E_NET_INVALID for a
  * port out of range or a host that is not an IP literal or `localhost`.
  * An IPv6 literal may be written bare (`::1`) or bracketed (`[::1]`). */
@@ -2588,59 +2589,32 @@ static int32_t kt_c6_net_addr(KtCtx *kt_ctx, const KtStorage *kt_host, int64_t k
         snprintf(kt_m, sizeof kt_m, "E_NET_INVALID: port %" PRId64 " is out of range", kt_port);
         return kt_c6_net_fail(kt_ctx, KT_IO_INVALID_INPUT, kt_m, kt_host, kt_err, kt_opath);
     }
-    char kt_buf[64];
-    int kt_ok = 0;
-    memset(kt_sa, 0, sizeof *kt_sa);
-    if (kt_hl < sizeof kt_buf && !memchr(kt_h, '\0', kt_hl)) {
-        memcpy(kt_buf, kt_h, kt_hl);
-        kt_buf[kt_hl] = '\0';
-        struct sockaddr_in *kt_v4 = (struct sockaddr_in *)(void *)kt_sa;
-        struct sockaddr_in6 *kt_v6 = (struct sockaddr_in6 *)(void *)kt_sa;
-        int kt_local = kt_hl == 9;
-        for (size_t kt_i = 0; kt_local && kt_i < 9; kt_i++) {
-            char kt_c = kt_buf[kt_i];
-            if (kt_c >= 'A' && kt_c <= 'Z') kt_c = (char)(kt_c - 'A' + 'a');
-            if (kt_c != "localhost"[kt_i]) kt_local = 0;
-        }
-        if (kt_local) {
-            kt_v4->sin_family = AF_INET;
-            kt_v4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            kt_v4->sin_port = htons((uint16_t)kt_port);
-            *kt_len = (socklen_t)sizeof *kt_v4;
-            kt_ok = 1;
-        } else if (kt_c6_ipv4(kt_buf, &kt_v4->sin_addr)) {
-            kt_v4->sin_family = AF_INET;
-            kt_v4->sin_port = htons((uint16_t)kt_port);
-            *kt_len = (socklen_t)sizeof *kt_v4;
-            kt_ok = 1;
-        } else if (kt_hl >= 2 && kt_buf[0] == '[' && kt_buf[kt_hl - 1] == ']') {
-            kt_buf[kt_hl - 1] = '\0';
-            const char *kt_v6s = kt_buf + 1;
-            const char *kt_dot = strchr(kt_v6s, '.');
-            const char *kt_col = kt_dot ? strrchr(kt_v6s, ':') : NULL;
-            struct in_addr kt_tail_v4;
-            if (!strchr(kt_v6s, '%')
-                && (!kt_dot || (kt_col && kt_c6_ipv4(kt_col + 1, &kt_tail_v4)))
-                && inet_pton(AF_INET6, kt_v6s, &kt_v6->sin6_addr) == 1) {
-                kt_v6->sin6_family = AF_INET6;
-                kt_v6->sin6_port = htons((uint16_t)kt_port);
-                *kt_len = (socklen_t)sizeof *kt_v6;
-                kt_ok = 1;
-            }
-        } else if (strchr(kt_buf, ':') && !strchr(kt_buf, '%')) {
-            const char *kt_dot = strchr(kt_buf, '.');
-            const char *kt_col = kt_dot ? strrchr(kt_buf, ':') : NULL;
-            struct in_addr kt_tail_v4;
-            if ((!kt_dot || (kt_col && kt_c6_ipv4(kt_col + 1, &kt_tail_v4)))
-                && inet_pton(AF_INET6, kt_buf, &kt_v6->sin6_addr) == 1) {
-                kt_v6->sin6_family = AF_INET6;
-                kt_v6->sin6_port = htons((uint16_t)kt_port);
-                *kt_len = (socklen_t)sizeof *kt_v6;
-                kt_ok = 1;
-            }
-        }
+    int kt_local = kt_hl == 9;
+    for (size_t kt_i = 0; kt_local && kt_i < 9; kt_i++) {
+        char kt_c = kt_h[kt_i];
+        if (kt_c >= 'A' && kt_c <= 'Z') kt_c = (char)(kt_c - 'A' + 'a');
+        if (kt_c != "localhost"[kt_i]) kt_local = 0;
     }
-    if (kt_ok) return KT_IO_OK;
+    int kt_family = 0;
+    uint8_t kt_addr[16] = { 127, 0, 0, 1 };
+    if (kt_local) kt_family = 4;
+    memset(kt_sa, 0, sizeof *kt_sa);
+    if (kt_local || kt_host_ip_literal(kt_h, kt_hl, &kt_family, kt_addr)) {
+        if (kt_family == 4) {
+            struct sockaddr_in *kt_v4 = (struct sockaddr_in *)(void *)kt_sa;
+            kt_v4->sin_family = AF_INET;
+            kt_v4->sin_port = htons((uint16_t)kt_port);
+            memcpy(&kt_v4->sin_addr, kt_addr, 4);
+            *kt_len = (socklen_t)sizeof *kt_v4;
+        } else {
+            struct sockaddr_in6 *kt_v6 = (struct sockaddr_in6 *)(void *)kt_sa;
+            kt_v6->sin6_family = AF_INET6;
+            kt_v6->sin6_port = htons((uint16_t)kt_port);
+            memcpy(&kt_v6->sin6_addr, kt_addr, 16);
+            *kt_len = (socklen_t)sizeof *kt_v6;
+        }
+        return KT_IO_OK;
+    }
     char *kt_m = malloc(kt_hl + 64);
     if (!kt_m) return kt_c6_net_fail(kt_ctx, KT_IO_INVALID_INPUT, "E_NET_INVALID: bad host", kt_host, kt_err, kt_opath);
     size_t kt_o = 0;
@@ -2985,7 +2959,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
     ///
     /// Pods (FB1): a closure over an all-scalar tuple or record reaches the
     /// trampoline through `lower_mir`'s erased wrapper (`erase_pod_closure`),
-    /// which boxes with the program's own `Box#n` heap descriptor, so its
+    /// which boxes with the program's own `#box{n}` heap descriptor, so its
     /// signature here is `Erased`. A nominal struct is classified Pod only
     /// after MIR lowering; everywhere else the program boxes it with
     /// `Op::Box` on its Pod layout (`KtBox_N`, `kt_box_pod_N`) and unboxes
@@ -2996,11 +2970,12 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         let envs = self.closure_envs.clone();
         for arity in [1usize, 0] {
             let (head, elem) = if arity == 1 {
-                ("KT_MAYBE_UNUSED static KtValue kt_c6_pm_tramp(KtCtx *kt_ctx, KtValue kt_e, KtHeader *kt_clo, void *kt_aux) {\n    (void)kt_aux;\n    (void)kt_e;\n", "kt_e")
+                ("KT_MAYBE_UNUSED static KtValue kt_c6_pm_tramp(KtCtx *kt_ctx, KtValue kt_e, KtHeader *kt_clo, void *kt_aux) {\n    (void)kt_aux;\n    (void)kt_e;\n    KtEvFrame kt_root;\n    KtEvidence kt_ev = kt_ev_push_root(kt_ctx, &kt_root);\n    (void)kt_ev;\n", "kt_e")
             } else {
-                ("KT_MAYBE_UNUSED static KtValue kt_c6_iso_tramp(KtCtx *kt_ctx, KtValue kt_in, void *kt_aux) {\n    (void)kt_aux;\n    KtHeader *kt_clo = kt_in.u.p;\n    KtValue kt_r = kt_unit();\n", "")
+                ("KT_MAYBE_UNUSED static KtValue kt_c6_iso_tramp(KtCtx *kt_ctx, KtValue kt_in, void *kt_aux) {\n    (void)kt_aux;\n    KtEvidence kt_ev = NULL;\n    (void)kt_ev;\n    KtHeader *kt_clo = kt_in.u.p;\n    KtValue kt_r = kt_unit();\n", "")
             };
             self.out.push_str(head);
+            self.out.push_str("    KT_STACK_CHECK(kt_ctx, 1U);\n");
             if has_globals {
                 self.out.push_str("    if (!kt_ctx->globals) kt_init_program_globals(kt_ctx);\n");
             }
@@ -3010,8 +2985,9 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             self.out.push_str("    switch (kt_clo->desc_id) {\n");
             for (cs, bindings) in &envs {
                 let sig = self.lir.sigs[cs.index()].clone();
-                // A leading evidence parameter gets the root (empty) evidence:
-                // `par_map` and `isolate::run` take pure closures.
+                // A leading evidence parameter gets the root evidence:
+                // `par_map` and `isolate::run` take pure closures, and a task
+                // sees no handler outside it.
                 let ev = usize::from(sig.params.first().is_some_and(|p| p.rep == Rep::Evidence));
                 if sig.params.len() != arity + ev {
                     continue;
@@ -3020,7 +2996,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 let Ok(packed) = self.pack_kt_value_expr(sig.result.rep, "kt_x") else { continue };
                 let mut call_args = String::from("kt_ctx, kt_clo");
                 if ev == 1 {
-                    call_args.push_str(", (KtEvidence)NULL");
+                    call_args.push_str(", kt_ev");
                 }
                 let mut prep = String::new();
                 if arity == 1 {
@@ -3142,7 +3118,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             let packed = self.pack_kt_value_expr(g.val.rep, "kt_g")?;
             let _ = writeln!(
                 self.out,
-                "    {{\n        {cty} kt_g = {cname}(kt_ctx);\n        kt_ctx_set_global(kt_ctx, (size_t){gi}U, {packed});\n    }}"
+                "    {{\n        {cty} kt_g = {cname}(kt_ctx);\n        kt_finalizer_finish(kt_ctx);\n        if (kt_ctx->status != K_OK) return;\n        kt_ctx_set_global(kt_ctx, (size_t){gi}U, {packed});\n    }}"
             );
         }
         self.out.push_str("}\n\n");
@@ -3164,52 +3140,6 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         if any {
             self.out.push('\n');
         }
-    }
-
-    fn emit_sig_typedefs(&mut self) {
-        if self.lir.sigs.is_empty() {
-            return;
-        }
-        // Forward-declare struct wrappers for any cyclic function pointer signatures.
-        for &sig_id in &self.cyclic_sigs {
-            let _ = writeln!(
-                self.out,
-                "typedef struct KtFn_{0}_s KtFn_{0};",
-                sig_id.0
-            );
-        }
-        // Emit acyclic typedefs in topological order.
-        for &sig_id in &self.sig_order {
-            if self.cyclic_sigs.contains(&sig_id) {
-                continue;
-            }
-            let sig = &self.lir.sigs[sig_id.index()];
-            let ret = self.c_type(sig.result.rep);
-            let mut params = String::from("KtCtx *");
-            for p in &sig.params {
-                let _ = write!(params, ", {}", self.c_type(p.rep));
-            }
-            let _ = writeln!(
-                self.out,
-                "typedef {ret} (*KtFn_{0})({params});",
-                sig_id.0
-            );
-        }
-        // Emit cyclic struct definitions now that all forward names exist.
-        for &sig_id in &self.cyclic_sigs {
-            let sig = &self.lir.sigs[sig_id.index()];
-            let ret = self.c_type(sig.result.rep);
-            let mut params = String::from("KtCtx *");
-            for p in &sig.params {
-                let _ = write!(params, ", {}", self.c_type(p.rep));
-            }
-            let _ = writeln!(
-                self.out,
-                "struct KtFn_{0}_s {{ {ret} (*fn)({params}); }};",
-                sig_id.0
-            );
-        }
-        self.out.push('\n');
     }
 
     fn emit_layouts(&mut self) {
@@ -3308,7 +3238,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             // Boxed carrier struct + ISO C11 helper for Pod/Dual so Op::Box/Op::Unbox/GuardDescriptor work seamlessly.
             if d.kind.is_pod() && d.align <= 64 {
                 let desc_id = image_descriptor_id(layout).unwrap();
-                let single_tag = *d.tags.iter().next().unwrap();
+                let single_tag = *d.tag_slots.keys().next().unwrap();
                 let _ = writeln!(
                     self.out,
                     "typedef struct {{\n\
@@ -3758,7 +3688,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 format!("({val_expr}).tag != KT_REF || ({val_expr}).u.p == NULL || {m}")
             }
             Rep::Erased => format!("({val_expr}).tag > KT_REF"),
-            Rep::Evidence | Rep::Prompt | Rep::Token(_) | Rep::FnPtr(_) => {
+            Rep::Evidence | Rep::Prompt | Rep::Token(_) => {
                 return Err(vec![format!(
                     "representation {rep:?} cannot be unpacked from KtValue"
                 )]);
@@ -4085,7 +4015,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 }
                 format!("kt_box_pod_{}(kt_ctx, {expr})", l.0)
             }
-            Rep::Evidence | Rep::Prompt | Rep::Token(_) | Rep::FnPtr(_) => {
+            Rep::Evidence | Rep::Prompt | Rep::Token(_) => {
                 return Err(vec![format!(
                     "representation {rep:?} cannot be packed into KtValue"
                 )]);
@@ -4118,7 +4048,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 let _ = owned;
                 format!("((const KtBox_{} *)(({val_expr}).u.p))->payload", l.0)
             }
-            Rep::Evidence | Rep::Prompt | Rep::Token(_) | Rep::FnPtr(_) => {
+            Rep::Evidence | Rep::Prompt | Rep::Token(_) => {
                 return Err(vec![format!(
                     "representation {rep:?} cannot be unpacked from KtValue"
                 )]);
@@ -4132,10 +4062,6 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             self.emit_function(&sym)?;
         }
         Ok(())
-    }
-
-    fn is_native_list_sort(sym: &Sym) -> bool {
-        sym.2.path.last().is_some_and(|s| s.contains("$ker_native_list_sort_"))
     }
 
     fn emit_native_list_sort(&mut self, sym: &Sym) -> Result<(), Vec<String>> {
@@ -4158,7 +4084,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             return Err(vec![format!("native list::sort `{cname}` ownership/layout mismatch")]);
         }
         let d = &self.lir.layouts[list_layout.index()];
-        if d.kind != LayoutKind::Heap || d.fields.len() != 2 || !d.tags.contains(&1) {
+        if d.kind != LayoutKind::Heap || d.fields.len() != 2 || !d.tag_slots.contains_key(&1) {
             return Err(vec![format!("native list::sort `{cname}` invalid Cons layout")]);
         }
         let tail_matches: Vec<usize> = d
@@ -4337,7 +4263,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             // v0.4: the body lives in the providing package's object.
             return Ok(());
         }
-        if Self::is_native_list_sort(sym) {
+        if self.lir.native_list_sorts.contains(sym) {
             return self.emit_native_list_sort(sym);
         }
         let fun = &self.lir.funcs[sym];
@@ -4350,13 +4276,13 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         let mut arm_site_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
         for (bi, block) in fun.blocks.iter().enumerate() {
             for (ii, (_, op, _)) in block.insts.iter().enumerate() {
-                if let Op::ArmFinally(prompt, target, args) = op {
+                if let Op::ArmFinally(prompt, fin, args) = op {
                     let id = fin_sites.len();
                     fin_prompts.insert(*prompt);
                     arm_site_map.insert((bi, ii), id);
                     fin_sites.push(FinSite {
                         id,
-                        target: target.clone(),
+                        fin: fin.clone(),
                         args: args.clone(),
                     });
                 }
@@ -4369,10 +4295,6 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             let tramp_fn = format!("kt_fin_tramp_{fn_idx}_{}", site.id);
             let _ = writeln!(self.out, "typedef struct {{");
             let mut has_fields = false;
-            if let Target::Indirect(_, callee_sig) = site.target {
-                let _ = writeln!(self.out, "    KtFn_{} callee;", callee_sig.0);
-                has_fields = true;
-            }
             for (ai, arg) in site.args.iter().enumerate() {
                 let cty = self.c_type(fun.vals[arg.index()].rep);
                 let _ = writeln!(self.out, "    {cty} a{ai};");
@@ -4393,12 +4315,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             let arg_exprs: Vec<String> = (0..site.args.len())
                 .map(|ai| format!("kt_env->a{ai}"))
                 .collect();
-            let call_expr = self.emit_call_expr_with_args(
-                &site.target,
-                &arg_exprs,
-                Some("kt_env->callee"),
-                0,
-            )?;
+            let call_expr = self.emit_call_expr_with_args(&self.lir.named_target(&site.fin), &arg_exprs, 0)?;
             let _ = writeln!(self.out, "    (void)({call_expr});\n}}\n");
         }
 
@@ -4478,7 +4395,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             let _ = writeln!(self.out, "    (void)kt_v_{};", pv.0);
         }
 
-        // Collect all NEW_PROMPT defs and Mask/DupEvidence defs for stack storage.
+        // Collect all NEW_PROMPT defs and Mask/Reindex defs for stack storage.
         let mut prompt_storage_vars = BTreeSet::new();
         let mut ev_frame_vars = BTreeSet::new();
         for block in &fun.blocks {
@@ -4489,7 +4406,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                             prompt_storage_vars.insert(v);
                         }
                     }
-                    Op::Mask(..) | Op::MaskBehind(..) | Op::DupEvidence(..) => {
+                    Op::Call(Target::Prim(ROOT_EVIDENCE), _) | Op::Mask(..) | Op::MaskBehind(..) | Op::Reindex(..) => {
                         if let Some(&v) = outs.first() {
                             ev_frame_vars.insert(v);
                         }
@@ -4527,7 +4444,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         for ev in &ev_frame_vars {
             let _ = writeln!(
                 self.out,
-                "    KtEvFrame kt_ev_{0} = {{ NULL, UINT64_C(0), INT64_C(0), UINT64_C(0), UINT32_C(0) }};\n    (void)kt_ev_{0};",
+                "    KtEvFrame kt_ev_{0} = {{ NULL, UINT64_C(0), INT64_C(0), UINT64_C(0), UINT32_C(0), UINT32_C(0), UINT32_C(0), NULL }};\n    (void)kt_ev_{0};",
                 ev.0
             );
         }
@@ -4549,7 +4466,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             if perform_ic(fun, bi, frames.is_some()) {
                 let _ = writeln!(
                     self.out,
-                    "    const KtPrompt *kt_ic_top_{bi} = NULL;\n    uint64_t kt_ic_gen_{bi} = UINT64_C(0);\n    KtPrompt *kt_ic_pp_{bi} = NULL;\n    (void)kt_ic_top_{bi}; (void)kt_ic_gen_{bi}; (void)kt_ic_pp_{bi};"
+                    "    const KtPrompt *kt_ic_top_{bi} = NULL;\n    uint64_t kt_ic_gen_{bi} = UINT64_C(0);\n    uint64_t kt_ic_key_{bi} = UINT64_C(0);\n    KtPrompt *kt_ic_pp_{bi} = NULL;\n    (void)kt_ic_top_{bi}; (void)kt_ic_gen_{bi}; (void)kt_ic_key_{bi}; (void)kt_ic_pp_{bi};"
                 );
             }
         }
@@ -4638,7 +4555,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             .map(|pv| match self.prompt_caps_handler(fun, *pv) {
                 Some(hid) => {
                     let reps = self.handler_caps.get(&hid).cloned().unwrap_or_default();
-                    self.prompt_caps_bytes(&reps).max(FRAME_BYTES_PER_PROMPT)
+                    self.prompt_caps_bytes(&reps).saturating_mul(2).max(FRAME_BYTES_PER_PROMPT)
                 }
                 None => FRAME_BYTES_PER_PROMPT,
             })
@@ -4647,16 +4564,29 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             .vals
             .iter()
             .filter(|v| matches!(v.rep, Rep::Pod(_)))
-            .map(|v| self.rep_bytes(v.rep).saturating_mul(2))
-            .fold(0u64, u64::saturating_add);
+            .map(|v| self.rep_bytes(v.rep).saturating_mul(4))
+            .fold(0u64, u64::saturating_add)
+            .saturating_add(self.pod_operand_bytes(fun));
         let structs = prompt_bytes
             .saturating_add(pod_bytes)
             .saturating_add((ev_frame_vars.len() as u64).saturating_mul(FRAME_BYTES_PER_EV_FRAME))
             .saturating_add(
                 fin_sites
                     .iter()
-                    .map(|s| (s.args.len() as u64 + 1).saturating_mul(FRAME_BYTES_PER_FIN_FIELD))
-                    .sum::<u64>(),
+                    .map(|s| {
+                        s.args
+                            .iter()
+                            .map(|v| {
+                                let r = fun.vals[v.index()].rep;
+                                if matches!(r, Rep::Pod(_)) {
+                                    self.rep_bytes(r).saturating_mul(4)
+                                } else {
+                                    FRAME_BYTES_PER_FIN_FIELD
+                                }
+                            })
+                            .fold(FRAME_BYTES_PER_FIN_FIELD, u64::saturating_add)
+                    })
+                    .fold(0u64, u64::saturating_add),
             );
         let frame = frame_bytes(self.out.len() - body_start, structs);
         self.stack_extra = self.stack_extra.saturating_add(frame).min(MAX_STACK_EXTRA);
@@ -4898,53 +4828,10 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 }
                 self.out.push_str("        kt_cont_set_resume_state(kt_ctx, kt_rst);\n    }\n");
             }
-            Op::ContClauseEnd(k, ev, None) => {
-                let _ = writeln!(
-                    self.out,
-                    "    kt_cont_clause_end(kt_ctx, (KtCont *)(void *)kt_v_{}, kt_v_{});",
-                    k.0, ev.0
-                );
-            }
-            Op::ContClauseEnd(k, ev, Some(av)) => {
-                // The clause's answer survives unless unwinding the
-                // continuation aborts outwards (dropped: the caller sees
-                // K_ABORT) or runs it to completion (its answer replaces it).
-                let dst = outs[0];
-                let w = fun.vals[av.index()];
-                let cty = self.c_type(w.rep);
-                let z = self.zero_expr(w.rep);
-                let _ = writeln!(
-                    self.out,
-                    "    {{\n        KtValue kt_crec = kt_unit();\n        int kt_crecd = kt_cont_clause_end_v(kt_ctx, (KtCont *)(void *)kt_v_{}, kt_v_{}, &kt_crec);\n        if (KT_LIKELY(kt_ctx->status == K_OK && !kt_crecd)) {{\n            kt_v_{} = kt_v_{};\n        }} else {{",
-                    k.0, ev.0, dst.0, av.0
-                );
-                if w.mode == Mode::Owned && matches!(w.rep, Rep::Ref(_) | Rep::Erased) {
-                    let packed = self.pack_kt_value_expr(w.rep, &format!("kt_v_{}", av.0))?;
-                    let _ = writeln!(self.out, "            kt_value_drop(kt_ctx, {packed});");
-                }
-                let _ = writeln!(self.out, "            kt_v_{} = {z};\n            if (kt_ctx->status == K_OK) {{", dst.0);
-                self.emit_kt_value_guard(w.rep, "kt_crec", "recovered continuation answer type/descriptor mismatch")?;
-                self.emit_consuming_unpack(&cty, "kt_crv", w.rep, "kt_crec", "                ")?;
-                let _ = writeln!(self.out, "                kt_v_{} = kt_crv;\n            }}\n        }}\n    }}", dst.0);
-            }
             Op::Const(lit) => {
                 let dst = outs[0];
                 let expr = self.c_const_literal(lit)?;
                 let _ = writeln!(self.out, "    kt_v_{} = {expr};", dst.0);
-            }
-            Op::FnRef(sym) => {
-                let dst = outs[0];
-                let (_, cname) = &self.fn_names[sym];
-                let target_sig = self.lir.funcs[sym].sig;
-                if self.cyclic_sigs.contains(&target_sig) {
-                    let _ = writeln!(
-                        self.out,
-                        "    kt_v_{} = (KtFn_{}){{ &{cname} }};",
-                        dst.0, target_sig.0
-                    );
-                } else {
-                    let _ = writeln!(self.out, "    kt_v_{} = &{cname};", dst.0);
-                }
             }
             Op::Pure(prim, args) => {
                 let dst = outs[0];
@@ -4955,7 +4842,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             Op::Pack(layout, fields) => {
                 let dst = outs[0];
                 let d = &self.lir.layouts[layout.index()];
-                let tag = *d.tags.iter().next().unwrap();
+                let tag = *d.tag_slots.keys().next().unwrap();
                 match d.kind {
                     LayoutKind::Dual => {
                         let _ = writeln!(
@@ -5170,7 +5057,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                     dst.0, val.0
                 );
             }
-            Op::AllocReuse(layout, tok, tag, fields) => {
+            Op::AllocReuse(layout, tok, tag, kvs) => {
                 let dst = outs[0];
                 let d = &self.lir.layouts[layout.index()];
                 let desc_id = image_descriptor_id(*layout).unwrap();
@@ -5181,15 +5068,26 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                      \x20       KtHeap_{1} *kt_obj = (KtHeap_{1} *)kt_raw;",
                     tok.0, layout.0
                 );
-                if d.fields.iter().all(|f| is_zst(self.lir, f.rep)) {
-                    self.out.push_str("        (void)kt_obj;\n");
-                } else {
-                    for (fidx, (&fv, fval)) in fields.iter().zip(&d.fields).enumerate() {
-                        if !is_zst(self.lir, fval.rep) {
-                            let _ =
-                                writeln!(self.out, "        kt_obj->f{fidx} = kt_v_{};", fv.0);
-                        }
+                // Reused memory retains bytes from the previous variant; zero
+                // the payload whenever this variant writes fewer than all slots
+                // so unused strong pointer/erased slots are always NULL/zero.
+                if kvs.len() < d.fields.len() && d.size > 16 {
+                    let _ = writeln!(
+                        self.out,
+                        "        memset((unsigned char *)kt_raw + sizeof(KtHeader), 0, sizeof(KtHeap_{0}) - sizeof(KtHeader));",
+                        layout.0
+                    );
+                }
+                let mut wrote_any = false;
+                for &(fidx, fv) in kvs {
+                    let fval = d.fields[fidx as usize];
+                    if !is_zst(self.lir, fval.rep) {
+                        wrote_any = true;
+                        let _ = writeln!(self.out, "        kt_obj->f{fidx} = kt_v_{};", fv.0);
                     }
+                }
+                if !wrote_any {
+                    self.out.push_str("        (void)kt_obj;\n");
                 }
                 let _ = writeln!(self.out, "        kt_v_{} = kt_raw;\n    }}", dst.0);
             }
@@ -5210,13 +5108,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 };
                 self.out.push_str("    {\n");
                 if h.scoped_instance {
-                    let _ = writeln!(
-                        self.out,
-                        "        if (kt_ctx->next_generation >= UINT64_C(0x7fffffffffffffff)) {{\n\
-                         \x20           kt_trap(kt_ctx, KT_ERR_OVERFLOW, {span}U, \"scoped prompt label overflow\");\n\
-                         \x20       }}\n\
-                         \x20       uint64_t kt_lkey = UINT64_C(0x8000000000000000) | (kt_ctx->next_generation++);"
-                    );
+                    self.out.push_str("        uint64_t kt_lkey = kt_prompt_key(kt_ctx);\n");
                 } else {
                     let key = self.label_keys[&h.label];
                     let _ = writeln!(self.out, "        uint64_t kt_lkey = UINT64_C({key});");
@@ -5288,6 +5180,9 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                     }
                     _ => {}
                 }
+            }
+            Op::PromptKey(prompt) => {
+                let _ = writeln!(self.out, "    kt_v_{} = (int64_t)kt_v_{}->label_key;", outs[0].0, prompt.0);
             }
             Op::PromptTake(_hid, prompt) => {
                 let dst = outs[0];
@@ -5421,16 +5316,12 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                     prompt.0
                 );
             }
-            Op::ArmFinally(prompt, target, args) => {
+            Op::ArmFinally(prompt, _, args) => {
                 let site_id = arm_site_map[&(bi, ii)];
                 let _ = writeln!(
                     self.out,
                     "    kt_fin_env_{site_id} = (KtFinEnv_{fn_idx}_{site_id}){{0}};"
                 );
-                if let Target::Indirect(fn_v, _) = target {
-                    let _ =
-                        writeln!(self.out, "    kt_fin_env_{site_id}.callee = kt_v_{};", fn_v.0);
-                }
                 for (ai, arg) in args.iter().enumerate() {
                     let _ = writeln!(
                         self.out,
@@ -5501,50 +5392,56 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 self.emit_deferred_trap_unwind(fun, active_prompts, fin_prompts, "        ");
                 self.out.push_str("    }\n");
             }
-            Op::Mask(ev, label) | Op::MaskBehind(ev, label, _) | Op::DupEvidence(ev, label) => {
+            Op::Mask(ev, label) | Op::MaskBehind(ev, label, _) | Op::Reindex(ev, label, _, _) => {
                 // F3 & F5: Stack-allocate a real KtEvFrame ({ parent, label_key, delta }) with
-                // delta = +1 for Mask and delta = -1 for DupEvidence, supporting both static
-                // ambient label keys and dynamic scoped-prompt label keys. MaskBehind
-                // (Fable rc3 B1) is a +1 frame with a nonzero `behind`.
+                // delta = +1 for Mask, or KT_EV_REINDEX with a
+                // static const prefix map + tail_base for general row coercions, supporting
+                // both static ambient label keys and dynamic scoped-prompt label keys.
                 let dst = outs[0];
-                let delta = if matches!(op, Op::Mask(..) | Op::MaskBehind(..)) {
-                    "INT64_C(1)"
-                } else {
-                    "INT64_C(-1)"
-                };
-                let lkey_expr = if self.scoped_labels.contains(label)
-                    || matches!(label.instance, Instance::Skolem(_))
-                {
-                    let scoped_prompt = active_prompts.iter().rev().find_map(|&(pv, hid)| {
-                        let h = &self.lir.handlers[hid.index()];
-                        if h.scoped_instance && h.label == *label {
-                            Some(pv)
-                        } else {
-                            None
-                        }
-                    });
-                    match scoped_prompt {
-                        Some(pv) => format!("kt_v_{}->label_key", pv.0),
-                        None => {
-                            return Err(vec![format!(
-                                "E_NATIVE_UNSUPPORTED: scoped evidence op for {label:?} lacks an active dynamic prompt key in scope (the scoped handle escapes its handler statically)"
-                            )]);
+                let lkey_expr = match self.label_keys.get(label) {
+                    Some(key) => format!("UINT64_C({key})"),
+                    None => {
+                        // The innermost scoped prompt of the label here, or
+                        // the one this clause or finalizer runs for.
+                        let own = fun.blocks[fun.entry.index()].params.iter().copied().find(|p| fun.vals[p.index()].rep == Rep::Prompt);
+                        let prompt = active_prompts.iter().rev().find(|(_, hid)| self.lir.handlers[hid.index()].label == *label).map(|(pv, _)| *pv).or(own);
+                        match prompt {
+                            Some(pv) => format!("kt_v_{}->label_key", pv.0),
+                            None => return Err(vec![format!("scoped evidence op for {label:?} lacks an active scoped prompt")]),
                         }
                     }
-                } else {
-                    let key = self.label_keys[label];
-                    format!("UINT64_C({key})")
                 };
                 if let Op::MaskBehind(_, _, behind) = op {
                     let _ = writeln!(
                         self.out,
-                        "    kt_v_{0} = kt_ev_push_mask_behind(kt_ctx, &kt_ev_{0}, kt_v_{1}, {lkey_expr}, {delta}, UINT32_C({behind}));",
+                        "    kt_v_{0} = kt_ev_push_mask_behind(kt_ctx, &kt_ev_{0}, kt_v_{1}, {lkey_expr}, INT64_C(1), UINT32_C({behind}));",
                         dst.0, ev.0
                     );
+                } else if let Op::Reindex(_, _, map, tail_base) = op {
+                    if map.is_empty() {
+                        let _ = writeln!(
+                            self.out,
+                            "    kt_v_{0} = kt_ev_push_reindex(kt_ctx, &kt_ev_{0}, kt_v_{1}, {lkey_expr}, NULL, UINT32_C(0), UINT32_C({tail_base}));",
+                            dst.0, ev.0
+                        );
+                    } else {
+                        let elems: String = map
+                            .iter()
+                            .map(|d| format!("UINT32_C({d})"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let _ = writeln!(
+                            self.out,
+                            "    {{ static const uint32_t kt_rmap_{0}[] = {{ {elems} }}; kt_v_{0} = kt_ev_push_reindex(kt_ctx, &kt_ev_{0}, kt_v_{1}, {lkey_expr}, kt_rmap_{0}, UINT32_C({2}), UINT32_C({tail_base})); }}",
+                            dst.0,
+                            ev.0,
+                            map.len()
+                        );
+                    }
                 } else {
                     let _ = writeln!(
                         self.out,
-                        "    kt_v_{0} = kt_ev_push_mask(kt_ctx, &kt_ev_{0}, kt_v_{1}, {lkey_expr}, {delta});",
+                        "    kt_v_{0} = kt_ev_push_mask(kt_ctx, &kt_ev_{0}, kt_v_{1}, {lkey_expr}, INT64_C(1));",
                         dst.0, ev.0
                     );
                 }
@@ -5552,7 +5449,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             Op::MakeClosure { env, caps, .. } => {
                 let dst = outs[0];
                 let d = &self.lir.layouts[env.index()];
-                let tag = d.tags.iter().next().copied().unwrap_or(0);
+                let tag = d.tag_slots.keys().next().copied().unwrap_or(0);
                 if caps.is_empty() {
                     let _ = writeln!(
                         self.out,
@@ -5630,6 +5527,9 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             Op::RtCall(rop, args) => {
                 self.emit_rt_call(fun, *rop, args, outs)?;
             }
+            Op::Call(Target::Prim(ROOT_EVIDENCE), _) => {
+                let _ = writeln!(self.out, "    kt_v_{0} = kt_ev_push_root(kt_ctx, &kt_ev_{0});", outs[0].0);
+            }
             Op::Call(Target::Prim(p), _) if *p == NEW_PROMPT => {
                 let dst = outs[0];
                 match self.prompt_caps_handler(fun, dst) {
@@ -5652,7 +5552,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             Op::Call(target, args) => {
                 let dst = outs[0];
                 let arg_exprs: Vec<String> = args.iter().map(|v| format!("kt_v_{}", v.0)).collect();
-                let expr = self.emit_call_expr_with_args(target, &arg_exprs, None, span)?;
+                let expr = self.emit_call_expr_with_args(target, &arg_exprs, span)?;
                 let _ = writeln!(self.out, "    kt_v_{} = {expr};", dst.0);
                 if !matches!(target, Target::Prim(_)) {
                     self.out.push_str(
@@ -5733,7 +5633,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             IEEE_GE_F64 => Ok(format!("(uint8_t)(({}) >= ({}))", args[0], args[1])),
             NOT_BOOL => Ok(format!("(uint8_t)(({}) == 0)", args[0])),
             ABORT_UNIT => Ok(format!("kt_prim_abort_unit(kt_ctx, {span}U)")),
-            ROOT_EVIDENCE => Ok("(KtEvidence)NULL".to_string()),
+            ROOT_EVIDENCE => Err(vec!["ROOT_EVIDENCE must be lowered via Op::Call evidence frame allocation".to_string()]),
             YIELD_UNIT => Err(vec!["E_NATIVE_UNSUPPORTED: general suspension".to_string()]),
             NEW_PROMPT => Err(vec![
                 "NEW_PROMPT must be lowered via Op::Call stack prompt allocation".to_string(),
@@ -5746,7 +5646,6 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         &self,
         target: &Target,
         arg_exprs: &[String],
-        indirect_override: Option<&str>,
         span: u32,
     ) -> Result<String, Vec<String>> {
         match target {
@@ -5768,30 +5667,11 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 Ok(format!("{cname}({all})"))
             }
             Target::Closure(v, sig_id) => {
-                if indirect_override.is_some() {
-                    return Err(vec!["E_NATIVE_UNSUPPORTED: closure finalizer target".into()]);
-                }
                 let mut all = format!("kt_ctx, kt_v_{}", v.0);
                 for a in arg_exprs {
                     let _ = write!(all, ", {a}");
                 }
                 Ok(format!("kt_clo_call_{}({all})", sig_id.0))
-            }
-            Target::Indirect(v, sig_id) => {
-                let callee = match indirect_override {
-                    Some(expr) => expr.to_string(),
-                    None => format!("kt_v_{}", v.0),
-                };
-                let fn_expr = if self.cyclic_sigs.contains(sig_id) {
-                    format!("({callee}).fn")
-                } else {
-                    callee
-                };
-                let mut all = String::from("kt_ctx");
-                for a in arg_exprs {
-                    let _ = write!(all, ", {a}");
-                }
-                Ok(format!("{fn_expr}({all})"))
             }
         }
     }
@@ -5803,7 +5683,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             Target::Prim(p) => primitive(*p)
                 .map(|pr| pr.sig)
                 .ok_or_else(|| vec![format!("unknown primitive {p:?}")]),
-            Target::Indirect(_, sig_id) | Target::Closure(_, sig_id) => {
+            Target::Closure(_, sig_id) => {
                 Ok(self.lir.sigs[sig_id.index()].clone())
             }
         }
@@ -5961,7 +5841,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                             writeln!(self.out, "    switch ((uint32_t)kt_v_{}->tag) {{", scrut.0);
                     }
                     Rep::Pod(k) => {
-                        let single_tag = *self.lir.layouts[k.index()].tags.iter().next().unwrap();
+                        let single_tag = *self.lir.layouts[k.index()].tag_slots.keys().next().unwrap();
                         let _ = writeln!(
                             self.out,
                             "    (void)kt_v_{};\n    switch ((uint32_t){single_tag}U) {{",
@@ -5999,7 +5879,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 let sig = self.target_sig(callee)?;
                 let ret_ty = self.c_type(sig.result.rep);
                 let arg_exprs: Vec<String> = args.iter().map(|v| format!("kt_v_{}", v.0)).collect();
-                let call_expr = self.emit_call_expr_with_args(callee, &arg_exprs, None, span)?;
+                let call_expr = self.emit_call_expr_with_args(callee, &arg_exprs, span)?;
                 let call_expr = match self.frame_site() {
                     // v0.3: a yield passing through saves this site's frame;
                     // a resume re-enters at `kt_sp_<i>` with the result.
@@ -6027,37 +5907,99 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 self.emit_edge(fun, abort, &[], "            ");
                 self.out.push_str("        }\n    }\n");
             }
+            Term::ContClauseEnd {
+                k,
+                ev,
+                answer,
+                result,
+                ok,
+                abort,
+            } => {
+                let res_cty = self.c_type(result.rep);
+                let z = self.zero_expr(result.rep);
+                let site_opt = self.frame_site();
+                let _ = writeln!(
+                    self.out,
+                    "    {{\n\
+                     \x20       KtValue kt_crec = kt_unit();\n\
+                     \x20       int kt_crecd = kt_cont_clause_end_v(kt_ctx, (KtCont *)(void *)kt_v_{}, kt_v_{}, &kt_crec);\n\
+                     \x20       {res_cty} kt_ce_res = {z};\n\
+                     \x20       if (KT_LIKELY(kt_ctx->status == K_OK && !(kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {{\n\
+                     \x20           if (kt_crecd) {{",
+                    k.0, ev.0
+                );
+                if let Some(av) = answer {
+                    let w = fun.vals[av.index()];
+                    if w.mode == Mode::Owned && matches!(w.rep, Rep::Ref(_) | Rep::Erased) {
+                        let packed = self.pack_kt_value_expr(w.rep, &format!("kt_v_{}", av.0))?;
+                        let _ = writeln!(self.out, "                kt_value_drop(kt_ctx, {packed});");
+                    }
+                }
+                self.emit_kt_value_guard(
+                    result.rep,
+                    "kt_crec",
+                    "recovered continuation answer type/descriptor mismatch",
+                )?;
+                self.emit_consuming_unpack(&res_cty, "kt_crv", result.rep, "kt_crec", "                ")?;
+                let _ = writeln!(
+                    self.out,
+                    "                kt_ce_res = kt_crv;\n            }} else {{"
+                );
+                match answer {
+                    Some(av) => {
+                        let _ = writeln!(self.out, "                kt_ce_res = kt_v_{};", av.0);
+                    }
+                    None => {
+                        let _ = writeln!(
+                            self.out,
+                            "                kt_trap(kt_ctx, KT_ERR_INVALID, {span}U, \"internal: clause abort unwind returned OK without value\");"
+                        );
+                    }
+                }
+                self.out.push_str(
+                    "            }\n        } else {\n            if (kt_crecd) {\n                kt_value_drop(kt_ctx, kt_crec);\n            }\n",
+                );
+                if let Some(av) = answer {
+                    let w = fun.vals[av.index()];
+                    if w.mode == Mode::Owned && matches!(w.rep, Rep::Ref(_) | Rep::Erased) {
+                        let packed = self.pack_kt_value_expr(w.rep, &format!("kt_v_{}", av.0))?;
+                        let _ = writeln!(self.out, "            kt_value_drop(kt_ctx, {packed});");
+                    }
+                }
+                self.out.push_str("        }\n");
+                if let Some(i) = site_opt {
+                    let _ = writeln!(
+                        self.out,
+                        "        kt_sr_{i} = kt_ce_res;\n    }}\nkt_sp_{i}: ;\n    if (KT_UNLIKELY(kt_ctx->status == K_YIELD)) {{\n        goto kt_ys_{i};\n    }}\n    {{\n        {res_cty} kt_res = kt_sr_{i};"
+                    );
+                } else {
+                    let _ = writeln!(self.out, "        {res_cty} kt_res = kt_ce_res;");
+                }
+                self.out.push_str(
+                    "        if (KT_LIKELY(kt_ctx->status == K_OK && !(kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {\n",
+                );
+                self.emit_edge(fun, ok, &["kt_res"], "            ");
+                self.out.push_str(
+                    "        } else if (KT_UNLIKELY(kt_ctx->status == K_TRAP || (kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {\n",
+                );
+                self.emit_deferred_trap_unwind(fun, active_prompts, fin_prompts, "            ");
+                self.out.push_str("        } else {\n");
+                self.emit_edge(fun, abort, &[], "            ");
+                self.out.push_str("        }\n    }\n");
+            }
             Term::Perform {
                 evidence,
                 label,
+                key,
                 op_idx,
                 args,
                 result,
                 ok,
                 abort,
             } => {
-                let lkey_expr = if self.scoped_labels.contains(label)
-                    || matches!(label.instance, Instance::Skolem(_))
-                {
-                    let scoped_prompt = active_prompts.iter().rev().find_map(|&(pv, hid)| {
-                        let h = &self.lir.handlers[hid.index()];
-                        if h.scoped_instance && h.label == *label {
-                            Some(pv)
-                        } else {
-                            None
-                        }
-                    });
-                    match scoped_prompt {
-                        Some(pv) => format!("kt_v_{}->label_key", pv.0),
-                        None => {
-                            return Err(vec![format!(
-                                "E_NATIVE_UNSUPPORTED: scoped Perform for {label:?} lacks an active dynamic prompt key (the scoped handle escapes its handler statically)"
-                            )]);
-                        }
-                    }
-                } else {
-                    let key = self.label_keys[label];
-                    format!("UINT64_C({key})")
+                let lkey_expr = match key {
+                    Some(k) => format!("(uint64_t)kt_v_{}", k.0),
+                    None => format!("UINT64_C({})", self.label_keys[label]),
                 };
                 // Only an executable has a closed set of prompts. Without
                 // an installer for this effect, the usual host fallback is
@@ -6071,19 +6013,27 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 } else if perform_ic(fun, self.cur_block, self.frame_active) {
                     // v0.3: the prompt a perform finds depends only on its
                     // evidence (an entry parameter: fixed for this
-                    // activation) and the prompt stack, identified by its
-                    // top prompt and that prompt's unique generation.
+                    // activation), the key it names, if any, and the prompt
+                    // stack, identified by its top prompt and that prompt's
+                    // unique generation.
+                    let (same_key, set_key) = match key {
+                        Some(k) => (
+                            format!(" && kt_ic_key_{} == (uint64_t)kt_v_{}", self.cur_block, k.0),
+                            format!("            kt_ic_key_{} = (uint64_t)kt_v_{};\n", self.cur_block, k.0),
+                        ),
+                        None => (String::new(), String::new()),
+                    };
                     let _ = writeln!(
                         self.out,
                         "    {{\n\
                          \x20       KtPrompt *kt_pp;\n\
-                         \x20       if (KT_LIKELY(kt_ctx->prompts != NULL && kt_ic_top_{b} == kt_ctx->prompts && kt_ic_gen_{b} == kt_ctx->prompts->generation)) {{\n\
+                         \x20       if (KT_LIKELY(kt_ctx->prompts != NULL && kt_ic_top_{b} == kt_ctx->prompts && kt_ic_gen_{b} == kt_ctx->prompts->generation{same_key})) {{\n\
                          \x20           kt_pp = kt_ic_pp_{b};\n\
                          \x20       }} else {{\n\
                          \x20           kt_pp = kt_prompt_find_ev(kt_ctx, kt_v_{e}, {lkey_expr});\n\
                          \x20           kt_ic_top_{b} = kt_ctx->prompts;\n\
                          \x20           kt_ic_gen_{b} = kt_ctx->prompts != NULL ? kt_ctx->prompts->generation : UINT64_C(0);\n\
-                         \x20           kt_ic_pp_{b} = kt_pp;\n\
+                         {set_key}\x20           kt_ic_pp_{b} = kt_pp;\n\
                          \x20       }}",
                         b = self.cur_block,
                         e = evidence.0
@@ -6097,16 +6047,9 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                     );
                 }
                 self.emit_host_fallback(fun, label, *op_idx, args, *result, ok)?;
-                // An uncaught `Throw.throw` ends the program like the
+                // An uncaught `std::Throw.throw` ends the program like the
                 // evaluator's E_UNHANDLED_THROW (exit code 1).
-                if *op_idx == 0
-                    && args.len() == 1
-                    && label.effect.2.path.last().is_some_and(|n| {
-                        // MIR names an effect instance `<name>#<n>`.
-                        let name = n.rsplit_once('#').map_or(n.as_str(), |(b, _)| b);
-                        name.rsplit("::").next() == Some("Throw")
-                    })
-                {
+                if *op_idx == 0 && args.len() == 1 && self.lir.throw_effects.contains(label) {
                     let r = fun.vals[args[0].index()].rep;
                     let msg = if self.lir.rt_obj_of(r) == Some(RtObj::String) {
                         format!("kt_v_{}", args[0].0)
@@ -6120,6 +6063,18 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                          \x20       }}"
                     );
                 }
+                if key.is_some() {
+                    let code = TrapCode::PromptExited;
+                    let (c_code, _, detail) = code.c_info();
+                    let msg = self.lir.trap_messages.get(&(code, SpanId(span))).map_or(detail, String::as_str);
+                    let _ = writeln!(
+                        self.out,
+                        "        if (KT_UNLIKELY(kt_pp == NULL)) {{\n\
+                         \x20           kt_trap(kt_ctx, {c_code}, {span}U, {});\n\
+                         \x20       }}",
+                        c_string_literal(msg.as_bytes())
+                    );
+                }
                 let _ = writeln!(
                     self.out,
                     "        if (KT_UNLIKELY(kt_pp == NULL || kt_pp->clauses == NULL)) {{\n\
@@ -6131,14 +6086,14 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 // table), call the clause body directly with typed
                 // arguments: no boxing, no indirect call, and the C compiler
                 // may inline the clause into the loop that performs it.
-                let fast: Vec<(usize, Sym)> = if self.frame_active || self.scoped_labels.contains(label) {
+                let fast: Vec<(usize, Sym)> = if self.frame_active {
                     vec![]
                 } else {
                     self.lir
                         .handlers
                         .iter()
                         .enumerate()
-                        .filter(|(_, h)| h.label == *label && !h.scoped_instance)
+                        .filter(|(_, h)| h.label == *label)
                         .filter_map(|(hid, h)| {
                             let sym = h.clauses.get(*op_idx as usize)?;
                             let sig = &self.lir.sigs[self.lir.funcs[sym].sig.index()];
@@ -6372,7 +6327,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 } {
                     // An owned closure is consumed by its tail call: drop it
                     // once the call has returned.
-                    let call_expr = self.emit_call_expr_with_args(target, &arg_exprs, None, span)?;
+                    let call_expr = self.emit_call_expr_with_args(target, &arg_exprs, span)?;
                     let ret = self.c_type(self.lir.sigs[fun.sig.index()].result.rep);
                     let _ = writeln!(
                         self.out,
@@ -6380,7 +6335,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                         cv.0
                     );
                 } else {
-                    let call_expr = self.emit_call_expr_with_args(target, &arg_exprs, None, span)?;
+                    let call_expr = self.emit_call_expr_with_args(target, &arg_exprs, span)?;
                     let _ = writeln!(self.out, "    return {call_expr};");
                 }
             }
@@ -6635,24 +6590,20 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 "    {{\n        int64_t kt_ps = -1;\n        KtStorage *kt_so = NULL, *kt_se = NULL, *kt_sc = NULL, *kt_sm = NULL;\n        int kt_ran = kt_host_process_spawn(kt_ctx, {}, {}, {}, {}, ({}) ? {} : NULL, {}, {}, &kt_ps, &kt_so, &kt_se, &kt_sc, &kt_sm);\n        kt_v_{} = (uint8_t)(kt_ran != 0);\n        kt_v_{} = kt_ps;\n        kt_v_{} = (KtHeader *)(void *)kt_so;\n        kt_v_{} = (KtHeader *)(void *)kt_se;\n        kt_v_{} = (KtHeader *)(void *)kt_sc;\n        kt_v_{} = (KtHeader *)(void *)kt_sm;\n    }}\n",
                 a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], o[0], o[1], o[2], o[3], o[4], o[5]
             ),
-            RtOp::ParMap(_, ok) => {
+            RtOp::ParMap(_, ok, check) => {
                 let dt = match ok {
                     0 => "KT_DTYPE_I64",
                     1 => "KT_DTYPE_F64",
                     _ => "KT_DTYPE_VAL",
                 };
                 format!(
-                    "    kt_v_{} = (KtHeader *)(void *)kt_par_map(kt_ctx, kt_c6_pool(), (KtStorage *)(void *)({}), kt_c6_pm_tramp, ({}).u.p, NULL, (uint16_t){dt});\n",
-                    o[0], a[0], a[1]
+                    "    kt_v_{} = (KtHeader *)(void *)kt_par_map(kt_ctx, kt_c6_pool(), (KtStorage *)(void *)({}), kt_c6_pm_tramp, ({}).u.p, NULL, (uint16_t){dt}, {});\n",
+                    o[0], a[0], a[1], u8::from(check)
                 )
             }
             RtOp::ArrayTakeSlotVal => format!(
                 "    {{\n        KtValue kt_r = kt_array_take_slot_val(kt_ctx, {}, {});\n        kt_v_{} = kt_v_{};\n        kt_v_{} = kt_r;\n    }}\n",
                 a[0], a[1], o[0], args[0].0, o[1]
-            ),
-            RtOp::ArrayPutSlotVal => format!(
-                "    kt_array_put_slot_val(kt_ctx, {}, {}, {});\n    kt_v_{} = kt_v_{};\n",
-                a[0], a[1], a[2], o[0], args[0].0
             ),
             RtOp::HostReadFile => io(format!("kt_host_read_file(kt_ctx, {}", a[0]), Payload::Obj("KtStorage", empty_str)),
             RtOp::HostWriteFile => io(format!("kt_host_write_file(kt_ctx, {}, {}", a[0], a[1]), Payload::None),
@@ -6764,7 +6715,8 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
     /// C condition (true = valid) for a non-NULL opaque handle `p` of
     /// layout `l`: a live heap object of this context, or an immortal
     /// singleton this context handed out and the host has not dropped
-    /// (rc3: `kt_handle_valid`, so another context's handle is rejected);
+    /// (rc3: `kt_handle_valid`; a heap object of another context is
+    /// rejected, while a singleton is the same object in every context);
     /// then its descriptor must match.
     fn handle_checks(&self, l: Layout, p: &str) -> Result<(String, String), Vec<String>> {
         Ok((format!("kt_handle_valid(kt_ctx, {p})"), self.desc_mismatch(l, p)?))
@@ -6837,9 +6789,15 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                         };
                         let h = format!("((KtHeader *)(void *)kt_f->p{i})");
                         let (owned, mismatch) = self.handle_checks(l, h.as_str())?;
+                        let type_tag = self.lir.export_param(&sym, i).map_or(0, |p| p.handle.type_tag);
+                        let mismatch_check = if type_tag != 0 {
+                            format!("({mismatch}) || !kt_handle_valid_typed(kt_ctx, {h}, UINT64_C({type_tag}))")
+                        } else {
+                            mismatch
+                        };
                         let _ = writeln!(
                             self.out,
-                            "    if (!kt_f->p{i}) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"invalid handle argument {i}: NULL\");\n    if (!{owned}) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"invalid handle argument {i}: not a live object of this context\");\n    if ({mismatch}) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"invalid handle argument {i}: wrong type\");"
+                            "    if (!kt_f->p{i}) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"invalid handle argument {i}: NULL\");\n    if (!{owned}) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"invalid handle argument {i}: not a live object of this context\");\n    if ({mismatch_check}) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"invalid handle argument {i}: wrong type\");"
                         );
                     }
                     AbiTy::Tensor => {
@@ -6851,7 +6809,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                             self.out,
                             "    KtHeader *kt_th{i} = (KtHeader *)(void *)kt_f->p{i};\n    if (!kt_handle_valid(kt_ctx, kt_th{i})) {{ kt_ctx_set_error(kt_ctx, KT_ERR_INVALID, 0U, \"invalid tensor argument {i}: not a live object of this context\"); kt_f->invalid = 1; return; }}\n    if (kt_th{i}->desc_id != KT_D_TENSOR) {{ kt_ctx_set_error(kt_ctx, KT_ERR_INVALID, 0U, \"invalid tensor argument {i}: not a tensor\"); kt_f->invalid = 1; return; }}"
                         );
-                        if let Some(spec) = self.lir.export_tensor_params.get(&(sym.clone(), i)) {
+                        if let Some(spec) = self.lir.export_param(&sym, i).and_then(|p| p.tensor.as_ref()) {
                             let dt_name = match spec.dtype {
                                 1 => "F64",
                                 4 => "I64",
@@ -6894,7 +6852,15 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                             "    if (kt_f->p{i} > 0x10FFFFU || (kt_f->p{i} >= 0xD800U && kt_f->p{i} <= 0xDFFFU)) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"invalid Char argument {i}: not a Unicode scalar value\");"
                         );
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(n) = self.lir.export_param(&sym, i).and_then(|p| p.fin) {
+                            // A negative value is out of range once unsigned.
+                            let _ = writeln!(
+                                self.out,
+                                "    if ((uint64_t)kt_f->p{i} >= UINT64_C({n})) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"invalid Fin[{n}] argument {i}: out of range\");"
+                            );
+                        }
+                    }
                 }
             }
             for (i, (p, t)) in user.iter().zip(&ptys).enumerate() {
@@ -6938,6 +6904,14 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                         // C `_Bool` semantics: any nonzero byte is true.
                         let _ = writeln!(self.out, "    uint8_t kt_a{i} = kt_f->p{i} ? 1U : 0U;");
                     }
+                    AbiTy::F32 => {
+                        let val = match self.lir.export_param(&sym, i).and_then(|p| p.half) {
+                            Some(crate::tensor::DType::F16) => format!("kt_f16_to_f32(kt_f32_to_f16(kt_f->p{i}))"),
+                            Some(crate::tensor::DType::BF16) => format!("kt_bf16_to_f32(kt_f32_to_bf16(kt_f->p{i}))"),
+                            _ => format!("kt_f->p{i}"),
+                        };
+                        let _ = writeln!(self.out, "    float kt_a{i} = {val};");
+                    }
                     _ => {
                         let _ = writeln!(self.out, "    {} kt_a{i} = kt_f->p{i};", self.c_type(p.rep));
                     }
@@ -6980,11 +6954,17 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                         // The host owns every handle it receives (kt_handle_drop).
                         self.out.push_str("    if (kt_f->has_out) kt_retain(kt_ctx, kt_r);\n");
                     }
-                    // rc3 (Fable H3/L1): record an immortal handle so the
-                    // host can drop it once, here only.
-                    self.out.push_str(
-                        "    if (kt_f->has_out) kt_handle_issue(kt_ctx, kt_r);\n    kt_f->out = (KtOpaqueHandle *)(void *)kt_r;\n",
-                    );
+                    if matches!(rty, AbiTy::OpaqueHandle(_)) {
+                        let ret_tag = self.lir.export_abis.get(&sym).map_or(0, |a| a.result_handle.type_tag);
+                        let _ = writeln!(
+                            self.out,
+                            "    if (kt_f->has_out) kt_handle_issue_typed(kt_ctx, kt_r, UINT64_C({ret_tag}));\n    kt_f->out = (KtOpaqueHandle *)(void *)kt_r;"
+                        );
+                    } else {
+                        self.out.push_str(
+                            "    if (kt_f->has_out) kt_handle_issue(kt_ctx, kt_r);\n    kt_f->out = (KtOpaqueHandle *)(void *)kt_r;\n",
+                        );
+                    }
                 }
                 AbiTy::Dual => {
                     let (a, b) = self.dual_members(sig.result.rep);
@@ -7029,29 +7009,20 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
     /// can reach (its `KT_STACK_EXTRA` and `KT_STACK_MAX_FRAME`), so an
     /// unrelated large function (say `main`) does not inflate it. Reached:
     /// direct calls, the clauses of every handler of an effect it performs,
-    /// finalizers, closures and function values it makes, and every global
-    /// initializer. A call through a closure or function pointer reaches
-    /// every thunk of its signature (a closure may come back from the host
-    /// as a handle) or every function value; resuming a continuation may run
+    /// finalizers, closures it makes, and every global initializer. A call
+    /// through a closure reaches every thunk of its signature (a closure may
+    /// come back from the host as a handle); resuming a continuation may run
     /// any frame function, so it counts the whole library.
     fn export_stack(&self, root: &Sym) -> (u64, u64) {
         let lir = self.lir;
         let mut thunks: BTreeMap<Sig, BTreeSet<&Sym>> = BTreeMap::new();
-        let mut fn_values: BTreeSet<&Sym> = BTreeSet::new();
         for fun in lir.funcs.values() {
             for b in &fun.blocks {
                 for (_, op, _) in &b.insts {
-                    match op {
-                        Op::MakeClosure { clo, code, .. } => {
-                            if let LayoutKind::Runtime(RtObj::Closure(cs)) = lir.layouts[clo.index()].kind {
-                                thunks.entry(cs).or_default().insert(code);
-                            }
-                            fn_values.insert(code);
+                    if let Op::MakeClosure { clo, code, .. } = op {
+                        if let LayoutKind::Runtime(RtObj::Closure(cs)) = lir.layouts[clo.index()].kind {
+                            thunks.entry(cs).or_default().insert(code);
                         }
-                        Op::FnRef(s) => {
-                            fn_values.insert(s);
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -7069,7 +7040,6 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                     }
                     stack.extend(thunks.get(cs).into_iter().flatten().map(|s| (*s).clone()));
                 }
-                Target::Indirect(..) => stack.extend(fn_values.iter().map(|s| (*s).clone())),
                 Target::Extern(_) | Target::Prim(_) => {}
             }
             true
@@ -7083,12 +7053,13 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             for b in &fun.blocks {
                 for (_, op, _) in &b.insts {
                     let ok = match op {
-                        Op::Call(t, _) | Op::ArmFinally(_, t, _) => target(t, &mut stack),
+                        Op::Call(t, _) => target(t, &mut stack),
+                        Op::ArmFinally(_, fin, _) => target(&lir.named_target(fin), &mut stack),
                         Op::MakeClosure { code, .. } => {
                             stack.push(code.clone());
                             true
                         }
-                        Op::FnRef(g) | Op::TapePush { post: g, .. } => {
+                        Op::TapePush { post: g, .. } => {
                             stack.push(g.clone());
                             true
                         }
@@ -7161,6 +7132,10 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
 #else
 #define KT_EXPORT_MIN_MARGIN(mf) ((size_t)(mf) + ((size_t)128 << 10))
 #endif
+KT_MAYBE_UNUSED static size_t kt_program_worker_stack(void) {{
+    size_t kt_need = KT_STACK_MARGIN > KT_STACK_MIN_MARGIN ? KT_STACK_MARGIN : KT_STACK_MIN_MARGIN;
+    return ((size_t)8 << 20) + 2u * kt_need;
+}}
 
 "#
         );
@@ -7265,7 +7240,7 @@ static void kt_cli_report_trap(uint32_t kt_code, const char *kt_msg) {{
 #define KT_STACK_THREAD 1 /* 0 runs on the initial stack (guarded by its rlimit) */
 #endif
 #ifndef KT_STACK_BYTES
-#define KT_STACK_BYTES (((size_t)256 << 20) + KT_STACK_MARGIN)
+#define KT_STACK_BYTES (((((size_t)256 << 20) + (KT_STACK_MARGIN > KT_STACK_MIN_MARGIN ? KT_STACK_MARGIN : KT_STACK_MIN_MARGIN)) + (size_t)65535U) & ~(size_t)65535U)
 #endif
 static uintptr_t kt_stack_limit_value;
 static int kt_exit_code;
@@ -7299,7 +7274,8 @@ static int kt_main_body(void) {{
         kt_ctx_free(kt_ctx);
         return 1;
     }}
-{stats_on}{reuse_off}{device_init}    kt_ctx->stack_low = kt_stack_limit_value;
+{stats_on}{reuse_off}{device_init}    kt_ctx_set_stack_margins(kt_ctx, KT_STACK_MARGIN, KT_STACK_MIN_MARGIN);
+    kt_ctx->stack_low = kt_stack_limit_value;
     int32_t kt_st = kt_ctx_run(kt_ctx, kt_main_thunk, NULL);
 {release_globals}{stats_print}    int kt_rc = 0;
     if (kt_st == K_TRAP) {{
@@ -7568,9 +7544,6 @@ int main(int argc, char **argv) {{
                         .push_str("        kt_value_drop(kt_ctx, kt_frame.result);\n");
                 }
             }
-            Rep::FnPtr(s) => {
-                let _ = writeln!(self.out, "        printf(\"FnPtr<{}>\\n\");", s.0);
-            }
             Rep::Evidence | Rep::Prompt | Rep::Token(_) => {
                 self.out.push_str("        printf(\"ok\\n\");\n");
             }
@@ -7609,7 +7582,7 @@ int main(int argc, char **argv) {{
 /// How a frame holds a saved value.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SavedKind {
-    /// Copied bits (scalars, Pods, function pointers, borrowed pointers).
+    /// Copied bits (scalars, Pods, borrowed pointers).
     Plain,
     /// An owned refcounted heap object.
     OwnedRef,
@@ -7662,7 +7635,7 @@ impl Emitter<'_> {
         fin_sites: &[FinSite],
     ) -> Result<(), Vec<String>> {
         let sig = &self.lir.sigs[fun.sig.index()];
-        if matches!(sig.result.rep, Rep::Evidence | Rep::Prompt | Rep::Token(_) | Rep::FnPtr(_)) {
+        if matches!(sig.result.rep, Rep::Evidence | Rep::Prompt | Rep::Token(_)) {
             return Err(vec![format!(
                 "E_NATIVE_UNSUPPORTED: a function returning {:?} that a yield may pass through",
                 sig.result.rep
@@ -7706,8 +7679,7 @@ impl Emitter<'_> {
                  typedef struct {{\n    KtContFrame *box;\n    KtFinEnv_{fn_idx}_{s} env;\n}} KtFinAct_{fn_idx}_{s};"
             );
             let arg_exprs: Vec<String> = (0..site.args.len()).map(|ai| format!("kt_env->a{ai}")).collect();
-            let call_expr =
-                self.emit_call_expr_with_args(&site.target, &arg_exprs, Some("kt_env->callee"), 0)?;
+            let call_expr = self.emit_call_expr_with_args(&self.lir.named_target(&site.fin), &arg_exprs, 0)?;
             let _ = writeln!(
                 self.out,
                 "KT_MAYBE_UNUSED static void kt_finbox_tramp_{fn_idx}_{s}(KtCtx *kt_ctx, void *kt_raw) {{\n\
@@ -7862,9 +7834,6 @@ impl Emitter<'_> {
                 }
             }
             flag_names.push("KT_FRAME_FLAG_CANCEL");
-            if site.owns_cont {
-                flag_names.push("KT_FRAME_FLAG_OWNS_CONT");
-            }
             let flags = if flag_names.len() == 1 {
                 format!("(uint32_t){}", flag_names[0])
             } else {
@@ -7894,9 +7863,22 @@ impl Emitter<'_> {
                 } else {
                     self.out.push_str("    {\n");
                 }
+                let flags_arg = if site.owned_conts.is_empty() {
+                    flags.clone()
+                } else {
+                    let _ = writeln!(self.out, "        uint32_t kt_yflags = {flags};");
+                    for &cv in &site.owned_conts {
+                        let _ = writeln!(
+                            self.out,
+                            "        if (kt_cont_needs_clause_unwind(kt_v_{})) kt_yflags |= KT_FRAME_FLAG_OWNS_CONT;",
+                            cv.0
+                        );
+                    }
+                    "kt_yflags".to_string()
+                };
                 let _ = writeln!(
                     self.out,
-                    "        KtContFrame *kt_yf = kt_cont_frame_new(kt_ctx, kt_resume_{fn_idx}, {unw}, {drop_fn}, UINT32_C({pc}), {flags}, {bytes});"
+                    "        KtContFrame *kt_yf = kt_cont_frame_new(kt_ctx, kt_resume_{fn_idx}, {unw}, {drop_fn}, UINT32_C({pc}), {flags_arg}, {bytes});"
                 );
                 if site.has_payload() {
                     let _ = writeln!(self.out, "        {pl_ty} *kt_pl = ({pl_ty} *)kt_cont_frame_payload(kt_yf);");
@@ -8192,6 +8174,15 @@ impl Emitter<'_> {
             "KT_MAYBE_UNUSED static {ret} {cname}({plain_params}) {{\n    return {impl_name}(kt_ctx{pass_s}, NULL, (KtEvidence)NULL, kt_unit(), 0);\n}}"
         );
         let packed = self.pack_kt_value_expr(sig.result.rep, "kt_res")?;
+        let unwind_body = if sig.result.mode == Mode::Owned && matches!(sig.result.rep, Rep::Ref(_) | Rep::Erased) {
+            let packed_u = self.pack_kt_value_expr(sig.result.rep, "kt_ures")?;
+            format!(
+                "    {ret} kt_ures = {impl_name}(kt_ctx{zeros_s}, kt_f, kt_ev, kt_unit(), 2);\n\
+                 \x20   if (kt_ctx->status == K_OK) {{ kt_value_drop(kt_ctx, {packed_u}); }}"
+            )
+        } else {
+            format!("    (void){impl_name}(kt_ctx{zeros_s}, kt_f, kt_ev, kt_unit(), 2);")
+        };
         let _ = writeln!(
             self.out,
             "KT_MAYBE_UNUSED static KtValue kt_resume_{fn_idx}(KtCtx *kt_ctx, KtContFrame *kt_f, KtEvidence kt_ev, KtPrompt *kt_p, KtValue kt_v, int kt_multi) {{\n\
@@ -8200,7 +8191,7 @@ impl Emitter<'_> {
              \x20   if (kt_ctx->status != K_OK) {{\n        (void)kt_res;\n        return kt_unit();\n    }}\n\
              \x20   return {packed};\n}}\n\
              KT_MAYBE_UNUSED static void kt_unwind_{fn_idx}(KtCtx *kt_ctx, KtContFrame *kt_f, KtEvidence kt_ev) {{\n\
-             \x20   (void){impl_name}(kt_ctx{zeros_s}, kt_f, kt_ev, kt_unit(), 2);\n}}\n\
+             {unwind_body}\n}}\n\
              KT_MAYBE_UNUSED static void kt_dropfr_{fn_idx}(KtCtx *kt_ctx, KtContFrame *kt_f) {{\n\
              \x20   (void)kt_ctx;\n\
              \x20   switch (kt_f->pc >> 1) {{"
@@ -8290,11 +8281,10 @@ struct FrameSite {
     replay: Vec<(usize, usize)>,
     /// The entry evidence parameter (rebound to the resume evidence).
     entry_ev: Option<V>,
-    /// A clause's own detached continuation is saved in the frame: it may
-    /// still owe `finally` hooks that only its clause's end runs, so a
-    /// cancelled chain holding this frame must be resumed in cancel mode,
-    /// never just dropped (`KT_FRAME_FLAG_OWNS_CONT`).
-    owns_cont: bool,
+    /// Any detached clause continuations saved in the frame: at suspension,
+    /// `KT_FRAME_FLAG_OWNS_CONT` is set only when at least one of them still
+    /// owes a clause-end unwind (`kt_cont_needs_clause_unwind`).
+    owned_conts: Vec<V>,
 }
 
 impl FrameSite {
@@ -8482,7 +8472,7 @@ fn analyze_frames(plan: &TailPlan<'_>, fun: &Fun, own_prompts: &BTreeSet<V>) -> 
                 let sig = match callee {
                     Target::Direct(s) => lir.sigs[lir.funcs[s].sig.index()].clone(),
                     Target::Extern(s) => lir.sigs[lir.externs[s].index()].clone(),
-                    Target::Indirect(_, s) | Target::Closure(_, s) => lir.sigs[s.index()].clone(),
+                    Target::Closure(_, s) => lir.sigs[s.index()].clone(),
                     Target::Prim(p) => match primitive(*p) {
                         Some(pr) => pr.sig,
                         None => return Err(vec![format!("unknown primitive {p:?}")]),
@@ -8491,6 +8481,7 @@ fn analyze_frames(plan: &TailPlan<'_>, fun: &Fun, own_prompts: &BTreeSet<V>) -> 
                 (Some(sig.result.rep), args.as_slice())
             }
             Term::Perform { .. } => (None, &[]),
+            Term::ContClauseEnd { ev, result, .. } => (Some(result.rep), std::slice::from_ref(ev)),
             _ => continue,
         };
         let mut prompts = block_prompts[bi].clone();
@@ -8522,7 +8513,7 @@ fn analyze_frames(plan: &TailPlan<'_>, fun: &Fun, own_prompts: &BTreeSet<V>) -> 
                 .find(|a| fun.vals[a.index()].rep == Rep::Evidence),
             replay: Vec::new(),
             entry_ev: None,
-            owns_cont: false,
+            owned_conts: Vec::new(),
         };
         let mut ev_needed: Vec<V> = Vec::new();
         for &v in &across {
@@ -8534,7 +8525,12 @@ fn analyze_frames(plan: &TailPlan<'_>, fun: &Fun, own_prompts: &BTreeSet<V>) -> 
                 _ => site.saved.push(v),
             }
         }
-        site.owns_cont = site.saved.iter().any(|v| clause_conts.contains(v));
+        site.owned_conts = site
+            .saved
+            .iter()
+            .copied()
+            .filter(|v| clause_conts.contains(v) && matches!(fun.vals[v.index()].rep, Rep::Ref(_)))
+            .collect();
         ev_needed.extend(site.ev_arg);
         let mut replay: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
         for &(p, _) in &prompts {
@@ -8566,7 +8562,7 @@ fn analyze_frames(plan: &TailPlan<'_>, fun: &Fun, own_prompts: &BTreeSet<V>) -> 
                 }
                 Some(Ok((db, di))) => {
                     match &fun.blocks[*db].insts[*di].1 {
-                        Op::Mask(src, _) | Op::MaskBehind(src, _, _) | Op::DupEvidence(src, _) => {
+                        Op::Mask(src, _) | Op::MaskBehind(src, _, _) | Op::Reindex(src, _, _, _) => {
                             ev_needed.push(*src);
                         }
                         Op::Call(Target::Prim(p), _) if *p == ROOT_EVIDENCE => {}
@@ -8613,10 +8609,8 @@ fn analyze_frames(plan: &TailPlan<'_>, fun: &Fun, own_prompts: &BTreeSet<V>) -> 
 fn clause_cont_values(lir: &Lir, fun: &Fun) -> BTreeSet<V> {
     let mut conts: BTreeSet<V> = BTreeSet::new();
     for blk in &fun.blocks {
-        for (_, op, _) in &blk.insts {
-            if let Op::ContClauseEnd(k, _, _) = op {
-                conts.insert(*k);
-            }
+        if let Term::ContClauseEnd { k, .. } = &blk.end.0 {
+            conts.insert(*k);
         }
         if let Term::ClaimYield { prompt, arms, .. } = &blk.end.0 {
             let stateful = fun.blocks.iter().flat_map(|b| b.insts.iter()).any(|(_, op, _)| {
@@ -8688,7 +8682,7 @@ fn term_succs(t: &Term) -> Vec<B> {
             .chain(std::iter::once(abort.0))
             .chain(suspend.iter().map(|s| s.edge.0))
             .collect(),
-        Term::Perform { ok, abort, .. } => vec![ok.0, abort.0],
+        Term::Perform { ok, abort, .. } | Term::ContClauseEnd { ok, abort, .. } => vec![ok.0, abort.0],
         Term::ClaimYield {
             arms, unmatched, ..
         } => arms
@@ -8718,7 +8712,7 @@ fn term_edges(t: &Term) -> Vec<&Edge> {
             .chain(std::iter::once(abort))
             .chain(suspend.iter().map(|s| &s.edge))
             .collect(),
-        Term::Perform { ok, abort, .. } => vec![ok, abort],
+        Term::Perform { ok, abort, .. } | Term::ContClauseEnd { ok, abort, .. } => vec![ok, abort],
         Term::ClaimYield {
             arms, unmatched, ..
         } => arms.iter().map(|(_, _, e)| e).chain(std::iter::once(unmatched)).collect(),
@@ -8802,53 +8796,10 @@ fn compute_pod_order(lir: &Lir) -> Vec<Layout> {
     out
 }
 
-/// Topologically sort signatures by `Rep::FnPtr(Sig)` references, identifying any
-/// cyclic signatures that need a C struct wrapper.
-fn compute_sig_order(lir: &Lir) -> (Vec<Sig>, BTreeSet<Sig>) {
-    let n = lir.sigs.len();
-    let mut deps: Vec<BTreeSet<Sig>> = vec![BTreeSet::new(); n];
-    for (i, sig) in lir.sigs.iter().enumerate() {
-        for v in sig.params.iter().chain(std::iter::once(&sig.result)) {
-            if let Rep::FnPtr(target) = v.rep {
-                deps[i].insert(target);
-            }
-        }
-    }
-    // Kahn's algorithm for deterministic topological order; remaining nodes form cycles.
-    let mut indeg = vec![0usize; n];
-    let mut rev: Vec<Vec<usize>> = vec![vec![]; n];
-    for (u, ds) in deps.iter().enumerate() {
-        indeg[u] = ds.len();
-        for d in ds {
-            rev[d.index()].push(u);
-        }
-    }
-    let mut ready: BTreeSet<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
-    let mut order = Vec::with_capacity(n);
-    while let Some(u) = ready.pop_first() {
-        order.push(Sig(u as u32));
-        for &v in &rev[u] {
-            indeg[v] -= 1;
-            if indeg[v] == 0 {
-                ready.insert(v);
-            }
-        }
-    }
-    let ordered_set: BTreeSet<Sig> = order.iter().copied().collect();
-    let mut cyclic = BTreeSet::new();
-    for i in 0..n {
-        let s = Sig(i as u32);
-        if !ordered_set.contains(&s) {
-            cyclic.insert(s);
-        }
-    }
-    (order, cyclic)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mir::{DefPath, Instance, SpanId};
+    use crate::mir::{DefPath, SpanId};
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -9060,7 +9011,7 @@ mod tests {
             align: 8,
             fields: vec![I, I],
             offsets: vec![16, 24],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 2),
             allocation_class: 1,
         };
 
@@ -9104,7 +9055,7 @@ mod tests {
                         inst(&[8], Op::Field(V(4), 1)),
                         inst(&[9], Op::Pure(ADD_I64, vec![V(7), V(3)])),
                         inst(&[10], Op::DropReuse(Layout(0), V(4))),
-                        inst(&[11], Op::AllocReuse(Layout(0), V(10), 0, vec![V(8), V(9)])),
+                        inst(&[11], Op::AllocReuse(Layout(0), V(10), 0, vec![(0, V(8)), (1, V(9))])),
                         inst(&[12], Op::Pure(ADD_I64, vec![V(5), V(3)])),
                     ],
                     Term::Jump(edge(1, &[11, 12])),
@@ -9254,7 +9205,7 @@ int main(void) {
             align: 8,
             fields: vec![rn, I],
             offsets: vec![16, 24],
-            tags: BTreeSet::from([0, 1]),
+            tag_slots: BTreeMap::from([(0, vec![]), (1, vec![0, 1])]),
             allocation_class: 1,
         };
         // Extern mk_nil() -> Ref(0) (creates tag=0 node with next=NULL, val=0)
@@ -9291,7 +9242,7 @@ int main(void) {
                         inst(&[5], Op::Call(Target::Direct(sym("inc_list")), vec![V(3)])),
                         inst(&[6], Op::Const(Literal::I64(10))),
                         inst(&[7], Op::Pure(ADD_I64, vec![V(2), V(6)])),
-                        inst(&[8], Op::AllocReuse(Layout(0), V(4), 1, vec![V(5), V(7)])),
+                        inst(&[8], Op::AllocReuse(Layout(0), V(4), 1, vec![(0, V(5)), (1, V(7))])),
                     ],
                     Term::Return(V(8)),
                 ),
@@ -9412,7 +9363,7 @@ KtHeader *mk_cons(KtCtx *ctx, KtHeader *tail, int64_t head) {
             align: 8,
             fields: vec![F, F],
             offsets: vec![0, 8],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 2),
             allocation_class: 0,
         };
         let dval = Val::copy(Rep::Pod(Layout(0)));
@@ -9514,18 +9465,16 @@ KtHeader *mk_cons(KtCtx *ctx, KtHeader *tail, int64_t head) {
             align: 8,
             fields: vec![I, I],
             offsets: vec![16, 24],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 2),
             allocation_class: 1,
         };
         let label_outer = Label {
             effect: sym("OuterEff"),
             args: vec![],
-            instance: Instance::Ambient,
         };
         let label_inner = Label {
             effect: sym("InnerEff"),
             args: vec![],
-            instance: Instance::Ambient,
         };
 
         // Sigs:
@@ -9586,7 +9535,7 @@ KtHeader *mk_cons(KtCtx *ctx, KtHeader *tail, int64_t head) {
                         ),
                         inst(
                             &[],
-                            Op::ArmFinally(V(1), Target::Direct(sym("cleanup_drop")), vec![V(0), V(3)]),
+                            Op::ArmFinally(V(1), sym("cleanup_drop"), vec![V(0), V(3)]),
                         ),
                     ],
                     Term::Invoke {
@@ -9660,7 +9609,7 @@ KtHeader *mk_cons(KtCtx *ctx, KtHeader *tail, int64_t head) {
                         ),
                         inst(
                             &[],
-                            Op::ArmFinally(V(1), Target::Direct(sym("cleanup_drop")), vec![V(0), V(3)]),
+                            Op::ArmFinally(V(1), sym("cleanup_drop"), vec![V(0), V(3)]),
                         ),
                         inst(&[4], Op::Const(Literal::I32(7))),
                         inst(&[5], Op::Const(Literal::I64(77))),
@@ -9751,7 +9700,7 @@ KtHeader *mk_cons(KtCtx *ctx, KtHeader *tail, int64_t head) {
                         ),
                         inst(
                             &[],
-                            Op::ArmFinally(V(0), Target::Direct(sym("cleanup_drop")), vec![V(4), V(2)]),
+                            Op::ArmFinally(V(0), sym("cleanup_drop"), vec![V(4), V(2)]),
                         ),
                     ],
                     Term::Invoke {
@@ -9963,11 +9912,10 @@ uint8_t abort_parent_prompt(KtCtx *ctx, int32_t op, KtHeader *payload) {
     }
 
     // -------------------------------------------------------------------------
-    // TEST 4: GuardDescriptor + Box/Unbox + typed indirect FnRef calls +
-    //         checked I64 overflow trap (exit 3)
+    // TEST 4: GuardDescriptor + Box/Unbox + checked I64 overflow trap (exit 3)
     // -------------------------------------------------------------------------
     #[test]
-    fn e2e_guard_descriptor_box_unbox_indirect_and_overflow_trap() {
+    fn e2e_guard_descriptor_box_unbox_and_overflow_trap() {
         let r0 = Val::owned(Rep::Ref(Layout(0)));
         let d_val = Val::copy(Rep::Pod(Layout(1)));
 
@@ -9977,7 +9925,7 @@ uint8_t abort_parent_prompt(KtCtx *ctx, int32_t op, KtHeader *payload) {
             align: 8,
             fields: vec![I, I],
             offsets: vec![16, 24],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 2),
             allocation_class: 1,
         };
         let l1 = LayoutDef {
@@ -9986,7 +9934,7 @@ uint8_t abort_parent_prompt(KtCtx *ctx, int32_t op, KtHeader *payload) {
             align: 8,
             fields: vec![F, F],
             offsets: vec![0, 8],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 2),
             allocation_class: 0,
         };
         let l2 = LayoutDef {
@@ -9995,11 +9943,11 @@ uint8_t abort_parent_prompt(KtCtx *ctx, int32_t op, KtHeader *payload) {
             align: 8,
             fields: vec![I],
             offsets: vec![16],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 1),
             allocation_class: 2,
         };
 
-        // Sig 0: fn(I64) -> I64  (for indirect FnRef)
+        // Sig 0: fn(I64) -> I64
         // Sig 1: fn(Erased) -> I64 (guards Layout(0), else guards Layout(1), else returns -1)
         // Sig 2: fn() -> I64 (main)
         let s_unary = Signature::normal(vec![I], I);
@@ -10084,9 +10032,8 @@ uint8_t abort_parent_prompt(KtCtx *ctx, int32_t op, KtHeader *payload) {
         // 1) Box Layout(0){10, 20} -> inspect_erased -> 30
         // 2) Box Layout(1)(Dual(1.0, 2.0)) -> inspect_erased -> 1000
         // 3) Box Layout(2){99} -> inspect_erased -> 5 (unmatched branch!)
-        // 4) Indirect FnRef(add_seven)(30 + 1000 + 5) -> 1042!
+        // 4) add_seven(30 + 1000 + 5) -> 1042!
         let r2 = Val::owned(Rep::Ref(Layout(2)));
-        let fn0 = Val::copy(Rep::FnPtr(Sig(0)));
         let main_ok = Fun {
             sig: Sig(2),
             entry: B(0),
@@ -10094,7 +10041,7 @@ uint8_t abort_parent_prompt(KtCtx *ctx, int32_t op, KtHeader *payload) {
                 I, I, r0, ER, I, // 0..4: heap0
                 F, F, d_val, ER, I, // 5..9: dual1
                 I, r2, ER, I, // 10..13: heap2 (unmatched)
-                I, I, fn0, I, // 14..17: sum + indirect call
+                I, I, I, // 14..16: sum + call
             ],
             blocks: vec![block(
                 &[],
@@ -10124,13 +10071,12 @@ uint8_t abort_parent_prompt(KtCtx *ctx, int32_t op, KtHeader *payload) {
                     ),
                     inst(&[14], Op::Pure(ADD_I64, vec![V(4), V(9)])),
                     inst(&[15], Op::Pure(ADD_I64, vec![V(14), V(13)])),
-                    inst(&[16], Op::FnRef(sym("add_seven"))),
                     inst(
-                        &[17],
-                        Op::Call(Target::Indirect(V(16), Sig(0)), vec![V(15)]),
+                        &[16],
+                        Op::Call(Target::Direct(sym("add_seven")), vec![V(15)]),
                     ),
                 ],
-                Term::Return(V(17)),
+                Term::Return(V(16)),
             )],
         };
 
@@ -10195,7 +10141,7 @@ uint8_t abort_parent_prompt(KtCtx *ctx, int32_t op, KtHeader *payload) {
             align: 8,
             fields: vec![I, I],
             offsets: vec![16, 24],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 2),
             allocation_class: 1,
         };
         let r0 = Val::owned(Rep::Ref(Layout(0)));
@@ -10511,7 +10457,7 @@ print("PYTHON_CTYPES_ISOLATION_OK")
                 align: 8,
                 fields: vec![I, I],
                 offsets: vec![16, 24],
-                tags: BTreeSet::from([0]),
+                tag_slots: LayoutDef::every_slot([0], 2),
                 allocation_class: 1,
             }],
             sigs: vec![Signature::normal(vec![r0], U)],
@@ -10540,14 +10486,13 @@ print("PYTHON_CTYPES_ISOLATION_OK")
 
     // -------------------------------------------------------------------------
     // TEST 7: Edge cases — parallel-copy swap backedge, TailCall, FreeToken on
-    //         abort, Mask/DupEvidence, i64::MIN / -0.0 consts, Pod with padding!
+    //         abort, Mask/Reindex, i64::MIN / -0.0 consts, Pod with padding!
     // -------------------------------------------------------------------------
     #[test]
     fn e2e_parallel_copy_swap_tailcall_freetoken_and_padded_pod() {
         let label_e = Label {
             effect: sym("E"),
             args: vec![],
-            instance: Instance::Ambient,
         };
         let cell_layout = LayoutDef {
             kind: LayoutKind::Heap,
@@ -10555,7 +10500,7 @@ print("PYTHON_CTYPES_ISOLATION_OK")
             align: 8,
             fields: vec![I, I],
             offsets: vec![16, 24],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 2),
             allocation_class: 1,
         };
         // Padded Pod: U8 at 0, I32 at 4, I64 at 8, align 16, size 32!
@@ -10565,7 +10510,7 @@ print("PYTHON_CTYPES_ISOLATION_OK")
             align: 16,
             fields: vec![Val::copy(Rep::U8), I32V, I],
             offsets: vec![0, 4, 8],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 3),
             allocation_class: 0,
         };
         let pod_v = Val::copy(Rep::Pod(Layout(1)));
@@ -10647,7 +10592,7 @@ print("PYTHON_CTYPES_ISOLATION_OK")
             ],
         };
 
-        // main(): tests padded_pod Pack/Field, i64::MIN const, Mask/DupEvidence, TailCall swap_loop,
+        // main(): tests padded_pod Pack/Field, i64::MIN const, Mask/Reindex, TailCall swap_loop,
         // and caught abort with FreeToken cleanup!
         let s_main = Signature::normal(vec![], I);
         let main_fun = Fun {
@@ -10680,7 +10625,7 @@ print("PYTHON_CTYPES_ISOLATION_OK")
                         inst(&[9], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
                         inst(&[10], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
                         inst(&[11], Op::Mask(V(10), label_e.clone())),
-                        inst(&[12], Op::DupEvidence(V(11), label_e.clone())),
+                        inst(&[12], Op::Reindex(V(11), label_e.clone(), vec![0], 0)),
                         inst(
                             &[],
                             Op::PushPrompt {
@@ -10756,15 +10701,14 @@ print("PYTHON_CTYPES_ISOLATION_OK")
 
     // -------------------------------------------------------------------------
     // TEST 8: Remaining op/term coverage — Borrow, PushPrompt with owned state &
-    //         handler clauses, indirect ArmFinally, cyclic FnPtr sig, Switch on
+    //         handler clauses, ArmFinally, a recursive call, Switch on
     //         scalars/Pod, and bit-exact F32 / -0.0 F64 constants!
     // -------------------------------------------------------------------------
     #[test]
-    fn e2e_borrow_stateful_prompt_indirect_finally_cyclic_fnptr_and_switch() {
+    fn e2e_borrow_stateful_prompt_finally_recursion_and_switch() {
         let label_s = Label {
             effect: sym("StatefulEff"),
             args: vec![],
-            instance: Instance::Ambient,
         };
         let cell_layout = LayoutDef {
             kind: LayoutKind::Heap,
@@ -10772,7 +10716,7 @@ print("PYTHON_CTYPES_ISOLATION_OK")
             align: 8,
             fields: vec![I, I],
             offsets: vec![16, 24],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 2),
             allocation_class: 1,
         };
         let zst_pod = LayoutDef {
@@ -10781,54 +10725,48 @@ print("PYTHON_CTYPES_ISOLATION_OK")
             align: 1,
             fields: vec![U],
             offsets: vec![0],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 1),
             allocation_class: 0,
         };
         let r0 = Val::owned(Rep::Ref(Layout(0)));
         let br0 = Val::borrowed(Rep::Ref(Layout(0)));
         let zst_v = Val::copy(Rep::Pod(Layout(1)));
 
-        // Sig 0: cyclic FnPtr signature! fn(FnPtr(Sig(0)), I64) -> I64
-        let fn_cyc = Val::copy(Rep::FnPtr(Sig(0)));
-        let s_cyc = Signature::normal(vec![fn_cyc, I], I);
-        // Sig 1: indirect finalizer fn(Ref(0)) -> Unit
+        // Sig 0: fn(I64) -> I64
+        let s_cyc = Signature::normal(vec![I], I);
+        // Sig 1: finalizer fn(Ref(0)) -> Unit
         let s_fin = Signature::normal(vec![r0], U);
-        let fn_fin = Val::copy(Rep::FnPtr(Sig(1)));
         // Sig 2: stateful clause fn(Evidence, Borrowed Ref(0), I64) -> I64 (conforms to F6 clause ABI)
         let s_clause = Signature::normal(vec![EV, br0, I], I);
         // Sig 3: main() -> I64
         let s_main = Signature::normal(vec![], I);
 
-        // cyc_apply(f: FnPtr(0), x: I64) -> if x == 0 { return 10 } else { return x + 1 }
-        // (and called via FnRef(cyc_apply) passing itself as arg0 to test cyclic struct-wrapped FnPtr!)
+        // cyc_step(x: I64) -> if x == 0 { return 10 } else { return cyc_step(0) }
         let cyc_step = Fun {
             sig: Sig(0),
             entry: B(0),
-            vals: vec![fn_cyc, I, I, C, I, I, I],
+            vals: vec![I, I, C, I, I, I],
             blocks: vec![
                 block(
-                    &[0, 1],
+                    &[0],
                     vec![
-                        inst(&[2], Op::Const(Literal::I64(0))),
-                        inst(&[3], Op::Pure(EQ_I64, vec![V(1), V(2)])),
+                        inst(&[1], Op::Const(Literal::I64(0))),
+                        inst(&[2], Op::Pure(EQ_I64, vec![V(0), V(1)])),
                     ],
-                    Term::Branch(V(3), edge(1, &[]), edge(2, &[])),
+                    Term::Branch(V(2), edge(1, &[]), edge(2, &[])),
                 ),
                 block(
                     &[],
-                    vec![inst(&[4], Op::Const(Literal::I64(10)))],
-                    Term::Return(V(4)),
+                    vec![inst(&[3], Op::Const(Literal::I64(10)))],
+                    Term::Return(V(3)),
                 ),
                 block(
                     &[],
                     vec![
-                        inst(&[5], Op::Const(Literal::I64(0))),
-                        inst(
-                            &[6],
-                            Op::Call(Target::Indirect(V(0), Sig(0)), vec![V(0), V(5)]),
-                        ),
+                        inst(&[4], Op::Const(Literal::I64(0))),
+                        inst(&[5], Op::Call(Target::Direct(sym("cyc_step")), vec![V(4)])),
                     ],
-                    Term::Return(V(6)),
+                    Term::Return(V(5)),
                 ),
             ],
         };
@@ -10866,20 +10804,20 @@ print("PYTHON_CTYPES_ISOLATION_OK")
         // main():
         // 1) Create cell {25, 7}, Borrow(cell), read fields via borrow -> 32.
         // 2) PushPrompt with state: Some(state_cell) (owned Ref, auto-dropped by kt_prompt_pop!),
-        //    and ArmFinally using Target::Indirect(FnRef(drop_fin), [cell]).
+        //    and ArmFinally of drop_fin(cell).
         // 3) RunFinally + PopPrompt.
-        // 4) Call cyclic FnPtr: cyc_step(cyc_step, 1) -> 10.
+        // 4) cyc_step(1) -> 10.
         // 5) Pack ZST pod, Switch on Pod, Switch on I64 -> return 32 + 10 = 42!
         let main_fun = Fun {
             sig: Sig(3),
             entry: B(0),
             vals: vec![
                 I, I, r0, br0, I, I, I, // 0..6: cell, borrow, fields, sum=32
-                r0, P, EV, fn_fin, // 7..10: state_cell, prompt, ev, fin_fnref
-                fn_cyc, I, I, // 11..13: cyc_fnref, 1, cyc_res=10
-                U, zst_v, // 14..15: unit, zst_pod
-                F, Val::copy(Rep::F32), // 16..17: -0.0 f64, 1.25 f32
-                I, I, // 18: total=42, 19: bad=-1
+                r0, P, EV, // 7..9: state_cell, prompt, ev
+                I, I, // 10..11: 1, cyc_res=10
+                U, zst_v, // 12..13: unit, zst_pod
+                F, Val::copy(Rep::F32), // 14..15: -0.0 f64, 1.25 f32
+                I, I, // 16: total=42, 17: bad=-1
             ],
             blocks: vec![
                 block(
@@ -10904,37 +10842,32 @@ print("PYTHON_CTYPES_ISOLATION_OK")
                                 state: Some(V(7)),
                             },
                         ),
-                        inst(&[10], Op::FnRef(sym("drop_fin"))),
                         inst(
                             &[],
-                            Op::ArmFinally(V(8), Target::Indirect(V(10), Sig(1)), vec![V(2)]),
+                            Op::ArmFinally(V(8), sym("drop_fin"), vec![V(2)]),
                         ),
                         inst(&[], Op::RunFinally(V(8))),
                         inst(&[], Op::PopPrompt(V(8))),
-                        inst(&[11], Op::FnRef(sym("cyc_step"))),
-                        inst(&[12], Op::Const(Literal::I64(1))),
-                        inst(
-                            &[13],
-                            Op::Call(Target::Indirect(V(11), Sig(0)), vec![V(11), V(12)]),
-                        ),
-                        inst(&[14], Op::Const(Literal::Unit)),
-                        inst(&[15], Op::Pack(Layout(1), vec![V(14)])),
-                        inst(&[16], Op::Const(Literal::F64((-0.0f64).to_bits()))),
-                        inst(&[17], Op::Const(Literal::F32(1.25f32.to_bits()))),
+                        inst(&[10], Op::Const(Literal::I64(1))),
+                        inst(&[11], Op::Call(Target::Direct(sym("cyc_step")), vec![V(10)])),
+                        inst(&[12], Op::Const(Literal::Unit)),
+                        inst(&[13], Op::Pack(Layout(1), vec![V(12)])),
+                        inst(&[14], Op::Const(Literal::F64((-0.0f64).to_bits()))),
+                        inst(&[15], Op::Const(Literal::F32(1.25f32.to_bits()))),
                     ],
-                    Term::Switch(V(15), vec![(0, edge(1, &[]))], edge(2, &[])),
+                    Term::Switch(V(13), vec![(0, edge(1, &[]))], edge(2, &[])),
                 ),
                 block(
                     &[],
-                    vec![inst(&[18], Op::Pure(ADD_I64, vec![V(6), V(13)]))],
-                    Term::Switch(V(18), vec![(42, edge(3, &[]))], edge(2, &[])),
+                    vec![inst(&[16], Op::Pure(ADD_I64, vec![V(6), V(11)]))],
+                    Term::Switch(V(16), vec![(42, edge(3, &[]))], edge(2, &[])),
                 ),
                 block(
                     &[],
-                    vec![inst(&[19], Op::Const(Literal::I64(-1)))],
-                    Term::Return(V(19)),
+                    vec![inst(&[17], Op::Const(Literal::I64(-1)))],
+                    Term::Return(V(17)),
                 ),
-                block(&[], vec![], Term::Return(V(18))),
+                block(&[], vec![], Term::Return(V(16))),
             ],
         };
 
@@ -10961,7 +10894,7 @@ print("PYTHON_CTYPES_ISOLATION_OK")
         assert_eq!(stdout.trim(), "42");
         let (allocs, _reuses, frees, live) = parse_stats(&stderr);
         assert_eq!(allocs, 2, "cell + stateful prompt state_cell");
-        assert_eq!(frees, 2, "indirect ArmFinally + kt_prompt_pop both freed cleanly");
+        assert_eq!(frees, 2, "ArmFinally + kt_prompt_pop both freed cleanly");
         assert_eq!(live, 0, "zero leaks");
     }
 
@@ -10975,17 +10908,14 @@ print("PYTHON_CTYPES_ISOLATION_OK")
         let lbl_outer = Label {
             effect: sym("OuterF2"),
             args: vec![],
-            instance: Instance::Ambient,
         };
         let lbl_mid = Label {
             effect: sym("MidF2"),
             args: vec![],
-            instance: Instance::Ambient,
         };
         let lbl_inner = Label {
             effect: sym("InnerF2"),
             args: vec![],
-            instance: Instance::Ambient,
         };
 
         // 9A: Nested normal return — inner finalizer traps (with an active inner stack KtPrompt!).
@@ -11045,7 +10975,7 @@ print("PYTHON_CTYPES_ISOLATION_OK")
                     ),
                     inst(
                         &[],
-                        Op::ArmFinally(V(0), Target::Direct(sym("fin_with_prompt")), vec![V(2)]),
+                        Op::ArmFinally(V(0), sym("fin_with_prompt"), vec![V(2)]),
                     ),
                     inst(&[], Op::RunFinally(V(0))),
                     inst(&[], Op::PopPrompt(V(0))),
@@ -11078,7 +11008,7 @@ print("PYTHON_CTYPES_ISOLATION_OK")
                     ),
                     inst(
                         &[],
-                        Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                        Op::ArmFinally(V(0), sym("log_fin"), vec![V(2)]),
                     ),
                     inst(&[3], Op::Call(Target::Direct(sym("inner_normal")), vec![])),
                     inst(&[], Op::RunFinally(V(0))),
@@ -11184,7 +11114,7 @@ uint8_t log_fin(KtCtx *ctx, int64_t tag) {
                         ),
                         inst(
                             &[],
-                            Op::ArmFinally(V(0), Target::Direct(sym("fin_with_prompt")), vec![V(2)]),
+                            Op::ArmFinally(V(0), sym("fin_with_prompt"), vec![V(2)]),
                         ),
                     ],
                     Term::Invoke {
@@ -11249,7 +11179,7 @@ uint8_t log_fin(KtCtx *ctx, int64_t tag) {
                         ),
                         inst(
                             &[],
-                            Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                            Op::ArmFinally(V(0), sym("log_fin"), vec![V(2)]),
                         ),
                     ],
                     Term::Invoke {
@@ -11313,7 +11243,7 @@ uint8_t log_fin(KtCtx *ctx, int64_t tag) {
                     ),
                     inst(
                         &[],
-                        Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                        Op::ArmFinally(V(0), sym("log_fin"), vec![V(2)]),
                     ),
                     inst(&[3], Op::Call(Target::Direct(sym("middle_claim")), vec![])),
                     inst(&[], Op::RunFinally(V(0))),
@@ -11397,26 +11327,23 @@ uint8_t abort_to_parent(KtCtx *ctx) {
     }
 
     // -------------------------------------------------------------------------
-    // TEST 10 (F3 + F5): Real runtime skip-depth KtEvFrame for Mask & DupEvidence
+    // TEST 10: Real runtime skip-depth KtEvFrame for Mask & Reindex
     //         on BOTH nested same-label ambient prompts AND dynamic scoped prompts
     //         (verified 0-alloc / @fbip(0) clean under ASan/UBSan!)
     // -------------------------------------------------------------------------
     #[test]
-    fn e2e_f3_f5_runtime_mask_dup_evidence_and_scoped_prompts() {
+    fn mask_and_reindex_evidence_skip_ambient_and_scoped_prompts_at_runtime() {
         let lbl_eff = Label {
             effect: sym("Eff"),
             args: vec![],
-            instance: Instance::Ambient,
         };
         let lbl_other = Label {
             effect: sym("Other"),
             args: vec![],
-            instance: Instance::Ambient,
         };
         let lbl_scoped = Label {
             effect: sym("ScopedEff"),
             args: vec![],
-            instance: Instance::Skolem(crate::mir::Binder(0)),
         };
 
         // Extern: find_top_state(ev: EV) -> I64
@@ -11425,7 +11352,7 @@ uint8_t abort_to_parent(KtCtx *ctx) {
         let s_find = Signature::normal(vec![EV], I);
         let s_main = Signature::normal(vec![], I);
 
-        // main() (Normative eval.rs innermost-out Dup/Mask semantics):
+        // main() (Normative eval.rs innermost-out Reindex/Mask semantics; Contract is Reindex with map [0], tail 0):
         // Part A (Ambient nested same-label prompts + unrelated intervening prompt):
         //   P0: Eff(state=100) -> P1: Other(state=999) -> P2: Eff(state=200)
         //   r0  = find_top_state(ev0)             => 200 (hits inner Eff)
@@ -11433,11 +11360,11 @@ uint8_t abort_to_parent(KtCtx *ctx) {
         //   r1  = find_top_state(ev_mo)           => 200 (Mask(Other) does NOT skip Eff!)
         //   ev_me  = Mask(ev_mo, Eff)
         //   r2  = find_top_state(ev_me)           => 100 (Mask(Eff) hits outer Eff!)
-        //   ev_de  = DupEvidence(ev_mo, Eff)      // outer Dup
-        //   ev_dme = Mask(ev_de, Eff)             // dup<Eff>{ mask<Eff>{ ... } }
-        //   r3  = find_top_state(ev_dme)          => 200 (outer Dup cancels inner Mask -> inner Eff!)
-        //   ev_mde = DupEvidence(ev_me, Eff)      // mask<Eff>{ dup<Eff>{ ... } }
-        //   r3b = find_top_state(ev_mde)          => 100 (inner Dup saturates at 0 -> outer Mask still skips!)
+        //   ev_de  = Contract(ev_mo, Eff)      // outer Contract
+        //   ev_dme = Mask(ev_de, Eff)             // contract<Eff>{ mask<Eff>{ ... } }
+        //   r3  = find_top_state(ev_dme)          => 200 (outer Contract cancels inner Mask -> inner Eff!)
+        //   ev_mde = Contract(ev_me, Eff)      // mask<Eff>{ contract<Eff>{ ... } }
+        //   r3b = find_top_state(ev_mde)          => 100 (inner Contract saturates at 0 -> outer Mask still skips!)
         //   ev_m2  = Mask(ev_me, Eff)
         //   r4  = find_top_state(ev_m2)           => -1  (skip=2 exceeds 2 nested prompts -> NULL!)
         // Part B (Dynamic scoped prompt label key propagation):
@@ -11445,11 +11372,11 @@ uint8_t abort_to_parent(KtCtx *ctx) {
         //   r5  = find_top_state(ev0)             => 777 (finds scoped prompt via dynamic label_key)
         //   ev_ms  = Mask(ev0, ScopedEff)
         //   r6  = find_top_state(ev_ms)           => -1  (dynamic label_key skipped!)
-        //   ev_ds  = DupEvidence(ev0, ScopedEff)  // outer Dup on scoped label
-        //   ev_dms = Mask(ev_ds, ScopedEff)       // dup<Scoped>{ mask<Scoped>{ ... } }
-        //   r7  = find_top_state(ev_dms)          => 777 (outer Dup cancels inner Mask on dynamic key!)
-        //   ev_mds = DupEvidence(ev_ms, ScopedEff)// mask<Scoped>{ dup<Scoped>{ ... } }
-        //   r7b = find_top_state(ev_mds)          => -1  (inner Dup does NOT cancel outer Mask!)
+        //   ev_ds  = Contract(ev0, ScopedEff)  // outer Contract on scoped label
+        //   ev_dms = Mask(ev_ds, ScopedEff)       // contract<Scoped>{ mask<Scoped>{ ... } }
+        //   r7  = find_top_state(ev_dms)          => 777 (outer Contract cancels inner Mask on dynamic key!)
+        //   ev_mds = Contract(ev_ms, ScopedEff)// mask<Scoped>{ contract<Scoped>{ ... } }
+        //   r7b = find_top_state(ev_mds)          => -1  (inner Contract does NOT cancel outer Mask!)
         // Sum = 200+200+100+200+100+(-1)+777+(-1)+777+(-1) = 2351!
         let main_fun = Fun {
             sig: Sig(0),
@@ -11508,10 +11435,10 @@ uint8_t abort_to_parent(KtCtx *ctx) {
                     inst(&[20], Op::Call(Target::Extern(sym("find_top_state")), vec![V(5)])),
                     inst(&[6], Op::Mask(V(5), lbl_eff.clone())),
                     inst(&[21], Op::Call(Target::Extern(sym("find_top_state")), vec![V(6)])),
-                    inst(&[7], Op::DupEvidence(V(5), lbl_eff.clone())),
+                    inst(&[7], Op::Reindex(V(5), lbl_eff.clone(), vec![0], 0)),
                     inst(&[8], Op::Mask(V(7), lbl_eff.clone())),
                     inst(&[22], Op::Call(Target::Extern(sym("find_top_state")), vec![V(8)])),
-                    inst(&[9], Op::DupEvidence(V(6), lbl_eff.clone())),
+                    inst(&[9], Op::Reindex(V(6), lbl_eff.clone(), vec![0], 0)),
                     inst(&[23], Op::Call(Target::Extern(sym("find_top_state")), vec![V(9)])),
                     inst(&[10], Op::Mask(V(6), lbl_eff.clone())),
                     inst(&[24], Op::Call(Target::Extern(sym("find_top_state")), vec![V(10)])),
@@ -11528,10 +11455,10 @@ uint8_t abort_to_parent(KtCtx *ctx) {
                     inst(&[25], Op::Call(Target::Extern(sym("find_top_state")), vec![V(4)])),
                     inst(&[11], Op::Mask(V(4), lbl_scoped.clone())),
                     inst(&[26], Op::Call(Target::Extern(sym("find_top_state")), vec![V(11)])),
-                    inst(&[12], Op::DupEvidence(V(4), lbl_scoped.clone())),
+                    inst(&[12], Op::Reindex(V(4), lbl_scoped.clone(), vec![0], 0)),
                     inst(&[13], Op::Mask(V(12), lbl_scoped.clone())),
                     inst(&[27], Op::Call(Target::Extern(sym("find_top_state")), vec![V(13)])),
-                    inst(&[14], Op::DupEvidence(V(11), lbl_scoped.clone())),
+                    inst(&[14], Op::Reindex(V(11), lbl_scoped.clone(), vec![0], 0)),
                     inst(&[28], Op::Call(Target::Extern(sym("find_top_state")), vec![V(14)])),
                     // Pop all 4 prompts in LIFO order
                     inst(&[], Op::PopPrompt(V(3))),
@@ -11606,7 +11533,7 @@ int64_t find_top_state(KtCtx *ctx, KtEvidence ev) {
         assert_eq!(code, 0, "stderr:\n{stderr}");
         assert_eq!(stdout.trim(), "2351");
         let (allocs, _reuses, _frees, live) = parse_stats(&stderr);
-        assert_eq!(allocs, 0, "stack KtEvFrame Mask/Dup must perform 0 heap allocations!");
+        assert_eq!(allocs, 0, "stack KtEvFrame Mask/Reindex must perform 0 heap allocations!");
         assert_eq!(live, 0);
 
         // Verify emit_c11 rejects Mask on a scoped label when no active scoped prompt exists.
@@ -11657,7 +11584,7 @@ int64_t find_top_state(KtCtx *ctx, KtEvidence ev) {
             align: 8,
             fields: vec![I, I],
             offsets: vec![16, 24],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 2),
             allocation_class: 1,
         };
         let dual_layout = LayoutDef {
@@ -11666,7 +11593,7 @@ int64_t find_top_state(KtCtx *ctx, KtEvidence ev) {
             align: 8,
             fields: vec![F, F],
             offsets: vec![0, 8],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 2),
             allocation_class: 0,
         };
         let r0 = Val::owned(Rep::Ref(Layout(0)));
@@ -11676,12 +11603,10 @@ int64_t find_top_state(KtCtx *ctx, KtEvidence ev) {
         let lbl_ref = Label {
             effect: sym("RefStateEff"),
             args: vec![],
-            instance: Instance::Ambient,
         };
         let lbl_pod = Label {
             effect: sym("PodStateEff"),
             args: vec![],
-            instance: Instance::Ambient,
         };
 
         // Sigs:
@@ -12089,27 +12014,10 @@ int64_t invoke_clauses(KtCtx *ctx) {
             assert!(emit_c11(&l, &[sym("ok_fn")], EmitMode::Shared).is_err());
         }
 
-        // Reserved export suffixes must also be rejected
-        for bad_exp in [
-            "int",
-            "_priv",
-            "a__b",
-            "main",
-            "kt_foo",
-            "KT_X",
-            "K_Y",
-            "KtZ",
-            "ker_a",
-            "Ker_b",
-            "INT16_MAX",
-            "UINT64_MAX",
-            "PRId64",
-            "FLT_MAX",
-            "EINVAL",
-            "ATOMIC_INT_LOCK_FREE",
-            "size_t",
-            "FILE",
-        ] {
+        // Invalid export suffixes (leading `_`, `__`, non-ASCII/digit start) must be rejected,
+        // while ordinary Ker names prefixed as `kt_export_<name>` (like `sin`, `close`,
+        // `total_cost`, `tokenize`, `stride`, `member`, `add_t`) are valid C11 identifiers.
+        for bad_exp in ["_priv", "a__b", "1bad"] {
             let mut l = Lir {
                 sigs: vec![Signature::normal(vec![], I)],
                 ..Lir::default()
@@ -12130,8 +12038,77 @@ int64_t invoke_clauses(KtCtx *ctx) {
             let res = emit_c11(&l, &[sym(bad_exp)], EmitMode::Shared);
             assert!(
                 res.is_err(),
-                "export suffix `{bad_exp}` MUST be rejected by F8 namespace validation"
+                "invalid export suffix `{bad_exp}` MUST be rejected"
             );
+        }
+        for ok_exp in [
+            "sin",
+            "close",
+            "total_cost",
+            "tokenize",
+            "stride",
+            "member",
+            "issue_id",
+            "add_t",
+            "int",
+            "size_t",
+        ] {
+            let mut l = Lir {
+                sigs: vec![Signature::normal(vec![], I)],
+                ..Lir::default()
+            };
+            l.funcs.insert(
+                sym(ok_exp),
+                Fun {
+                    sig: Sig(0),
+                    entry: B(0),
+                    vals: vec![I],
+                    blocks: vec![block(
+                        &[],
+                        vec![inst(&[0], Op::Const(Literal::I64(1)))],
+                        Term::Return(V(0)),
+                    )],
+                },
+            );
+            let res = emit_c11(&l, &[sym(ok_exp)], EmitMode::Shared);
+            assert!(
+                res.is_ok(),
+                "prefixed export suffix `{ok_exp}` (`kt_export_{ok_exp}`) must be accepted: {:?}",
+                res.err()
+            );
+        }
+        // The prefix makes C keywords, macros, typedefs and the runtime's own names
+        // valid too; only `_priv` and `a__b` stay invalid.
+        for exp in [
+            "int",
+            "_priv",
+            "a__b",
+            "main",
+            "kt_foo",
+            "KT_X",
+            "K_Y",
+            "KtZ",
+            "ker_a",
+            "Ker_b",
+            "INT16_MAX",
+            "UINT64_MAX",
+            "PRId64",
+            "FLT_MAX",
+            "EINVAL",
+            "ATOMIC_INT_LOCK_FREE",
+            "size_t",
+            "FILE",
+        ] {
+            let mut l = base_lir();
+            let f = l.funcs.remove(&sym("ok_fn")).unwrap();
+            l.funcs.insert(sym(exp), f);
+            let res = emit_c11(&l, &[sym(exp)], EmitMode::Shared);
+            if ["_priv", "a__b"].contains(&exp) {
+                assert!(res.is_err(), "invalid export suffix `{exp}` MUST be rejected");
+            } else {
+                let c = res.unwrap_or_else(|e| panic!("export suffix `{exp}` must be accepted: {e:?}"));
+                assert!(c.contains(&format!("int32_t kt_export_{exp}(")), "no `kt_export_{exp}` in:\n{c}");
+            }
         }
 
         // E2E -Wshadow hygiene test: externs named `ctx`, `res`, `out`, `state`, `v_0` AND
@@ -12211,7 +12188,7 @@ int64_t v_0(KtCtx *c) { (void)c; return 4; }
     // -------------------------------------------------------------------------
     // TEST 13 (F9 + F10 + F11 + F12): Boxed Pod singleton tag initialization,
     //         KtBox u32 _Static_assert, defined ClaimAbort op_id conversion,
-    //         fnptr ABI _Static_assert, and pure ISO C11 overflow fallback!
+    //         and pure ISO C11 overflow fallback!
     // -------------------------------------------------------------------------
     #[test]
     fn e2e_f9_f10_f11_f12_pod_tag_box_assert_opid_and_portable_overflow() {
@@ -12222,14 +12199,13 @@ int64_t v_0(KtCtx *c) { (void)c; return 4; }
             align: 8,
             fields: vec![I, I],
             offsets: vec![0, 8],
-            tags: BTreeSet::from([7]),
+            tag_slots: LayoutDef::every_slot([7], 2),
             allocation_class: 0,
         };
         let pod_v = Val::copy(Rep::Pod(Layout(0)));
         let lbl = Label {
             effect: sym("OpIdEff"),
             args: vec![],
-            instance: Instance::Ambient,
         };
 
         // Sigs:
@@ -12340,10 +12316,6 @@ int64_t v_0(KtCtx *c) { (void)c; return 4; }
         assert!(
             c_ok.contains("_Static_assert(sizeof(KtBox_0) <= UINT32_MAX"),
             "missing F10 KtBox u32 _Static_assert"
-        );
-        assert!(
-            c_ok.contains("_Static_assert(sizeof(void (*)(void)) <= sizeof(uint64_t), \"fnptr ABI\");"),
-            "missing F12 fnptr ABI _Static_assert"
         );
         assert!(
             c_ok.contains("defined(__clang__) || defined(__GNUC__)") && c_ok.contains("#else"),
@@ -12487,17 +12459,14 @@ int main(void) {
         let lbl_outer = Label {
             effect: sym("F2Outer"),
             args: vec![],
-            instance: Instance::Ambient,
         };
         let lbl_mid = Label {
             effect: sym("F2Mid"),
             args: vec![],
-            instance: Instance::Ambient,
         };
         let lbl_inner = Label {
             effect: sym("F2Inner"),
             args: vec![],
-            instance: Instance::Ambient,
         };
 
         let s_main = Signature::normal(vec![], I);
@@ -12531,7 +12500,7 @@ int main(void) {
                     ),
                     inst(
                         &[],
-                        Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                        Op::ArmFinally(V(0), sym("log_fin"), vec![V(2)]),
                     ),
                     inst(&[], Op::RunFinally(V(0))),
                     inst(&[], Op::PopPrompt(V(0))),
@@ -12562,7 +12531,7 @@ int main(void) {
                     ),
                     inst(
                         &[],
-                        Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                        Op::ArmFinally(V(0), sym("log_fin"), vec![V(2)]),
                     ),
                     inst(&[3], Op::Call(Target::Direct(sym("inner_cross")), vec![])),
                     // Intervening trapping user code between inner_cross() and RunFinally(P_outer) — MUST NOT RUN!
@@ -12668,7 +12637,7 @@ uint8_t bad_user(KtCtx *ctx, int64_t tag) {
                     ),
                     inst(
                         &[],
-                        Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(3)]),
+                        Op::ArmFinally(V(0), sym("log_fin"), vec![V(3)]),
                     ),
                     inst(
                         &[],
@@ -12681,7 +12650,7 @@ uint8_t bad_user(KtCtx *ctx, int64_t tag) {
                     ),
                     inst(
                         &[],
-                        Op::ArmFinally(V(1), Target::Extern(sym("log_fin")), vec![V(4)]),
+                        Op::ArmFinally(V(1), sym("log_fin"), vec![V(4)]),
                     ),
                     inst(&[], Op::RunFinally(V(1))),
                     inst(&[], Op::PopPrompt(V(1))),
@@ -12759,7 +12728,7 @@ uint8_t bad_user(KtCtx *ctx, int64_t tag) {
                         ),
                         inst(
                             &[],
-                            Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                            Op::ArmFinally(V(0), sym("log_fin"), vec![V(2)]),
                         ),
                     ],
                     Term::Invoke {
@@ -12821,7 +12790,7 @@ uint8_t bad_user(KtCtx *ctx, int64_t tag) {
                         ),
                         inst(
                             &[],
-                            Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                            Op::ArmFinally(V(0), sym("log_fin"), vec![V(2)]),
                         ),
                     ],
                     Term::Invoke {
@@ -12884,7 +12853,7 @@ uint8_t bad_user(KtCtx *ctx, int64_t tag) {
                     ),
                     inst(
                         &[],
-                        Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                        Op::ArmFinally(V(0), sym("log_fin"), vec![V(2)]),
                     ),
                     inst(&[3], Op::Call(Target::Direct(sym("middle_ab")), vec![])),
                     // Intervening user code between middle_ab() and outer finalizer — MUST NOT RUN!
@@ -12974,7 +12943,7 @@ uint8_t abort_to_parent(KtCtx *ctx) {
                     ),
                     inst(
                         &[],
-                        Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                        Op::ArmFinally(V(0), sym("log_fin"), vec![V(2)]),
                     ),
                     inst(&[], Op::RunFinally(V(0))),
                     inst(&[], Op::PopPrompt(V(0))),
@@ -13007,7 +12976,7 @@ uint8_t abort_to_parent(KtCtx *ctx) {
                     ),
                     inst(
                         &[],
-                        Op::ArmFinally(V(0), Target::Direct(sym("outer_fin_helper")), vec![]),
+                        Op::ArmFinally(V(0), sym("outer_fin_helper"), vec![]),
                     ),
                     inst(
                         &[],
@@ -13020,7 +12989,7 @@ uint8_t abort_to_parent(KtCtx *ctx) {
                     ),
                     inst(
                         &[],
-                        Op::ArmFinally(V(1), Target::Extern(sym("log_fin")), vec![V(3)]),
+                        Op::ArmFinally(V(1), sym("log_fin"), vec![V(3)]),
                     ),
                     inst(&[], Op::RunFinally(V(1))),
                     inst(&[], Op::PopPrompt(V(1))),
@@ -13087,7 +13056,7 @@ uint8_t bad_user(KtCtx *ctx, int64_t tag) {
             align: 8,
             fields: vec![I, I],
             offsets: vec![16, 24],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 2),
             allocation_class: 1,
         };
         let r0 = Val::owned(Rep::Ref(Layout(0)));
@@ -13095,7 +13064,6 @@ uint8_t bad_user(KtCtx *ctx, int64_t tag) {
         let lbl = Label {
             effect: sym("TrapClauseEff"),
             args: vec![],
-            instance: Instance::Ambient,
         };
 
         // Sigs:
@@ -13310,12 +13278,10 @@ int main(void) {
         let lbl_stateless = Label {
             effect: sym("F32Eff"),
             args: vec![],
-            instance: Instance::Ambient,
         };
         let lbl_stateful = Label {
             effect: sym("F32StateEff"),
             args: vec![],
-            instance: Instance::Ambient,
         };
 
         // Sigs:
@@ -13535,7 +13501,6 @@ int main(void) {
         let lbl = Label {
             effect: sym("OuterScopeEff"),
             args: vec![],
-            instance: Instance::Ambient,
         };
         // Sigs:
         // 0: main() -> I64

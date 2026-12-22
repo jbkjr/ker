@@ -123,6 +123,27 @@ fn a_closed_pure_callback_rejects_a_var_crossing_it_either_way() {
     rejects("fn run(k: () -> Int) -> Int { k() }\nfn f() -> Int {\n  var n = 0;\n  run(fn() { n += 1; n })\n}\n", "E_UNHANDLED_EFFECT");
 }
 
+#[test]
+fn a_var_crossing_a_pure_callback_is_reported_once_per_closure() {
+    let c = rejects(
+        "fn run(k: () -> Int) -> Int { k() }\nfn f() -> Int {\n  var n = 0;\n  run(fn() { n += 1; n + n }) + run(fn() { n * n })\n}\n",
+        "E_UNHANDLED_EFFECT",
+    );
+    let msgs: Vec<String> = c.errors().map(|d| d.message.clone()).collect();
+    assert_eq!(msgs.len(), 2, "{msgs:#?}");
+    // The `Diverge` every unannotated function type carries isn't an
+    // effect the reader chose; it isn't listed.
+    assert!(msgs.iter().all(|m| m.ends_with("a function value here may use no effects.")), "{msgs:#?}");
+    let c = rejects("fn run(k: () -> Int) -> Int { k() }\nfn f() -> Int ! {Console} { run(fn() { println(\"x\"); 1 }) }\n", "E_UNHANDLED_EFFECT");
+    assert!(c.errors().any(|d| d.message.ends_with("the surrounding function value may use no effects.")), "{}", c.render());
+    // Nor is it listed among what a call needs, where it is allowed.
+    let c = rejects(
+        "effect Obs { obs(n: Int) -> Int }\nfn run1(b: () -> Int ! e) -> Int ! e { b() }\nfn owner(n: Int, cb: (Int) -> Int ! e) -> Int ! {Obs | e} where OneShot[e] {\n  var x = n\n  let bump = fn(d: Int) { x += d; x }\n  with run1()\n  var t = bump(1)\n  if n > 0 { t += owner(n - 1, fn(k: Int) { bump(k) + cb(k) }) }\n  t\n}\n",
+        "E_UNHANDLED_EFFECT",
+    );
+    assert!(c.errors().any(|d| d.message.contains("which needs `{Obs | e}`, but the surrounding function value may only use {Obs, var x | e}.")), "{}", c.render());
+}
+
 // ---------------------------------------------------------------------------
 // Closures, local functions and handlers share the `var`
 
@@ -206,6 +227,12 @@ fn a_closure_using_a_var_cannot_outlive_its_block() {
     rejects("fn bad() -> Int { let gs = { var n = 0; [fn() { n }] }; 1 }\n", "E_VAR_ESCAPE");
     // Used inside the block: fine.
     ok("fn good() -> Int { let r = { var n = 0; let g = fn() { n += 1; n }; g() + g() }; r }\n");
+}
+
+#[test]
+fn a_closures_var_state_is_named_by_the_var() {
+    let c = rejects("fn bad() -> Int { var n = 0; let g = fn() { n += 1; n }; let s: () -> String = g; 0 }\n", "E_TYPE_MISMATCH");
+    assert!(c.render().contains("var n") && !c.render().contains("LocalState"), "{}", c.render());
 }
 
 #[test]

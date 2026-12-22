@@ -47,7 +47,7 @@ Tensors follow Law Zero like every other value. `==` and `<` compare them struct
 
 ### 2.1 Building and reading
 
-`tensor::zeros()`, `tensor::ones()` and `tensor::full(x)` take their dtype and shape from the expected type. `tensor::from_array(xs)` takes the elements in row-major order and traps unless there are exactly as many as the shape holds. `tensor::to_array(t)` and `tensor::shape(t)` read a tensor back. `tensor::from_bytes(b)` and `tensor::to_bytes(t)` decode and encode row-major little-endian wire bytes directly for all seven dtypes (preserving `-0.0` and NaN payloads, validating `Bool` bytes are `0`/`1`, and trapping with `E_TENSOR_SHAPE` on byte-length mismatches).
+`tensor::zeros()`, `tensor::ones()` and `tensor::full(x)` take their dtype and shape from the expected type. `tensor::from_array(xs)` takes the elements in row-major order and traps unless there are exactly as many as the shape holds; an array literal whose shape nothing else decides makes a vector of its length (`tensor::from_array([1.0, 2.0])` is a `Tensor[Float, Fin[2]]`). `tensor::to_array(t)` and `tensor::shape(t)` read a tensor back. `tensor::from_bytes(b)` and `tensor::to_bytes(t)` decode and encode row-major little-endian wire bytes directly for all seven dtypes (preserving `-0.0` and NaN payloads, validating `Bool` bytes are `0`/`1`, and trapping with `E_TENSOR_SHAPE` on byte-length mismatches).
 
 `t[i]` reads one element. The index is a value of the axis's index set, so the read cannot go out of range: it is total, and needs no proof obligation even inside a `total fn`. A matrix takes one index per axis, `m[i, j]`. A literal position must fit the axis when the program is checked.
 
@@ -77,6 +77,15 @@ Operations whose shapes must agree say so in their types. Adding a `Tensor[Float
 let a: Tensor[Float, Fin[3]] = tensor::zeros()
 let b: Tensor[Float, Fin[4]] = tensor::zeros()
 a + b    // E_TYPE_MISMATCH: `Fin[3]` is not `Fin[4]`
+```
+
+When the checker cannot tell a tensor's shape (an unannotated `slice`, `permute` or `concatenate`), the same rule applies when the program runs: the operators, `tensor::lt`, `tensor::gt` and `tensor::select` take tensors of one shape, never stretch one to fit another, and trap with `E_TENSOR_SHAPE` when the shapes differ. Only `tensor::broadcast` stretches a tensor to a larger shape; `tensor::scale(k, t)` takes `k` as a scalar, not as a tensor to stretch. A function that `ad::grad` or another `ad::` operation differentiates is run on shapes alone when its derivative is built, so there `E_TENSOR_SHAPE` is an error of `ker check`, as of `ker run`, at the `ad::` call. A kernel is a `total fn`, where such a result is `E_TOTAL_OBLIGATION` until its type is written, so a kernel's shapes are always checked before it runs.
+
+```text
+let x: Tensor[Float, Fin[4]] = tensor::ones()
+let f = fn(start: Int, n: Int) { tensor::slice(x, [start], [n]) }
+f(0, 3) + f(1, 3)    // adds two tensors of 3 elements
+f(0, 3) + f(3, 1)    // traps: E_TENSOR_SHAPE
 ```
 
 `tensor::reshape` (same number of elements), `tensor::broadcast` (NumPy's right-aligned rule), `tensor::transpose`, `tensor::permute(t, axes)` (arbitrary rank-N axis permutation), and `tensor::slice(t, starts, lens)` (rank-N strided sub-tensor) change a shape; `permute` and `slice` differentiate through `ad::grad` and lower to `@kernel` StableHLO. `tensor::concatenate` joins two tensors along the first axis.
@@ -166,7 +175,17 @@ fn main() ! Console {
 
 ### 3.1 `@exact`
 
-A function marked `@exact` promises a bit-reproducible result. No fast contraction may run inside it or in any function it calls: `@`, `tensor::matmul`, `bmm`, `dot`, `conv2d`, `reduce_sum` and `reduce_sum(for ...)` are `E_EXACT_FAST_OP` there, with the call named. Write the contraction as a strict `sum(for ...)` instead. A call the checker cannot follow, through a function value or a trait method at a type parameter, is `E_EXACT_INDIRECT_CALL`; `ad::grad(f)` is followed into `f`, a trait method an impl inherits is followed into the trait's default body (`ker audit` lists a fast contraction there as `Trait.method`), and a derivative whose graph needs a fast contraction (that of `softmax`, say) is `E_EXACT_FAST_OP` when the program is compiled.
+A function marked `@exact` promises a bit-reproducible result. No fast contraction may run inside it or in any function it runs: `@`, `tensor::matmul`, `bmm`, `dot`, `conv2d`, `reduce_sum` and `reduce_sum(for ...)` are `E_EXACT_FAST_OP` there, with the call named. Write the contraction as a strict `sum(for ...)` instead. The compiler checks the function's own parameter defaults. For a generic default, checks that need a concrete type (such as checking a derivative) run when a call omits the argument and instantiates the default. A call to another function counts only the defaults it uses. Defaults count as code the function runs, and so does a derivative it takes: one whose graph needs a fast contraction (that of `softmax`, say) is `E_EXACT_FAST_OP`. Foreign code (`E_EXACT_FOREIGN`, an explicit `ffi::close` included, since it runs the handle's C drop function) and device code (`E_EXACT_DEVICE`) are refused the same way.
+
+A call through a function value runs whatever function the value holds. A function value the `@exact` function makes itself, or that code it runs makes (a lambda, a named function, a local `fn`, the result of `adder(3)`), is code it runs and is checked like the rest: `adder(3)(x)`, `xs.map(adder(3))`, `let f = if c { g } else { h }; f(x)` and `apply(fn(y) { y + 1.0 }, x)` are fine. A function value that comes in from outside could be anything: one in its parameters (directly, or inside a struct, an enum, an array or a tuple), one an `@exact` local `fn` captures, or one read out of a `Shared` cell. A call that may run such a function is `E_EXACT_INDIRECT_CALL`, wherever it is: in the function's own code, or in a function it runs, `map` included. The checker follows a function value back to where it came from: through `let`, `if`, `match` and `var`, into the closures that capture it, into the parameters of a function that is only ever called directly and only with such values (`apply`, `map`), and out of what such a function returns (`adder(3)`). A value that can only be a function made in code the `@exact` function runs is checked like the rest. Where the trail ends anywhere else (a value read out of a struct, an enum, an array, a tuple, a `Shared` cell or a global, or the result of a call through a function value), the checker tells them apart by type: a call through it is refused when the function's parameters, or a `Shared` cell it reads, can hold a function of that type, even if the value is in fact one of its own. Holding such a function or returning it uncalled is fine. Pass the function only the data it needs, or call a named function.
+
+A trait method dispatched at a type parameter of the `@exact` function (in its own code, its parameter defaults or a local `fn`) runs an impl its caller chooses, so it is `E_EXACT_INDIRECT_CALL` too, whether the function wrote the bound or kept it unannotated (`fn f(y, x) { y.tt(x) }`). A callee's dispatch is settled by the call: `@exact fn e(xs: Array[Float]) -> Float { add_all(xs, 0.0) }` checks `Add[Float]`, and a generic local `fn` called at `Int` checks the `Int` impls, however it dispatches (a method, an operator, interpolation, `+=`, `==`, `show`, `for`). A bound runs only the methods the code behind it calls: an impl's own method replaces the default it overrides, and a default nobody calls is not run. A trait method an impl inherits is followed into the trait's default body (`ker audit` lists a fast contraction there as `Trait.method`).
+
+What the function runs is read from the lowered program, which both back ends execute. Every instance of the `@exact` function there (it is compiled whether or not anything calls it, unless it is generic) is checked through every function it really runs; `ker check` compiles it too. The function's own code, and the code of each function it names, are checked with the program. An error is reported in the `@exact` function: at the call there that leads to the problem, or at the attribute. A generic `@exact` function is checked at each instance a program makes; with none, only its own code and the functions it names are, with the trait dispatches at its type parameters and the calls of its function-typed parameters.
+
+`@exact` works on a top-level function, an impl method, a trait method and a local `fn`. On a trait method it binds every impl of it: an impl's method keeps the promise without repeating it, is checked at its own code, and its errors say that its trait declares the promise.
+
+An `@exact` function's own effects must not let a caller's code run inside it. An effect left in its row whose operations can resume, a user effect or a host effect such as `Console` or `Clock`, is `E_EXACT_INDIRECT_CALL`: the caller's handler could run a fast contraction and then resume it. So is an open row `! e`. Handle the effect inside the function, return the value and perform the effect in a caller, or put `@exact` on the caller that handles it, since an `@exact` function checks every function it calls. `Throw`, whose operation never resumes, divergence and local `var` state may stay in the row.
 
 ```ker
 @exact
@@ -292,7 +311,7 @@ fn main() ! Console {
 
 ## 5. Kernels and StableHLO
 
-A `@kernel` function is a pure `total fn` over tensors that `ker build --emit-stablehlo` exports as a StableHLO MLIR module, for accelerator compilers such as XLA and IREE. A kernel that is not a `total fn`, or that performs effects, is `E_KERNEL_NOT_PURE`. StableHLO has no reduction with a fixed order, so a strict sum inside a kernel or anything it calls (`sum(for ...)`, `tensor::sum_strict`) is `E_KERNEL_STRICT_SUM`. Use `reduce_sum` there. A kernel may take its gradient with `ad::grad`; the exported module computes the gradient. Each kernel's tensors need static shapes. A kernel is a top-level function with one signature: a generic kernel, one that takes or returns a function, or an `impl` method is `E_KERNEL_SIGNATURE`. Integer arithmetic traps on overflow in Ker but wraps in StableHLO, so a kernel computes in a float dtype (`E_STABLEHLO_UNSUPPORTED` otherwise). A kernel that gathers or scatters returns one more result, a `tensor<i1>` that is true when every index was in range, since StableHLO clamps an out-of-range index instead of trapping. A package exports its own kernels, not its dependencies'; two kernels with the same name are exported as `module__name`.
+A `@kernel` function is a pure `total fn` over tensors that `ker build --emit-stablehlo` exports as a StableHLO MLIR module, for accelerator compilers such as XLA and IREE. A kernel that is not a `total fn`, or that performs effects, is `E_KERNEL_NOT_PURE`. StableHLO has no reduction with a fixed order, so a strict sum inside a kernel or anything it calls (`sum(for ...)`, `tensor::sum_strict`), its own parameter defaults and a callee's default at a call that omits the argument included as for `@exact`, is `E_KERNEL_STRICT_SUM`. Use `reduce_sum` there. A kernel may take its gradient with `ad::grad`; the exported module computes the gradient. Each kernel's tensors need static shapes. A kernel is a top-level function with one signature: a generic kernel, one that takes or returns a function, or a trait or `impl` method is `E_KERNEL_SIGNATURE` (`@kernel` on a trait method binds every impl of it, as `@exact` does). Integer arithmetic traps on overflow in Ker but wraps in StableHLO, so a kernel computes in a float dtype (`E_STABLEHLO_UNSUPPORTED` otherwise). A kernel that gathers or scatters returns one more result, a `tensor<i1>` that is true when every index was in range, since StableHLO clamps an out-of-range index instead of trapping. A package exports its own kernels, not its dependencies'; two kernels with the same name are exported as `module__name`.
 
 ```ker
 @kernel
@@ -397,13 +416,13 @@ The diagnostics this chapter introduces, in the order they appear:
 | `E_TOTAL_OBLIGATION` | a `total fn` calls a tensor builtin that can trap and the checker cannot prove it won't |
 | `E_COMPREHENSION_SHAPE` | a comprehension binder ranges over a whole tuple shape, or nothing fixes its index set |
 | `E_EXACT_FAST_OP` | an `@exact` function, or anything it calls or differentiates, uses a fast contraction |
-| `E_EXACT_INDIRECT_CALL` | an `@exact` function makes a call the checker cannot follow |
+| `E_EXACT_INDIRECT_CALL` | an `@exact` function may call a function value from outside it, dispatches a trait at its own type parameter, or leaves an effect that can resume it (or an open row) to its callers |
 | `E_AD_UNSUPPORTED` | differentiated values steer control flow, are compared, are summed as an array, or have a runtime size |
 | `E_AD_OUTER_EFFECT` | the differentiated function's own row has an effect |
 | `E_AD_UNBOUNDED_MULTI` | a `multi` operation inside the differentiated function has an infinite result type |
 | `E_KERNEL_NOT_PURE` | a `@kernel` is not a `total fn` or performs effects |
 | `E_KERNEL_STRICT_SUM` | a kernel, or anything it calls, uses a strict sum |
-| `E_KERNEL_SIGNATURE` | a kernel is generic, takes or returns a function, or is an `impl` method |
+| `E_KERNEL_SIGNATURE` | a kernel is generic, takes or returns a function, or is a trait method, an `impl` method or a local function |
 | `E_STABLEHLO_UNSUPPORTED` | a kernel uses something StableHLO cannot express, such as integer arithmetic or comparing a kernel input |
 
-`E_TENSOR_SHAPE` is the trap, not a check-time error, of a tensor operation whose runtime sizes disagree.
+`E_TENSOR_SHAPE` is the trap of a tensor operation whose sizes disagree when the program runs. Inside a function that an `ad::` operation differentiates it is a check-time error instead (section 2.2).

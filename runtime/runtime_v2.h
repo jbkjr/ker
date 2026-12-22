@@ -62,6 +62,8 @@ typedef struct {
     KtPrompt *target; uint64_t generation; KtContFrame *frames;
     uint32_t op, nargs; KtValue args[KT_YIELD_MAX_ARGS];
 } KtYield;
+/* A stack of scope entries, malloc-owned outside the KtSlab. */
+typedef struct { char *at; size_t len, cap; } KtCapsScope;
 struct KtCtx {
     const KtImage *image; KtSlab *slab; KtPrompt *prompts; KtResource *resources;
     KtBoundary *boundary, *finalizer_boundary; KtTask *task; KtAbort abort;
@@ -74,11 +76,11 @@ struct KtCtx {
     /* v0.3 (appended): a handler state handed to the head frame of the
      * continuation being resumed (kt_cont_set_resume_state). */
     KtValue resume_state; uint32_t has_resume_state;
-    /* rc3 (appended): handles to immortal objects (static nullary
-     * constructors such as `None`) this context's exports have handed out
-     * and the host has not dropped yet, with a count each (kt_handle_issue).
-     * A heap handle needs no entry: its live slab block is its record. */
-    struct KtImmHandle *imm_handles; size_t imm_handles_len, imm_handles_cap;
+    /* Per-context host-issued handle table (open-addressed hash table,
+     * power-of-2 capacity, backward-shift deletion). Tracks every handle
+     * (immortal rc == 0 and heap rc != 0) handed to the host, its live
+     * issue count, and its canonical Ker type tag (0 for untyped/tensor). */
+    struct KtHostHandle *host_handles; size_t host_handles_len, host_handles_cap;
     /* v1.1 (appended): optional device runtime hook registered ONLY when rt_device.o is linked.
      * Keeps libkerrt.a 100% free of dlopen or GPU symbols! */
     void *device_state;
@@ -105,10 +107,13 @@ struct KtCtx {
     void (*ffi_free_fn)(KtCtx *);
     /* v1.2 Wave 6A (appended): the dynamic `ker.caps` scope
      * (src/pkg/scope.rs), the restricted packages whose code is active on
-     * this context's stack, \1-separated in the order they joined
-     * (kt_caps_dyn_*). malloc-owned outside the KtSlab; NULL when empty. A
-     * child context (isolate, pool worker) starts with a copy. */
-    char *caps_dyn; size_t caps_dyn_len;
+     * this context's stack (kt_caps_dyn_*), and the last token it gave out.
+     * A child context (isolate, pool worker) starts with a copy. */
+    KtCapsScope caps_scope; uint64_t caps_last;
+    /* Worker/isolate default stack guard margins inherited by child contexts. */
+    size_t stack_want_margin, stack_min_margin;
+    /* The keys this context may still give to scoped prompts (kt_prompt_key). */
+    uint64_t prompt_key_next, prompt_key_end;
 };
 /* borrows (v0.6: atomic, same size and offset): outstanding read borrows,
  * e.g. a parallel map's workers. A borrowed storage is never updated in
@@ -193,9 +198,12 @@ typedef struct {
 /* Runs entry under a trap boundary. When stack_low is 0 (a shared-library
  * host thread) it is set for the run from the thread's own stack bounds,
  * keeping want_margin bytes (at least min_margin) below the limit for the
- * deepest checked frame and the runtime's trap path, then reset to 0. */
+ * deepest checked frame and the runtime's trap path, then reset to 0.
+ * A margin of 0 means the context's own (kt_ctx_set_stack_margins), else
+ * 1 MiB wanted and 256 KiB at least; kt_ctx_run passes 0 for both. */
 int32_t kt_ctx_run(KtCtx *, KtEntry, void *);
 int32_t kt_ctx_run_margin(KtCtx *, KtEntry, void *, size_t want_margin, size_t min_margin);
+void kt_ctx_set_stack_margins(KtCtx *, size_t want_margin, size_t min_margin);
 /* Lowest and highest address of the calling thread's stack (1 if known). */
 int kt_thread_stack_bounds(uintptr_t *lo, uintptr_t *hi);
 void kt_ctx_abort_discard(KtCtx *);
@@ -246,13 +254,20 @@ void kt_retain(KtCtx *, KtHeader *);
  * address is found inside one of the context's own allocations. Immortal
  * static objects are not heap objects: callers accept those separately. */
 int kt_ctx_owns_header(const KtCtx *, const KtHeader *);
-/* rc3: an export hands handle h to the host. An immortal object (rc 0) is
- * recorded in the context's handle table, so kt_handle_drop can release it
- * once and another context rejects it; a heap object needs no record. */
+/* Record that an export or DLPack bridge handed handle h (immortal or heap)
+ * to the host, with optional canonical Ker type tag (0 for untyped/tensor). */
 void kt_handle_issue(KtCtx *, const KtHeader *);
-/* Whether h is a handle the host may pass back to this context: a live heap
- * object it owns, or an issued immortal handle not yet dropped. */
+void kt_handle_issue_typed(KtCtx *, const KtHeader *, uint64_t type_tag);
+/* Whether h is a live host handle issued by this context and not yet dropped. */
 int kt_handle_valid(const KtCtx *, const KtHeader *);
+/* Whether h is a live host handle this context issued with type_tag
+ * (type_tag == 0 matches any live host handle). One object may have been
+ * issued with several tags; it matches each of them while any of its handles
+ * is live. */
+int kt_handle_valid_typed(const KtCtx *, const KtHeader *, uint64_t type_tag);
+/* Release one host handle inside an active kt_ctx_run frame; traps with
+ * KT_ERR_INVALID if h is not an active host handle of this context. */
+void kt_handle_release(KtCtx *, KtHeader *);
 void kt_drop(KtCtx *, KtHeader *);
 void kt_drop_slow(KtCtx *, KtHeader *);
 void kt_mark_shared(KtCtx *, KtHeader *); /* exclusive graph access */
@@ -351,17 +366,26 @@ typedef KtValue (*KtPost)(KtCtx *, KtValue, KtValue *, size_t);
  * are still resumable, newest first. The list holds no reference. */
 struct KtPrompt { KtPrompt *parent; KtEvidence outer_evidence; uint64_t label_key, generation;
                   KtValue state_slot; uint8_t occupied; const KtClause *clauses; KtTape *tape;
-                  KtCont *active_conts; };
+                  KtCont *active_conts;
+                  uint64_t caps_mark; /* where it sits in the ker.caps scope */ };
 /* behind (MaskBehind[L, k], k > 0): a positive delta applies only to a lookup
  * that already carries at least `behind` pending skips at this frame (an L
- * from the callee's tail, behind its own k occurrences). 0 = plain Mask/Dup. */
-typedef struct KtEvFrame { const struct KtEvFrame *parent; uint64_t label_key; int64_t delta; uint64_t below_gen; uint32_t behind; } KtEvFrame;
+ * from the callee's tail, behind its own k occurrences). 0 = plain Mask.
+ * KT_EV_REINDEX (delta == INT64_MIN): general per-label depth map:
+ *   d < map_len  => map[d]
+ *   d >= map_len => tail_base + (d - map_len) */
+#define KT_EV_REINDEX INT64_MIN
+typedef struct KtEvFrame { const struct KtEvFrame *parent; uint64_t label_key; int64_t delta; uint64_t below_gen; uint32_t behind; uint32_t map_len; uint32_t tail_base; const uint32_t *map; } KtEvFrame;
 static inline KtEvidence kt_ev_push_mask_behind(const KtCtx *c, KtEvFrame *f, KtEvidence prev, uint64_t label_key, int64_t delta, uint32_t behind) {
-    *f = (KtEvFrame){ (const KtEvFrame *)prev, label_key, delta, c ? c->next_generation : UINT64_C(0), behind };
+    *f = (KtEvFrame){ (const KtEvFrame *)prev, label_key, delta, c ? c->next_generation : UINT64_C(0), behind, 0u, 0u, NULL };
     return (KtEvidence)f;
 }
 static inline KtEvidence kt_ev_push_mask(const KtCtx *c, KtEvFrame *f, KtEvidence prev, uint64_t label_key, int64_t delta) {
     return kt_ev_push_mask_behind(c, f, prev, label_key, delta, 0u);
+}
+static inline KtEvidence kt_ev_push_reindex(const KtCtx *c, KtEvFrame *f, KtEvidence prev, uint64_t label_key, const uint32_t *map, uint32_t map_len, uint32_t tail_base) {
+    *f = (KtEvFrame){ (const KtEvFrame *)prev, label_key, KT_EV_REINDEX, c ? c->next_generation : UINT64_C(0), 0u, map_len, tail_base, map };
+    return (KtEvidence)f;
 }
 /* A clause runs at its perform site while the prompts pushed inside its
  * handler's body are still on the stack. It must see only the handlers that
@@ -372,14 +396,29 @@ static inline KtEvidence kt_ev_push_mask(const KtCtx *c, KtEvFrame *f, KtEvidenc
  * prompt's generation. */
 #define KT_EV_BARRIER UINT64_MAX
 static inline KtEvidence kt_ev_push_barrier(const KtCtx *c, KtEvFrame *f, KtEvidence prev, const KtPrompt *handler) {
-    *f = (KtEvFrame){ (const KtEvFrame *)prev, KT_EV_BARRIER, (int64_t)handler->generation, c->next_generation, 0u };
+    *f = (KtEvFrame){ (const KtEvFrame *)prev, KT_EV_BARRIER, (int64_t)handler->generation, c->next_generation, 0u, 0u, 0u, NULL };
     return (KtEvidence)f;
+}
+/* Evidence for code that runs on a stack of its own (a `par_map` task, a
+ * builtin's call to a `Show`, `Eq` or `Ord` impl): no prompt installed so far
+ * is visible to it. */
+static inline KtEvidence kt_ev_push_root(const KtCtx *c, KtEvFrame *f) {
+    *f = (KtEvFrame){ NULL, KT_EV_BARRIER, 0, c->next_generation, 0u, 0u, 0u, NULL };
+    return (KtEvidence)f;
+}
+/* The key of a new activation of a scoped handler: unique in the process, so
+ * a handle carried to another context never finds an unrelated prompt there.
+ * The top bit keeps these keys apart from the interned labels. */
+void kt_prompt_key_block(KtCtx *);
+static inline uint64_t kt_prompt_key(KtCtx *c) {
+    if (c->prompt_key_next == c->prompt_key_end) kt_prompt_key_block(c);
+    return UINT64_C(0x8000000000000000) | c->prompt_key_next++;
 }
 size_t kt_evidence_skip(KtEvidence, uint64_t label_key);
 KtPrompt *kt_prompt_find_ev(const KtCtx *, KtEvidence, uint64_t label_key);
 void kt_prompt_push(KtCtx *, KtPrompt *, uint64_t, KtEvidence, KtValue, const KtClause *);
 /* Borrow the skip_depth-th matching label (0 = nearest), or NULL.
- * Count only equal labels, not unrelated prompts (Mask/Dup). */
+ * Count only equal labels, not unrelated prompts. */
 KtPrompt *kt_prompt_find(const KtCtx *, uint64_t label_key, size_t skip_depth);
 void kt_prompt_pop(KtCtx *, KtPrompt *);
 KT_RT_INLINE KtValue kt_prompt_take(KtCtx *c,KtPrompt *p) {
@@ -508,9 +547,11 @@ struct KtCont {
     uint8_t mode, state, linked, parked; uint32_t flags; /* KT_CONT_F_* */
     KtCont *prev_active, *next_active; /* prompt->active_conts; holds no reference */
     KtContFrame *frames;       /* owned head of the suspended chain */
+    char *caps;                /* malloc-owned ker.caps scope entries of the frames; NULL when none */
+    size_t caps_len;
 };
 _Static_assert(offsetof(KtContFrame,hdr)==0 && offsetof(KtContFrame,payload)==64, "frame ABI");
-_Static_assert(offsetof(KtCont,hdr)==0 && sizeof(KtCont)==64, "continuation ABI");
+_Static_assert(offsetof(KtCont,hdr)==0 && sizeof(KtCont)==80, "continuation ABI");
 static inline void *kt_cont_frame_payload(KtContFrame *f) { return (void *)f->payload; }
 /* A new frame (rc 1, next NULL) with payload_bytes zeroed payload bytes. */
 KtContFrame *kt_cont_frame_new(KtCtx *, KtResumeFn, KtUnwindFn, KtDropFrameFn,
@@ -553,6 +594,10 @@ void kt_cont_clause_end(KtCtx *, KtCont *, KtEvidence);
  * replaces the clause's. Status K_ABORT afterwards: the unwind aborted
  * outwards. */
 int kt_cont_clause_end_v(KtCtx *, KtCont *, KtEvidence, KtValue *recovered);
+/* Whether a clause's detached continuation still owes an unwind at clause exit
+ * (one-shot active & unresumed, or multi-shot active & unresumed holding
+ * finally/clause-unwind hooks). Used to set KT_FRAME_FLAG_OWNS_CONT precisely. */
+int kt_cont_needs_clause_unwind(const KtHeader *);
 /* Is the abort in flight the cancel abort of an unwind (see CANCEL)? */
 int kt_abort_is_cancel(const KtCtx *);
 /* Hand the next resumed head frame a handler state (consumed). */
@@ -577,7 +622,7 @@ void kt_prompt_unwind_conts(KtCtx *, KtPrompt *);
 /* A handler prompt moved off the stack while a yield passes through it. */
 typedef struct {
     KtEvidence outer_evidence; uint64_t label_key; KtValue state_slot;
-    const KtClause *clauses; KtTape *tape; uint8_t occupied;
+    const KtClause *clauses; KtTape *tape; uint8_t occupied; uint64_t caps_mark;
 } KtPromptSaved;
 /* Moves the top prompt p (not the yield's target, with no resumable
  * continuations) into *out and off the stack, without finalizing it. */
@@ -673,8 +718,6 @@ KtStorage *kt_array_ensure_unique_val(KtCtx *ctx, KtStorage *arr);
 /* Requires unique_arr to be unique and unborrowed: moves out slot idx without
  * bumping RC, writing kt_unit() into the slot so drops stay safe on traps. */
 KtValue kt_array_take_slot_val(KtCtx *ctx, KtStorage *unique_arr, int64_t idx);
-/* Consumes owned v, writes it into slot idx, and drops prior slot value. */
-void kt_array_put_slot_val(KtCtx *ctx, KtStorage *unique_arr, int64_t idx, KtValue v);
 
 /* ---- UTF-8 String & Bytes Runtime --------------------------------------- */
 /* Allocates inline KT_DTYPE_STRING with a NUL terminator byte after byte_len
@@ -862,7 +905,7 @@ KT_DECL_FIXED_INT(u32, uint32_t);
 KT_DECL_FIXED_INT(u64, uint64_t);
 #undef KT_DECL_FIXED_INT
 
-static inline float kt_f32_from_i64(int64_t x) { return (float)(double)x; }
+static inline float kt_f32_from_i64(int64_t x) { return (float)x; }
 static inline float kt_f32_from_f64(double x) { return (float)x; }
 static inline float kt_f32_neg(float a) { return -a; }
 static inline float kt_f32_add(float a, float b) { return (float)((double)a + (double)b); }
@@ -1009,19 +1052,34 @@ KtStorage *kt_caps_check_env(KtCtx *ctx, const KtStorage *spec, const KtStorage 
  * gives its child only the variables every package of `spec` grants. */
 void kt_caps_check_spawn(KtCtx *ctx, const KtStorage *spec);
 /* v1.2 Wave 6A (DB-1) dynamic scope (src/pkg/scope.rs; the evaluator's
- * CapsScope ops and caps_dyn_* in src/host.rs compute the same strings).
- * kt_caps_dyn_enter adds the \1-separated packages `pkgs` to the context's
- * active set and returns the previous set (owned); kt_caps_dyn_leave
- * restores a set enter returned. kt_caps_dyn_path probes `path` (mode
+ * CapsScope ops and src/caps_scope.rs keep the same stack).
+ * kt_caps_dyn_enter pushes the \1-separated packages `pkgs` and returns a
+ * token (owned); kt_caps_dyn_leave pops the innermost entry with that token
+ * and what is above it. kt_caps_dyn_path probes `path` (mode
  * "read", "write", "connect to" or "listen on") once per active package
  * that `table` ("pkg\1items" entries joined by \3) restricts, returning
  * the checked path or a denial marker (owned); kt_caps_dyn_view returns
  * "\3pkg\1items" for each such package (owned), appended to a site's
  * static chain spec. */
 KtStorage *kt_caps_dyn_enter(KtCtx *ctx, const KtStorage *pkgs);
-void kt_caps_dyn_leave(KtCtx *ctx, const KtStorage *prev);
+void kt_caps_dyn_leave(KtCtx *ctx, const KtStorage *token);
 KtStorage *kt_caps_dyn_path(KtCtx *ctx, const KtStorage *table, const KtStorage *mode, const KtStorage *path);
 KtStorage *kt_caps_dyn_view(KtCtx *ctx, const KtStorage *table);
+KtStorage *kt_caps_probe(KtCtx *ctx, const KtStorage *spec, const KtStorage *path);
+/* Reading a host, for every C check of a `Net` grant and for net_listen,
+ * net_connect and net_dial. The rule for grants is host_matches in
+ * src/pkg/caps.rs, and both sides run the cases of runtime/test_host_cases.h.
+ * kt_host_matches: IP literals compare as addresses, so `[::1]` is `::1`; a
+ * `*.suffix` pattern matches a proper subdomain of a name (never an IP
+ * literal or a numeric last label); any other name is equal ignoring ASCII
+ * case. kt_host_ip_literal: whether h is a dotted quad, or a bare or
+ * bracketed IPv6 address without a zone, at most four digits a group; gives
+ * family 4 or 6 and the address, zero-padded. kt_host_numeric_label: whether a
+ * label is all digits or `0x...`, which getaddrinfo may read as part of an
+ * IPv4 address. */
+int kt_host_matches(const char *pattern, size_t pattern_len, const char *host, size_t host_len);
+int kt_host_ip_literal(const char *h, size_t n, int *family, uint8_t addr[16]);
+int kt_host_numeric_label(const char *s, size_t len);
 /* The v1.2 `net_dial` scope check (rt_net.c; caps_scope_dial in
  * src/host.rs): `host` when every package of `spec` grants it (before any
  * DNS query), else a denial marker; keeps the chain for the next

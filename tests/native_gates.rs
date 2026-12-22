@@ -1,5 +1,5 @@
 use ker::{
-    core_ir::{IrExpr, IrRhs, Program, ResumeKind},
+    core_ir::Program,
     driver, lower,
     native::{self, NativeError, NativeOptions},
 };
@@ -540,49 +540,10 @@ fn main() -> Unit ! {Console, Clock, Rand} {
     assert_eq!(stat(&s, "exit", "live_bytes"), 0);
 }
 
-/// Overwrite the front end's resume-kind hint on every handler clause, to
-/// show the native back end re-checks clause bodies independently.
-fn force_resume(e: &mut IrExpr, kind: ResumeKind) {
-    match e {
-        IrExpr::Let { rhs, body, .. } => {
-            match rhs {
-                IrRhs::Handle(h) => h.clauses.iter_mut().for_each(|c| c.resume = kind),
-                IrRhs::Expr(inner) => force_resume(inner, kind),
-                _ => {}
-            }
-            force_resume(body, kind);
-        }
-        IrExpr::Switch { arms, default, .. } => {
-            arms.iter_mut().for_each(|a| force_resume(&mut a.body, kind));
-            if let Some(d) = default {
-                force_resume(d, kind);
-            }
-        }
-        _ => {}
-    }
-}
-fn force_all(p: &mut Program, kind: ResumeKind) {
-    p.functions
-        .iter_mut()
-        .for_each(|f| force_resume(&mut f.body, kind));
-}
-fn rejected(p: &Program, what: &str) -> NativeError {
-    let e = native::compile_to_c(p, &NativeOptions::default())
-        .expect_err(&format!("{what}: compiled an unsound handler clause"));
-    assert_eq!(e.code, "E_NATIVE_UNSUPPORTED", "{what}: {e:?}");
-    assert!(
-        e.span.is_some() && e.source.is_some(),
-        "{what}: no source location: {e:?}"
-    );
-    e
-}
 #[test]
-fn escaping_continuations_run_natively_and_mislabels_rejected() {
-    // v0.3: a `ctl` continuation passed to a wrapper compiles; calling it
-    // once runs, calling it twice traps KT_ERR_CONT_CONSUMED (exit 3), as the
-    // evaluator does. The back end re-derives each clause's shape from its
-    // body: a `Tail` hint changes nothing, and a clause that resumes although
-    // hinted `Never` is refused.
+fn escaping_and_twice_resumed_one_shot_continuations_run_natively() {
+    // A `ctl` continuation passed to a wrapper: calling it once runs, calling
+    // it twice traps KT_ERR_CONT_CONSUMED (exit 3), as the evaluator does.
     for (wrapper, want) in [("twice", None), ("log_wrapper", Some("30\n"))] {
         let src = format!(
             r#"
@@ -599,41 +560,18 @@ fn main() -> Unit ! {{Console}} {{
 }}
 "#
         );
-        let mut p = source(&src);
-        let check = |p: &Program, what: &str| match want {
-            Some(out) => assert_eq!(run(p, true, true, true).lines().filter(|l| !l.starts_with("STATS ")).map(|l| format!("{l}\n")).collect::<String>(), out, "{what}"),
+        let p = source(&src);
+        match want {
+            Some(out) => assert_eq!(run(&p, true, true, true).lines().filter(|l| !l.starts_with("STATS ")).map(|l| format!("{l}\n")).collect::<String>(), out, "{wrapper}"),
             None => {
-                let o = execute(p, true, true, false).unwrap();
-                assert_eq!(o.status.code(), Some(3), "{what}: {}", String::from_utf8_lossy(&o.stderr));
-                assert!(String::from_utf8_lossy(&o.stderr).contains("one-shot continuation resumed twice"), "{what}");
+                let o = execute(&p, true, true, false).unwrap();
+                assert_eq!(o.status.code(), Some(3), "{wrapper}: {}", String::from_utf8_lossy(&o.stderr));
+                assert!(String::from_utf8_lossy(&o.stderr).contains("one-shot continuation resumed twice"), "{wrapper}");
             }
-        };
-        check(&p, wrapper);
-        // A `Tail` mislabel is ignored: the clause still runs as captured.
-        force_all(&mut p, ResumeKind::Tail);
-        check(&p, &format!("{wrapper} forced Tail"));
-        force_all(&mut p, ResumeKind::Never);
-        let e = rejected(&p, &format!("{wrapper} forced Never"));
-        assert!(e.message.contains("native handler clause"), "{e:?}");
+        }
     }
-    // A genuinely tail-resumptive clause still compiles when hinted Tail, and
-    // is rejected when mislabelled Never; a twice-resuming `ctl` clause runs
-    // (and traps on its second resume, like the evaluator) whether or not it
-    // is mislabelled Tail.
-    let mut ok = source(
-        r#"
-effect Ask { ask(x: Int) -> Int, }
-fn main() -> Unit ! {Console} {
-  let v = handle ask(1) + ask(2) { return(x) => x, ask(x) => resume(x + 10) };
-  println(show(v))
-}
-"#,
-    );
-    force_all(&mut ok, ResumeKind::Tail);
-    native::compile_to_c(&ok, &NativeOptions::default()).unwrap();
-    force_all(&mut ok, ResumeKind::Never);
-    rejected(&ok, "tail clause hinted Never");
-    let mut many = source(
+    // The same in the clause itself.
+    let many = source(
         r#"
 effect Choose { ctl choose() -> Bool, }
 fn main() -> Unit ! {Console} {
@@ -645,16 +583,9 @@ fn main() -> Unit ! {Console} {
 }
 "#,
     );
-    for kind in [None, Some(ResumeKind::Tail)] {
-        if let Some(kind) = kind {
-            force_all(&mut many, kind);
-        }
-        let o = execute(&many, true, true, false).unwrap();
-        assert_eq!(o.status.code(), Some(3), "{kind:?}: {}", String::from_utf8_lossy(&o.stderr));
-        assert!(String::from_utf8_lossy(&o.stderr).contains("one-shot continuation resumed twice"));
-    }
-    force_all(&mut many, ResumeKind::Never);
-    rejected(&many, "twice-resuming clause hinted Never");
+    let o = execute(&many, true, true, false).unwrap();
+    assert_eq!(o.status.code(), Some(3), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("one-shot continuation resumed twice"));
     // Handlers outside the reachable program do not block a build.
     let p = source(
         r#"
@@ -1442,6 +1373,98 @@ int main(void) {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let o = Command::new(&bin).output().unwrap();
     assert_eq!(o.status.code(), Some(0), "failed digit-step case");
+}
+
+#[test]
+fn pod_call_args_and_finally_frame_bounds_hold() {
+    // By-value Pod arguments copied at each call site (and Pod captures inside
+    // `KtFinEnv`) must be accounted for in the declared frame bound so `--opt 0`
+    // and `--asan` worker threads never SIGBUS or falsely trap stack-overflow.
+    let mut calls = String::new();
+    let mut sum = String::new();
+    for i in 0..120 {
+        calls.push_str(&format!("  let s{i} = use1(a0)\n"));
+        if i > 0 {
+            sum.push_str(" + ");
+        }
+        sum.push_str(&format!("s{i}"));
+    }
+    let src = format!(
+        r#"alias T0 = (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)
+alias T1 = (T0, T0, T0, T0)
+alias T2 = (T1, T1, T1, T1)
+alias T3 = (T2, T2, T2, T2)
+alias T4 = (T3, T3, T3, T3)
+alias T5 = (T4, T4, T4, T4)
+
+fn mk(x: Int) -> T5 {{
+  let t0: T0 = (x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x)
+  let t1: T1 = (t0, t0, t0, t0)
+  let t2: T2 = (t1, t1, t1, t1)
+  let t3: T3 = (t2, t2, t2, t2)
+  let t4: T4 = (t3, t3, t3, t3)
+  (t4, t4, t4, t4)
+}}
+
+fn use1(a: T5) -> Int {{ a.0.0.0.0.0.0 }}
+
+fn with_fin(x: Int) -> Int {{
+  let a0 = mk(x)
+  let a1 = mk(x)
+  handle {{
+    use1(a0)
+  }} {{
+    finally => {{ let _ = use1(a0) + use1(a1); () }},
+  }}
+}}
+
+fn big(x: Int) -> Int {{
+  let a0 = mk(x)
+{calls}  {sum}
+}}
+
+fn main() ! Console {{
+  match isolate::run(fn() {{ big(1) }}) {{
+    Ok(v) => println("iso:" ++ show(v)),
+    Err(e) => println("iso_trap:" ++ e.category)
+  }}
+  let ys = par_map([1, 2], fn(x) {{ big(x) }})
+  println("par:" ++ show(ys[0]))
+  println("fin:" ++ show(with_fin(1)))
+}}
+"#
+    );
+    let p = source(&src);
+    for sanitize in [false, true] {
+        let t = Temp::new();
+        let mut options = NativeOptions {
+            output: t.0.join("pod_calls"),
+            opt_level: 0,
+            sanitize,
+            extra_cflags: vec!["-Wframe-larger-than=1".into()],
+            ..Default::default()
+        };
+        if sanitize {
+            options
+                .extra_cflags
+                .push("-fsanitize-address-use-after-return=never".into());
+        }
+        let (bounds, extra) = declared_frames(&native::compile_to_c(&p, &options).unwrap());
+        assert_eq!(extra, bounds.values().sum::<u64>());
+        let r = native::build_binary(&p, &options).unwrap();
+        if r.compiler.contains("clang") {
+            for (function, size) in reported_frames(&r.warnings) {
+                if let Some(bound) = bounds.get(&function) {
+                    assert!(
+                        size <= *bound,
+                        "sanitize={sanitize}: {function} has a {size}-byte frame, bound {bound}"
+                    );
+                }
+            }
+        }
+        let out = success(Command::new(&options.output).output().unwrap());
+        assert_eq!(out, "iso:120\npar:120\nfin:1\n", "sanitize={sanitize}: {out}");
+    }
 }
 
 /// The C compiler the tests use: `$CC` (which may carry arguments), else `cc`.

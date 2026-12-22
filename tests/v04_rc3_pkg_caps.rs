@@ -600,7 +600,7 @@ fn ker_version_reports_0_4_0() {
 #[test]
 fn a_vacuous_law_is_a_property_failure_in_json() {
     let t = TempDir::new("vacuous-cat");
-    t.write("v.ker", "trait T[a] {\n  fn m(x: a) -> a\n  law l(x: a) requires x == x + 1 { false }\n}\n\nimpl T[Int] { fn m(x: Int) -> Int = x }\n");
+    t.write("v.ker", "trait T[a] {\n  fn m(x: a) -> a\n  law l(x: a) requires m(x) != x { false }\n}\n\nimpl T[Int] { fn m(x: Int) -> Int = x }\n");
     let o = ker(&t.0, &["test", "--json", "v.ker"]);
     assert_eq!(code(&o), 1, "{}", stdout(&o));
     let j = json_of(&o);

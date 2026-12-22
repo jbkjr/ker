@@ -235,7 +235,7 @@ fn main() -> Unit ! Console {
 
 const H4: &str = r#"effect Grab { ctl grab() -> Int }
 
-effect Stash { stash(k: (Int) -> Unit ! {Console, Stash}) -> Unit }
+effect Stash { stash(k: (Int) -> Unit ! {Console, Stash, Diverge}) -> Unit }
 
 fn main() -> Unit ! Console {
   handle {
@@ -1363,22 +1363,19 @@ fn rc2_finally_and_dropped_continuations() {
 /// variants and tuples, and one escaping its handler.
 #[test]
 fn rc2_continuations_in_containers() {
-    all_same(&["n_h1", "n_h2", "n_h2d", "n_h2e", "n_h2f", "min_multi_escape"]);
+    all_same(&["n_h1", "n_h2", "n_h2d", "n_h2e", "n_h2f", "n_h2g", "min_multi_escape"]);
 }
 
 /// Statically refused natively, run by the evaluator: a `finally` clause
-/// that may capture a continuation (n_b1c) and a first-class continuation
-/// of a stateful handler resumed from outside its clause (n_h2g).
+/// that may capture a continuation.
 #[test]
 fn rc2_documented_native_refusals() {
-    for name in ["n_b1c", "n_h2g"] {
-        let f = rc2(name);
-        let (ec, _, ee) = eval(&f);
-        assert_eq!(ec, 0, "{name}: eval\n{ee}");
-        let o = ker(&["run", "--native-only"], &f);
-        assert_eq!(o.status.code(), Some(1), "{name}");
-        assert!(text(&o.stderr).contains("E_NATIVE_UNSUPPORTED"), "{name}: {}", text(&o.stderr));
-    }
+    let f = rc2("n_b1c");
+    let (ec, _, ee) = eval(&f);
+    assert_eq!(ec, 0, "eval\n{ee}");
+    let o = ker(&["run", "--native-only"], &f);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("E_NATIVE_UNSUPPORTED"), "{}", text(&o.stderr));
 }
 
 /// Neon HIGH-3: a function value called in the body of a handler with
@@ -1413,11 +1410,11 @@ fn rc2_tco_checker_boundaries() {
         let (code, codes) = check_codes(&rc2(name));
         assert_eq!((code, codes), (1, vec!["E_TCO".to_string()]), "{name}");
     }
-    for name in ["a15_local_fn_false_pos", "a15b_local_fn_unannotated", "a16_pipe_false_pos", "c07_nine_args", "c08_struct_arg_indirect", "a05_ctl_self_tail"] {
+    for name in ["a15_local_fn_false_pos", "a15b_local_fn_unannotated", "a16_pipe_false_pos", "c07_nine_args", "c08_struct_arg_indirect", "a05_ctl_self_tail", "tco_loop_over_aborting_clause"] {
         let (code, codes) = check_codes(&rc2(name));
         assert_eq!((code, codes), (0, vec![]), "{name}");
     }
-    all_same(&["a15_local_fn_false_pos", "a15b_local_fn_unannotated", "c07_nine_args", "c08_struct_arg_indirect", "a05_ctl_self_tail"]);
+    all_same(&["a15_local_fn_false_pos", "a15b_local_fn_unannotated", "c07_nine_args", "c08_struct_arg_indirect", "a05_ctl_self_tail", "tco_loop_over_aborting_clause"]);
     // A mutual cycle of `@fbip(0)` functions is not compiled as a loop:
     // `ker check` and the native build both report `E_TCO`.
     for name in ["a14_fbip_unique_mutual", "a14b_fbip_unique_mutual_10m"] {
@@ -1764,4 +1761,1407 @@ fn rc4_tco_cycle_member_with_a_degraded_trmc_call() {
     let o = ker(&["check"], &rc4("c01_tco_on_f_trmc_g_dense"));
     let out = text(&o.stdout) + &text(&o.stderr);
     assert!(out.contains("`f` is marked `@tco`, but `g`, a function of its recursive cycle"), "{out}");
+}
+
+#[test]
+fn function_values_pass_through_effect_operations_and_handler_state() {
+    let t = Temp::new("fn-values-effects");
+    let src = r#"
+effect Send { send(f: (Int) -> Int) -> Int }
+effect GetFn { get_fn() -> ((Int) -> Int) }
+effect GetFnCtl { ctl get_fn_ctl() -> ((Int) -> Int) }
+effect AbortFn { abort_fn(f: (Int) -> Int) -> Never }
+effect CtlFn { ctl ctl_send(f: (Int) -> Int) -> ((Int) -> Int) }
+effect MultiFn { multi pick(f: (Int) -> Int) -> Int }
+effect SwapFn { swap(f: (Int) -> Int) -> ((Int) -> Int) }
+effect MultiSwap { multi mswap(f: (Int) -> Int) -> Int }
+
+fn inc(x: Int) -> Int { x + 1 }
+fn dbl(x: Int) -> Int { x * 2 }
+
+fn main() ! Console {
+  // 1. Perform with top-level fn & capture-free lambda (tail handler).
+  let r1 = handle { send(inc) + send(fn(x) { x + 10 }) } {
+    send(f) => resume(f(10)),
+  }
+
+  // 2. Abortive (`-> Never`) op with top-level fn & capture-free lambda.
+  let r2 = handle { abort_fn(inc); 0 } {
+    abort_fn(f) => f(41),
+  }
+  let r2b = handle { abort_fn(fn(x) { x + 3 }); 0 } {
+    abort_fn(f) => f(39),
+  }
+
+  // 3. `resume(inc)` in tail clause and LocalOnceTape (postlude) clause capturing `dbl`.
+  let r3 = handle { get_fn()(5) } {
+    get_fn() => resume(inc),
+  }
+  let r3b = handle { get_fn_ctl()(5) } {
+    get_fn_ctl() => {
+      let post = dbl
+      let ans = resume(fn(x) { x + 2 })
+      post(ans)
+    }
+  }
+
+  // 4. `ctl` op taking and resuming bare functions, and returning a bare function.
+  let f4 = handle {
+    let g = ctl_send(inc)
+    let _ = g(10)
+    dbl
+  } {
+    ctl_send(f) => {
+      let _ = f(1)
+      let out = resume(dbl)
+      let _ = out(2)
+      inc
+    }
+  }
+  let r4 = f4(9)
+
+  // 5. `multi` op taking bare fn & capture-free lambda.
+  let r5 = handle {
+    [pick(inc) + pick(fn(x) { x + 5 })]
+  } {
+    pick(f) => resume(f(1)) ++ resume(f(2)),
+  }
+
+  // 6. Handler state initialized and updated with bare fn & capture-free lambda
+  //    (both tail-resumptive and multi-shot `ContResumeState`).
+  let r6 = handle {
+    let prev = swap(dbl)
+    let cur = swap(fn(x) { x + 100 })
+    prev(3) + cur(3)
+  } state s = inc {
+    swap(next) => { let old = s; s = next; resume(old) },
+  }
+  let r6b = handle {
+    [mswap(dbl) + mswap(inc)]
+  } state s = inc {
+    mswap(next) => {
+      let cur = s
+      s = next
+      resume(cur(10)) ++ resume(next(10))
+    }
+  }
+
+  // 7. Bare fn and capture-free lambda in runtime Array/Dict containers.
+  let fs = [inc, fn(x) { x + 5 }]
+  let r7 = fs[0](3) + fs[1](3)
+
+  println("{r1} {r2} {r2b} {r3} {r3b} {r4} {r5} {r6} {r6b} {r7}")
+}
+"#;
+    gate(
+        &t,
+        "fn_values_effects",
+        src,
+        "31 42 42 6 14 10 [8, 9, 9, 10] 10 [31, 22, 40, 31] 12\n",
+    );
+}
+
+#[test]
+fn function_values_are_closures_in_every_slot() {
+    let t = Temp::new("function-values-every-slot");
+    let src = r#"
+effect Ask { ask() -> Int }
+struct Rec { f: (Int) -> Int, n: Int }
+type Op = Unary((Int) -> Int) | Binary((Int, Int) -> Int, Int)
+
+fn inc(x: Int) -> Int { x + 1 }
+fn dbl(x: Int) -> Int { x * 2 }
+fn add(a: Int, b: Int) -> Int { a + b }
+fn run_op(o: Op, x: Int) -> Int { match o { Unary(f) => f(x), Binary(g, y) => g(x, y) } }
+fn pick() -> ((Int) -> Int) ! Ask { if ask() > 0 { inc } else { fn(x) { x } } }
+fn from_return() -> (Int) -> Int {
+  handle { ask() } { ask() => resume(1), return(v) => if v > 0 { dbl } else { fn(x) { x } } }
+}
+fn through_finally() -> (Int) -> Int { handle { inc } { ask() => resume(1), finally => { () } } }
+fn apply(f: (Int) -> Int, x: Int) -> Int { f(x) }
+
+fn main() ! Console {
+  let t = (inc, 3)
+  let r = Rec { f: dbl, n: 4 }
+  let o = Some(inc)
+  let d: Dict[String, (Int) -> Int] = ["a": dbl]
+  let ops = [Unary(inc), Binary(add, 5), Unary(fn(x) { x * x })]
+  var s = 0
+  for op in ops { s = s + run_op(op, 7) }
+  let ps = par_map([1, 2], fn(i) { if i == 1 { inc } else { fn(x) { x * 3 } } })
+  let h = handle { pick() } { ask() => resume(1) }
+  let a = attempt(fn() { if true { dbl } else { throw("x") } })
+  let known = inc
+  var acc = 0
+  for i in range(0, 1000) { acc = acc + apply(if i % 2 == 0 { inc } else { dbl }, i) }
+  println("{(t.0)(t.1)} {(r.f)(r.n)} {match o { Some(g) => g(1), None => 0 }} {d.get_or("a", inc)(5)} {s}")
+  println("{ps[0](1)} {ps[1](1)} {h(1)} {match a { Ok(g) => g(1), Err(_) => 0 }} {from_return()(4)} {through_finally()(4)} {known(41)} {acc}")
+}
+"#;
+    let native = gate(&t, "function_values", src, "4 8 2 10 69\n2 3 2 2 8 5 42 750000\n");
+    // A named function or a capture-free lambda used as a value is an
+    // immortal closure: the 1,000 function values of the loop allocate nothing.
+    let allocs = stats(&native, "exit")["allocs"];
+    assert!(allocs < 200, "function values must not allocate: {native}");
+}
+
+#[test]
+fn a_return_as_the_tail_after_with_returns_from_the_function() {
+    let t = Temp::new("with-return");
+    let src = r#"
+fn wrap(body: () -> Int) -> Int { body() + 100 }
+fn wrap_arr(body: () -> Array[Int]) -> Array[Int] { body() ++ [99] }
+
+fn tail_ret() -> Int {
+  with wrap()
+  return 7
+}
+
+fn branch_ret(flag: Bool) -> Int {
+  with wrap()
+  if flag { return 7 } else { 5 }
+}
+
+fn var_scope_tail_ret() -> Int {
+  var x = 1
+  let bump = fn() { x += 2 }
+  bump()
+  return x + 10
+}
+
+fn arr_tail_ret() -> Array[Int] {
+  with wrap_arr()
+  return [1, 2, 3]
+}
+
+// The inner block's call of its body does not re-enter the outer handler.
+fn nested_with_ret() -> Int {
+  with wrap()
+  with wrap()
+  return 11
+}
+
+fn main() ! Console {
+  println("{tail_ret()} {branch_ret(true)} {branch_ret(false)} {var_scope_tail_ret()} {arr_tail_ret()} {nested_with_ret()}")
+}
+"#;
+    gate(&t, "with_tail_ret", src, "7 7 105 13 [1, 2, 3] 11\n");
+}
+
+/// `form_indirect_tail_calls` must not apply direct tail
+/// sites using pre-`compact` block/value indices after compacting closure
+/// tail sites in the same function.
+#[test]
+fn indirect_tco_closure_and_direct_sites_in_same_fn() {
+    let t = Temp::new("indirect-tco");
+
+    // 1. Precondition-checked direct tail call alongside a closure tail call
+    //    (must not substitute `v = 999999` for `u = 0` and trap inside a `total fn`).
+    gate(
+        &t,
+        "contract",
+        "total fn safe_get(i: Int, xs: Array[Int], k: total (Int) -> Int) -> Int\n\
+           requires i >= 0 and i < len(xs)\n\
+         {\n\
+           k(xs[i])\n\
+         }\n\
+         total fn f(b: Bool, xs: Array[Int], k: total (Int) -> Int) -> Int\n\
+           requires len(xs) > 0\n\
+         {\n\
+           if b {\n\
+             k(99)\n\
+           } else {\n\
+             let u = 0\n\
+             let v = 999999\n\
+             let w = 1\n\
+             safe_get(u, xs, k)\n\
+           }\n\
+         }\n\
+         total fn id(x: Int) -> Int { x }\n\
+         fn main() ! Console {\n\
+           println(show((f(true, [42], id), f(false, [42], id))))\n\
+         }\n",
+        "(99, 42)\n",
+    );
+
+    // 2. Unchecked variant: must print `(99, 10)`, not `(99, 20)`.
+    gate(
+        &t,
+        "silent_wrong_arg",
+        "fn id_hof(x: Int, k: (Int) -> Int) -> Int { k(x) }\n\
+         fn f(b: Bool, k: (Int) -> Int) -> Int {\n\
+           if b {\n\
+             k(99)\n\
+           } else {\n\
+             let u = 10\n\
+             let v = 20\n\
+             let w = 30\n\
+             id_hof(u, k)\n\
+           }\n\
+         }\n\
+         fn id(x: Int) -> Int { x }\n\
+         fn main() ! Console {\n\
+           println(show((f(true, id), f(false, id))))\n\
+         }\n",
+        "(99, 10)\n",
+    );
+
+    // 3. A stale SSA index must not fall out of the compacted value map.
+    gate(
+        &t,
+        "stale_ssa",
+        "fn hof(x: Int, k: (Int) -> a) -> a { k(x) }\n\
+         fn f(b: Bool, x: Int) -> Int {\n\
+           if b {\n\
+             (fn(a: Int) { a + x })(1)\n\
+           } else {\n\
+             with w <- hof(2)\n\
+             w\n\
+           }\n\
+         }\n\
+         fn main() ! Console {\n\
+           println(show((f(true, 10), f(false, 10))))\n\
+         }\n",
+        "(11, 2)\n",
+    );
+
+    // 4. Heap values live across both branches so hoisted drops are also exercised under ASan.
+    gate(
+        &t,
+        "heap_values_and_drops",
+        "fn hof_str(s: String, k: (String) -> String) -> String { k(s) }\n\
+         fn f(b: Bool, seed: String, k: (String) -> String) -> String {\n\
+           let tmp = seed ++ \"!\"\n\
+           if b {\n\
+             k(\"left:\" ++ tmp)\n\
+           } else {\n\
+             let u = \"good:\" ++ seed\n\
+             let v = \"bad:\" ++ tmp\n\
+             let _ = v\n\
+             hof_str(u, k)\n\
+           }\n\
+         }\n\
+         fn id_s(s: String) -> String { s }\n\
+         fn main() ! Console {\n\
+           println(show((f(true, \"ok\", id_s), f(false, \"ok\", id_s))))\n\
+         }\n",
+        "(\"left:ok!\", \"good:ok\")\n",
+    );
+}
+
+/// A function with an inferred borrowed parameter may consume
+/// owned results of unknown origin (direct calls, closure calls, calls taking
+/// the borrowed parameter, effectful invokes/performs, globals, and rt calls)
+/// while the borrowed parameter remains live.
+#[test]
+fn borrowed_param_consumes_owned_call_results() {
+    let t = Temp::new("borrow-owned-call");
+
+    // 1. A pure direct call `id_str(get_name())` before matching borrowed `x`.
+    gate(
+        &t,
+        "direct_call",
+        "fn get_name() -> String { \"world\" }\n\
+         fn id_str(s: String) -> String { s }\n\
+         fn f(x: Option[Int]) -> Int {\n\
+           let _ = id_str(get_name())\n\
+           match x {\n\
+             Some(n) => n,\n\
+             None => 0,\n\
+           }\n\
+         }\n\
+         fn main() ! Console { println(show(f(Some(42)))) }\n",
+        "42\n",
+    );
+
+    // 2. Closure call, call taking borrowed `x`, chained calls, and CFG join with literal.
+    gate(
+        &t,
+        "closure_and_chained",
+        "fn get_name() -> String { \"world\" }\n\
+         fn id_str(s: String) -> String { s }\n\
+         fn label(x: Option[Int]) -> String {\n\
+           match x {\n\
+             Some(_) => get_name(),\n\
+             None => \"none\",\n\
+           }\n\
+         }\n\
+         fn f(b: Bool, x: Option[Int], make: () -> String) -> Int {\n\
+           let _ = id_str(make())\n\
+           let _ = id_str(id_str(label(x)))\n\
+           let joined = if b { get_name() } else { \"lit\" }\n\
+           let _ = id_str(joined)\n\
+           let _ = id_str(show(x))\n\
+           match x {\n\
+             Some(n) => n,\n\
+             None => 0,\n\
+           }\n\
+         }\n\
+         fn main() ! Console {\n\
+           let mk = fn() { \"hello\" }\n\
+           println(show((f(true, Some(7), mk), f(false, None, mk))))\n\
+         }\n",
+        "(7, 0)\n",
+    );
+
+    // 3. Effectful `Invoke` and `Perform` returning owned values, plus `Perform`
+    //    consuming an owned call result while borrowed `x` is live.
+    gate(
+        &t,
+        "effects",
+        "effect Ask { ask() -> String }\n\
+         effect Log { log(s: String) -> Unit }\n\
+         fn get_name() -> String { \"world\" }\n\
+         fn id_str(s: String) -> String { s }\n\
+         fn get_eff() -> String ! {Ask} { ask() }\n\
+         fn f(x: Option[Int]) -> Int ! {Ask, Log} {\n\
+           let _ = id_str(ask())\n\
+           let _ = id_str(get_eff())\n\
+           log(get_name())\n\
+           match x {\n\
+             Some(n) => n,\n\
+             None => 0,\n\
+           }\n\
+         }\n\
+         fn main() ! Console {\n\
+           let r = handle {\n\
+             handle { f(Some(9)) } {\n\
+               ask() => resume(\"asked\"),\n\
+             }\n\
+           } {\n\
+             log(s) => { println(s); resume(()) },\n\
+           }\n\
+           println(show(r))\n\
+         }\n",
+        "world\n9\n",
+    );
+
+    // 4. Global read (including passing the exact same global as the borrowed param),
+    //    `RtCall` on a borrowed projected field, and calling a borrowed projected closure
+    //    with an owned call result.
+    gate(
+        &t,
+        "global_and_projected_field",
+        "type Wrap = Wrap((String) -> String)\n\
+         let global_opt: Option[String] = Some(\"shared\")\n\
+         fn get_global() -> Option[String] { global_opt }\n\
+         fn get_name() -> String { \"world\" }\n\
+         fn id_opt(o: Option[String]) -> Option[String] { o }\n\
+         fn id_str(s: String) -> String { s }\n\
+         fn apply_wrap(w: Wrap) -> String {\n\
+           match w {\n\
+             Wrap(k) => k(get_name()),\n\
+           }\n\
+         }\n\
+         fn f(x: Option[String]) -> Int {\n\
+           let _ = id_opt(global_opt)\n\
+           let _ = id_opt(get_global())\n\
+           match x {\n\
+             Some(s) => {\n\
+               let _ = id_str(s ++ \"!\")\n\
+               str::char_len(s)\n\
+             }\n\
+             None => 0,\n\
+           }\n\
+         }\n\
+         fn main() ! Console {\n\
+           let w = Wrap(fn(s) { s ++ \"?\" })\n\
+           println(show((f(global_opt), f(Some(\"abc\")), f(None), apply_wrap(w))))\n\
+         }\n",
+        "(6, 3, 0, \"world?\")\n",
+    );
+
+    // 5. Local struct/array mutation (`var` field + indexed element update) and
+    //    pattern-matching an owned call result while a borrowed param is live
+    //    (also matching on a call result).
+    gate(
+        &t,
+        "projected_fields_of_local_and_call_results",
+        "struct APod { p0: Bool, p1: U16, p2: I32 }\n\
+         struct BoxRec { id: Int, label: String, nums: Array[Int], pod: APod }\n\
+         fn get_opt() -> Option[String] { Some(\"hello\") }\n\
+         fn get_box() -> BoxRec {\n\
+           BoxRec { id: 5, label: \"box\", nums: [1, 2], pod: APod { p0: false, p1: (2 : U16), p2: (3 : I32) } }\n\
+         }\n\
+         fn id_str(s: String) -> String { s }\n\
+         fn f(arg1: Option[Int]) -> Int {\n\
+           var m3 = BoxRec { id: -17, label: \"ker\", nums: [3], pod: APod { p0: true, p1: (1 : U16), p2: (-1 : I32) } }\n\
+           m3.id += -17\n\
+           if len(m3.nums) > 0 { m3.nums[0] = m3.id }\n\
+           var m4 = get_box()\n\
+           if len(m4.nums) > 0 { m4.nums[0] = m4.id }\n\
+           let _ = match get_opt() {\n\
+             Some(s) => id_str(s),\n\
+             None => \"\",\n\
+           }\n\
+           let extra = m3.nums[0] + m4.nums[0]\n\
+           match arg1 {\n\
+             Some(n) => n + extra,\n\
+             None => extra,\n\
+           }\n\
+         }\n\
+         fn main() ! Console {\n\
+           println(show((f(Some(42)), f(None))))\n\
+         }\n",
+        "(13, -29)\n",
+    );
+}
+
+#[test]
+fn a_promoted_yield_with_more_than_eight_arguments_is_unsupported_natively() {
+    let t = Temp::new("wide_yield");
+    let src = r#"effect Big { big(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int) -> Int }
+effect Pause { ctl pause(x: Int) -> Int }
+fn main() ! Console {
+  let r = handle {
+    handle { big(1, 2, 3, 4, 5, 6, 7, 8, 9) } {
+      big(a, b, c, d, e, f, g, h, i) => resume(pause(a + i) + b + c + d + e + f + g + h),
+    }
+  } {
+    pause(x) => { let res = resume(x * 2); println("after {res}"); res + 1000 }
+  }
+  println(show(r))
+}
+"#;
+    let f = t.file("wide_yield.ker", src);
+    // Evaluator succeeds.
+    let ev = ker(&["run", "--eval"], &f);
+    assert_eq!(ev.status.code(), Some(0), "{}", text(&ev.stderr));
+    assert_eq!(text(&ev.stdout), "after 55\n1055\n");
+    // Native refuses it during LIR lowering (no C warnings, no runtime yield
+    // arity trap) and names the operation as the program does.
+    let o = ker(&["run", "--native-only"], &f);
+    let err = text(&o.stderr);
+    assert!(!o.status.success(), "{err}");
+    assert!(
+        err.contains("E_NATIVE_UNSUPPORTED") && err.contains("handler clause `Big.big` captures its continuation with more than 8 operation arguments"),
+        "{err}"
+    );
+    assert!(!err.contains("Sym(") && !err.contains("DefPath"), "{err}");
+    // So is a closure that captures an argument of an operation performed at
+    // two types.
+    let f = t.file(
+        "two_types.ker",
+        "effect A { ask(x: a) -> Int }\nfn main() ! Console {\n  println(show(handle { ask(1) + ask(\"s\") } { ask(x) => { let g = fn() { let _ = x; 3 }; resume(g()) } }))\n}\n",
+    );
+    let err = text(&ker(&["run", "--native-only"], &f).stderr);
+    assert!(err.contains("error[E_NATIVE_UNSUPPORTED]: native lowering: a closure cannot capture a value whose type is not known here"), "{err}");
+}
+
+#[test]
+fn a_promoted_yield_on_a_multi_effect_stays_multi_shot() {
+    let t = Temp::new("multi_yield");
+    // 1. Tail-promoted forwarding clause on a `multi` effect.
+    let tail_fwd = r#"effect Flip { multi flip() -> Bool }
+fn main() ! Console {
+  let r = handle {
+    handle { if flip() { 1 } else { 2 } } { flip() => resume(flip()) }
+  } { flip() => resume(true) * 10 + resume(false) }
+  println(show(r))
+}
+"#;
+    let (out, _, _) = same(&t.file("tail.ker", tail_fwd), 0);
+    assert_eq!(out, "12\n");
+
+    // 2. Non-tail (`Once`-shape) clause on a `multi` effect re-entered by an outer `multi` op.
+    let once_multi = r#"effect Flip { multi flip() -> Bool }
+fn main() ! Console {
+  let r = handle {
+    handle { if flip() { 1 } else { 2 } } {
+      flip() => {
+        let b = flip()
+        resume(b) + 1
+      }
+    }
+  } { flip() => resume(true) * 10 + resume(false) }
+  println(show(r))
+}
+"#;
+    let (out, _, _) = same(&t.file("once.ker", once_multi), 0);
+    assert_eq!(out, "23\n");
+
+    // 3. `LocalOnceTape` clause on a `multi` effect promoted to `Yield` by a sibling
+    //    `Yield` clause in the same handler keeps `multi: true` on both backends.
+    let tape_multi = r#"effect Choice { multi flip() -> Bool, multi stop() -> Int }
+fn main() ! Console {
+  let r = handle {
+    handle {
+      if flip() { 1 } else { 2 }
+    } {
+      flip() => { let b = flip(); resume(b) + 10 },
+      stop() => resume(0) + resume(0),
+    }
+  } {
+    flip() => resume(true) * 100 + resume(false),
+    stop() => resume(0),
+  }
+  println(show(r))
+}
+"#;
+    let (out, _, _) = same(&t.file("tape_multi.ker", tape_multi), 0);
+    assert_eq!(out, "1112\n");
+}
+
+#[test]
+fn a_finally_throw_while_aborting_recovers_at_its_handler_which_may_yield_outward() {
+    let t = Temp::new("abort_recovery");
+
+    // 1. Clause throws "ab", inner finally throws 1 caught by H2 -> recovers 78.
+    let rethrow_min = r#"effect Stop {
+  ctl stop(flag: Bool) -> Int
+}
+
+fn main() ! Console {
+  let out = handle {
+    handle {
+      handle {
+        handle { let _ = stop(false); 10 } { finally => throw(1) }
+      } { throw(n) => 77 + n }
+    } { stop(flag) => if flag { resume(0) + 1 } else { throw("ab") } }
+  } { throw(s) => 555 + len(s) }
+  println(show(out))
+}
+"#;
+    let (out, _, _) = same(&t.file("rethrow_min.ker", rethrow_min), 0);
+    assert_eq!(out, "78\n");
+
+    // 2. Nested ctl with zero throws, inner finally recovers -> 78.
+    let rethrow_nested = r#"effect A { ctl a(f: Bool) -> Int }
+effect B { ctl b(f: Bool) -> Int }
+
+fn main() ! Console {
+  let out = handle {
+    handle {
+      handle {
+        handle { let _ = b(false); 10 } { finally => throw(1) }
+      } { throw(n) => 77 + n }
+    } { b(f) => if f { resume(0) + 1 } else { let _ = a(false); 50 } }
+  } { a(f) => if f { resume(0) + 1 } else { 99 } }
+  println(show(out))
+}
+"#;
+    let (out, _, _) = same(&t.file("rethrow_nested.ker", rethrow_nested), 0);
+    assert_eq!(out, "78\n");
+
+    // 3. With H3 return clause, H3 finally, and owned heap answer/abort values (0 leaks).
+    let rethrow_owned = r#"effect Stop { ctl stop(flag: Bool) -> String }
+
+fn main() ! Console {
+  let out = handle {
+    let tag = "outer:" ++ "keep"
+    let r = handle {
+      handle {
+        handle { let _ = stop(false); "body" ++ "!" } { finally => throw("inner" ++ "1") }
+      } { throw(msg) => "caught:" ++ msg }
+    } {
+      return(x) => x ++ "+ret",
+      stop(flag) => if flag { resume("ok") ++ "+1" } else { throw("ab" ++ "ort") },
+      finally => println("fin3"),
+    }
+    tag ++ ":" ++ r
+  } { throw(s) => "outer_err:" ++ s }
+  println(out)
+}
+"#;
+    let (out, _, _) = same(&t.file("rethrow_owned.ker", rethrow_owned), 0);
+    assert_eq!(out, "fin3\nouter:keep:caught:inner1+ret\n");
+
+    // 4. Inner recovery from finally yields to outer live ctl handler H4.
+    let yield_min = r#"effect Outer { ctl ping() -> Int }
+effect Stop { ctl stop(flag: Bool) -> Int }
+
+fn main() ! Console {
+  let out = handle {
+    handle {
+      handle {
+        handle { let _ = stop(false); 10 } { finally => throw(1) }
+      } { throw(_) => ping() + 7 }
+    } { stop(flag) => if flag { resume(0) + 1 } else { 99 } }
+  } { ping() => resume(100) + 1000 }
+  println(show(out))
+}
+"#;
+    let (out, _, _) = same(&t.file("yield_min.ker", yield_min), 0);
+    assert_eq!(out, "1107\n");
+
+    // 5. Across clause abort + helper function boundary + owned values + H4 cancel path.
+    let yield_cross = r#"effect Outer { ctl ping(msg: String) -> String }
+effect Stop { ctl stop(flag: Bool) -> String }
+
+fn inner(do_abort: Bool) -> String ! {Outer, Throw[String]} {
+  let keep = "live:" ++ "val"
+  let r = handle {
+    handle {
+      handle { let _ = stop(false); "never" ++ "!" } { finally => throw(1) }
+    } { throw(_) => ping("from_rec:" ++ "1") ++ "+rec" }
+  } {
+    stop(flag) => if flag { resume("ok") ++ "+1" } else if do_abort { throw("cl_ab" ++ "!") } else { "cl_ok" ++ "!" }
+  }
+  keep ++ ":" ++ r
+}
+
+fn main() ! Console {
+  let a = handle {
+    handle { inner(false) } { throw(s) => "outer_ab:" ++ s }
+  } { ping(m) => "H4(" ++ resume(m ++ "+ok") ++ ")" }
+  let b = handle {
+    handle { inner(true) } { throw(s) => "outer_ab:" ++ s }
+  } { ping(m) => "H4(" ++ resume(m ++ "+ok") ++ ")" }
+  let c = handle {
+    handle { inner(true) } { throw(s) => "outer_ab:" ++ s }
+  } { ping(m) => "H4_cancel:" ++ m }
+  println(a)
+  println(b)
+  println(c)
+}
+"#;
+    let (out, _, _) = same(&t.file("yield_cross.ker", yield_cross), 0);
+    assert_eq!(
+        out,
+        "H4(live:val:from_rec:1+ok+rec)\nH4(live:val:from_rec:1+ok+rec)\nH4_cancel:from_rec:1\n"
+    );
+
+    // 6. Normal clause exit with owned answer where inner finally aborts past H3 to H4 (0 leaks),
+    //    and normal clause exit with owned answer where inner recovery yields to outer ctl H4.
+    let yield_uncaught_and_owned = r#"effect Outer { ctl ping(x: Int) -> Int }
+effect Stop { ctl stop(flag: Bool) -> String }
+
+fn main() ! Console {
+  let u = handle {
+    handle {
+      handle { let _ = stop(false); "body" ++ "!" } { finally => throw("from_fin" ++ "!") }
+    } { stop(flag) => if flag { resume("ok") ++ "+1" } else { "discarded" ++ "!" } }
+  } { throw(s) => "caught_outer:" ++ s }
+  println(u)
+
+  let m = handle {
+    let pref = "tag:" ++ "m"
+    let r = handle {
+      handle {
+        handle { let _ = stop(false); "never" ++ "!" } { finally => throw(1) }
+      } { throw(_) => show(ping(5) + 7) }
+    } { stop(flag) => if flag { resume("ok") ++ "+1" } else { "discarded" ++ "!" } }
+    pref ++ "=" ++ r
+  } { ping(x) => "[" ++ resume(x * 10) ++ "]" }
+  println(m)
+}
+"#;
+    let (out, _, _) = same(&t.file("yield_uncaught_and_owned.ker", yield_uncaught_and_owned), 0);
+    assert_eq!(out, "caught_outer:from_fin!\n[tag:m=57]\n");
+}
+
+#[test]
+fn an_escaping_multi_continuation_keeps_its_forwarding_handler_alive() {
+    let t = Temp::new("escaping_multi");
+
+    // 1. Forwarding multi handler inside reifying multi handler.
+    let forward = r#"effect Y { multi y(n: Int) -> Unit }
+type Step = Done | More(Int, () -> Step ! Diverge)
+
+fn reify(body: () -> Unit ! {Y, Diverge}) -> Step {
+  handle body() {
+    return(_) => Done,
+    y(v) => More(v, fn() { resume() }),
+  }
+}
+
+fn forward(body: () -> Unit ! {Y, Diverge}) -> Unit ! {Y, Diverge} {
+  handle body() {
+    y(v) => {
+      y(v)
+      resume()
+    }
+  }
+}
+
+fn main() ! Console {
+  let s = reify(fn() {
+    forward(fn() {
+      y(1)
+      y(2)
+    })
+  })
+  match s {
+    Done => println("done"),
+    More(a, k) => {
+      println(show(a))
+      match k() {
+        Done => println("done"),
+        More(b, _) => println(show(b)),
+      }
+    }
+  }
+}
+"#;
+    let (out, _, _) = same(&t.file("forward.ker", forward), 0);
+    assert_eq!(out, "1\n2\n");
+
+    // 2. Calling the escaped multi continuation twice (0 leaks).
+    let twice = r#"effect Y { multi y(n: Int) -> Unit }
+type Step = Done | More(Int, () -> Step ! Diverge)
+
+fn reify(body: () -> Unit ! {Y, Diverge}) -> Step {
+  handle body() {
+    return(_) => Done,
+    y(v) => More(v, fn() { resume() }),
+  }
+}
+
+fn forward_many(body: () -> Unit ! {Y, Diverge}) -> Unit ! {Y, Diverge} {
+  handle body() {
+    y(v) => {
+      y(v)
+      if false { resume(); resume() } else { resume() }
+    }
+  }
+}
+
+fn main() ! Console {
+  match reify(fn() { forward_many(fn() { y(1); y(2) }) }) {
+    Done => println("done"),
+    More(a, k) => {
+      println("a={a}")
+      match k() {
+        Done => println("d1"),
+        More(b, _) => println("b1={b}"),
+      }
+      match k() {
+        Done => println("d2"),
+        More(b, _) => println("b2={b}"),
+      }
+    }
+  }
+}
+"#;
+    let (out, _, _) = same(&t.file("twice.ker", twice), 0);
+    assert_eq!(out, "a=1\nb1=2\nb2=2\n");
+
+    // 3. Control: when the suspended inner handler DOES hold an active finally,
+    //    leaving the outer ctl handler without resuming MUST still unwind and run finally.
+    let ctrl_fin = r#"effect Outer { ctl emit(n: Int) -> Unit }
+effect Inner { ctl stop() -> Unit }
+
+fn main() ! Console {
+  let out = handle {
+    handle {
+      handle {
+        stop()
+        10
+      } {
+        finally => println("inner_fin"),
+      }
+    } {
+      stop() => {
+        emit(1)
+        resume()
+      }
+    }
+  } {
+    emit(n) => n + 100,
+  }
+  println(show(out))
+}
+"#;
+    let (out, _, _) = same(&t.file("ctrl_fin.ker", ctrl_fin), 0);
+    assert_eq!(out, "inner_fin\n101\n");
+}
+
+#[test]
+fn tco_checked_on_trait_methods_local_fns_and_assign_indices() {
+    let t = Temp::new("tco-forms");
+    let reject_tco = |file: &Path, marked: &str| {
+        let d = file.display();
+        let (code, codes) = check_codes(file);
+        assert_eq!((code, codes), (1, vec!["E_TCO".to_string()]), "{d}: ker check");
+        let o = ker(&["check"], file);
+        let msg = text(&o.stdout) + &text(&o.stderr);
+        assert!(msg.contains(&format!("{marked}, but")), "{d}: {msg}");
+        let out_bin = t.0.join(format!("out_{}", file.file_name().unwrap().to_string_lossy()));
+        let ob = Command::new(KER).args(["build", "-o"]).arg(&out_bin).arg(file).output().unwrap();
+        let berr = text(&ob.stderr);
+        assert_eq!(ob.status.code(), Some(1), "{d}: ker build\n{berr}");
+        assert!(berr.contains("-- TCO") || berr.contains("E_TCO"), "{d}: ker build\n{berr}");
+        assert!(!out_bin.exists(), "{d}: ker build wrote an executable");
+    };
+
+    // 1. Non-tail recursive @tco trait default method (direct call and dot call):
+    //    both `ker check` and `ker build` must reject with E_TCO naming `bad`.
+    let trait_direct = r#"trait T[a] {
+  @tco
+  fn bad(x: a) -> Int {
+    1 + bad(x)
+  }
+}
+struct S {}
+impl T[S] {}
+fn main() -> Int { (S {}).bad() }
+"#;
+    reject_tco(&t.file("trait_direct.ker", trait_direct), "The default `bad` of trait `T` is marked `@tco`");
+
+    let trait_dot = r#"trait T[a] {
+  @tco
+  fn bad(x: a) -> Int {
+    1 + x.bad()
+  }
+}
+struct S {}
+impl T[S] {}
+fn main() -> Int { (S {}).bad() }
+"#;
+    reject_tco(&t.file("trait_dot.ker", trait_dot), "The default `bad` of trait `T` is marked `@tco`");
+
+    // 2. Control: tail-recursive @tco trait default compiles and agrees.
+    let trait_good = r#"trait Count[a] {
+  @tco
+  fn down(x: a, n: Int) -> Int {
+    if n <= 0 { 0 } else { down(x, n - 1) }
+  }
+}
+struct S {}
+impl Count[S] {}
+fn main() ! Console { println(show((S {}).down(50))) }
+"#;
+    let (out, _, _) = same(&t.file("trait_good.ker", trait_good), 0);
+    assert_eq!(out, "0\n");
+
+    // `@tco` on a trait method binds every impl of it, as `@fbip` does: an
+    // impl of a bodiless declaration and an override of a default.
+    let trait_impl = r#"trait Count[a] {
+  @tco
+  fn count(x: a, n: Int) -> Int
+}
+struct C { k: Int }
+impl Count[C] {
+  fn count(x: C, n: Int) -> Int {
+    if n == 0 { 0 } else { 1 + count(x, n - 1) }
+  }
+}
+fn main() -> Int { count(C { k: 1 }, 10) }
+"#;
+    reject_tco(&t.file("trait_impl.ker", trait_impl), "`count` is marked `@tco` by its trait `Count`");
+
+    let trait_override = r#"trait Walk[a] {
+  @tco
+  fn walk(x: a, n: Int) -> Int {
+    if n == 0 { 0 } else { x.walk(n - 1) }
+  }
+}
+struct C { k: Int }
+impl Walk[C] {
+  fn walk(x: C, n: Int) -> Int {
+    if n == 0 { 0 } else { 1 + walk(x, n - 1) }
+  }
+}
+fn main() -> Int { C { k: 1 }.walk(10) }
+"#;
+    reject_tco(&t.file("trait_override.ker", trait_override), "`walk` is marked `@tco` by its trait `Walk`");
+
+    // 3. Local @tco fn with non-tail recursion: both `ker check` and `ker build` reject,
+    //    and `ker check` names `bad` (not `main`).
+    let local_bad = r#"fn main() -> Int {
+  @tco
+  fn bad(n: Int) -> Int {
+    if n <= 0 { 0 } else { 1 + bad(n - 1) }
+  }
+  bad(5)
+}
+"#;
+    reject_tco(&t.file("local_bad.ker", local_bad), "`bad` is marked `@tco`");
+
+    // 4. Control: tail-recursive local @tco fn compiles and agrees.
+    let local_good = r#"fn main() ! Console {
+  @tco
+  fn sum_acc(n: Int, acc: Int) -> Int {
+    if n <= 0 { acc } else { sum_acc(n - 1, acc + n) }
+  }
+  println(show(sum_acc(10, 0)))
+}
+"#;
+    let (out, _, _) = same(&t.file("local_good.ker", local_good), 0);
+    assert_eq!(out, "55\n");
+
+    // 5. Non-tail recursive call inside `Stmt::Assign` index expression (`xs[bad(n - 1)] = 0`):
+    //    rejected by `ker check` and `ker build` with E_TCO, and reported by `--perf`.
+    let assign_idx = r#"@tco
+fn bad(n: Int) -> Int {
+  var xs = [0, 1, 2]
+  if n <= 0 { 0 } else {
+    xs[bad(n - 1)] = 1
+    xs[0]
+  }
+}
+fn main() -> Int { bad(2) }
+"#;
+    reject_tco(&t.file("assign_idx.ker", assign_idx), "`bad` is marked `@tco`");
+
+    let assign_idx_perf = r#"fn bad(n: Int) -> Int {
+  var xs = [0, 1, 2]
+  if n <= 0 { 0 } else {
+    xs[bad(n - 1)] = 1
+    xs[0]
+  }
+}
+fn main() -> Int { bad(2) }
+"#;
+    let op = ker(&["check", "--perf", "--json"], &t.file("assign_idx_perf.ker", assign_idx_perf));
+    assert_eq!(op.status.code(), Some(0), "{}", text(&op.stderr));
+    assert!(text(&op.stdout).contains("W_PERF_TCO_BROKEN"), "{}", text(&op.stdout));
+
+    // `--perf` sees the same recursion `E_TCO` does: a dot call in a trait default.
+    let dot_perf = trait_dot.replace("  @tco\n", "");
+    let op = ker(&["check", "--perf", "--json"], &t.file("trait_dot_perf.ker", &dot_perf));
+    assert_eq!(op.status.code(), Some(0), "{}", text(&op.stderr));
+    assert!(text(&op.stdout).contains("W_PERF_TCO_BROKEN"), "{}", text(&op.stdout));
+}
+
+#[test]
+fn a_stateful_clause_may_capture_a_local_var_natively() {
+    let t = Temp::new("clause_var");
+
+    // 1. Closure-captured local `var` in stateful plain handler clause.
+    let captured = r#"effect E { op() -> Int }
+
+fn main() ! Console {
+  let out = handle { op() } state s = 1 {
+    op() => {
+      var x = 1
+      let _ = fn() { x }
+      resume(s)
+    },
+  }
+  println(show(out))
+}
+"#;
+    let (out, _, _) = same(&t.file("captured.ker", captured), 0);
+    assert_eq!(out, "1\n");
+
+    // 2. Mutating both captured local `var` and handler state `s` across two performs.
+    let mutated = r#"effect E { op() -> Int }
+
+fn main() ! Console {
+  let out = handle {
+    op() + op()
+  } state s = 10 {
+    op() => {
+      var x = 1
+      let f = fn() { x }
+      x = 2
+      s = s + f()
+      resume(s)
+    },
+  }
+  println(show(out))
+}
+"#;
+    let (out, _, _) = same(&t.file("mutated.ker", mutated), 0);
+    assert_eq!(out, "26\n");
+
+    // 3. Owned String handler state + closure-captured String `var` (verifies 0 leaks under ASan).
+    let owned = r#"effect Log { emit(tag: String) -> String }
+
+fn main() ! Console {
+  let out = handle {
+    emit("a") ++ "|" ++ emit("b")
+  } state acc = "init" {
+    emit(tag) => {
+      var pref = "p:" ++ tag
+      let read_p = fn() { pref }
+      pref = pref ++ "!"
+      acc = acc ++ "," ++ read_p()
+      resume(acc)
+    },
+  }
+  println(out)
+}
+"#;
+    let (out, _, _) = same(&t.file("owned.ker", owned), 0);
+    assert_eq!(out, "init,p:a!|init,p:a!,p:b!\n");
+}
+
+#[test]
+fn self_contained_multi_and_ctl_handlers_run_natively_in_finally() {
+    let t = Temp::new("finally_handlers");
+
+    // 1. Direct local multi handler inside finally.
+    let local_multi = r#"effect Amb { multi flip() -> Bool }
+
+fn main() ! Console {
+  let out = handle { 42 } {
+    finally => {
+      let _ = handle { if flip() { 1 } else { 2 } } { flip() => resume(true) + resume(false) }
+      ()
+    },
+  }
+  println(show(out))
+}
+"#;
+    let (out, _, _) = same(&t.file("local_multi.ker", local_multi), 0);
+    assert_eq!(out, "42\n");
+
+    // 2. Pure total fn handling Amb locally (both directly and through a helper) + local ctl in finally.
+    let pure_total = r#"effect Amb { multi flip() -> Bool }
+effect Ask { ctl ask() -> Int }
+
+fn pick() -> Int ! Amb {
+  if flip() { 10 } else { 20 }
+}
+
+total fn pure_choices() -> Int {
+  handle { if flip() { 1 } else { 2 } } { flip() => resume(true) + resume(false) }
+}
+
+fn via_helper() -> Int {
+  handle { pick() } { flip() => resume(true) + resume(false) }
+}
+
+total fn pure_ctl() -> Int {
+  handle { ask() + 5 } { ask() => resume(100) + 1 }
+}
+
+fn main() ! Console {
+  let out = handle { 42 } {
+    finally => {
+      println("{pure_choices()} {via_helper()} {pure_ctl()}")
+    },
+  }
+  println(show(out))
+}
+"#;
+    let (out, _, _) = same(&t.file("pure_total.ker", pure_total), 0);
+    assert_eq!(out, "3 30 106\n42\n");
+
+    // 3. Control: a masked perform inside a local handler in finally that escapes to an outer
+    //    ctl handler must STILL be rejected natively (E_NATIVE_UNSUPPORTED).
+    let masked_escape = r#"effect Ask { ctl ask() -> Int }
+
+fn under_inner(f: () -> Int ! e) -> Int ! e {
+  handle { f() } { ask() => resume(1) + 1 }
+}
+
+fn main() ! Console {
+  let out = handle {
+    handle { 42 } {
+      finally => {
+        let _ = under_inner(fn() { ask() })
+        ()
+      },
+    }
+  } { ask() => resume(10) + 100 }
+  println(show(out))
+}
+"#;
+    let f3 = t.file("masked_escape.ker", masked_escape);
+    let o3 = ker(&["run", "--native-only"], &f3);
+    let err3 = text(&o3.stderr);
+    assert_eq!(o3.status.code(), Some(1), "{err3}");
+    assert!(err3.contains("E_NATIVE_UNSUPPORTED"), "{err3}");
+}
+
+/// A captured `var` compiles natively when the code entered from its scope
+/// cannot refer to it, even if that code enters the same scope again.
+#[test]
+fn captured_var_scopes_allow_code_that_cannot_refer_to_them() {
+    let t = Temp::new("captured_var_scopes");
+    gate(&t, "outer_operation", r#"effect Ask { ask() -> Int }
+fn main() ! Console {
+  let r = handle {
+    var x = 0
+    let bump = fn() { x += 1 }
+    bump()
+    x + ask()
+  } { ask() => resume(5) }
+  println(show(r))
+}
+"#, "6\n");
+    gate(&t, "multi_shot", r#"effect Amb { multi flip() -> Bool }
+fn main() ! Console {
+  let r = handle {
+    var x = 0
+    let bump = fn() { x += 1 }
+    bump()
+    if flip() { bump() }
+    [x]
+  } { flip() => resume(true) ++ resume(false) }
+  println(show(r))
+}
+"#, "[2, 1]\n");
+    gate(&t, "recursion", r#"fn walk(n: Int) -> Int {
+  var t = 0
+  let add = fn(k: Int) { t += k }
+  add(n)
+  if n > 0 { add(walk(n - 1)); add(1) }
+  t
+}
+fn main() ! Console { println(show(walk(5))) }
+"#, "20\n");
+    gate(&t, "callback", r#"effect Log {
+  log(msg: String) -> Unit,
+}
+
+fn run_with_var(cb: () -> Int) -> Int {
+  var total = 10
+  let bump = fn(d: Int) { total = total + d }
+  bump(cb())
+  total
+}
+
+fn run_log(f: () -> Int ! Log) -> Int ! Log { f() }
+
+fn main() ! Console {
+  let _ = handle { run_log(fn() { log("hi"); 1 }) } {
+    log(_m) => resume(()),
+  }
+  println(show(run_with_var(fn() { 7 })))
+}
+"#, "17\n");
+    gate(&t, "core_impl_elsewhere", r#"struct Dummy { a: Int }
+
+impl Eq[Dummy] {
+  fn eq(x: Dummy, y: Dummy) -> Bool { x.a == y.a }
+}
+
+fn count_opts(xs: Array[Option[Int]]) -> Int {
+  var d: Dict[Option[Int], Int] = dict::empty()
+  let put = fn(k: Option[Int]) { d = dict::insert(d, k, 1) }
+  for x in xs { put(x) }
+  dict::len(d)
+}
+
+fn main() ! Console {
+  let _ = [Dummy { a: 1 }] == [Dummy { a: 1 }]
+  println(show(count_opts([Some(1), None, Some(1)])))
+}
+"#, "2\n");
+    gate(&t, "stdout_handled_elsewhere", r#"fn count_and_print(xs: Array[Int]) -> Int ! Stdout {
+  var total = 0
+  let add = fn(x: Int) { total = total + x }
+  for x in xs {
+    add(x)
+    println(show(total))
+  }
+  total
+}
+
+fn run_silently(f: () -> Unit ! Stdout) -> Unit {
+  handle f() {
+    print(_s) => resume(()),
+    println(_s) => resume(()),
+  }
+}
+
+fn main() ! Console {
+  run_silently(fn() { println("mocked") })
+  let r = count_and_print([1, 2, 3])
+  println("sum=" ++ show(r))
+}
+"#, "1\n3\n6\nsum=6\n");
+
+    // The outer computation resumed inside the scope performs `tick`, whose
+    // clause refers to `x`; and a `with` continuation that escapes through
+    // nested closures and is called once its handler has returned.
+    for (name, code, src) in [
+        ("inner_clause", 0, r#"effect E { ctl op() -> Int }
+effect Tick { tick() -> Unit }
+fn main() ! Console {
+  let z = handle {
+    handle { let a = op(); tick(); let b = op(); tick(); tick(); a + b } {
+      op() => {
+        var x = 0
+        let bump = fn() { x += 1 }
+        let r = handle { resume(1) } { tick() => { bump(); resume(()) } }
+        r * 100 + x
+      },
+    }
+  } { tick() => resume(()) }
+  println(show(z))
+}
+"#),
+        ("escaping_with", 3, r#"type Out = Val(Int) | Esc(() -> Out)
+
+fn run_with(cb: (() -> Out) -> Out, body: () -> Out) -> Out { cb(body) }
+
+fn owner(n: Int, cb: (() -> Out) -> Out) -> Out {
+  with run_with(cb)
+  return Val(n * 100 + 7)
+}
+
+fn main() ! Console {
+  let r1 = owner(1, fn(body1) {
+    let f1 = fn() { body1() }
+    let f2 = fn() { f1() }
+    let f3 = fn() { f2() }
+    let f4 = fn() { Esc(f3) }
+    f4()
+  })
+  match r1 {
+    Esc(escaped) => match owner(2, fn(_body2) { escaped() }) {
+      Val(v) => println("hijacked: " ++ show(v)),
+      Esc(_) => println("esc"),
+    },
+    Val(v) => println("val: " ++ show(v)),
+  }
+}
+"#),
+    ] {
+        let f = t.file(&format!("{name}.ker"), src);
+        let ((ec, eo, ee), (nc, no, ne)) = (eval(&f), native(&f));
+        assert_eq!((ec, nc, program_output(&no)), (code, code, eo), "{name}: {ee}\n{ne}");
+        assert!(code == 0 || ee.contains("E_PROMPT_EXITED") && (ne.contains("from here") || ne.contains("isn't running here")), "{name}: {ee}\n{ne}");
+    }
+}
+
+/// The rest of a captured `var`'s block runs in a handler that holds it, so
+/// each further captured `var` is one function deeper; the variable's handle
+/// is passed down through all of them.
+#[test]
+fn many_captured_vars_run_natively() {
+    let t = Temp::new("captured_vars");
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
+    let vars: String = names.iter().enumerate().map(|(i, x)| format!("  var {x} = {i}\n")).collect();
+    let src = format!("fn main() ! Console {{\n{vars}  let s = fn() {{ a += 1; {} }}\n  println(\"{{s()}} {{s()}} {{a}}\")\n}}\n", names.join(" + "));
+    gate(&t, "twelve", &src, "67 68 2\n");
+    // Nested handlers, each with a clause that updates a variable of its own.
+    let n = 14;
+    let each = |f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
+    let src = format!(
+        "{}fn main() ! Console {{\n{}  let r = {}{}{}\n  println(\"{{r}} {{v0}} {{v{}}}\")\n}}\n",
+        each(&|i| format!("effect E{i} {{ op{i}(x: Int) -> Int }}\n")),
+        each(&|i| format!("  var v{i} = 0\n")),
+        "handle { ".repeat(n),
+        (0..n).map(|i| format!("op{i}({i})")).collect::<Vec<_>>().join(" + "),
+        each(&|i| format!(" }} {{ op{i}(x) => {{ v{i} += x; resume(x + v{i}) }} }}")),
+        n - 1,
+    );
+    gate(&t, "nested", &src, "182 0 13\n");
+}
+
+/// The type of an argument of a generic operation is known only from the
+/// performs; it reaches a function twenty calls away from the clause.
+#[test]
+fn a_clause_passes_a_generic_argument_through_many_functions() {
+    let t = Temp::new("generic_chain");
+    let calls: String = (1..20).map(|i| format!("fn h{i}(x: a) -> Int {{ let g = fn() {{ h{}(x) }}; g() }}\n", i - 1)).collect();
+    let src = format!(
+        "effect A {{ ask(x: a) -> Int }}\nfn h0(x: a) -> Int {{ let ys = [x, x]; len(ys) }}\n{calls}fn main() ! Console {{\n  println(show(handle {{ ask(7) }} {{ ask(x) => resume(h19(x)) }}))\n}}\n"
+    );
+    gate(&t, "chain", &src, "2\n");
+}
+
+/// A clause may keep the value of an operation that has one known type in a
+/// data structure, a closure, a first-class continuation or a `var`, also when
+/// another parameter, or the operation that hands the value on, has two types.
+#[test]
+fn a_clause_keeps_a_value_beside_an_operation_performed_at_two_types() {
+    let t = Temp::new("two_types_beside");
+    let two = |name: &str, op: &str, others: [&str; 2], clause: &str| {
+        let [p, q] = others;
+        let src = format!("effect G {{ ctl pick{op} }}\nfn main() ! Console {{\n  println(handle {{ \"{{pick({p}, 10)}} {{pick({q}, 20)}}\" }} {{ pick(_, y) => {{ {clause} }} }})\n}}\n");
+        gate(&t, name, &src, "10 20\n");
+    };
+    let (op, others) = ("(x: a, y: b) -> b", ["1", "\"hi\""]);
+    two("resume_value", op, others, "let k = resume; k(y)");
+    two("resume_closure", op, others, "let f = fn(z) { resume(z) }; f(y)");
+    let (op, others) = ("(x: (a, b), y: a) -> a", ["(1, \"hi\")", "(2, true)"]);
+    let var = |x: &str| format!("var cur = {x}; if true {{ cur = {x} }}; resume(cur)");
+    let captured = |x: &str| format!("let f = fn() {{ let _ = {x}; 1 }}; let _ = f(); resume({x})");
+    two("pair_var", op, others, &var("y"));
+    two("pair_captured", op, others, &captured("y"));
+    // `get` is performed at two types and passes only the `Int` on to `ask`.
+    let one = |name: &str, answer: &str, use_: &str, call: &str, clause: &str| {
+        let src = format!(
+            "effect A {{ ctl get(flag: Bool, x: a) -> a }}\neffect B {{ ctl ask(x: a) -> {answer} }}\nfn main() ! Console {{\n  println(handle {{ handle {{\n    let v = ask(10)\n    \"{{{use_}}} {{get(true, 20)}} {{get(false, \"hi\")}}\"\n  }} {{ get(flag, x) => if flag {{ resume({call}) }} else {{ resume(x) }} }} }} {{ ask(x) => {{ {clause} }} }})\n}}\n"
+        );
+        gate(&t, name, &src, "10 20 hi\n");
+    };
+    one("array", "Array[a]", "v[0]", "ask(x)[0]", "resume([x, x])");
+    one("tuple", "(a, Int)", "v.0", "ask(x).0", "resume((x, 1))");
+    one("function", "() -> a", "v()", "ask(x)()", "resume(fn() { x })");
+    one("var", "a", "v", "ask(x)", &var("x"));
+    one("captured", "a", "v", "ask(x)", &captured("x"));
+}
+
+/// The rest of a block after a `with` may have the type of an operation's own
+/// type variable, where a `var` crosses the `with`.
+#[test]
+fn a_block_with_a_crossed_var_yields_a_generic_operations_argument() {
+    let t = Temp::new("generic_block");
+    let src = "effect B { ctl ask(x: a) -> a }\nfn run(f: () -> t ! e) -> t ! e { f() }\nfn main() ! Console {\n  println(handle { \"{ask(10)}\" } { ask(x) => {\n    let d = {\n      var c = 1\n      with run()\n      c += 1\n      x\n    }\n    resume(d) } })\n}\n";
+    gate(&t, "with", src, "10\n");
+    // Native code has no form for a tuple or a data type that holds a value of
+    // unknown type, which is what this block's result is kept in.
+    for (name, leave) in [("tuple", ""), ("data", "if c > 9 { break }\n        ")] {
+        let src = format!("effect B {{ ctl ask(x: a) -> a }}\nfn main() ! Console {{\n  println(handle {{ \"{{ask(10)}} {{ask(\"hi\")}}\" }} {{ ask(x) => {{\n    var d = x\n    for _ in [0] {{\n      d = {{\n        var c = 1\n        let g = fn() {{ c += 1 }}\n        g()\n        {leave}x\n      }}\n    }}\n    resume(d) }} }})\n}}\n");
+        let f = t.file(&format!("{name}.ker"), &src);
+        let o = ker(&["run", "--eval"], &f);
+        assert_eq!(text(&o.stdout), "10 hi\n", "{}", text(&o.stderr));
+        let o = ker(&["run", "--native-only"], &f);
+        assert!(text(&o.stderr).contains("E_NATIVE_UNSUPPORTED") && text(&o.stderr).contains("cannot hold a value whose type is not known here"), "{}", text(&o.stderr));
+    }
+}
+
+/// Where native code gives an operation the one type it knows of its performs,
+/// a value of another type stops the program, also one that is stored the same
+/// way.
+#[test]
+fn a_value_of_another_type_than_a_slot_is_a_conversion_trap() {
+    let t = Temp::new("slot_conversion");
+    let src = |v: &str, decls: &str, others: &str| {
+        format!("{decls}effect A {{ ctl get(x: a) -> a }}\neffect B {{ ctl ask(x: a) -> a }}\nfn main() ! Console {{\n  println(handle {{ handle {{ \"{{ask({v})}} {{get({v})}} {{{others}}}\" }} {{ get(x) => resume(ask(x)) }} }} {{ ask(x) => {{ let k = resume; k(x) }} }})\n}}\n")
+    };
+    for (name, v, decls, other) in [("bool", "true", "", "7"), ("f32", "small()", "fn small() -> F32 { 1.5 }\n", "0.1")] {
+        let f = t.file(&format!("{name}.ker"), &src(v, decls, &format!("get({other})")));
+        let o = ker(&["run", "--native-only"], &f);
+        assert_eq!(o.status.code(), Some(3), "{}", text(&o.stderr));
+        assert!(text(&o.stderr).contains("conversion: expected a value of type"), "{}", text(&o.stderr));
+    }
+    // (`get` is performed at a second type, but passes on only a `Bool`.)
+    let clause = "effect A { ctl get(on: Bool, x: a) -> a }\neffect B { ctl ask(x: a) -> a }\nfn main() ! Console {\n  println(handle { handle { \"{ask(true)} {get(true, false)} {get(false, 7)}\" } { get(on, x) => if on { resume(ask(x)) } else { resume(x) } } } { ask(x) => { let k = resume; k(x) } })\n}\n";
+    gate(&t, "passes", clause, "true false 7\n");
+}
+
+/// The state of a handler clause as a local function reads it, when the clause
+/// also has a captured `var` or a `with` that comes after the function.
+#[test]
+fn a_local_function_reads_the_state_a_clause_assigned() {
+    let t = Temp::new("local_fn_state");
+    let gate = |name: &str, op: &str, state: &str, clause: &str, want: &str| {
+        let src = format!(
+            "effect E {{ {op}() -> Int }}\nfn run(f: () -> Int ! e) -> Int ! e {{ f() }}\nfn main() ! Console {{\n  let r = handle {{ op() }} state s = {state} {{\n    op() => {{\n      {}\n    }}\n  }}\n  println(\"{{r}}\")\n}}\n",
+            clause.replace("; ", "\n      ")
+        );
+        gate(&t, name, &src, want);
+    };
+    let var = "var y = 1; let g = fn() { y += 1; y }; s += g()";
+    gate("plain", "op", "10", "fn now() -> Int { s }; s += 2; resume(now())", "12\n");
+    gate("var", "op", "10", &format!("fn now() -> Int {{ s }}; {var}; resume(now())"), "12\n");
+    gate("with", "ctl op", "10", "fn now() -> Int { s }; with run(); s += 2; resume(now())", "12\n");
+    gate("generic", "op", "10", &format!("fn now(x: a) -> (a, Int) {{ (x, s) }}; let old = now(true).1; {var}; resume(old * 100 + now(\"hi\").1 + now(false).1)"), "1024\n");
+    gate("generic_later", "op", "10", "var y = 1; let g = fn() { y += 1; y }; fn now(x: a) -> (a, Int) { (x, s) }; s += g(); let f = fn() { now(3).1 }; resume(f())", "12\n");
+    // A function value keeps the state as it is where the value is made.
+    gate("value", "op", "10", &format!("fn now() -> Int {{ s }}; var y = 1; let g = fn() {{ y += 1; y }}; let f = now; s += g(); resume(f() * 100 + now())"), "1012\n");
+    gate("unit", "op", "()", "fn now() -> Int { let _ = s; 42 }; var y = 1; let g = fn() { y += 1; y }; s = (); resume(now() + g())", "44\n");
+    gate("unit_with", "ctl op", "()", "fn now() -> Int { let _ = s; 42 }; with run(); s = (); resume(now())", "42\n");
+}
+
+#[test]
+fn a_program_type_named_box_runs_beside_tuples_in_arrays() {
+    let t = Temp::new("box_name");
+    let src = "struct Box { v: Int }\nfn main() ! Console {\n  let b = Box { v: 1 }\n  let xs = [(1, 2)]\n  println(\"{b.v} {len(xs)} {b}\")\n}\n";
+    gate(&t, "box", src, "1 1 Box { v: 1 }\n");
+}
+
+#[test]
+fn a_measure_may_read_a_parameter_written_as_a_pattern() {
+    let t = Temp::new("pattern_measure");
+    let src = "fn go((a, b): (Int, Int)) -> Int decreases b { if b <= 0 { a } else { go((a + 1, b - 1)) } }\nfn main() ! Console { println(\"{go((1, 5))}\") }\n";
+    gate(&t, "tuple", src, "6\n");
+    // A local function's measure reads its captures as well; the check still
+    // stops one that does not get smaller.
+    let src = "fn main() ! Console {\n  let top = 9\n  fn up((a, _): (Int, Int), (n, m): (Int, Int)) -> Int decreases top - n + m { if n >= top { a } else { up((a + n, 0), (n + 1, m)) } }\n  println(\"{up((0, 0), (5, 1))}\")\n}\n";
+    gate(&t, "local", src, "26\n");
+    let f = t.file("stuck.ker", "fn go((a, b): (Int, Int)) -> Int decreases b { if b <= 0 { a } else { go((a - 1, b)) } }\nfn main() ! Console { println(\"{go((1, 5))}\") }\n");
+    for back_end in ["--eval", "--native-only"] {
+        let o = ker(&["run", back_end], &f);
+        assert!(!o.status.success() && text(&o.stderr).contains("termination measure of `go` did not decrease"), "{back_end}: {}", text(&o.stderr));
+    }
 }

@@ -1,9 +1,9 @@
 //! v0.8 Wave 8-2A: the language side of `std::tensor` / `std::ad`.
 //!
 //! - Index sets and shapes as types: [`dtype_of_ty`], [`shape_axes`],
-//!   [`static_size`] (the sealed `Ix` instances: `Fin[n]`, fieldless enums
-//!   with `derive(Ix)`, flat tuples, and runtime sets opened by
-//!   `tensor::sized`).
+//!   [`axis_static_size`], [`is_index_set`] (the sealed `Ix` instances:
+//!   `Fin[n]`, fieldless enums with `derive(Ix)`, flat tuples, and runtime
+//!   sets opened by `tensor::sized`).
 //! - The compile-time AD pass ([`ad_pass`]): every `ad::grad` /
 //!   `ad::value_and_grad` / `ad::jvp` / `ad::vjp` site in Core IR is traced
 //!   on the reference evaluator into a [`DiffGraph`](super::DiffGraph),
@@ -13,10 +13,160 @@
 //! - [`trace_kernels`]: the `@kernel` functions as graphs, for
 //!   `ker build --emit-stablehlo`.
 
+use std::collections::HashMap;
+
+use crate::ids::{EffectId, TypeId};
 use crate::resolve::Resolved;
-use crate::types::{Ty, TyCon};
+use crate::types::{Kind, Scheme, Ty, TyCon};
 
 use super::DType;
+
+/// The tensor parameters of every data type and effect: those a field or
+/// operation uses in a tensor's dtype or shape, directly or as the
+/// argument of another tensor parameter. The running program keeps such an
+/// argument exactly (its dtype and the size of each axis); any other
+/// argument is carried as its value type ([`TyCon::carried_as`]). Lowering
+/// and the type checker's comparison of effect labels both read this table.
+#[derive(Clone, Debug, Default)]
+pub struct TensorParams {
+    types: HashMap<TypeId, Vec<bool>>,
+    effects: HashMap<EffectId, Vec<bool>>,
+}
+
+impl TensorParams {
+    /// The table for `r`, from the field types of its constructors and the
+    /// types of its operations.
+    pub fn find(r: &Resolved, ctor_schemes: &[Scheme], op_schemes: &[Scheme]) -> TensorParams {
+        let mut tp = TensorParams::default();
+        loop {
+            let mut changed = false;
+            for ti in &r.types {
+                let found = tp.uses(ti.ctors.iter().map(|c| &ctor_schemes[c.index()].ty), ti.params.len());
+                if found.contains(&true) && tp.types.get(&ti.id) != Some(&found) {
+                    tp.types.insert(ti.id, found);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for e in &r.effects {
+            let found = tp.uses(e.ops.iter().map(|o| &op_schemes[o.index()].ty), e.params.len());
+            if found.contains(&true) {
+                tp.effects.insert(e.id, found);
+            }
+        }
+        tp
+    }
+
+    /// Whether parameter `idx` of data type `tid` is a tensor parameter.
+    pub fn of_type(&self, tid: TypeId, idx: usize) -> bool {
+        self.types.get(&tid).and_then(|f| f.get(idx)) == Some(&true)
+    }
+
+    /// Whether parameter `idx` of effect `e` is a tensor parameter.
+    pub fn of_effect(&self, e: EffectId, idx: usize) -> bool {
+        self.effects.get(&e).and_then(|f| f.get(idx)) == Some(&true)
+    }
+
+    /// What an effect label keeps of argument `idx` of effect `e` at run
+    /// time ([`LabelArg`]).
+    pub fn effect_arg(&self, r: &Resolved, e: EffectId, idx: usize) -> LabelArg {
+        match r.effect(e).param_kinds.get(idx) {
+            Some(Kind::EffectRow) => LabelArg::Nothing,
+            Some(Kind::RecordRow) => LabelArg::RecordRow,
+            _ if self.of_effect(e, idx) => LabelArg::Exact,
+            _ => LabelArg::Value,
+        }
+    }
+
+    /// What an effect label keeps of argument `idx` of data type `tid` at
+    /// run time ([`LabelArg`]).
+    pub fn type_arg(&self, r: &Resolved, tid: TypeId, idx: usize) -> LabelArg {
+        match r.types[tid.index()].param_kinds.get(idx) {
+            Some(Kind::EffectRow) => LabelArg::Nothing,
+            _ if is_device_tensor_session(r, tid, idx) => LabelArg::Nothing,
+            Some(Kind::RecordRow) => LabelArg::RecordRow,
+            _ if self.of_type(tid, idx) => LabelArg::Exact,
+            _ => LabelArg::Value,
+        }
+    }
+
+    /// Which parameters of data type `tid` are tensor parameters (empty
+    /// when none is).
+    pub fn type_flags(&self, tid: TypeId) -> Vec<bool> {
+        self.types.get(&tid).cloned().unwrap_or_default()
+    }
+
+    /// Which parameters of effect `e` are tensor parameters (empty when
+    /// none is).
+    pub fn effect_flags(&self, e: EffectId) -> Vec<bool> {
+        self.effects.get(&e).cloned().unwrap_or_default()
+    }
+
+    /// Which of `n` parameters the types `tys` use in a tensor parameter's
+    /// position.
+    fn uses<'a>(&self, tys: impl Iterator<Item = &'a Ty>, n: usize) -> Vec<bool> {
+        let mut found = vec![false; n];
+        tys.for_each(|t| self.mark(t, false, &mut found));
+        found
+    }
+
+    /// Mark each `Gen(i)` in `t` that is in a tensor parameter's position
+    /// (`rich`: a tensor's dtype or shape, a component of a tuple shape, or
+    /// the argument of a tensor parameter).
+    fn mark(&self, t: &Ty, rich: bool, found: &mut [bool]) {
+        match t {
+            Ty::Gen(i) if rich => {
+                if let Some(f) = found.get_mut(*i as usize) {
+                    *f = true;
+                }
+            }
+            Ty::Tuple(items) => items.iter().for_each(|x| self.mark(x, rich, found)),
+            Ty::Con(TyCon::Tensor, args) => args.iter().for_each(|x| self.mark(x, true, found)),
+            Ty::Con(TyCon::Adt(tid), args) => args.iter().enumerate().for_each(|(j, x)| self.mark(x, self.of_type(*tid, j), found)),
+            Ty::Con(_, args) => args.iter().for_each(|x| self.mark(x, false, found)),
+            Ty::Fn(ps, ret, _) => ps.iter().chain([&**ret]).for_each(|x| self.mark(x, false, found)),
+            Ty::RowExt(_, args, rest) => args.iter().chain([&**rest]).for_each(|x| self.mark(x, false, found)),
+            Ty::Record(row) => self.mark(row, false, found),
+            _ => {}
+        }
+    }
+}
+
+/// What the running program keeps of an argument of an effect or of a data
+/// type inside an effect label: the one rule that lowering follows to give
+/// a label its run-time arguments, and that type checking follows to decide
+/// when two labels are one at run time (a function value can't list such
+/// labels in the other order than the function it holds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelArg {
+    /// Nothing: an argument of kind effect row (an effect's own, as in
+    /// `Run[e]`, or a data type's) and a `DeviceTensor`'s session. Every
+    /// site gives it as `()`, so labels that differ only there are one.
+    Nothing,
+    /// A record over a row parameter, kept as its closed record type.
+    RecordRow,
+    /// A tensor parameter: its dtype and index sets, exactly.
+    Exact,
+    /// A value of the argument's type ([`TyCon::carried_as`]).
+    Value,
+}
+
+/// Whether a handle of effect `e` is the standard library's device session
+/// (`Device[d]`), which the running program carries as the session's
+/// number, an `Int`.
+pub fn is_device_session(r: &Resolved, e: EffectId) -> bool {
+    r.effect(e).name == "Device" && r.modules[r.effect(e).module].is_std()
+}
+
+/// Whether argument `idx` of data type `tid` is the session of a standard
+/// library `DeviceTensor[t, s, d]`, which the running program does not
+/// keep.
+pub fn is_device_tensor_session(r: &Resolved, tid: TypeId, idx: usize) -> bool {
+    idx == 2 && r.types[tid.index()].name == "DeviceTensor" && r.modules[r.types[tid.index()].module].is_std()
+}
 
 /// The dtype of a tensor element type (`Float` is `F64`, `Int` is `I64`).
 pub fn dtype_of_ty(t: &Ty) -> Option<DType> {
@@ -99,14 +249,18 @@ pub fn is_ix_enum(r: &Resolved, tid: crate::ids::TypeId) -> bool {
     ti.derives.iter().any(|d| d == "Ix") && !ti.ctors.is_empty() && ti.ctors.iter().all(|c| r.ctor(*c).fields.is_empty())
 }
 
-/// The number of elements of a static index set (`Fin[n]`, a `derive(Ix)`
-/// enum, or a tuple of static sets); `None` for a runtime set or a type
-/// that is not an index set.
-pub fn static_size(r: &Resolved, t: &Ty) -> Option<u64> {
+/// `tensor::layernorm` over an input whose last axis `axis` has `m` points,
+/// with gamma and beta of shape `gamma` with `n`.
+pub fn layernorm_size_mismatch(axis: &str, m: u64, gamma: &str, n: u64) -> String {
+    format!("`tensor::layernorm` over last axis `{axis}` (size {m}) does not match gamma/beta shape `{gamma}` (size {n}).")
+}
+
+/// The number of elements of a single static axis (`Fin[n]` or a `derive(Ix)`
+/// enum); `None` for tuples, runtime sets, or non-index types.
+pub fn axis_static_size(r: &Resolved, t: &Ty) -> Option<u64> {
     match t {
         Ty::Con(TyCon::Fin(n), _) => Some(*n),
         Ty::Con(TyCon::Adt(tid), _) if is_ix_enum(r, *tid) => Some(r.ty(*tid).ctors.len() as u64),
-        Ty::Tuple(items) => items.iter().try_fold(1u64, |acc, x| acc.checked_mul(static_size(r, x)?)),
         _ => None,
     }
 }
@@ -126,6 +280,56 @@ pub fn is_axis_set(r: &Resolved, t: &Ty) -> bool {
         Ty::Con(TyCon::Fin(_) | TyCon::DynFin, _) => true,
         Ty::Con(TyCon::Adt(tid), _) => is_ix_enum(r, *tid),
         _ => false,
+    }
+}
+
+/// If `t` is a rank-1 tensor shape (either a single axis set or a 1-tuple
+/// `(ax,)` of one), return its single axis.
+pub fn single_axis_of<'a>(r: &Resolved, t: &'a Ty) -> Option<&'a Ty> {
+    match t {
+        Ty::Tuple(items) => match items.as_slice() {
+            [ax] if is_axis_set(r, ax) => Some(ax),
+            _ => None,
+        },
+        other if is_axis_set(r, other) => Some(other),
+        _ => None,
+    }
+}
+
+/// Validate a single axis inside a tensor shape (including a tuple component).
+/// Polymorphic / unresolved variables are checked at their instantiations.
+pub fn invalid_axis_reason(r: &Resolved, t: &Ty) -> Option<(&'static str, String, Option<String>)> {
+    match t {
+        Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::Error => None,
+        x if is_axis_set(r, x) => None,
+        Ty::Tuple(_) | Ty::Con(TyCon::Unit, _) => Some((
+            "E_NESTED_INDEX_SET",
+            "A tensor shape is an index set or a flat tuple of them, such as `(Fin[2], Fin[3], Fin[4])`; a tuple or `()` inside the shape is not an axis.".to_string(),
+            Some("Flatten the shape: `((Fin[2], Fin[3]), Fin[4])` is `(Fin[2], Fin[3], Fin[4])`, and rank-0 `()` cannot be an axis of a tuple shape.".to_string()),
+        )),
+        _ => Some((
+            "E_NESTED_INDEX_SET",
+            "A tensor axis must be an index set (`Fin[n]`, a runtime set opened by `tensor::sized`, or a `derive(Ix)` enum).".to_string(),
+            Some("Use `Fin[n]`, a fieldless `derive(Ix)` enum, or a runtime index set from `with x <- tensor::sized(...)`.".to_string()),
+        )),
+    }
+}
+
+/// Validate a whole tensor shape `s` in `Tensor[t, s]` / `DeviceTensor[t, s, d]`:
+/// `()` (rank 0), any single-axis index set (rank 1), or a flat tuple of
+/// single-axis index sets (rank >= 2).
+pub fn invalid_tensor_shape(r: &Resolved, shape: &Ty) -> Option<(&'static str, String, Option<String>)> {
+    match shape {
+        Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::Error | Ty::Con(TyCon::Unit, _) => None,
+        Ty::Tuple(items) => {
+            for item in items {
+                if let Some(err) = invalid_axis_reason(r, item) {
+                    return Some(err);
+                }
+            }
+            None
+        }
+        other => invalid_axis_reason(r, other),
     }
 }
 
@@ -182,7 +386,7 @@ pub fn shapes_text(shapes: &[&[Ty]], show: &mut dyn FnMut(&Ty) -> String) -> Vec
 
 /// [`static_dims`] of one axis.
 pub fn axis_dim(r: &Resolved, a: &Ty) -> i64 {
-    match (static_size(r, a), a) {
+    match (axis_static_size(r, a), a) {
         (Some(n), _) => n as i64,
         (None, Ty::Con(TyCon::DynFin, args)) => match args.first() {
             Some(Ty::Rigid(v)) => -(*v as i64) - 2,

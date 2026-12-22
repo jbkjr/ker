@@ -7,7 +7,7 @@
 //! shapes travel as `Array[Int]` operands.
 
 use super::*;
-use crate::tensor::lang::{axis_dim, dtype_of_ty, is_ix_enum, shape_axes, static_size};
+use crate::tensor::lang::{axis_dim, axis_static_size, dtype_of_ty, invalid_tensor_shape, is_ix_enum, layernorm_size_mismatch, shape_axes};
 use crate::tensor::DType;
 
 impl<'r> Lowerer<'r> {
@@ -71,6 +71,10 @@ impl<'r> Lowerer<'r> {
 
     /// The dims of shape `s` as an `Array[Int]` atom.
     fn dims_atom(&mut self, cx: &mut FnCx, s: &Ty, extra: &[(Atom, IrType)], span: Span, b: &mut Binds) -> Atom {
+        if let Some((code, msg, _)) = invalid_tensor_shape(self.r, s) {
+            self.terr(cx, code, span, msg);
+            return self.int_array(cx, vec![], b);
+        }
         let mut out = Vec::new();
         for ax in shape_axes(s) {
             let d = axis_dim(self.r, &ax);
@@ -95,11 +99,10 @@ impl<'r> Lowerer<'r> {
         if let Ty::Con(TyCon::Adt(tid), _) = ax {
             if is_ix_enum(self.r, *tid) {
                 let ctors = self.r.ty(*tid).ctors.clone();
+                let ety = self.ir(ax);
                 let mut vals = Vec::new();
-                let mut ety = IrType::Erased;
                 for c in ctors {
                     let (ty, tag, _) = self.ctor_info(c);
-                    ety = IrType::Adt(ty, vec![]);
                     vals.push(self.bind_rhs(cx, IrRhs::Construct { ty, tag, args: vec![] }, ety.clone(), b));
                 }
                 return self.bind_rhs(cx, IrRhs::ArrayLit(vals), IrType::Array(Box::new(ety)), b);
@@ -139,7 +142,7 @@ impl<'r> Lowerer<'r> {
     /// fastest), `None` unless `0 <= n < size`.
     fn ix_from_int_tuple(&mut self, cx: &mut FnCx, axes: &[Ty], n: Atom, ret: &Ty, extra: &[(Atom, IrType)], span: Span, b: &mut Binds) -> Atom {
         let rty = self.ir(ret);
-        let Some(otid) = self.std_tid("Option") else { return Atom::Unit };
+        let Some(otid) = self.std_tid("Option") else { return self.missing(cx, "std `Option`") };
         let oidx = self.type_map[&otid];
         let sizes: Vec<Atom> = axes.iter().map(|ax| self.ix_size(cx, ax, extra, span, b)).collect();
         let mut total = Atom::Int(1);
@@ -168,7 +171,7 @@ impl<'r> Lowerer<'r> {
         let tup = self.bind_rhs(cx, IrRhs::Tuple(comps), tty, &mut ib);
         let some = self.bind_rhs(cx, IrRhs::Construct { ty: oidx, tag: 1, args: vec![tup] }, rty.clone(), &mut ib);
         let none = |cx: &mut FnCx| {
-            let var = cx.fresh();
+            let var = cx.fresh_typed(rty.clone());
             IrExpr::Let { var, ty: rty.clone(), rhs: IrRhs::Construct { ty: oidx, tag: 0, args: vec![] }, body: Box::new(IrExpr::Atom(Atom::Local(var))) }
         };
         let (none_hi, none_lo) = (none(cx), none(cx));
@@ -202,11 +205,10 @@ impl<'r> Lowerer<'r> {
         if let Ty::Con(TyCon::Adt(tid), _) = ax {
             if is_ix_enum(self.r, *tid) {
                 let ctors = self.r.ty(*tid).ctors.clone();
+                let sty = self.ir(ax);
                 let mut arms = Vec::new();
-                let mut sty = IrType::Erased;
                 for c in ctors {
                     let (ty, tag, _) = self.ctor_info(c);
-                    sty = IrType::Adt(ty, vec![]);
                     arms.push(SwitchArm { pat: SwitchPat::Ctor { ty, tag }, bindings: vec![], body: IrExpr::Atom(Atom::Int(tag as i64)) });
                 }
                 let sw = IrExpr::Switch { scrut: v, ty: sty, arms, default: None };
@@ -264,17 +266,26 @@ impl<'r> Lowerer<'r> {
     }
 
     fn static_shape(&self, t: &Ty) -> Option<Vec<u64>> {
-        shape_axes(&Self::shape_of(t)).iter().map(|a| static_size(self.r, a)).collect()
+        shape_axes(&Self::shape_of(t)).iter().map(|a| axis_static_size(self.r, a)).collect()
     }
 
-    /// Whether the result shape of a builtin instantiated at `inst` is a
-    /// type variable nothing constrained (which `conc` defaults to `()`).
-    fn free_result_shape(&self, cx: &FnCx, inst: &Ty) -> bool {
-        let Ty::Fn(_, rt, _) = self.t.subst.zonk(inst) else { return false };
-        match &*rt {
+    /// Whether nothing determined the shape of tensor type `t`: a type
+    /// variable, which `conc` defaults to `()`. Such a type claims nothing
+    /// about the tensor's dims, so what an operation needs of them is
+    /// checked when it runs.
+    fn free_shape(&self, cx: &FnCx, t: &Ty) -> bool {
+        match self.t.subst.zonk(t) {
             Ty::Con(TyCon::Tensor, a) => matches!(a.get(1), Some(Ty::Var(v)) if !cx.mono.contains_key(&(false, *v))),
             _ => false,
         }
+    }
+
+    /// Whether shape `s` cannot be a single axis. `()` can: inference has
+    /// refused a rank-0 operand, so here it is a shape nothing determined,
+    /// perhaps by way of a generic caller, and the operation checks the
+    /// rank when it runs.
+    fn known_not_rank1(&self, s: &Ty) -> bool {
+        !shape_axes(s).is_empty() && crate::tensor::lang::single_axis_of(self.r, s).is_none()
     }
 
     fn mismatch(&mut self, cx: &FnCx, span: Span, msg: String) {
@@ -310,6 +321,12 @@ impl<'r> Lowerer<'r> {
             Ty::Fn(ps, rt, _) => (ps.clone(), (**rt).clone()),
             _ => (vec![], Ty::Error),
         };
+        // Which operands, and whether the result, have no determined shape.
+        let (free_arg, free): (Vec<bool>, bool) = match self.t.subst.zonk(inst) {
+            Ty::Fn(ps, rt, _) => (ps.iter().map(|p| self.free_shape(cx, p)).collect(), self.free_shape(cx, &rt)),
+            _ => (vec![], false),
+        };
+        let free_arg = |i: usize| free_arg.get(i).copied().unwrap_or(false);
         let extra: Vec<(Atom, IrType)> = args.iter().cloned().zip(arg_tys.iter().cloned()).collect();
         let a = |i: usize| args.get(i).cloned().unwrap_or(Atom::Unit);
         let rt_dt = |s: &mut Self, cx: &FnCx| s.elem_dtype(cx, &rt, span);
@@ -394,6 +411,11 @@ impl<'r> Lowerer<'r> {
                         self.top(cx, TensorOp::FromArray(dt), vec![a(0), dims], bt.clone(), b)
                     }
                     _ => {
+                        let sh = Self::shape_of(&ps[0]);
+                        if self.known_not_rank1(&sh) {
+                            self.mismatch(cx, span, format!("`tensor::window` requires a rank-1 tensor, got shape `{}`.", self.ty_text(&sh)));
+                            return Atom::Unit;
+                        }
                         let st = self.int_array(cx, vec![a(1)], b);
                         let ln = self.int_array(cx, vec![a(2)], b);
                         self.top(cx, TensorOp::Slice, vec![a(0), st, ln], bt.clone(), b)
@@ -412,7 +434,7 @@ impl<'r> Lowerer<'r> {
                 op!(TensorOp::Cast(dt), vec![a(0)])
             }
             (_, "reshape") => {
-                if let (Some(x), Some(y)) = (self.static_shape(&ps[0]), self.static_shape(&rt)) {
+                if let (false, Some(x), Some(y)) = (free_arg(0), self.static_shape(&ps[0]), self.static_shape(&rt)) {
                     if x.iter().product::<u64>() != y.iter().product::<u64>() {
                         let msg = format!("`tensor::reshape` from shape {:?} to {:?} changes the number of elements.", x, y);
                         self.mismatch(cx, span, msg);
@@ -426,43 +448,49 @@ impl<'r> Lowerer<'r> {
                 op!(TensorOp::Permute, vec![a(0), p])
             }
             (_, "permute" | "slice") => {
-                let free = self.free_result_shape(cx, inst);
-                let input = shape_axes(&Self::shape_of(&ps[0]));
-                let output = shape_axes(&Self::shape_of(&rt));
-                let rank = input.len();
-                if !free && output.len() != rank {
-                    self.mismatch(cx, span, format!("`tensor::{name}` preserves rank, but the input rank is {rank} and the result rank is {}.", output.len()));
-                    return Atom::Unit;
+                // The size of each axis, for a shape something determined.
+                let dims = |free: bool, t: &Ty| -> Option<Vec<Option<u64>>> {
+                    (!free).then(|| shape_axes(&Self::shape_of(t)).iter().map(|ax| axis_static_size(self.r, ax)).collect())
+                };
+                let (input, output) = (dims(free_arg(0), &ps[0]), dims(free, &rt));
+                if let (Some(x), Some(y)) = (&input, &output) {
+                    if x.len() != y.len() {
+                        self.mismatch(cx, span, format!("`tensor::{name}` preserves rank, but the input rank is {} and the result rank is {}.", x.len(), y.len()));
+                        return Atom::Unit;
+                    }
                 }
                 let first = Self::const_int_array(&a(1), b);
-                let static_dims = |axes: &[Ty]| axes.iter().map(|ax| static_size(self.r, ax)).collect::<Vec<_>>();
-                let (input, output) = (static_dims(&input), static_dims(&output));
+                let all_static = [&input, &output].iter().all(|ds| ds.as_ref().is_some_and(|ds| ds.iter().all(Option::is_some)));
                 let (op, proven, bad) = if name == "permute" {
-                    let mut seen = vec![false; rank];
+                    let size = |ds: &Option<Vec<Option<u64>>>, i: usize| ds.as_ref().and_then(|ds| ds[i]);
                     let bad = first.as_ref().is_some_and(|perm| {
+                        let rank = input.as_ref().or(output.as_ref()).map_or(perm.len(), Vec::len);
+                        let mut seen = vec![false; rank];
                         perm.len() != rank || perm.iter().enumerate().any(|(i, &p)| {
                             let Ok(p) = usize::try_from(p) else { return true };
-                            p >= rank || std::mem::replace(&mut seen[p], true) ||
-                                (!free && input[p].zip(output[i]).is_some_and(|(x, y)| x != y))
+                            p >= rank || std::mem::replace(&mut seen[p], true) || size(&input, p).zip(size(&output, i)).is_some_and(|(x, y)| x != y)
                         })
                     });
-                    (TensorOp::Permute, first.is_some() && input.iter().chain(&output).all(Option::is_some), bad)
+                    (TensorOp::Permute, first.is_some() && all_static, bad)
                 } else {
                     let lengths = Self::const_int_array(&a(2), b);
                     let known = |xs: &Vec<i64>| xs.iter().copied().map(Some).collect::<Vec<_>>();
                     if let Some(msg) = crate::tensor::lang::slice_error(
-                        Some(&input), (!free).then_some(output.as_slice()),
+                        input.as_deref(), output.as_deref(),
                         first.as_ref().map(known).as_deref(), lengths.as_ref().map(known).as_deref(),
                     ) {
                         self.mismatch(cx, span, msg);
                         return Atom::Unit;
                     }
-                    (TensorOp::Slice, first.is_some() && lengths.is_some() && input.iter().chain(&output).all(Option::is_some), false)
+                    (TensorOp::Slice, first.is_some() && lengths.is_some() && all_static, false)
                 };
                 if bad {
-                    let fmt_dims = |ds: &[Option<u64>]| {
-                        let inner: Vec<String> = ds.iter().map(|d| d.map_or_else(|| "?".to_string(), |n| n.to_string())).collect();
-                        format!("[{}]", inner.join(", "))
+                    let fmt_dims = |ds: &Option<Vec<Option<u64>>>| match ds {
+                        Some(ds) => {
+                            let inner: Vec<String> = ds.iter().map(|d| d.map_or_else(|| "?".to_string(), |n| n.to_string())).collect();
+                            format!("[{}]", inner.join(", "))
+                        }
+                        None => "(not determined)".to_string(),
                     };
                     self.mismatch(cx, span, format!("`tensor::{name}` arguments are inconsistent with input shape {} and result shape {}.", fmt_dims(&input), fmt_dims(&output)));
                     return Atom::Unit;
@@ -475,7 +503,7 @@ impl<'r> Lowerer<'r> {
                 }
             }
             (_, "broadcast") => {
-                if let (Some(x), Some(y)) = (self.static_shape(&ps[0]), self.static_shape(&rt)) {
+                if let (false, Some(x), Some(y)) = (free_arg(0), self.static_shape(&ps[0]), self.static_shape(&rt)) {
                     let xs: Vec<usize> = x.iter().map(|&d| d as usize).collect();
                     let ys: Vec<usize> = y.iter().map(|&d| d as usize).collect();
                     if !crate::tensor::engine::broadcasts_to(&xs, &ys) {
@@ -487,8 +515,8 @@ impl<'r> Lowerer<'r> {
                 op!(TensorOp::BroadcastTo, vec![a(0), dims])
             }
             (_, "concatenate") => {
-                let free = self.free_result_shape(cx, inst);
-                self.concatenate(cx, &ps, &rt, free, a(0), a(1), &extra, ret, span, b)
+                let shapes = [(!free_arg(0)).then_some(&ps[0]), (!free_arg(1)).then_some(&ps[1]), (!free).then_some(&rt)];
+                self.concatenate(cx, shapes, a(0), a(1), &extra, ret, span, b)
             }
             (_, "gather") => op!(TensorOp::Gather, vec![a(0), a(1), Atom::Int(0)]),
             (_, "scatter_add") => op!(TensorOp::ScatterAddInto, vec![a(0), a(1), a(2), Atom::Int(0)]),
@@ -509,13 +537,33 @@ impl<'r> Lowerer<'r> {
             (_, "relu") => op!(TensorOp::Unary(Uo::Relu), vec![a(0)]),
             (_, "row_max_detached") => op!(TensorOp::RowMaxDetached, vec![a(0)]),
             (_, "softmax") => {
-                let rank = shape_axes(&Self::shape_of(&rt)).len().max(1);
-                op!(TensorOp::Softmax, vec![a(0), Atom::Int(rank as i64 - 1)])
+                // The last axis. `()` is rank 0 or a shape nothing
+                // determined, perhaps by way of a generic caller: count the
+                // axes when it runs.
+                let axis = match shape_axes(&Self::shape_of(&rt)).len() {
+                    0 => {
+                        let ints = IrType::Array(Box::new(IrType::Int));
+                        let dims = self.top(cx, TensorOp::Shape, vec![a(0)], ints.clone(), b);
+                        let rank = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArrayLen, args: vec![dims], arg_types: vec![ints] }, IrType::Int, b);
+                        self.int_op(cx, BuiltinOp::IntSub, rank, Atom::Int(1), b)
+                    }
+                    rank => Atom::Int(rank as i64 - 1),
+                };
+                op!(TensorOp::Softmax, vec![a(0), axis])
             }
             (_, "layernorm") => {
-                if let (Some(x), Some(g)) = (self.static_shape(&ps[0]), self.static_shape(&ps[1])) {
-                    if g.len() != 1 || x.last() != g.first() {
-                        let msg = format!("`tensor::layernorm` over shape {:?} needs gamma and beta of shape [{}], not {:?}.", x, x.last().copied().unwrap_or(0), g);
+                let x_axes = shape_axes(&Self::shape_of(&ps[0]));
+                let g_axes = shape_axes(&Self::shape_of(&ps[1]));
+                match (x_axes.last(), &g_axes[..]) {
+                    (Some(l), [g]) => {
+                        if let Some((m, n)) = axis_static_size(self.r, l).zip(axis_static_size(self.r, g)).filter(|(m, n)| m != n) {
+                            let msg = layernorm_size_mismatch(&self.ty_text(l), m, &self.ty_text(g), n);
+                            self.mismatch(cx, span, msg);
+                        }
+                    }
+                    _ => {
+                        let shown = crate::tensor::lang::shapes_text(&[&x_axes, &g_axes], &mut |t| self.ty_text(t));
+                        let msg = format!("`tensor::layernorm` over shape {} needs rank-1 gamma and beta matching its last axis, not {}.", shown[0], shown[1]);
                         self.mismatch(cx, span, msg);
                     }
                 }
@@ -523,12 +571,18 @@ impl<'r> Lowerer<'r> {
             }
             (_, "matmul") => op!(TensorOp::MatMul, vec![a(0), a(1)]),
             (_, "bmm") => op!(TensorOp::Bmm, vec![a(0), a(1)]),
-            (_, "dot") => op!(TensorOp::Dot, vec![a(0), a(1)]),
+            (_, "dot") => {
+                let sh = Self::shape_of(&ps[0]);
+                if self.known_not_rank1(&sh) {
+                    self.mismatch(cx, span, format!("`tensor::dot` requires rank-1 tensors, got shape `{}`.", self.ty_text(&sh)));
+                    return Atom::Unit;
+                }
+                op!(TensorOp::Dot, vec![a(0), a(1)])
+            }
             (_, "conv2d") => {
-                let free = self.free_result_shape(cx, inst);
                 let statics = (self.static_shape(&ps[0]), self.static_shape(&ps[1]), self.static_shape(&rt));
                 if let (Some(x), Some(w), Some(y)) = &statics {
-                    let ok = x.len() == 4 && w.len() == 4 && y.len() == 4 && x[2] >= w[2] && x[3] >= w[3] && y[2] == x[2] - w[2] + 1 && y[3] == x[3] - w[3] + 1;
+                    let ok = x.len() == 4 && w.len() == 4 && y.len() == 4 && w[2] > 0 && w[3] > 0 && x[2] >= w[2] && x[3] >= w[3] && y[2] == x[2] - w[2] + 1 && y[3] == x[3] - w[3] + 1;
                     if !ok {
                         let msg = format!("`tensor::conv2d` of input {:?} and kernel {:?} (stride 1, no padding) does not give {:?}.", x, w, y);
                         self.mismatch(cx, span, msg);
@@ -631,13 +685,20 @@ impl<'r> Lowerer<'r> {
     /// arithmetic), so the shapes are checked here: statically when every
     /// size is known, and otherwise at run time, trapping `E_TENSOR_SHAPE`
     /// before a tensor whose dims contradict its type can exist.
+    ///
+    /// `shapes` are the types of `x`, `y` and the result, `None` for one whose
+    /// shape nothing determined: it claims nothing, and the runtime op checks
+    /// that the ranks and the other axes agree.
     #[allow(clippy::too_many_arguments)]
-    fn concatenate(&mut self, cx: &mut FnCx, ps: &[Ty], rt: &Ty, free: bool, x: Atom, y: Atom, extra: &[(Atom, IrType)], ret: IrType, span: Span, b: &mut Binds) -> Atom {
-        let ax = |t: &Ty| shape_axes(&Self::shape_of(t));
-        let (xa, ya, za) = (ax(ps.first().unwrap_or(&Ty::Error)), ax(ps.get(1).unwrap_or(&Ty::Error)), ax(rt));
-        let shown = |s: &Self, shapes: &[&[Ty]]| crate::tensor::lang::shapes_text(shapes, &mut |t| s.ty_text(t));
-        if xa.is_empty() || xa.len() != ya.len() || (!free && xa.len() != za.len()) {
-            let t = shown(self, &[&xa, &ya, &za]);
+    fn concatenate(&mut self, cx: &mut FnCx, shapes: [Option<&Ty>; 3], x: Atom, y: Atom, extra: &[(Atom, IrType)], ret: IrType, span: Span, b: &mut Binds) -> Atom {
+        let axes = shapes.map(|t| t.map(|t| shape_axes(&Self::shape_of(t))));
+        let known: Vec<&[Ty]> = axes.iter().flatten().map(Vec::as_slice).collect();
+        let shown = |s: &Self| {
+            let mut texts = crate::tensor::lang::shapes_text(&known, &mut |t| s.ty_text(t)).into_iter();
+            axes.each_ref().map(|a| a.as_ref().and_then(|_| texts.next()).unwrap_or_else(|| "(not determined)".to_string()))
+        };
+        if known.iter().any(|s| s.is_empty() || s.len() != known[0].len()) {
+            let t = shown(self);
             let msg = format!(
                 "`tensor::concatenate` joins two tensors of the same rank (at least 1) into one of that rank, but here the shapes are {}, {} and the result {} (annotate the result's type).",
                 t[0], t[1], t[2]
@@ -645,39 +706,31 @@ impl<'r> Lowerer<'r> {
             self.mismatch(cx, span, msg);
             return Atom::Unit;
         }
-        let dims = |s: &Self, axes: &[Ty]| -> Vec<i64> { axes.iter().map(|t| axis_dim(s.r, t)).collect() };
-        let (xd, yd) = (dims(self, &xa), dims(self, &ya));
         // v0.8-final (Fable H1): only two static sizes can be told apart
         // here. A runtime set may have any size, also when it is another
         // set or a static one, so those are checked when the program runs.
-        let differ = |p: i64, q: i64| p >= 0 && q >= 0 && p != q;
-        if free {
-            // Nothing constrains the result's shape (it is never annotated
-            // or used at a known shape), so its type claims nothing about
-            // its dims: the runtime op checks that the other axes agree.
-            if (1..xd.len()).any(|k| differ(xd[k], yd[k])) {
-                let t = shown(self, &[&xa, &ya]);
-                let msg = format!("`tensor::concatenate` of shapes {} and {} along the first axis: the other axes differ.", t[0], t[1]);
-                self.mismatch(cx, span, msg);
-                return Atom::Unit;
-            }
-            return self.top(cx, TensorOp::Concat, vec![x, y, Atom::Int(0)], ret, b);
-        }
-        let zd = dims(self, &za);
-        let mut bad = (1..xd.len()).any(|k| differ(xd[k], yd[k]) || differ(xd[k], zd[k]) || differ(yd[k], zd[k]));
-        let all_static = xd.iter().chain(&yd).chain(&zd).all(|d| *d >= 0);
-        if all_static && xd[0] + yd[0] != zd[0] {
-            bad = true;
+        let sizes: Vec<Vec<Option<u64>>> = known.iter().map(|s| s.iter().map(|t| axis_static_size(self.r, t)).collect()).collect();
+        let rank = known.first().map_or(0, |s| s.len());
+        let mut bad = (1..rank).any(|k| {
+            let mut ns = sizes.iter().filter_map(|s| s[k]);
+            ns.next().is_some_and(|n| ns.any(|m| m != n))
+        });
+        if let [x, y, z] = &sizes[..] {
+            bad |= matches!((x[0], y[0], z[0]), (Some(m), Some(n), Some(k)) if m.checked_add(n) != Some(k));
         }
         if bad {
-            let t = shown(self, &[&xa, &ya, &za]);
-            let msg = format!("`tensor::concatenate` of shapes {} and {} along the first axis does not give {}.", t[0], t[1], t[2]);
+            let t = shown(self);
+            let msg = match shapes[2] {
+                Some(_) => format!("`tensor::concatenate` of shapes {} and {} along the first axis does not give {}.", t[0], t[1], t[2]),
+                None => format!("`tensor::concatenate` of shapes {} and {} along the first axis: the other axes differ.", t[0], t[1]),
+            };
             self.mismatch(cx, span, msg);
             return Atom::Unit;
         }
-        if all_static {
+        let all_static = known.len() == 3 && sizes.iter().flatten().all(Option::is_some);
+        let Some(rt) = shapes[2].filter(|_| !all_static) else {
             return self.top(cx, TensorOp::Concat, vec![x, y, Atom::Int(0)], ret, b);
-        }
+        };
         // Some size is known only at run time: compare the joined dims with
         // the result type's.
         // (The witnesses for runtime sizes come from the operands and the
@@ -739,10 +792,6 @@ impl<'r> Lowerer<'r> {
             "jvp" => BuiltinOp::AdJvp,
             _ => BuiltinOp::AdVjp,
         };
-        let a = self.bind_rhs(cx, IrRhs::Builtin { op, args, arg_types: arg_tys }, ret, b);
-        if let Atom::Local(l) = &a {
-            self.ad_spans.insert((cx.name.clone(), l.0), span);
-        }
-        a
+        self.bind_rhs(cx, IrRhs::Builtin { op, args, arg_types: arg_tys }, ret, b)
     }
 }

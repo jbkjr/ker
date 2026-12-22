@@ -4,7 +4,9 @@
 //! Designed for bit-for-bit parity between the Rust reference evaluator (`eval.rs`,
 //! v0.2a Wave 3) and the C11 runtime (`runtime_v2.c`, v0.2b).
 
+use crate::ast::{Expr, ExprKind};
 use crate::span::Span;
+use crate::types::{Ty, TyCon};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Align {
@@ -27,6 +29,50 @@ pub enum FmtVal<'a> {
     Float(f64),
     Str(&'a str),
     Bool(bool),
+}
+
+/// Static value category for format specifier validation (the checker and
+/// runtime formatting share [`validate_spec`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FmtTypeKind {
+    Int,
+    Float,
+    Str,
+    /// Polymorphic / unknown type: valid only if accepted by Int, Float, and Str.
+    Unknown,
+}
+
+impl FmtTypeKind {
+    /// How a value of type `ty` is formatted: integers and floats as numbers,
+    /// every other type through its `Display` text. Matches the run time,
+    /// where the fixed-width integers are `Int`s and `F16`/`BF16` are floats.
+    pub fn of(ty: &Ty) -> FmtTypeKind {
+        match ty {
+            Ty::Con(TyCon::Int | TyCon::I8 | TyCon::I16 | TyCon::I32 | TyCon::U8 | TyCon::U16 | TyCon::U32 | TyCon::U64 | TyCon::Fin(_) | TyCon::DynFin, _) => FmtTypeKind::Int,
+            Ty::Con(TyCon::Float | TyCon::F32 | TyCon::F16 | TyCon::BF16, _) => FmtTypeKind::Float,
+            Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::Error => FmtTypeKind::Unknown,
+            _ => FmtTypeKind::Str,
+        }
+    }
+
+    /// Specifiers that fit this kind, for a hint.
+    pub fn examples(self) -> &'static str {
+        match self {
+            FmtTypeKind::Int => "`04d`, `x`, `,`, `>8`, or `.2f` to show it with decimals",
+            FmtTypeKind::Float => "`.2f`, `.3e`, `.1%`, `,`, `>8`",
+            FmtTypeKind::Str => "`>8`, `<8`, `^8`, or `.3` to keep the first characters",
+            FmtTypeKind::Unknown => "`>8`, `<8`, `^8`",
+        }
+    }
+}
+
+/// How a diagnostic names an interpolated expression: `n` for a variable,
+/// otherwise "this value".
+pub fn operand_label(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::Var(p) if p.qual.is_empty() => format!("`{}`", p.name),
+        _ => "this value".to_string(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,7 +207,7 @@ pub fn parse_format_spec(s: &str) -> Result<FormatSpec, String> {
         None
     };
     if i != chars.len() {
-        return Err(format!("invalid format specifier `{}`", s));
+        return Err(format!("unexpected `{}`", chars[i..].iter().collect::<String>()));
     }
     Ok(FormatSpec { fill, align, sign, alt, zero_pad, width, grouping, precision, ty })
 }
@@ -454,8 +500,63 @@ fn format_str(s: &str, spec: FormatSpec) -> Result<String, String> {
     Ok(apply_alignment("", &truncated, spec, false))
 }
 
+pub fn validate_spec(spec: FormatSpec, kind: FmtTypeKind) -> Result<(), String> {
+    match kind {
+        FmtTypeKind::Int => {
+            if let Some('f' | 'e' | 'E' | 'g' | 'G' | '%') = spec.ty {
+                return validate_spec(spec, FmtTypeKind::Float);
+            }
+            if spec.precision.is_some() {
+                return Err("precision not allowed on integer format".into());
+            }
+            let ty = spec.ty.unwrap_or('d');
+            if !matches!(ty, 'd' | 'x' | 'X' | 'b' | 'o') {
+                return Err(format!("format type `{ty}` not supported for Int"));
+            }
+            if spec.grouping == Some(',') && ty != 'd' {
+                return Err("`,` grouping is only valid for decimal formats".into());
+            }
+            Ok(())
+        }
+        FmtTypeKind::Float => {
+            if matches!(spec.ty, Some('d' | 'x' | 'X' | 'b' | 'o' | 's')) {
+                return Err(format!("format type `{}` not supported for Float", spec.ty.unwrap()));
+            }
+            Ok(())
+        }
+        FmtTypeKind::Str => {
+            if let Some(t) = spec.ty {
+                if t != 's' {
+                    return Err(format!("format type `{t}` not supported for String"));
+                }
+            }
+            if spec.sign.is_some() || spec.alt || spec.zero_pad || spec.grouping.is_some() {
+                return Err("numeric format flags not allowed on String".into());
+            }
+            Ok(())
+        }
+        FmtTypeKind::Unknown => {
+            validate_spec(spec, FmtTypeKind::Int)?;
+            validate_spec(spec, FmtTypeKind::Float)?;
+            validate_spec(spec, FmtTypeKind::Str)?;
+            Ok(())
+        }
+    }
+}
+
+pub fn validate_spec_str(spec_str: &str, kind: FmtTypeKind) -> Result<(), String> {
+    let spec = parse_format_spec(spec_str)?;
+    validate_spec(spec, kind)
+}
+
 pub fn format_value(val: FmtVal<'_>, spec_str: &str) -> Result<String, String> {
     let spec = parse_format_spec(spec_str)?;
+    let kind = match val {
+        FmtVal::Int(_) | FmtVal::UInt(_) => FmtTypeKind::Int,
+        FmtVal::Float(_) => FmtTypeKind::Float,
+        FmtVal::Str(_) | FmtVal::Bool(_) => FmtTypeKind::Str,
+    };
+    validate_spec(spec, kind)?;
     match val {
         FmtVal::Int(n) => format_int(n, spec),
         FmtVal::UInt(n) => format_uint(n, spec),
@@ -468,28 +569,20 @@ pub fn format_value(val: FmtVal<'_>, spec_str: &str) -> Result<String, String> {
 /// Split an interpolation `{expr:spec}` at a top-level single `:` (ignoring `::`,
 /// nested brackets `()[]{}` and string literals).
 pub fn split_interp_format_spec(src: &str, span: Span) -> Option<(Span, Span)> {
-    let bytes = src.as_bytes();
+    let bytes = &src.as_bytes()[..span.end];
     let mut i = span.start;
     let mut depth = 0i32;
-    let mut in_str = false;
     while i < span.end {
-        let b = bytes[i];
-        if in_str {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' => {
-                in_str = true;
-                i += 1;
-            }
+        match bytes[i] {
+            b'r' => match crate::lexer::try_skip_raw_string(bytes, i, span.start) {
+                Some(Ok(next)) => i = next,
+                Some(Err(_)) => return None,
+                None => i += 1,
+            },
+            b'"' => match crate::lexer::skip_string(bytes, i, 0) {
+                Ok(next) => i = next,
+                Err(_) => return None,
+            },
             b'(' | b'[' | b'{' => {
                 depth += 1;
                 i += 1;
@@ -510,51 +603,6 @@ pub fn split_interp_format_spec(src: &str, span: Span) -> Option<(Span, Span)> {
         }
     }
     None
-}
-
-/// Validate a Python-style format specifier:
-/// `[[fill]align][sign][#][0][width][grouping][.precision][type]`.
-pub fn is_valid_format_spec(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    let is_align = |c: char| matches!(c, '<' | '>' | '^');
-    if i + 1 < chars.len() && is_align(chars[i + 1]) {
-        i += 2;
-    } else if i < chars.len() && is_align(chars[i]) {
-        i += 1;
-    }
-    if i < chars.len() && matches!(chars[i], '+' | '-' | ' ') {
-        i += 1;
-    }
-    if i < chars.len() && chars[i] == '#' {
-        i += 1;
-    }
-    if i < chars.len() && chars[i] == '0' {
-        i += 1;
-    }
-    while i < chars.len() && chars[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i < chars.len() && matches!(chars[i], ',' | '_') {
-        i += 1;
-    }
-    if i < chars.len() && chars[i] == '.' {
-        i += 1;
-        let start = i;
-        while i < chars.len() && chars[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == start {
-            return false;
-        }
-    }
-    if i < chars.len() && matches!(chars[i], 'd' | 'f' | 'e' | 'E' | 'g' | 'G' | 'x' | 'X' | 'b' | 'o' | '%' | 's') {
-        i += 1;
-    }
-    i == chars.len()
 }
 
 #[cfg(test)]

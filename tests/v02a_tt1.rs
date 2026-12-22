@@ -157,15 +157,11 @@ fn main() -> Unit ! {{Console}} {{\n  let r = handle Ok(safe_div(7, 0)) {{\n    
     );
     assert_eq!(output(&src), "Err(\"div by zero\")\n");
     rejects(&format!("{FAIL}fn f() -> Int {{\n  handle fail(\"x\") {{\n    fail(m) => resume(1),\n  }}\n}}\n"), "E_RESUME_IN_ABORT", "`Never`");
-    // The parsed kind: explicit modifier, else `-> Never` aborts, else plain.
-    let p = ker::parser::parse_module(
-        "effect E {\n  a() -> Int\n  b() -> Never\n  ctl c() -> Int\n  multi d() -> Bool\n}\n",
-        ker::span::SourceId(0),
-        &mut 0,
-    );
-    assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics.iter().map(|d| d.message.clone()).collect::<Vec<_>>());
-    let ker::ast::ItemKind::Effect(e) = &p.module.items[0].kind else { panic!("not an effect") };
-    let kinds: Vec<&str> = e.ops.iter().map(|o| o.op_mod().kind_name()).collect();
+    // The resolved kind: explicit modifier, else `-> Never` aborts, else plain.
+    let c = ok("effect E {\n  a() -> Int\n  b() -> Never\n  ctl c() -> Int\n  multi d() -> Bool\n}\n");
+    let r = &c.resolved;
+    let e = r.effects.iter().find(|e| e.name == "E" && !r.modules[e.module].is_std()).expect("effect E");
+    let kinds: Vec<&str> = e.ops.iter().map(|o| r.op(*o).kind.kind_name()).collect();
     assert_eq!(kinds, ["plain", "never", "ctl", "multi"]);
 }
 
@@ -173,7 +169,7 @@ fn main() -> Unit ! {{Console}} {{\n  let r = handle Ok(safe_div(7, 0)) {{\n    
 fn old_op_modifiers_and_free_result_variables_migrate() {
     rejects("effect E {\n  abort boom() -> Never\n}\n", "E_PARSE", "-> Never");
     rejects("effect E {\n  tail ask() -> Int\n}\n", "E_PARSE", "tail-resumptive by default");
-    rejects("effect E {\n  ctl boom() -> Never\n}\n", "E_PARSE", "drop `ctl`");
+    rejects("effect E {\n  ctl boom() -> Never\n}\n", "E_OP_MODIFIER", "drop `ctl`");
     rejects("effect E {\n  boom() -> a\n}\n", "E_OP_RESULT_VAR", "-> Never");
     // A result variable bound by the effect or by a parameter is fine.
     ok("effect Get[a] {\n  get() -> a\n}\neffect Id {\n  id(x: a) -> a\n}\n");

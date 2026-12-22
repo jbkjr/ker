@@ -81,7 +81,7 @@ Common commands:
 | Command | Purpose |
 |---|---|
 | `ker check [--json] [--strict] [--perf] PATH` | Type-, effect-, and contract-check a file or package; `--perf` reports reuse, loop-copy, TCO, and handler-capture advisories. |
-| `ker test [--seed N] [--samples N] PATH` | Run hermetic unit tests, shrinking property tests, executable `law`s, and uncached `itest`s (12-field test cache for packages). |
+| `ker test [--seed N] [--samples N] PATH` | Run hermetic unit tests, shrinking property tests, executable `law`s, and uncached `itest`s (14-field test cache for packages). |
 | `ker run [--eval\|--native] [--record\|--replay TRACE] PATH [-- ARGS...]` | Execute `main` on the evaluator or native C11 backend, or record/replay host effects (including `Args` and `Env`) as a digest-sealed `ker-trace/v2` trace. Everything after `--` reaches the program unchanged through `Args`. |
 | `ker build [--release] [--asan] [--shared] [--emit-stablehlo] PATH` | Compile a standalone binary, a C/Python shared library (`--emit-header`, `--emit-python`), or validated StableHLO MLIR for `@kernel` functions. |
 | `ker doc [--format md\|html] [--out DIR] PATH` | Render `///` API docs as Markdown or HTML; `ker doc --test PATH` runs fenced `ker` doctests in source or Markdown files. |

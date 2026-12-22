@@ -29,13 +29,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::core_ir::{self as ir, Atom, FnId, IrExpr, IrRhs, IrType, LocalId};
+use crate::core_ir::{self as ir, each_atom, each_rhs, rhs_atoms, Atom, FnId, IrExpr, IrRhs, IrType, LocalId};
 use crate::lir::{self, RtOp, TrapCode};
 use crate::mir::{
-    AdtDecl, AdtRepr, Arg, BuiltinOp, CheckKind, Clause, Contract, Def, DefPath, EffectDecl, EffectOpDecl, Expr, FileId, GlobalDef, Handler, Instance, Label, Literal, Local, LoopId,
+    AdtDecl, AdtRepr, Arg, BuiltinOp, CheckKind, Clause, Contract, Def, DefPath, EffectDecl, EffectOpDecl, Expr, FileId, GlobalDef, Handler, Label, Literal, Local, LoopId,
     Mir, Pattern, PromptId, ResumeKind, Row, Scheme, SpanId, SrcSpan, Sym, Ty, E, M, T,
 };
 use crate::native::{NativeError, NativeOptions};
+use crate::resume::tail_closure_call;
 use crate::span::Span;
 
 const PKG: &str = "ker";
@@ -83,7 +84,7 @@ fn has_erased(t: &IrType) -> bool {
         IrType::Erased => true,
         IrType::Array(x) => has_erased(x),
         IrType::Tuple(ts) | IrType::Adt(_, ts) => ts.iter().any(has_erased),
-        IrType::Record(fs) => fs.iter().any(|(_, t)| has_erased(t)),
+        IrType::Record(fs) | IrType::OpenRecord(fs, _) => fs.iter().any(|(_, t)| has_erased(t)),
         IrType::Fn(ps, r) | IrType::Cont(ps, r) => ps.iter().any(has_erased) || has_erased(r),
         _ => false,
     }
@@ -94,6 +95,7 @@ fn has_erased(t: &IrType) -> bool {
 fn merge(a: &IrType, b: &IrType) -> IrType {
     match (a, b) {
         (IrType::Erased, x) | (x, IrType::Erased) => x.clone(),
+        (IrType::Never, x) | (x, IrType::Never) => x.clone(),
         (IrType::Array(x), IrType::Array(y)) => IrType::Array(Box::new(merge(x, y))),
         (IrType::Tuple(x), IrType::Tuple(y)) if x.len() == y.len() => IrType::Tuple(x.iter().zip(y).map(|(p, q)| merge(p, q)).collect()),
         (IrType::Adt(i, x), IrType::Adt(j, y)) if i == j && x.len() == y.len() => IrType::Adt(*i, x.iter().zip(y).map(|(p, q)| merge(p, q)).collect()),
@@ -169,8 +171,9 @@ struct Lx<'p> {
     /// ADT instances: key → (type sym, ctor syms, ir type).
     adts: HashMap<String, (Sym, Vec<Sym>)>,
     adt_order: Vec<String>,
-    /// Effect instances: key → effect sym.
-    effs: HashMap<String, (Sym, Vec<Sym>)>,
+    /// Effect instances and their effect and op syms: one per label, by
+    /// the evaluator's rule ([`ir::EffectKey::matches`]).
+    effs: Vec<(ir::EffectKey, (Sym, Vec<Sym>))>,
     /// Boxing ADTs for copy aggregates stored in erased slots.
     boxes: HashMap<String, (Sym, Sym)>,
     eff_label: Label,
@@ -183,30 +186,22 @@ struct Lx<'p> {
     helper_queue: Vec<(u32, Span, Sym, Helper, IrType)>,
     /// Cache of type classes by key.
     class_cache: HashMap<String, Class>,
-    /// Scoped handler sites whose enclosing function is recursive.
-    recursive: Vec<bool>,
     /// Functions whose body is inlined into a handler (handler pieces).
     inlined: Vec<bool>,
     /// Global index → MIR global slot.
     globals: Vec<u32>,
     /// Usage-refined effect operation slot types.
     slots: HashMap<String, Slot>,
-    /// Scoped handler sites: (effect, effect args); positional cap
-    /// provenance of each function's captures ++ params.
-    sites: Vec<(ir::EffectIdx, Vec<IrType>)>,
-    site_of: HashMap<(u32, usize), usize>,
-    site_eff: HashMap<usize, (Sym, Vec<Sym>)>,
+    /// Scoped handlers whose handle stays in the handled body's function, by
+    /// that function and its handle parameter: a number of their own (see
+    /// [`Lx::scoped_handlers`]).
+    own_sites: HashMap<(u32, u32), usize>,
     /// Effects some `handle` in the program handles (by effect index).
     handled_effects: HashSet<u32>,
     /// MIR `Check` sites that trap with a specific code and message.
     traps: BTreeMap<SpanId, (TrapCode, String)>,
     /// Symbols of definitions that never perform effects.
     pure_syms: HashSet<Sym>,
-    /// Scoped-handle provenance: (function, local) → site (`usize::MAX`
-    /// when ambiguous).
-    cap_site: HashMap<(u32, u32), usize>,
-    /// Synthesized helpers call effectful user `Show`/`Eq`/`Ord` impls.
-    helpers_eff: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,9 +239,9 @@ impl<'p> Lx<'p> {
             exports: Vec::new(),
             adts: HashMap::new(),
             adt_order: Vec::new(),
-            effs: HashMap::new(),
+            effs: Vec::new(),
             boxes: HashMap::new(),
-            eff_label: Label { effect: sym("effect", vec!["Effects".into()]), args: vec![], instance: Instance::Ambient },
+            eff_label: Label { effect: sym("effect", vec!["Effects".into()]), args: vec![] },
             spans: HashMap::new(),
             next_local: 0,
             next_loop: 0,
@@ -254,13 +249,10 @@ impl<'p> Lx<'p> {
             helpers: HashMap::new(),
             helper_queue: Vec::new(),
             class_cache: HashMap::new(),
-            recursive: vec![false; n],
             inlined: vec![false; n],
             globals: Vec::new(),
             slots: HashMap::new(),
-            sites: Vec::new(),
-            site_of: HashMap::new(),
-            site_eff: HashMap::new(),
+            own_sites: HashMap::new(),
             handled_effects: {
                 let mut set = HashSet::new();
                 for f in &p.functions {
@@ -272,8 +264,6 @@ impl<'p> Lx<'p> {
             },
             traps: BTreeMap::new(),
             pure_syms: HashSet::new(),
-            cap_site: HashMap::new(),
-            helpers_eff: false,
         }
     }
 
@@ -352,22 +342,25 @@ impl<'p> Lx<'p> {
         }
     }
 
-    /// The MIR type of a (refined) IR type. `Erased` is `Value`; tuples,
-    /// records and arrays may have `Value` components, but nominal and
-    /// function types with an erased part cannot be represented natively.
+    /// The MIR type of a (refined) IR type. `Erased` is `Value`, and an array
+    /// may hold `Value`s. Nominal and function types with an erased part cannot
+    /// be represented natively and are refused here; a tuple or a record with a
+    /// `Value` component has a MIR type, but `lower_lir` cannot build one.
     fn ty(&mut self, t: &IrType) -> Result<T, String> {
         Ok(match t {
             IrType::Int => self.t_prim("Int"),
             IrType::Float => self.t_prim("Float"),
             IrType::Bool => self.t_prim("Bool"),
             IrType::Cap(e) if self.is_dir_effect(*e) => self.t_prim("Dir"),
+            // The key of one activation of a scoped handler.
+            IrType::Cap(_) => self.t_prim("Int"),
             IrType::Tensor(..) => self.t_prim("Tensor"),
             // v1.1: a `DeviceTensor[t, s, d]` (its type arguments phantom)
             // is a reference-counted `KtDevBox` runtime object.
             IrType::Adt(..) if self.is_device_tensor(t) => self.t_prim("DevBox"),
             // v1.2 Wave 3: a foreign handle is a `KtForeign` runtime object.
             IrType::Adt(..) if self.is_foreign(t) => self.t_prim("Foreign"),
-            IrType::Unit | IrType::Cap(_) => self.t_unit(),
+            IrType::Unit | IrType::Never => self.t_unit(),
             IrType::I8 => self.t_prim("I8"),
             IrType::I16 => self.t_prim("I16"),
             IrType::I32 => self.t_prim("I32"),
@@ -380,9 +373,8 @@ impl<'p> Lx<'p> {
             IrType::String => self.intern(Ty::App(prim_sym("String"), vec![])),
             IrType::Bytes => self.intern(Ty::App(prim_sym("Bytes"), vec![])),
             IrType::Erased => self.t_value(),
-            // Aggregates may carry dynamic (`Value`) components, converted at
-            // their boundaries by `coerce`; a nominal or function type with an
-            // erased part has no single native layout.
+            // A nominal or function type with an erased part has no single
+            // native layout.
             IrType::Adt(..) | IrType::Fn(..) | IrType::Cont(..) if has_erased(t) => {
                 return Err(format!("a value of partially erased type `{}`", self.type_name(t)))
             }
@@ -425,7 +417,7 @@ impl<'p> Lx<'p> {
             }
             // A first-class continuation is a closure over its resume value
             // (v0.3): `k(v)` resumes it. A stateful handler's continuation
-            // also takes the new state, which only its own clause passes.
+            // also takes the new state (see `M::Call`).
             IrType::Cont(ps, r) => {
                 let Some(p0) = ps.first() else { return Err("a continuation without a resume value".into()) };
                 let v = vec![self.ty(p0)?];
@@ -433,7 +425,8 @@ impl<'p> Lx<'p> {
                 let row = self.row(true);
                 self.intern(Ty::Fn(v, rt, row))
             }
-            IrType::Param(_) => return Err("an unsubstituted type parameter".into()),
+            IrType::Param(_) | IrType::ParamValue(_) | IrType::OpenRecord(..) | IrType::TensorOf(..) => return Err("an unsubstituted type parameter".into()),
+            IrType::IndexSet(..) | IrType::Dtype(_) => return Err(format!("the type argument `{}` as a value type", self.type_name(t))),
         })
     }
 
@@ -451,6 +444,9 @@ impl<'p> Lx<'p> {
         if let Some((s, _)) = self.adts.get(&key) {
             return Ok(s.clone());
         }
+        if let Some(why) = &self.p.types[idx.index()].nested {
+            return Err(format!("{why}; native code cannot specialize it; run it with `--eval`"));
+        }
         let td = &self.p.types[idx.index()];
         // Constructor tags are 16-bit in the native object header.
         if td.ctors.len() > usize::from(u16::MAX) + 1 {
@@ -463,15 +459,26 @@ impl<'p> Lx<'p> {
         // Reserve before resolving fields (recursive types).
         self.adts.insert(key.clone(), (tsym.clone(), ctor_syms.clone()));
         self.adt_order.push(key.clone());
-        let mut variants = Vec::with_capacity(td.ctors.len());
-        for (c, cs) in td.ctors.iter().zip(&ctor_syms) {
-            let mut fields = Vec::with_capacity(c.fields.len());
-            for f in &c.fields {
-                let ft = f.subst(args);
-                fields.push(self.ty(&ft)?);
+        let res = (|| -> Result<Vec<crate::mir::VariantDecl>, String> {
+            let td = &self.p.types[idx.index()];
+            let mut variants = Vec::with_capacity(td.ctors.len());
+            for (c, cs) in td.ctors.iter().zip(&ctor_syms) {
+                let mut fields = Vec::with_capacity(c.fields.len());
+                for f in &c.fields {
+                    fields.push(self.ty(&f.subst(args))?);
+                }
+                variants.push(crate::mir::VariantDecl { name: cs.clone(), tag: c.tag as u16, fields });
             }
-            variants.push(crate::mir::VariantDecl { name: cs.clone(), tag: c.tag as u16, fields });
-        }
+            Ok(variants)
+        })();
+        let variants = match res {
+            Ok(v) => v,
+            Err(e) => {
+                self.adts.remove(&key);
+                self.adt_order.retain(|k| k != &key);
+                return Err(e);
+            }
+        };
         self.mir.adts.insert(tsym.clone(), AdtDecl { repr: AdtRepr::Heap, variants });
         Ok(tsym)
     }
@@ -568,9 +575,10 @@ impl<'p> Lx<'p> {
             IrType::Int => Class::I64,
             IrType::Float => Class::F64,
             IrType::Cap(e) if self.is_dir_effect(*e) => Class::Ref,
+            IrType::Cap(_) => Class::I64,
             IrType::Tensor(..) => Class::Ref,
             IrType::Adt(..) if self.is_device_tensor(t) || self.is_foreign(t) => Class::Ref,
-            IrType::Unit | IrType::Cap(_) => Class::Unit,
+            IrType::Unit | IrType::Never => Class::Unit,
             IrType::Bool => Class::Bool,
             IrType::I8 => Class::Sized(lir::ScalarKind::I8),
             IrType::I16 => Class::Sized(lir::ScalarKind::I16),
@@ -616,8 +624,7 @@ impl<'p> Lx<'p> {
 
     /// The MIR effect symbol of an effect instance and its op symbols.
     fn effect(&mut self, eff: ir::EffectIdx, args: &[IrType]) -> Result<(Sym, Vec<Sym>), String> {
-        let key = format!("{}:{:?}", eff.0, args);
-        if let Some(x) = self.effs.get(&key) {
+        if let Some((_, x)) = self.effs.iter().find(|(k, _)| k.matches(eff, args)) {
             return Ok(x.clone());
         }
         let ed = &self.p.effects[eff.index()];
@@ -625,18 +632,32 @@ impl<'p> Lx<'p> {
         let base = format!("{}#{}", ed.name, n);
         let esym = sym("effect", vec![base.clone()]);
         let ops: Vec<Sym> = ed.ops.iter().map(|o| sym("op", vec![base.clone(), o.name.clone()])).collect();
-        self.effs.insert(key, (esym.clone(), ops.clone()));
-        let mut decls = Vec::with_capacity(ed.ops.len());
-        for (oi, (o, os)) in ed.ops.iter().zip(&ops).enumerate() {
-            let (pts, rt) = self.op_types(eff, args, oi as u32);
-            let mut params = Vec::with_capacity(o.params.len());
-            for pt in &pts {
-                params.push(self.ty(pt)?);
+        self.effs.push((ir::EffectKey { effect: eff, args: args.to_vec() }, (esym.clone(), ops.clone())));
+        let res = (|| -> Result<Vec<EffectOpDecl>, String> {
+            let ed = &self.p.effects[eff.index()];
+            let mut decls = Vec::with_capacity(ed.ops.len());
+            for (oi, (o, os)) in ed.ops.iter().zip(&ops).enumerate() {
+                let (pts, rt) = self.op_types(eff, args, oi as u32);
+                let mut params = Vec::with_capacity(o.params.len());
+                for pt in &pts {
+                    params.push(self.ty(pt)?);
+                }
+                let result = self.ty(&rt)?;
+                decls.push(EffectOpDecl { name: os.clone(), params, result, multi: o.multi, abort: o.abort });
             }
-            let result = self.ty(&rt)?;
-            decls.push(EffectOpDecl { name: os.clone(), params, result, abort: o.abort });
-        }
+            Ok(decls)
+        })();
+        let decls = match res {
+            Ok(d) => d,
+            Err(e) => {
+                self.effs.retain(|(k, _)| !k.matches(eff, args));
+                return Err(e);
+            }
+        };
         self.mir.effects.insert(esym.clone(), EffectDecl { ops: decls });
+        if self.p.throw_effect == Some(eff) {
+            self.mir.throw_effects.insert(esym.clone());
+        }
         if ed.host {
             let table: Vec<Option<RtOp>> = ed
                 .ops
@@ -670,15 +691,19 @@ impl<'p> Lx<'p> {
     }
 
     /// A heap ADT boxing a copy aggregate for storage in an erased slot.
+    ///
+    /// Its names start with `#`. A type of the program is `{its name}#{n}`
+    /// and its constructors `{their name}#c`, and no name in Ker starts with
+    /// `#`, so neither can be one of these.
     fn box_adt(&mut self, t: &IrType) -> Result<(Sym, Sym, IrType), String> {
-        let key = format!("{t:?}");
         let mt = self.ty(t)?;
+        let key = format!("{t:?}");
         if let Some((a, c)) = self.boxes.get(&key) {
             return Ok((a.clone(), c.clone(), t.clone()));
         }
         let n = self.boxes.len();
-        let a = sym("type", vec![format!("Box#{n}")]);
-        let c = sym("ctor", vec![format!("Box#{n}"), "Box#c".into()]);
+        let a = sym("type", vec![format!("#box{n}")]);
+        let c = sym("ctor", vec![format!("#box{n}"), "#box#c".into()]);
         // Never classified (not in `adt_order`): always a heap cell.
         self.mir.adts.insert(a.clone(), AdtDecl { repr: AdtRepr::Heap, variants: vec![crate::mir::VariantDecl { name: c.clone(), tag: 0, fields: vec![mt] }] });
         self.boxes.insert(key, (a.clone(), c.clone()));
@@ -793,7 +818,7 @@ fn compact(mir: &mut Mir) {
         if let M::Handle(h) = &ex.op {
             label_types(&h.label, &mut tstack);
         }
-        if let M::Perform(l, _, _) | M::Mask(l, _, _) | M::Dup(l, _) = &ex.op {
+        if let M::Perform(l, ..) | M::Mask(l, _, _) | M::Reindex(l, _, _, _) = &ex.op {
             label_types(l, &mut tstack);
         }
         if let M::Ref(_, args) = &ex.op {
@@ -861,7 +886,7 @@ fn compact(mir: &mut Mir) {
         ex.ty = m(ex.ty);
         match &mut ex.op {
             M::Handle(h) => remap_label(&mut h.label, &m),
-            M::Perform(l, _, _) | M::Mask(l, _, _) | M::Dup(l, _) => remap_label(l, &m),
+            M::Perform(l, ..) | M::Mask(l, _, _) | M::Reindex(l, _, _, _) => remap_label(l, &m),
             M::Ref(_, args) => remap_args(args, &m),
             _ => {}
         }
@@ -971,12 +996,13 @@ fn each_child(op: &M, f: &mut dyn FnMut(E)) {
             f(*a);
             f(*b);
         }
-        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Dup(_, b) => f(*b),
+        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Reindex(_, _, _, b) => f(*b),
         M::Call(g, args) => {
             f(*g);
             args.iter().for_each(|a| f(*a));
         }
-        M::Prim(_, args) | M::Construct(_, args) | M::Continue(_, args) | M::Perform(_, _, args) | M::CallExtern(_, args) | M::Rt(_, args) => args.iter().for_each(|a| f(*a)),
+        M::Prim(_, args) | M::Construct(_, args) | M::Continue(_, args) | M::CallExtern(_, args) | M::Rt(_, args) => args.iter().for_each(|a| f(*a)),
+        M::Perform(_, _, key, args) => key.iter().chain(args).for_each(|a| f(*a)),
         M::Match(s, arms) => {
             f(*s);
             arms.iter().for_each(|(_, b)| f(*b));
@@ -1013,12 +1039,13 @@ fn remap_children(op: &mut M, m: &dyn Fn(E) -> E) {
             *a = m(*a);
             *b = m(*b);
         }
-        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Dup(_, b) => *b = m(*b),
+        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Reindex(_, _, _, b) => *b = m(*b),
         M::Call(g, args) => {
             *g = m(*g);
             args.iter_mut().for_each(|a| *a = m(*a));
         }
-        M::Prim(_, args) | M::Construct(_, args) | M::Continue(_, args) | M::Perform(_, _, args) | M::CallExtern(_, args) | M::Rt(_, args) => args.iter_mut().for_each(|a| *a = m(*a)),
+        M::Prim(_, args) | M::Construct(_, args) | M::Continue(_, args) | M::CallExtern(_, args) | M::Rt(_, args) => args.iter_mut().for_each(|a| *a = m(*a)),
+        M::Perform(_, _, key, args) => key.iter_mut().chain(args).for_each(|a| *a = m(*a)),
         M::Match(s, arms) => {
             *s = m(*s);
             arms.iter_mut().for_each(|(_, b)| *b = m(*b));
@@ -1091,6 +1118,20 @@ fn solve_params(decl: &IrType, actual: &IrType, out: &mut Vec<IrType>) {
         (IrType::Record(x), IrType::Record(y)) if x.len() == y.len() => {
             for (p, q) in x.iter().zip(y) {
                 solve_params(&p.1, &q.1, out);
+            }
+        }
+        (IrType::OpenRecord(decl_fs, tail), IrType::Record(actual_fs)) => {
+            let mut rest = Vec::new();
+            for (an, at) in actual_fs {
+                if let Some((_, dt)) = decl_fs.iter().find(|(dn, _)| dn == an) {
+                    solve_params(dt, at, out);
+                } else {
+                    rest.push((an.clone(), at.clone()));
+                }
+            }
+            let i = *tail as usize;
+            if i < out.len() {
+                out[i] = merge(&out[i], &IrType::Record(rest));
             }
         }
         (IrType::Fn(p1, r1), IrType::Fn(p2, r2)) | (IrType::Cont(p1, r1), IrType::Cont(p2, r2)) if p1.len() == p2.len() => {
@@ -1322,13 +1363,7 @@ impl<'a> Refine<'a> {
                 IrType::Array(Box::new(e))
             }
             IrRhs::FieldGet { base, field } => {
-                let bt = self.atom(base);
-                match (field, &bt) {
-                    (ir::Field::Index(i), IrType::Tuple(ts)) => ts.get(*i as usize).cloned().unwrap_or(IrType::Erased),
-                    (ir::Field::Label(n), IrType::Record(fs)) => fs.iter().find(|f| &f.0 == n).map(|f| f.1.clone()).unwrap_or(IrType::Erased),
-                    (ir::Field::Ctor(i), IrType::Adt(t, args)) => self.p.types[t.index()].ctors.first().and_then(|c| c.fields.get(*i as usize)).map(|f| f.subst(args)).unwrap_or(IrType::Erased),
-                    _ => IrType::Erased,
-                }
+                self.p.field_type(&self.atom(base), field).unwrap_or(IrType::Erased)
             }
             IrRhs::MakeClosure { func, captures } => {
                 let caps = captures.iter().map(|a| self.atom(a)).collect();
@@ -1397,7 +1432,7 @@ impl<'a> Refine<'a> {
                 self.expr(body);
                 self.loops.get(id).cloned().unwrap_or(IrType::Erased)
             }
-            IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => self.rhs(body, ann),
+            IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => self.rhs(body, ann),
         }
     }
 
@@ -1405,8 +1440,7 @@ impl<'a> Refine<'a> {
         let caps = |s: &Self, c: &ir::Closure| c.captures.iter().map(|a| s.atom(a)).collect::<Vec<_>>();
         let st_ty = h.state.as_ref().map(|(t, a)| merge(t, &self.atom(a)));
         let bc = caps(self, &h.body);
-        let bparams = if h.scoped { Some(vec![IrType::Cap(h.effect)]) } else { None };
-        self.evidence(h.body.func, bc, bparams, Some(h.body_ty.clone()));
+        self.evidence(h.body.func, bc, None, Some(h.body_ty.clone()));
         let body_ret = merge(&h.body_ty, &self.sigs[h.body.func.index()].ret);
         let mut result = merge(ann, &h.result_ty);
         if let Some(r) = &h.ret {
@@ -1555,21 +1589,9 @@ impl<'p> Lx<'p> {
             }
         }
         self.mark_inlined();
-        self.refine();
+        self.refine()?;
         self.effects_analysis();
-        self.recursion_analysis();
-        self.cap_flow();
-        self.helpers_eff = p.core_impls.iter().any(|c| self.reach[c.func.index()] && self.effectful[c.func.index()]);
-        for f in &p.functions {
-            let i = f.id.index();
-            if self.reach[i] && !self.inlined[i] {
-                if let Some((el, direct_ord)) = self.list_sort_prim(f.id) {
-                    if (direct_ord.is_some() || !matches!(el, IrType::Int | IrType::Float | IrType::String | IrType::Bytes)) && self.helpers_eff {
-                        self.effectful[i] = true;
-                    }
-                }
-            }
-        }
+        self.scoped_handlers();
         // Symbols for every lowered (non-inlined) function.
         let mut used_names: HashSet<String> = self.exports.iter().map(|s| s.2.path[0].clone()).collect();
         for f in &p.functions {
@@ -1580,11 +1602,7 @@ impl<'p> Lx<'p> {
             let s = if self.shared && p.exports.contains(&f.id) {
                 Sym(PKG.into(), vec!["prog".into()], DefPath { namespace: "value".into(), path: vec![export_name(&f.name)], disambiguator: 0 })
             } else {
-                let mut base = if self.list_sort_prim(f.id).is_some() {
-                    format!("f{}_$ker_native_list_sort_{}", i, f.name)
-                } else {
-                    format!("f{}_{}", i, f.name)
-                };
+                let mut base = format!("f{}_{}", i, f.name);
                 while used_names.contains(&base) {
                     base.push('_');
                 }
@@ -1593,6 +1611,9 @@ impl<'p> Lx<'p> {
             };
             if !self.effectful[i] {
                 self.pure_syms.insert(s.clone());
+            }
+            if self.list_sort_prim(f.id).is_some() {
+                self.mir.native_list_sorts.insert(s.clone());
             }
             self.fsym[i] = Some(s);
         }
@@ -1685,7 +1706,7 @@ impl<'p> Lx<'p> {
             {
                 continue;
             }
-            each_fn_ref(&p.functions[f.index()].body, &mut |g| work.push(g));
+            ir::each_rhs(&p.functions[f.index()].body, &mut |r| ir::each_fn_ref(r, &mut |g| work.push(g)));
         }
     }
 
@@ -1706,10 +1727,29 @@ impl<'p> Lx<'p> {
         }
     }
 
-    fn refine(&mut self) {
+    /// Fill in the types lowering leaves unknown (`Erased`). They are those
+    /// of a type parameter that an operation itself declares (`a` in `ctl
+    /// pick(xs: Array[a]) -> a`): a clause is lowered once, whatever types
+    /// the operation is performed at, so its parameters, and what the clause
+    /// passes them on to, take their types from the performs in the program
+    /// (or stay unknown, if those differ). Everything else has its type from
+    /// lowering.
+    ///
+    /// Each round passes a type on by one call or capture, so a program
+    /// takes as many rounds as its longest such chain. A round that changes
+    /// nothing ends it. Types are only ever filled in, so every other round
+    /// uses up some of a finite number of places; more rounds than that is a
+    /// compiler bug, reported as one.
+    fn refine(&mut self) -> Result<(), NativeError> {
         let p = self.p;
+        let places: usize = self.sigs.iter().map(|s| s.caps.len() + s.params.len() + 1).sum();
         let mut slots: HashMap<String, Slot> = HashMap::new();
-        for _round in 0..12 {
+        let mut rounds = 0;
+        loop {
+            rounds += 1;
+            if rounds > 8 * (places + slots.len()) + 64 {
+                return Err(NativeError::new("E_INTERNAL_IR", format!("native lowering: the types of the program's functions did not settle in {rounds} rounds")));
+            }
             let mut ev: Vec<Option<FnSig>> = vec![None; p.functions.len()];
             let mut changed = false;
             let mut new_ltys = vec![Vec::new(); p.functions.len()];
@@ -1783,6 +1823,7 @@ impl<'p> Lx<'p> {
             }
         }
         self.slots = slots;
+        Ok(())
     }
 
     /// Which lowered functions may perform effects (fixpoint over calls).
@@ -1798,7 +1839,7 @@ impl<'p> Lx<'p> {
             }
             let mut eff = false;
             each_rhs(&f.body, &mut |r| match r {
-                IrRhs::Perform { .. } | IrRhs::Handle(_) | IrRhs::Resume { .. } | IrRhs::CallIndirect { .. } | IrRhs::Mask { .. } | IrRhs::Dup { .. } => eff = true,
+                IrRhs::Perform { .. } | IrRhs::Handle(_) | IrRhs::Resume { .. } | IrRhs::CallIndirect { .. } | IrRhs::Mask { .. } | IrRhs::Reindex { .. } => eff = true,
                 IrRhs::CallDirect { func, .. } => calls[i].push(*func),
                 _ => {}
             });
@@ -1817,53 +1858,16 @@ impl<'p> Lx<'p> {
                 break;
             }
         }
+        // Global initializers run once at startup under root evidence with no
+        // enclosing handler. The typechecker refuses a top-level `let` that
+        // performs an effect it does not handle itself, so the conservative
+        // `CallIndirect`/`Handle` marks must not give `g.init` an evidence
+        // parameter (`verify_lir` requires `Status::NORMAL` and no parameters,
+        // which still catches a slip here).
+        for g in &p.globals {
+            e[g.init.index()] = false;
+        }
         self.effectful = e;
-    }
-
-    /// Functions on a cycle of the conservative call graph (indirect calls
-    /// may reach any closure body).
-    fn recursion_analysis(&mut self) {
-        let p = self.p;
-        let n = p.functions.len();
-        let mut closures: Vec<FnId> = Vec::new();
-        let mut succ: Vec<Vec<FnId>> = vec![Vec::new(); n];
-        let mut indirect = vec![false; n];
-        for f in &p.functions {
-            let i = f.id.index();
-            if !self.reach[i] {
-                continue;
-            }
-            each_rhs(&f.body, &mut |r| match r {
-                IrRhs::MakeClosure { func, .. } => closures.push(*func),
-                IrRhs::CallIndirect { .. } => indirect[i] = true,
-                _ => {}
-            });
-            each_fn_ref(&f.body, &mut |g| succ[i].push(g));
-        }
-        for i in 0..n {
-            if indirect[i] {
-                succ[i].extend(closures.iter().copied());
-            }
-        }
-        for s in 0..n {
-            if !self.reach[s] {
-                continue;
-            }
-            // Is `s` reachable from its own successors?
-            let mut seen = vec![false; n];
-            let mut work: Vec<usize> = succ[s].iter().map(|f| f.index()).collect();
-            while let Some(x) = work.pop() {
-                if x == s {
-                    self.recursive[s] = true;
-                    break;
-                }
-                if seen[x] {
-                    continue;
-                }
-                seen[x] = true;
-                work.extend(succ[x].iter().map(|f| f.index()));
-            }
-        }
     }
 }
 
@@ -1879,69 +1883,12 @@ fn export_name(name: &str) -> String {
 /// `Dual`, `Vec2`..`Vec4`, `Mat2x2`, `Mat4x4` (128 B) stay by-value structs.
 const MAX_POD_BYTES: u64 = 128;
 
-/// Visit every function referenced by an expression (calls, closures,
-/// handler pieces).
-fn each_fn_ref(e: &IrExpr, f: &mut dyn FnMut(FnId)) {
-    each_rhs(e, &mut |r| match r {
-        IrRhs::MakeClosure { func, .. } | IrRhs::CallDirect { func, .. } => f(*func),
-        IrRhs::Handle(h) => {
-            f(h.body.func);
-            if let Some(r) = &h.ret {
-                f(r.func);
-            }
-            for c in &h.clauses {
-                f(c.handler.func);
-            }
-            if let Some(x) = &h.finally {
-                f(x.func);
-            }
-        }
-        _ => {}
-    });
-}
-
 fn each_handler(e: &IrExpr, f: &mut dyn FnMut(&ir::Handler)) {
     each_rhs(e, &mut |r| {
         if let IrRhs::Handle(h) = r {
             f(h)
         }
     });
-}
-
-/// Visit every right-hand side in an expression (iteratively).
-fn each_rhs(e: &IrExpr, f: &mut dyn FnMut(&IrRhs)) {
-    let mut work: Vec<&IrExpr> = vec![e];
-    while let Some(mut cur) = work.pop() {
-        loop {
-            match cur {
-                IrExpr::Let { rhs, body, .. } => {
-                    let mut r = rhs;
-                    loop {
-                        f(r);
-                        match r {
-                            IrRhs::Expr(inner) | IrRhs::Loop { body: inner, .. } => {
-                                work.push(inner);
-                                break;
-                            }
-                            IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => r = body,
-                            _ => break,
-                        }
-                    }
-                    cur = body;
-                }
-                IrExpr::Switch { arms, default, .. } => {
-                    for a in arms {
-                        work.push(&a.body);
-                    }
-                    if let Some(d) = default {
-                        work.push(d);
-                    }
-                    break;
-                }
-                _ => break,
-            }
-        }
-    }
 }
 
 /// `Result[Dir-capability, IoError]`, the type of `fs::open_*_dir`.
@@ -1952,128 +1899,6 @@ fn dir_result_ty(p: &ir::Program, writable: bool) -> Option<IrType> {
     Some(IrType::Adt(res, vec![IrType::Cap(eff), IrType::Adt(ioe, vec![])]))
 }
 
-/// Visit every atom an rhs reads directly (not nested expressions).
-fn rhs_atoms(r: &IrRhs, f: &mut dyn FnMut(&Atom)) {
-    match r {
-        IrRhs::Atom(a) | IrRhs::FieldGet { base: a, .. } | IrRhs::ContractCheck { cond: a, .. } | IrRhs::Assign { value: a, .. } | IrRhs::Break { value: a, .. } => f(a),
-        IrRhs::Construct { args, .. } | IrRhs::Tuple(args) | IrRhs::ArrayLit(args) | IrRhs::CallDirect { args, .. } | IrRhs::Builtin { args, .. } | IrRhs::MakeClosure { captures: args, .. } => args.iter().for_each(f),
-        IrRhs::Record(fs) => fs.iter().for_each(|(_, a)| f(a)),
-        IrRhs::RecordUpdate { base, fields } => {
-            f(base);
-            fields.iter().for_each(|(_, a)| f(a));
-        }
-        IrRhs::CallIndirect { callee, args } => {
-            f(callee);
-            args.iter().for_each(f);
-        }
-        IrRhs::Perform { args, target, .. } => {
-            args.iter().for_each(&mut *f);
-            if let Some(t) = target {
-                f(t);
-            }
-        }
-        IrRhs::Handle(h) => {
-            if let Some((_, a)) = &h.state {
-                f(a);
-            }
-            for c in std::iter::once(&h.body).chain(h.ret.iter()).chain(h.clauses.iter().map(|c| &c.handler)).chain(h.finally.iter()) {
-                c.captures.iter().for_each(&mut *f);
-            }
-        }
-        IrRhs::Resume { k, args } => {
-            f(k);
-            args.iter().for_each(f);
-        }
-        IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => rhs_atoms(body, f),
-        IrRhs::Expr(_) | IrRhs::Loop { .. } | IrRhs::Continue { .. } => {}
-    }
-}
-
-/// How a clause body uses its continuation `k`: (most resumes on one
-/// path, whether `k` escapes, whether every path ends in a tail resume).
-/// rc2 (Fable H3): `let f = closure L[caps]; let r = f(args); r`, the
-/// closure called once, in tail position, and nowhere else: its call is
-/// lowered by inlining `L` (see `Lx::seq`), so a clause that resumes inside
-/// it (`let f = fn() { resume() }; f()`) is a tail resume, with no
-/// continuation captured and no C stack per operation.
-fn tail_closure_call<'e>(var: LocalId, body: &'e IrExpr) -> Option<&'e [Atom]> {
-    let IrExpr::Let { var: r, rhs: IrRhs::CallIndirect { callee: Atom::Local(c), args }, body: rest, .. } = body else { return None };
-    let is_var = |a: &Atom| matches!(a, Atom::Local(l) if *l == var);
-    (*c == var && !args.iter().any(is_var) && matches!(&**rest, IrExpr::Atom(Atom::Local(x)) if x == r)).then_some(args.as_slice())
-}
-
-fn k_usage(p: &ir::Program, e: &IrExpr, k: LocalId, aborts: &dyn Fn(ir::EffectIdx, u32) -> bool) -> (u32, bool, bool) {
-    let is_k = |a: &Atom| matches!(a, Atom::Local(l) if *l == k);
-    let mut count = 0u32;
-    let mut escapes = false;
-    let mut cur = e;
-    loop {
-        match cur {
-            IrExpr::Let { var, rhs, body, .. } => {
-                match rhs {
-                    // rc2 (Fable H4): an abortive operation (`-> Never`, such
-                    // as `throw`) ends the path: the rest is unreachable, and
-                    // a clause whose other paths end in a tail `resume` is
-                    // still tail-resumptive.
-                    IrRhs::Perform { effect, op, args, .. } if aborts(*effect, *op) => {
-                        return (count, escapes || args.iter().any(is_k), count == 0);
-                    }
-                    IrRhs::MakeClosure { func, captures } if tail_closure_call(*var, body).is_some_and(|a| !a.iter().any(is_k)) && captures.iter().filter(|a| is_k(a)).count() == 1 => {
-                        let f = &p.functions[func.index()];
-                        let i = captures.iter().position(is_k).unwrap_or(0);
-                        let (m, esc, t) = match f.captures.get(i) {
-                            Some((kl, _)) => k_usage(p, &f.body, *kl, aborts),
-                            None => (0, true, false),
-                        };
-                        return (count + m, escapes || esc, t && count == 0);
-                    }
-                    IrRhs::Resume { k: kk, args } if is_k(kk) => {
-                        if args.iter().any(is_k) {
-                            escapes = true;
-                        }
-                        let tail = matches!(&**body, IrExpr::Atom(Atom::Local(l)) if l == var);
-                        if tail {
-                            return (count + 1, escapes, count == 0);
-                        }
-                        count += 1;
-                    }
-                    IrRhs::Expr(inner) => {
-                        let (m, esc, _) = k_usage(p, inner, k, aborts);
-                        count += m;
-                        escapes |= esc;
-                    }
-                    IrRhs::Loop { body: inner, .. } => {
-                        let (m, esc, _) = k_usage(p, inner, k, aborts);
-                        if m > 0 {
-                            count += 2;
-                        }
-                        escapes |= esc;
-                    }
-                    _ => {
-                        let mut hit = false;
-                        rhs_atoms(rhs, &mut |a| hit |= is_k(a));
-                        escapes |= hit;
-                    }
-                }
-                cur = body;
-            }
-            IrExpr::Atom(a) => return (count, escapes || is_k(a), false),
-            IrExpr::Switch { scrut, arms, default, .. } => {
-                escapes |= is_k(scrut);
-                let mut best = 0;
-                let mut tail = true;
-                for b in arms.iter().map(|a| &a.body).chain(default.iter().map(|d| &**d)) {
-                    let (m, esc, t) = k_usage(p, b, k, aborts);
-                    best = best.max(m);
-                    escapes |= esc;
-                    tail &= t;
-                }
-                return (count + best, escapes, tail && count == 0);
-            }
-            IrExpr::Trap { .. } | IrExpr::Hole { .. } => return (count, escapes, count == 0),
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Expression lowering
@@ -2097,6 +1922,9 @@ struct SlotTake {
 /// `a[i]` back with plain steps that leave `a` and `i` alone, and never
 /// mentions `a` afterwards: only then does taking the element out of `a`
 /// save a copy (a later read of `a` would make it shared anyway).
+/// The write-back is a copy-on-write `ArraySetVal`, so a continuation that
+/// copies the frame holding the emptied array between the take and the
+/// write-back (a `multi` resume) still writes into its own array.
 fn slot_written_back(body: &IrExpr, a: LocalId, i: &Atom) -> bool {
     let is_a = |x: &Atom| matches!(x, Atom::Local(l) if *l == a);
     let mut cur = body;
@@ -2132,27 +1960,8 @@ fn slot_written_back(body: &IrExpr, a: LocalId, i: &Atom) -> bool {
 
 /// Whether local `l` occurs anywhere in `e`.
 fn ir_mentions(e: &IrExpr, l: LocalId) -> bool {
-    let is = |x: &Atom| matches!(x, Atom::Local(y) if *y == l);
     let mut hit = false;
-    each_rhs(e, &mut |r| rhs_atoms(r, &mut |x| hit |= is(x)));
-    let mut work = vec![e];
-    while let Some(cur) = work.pop() {
-        match cur {
-            IrExpr::Let { rhs, body, .. } => {
-                if let IrRhs::Expr(inner) | IrRhs::Loop { body: inner, .. } = rhs {
-                    work.push(inner);
-                }
-                work.push(body);
-            }
-            IrExpr::Switch { scrut, arms, default, .. } => {
-                hit |= is(scrut);
-                work.extend(arms.iter().map(|a| &a.body));
-                work.extend(default.as_deref());
-            }
-            IrExpr::Atom(x) => hit |= is(x),
-            IrExpr::Trap { .. } | IrExpr::Hole { .. } => {}
-        }
-    }
+    each_atom(e, &mut |x| hit |= matches!(x, Atom::Local(y) if *y == l));
     hit
 }
 
@@ -2243,7 +2052,6 @@ enum Frame {
 /// How an inlined handler piece's parameter is bound.
 enum PBind {
     Alias(Local, IrType),
-    Unit(IrType),
     Cont(ContInfo),
     Skip,
     /// Bind to a fresh copy of the given local (a `Once` clause reads its
@@ -2255,7 +2063,7 @@ enum PBind {
 impl<'p> Lx<'p> {
     fn is_dir_effect(&self, e: ir::EffectIdx) -> bool {
         let ed = &self.p.effects[e.index()];
-        ed.cap && (ed.name == "ReadDir" || ed.name == "WriteDir")
+        ed.is_std && ed.cap && (ed.name == "ReadDir" || ed.name == "WriteDir")
     }
 
     fn scope(&mut self, f: usize) -> Scope {
@@ -2275,7 +2083,7 @@ impl<'p> Lx<'p> {
     fn mk(&mut self, t: T, op: M, sp: SpanId) -> E {
         let eff = match &op {
             // A resume returns to the perform site: it has no effect of its own.
-            M::Perform(..) | M::Mask(..) | M::Dup(..) | M::Handle(..) => true,
+            M::Perform(..) | M::Mask(..) | M::Reindex(..) | M::Handle(..) => true,
             M::Call(f, _) => match &self.mir.exprs[f.index()].op {
                 M::Ref(s, _) => !self.pure_syms.contains(s),
                 _ => true,
@@ -2368,13 +2176,27 @@ impl<'p> Lx<'p> {
             return Ok(e);
         }
         let tt = self.tyx(sc, to)?;
+        if let (IrType::Cont(a, _), IrType::Cont(b, _)) = (from, to) {
+            // The closure's type does not show the state it is resumed with.
+            if a.get(1) != b.get(1) {
+                return Err(self.uns(sc, "native code cannot convert the handler state a continuation takes"));
+            }
+        }
         if self.ety(e) == tt {
             return Ok(e);
         }
         let sp = sc.sp;
         match (from, to) {
-            (IrType::Erased, _) => return self.unbox(sc, e, to),
+            (IrType::Erased, _) => return self.unbox_unknown(sc, e, to),
             (_, IrType::Erased) => return self.boxv(sc, e, from),
+            (IrType::Never, _) => {
+                let trap = self.bottom(sc, &Exit::Value(to.clone()), TrapCode::Internal, "unreachable Never value".into(), sc.src, sc.span)?;
+                if matches!(self.mir.exprs[e.index()].op, M::Lit(_) | M::Var(_) | M::GetGlobal(_)) {
+                    return Ok(trap);
+                }
+                let l = self.fresh_local();
+                return Ok(self.mk(tt, M::Let(l, e, trap), sp));
+            }
             _ => {}
         }
         match (from, to) {
@@ -2516,6 +2338,42 @@ impl<'p> Lx<'p> {
         })
     }
 
+    /// [`Self::unbox`] for a value that may be of another type than `to`. How a
+    /// value is boxed tells most types apart, but a `Bool` is boxed as an `Int`
+    /// and an `F32` as a `Float`. Such a value has to be one that `to` can
+    /// hold, so that boxing it again gives the same value; if not, it traps.
+    fn unbox_unknown(&mut self, sc: &Scope, e: E, to: &IrType) -> R<E> {
+        let (wide, eq, ne) = match self.class(to) {
+            Class::Bool => (IrType::Int, "eq_i64", "ne_i64"),
+            Class::F32 => (IrType::Float, "eq_f64", "ne_f64"),
+            _ => return self.unbox(sc, e, to),
+        };
+        let sp = sc.sp;
+        let bt = self.t_prim("Bool");
+        let mut lets = Vec::new();
+        let (boxed, vt) = self.tmp(&mut lets, e);
+        let v = self.var(boxed, vt, sp);
+        let w = self.unbox(sc, v, &wide)?;
+        let (w, wt) = self.tmp(&mut lets, w);
+        let v = self.var(boxed, vt, sp);
+        let n = self.unbox(sc, v, to)?;
+        let (n, nt) = self.tmp(&mut lets, n);
+        let nv = self.var(n, nt, sp);
+        let again = self.boxv(sc, nv, to)?;
+        let again = self.unbox(sc, again, &wide)?;
+        let wv = self.var(w, wt, sp);
+        let same = self.prim(eq, bt, vec![again, wv], sp);
+        // (A NaN is no value's equal.)
+        let (a, b) = (self.var(w, wt, sp), self.var(w, wt, sp));
+        let nan = self.prim(ne, bt, vec![a, b], sp);
+        let yes = self.lit(Literal::Bool(true), sp);
+        let fits = self.if_(same, yes, nan, sp);
+        let nv = self.var(n, nt, sp);
+        let trap = self.bottom(sc, &Exit::Value(to.clone()), TrapCode::Conversion, format!("expected a value of type `{}`", self.type_name(to)), sc.src, sc.span)?;
+        let body = self.if_(fits, nv, trap, sp);
+        Ok(self.wrap_lets(lets, body, sp))
+    }
+
     // ---- atoms ------------------------------------------------------------
 
     fn atom(&mut self, sc: &Scope, a: &Atom) -> R<(E, IrType)> {
@@ -2556,8 +2414,16 @@ impl<'p> Lx<'p> {
         self.coerce(sc, e, &t, to)
     }
 
-    fn lty(&self, sc: &Scope, l: LocalId) -> IrType {
-        self.ltys[sc.fid].get(l.index()).cloned().unwrap_or(IrType::Erased)
+    /// The refined type of Core IR local `l`: refinement types every local
+    /// of the function, so a miss is an internal error.
+    fn lty(&self, sc: &Scope, l: LocalId) -> R<IrType> {
+        self.ltys[sc.fid].get(l.index()).cloned().ok_or_else(|| self.internal(sc.src, sc.span, format!("native lowering: local {} has no refined type", l.index())))
+    }
+
+    /// The type of field `i` of a constructor whose fields are `fields`: a
+    /// pattern binds no more fields than its constructor declares.
+    fn binding_field(&self, sc: &Scope, fields: &[IrType], i: usize) -> R<IrType> {
+        fields.get(i).cloned().ok_or_else(|| self.internal(sc.src, sc.span, "native lowering: a pattern binds more fields than its constructor has"))
     }
 
     // ---- functions --------------------------------------------------------
@@ -2620,13 +2486,22 @@ impl<'p> Lx<'p> {
     fn inline(&mut self, outer: &Scope, clo: &ir::Closure, params: Vec<PBind>, exit: Exit) -> R<E> {
         let p = self.p;
         let f = &p.functions[clo.func.index()];
-        let mut caps = Vec::new();
-        for a in &clo.captures {
-            caps.push(self.atom(outer, a)?);
-        }
         let mut sc = self.scope(clo.func.index());
         let mut lets = Vec::new();
-        for ((l, _), (e, t)) in f.captures.iter().zip(caps) {
+        for ((l, _), a) in f.captures.iter().zip(&clo.captures) {
+            if let Atom::Local(ol) = a {
+                if let Some(ci) = outer.conts.get(ol) {
+                    sc.conts.insert(*l, ci.clone());
+                    continue;
+                }
+                // A handle keeps its local: `lower_lir` sees which handler
+                // an operation means by it.
+                if let Some((ml, t @ IrType::Cap(_))) = outer.vars.get(ol) {
+                    sc.bind(*l, *ml, t.clone());
+                    continue;
+                }
+            }
+            let (e, t) = self.atom(outer, a)?;
             let ml = self.fresh_local();
             lets.push((ml, e));
             sc.bind(*l, ml, t);
@@ -2634,12 +2509,6 @@ impl<'p> Lx<'p> {
         for ((l, _), pb) in f.params.iter().zip(params) {
             match pb {
                 PBind::Alias(ml, t) => sc.bind(*l, ml, t),
-                PBind::Unit(t) => {
-                    let ml = self.fresh_local();
-                    let u = self.lit(Literal::Unit, sc.sp);
-                    lets.push((ml, u));
-                    sc.bind(*l, ml, t);
-                }
                 PBind::Cont(ci) => {
                     sc.conts.insert(*l, ci);
                 }
@@ -2684,10 +2553,16 @@ impl<'p> Lx<'p> {
             lets.push((ml, e));
             sc.bind(*l, ml, t.clone());
         }
-        // The inlined body delivers the call's value to the clause's exit
-        // (its value type is the function's return type).
-        let body = self.seq(&mut sc, &f.body, &Exit::Value(f.ret.clone()))?;
-        let (bt, sp) = (f.ret.clone(), sc.sp);
+        // The inlined body delivers the call's value to the clause's exit.
+        // Deliver directly when `exit` is `Exit::Value` so a tail `M::Resume`
+        // stays in tail position instead of being wrapped by a coercion.
+        let sp = sc.sp;
+        if let Exit::Value(to) = exit {
+            let body = self.seq(&mut sc, &f.body, &Exit::Value(to.clone()))?;
+            return Ok(self.wrap_lets(lets, body, sp));
+        }
+        let bt = self.sigs[func.index()].ret.clone();
+        let body = self.seq(&mut sc, &f.body, &Exit::Value(bt.clone()))?;
         let e = self.wrap_lets(lets, body, sp);
         self.deliver(outer, e, &bt, exit)
     }
@@ -2733,7 +2608,13 @@ impl<'p> Lx<'p> {
             Exit::Body(i) => {
                 let fr = sc.loops[*i].clone();
                 let args = self.cur_vars(sc, &fr.threaded)?;
-                Ok(self.mk(fr.mir_ty, M::Continue(fr.lid, args), sc.sp))
+                let cont = self.mk(fr.mir_ty, M::Continue(fr.lid, args), sc.sp);
+                if matches!(self.mir.exprs[e.index()].op, M::Lit(_) | M::Var(_) | M::GetGlobal(_)) {
+                    Ok(cont)
+                } else {
+                    let drop_l = self.fresh_local();
+                    Ok(self.let_(drop_l, e, cont, sc.sp))
+                }
             }
         }
     }
@@ -2769,7 +2650,7 @@ impl<'p> Lx<'p> {
             let v = self.coerce(sc, ve, &vt, &t.el)?;
             let v = self.coerce(sc, v, &t.el, &IrType::Erased)?;
             let base = self.var(t.taken, t.mt, sp);
-            let put = self.rt(RtOp::ArrayPutSlotVal, t.mt, vec![base, ie, v], sp);
+            let put = self.rt(RtOp::ArraySetVal, t.mt, vec![base, ie, v], sp);
             let ce = self.coerce(sc, put, &t.at, vty)?;
             let x = self.fresh_local();
             frames.push(Frame::Let(x, ce));
@@ -2830,7 +2711,7 @@ impl<'p> Lx<'p> {
         let tail = loop {
             match cur {
                 IrExpr::Let { var, rhs, body, .. } => {
-                    let vty = self.lty(sc, *var);
+                    let vty = self.lty(sc, *var)?;
                     if self.slot_update(sc, &mut frames, &mut slots, *var, rhs, body, &vty)? {
                         cur = body;
                         continue;
@@ -2864,7 +2745,10 @@ impl<'p> Lx<'p> {
                             sc.opens.insert(*var, DirOpen { status, dir, err, path, res_ty });
                         }
                         IrRhs::Assign { var: v, value } => {
-                            let target = sc.vars.get(v).map(|x| x.1.clone()).unwrap_or_else(|| self.lty(sc, *v));
+                            let target = match sc.vars.get(v) {
+                                Some(x) => x.1.clone(),
+                                None => self.lty(sc, *v)?,
+                            };
                             let ce = self.atom_as(sc, value, &target)?;
                             let nl = self.fresh_local();
                             frames.push(Frame::Let(nl, ce));
@@ -3082,8 +2966,8 @@ impl<'p> Lx<'p> {
                 let mut lets = Vec::new();
                 let (sl, stt) = self.tmp(&mut lets, scrut_e);
                 for (fi, (l, _)) in arm.bindings.iter().enumerate() {
-                    let ft = fields.get(fi).cloned().unwrap_or(IrType::Erased);
-                    let want = self.lty(sc, *l);
+                    let ft = self.binding_field(sc, &fields, fi)?;
+                    let want = self.lty(sc, *l)?;
                     let ftt = self.tyx(sc, &ft)?;
                     let sv = self.var(sl, stt, sp);
                     let fe = self.mk(ftt, M::Field(sv, fi as u32), sp);
@@ -3120,8 +3004,8 @@ impl<'p> Lx<'p> {
                     let cs = self.ctor_sym(&inst, *tag).map_err(|m| self.uns(sc, m))?;
                     let mut pats = Vec::new();
                     for (i, (l, _)) in arm.bindings.iter().enumerate() {
-                        let ft = fields.get(i).cloned().unwrap_or(IrType::Erased);
-                        let want = self.lty(sc, *l);
+                        let ft = self.binding_field(sc, &fields, i)?;
+                        let want = self.lty(sc, *l)?;
                         let pl = self.fresh_local();
                         pats.push(Pattern::Bind(pl));
                         let ftt = self.tyx(sc, &ft)?;
@@ -3181,7 +3065,7 @@ impl<'p> Lx<'p> {
                     lets.push((il, ie));
                     (il, ioe_ty.clone())
                 };
-                let want = self.lty(sc, *l);
+                let want = self.lty(sc, *l)?;
                 let (bm, wm) = (self.tyx(sc, &bt)?, self.tyx(sc, &want)?);
                 if bm == wm {
                     sc.bind(*l, bl, bt);
@@ -3411,12 +3295,12 @@ impl<'p> Lx<'p> {
                     let IrType::Cont(kps, r) = kt else {
                         return Err(self.uns(sc, "native code resumes a value that is not a continuation"));
                     };
-                    if args.len() != 1 || kps.len() != 1 {
-                        return Err(self.uns(sc, "native code resumes a first-class continuation of a stateful handler (only its own clause can pass the new state)"));
+                    if args.len() != kps.len() {
+                        return Err(self.internal(sc.src, sc.span, "native lowering: a continuation resumed with the wrong handler state"));
                     }
-                    let v = self.atom_as(sc, &args[0], &kps[0])?;
+                    let es = args.iter().zip(&kps).map(|(a, t)| self.atom_as(sc, a, t)).collect::<R<Vec<_>>>()?;
                     let rt = self.tyx(sc, &r)?;
-                    Ok((self.mk(rt, M::Call(ke, vec![v]), sp), *r))
+                    Ok((self.mk(rt, M::Call(ke, es), sp), *r))
                 }
             },
             IrRhs::ContractCheck { kind, cond, message, source, blame, caller, proved, .. } => {
@@ -3451,14 +3335,16 @@ impl<'p> Lx<'p> {
                 let ut = self.t_unit();
                 Ok((self.mk(ut, M::Check(Contract { kind: ck, pred: ce, proved: false, caller: caller_sp, callee: callee_sp }), sp), IrType::Unit))
             }
-            IrRhs::Mask { label, body, .. } | IrRhs::Dup { label, body } => {
+            IrRhs::Mask { label, body, .. }
+            | IrRhs::Reindex { label, body, .. } => {
                 let (esym, _) = self.effect(label.effect, &label.args).map_err(|m| self.uns(sc, m))?;
-                let l = Label { effect: esym, args: vec![], instance: Instance::Ambient };
+                let l = Label { effect: esym, args: vec![] };
                 let (be, bt) = self.rhs(sc, body, vty)?;
                 let t = self.ety(be);
                 let op = match rhs {
                     IrRhs::Mask { behind, .. } => M::Mask(l, *behind, be),
-                    _ => M::Dup(l, be),
+                    IrRhs::Reindex { map, tail_base, .. } => M::Reindex(l, map.clone(), *tail_base, be),
+                    _ => unreachable!("matched Mask or Reindex above"),
                 };
                 Ok((self.mk(t, op, sp), bt))
             }
@@ -3483,50 +3369,50 @@ impl<'p> Lx<'p> {
         Ok((self.mk(rt, M::Resume(ci.k, v, st), sc.sp), ci.result))
     }
 
-    /// The effect instance of a scoped handler site (one MIR effect per
-    /// site, so a targeted perform reaches exactly that handler).
-    fn site_effect(&mut self, sc: &Scope, s: usize) -> R<(Sym, Vec<Sym>)> {
-        if let Some(x) = self.site_eff.get(&s) {
-            return Ok(x.clone());
-        }
-        let (eff, args) = self.sites[s].clone();
+    /// The MIR effect of scoped handlers of `eff[args]`: the one site `own`,
+    /// or all those with a key.
+    fn scoped_effect(&mut self, sc: &Scope, eff: ir::EffectIdx, args: &[IrType], own: Option<usize>) -> R<(Sym, Vec<Sym>)> {
+        let base = match own {
+            Some(n) => format!("{}@{n}", self.p.effects[eff.index()].name),
+            None => format!("{}@{}:{args:?}", self.p.effects[eff.index()].name, eff.0),
+        };
         let ed = &self.p.effects[eff.index()];
-        let base = format!("{}@{}", ed.name, s);
         let esym = sym("effect", vec![base.clone()]);
         let ops: Vec<Sym> = ed.ops.iter().map(|o| sym("op", vec![base.clone(), o.name.clone()])).collect();
-        let mut decls = Vec::new();
-        for (oi, os) in ops.iter().enumerate() {
-            let (pts, rt) = self.op_types(eff, &args, oi as u32);
-            let mut params = Vec::new();
-            for pt in &pts {
-                params.push(self.tyx(sc, pt)?);
+        if !self.mir.effects.contains_key(&esym) {
+            let mut decls = Vec::new();
+            for (oi, os) in ops.iter().enumerate() {
+                let (pts, rt) = self.op_types(eff, args, oi as u32);
+                let params = pts.iter().map(|pt| self.tyx(sc, pt)).collect::<R<Vec<_>>>()?;
+                let result = self.tyx(sc, &rt)?;
+                decls.push(EffectOpDecl { name: os.clone(), params, result, multi: ed.ops[oi].multi, abort: ed.ops[oi].abort });
             }
-            let result = self.tyx(sc, &rt)?;
-            decls.push(EffectOpDecl { name: os.clone(), params, result, abort: ed.ops[oi].abort });
+            self.mir.effects.insert(esym.clone(), EffectDecl { ops: decls });
         }
-        self.mir.effects.insert(esym.clone(), EffectDecl { ops: decls });
-        self.site_eff.insert(s, (esym.clone(), ops.clone()));
         Ok((esym, ops))
+    }
+
+    /// The effect a perform through handle `target` reaches, and the key that
+    /// names the activation.
+    fn scoped_target(&mut self, sc: &Scope, effect: ir::EffectIdx, effect_args: &[IrType], target: &Atom) -> R<((Sym, Vec<Sym>), Option<E>)> {
+        if let Atom::Local(l) = target {
+            if let Some(&n) = self.own_sites.get(&(sc.fid as u32, l.0)) {
+                return Ok((self.scoped_effect(sc, effect, effect_args, Some(n))?, None));
+            }
+        }
+        let key = self.atom(sc, target)?.0;
+        Ok((self.scoped_effect(sc, effect, effect_args, None)?, Some(key)))
     }
 
     fn perform(&mut self, sc: &Scope, effect: ir::EffectIdx, op: u32, args: &[Atom], effect_args: &[IrType], target: Option<&Atom>) -> R<(E, IrType)> {
         let sp = sc.sp;
-        let (esym, ops) = match target {
+        let ((esym, ops), key) = match target {
             Some(t) => {
-                let (te, tt) = self.atom(sc, t)?;
-                if let IrType::Cap(e) = &tt {
-                    if self.is_dir_effect(*e) {
-                        return self.dir_perform(sc, *e, op, te, args);
-                    }
+                if self.is_dir_effect(effect) {
+                    let te = self.atom(sc, t)?.0;
+                    return self.dir_perform(sc, effect, op, te, args);
                 }
-                let site = match t {
-                    Atom::Local(l) => self.cap_site.get(&(sc.fid as u32, l.0)).copied(),
-                    _ => None,
-                };
-                match site {
-                    Some(s) if s != usize::MAX => self.site_effect(sc, s)?,
-                    _ => return Err(self.uns(sc, format!("native code cannot tell statically which handler a scoped `{}` operation reaches", self.p.effects[effect.index()].name))),
-                }
+                self.scoped_target(sc, effect, effect_args, t)?
             }
             None => {
                 let ed = &self.p.effects[effect.index()];
@@ -3562,7 +3448,7 @@ impl<'p> Lx<'p> {
                     }
                     return self.host_process_call(sc, effect, op, es);
                 }
-                self.effect(effect, effect_args).map_err(|m| self.uns(sc, m))?
+                (self.effect(effect, effect_args).map_err(|m| self.uns(sc, m))?, None)
             }
         };
         let (pts, rt) = self.op_types(effect, effect_args, op);
@@ -3571,8 +3457,20 @@ impl<'p> Lx<'p> {
             es.push(self.atom_as(sc, a, t)?);
         }
         let mt = self.tyx(sc, &rt)?;
-        let l = Label { effect: esym, args: vec![], instance: Instance::Ambient };
-        Ok((self.mk(mt, M::Perform(l, ops[op as usize].clone(), es), sp), rt))
+        let l = Label { effect: esym, args: vec![] };
+        // A perform through a handle traps where its handler is not
+        // running; that trap says what the evaluator says.
+        let sp = match target {
+            Some(_) => {
+                let own = self.mir.spans[sp.0 as usize].clone();
+                let own_sp = SpanId(self.mir.spans.len() as u32);
+                self.mir.spans.push(own);
+                self.traps.insert(own_sp, (TrapCode::PromptExited, self.p.prompt_exited_message(effect, op)));
+                own_sp
+            }
+            None => sp,
+        };
+        Ok((self.mk(mt, M::Perform(l, ops[op as usize].clone(), key, es), sp), rt))
     }
 
     /// `Result[x, IoError]` from an I/O status, an ok value and an error
@@ -3581,7 +3479,7 @@ impl<'p> Lx<'p> {
         let sp = sc.sp;
         let rt = self.tyx(sc, res_ty)?;
         let IrType::Adt(_, rargs) = res_ty else { return Err(self.internal(sc.src, sc.span, "native lowering: bad I/O result type")) };
-        let ioe_ty = rargs.get(1).cloned().unwrap_or(IrType::Erased);
+        let Some(ioe_ty) = rargs.get(1).cloned() else { return Err(self.internal(sc.src, sc.span, "native lowering: bad I/O result type")) };
         let okc = self.ctor_sym(res_ty, 0).map_err(|m| self.uns(sc, m))?;
         let errc = self.ctor_sym(res_ty, 1).map_err(|m| self.uns(sc, m))?;
         let ioe_v = self.io_error_value(sc, &ioe_ty, status, err, path, opening)?;
@@ -3774,9 +3672,10 @@ impl<'p> Lx<'p> {
             ("CapsScope", "scope_leave") => simple(self, RtOp::CapsScopeLeave, 1, &res_ty),
             ("CapsScope", "scope_path") => simple(self, RtOp::CapsScopePath, 3, &res_ty),
             ("CapsScope", "scope_view") => simple(self, RtOp::CapsScopeView, 1, &res_ty),
+            ("CapsScope", "scope_probe") => simple(self, RtOp::CapsScopeProbe, 2, &res_ty),
             ("Env", "env_var") if args.len() == 1 => {
                 let IrType::Adt(_, rargs) = &res_ty else { return Err(self.internal(sc.src, sc.span, "native lowering: bad `env_var` result type")) };
-                let opt_ty = rargs.first().cloned().unwrap_or(IrType::Erased);
+                let Some(opt_ty) = rargs.first().cloned() else { return Err(self.internal(sc.src, sc.span, "native lowering: bad `env_var` result type")) };
                 let (st_t, bt) = (self.t_prim("I32"), self.t_prim("Bool"));
                 let (st, pr, v, err, path) = (self.fresh_local(), self.fresh_local(), self.fresh_local(), self.fresh_local(), self.fresh_local());
                 let tt = self.intern(Ty::Tuple(vec![st_t, bt, strt, strt, strt]));
@@ -3809,8 +3708,11 @@ impl<'p> Lx<'p> {
         let od = &self.p.effects[eff.index()].ops[op as usize];
         let (name, res_ty) = (od.name.clone(), od.ret.clone());
         let (pts, _) = self.op_types(eff, &[], op);
-        let spec_ty = pts.first().cloned().unwrap_or(IrType::Erased);
-        let fields = if matches!(spec_ty, IrType::Adt(..)) { self.ctor_fields(&spec_ty, 0) } else { vec![] };
+        // Any other shape is refused below as an unsupported operation.
+        let fields = match pts.first() {
+            Some(spec_ty @ IrType::Adt(..)) => self.ctor_fields(spec_ty, 0),
+            _ => vec![],
+        };
         let IrType::Adt(_, rtargs) = &res_ty else { return Err(self.uns(sc, format!("native code has no host `Process.{name}`"))) };
         let (Some(out_ty), Some(err_ty)) = (rtargs.first().cloned(), rtargs.get(1).cloned()) else {
             return Err(self.uns(sc, format!("native code has no host `Process.{name}`")));
@@ -3925,7 +3827,7 @@ impl<'p> Lx<'p> {
             let rv = self.var(rl, rt, sp);
             let prompt = PromptId(self.next_prompt);
             self.next_prompt += 1;
-            let label = Label { effect: esym, args: vec![], instance: Instance::Ambient };
+            let label = Label { effect: esym, args: vec![] };
             let h = Handler { prompt, fresh: None, label, state: None, body, ret: (rl, rv), clauses, finally: None };
             body = self.mk(rt, M::Handle(h), sp);
         }
@@ -3985,16 +3887,21 @@ impl<'p> Lx<'p> {
     fn handle(&mut self, sc: &mut Scope, h: &ir::Handler, vty: &IrType) -> R<(E, IrType)> {
         let p = self.p;
         let sp = sc.sp;
+        // The local holding this activation's key, when its handle needs one.
+        let mut fresh = None;
         let (esym, ops) = if h.scoped {
             if self.is_dir_effect(h.effect) {
                 return Err(self.uns(sc, "native code does not support user handlers for directory capabilities"));
             }
-            let Some(&s) = self.site_of.get(&(h.body.func.0, 0)) else { return Err(self.internal(sc.src, sc.span, "native lowering: unknown scoped handler site")) };
-            self.site_effect(sc, s)?
+            let own = p.functions[h.body.func.index()].params.first().and_then(|(l, _)| self.own_sites.get(&(h.body.func.0, l.0))).copied();
+            if own.is_none() {
+                fresh = Some(self.fresh_local());
+            }
+            self.scoped_effect(sc, h.effect, &h.effect_args, own)?
         } else {
             self.effect(h.effect, &h.effect_args).map_err(|m| self.uns(sc, m))?
         };
-        let label = Label { effect: esym, args: vec![], instance: Instance::Ambient };
+        let label = Label { effect: esym, args: vec![] };
         let prompt = PromptId(self.next_prompt);
         self.next_prompt += 1;
         // State.
@@ -4021,7 +3928,7 @@ impl<'p> Lx<'p> {
         let body_ret = merge(&h.body_ty, &self.sigs[h.body.func.index()].ret);
         let mut bp = Vec::new();
         if h.scoped {
-            bp.push(PBind::Unit(IrType::Cap(h.effect)));
+            bp.push(fresh.map_or(PBind::Skip, |key| PBind::Alias(key, IrType::Cap(h.effect))));
         }
         let body = self.inline(sc, &h.body, bp, Exit::Value(body_ret.clone()))?;
         // Return.
@@ -4041,7 +3948,7 @@ impl<'p> Lx<'p> {
         // Clauses.
         let mut clauses = Vec::new();
         for c in &h.clauses {
-            let shape = self.clause_shape(h, c)?;
+            let shape = p.resume_kind(h, c);
             let n = p.effects[h.effect.index()].ops[c.op as usize].params.len();
             let (pts, opr) = self.op_types(h.effect, &h.effect_args, c.op);
             let args: Vec<Local> = (0..n).map(|_| self.fresh_local()).collect();
@@ -4070,183 +3977,78 @@ impl<'p> Lx<'p> {
             None => None,
         };
         let t = self.tyx(sc, vty)?;
-        let hh = Handler { prompt, fresh: None, label, state, body, ret: (rl, ret_e), clauses, finally: fin };
+        let hh = Handler { prompt, fresh, label, state, body, ret: (rl, ret_e), clauses, finally: fin };
         Ok((self.mk(t, M::Handle(hh), sp), vty.clone()))
     }
 
-    /// Re-derive a clause's continuation shape (independently of the front
-    /// end's hint) and reject what native code cannot run.
-    fn clause_shape(&self, h: &ir::Handler, c: &ir::OpClause) -> R<ResumeKind> {
+    /// Which scoped handlers need a key for each activation: those whose
+    /// handle leaves the handled body's own function (in a closure, a call,
+    /// a value). While that function itself runs, its handler is the newest
+    /// activation, so the other sites keep a label of their own.
+    fn scoped_handlers(&mut self) {
         let p = self.p;
-        let f = &p.functions[c.handler.func.index()];
-        let op = &p.effects[h.effect.index()].ops[c.op as usize];
-        let err = |why: &str| self.unsupported(f.source, f.span, format!("native handler clause `{}` {}; run it with the evaluator (`ker run --eval`)", op.name, why));
-        let Some((k, _)) = f.params.get(op.params.len()) else { return Ok(ResumeKind::Never) };
-        let aborts = |e: ir::EffectIdx, o: u32| p.effects[e.index()].ops.get(o as usize).is_some_and(|x| x.abort);
-        let (max, escapes, tail) = k_usage(p, &f.body, *k, &aborts);
-        // v0.3: a continuation that escapes or may resume more than once is
-        // captured (`Many` for a `multi` operation; a one-shot one traps at
-        // run time on a second resume).
-        let shape = if max == 0 && !escapes {
-            ResumeKind::Never
-        } else if tail && !escapes && max == 1 {
-            ResumeKind::Tail
-        } else if op.multi && (escapes || max > 1) {
-            ResumeKind::Many
-        } else {
-            ResumeKind::Once
-        };
-        if c.resume == ir::ResumeKind::Never && shape != ResumeKind::Never {
-            return Err(err("resumes although it is marked as never resuming"));
-        }
-        Ok(shape)
-    }
-
-    /// Where scoped handles flow: each handler site's handle parameter,
-    /// through copies, closure captures and direct calls.
-    fn cap_flow(&mut self) {
-        let p = self.p;
-        let mut map: HashMap<(u32, u32), usize> = HashMap::new();
-        for f in &p.functions {
-            if !self.reach[f.id.index()] {
-                continue;
-            }
-            let mut found = Vec::new();
+        for f in p.functions.iter().filter(|f| self.reach[f.id.index()]) {
             each_handler(&f.body, &mut |h| {
-                if h.scoped {
-                    found.push((h.effect, h.effect_args.clone(), h.body.func));
+                if !h.scoped {
+                    return;
+                }
+                let body = &p.functions[h.body.func.index()];
+                let Some((l, _)) = body.params.first() else { return };
+                if handle_stays(&body.body, *l) {
+                    let n = self.own_sites.len();
+                    self.own_sites.insert((h.body.func.0, l.0), n);
                 }
             });
-            for (e, a, bf) in found {
-                let s = self.sites.len();
-                self.sites.push((e, a));
-                self.site_of.insert((bf.0, 0), s);
-                if let Some((l, _)) = p.functions[bf.index()].params.first() {
-                    map.insert((bf.0, l.0), s);
-                }
-            }
         }
-        if self.sites.is_empty() {
-            return;
-        }
-        fn put(map: &mut HashMap<(u32, u32), usize>, k: (u32, u32), s: usize, changed: &mut bool) {
-            match map.get(&k) {
-                Some(&x) if x == s || x == usize::MAX => {}
-                Some(_) => {
-                    map.insert(k, usize::MAX);
-                    *changed = true;
-                }
-                None => {
-                    map.insert(k, s);
-                    *changed = true;
-                }
+    }
+}
+
+/// Whether every mention of handle `l` in `e` is the target of a perform.
+fn handle_stays(e: &IrExpr, l: LocalId) -> bool {
+    let is = |a: &Atom| matches!(a, Atom::Local(x) if *x == l);
+    let (mut mentions, mut targets) = (0u32, 0u32);
+    each_atom(e, &mut |a| mentions += u32::from(is(a)));
+    each_rhs(e, &mut |r| targets += u32::from(matches!(r, IrRhs::Perform { target: Some(t), .. } if is(t))));
+    mentions == targets
+}
+
+/// Whether a value of type `t` can hold no function, continuation or handle.
+fn ty_is_plain_data(p: &ir::Program, t: &IrType, seen: &mut Vec<(ir::TypeIdx, Vec<IrType>)>) -> bool {
+    match t {
+        IrType::Int
+        | IrType::Float
+        | IrType::Bool
+        | IrType::String
+        | IrType::Bytes
+        | IrType::Unit
+        | IrType::Never
+        | IrType::I8
+        | IrType::I16
+        | IrType::I32
+        | IrType::U8
+        | IrType::U16
+        | IrType::U32
+        | IrType::U64
+        | IrType::F32
+        | IrType::Char
+        | IrType::Tensor(..) => true,
+        IrType::Adt(i, args) => {
+            if seen.iter().any(|(j, a)| j == i && a == args) {
+                return true;
             }
-        }
-        loop {
-            let mut changed = false;
-            for f in &p.functions {
-                let fi = f.id.0;
-                if !self.reach[f.id.index()] {
-                    continue;
-                }
-                let mut clo: HashMap<LocalId, FnId> = HashMap::new();
-                let mut work: Vec<&IrExpr> = vec![&f.body];
-                while let Some(mut cur) = work.pop() {
-                    loop {
-                        match cur {
-                            IrExpr::Let { var, rhs, body, .. } => {
-                                let mut r = rhs;
-                                while let IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } = r {
-                                    r = body;
-                                }
-                                let get = |map: &HashMap<(u32, u32), usize>, a: &Atom| atom_key(a).and_then(|l| map.get(&(fi, l.0)).copied());
-                                match r {
-                                    IrRhs::Atom(a) => {
-                                        if let Some(s) = get(&map, a) {
-                                            put(&mut map, (fi, var.0), s, &mut changed);
-                                        }
-                                    }
-                                    IrRhs::MakeClosure { func, captures } => {
-                                        clo.insert(*var, *func);
-                                        let g = &p.functions[func.index()];
-                                        for (a, (l, _)) in captures.iter().zip(&g.captures) {
-                                            if let Some(s) = get(&map, a) {
-                                                put(&mut map, (func.0, l.0), s, &mut changed);
-                                            }
-                                        }
-                                    }
-                                    IrRhs::CallDirect { func, args } => {
-                                        let g = &p.functions[func.index()];
-                                        for (a, (l, _)) in args.iter().zip(g.captures.iter().chain(&g.params)) {
-                                            if let Some(s) = get(&map, a) {
-                                                put(&mut map, (func.0, l.0), s, &mut changed);
-                                            }
-                                        }
-                                    }
-                                    IrRhs::CallIndirect { callee, args } => {
-                                        if let Some(g) = atom_key(callee).and_then(|c| clo.get(&c).copied()) {
-                                            let gf = &p.functions[g.index()];
-                                            for (a, (l, _)) in args.iter().zip(&gf.params) {
-                                                if let Some(s) = get(&map, a) {
-                                                    put(&mut map, (g.0, l.0), s, &mut changed);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    IrRhs::Handle(h) => {
-                                        for c in std::iter::once(&h.body).chain(h.ret.iter()).chain(h.clauses.iter().map(|c| &c.handler)).chain(h.finally.iter()) {
-                                            let g = &p.functions[c.func.index()];
-                                            for (a, (l, _)) in c.captures.iter().zip(&g.captures) {
-                                                if let Some(s) = get(&map, a) {
-                                                    put(&mut map, (c.func.0, l.0), s, &mut changed);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    IrRhs::Expr(inner) | IrRhs::Loop { body: inner, .. } => work.push(inner),
-                                    _ => {}
-                                }
-                                cur = body;
-                            }
-                            IrExpr::Switch { arms, default, .. } => {
-                                for a in arms {
-                                    work.push(&a.body);
-                                }
-                                if let Some(d) = default {
-                                    work.push(d);
-                                }
-                                break;
-                            }
-                            _ => break,
-                        }
-                    }
-                }
+            // A type that grows at each level (`T[(a, a)]`) has no finite set
+            // of instances to look through.
+            if seen.len() >= 64 {
+                return false;
             }
-            if !changed {
-                break;
-            }
+            seen.push((*i, args.clone()));
+            let def = &p.types[i.index()];
+            !def.ctors.is_empty() && def.ctors.iter().flat_map(|c| &c.fields).all(|f| ty_is_plain_data(p, &f.subst(args), seen))
         }
-        // A recursive function could install the same site twice while an
-        // outer handle is still reachable: refuse when its handle escapes.
-        for (s, (_, _)) in self.sites.clone().iter().enumerate() {
-            let Some((bf, _)) = self.site_of.iter().find(|(_, &v)| v == s).map(|(k, _)| *k) else { continue };
-            let owner = p.functions.iter().position(|f| {
-                let mut hit = false;
-                each_handler(&f.body, &mut |h| hit |= h.scoped && h.body.func.0 == bf);
-                hit
-            });
-            if let Some(o) = owner {
-                let escapes = map.iter().any(|(k, &v)| v == s && k.0 != bf);
-                if self.recursive[o] && escapes {
-                    for v in map.values_mut() {
-                        if *v == s {
-                            *v = usize::MAX;
-                        }
-                    }
-                }
-            }
-        }
-        self.cap_site = map;
+        IrType::Array(e) => ty_is_plain_data(p, e, seen),
+        IrType::Tuple(ts) => ts.iter().all(|t| ty_is_plain_data(p, t, seen)),
+        IrType::Record(fs) => fs.iter().all(|(_, t)| ty_is_plain_data(p, t, seen)),
+        _ => false,
     }
 }
 
@@ -4564,6 +4366,11 @@ impl<'p> Lx<'p> {
                 let x = a!(0, IrType::String);
                 let ut = self.t_prim("Unit");
                 (self.rt(RtOp::Panic, ut, vec![x], sp), IrType::Unit)
+            }
+            B::BoundsTrap => {
+                let x = a!(0, IrType::String);
+                let ut = self.t_prim("Unit");
+                (self.rt(RtOp::BoundsTrap, ut, vec![x], sp), IrType::Unit)
             }
             B::TaskScope => (self.rt(RtOp::TaskScope, it, vec![], sp), IrType::Int),
             B::SharedNew => {
@@ -4895,18 +4702,18 @@ impl<'p> Lx<'p> {
     // ---- structural comparison and show -------------------------------------
 
     fn core_impl(&self, t: &IrType, tr: ir::CoreTrait) -> Option<FnId> {
-        let IrType::Adt(i, _) = t else { return None };
-        self.p.core_impls.iter().find(|c| c.ty == *i && c.trait_ == tr && self.reach[c.func.index()]).map(|c| c.func)
+        let IrType::Adt(i, args) = t else { return None };
+        self.p.core_impls.iter().find(|c| c.ty == *i && c.trait_ == tr && ir::type_args_match(&c.args, args) && self.reach[c.func.index()]).map(|c| c.func)
     }
 
     fn helper(&mut self, sc: &Scope, kind: Helper, t: &IrType) -> R<(Sym, T)> {
-        let key = format!("{kind:?}:{t:?}");
         let mt = self.tyx(sc, t)?;
+        let key = format!("{kind:?}:{t:?}");
         let (ps, rt) = match kind {
             Helper::Show => (vec![mt], self.t_prim("String")),
             Helper::Cmp | Helper::Eq | Helper::ListCmp | Helper::ListOrd(_) => (vec![mt, mt], self.t_prim("Int")),
         };
-        let row = self.row(self.helpers_eff);
+        let row = self.row(false);
         let fty = self.intern(Ty::Fn(ps, rt, row));
         if let Some(s) = self.helpers.get(&key) {
             return Ok((s.clone(), fty));
@@ -4921,9 +4728,7 @@ impl<'p> Lx<'p> {
         };
         let s = Sym(PKG.into(), vec!["prog".into()], DefPath { namespace: "value".into(), path: vec![format!("{name}#h{n}")], disambiguator: 0 });
         self.helpers.insert(key, s.clone());
-        if !self.helpers_eff {
-            self.pure_syms.insert(s.clone());
-        }
+        self.pure_syms.insert(s.clone());
         self.helper_queue.push((sc.src, sc.span, s.clone(), kind, t.clone()));
         Ok((s, fty))
     }
@@ -5065,6 +4870,7 @@ impl<'p> Lx<'p> {
                 self.if_(x, a, b, sp)
             }
             IrType::Unit => self.str_lit("()", sp),
+            IrType::Never => self.str_lit("<never>", sp),
             IrType::Cap(e) if self.is_dir_effect(*e) => self.str_lit("<dir>", sp),
             IrType::Cap(_) => self.str_lit("<handle>", sp),
             IrType::Fn(..) => self.str_lit("<fn>", sp),
@@ -5215,8 +5021,16 @@ impl<'p> Lx<'p> {
                     })?,
                     IrType::Adt(idx, _) => {
                         let td = &p.types[idx.index()];
-                        let base = td.name.rsplit("::").next().unwrap_or(&td.name).to_string();
-                        let coll = matches!(base.as_str(), "Dict" | "Set" | "SortedDict") && td.ctors.len() == 1 && matches!(self.ctor_fields(t, 0).first(), Some(IrType::Array(_)));
+                        let coll_kind = if self.p.std_type("Dict") == Some(*idx) {
+                            Some("Dict")
+                        } else if self.p.std_type("Set") == Some(*idx) {
+                            Some("Set")
+                        } else if self.p.std_type("SortedDict") == Some(*idx) {
+                            Some("SortedDict")
+                        } else {
+                            None
+                        };
+                        let coll = coll_kind.is_some() && td.ctors.len() == 1 && matches!(self.ctor_fields(t, 0).first(), Some(IrType::Array(_)));
                         if coll {
                             let at = self.ctor_fields(t, 0)[0].clone();
                             let amt = self.tyx(&sc, &at)?;
@@ -5226,7 +5040,7 @@ impl<'p> Lx<'p> {
                                 Some(c) => self.coll_show_array(&sc, &c, av)?,
                                 None => self.mk(amt, M::Field(av, 0), sp),
                             };
-                            let inner = if base == "Set" {
+                            let inner = if coll_kind == Some("Set") {
                                 self.show_array(&sc, arr, &at, "Set([", "])", None, &mut |s: &mut Self, x, el| {
                                     let et = s.tyx(&sc, el)?;
                                     let xv = s.var(x, et, sp);
@@ -5327,6 +5141,9 @@ impl<'p> Lx<'p> {
             }
             Helper::Cmp | Helper::Eq => {
                 let eq_only = kind == Helper::Eq;
+                // `==` calls a hand-written `Eq`, the order a hand-written
+                // `Ord`: neither ever asks the other.
+                let hook = if eq_only { ir::CoreTrait::Eq } else { ir::CoreTrait::Ord };
                 let b = self.fresh_local();
                 let body = match t {
                     IrType::Adt(..) if self.rt_coll(t).is_some() => {
@@ -5334,9 +5151,8 @@ impl<'p> Lx<'p> {
                         let (x, y) = (self.var(a, mt, sp), self.var(b, mt, sp));
                         self.coll_compare(&sc, &c, x, y, eq_only)?
                     }
-                    IrType::Adt(..) if (eq_only && self.core_impl(t, ir::CoreTrait::Eq).is_some()) || self.core_impl(t, ir::CoreTrait::Ord).is_some() => {
-                        let use_eq = eq_only && self.core_impl(t, ir::CoreTrait::Eq).is_some();
-                        let f = self.core_impl(t, if use_eq { ir::CoreTrait::Eq } else { ir::CoreTrait::Ord }).unwrap();
+                    IrType::Adt(..) if self.core_impl(t, hook).is_some() => {
+                        let f = self.core_impl(t, hook).expect("checked");
                         let s = self.sigs[f.index()].clone();
                         let mut args = Vec::new();
                         for (l, pt) in [a, b].iter().zip(s.params.iter()) {
@@ -5346,7 +5162,7 @@ impl<'p> Lx<'p> {
                         let callee = self.fn_ref(&sc, f)?;
                         let rt = self.tyx(&sc, &s.ret)?;
                         let c = self.mk(rt, M::Call(callee, args), sp);
-                        if use_eq {
+                        if eq_only {
                             let c = self.coerce(&sc, c, &s.ret, &IrType::Bool)?;
                             let (z, m1) = (self.int(0, sp), self.int(-1, sp));
                             self.if_(c, z, m1, sp)
@@ -5429,7 +5245,7 @@ impl<'p> Lx<'p> {
             _ => it,
         };
         let ps = vec![mt; params.len()];
-        let row = self.row(self.helpers_eff);
+        let row = self.row(false);
         let fty = self.intern(Ty::Fn(ps, rt, row));
         self.mir.defs.insert(s, Def { sig: Scheme { binders: vec![], bounds: vec![], ty: fty }, params, body, contracts: vec![], content: [0; 32], foreign: BTreeSet::new() });
         Ok(())
@@ -5585,7 +5401,7 @@ fn coll_scalar(t: &IrType) -> Option<(lir::ValTag, Option<lir::KeyKind>)> {
         IrType::Float | IrType::F32 => (V::Float, Some(K::Float)),
         IrType::String => (V::Ref, Some(K::String)),
         IrType::Bytes => (V::Ref, Some(K::Bytes)),
-        IrType::Unit => (V::Unit, None),
+        IrType::Unit | IrType::Never => (V::Unit, None),
         _ => return None,
     })
 }
@@ -5598,7 +5414,7 @@ impl<'p> Lx<'p> {
 
     /// Whether `t` is the std `DeviceTensor[t, s, d]` (a `DevBox`).
     fn is_device_tensor(&self, t: &IrType) -> bool {
-        matches!(t, IrType::Adt(idx, _) if self.p.types.get(idx.index()).is_some_and(|d| d.name == "DeviceTensor") && self.p.std_type("DeviceTensor") == Some(*idx))
+        matches!(t, IrType::Adt(idx, _) if self.p.std_type("DeviceTensor") == Some(*idx))
     }
 
     /// The runtime collection behind `t`, if `t` is one.
@@ -5707,7 +5523,7 @@ impl<'p> Lx<'p> {
             let gs = &self.sigs[g.index()];
             if gs.caps.is_empty()
                 && gs.params.len() == 2
-                && matches!(&gs.ret, IrType::Adt(oi, _) if self.p.types.get(oi.index()).is_some_and(|td| td.name == "Ordering"))
+                && matches!(&gs.ret, IrType::Adt(oi, _) if self.p.std_type("Ordering") == Some(*oi))
             {
                 return Some(Some(g));
             }
@@ -5769,8 +5585,8 @@ impl<'p> Lx<'p> {
     }
 
     /// MIR carrier body for native `list::sort` (`c_emit_v2` replaces the body
-    /// of `$ker_native_list_sort_` functions with a direct `kt_v6_list_sort`
-    /// call). Keeps `xs` owned (`Mode::Owned`) and, for non-builtin element
+    /// of every function in `Mir::native_list_sorts` with a direct
+    /// `kt_v6_list_sort` call). Keeps `xs` owned (`Mode::Owned`) and, for non-builtin element
     /// types, retains the monomorphized element comparator (`Helper::ListCmp` or
     /// `Helper::ListOrd`) directly in the lowered LIR call graph.
     fn list_sort_body(&mut self, sc: &Scope, f: FnId, el: &IrType, direct_ord: Option<FnId>, params: &[Local]) -> R<E> {
@@ -5845,7 +5661,8 @@ impl<'p> Lx<'p> {
         let fv0 = self.var(params[1], fmt, sp);
         let fv0 = self.erase_pod_closure(sc, fv0, &ft)?;
         let fv = self.boxv(sc, fv0, &ft)?;
-        Ok(self.rt(RtOp::ParMap(ik, ok), rmt, vec![xs, fv], sp))
+        let check = !ty_is_plain_data(self.p, b, &mut Vec::new());
+        Ok(self.rt(RtOp::ParMap(ik, ok, check), rmt, vec![xs, fv], sp))
     }
 
     /// v0.6-rc2 (FB1): a closure that `par_map` or `isolate::run` calls
@@ -5853,7 +5670,7 @@ impl<'p> Lx<'p> {
     /// When a parameter or the result is a Pod here (an all-scalar tuple or
     /// record), the closure is wrapped in one whose parameters and result
     /// are `Erased`, so the boxing on either side is this program's own
-    /// (`boxv` / `unbox`: the same `Box#n` heap descriptor every other
+    /// (`boxv` / `unbox`: the same `#box{n}` heap descriptor every other
     /// erased slot of that type uses), never the trampoline's Pod-layout box.
     /// A nominal struct is still `Ref` here (ADTs are classified after
     /// lowering); `lower_lir` boxes it by its Pod layout everywhere, which
@@ -6268,18 +6085,6 @@ fn kt_dtype(d: crate::tensor::DType) -> u16 {
     }
 }
 
-/// The IR type of a tensor element (`BF16`/`F16` elements are `F32` values).
-fn elem_ir(d: crate::tensor::DType) -> IrType {
-    use crate::tensor::DType as D;
-    match d {
-        D::F64 => IrType::Float,
-        D::F32 | D::BF16 | D::F16 => IrType::F32,
-        D::I64 => IrType::Int,
-        D::I32 => IrType::I32,
-        D::Bool => IrType::Bool,
-    }
-}
-
 /// How the C glue passes an element: `double`, `int64_t` or a boolean.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GlueKind {
@@ -6552,7 +6357,7 @@ impl<'p> Lx<'p> {
             }
             O::ToArray => {
                 let d = self.tensor_dtype(sc, &vals[0].1)?;
-                let el = elem_ir(d);
+                let el = IrType::elem(d);
                 let at = IrType::Array(Box::new(el.clone()));
                 let mt = self.tyx(sc, &at)?;
                 let k = match self.arr_kind(&el) {
@@ -6603,16 +6408,16 @@ impl<'p> Lx<'p> {
                 };
                 let gt = self.glue_ty(gk);
                 let g = self.rt(RtOp::Tensor(k), gt, ev, sp);
-                (self.from_glue(g, d, sp), elem_ir(d))
+                (self.from_glue(g, d, sp), IrType::elem(d))
             }
             O::MaxOpt | O::ArgmaxOpt | O::MeanOpt => {
                 let d = self.tensor_dtype(sc, &vals[0].1)?;
                 let gk = glue_kind(d);
                 match (top, gk) {
                     (O::ArgmaxOpt, GlueKind::F | GlueKind::I) => self.tensor_option(sc, ev[0], TRt::Argmax, GlueKind::I, None, IrType::Int)?,
-                    (O::MaxOpt, GlueKind::F) => self.tensor_option(sc, ev[0], TRt::MaxF, gk, Some(d), elem_ir(d))?,
-                    (O::MaxOpt, GlueKind::I) => self.tensor_option(sc, ev[0], TRt::MaxI, gk, Some(d), elem_ir(d))?,
-                    (O::MeanOpt, GlueKind::F) => self.tensor_option(sc, ev[0], TRt::MeanF, gk, Some(d), elem_ir(d))?,
+                    (O::MaxOpt, GlueKind::F) => self.tensor_option(sc, ev[0], TRt::MaxF, gk, Some(d), IrType::elem(d))?,
+                    (O::MaxOpt, GlueKind::I) => self.tensor_option(sc, ev[0], TRt::MaxI, gk, Some(d), IrType::elem(d))?,
+                    (O::MeanOpt, GlueKind::F) => self.tensor_option(sc, ev[0], TRt::MeanF, gk, Some(d), IrType::elem(d))?,
                     _ => return Err(self.uns(sc, format!("native code does not support `{}` on {} tensors", op.name(), d))),
                 }
             }
@@ -6628,7 +6433,7 @@ impl<'p> Lx<'p> {
                     GlueKind::B => return Err(self.uns(sc, "native code cannot scale a Bool tensor")),
                 };
                 let s = out(self, k, vec![v, dims]);
-                (out(self, TRt::Binary(crate::tensor::ad::BinaryOp::Mul as u8), vec![s, ev[1]]), vty.clone())
+                (out(self, TRt::Scale, vec![s, ev[1]]), vty.clone())
             }
             O::LayerNorm => {
                 let eps = self.to_glue(sc, ev[3], &vals[3].1)?;

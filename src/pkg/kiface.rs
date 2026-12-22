@@ -37,7 +37,7 @@ use super::{digest_of, guard_no_symlinks, write_atomic, HashBuf, PkgError, PkgRe
 use crate::ast::{Block, Expr, ExprKind, FnDecl, InterpPart, ItemKind, Param, PlaceSeg, Stmt};
 use super::manifest::NativePathKind;
 use crate::native::link::{
-    build_linked_binary_with_native, compile_native_sources, compile_package_object, object_profile, resolve_homebrew, resolve_pkg_config, CObject, CSourceInput, HomebrewFlags, LinkedReport,
+    build_linked_binary_with_native, compile_package_object, object_profile, resolve_homebrew, resolve_pkg_config, CObject, CSourceInput, HomebrewFlags, LinkedReport,
     NativeCompileInput, NativeLinkInputs, ObjectManifest, PkgConfigFlags,
 };
 use crate::native::NativeOptions;
@@ -48,8 +48,9 @@ use crate::sha256::sha256;
 use crate::types::{label_shown, Ty, TyPrinter};
 
 pub const KIFACE_MAGIC: &[u8; 4] = b"KERI";
-/// Format 3 (v0.6) adds the package's `[native]` metadata.
-pub const KIFACE_FORMAT_VERSION: u32 = 6;
+/// Format 3 (v0.6) adds the package's `[native]` metadata; format 7 marks
+/// the templates clients load whenever they use the package.
+pub const KIFACE_FORMAT_VERSION: u32 = 7;
 pub const KIFACE_EXT: &str = "kiface";
 
 // ===========================================================================
@@ -141,6 +142,12 @@ pub struct Template {
     pub module: String,
     pub source: String,
     pub digest: String,
+    /// The module declares an impl for a trait and a type that are both
+    /// declared in other modules. Code that never names the module can
+    /// still need such an impl, so clients load the module whenever they
+    /// use the package. An impl of the module's own trait or for its own
+    /// type needs no such care: whatever names that trait or type loads it.
+    pub outside_impls: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,6 +235,39 @@ pub fn extern_prototypes(externs: &[ExternIface], types: &[(String, String)]) ->
         }
     }
     out
+}
+
+/// The C symbol rules ([`crate::ffi::check_symbols`]) over every package of
+/// `graph`: each dependency's interface, and `root`'s foreign surface (its
+/// externs and handle types, from its check).
+fn check_c_symbols(graph: &DepGraph, built: &BTreeMap<String, Kiface>, root: (&str, &(Vec<ExternIface>, Vec<(String, String)>))) -> PkgResult<()> {
+    use crate::ffi::{SymbolDecl, SymbolRole};
+    let mut decls = Vec::new();
+    for pkg in &graph.order {
+        let (externs, types) = if pkg == root.0 {
+            (root.1 .0.as_slice(), root.1 .1.as_slice())
+        } else if let Some(k) = built.get(pkg) {
+            (k.externs.as_slice(), k.foreign_types.as_slice())
+        } else {
+            continue;
+        };
+        decls.extend(externs.iter().map(|x| SymbolDecl { package: pkg, item: &x.name, symbol: &x.symbol, role: SymbolRole::Fn(&x.prototype) }));
+        decls.extend(types.iter().map(|(ty, drop)| SymbolDecl { package: pkg, item: ty, symbol: drop, role: SymbolRole::Drop }));
+    }
+    crate::ffi::check_symbols(&decls).map_err(|(code, msg)| PkgError::new(code, msg))
+}
+
+/// See [`Template::outside_impls`].
+fn has_outside_impls(c: &Checked, m: usize) -> bool {
+    let r = &c.resolved;
+    r.impls.iter().filter(|i| i.module == m).any(|i| {
+        let own_trait = i.trait_id.is_some_and(|t| r.trait_(t).module == m);
+        let mut own_type = false;
+        if let Some(head) = c.typed.impl_heads.get(&i.id) {
+            head.ty.walk(&mut |t| own_type |= matches!(t, Ty::Con(crate::types::TyCon::Adt(id), _) if r.ty(*id).module == m));
+        }
+        !own_trait && !own_type
+    })
 }
 
 /// Hash a package's foreign surface into its ABI hash (nothing when it has
@@ -403,7 +443,7 @@ const MIN_FIELD: usize = 2 * MIN_STR;
 const MIN_EFFECT: usize = MIN_ID + 1 + 4 + 4;
 const MIN_TRAIT: usize = MIN_ID + MIN_STR + 4 + 4 + 4;
 const MIN_METHOD: usize = MIN_STR + 2;
-const MIN_TEMPLATE: usize = 3 * MIN_STR;
+const MIN_TEMPLATE: usize = 3 * MIN_STR + 1;
 
 fn corrupt(msg: impl Into<String>) -> PkgError {
     PkgError::new("E_KIFACE_CORRUPT", msg)
@@ -489,6 +529,19 @@ impl Kiface {
 
     pub fn template(&self, module: &str) -> Option<&Template> {
         self.templates.iter().find(|t| t.module == module)
+    }
+
+    /// Module `path` of this dependency, as its clients load it: with the
+    /// modules that come along whenever the package is used.
+    pub fn module_source(&self, path: &[String]) -> Option<driver::ModuleSource> {
+        let module = path.join("::");
+        let t = self.template(&module)?;
+        Some(driver::ModuleSource {
+            name: format!("kiface:{}/{}", self.pkg_id, module),
+            text: t.source.clone(),
+            origin: driver::Origin { package: Some(self.pkg_id.clone()), is_dep: true },
+            companions: self.templates.iter().filter(|t| t.outside_impls).map(|t| t.module.split("::").map(str::to_string).collect()).collect(),
+        })
     }
 
     /// Canonical binary encoding.
@@ -586,6 +639,7 @@ impl Kiface {
         w.len(self.templates.len());
         for t in &self.templates {
             w.str(&t.module);
+            w.bool(t.outside_impls);
             if with_source {
                 w.str(&t.source);
                 w.str(&t.digest);
@@ -762,7 +816,7 @@ impl Kiface {
         let n = r.count(MIN_TEMPLATE)?;
         let mut templates = R::vec(n)?;
         for _ in 0..n {
-            templates.push(Template { module: r.str()?, source: r.str()?, digest: r.str()? });
+            templates.push(Template { module: r.str()?, outside_impls: r.bool()?, source: r.str()?, digest: r.str()? });
         }
         let capabilities = r.strs()?;
         let native = if r.bool()? {
@@ -1248,6 +1302,9 @@ pub fn package_capabilities(c: &Checked, scope: &PackageScope) -> BTreeSet<Capab
     }
     for di in r.defs.iter().filter(|d| !d.is_std && library(d.module) && !matches!(d.kind, DefKind::Test | DefKind::Prop)) {
         let d = di.id;
+        if r.graph_with_dispatch().deps(d).iter().any(|x| crate::ffi::is_extern(r, *x)) {
+            out.insert(Capability::Foreign);
+        }
         if let Some(sc) = c.typed.schemes.get(&d) {
             walk(&z(&sc.ty), &mut out);
         }
@@ -1362,7 +1419,7 @@ fn extract_with_report(c: &Checked, scope: &PackageScope, edition: &str, report:
             DefKind::Effect => {
                 if let Some(e) = di.effect_id {
                     let ei = r.effect(e);
-                    let ops = ei.ops.iter().map(|o| super::hash::op_sig_text(&r.op(*o).sig)).collect();
+                    let ops = ei.ops.iter().map(|o| super::hash::op_sig_text(r.op(*o).kind, &r.op(*o).sig)).collect();
                     effects.push(EffectIface { id, is_cap: ei.is_cap, params: ei.params.clone(), ops });
                 }
             }
@@ -1374,7 +1431,7 @@ fn extract_with_report(c: &Checked, scope: &PackageScope, edition: &str, report:
                         param: ti.param.clone(),
                         supertraits: ti.supertraits.iter().map(|s| r.trait_(*s).name.clone()).collect(),
                         assoc_types: ti.assoc_types.clone(),
-                        methods: ti.methods.iter().map(|m| (super::hash::op_sig_text(m), m.is_total, m.default_body.is_some())).collect(),
+                        methods: ti.methods.iter().map(|m| (super::hash::op_sig_text(crate::ast::OpMod::Plain, m), m.is_total, m.default_body.is_some())).collect(),
                     });
                 }
             }
@@ -1391,7 +1448,7 @@ fn extract_with_report(c: &Checked, scope: &PackageScope, edition: &str, report:
         .map(|mi| {
             let m = &r.modules[*mi];
             let text = c.sources.get(m.source).text.clone();
-            Template { module: m.path.join("::"), digest: digest_of(text.as_bytes()), source: text }
+            Template { module: m.path.join("::"), digest: digest_of(text.as_bytes()), source: text, outside_impls: has_outside_impls(c, *mi) }
         })
         .collect();
     templates.sort_by(|a, b| a.module.cmp(&b.module));
@@ -1409,7 +1466,7 @@ fn extract_with_report(c: &Checked, scope: &PackageScope, edition: &str, report:
         capabilities: package_capabilities(c, scope).into_iter().map(|c| c.as_str().to_string()).collect(),
         native: None,
         numerical: super::manifest::NumericalBackend::Reference.as_str().to_string(),
-        devices: crate::device_checks::package_device_names(&c.resolved, &scope.modules),
+        devices: crate::device_checks::package_device_names(&c.resolved, &scope.export_modules),
         externs: vec![],
         foreign_types: vec![],
         trusted: vec![],
@@ -1420,17 +1477,18 @@ fn extract_with_report(c: &Checked, scope: &PackageScope, edition: &str, report:
     k
 }
 
-/// The definitions a package object compiles: every non-generic `fn` the
-/// package owns (generic and effect-polymorphic ones are specialized in
-/// clients from the `.kiface` templates), except a binary's `main`.
+/// The definitions a package object compiles: every function of
+/// [`crate::lower::compiled_fns`] the package owns (generic and
+/// effect-polymorphic ones are specialized in clients from the `.kiface`
+/// templates), except a binary's `main`.
 pub fn object_roots(c: &Checked, scope: &PackageScope) -> Vec<DefId> {
-    let eng = HashEngine::new(c);
     let entry = c.resolved.entry_module();
-    c.resolved
-        .defs
-        .iter()
-        .filter(|d| scope.owns(d) && !d.is_std && d.kind == DefKind::Fn && !(d.name == "main" && d.module == entry) && !eng.is_generic(d.id))
-        .map(|d| d.id)
+    crate::lower::compiled_fns(c)
+        .into_iter()
+        .filter(|d| {
+            let d = c.resolved.def(*d);
+            scope.owns(d) && !(d.name == "main" && d.module == entry)
+        })
         .collect()
 }
 
@@ -1590,12 +1648,6 @@ impl BuildState {
     }
 }
 
-/// The synthetic module a binary package's entry `use`s so that every module
-/// under `src/` is loaded and checked, imported by `main` or not (audit
-/// A16 / F-H3). It holds only `use` items and is not part of the package's
-/// scope (no definitions, no template).
-pub const ALL_MODULES: &str = "ker_all_modules__";
-
 /// What a package check loads and how it checks the root package.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CheckMode {
@@ -1631,9 +1683,6 @@ fn package_modules(pkg: &ResolvedPackage, include_tests: bool) -> PkgResult<Vec<
         if !path.iter().all(|s| super::manifest::valid_module_segment(s)) {
             continue;
         }
-        if path.get(1).map(String::as_str) == Some(ALL_MODULES) {
-            return Err(PkgError::new("E_BUILD_MODULE_NAME", format!("package `{}`: `{}` is a reserved module name", pkg.name, rel)));
-        }
         if let Some((_, other)) = out.iter().find(|(p, _)| *p == path) {
             return Err(PkgError::new("E_BUILD_MODULE_CONFLICT", format!("package `{}`: `{}` and `{}` are both module `{}`", pkg.name, other, rel, path.join("::"))));
         }
@@ -1666,17 +1715,6 @@ fn read_package_file(dir: &Path, rel: &str) -> PkgResult<String> {
     super::read_text(&cur, "E_IO")
 }
 
-/// The package's scope, without the synthetic [`ALL_MODULES`] module.
-fn package_scope(c: &Checked, name: &str, is_bin: bool) -> PackageScope {
-    let mut scope = PackageScope::by_prefix(c, name, is_bin);
-    let hidden: Vec<usize> = scope.modules.iter().copied().filter(|m| c.resolved.modules[*m].path.get(1).map(String::as_str) == Some(ALL_MODULES)).collect();
-    for m in hidden {
-        scope.modules.remove(&m);
-        scope.export_modules.remove(&m);
-    }
-    scope
-}
-
 /// Check one package with the real frontend. Its own modules come from its
 /// directory; every dependency module comes from that dependency's
 /// `.kiface` templates.
@@ -1689,17 +1727,17 @@ pub fn check_package(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>) -> 
 /// directory, and each dependency's modules from its `.kiface` templates.
 pub fn package_loader(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>) -> PkgResult<Box<driver::ModuleLoader<'static>>> {
     let files: BTreeMap<Vec<String>, String> = package_modules(pkg, false)?.into_iter().collect();
+    // A snippet sees the package as its own check does: every module loaded.
+    let all: Vec<Vec<String>> = files.keys().filter(|p| !p.is_empty()).cloned().collect();
     let (own_dir, own_name, deps) = (pkg.dir.clone(), pkg.name.clone(), deps.clone());
-    Ok(Box::new(move |path: &[String]| -> Option<(String, String)> {
+    Ok(Box::new(move |path: &[String]| -> Option<driver::ModuleSource> {
         let first = path.first()?;
         if *first == own_name {
             let rel = files.get(path)?;
-            return read_package_file(&own_dir, rel).ok().map(|text| (format!("pkg:{}/{}", own_name, rel), text));
+            let text = read_package_file(&own_dir, rel).ok()?;
+            return Some(driver::ModuleSource { name: format!("pkg:{}/{}", own_name, rel), text, origin: driver::Origin { package: Some(own_name.clone()), is_dep: false }, companions: all.clone() });
         }
-        let k = deps.get(first)?;
-        let module = path.join("::");
-        let t = k.template(&module)?;
-        Some((format!("kiface:{}/{}", k.pkg_id, module), t.source.clone()))
+        deps.get(first)?.module_source(path)
     }))
 }
 
@@ -1719,67 +1757,55 @@ pub fn check_package_mode(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>
     }
     let own_dir = pkg.dir.clone();
     let own_name = pkg.name.clone();
+    let origin = driver::Origin { package: Some(pkg.name.clone()), is_dep: false };
     let is_bin = modules.iter().any(|(p, _)| p.is_empty());
-    // Modules other than the entry, which the entry loads through
-    // `ALL_MODULES` (binary) or `use`s directly (library).
-    let others: Vec<Vec<String>> = modules.iter().filter(|(p, _)| !p.is_empty()).map(|(p, _)| p.clone()).collect();
-    let all_modules_text: String = others.iter().map(|p| format!("use {}\n", p.join("::"))).collect();
     let files: BTreeMap<Vec<String>, String> = modules.iter().cloned().collect();
     let deps_for_loader = deps.clone();
     let load_error: std::rc::Rc<std::cell::RefCell<Option<PkgError>>> = std::rc::Rc::default();
     let load_error_in = load_error.clone();
-    let loader = move |path: &[String]| -> Option<(String, String)> {
+    let own_origin = origin.clone();
+    let loader = move |path: &[String]| -> Option<driver::ModuleSource> {
         let first = path.first()?;
         if *first == own_name {
-            if path.len() == 2 && path[1] == ALL_MODULES {
-                return Some((format!("pkg:{}/<all modules>", own_name), all_modules_text.clone()));
-            }
             let rel = files.get(path)?;
             return match read_package_file(&own_dir, rel) {
-                Ok(text) => Some((format!("pkg:{}/{}", own_name, rel), text)),
+                Ok(text) => Some(driver::ModuleSource { name: format!("pkg:{}/{}", own_name, rel), text, origin: own_origin.clone(), companions: vec![] }),
                 Err(e) => {
                     load_error_in.borrow_mut().get_or_insert(e);
                     None
                 }
             };
         }
-        let k = deps_for_loader.get(first)?;
-        let module = path.join("::");
-        let t = k.template(&module)?;
-        Some((format!("kiface:{}/{}", k.pkg_id, module), t.source.clone()))
+        deps_for_loader.get(first)?.module_source(path)
     };
-    let (entry_name, entry_text) = match modules.iter().find(|(p, _)| p.is_empty()) {
-        Some((_, rel)) => {
-            let mut text = read_package_file(&pkg.dir, rel)?;
-            if !others.is_empty() {
-                if !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str(&format!("use {}::{}\n", pkg.name, ALL_MODULES));
-            }
-            (format!("pkg:{}/{}", pkg.name, rel), text)
-        }
-        None => (format!("pkg:{}/<package>", pkg.name), all_modules_text_for(&others)),
+    // Every module under `src/` is loaded and checked, whether or not the
+    // entry imports it. A library's entry is a stub whose only text names
+    // the package's content digest, so the entry's `source_digest` that
+    // every tool reports changes exactly when the package's files do.
+    let companions: Vec<Vec<String>> = modules.iter().filter(|(p, _)| !p.is_empty()).map(|(p, _)| p.clone()).collect();
+    let entry = match modules.iter().find(|(p, _)| p.is_empty()) {
+        Some((_, rel)) => driver::ModuleSource { name: format!("pkg:{}/{}", pkg.name, rel), text: read_package_file(&pkg.dir, rel)?, origin, companions },
+        None => driver::ModuleSource { name: format!("pkg:{}/<package>", pkg.name), text: format!("// content {}\n", pkg.digest), origin, companions },
     };
     let policy = foreign_policy(pkg, deps, is_bin)?;
-    let c = driver::check_with_foreign(driver::load(&entry_name, &entry_text, &loader), mode.opts, &policy);
+    let c = driver::check_with_foreign(driver::load_entry(entry, &loader), mode.opts, &policy);
     if let Some(e) = load_error.borrow_mut().take() {
         return Err(e);
     }
     // v1.2 Wave 3: trust.ker first: a wrapper whose certificate does not
     // bind also fails to type check (its body performs the `Foreign` its
     // declared row leaves out), and the trust error says why.
-    verify_trust(pkg, &c, &package_scope(&c, &pkg.name, is_bin))?;
+    verify_trust(pkg, &c, &PackageScope::by_prefix(&c, &pkg.name, is_bin))?;
     if !c.ok() {
         if !strict {
-            let scope = package_scope(&c, &pkg.name, is_bin);
+            let scope = PackageScope::by_prefix(&c, &pkg.name, is_bin);
             return Ok((c, scope));
         }
         return Err(check_failed(&c, &format!("package `{}`", pkg.name)));
     }
     // Only declared dependencies may be imported.
     let allowed: BTreeSet<&str> = pkg.deps.iter().map(String::as_str).collect();
-    let scope = package_scope(&c, &pkg.name, is_bin);
+    let scope = PackageScope::by_prefix(&c, &pkg.name, is_bin);
     for mi in &scope.modules {
         for item in &c.resolved.modules[*mi].ast.items {
             if let ItemKind::Use(u) = &item.kind {
@@ -1829,9 +1855,6 @@ fn foreign_policy(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>, is_bin
     Ok(policy)
 }
 
-fn all_modules_text_for(paths: &[Vec<String>]) -> String {
-    paths.iter().map(|p| format!("use {}\n", p.join("::"))).collect()
-}
 
 /// The package's compiled code: every lowered function whose origin the
 /// package owns, plus every specialized instance of a generic it consumes.
@@ -2158,7 +2181,8 @@ impl BuildCoordinator {
         if !c.ok() {
             return Err(check_failed(&c, &format!("package `{}`", root.name)));
         }
-        let program = crate::lower::lower_program(&c).map_err(|d| PkgError::new("E_BUILD_LOWER_FAILED", format!("{} diagnostics", d.len())))?;
+        let policy = ScopePolicy::for_graph(&wb.graph)?;
+        let program = super::scope::lower_confined(&c, &policy, false, false, &[]).map_err(|d| PkgError::new("E_BUILD_LOWER_FAILED", format!("{} diagnostics", d.len())))?;
         if program.entry.is_none() {
             return Err(PkgError::new("E_RUN_NO_MAIN", format!("package `{}` has no `fn main`", wb.graph.root)));
         }
@@ -2179,6 +2203,9 @@ impl BuildCoordinator {
         let root = &wb.graph.packages[&wb.graph.root];
         let (mut c, scope) = check_package_mode(root, &deps, false, self.root_mode)?;
         crate::device_checks::attach_pins(&mut c, &root.dir);
+        if c.ok() {
+            check_c_symbols(&wb.graph, &built, (&wb.graph.root, &foreign_parts(&c, &scope)))?;
+        }
         Ok((wb, c, scope))
     }
 }
@@ -2198,6 +2225,7 @@ pub fn verify_trust(pkg: &ResolvedPackage, c: &Checked, scope: &PackageScope) ->
     let trust = TrustFile::load(&pkg.dir)?;
     let r = &c.resolved;
     let policy = &r.foreign.policy;
+    let mut seen_defs: BTreeMap<DefId, String> = BTreeMap::new();
     for (name, rec) in &trust.records {
         let err = |code: &'static str, msg: String| PkgError::at(code, TRUST_FILE, rec.line, 1, msg);
         let cands: Vec<DefId> = r
@@ -2212,6 +2240,12 @@ pub fn verify_trust(pkg: &ResolvedPackage, c: &Checked, scope: &PackageScope) ->
             [] => return Err(err("E_TRUST_UNKNOWN", format!("trust.ker records `{}`, which is not a function of package `{}`", name, pkg.name))),
             _ => return Err(err("E_TRUST_UNKNOWN", format!("trust.ker records `{}`, which names {} functions of package `{}`; write its qualified name (`{}`)", name, cands.len(), pkg.name, crate::ffi::qualified_in(r, policy, cands[0])))),
         };
+        if let Some(prev) = seen_defs.insert(def, name.clone()) {
+            return Err(err(
+                "E_TRUST_DUPLICATE",
+                format!("wrapper `{}` is audited twice (as `{}` and `{}`)", r.def(def).qualified, prev, name),
+            ));
+        }
         // v1.1: `Device` is a non-erasable foreign TCB: a reviewed wrapper
         // cannot vouch for device code as `trusted pure`, whether it runs
         // it or (rc2) returns it in a closure.
@@ -2231,25 +2265,18 @@ pub fn verify_trust(pkg: &ResolvedPackage, c: &Checked, scope: &PackageScope) ->
                 ));
             }
             let ext = *direct.iter().next().unwrap();
-            // Wave 6A (F3): a wrapper taking a function could run a
-            // callback's `Foreign` (or anything else) under the review, and
-            // one returning a function could hand out the extern itself.
-            let takes_fn = crate::ffi::wrapper_takes_function(r, def)
-                || c.typed.schemes.get(&def).is_some_and(|sc| match &sc.ty {
-                    crate::types::Ty::Fn(ps, ret, _) => ps.iter().chain(std::iter::once(&**ret)).any(|p| {
-                        let mut f = false;
-                        p.walk(&mut |x| f |= matches!(x, crate::types::Ty::Fn(..)));
-                        f
-                    }),
-                    _ => false,
-                });
-            if takes_fn {
+            // The certificate's shape is judged on the wrapper's checked
+            // type alone. A wrapper taking a function could run a callback's
+            // `Foreign` (or anything else) under the review, and one
+            // returning a function could hand out the extern itself.
+            let scheme = c.typed.schemes.get(&def);
+            if scheme.is_some_and(|sc| crate::ffi::wrapper_scheme_has_function(r, &c.typed, sc)) {
                 return Err(err(
                     "E_TRUST_FOREIGN",
                     format!("trust.ker cannot certify `{}`: it takes or returns a function, and the certificate covers only its own call of `{}`, never a callback's effects or the extern as a value", name, r.def(ext).qualified),
                 ));
             }
-            if c.typed.schemes.get(&def).is_some_and(|sc| crate::ffi::mentions_foreign(r, &sc.ty)) {
+            if scheme.is_some_and(|sc| crate::ffi::wrapper_scheme_mentions_foreign(r, &c.typed, sc)) {
                 return Err(err(
                     "E_TRUST_FOREIGN_HANDLE",
                     format!("trust.ker cannot certify `{}`: its signature carries a foreign handle, whose C state can change between calls, so the wrapper is not pure", name),
@@ -2258,11 +2285,32 @@ pub fn verify_trust(pkg: &ResolvedPackage, c: &Checked, scope: &PackageScope) ->
             if r.fn_decl(def).is_some_and(|f| f.ret.is_none()) {
                 return Err(err("E_TRUST_FOREIGN", format!("the certified wrapper `{}` must declare its result type and effects (`-> T` or `-> T ! {{...}}`)", name)));
             }
+            if scheme.is_some_and(crate::ffi::wrapper_scheme_is_generic) {
+                return Err(err(
+                    "E_TRUST_FOREIGN",
+                    format!("trust.ker cannot certify `{}`: a `trusted pure` extern wrapper must have a concrete signature with no value-position type parameters or `where` bounds", name),
+                ));
+            }
+            if scheme.is_some_and(|sc| crate::ffi::wrapper_scheme_has_ctl_effect(r, &c.typed, sc)) {
+                return Err(err(
+                    "E_TRUST_FOREIGN",
+                    format!("trust.ker cannot certify `{}`: its effect row includes a `ctl` or `multi` effect, whose handler receives a first-class continuation closing over the extern call", name),
+                ));
+            }
             let symbol = r.fn_decl(ext).and_then(|f| f.c_symbol()).unwrap_or("").to_string();
             if symbol != rec.symbol {
                 return Err(err("E_TRUST_SYMBOL_MISMATCH", format!("`{}` was reviewed wrapping `{}`, but it calls `{}` (C symbol `{}`)", name, rec.symbol, r.def(ext).qualified, symbol)));
             }
             let ext_pkg = crate::ffi::module_package(r, policy, r.def(ext).module).unwrap_or_default();
+            if ext_pkg != pkg.name {
+                return Err(err(
+                    "E_TRUST_FOREIGN",
+                    format!(
+                        "trust.ker in package `{}` cannot certify `{}` around extern `{}` from package `{}`; each package's trust.ker may only certify its own [native] externs",
+                        pkg.name, name, r.def(ext).qualified, ext_pkg
+                    ),
+                ));
+            }
             let lib = policy.native.get(&ext_pkg).cloned().unwrap_or_else(|| "none".into());
             if lib != rec.foreign_lib_digest {
                 return Err(err(
@@ -2362,9 +2410,12 @@ fn native_error(e: crate::native::NativeError) -> PkgError {
 /// A `[native]` C step's error keeps its own code (`E_NATIVE_C_COMPILE`,
 /// `E_NATIVE_PKG_CONFIG_FLAG`, ...).
 fn native_c_error(e: crate::native::NativeError) -> PkgError {
-    const KEPT: [&str; 11] = [
+    const KEPT: [&str; 14] = [
         "E_EXTERN_SIG_MISMATCH",
         "E_NATIVE_C_COMPILE",
+        "E_NATIVE_CC",
+        "E_NATIVE_FORBIDDEN_ASM",
+        "E_NATIVE_PATH_ESCAPE",
         "E_NATIVE_PKG_CONFIG_FLAG",
         "E_NATIVE_PKG_CONFIG",
         "E_NATIVE_HOMEBREW",
@@ -2541,11 +2592,10 @@ impl BuildCoordinator {
             return Err(check_failed(&c, &format!("package `{}`", name)));
         }
         let roots = object_roots(&c, &scope);
-        let mut program = crate::lower::lower_program_rooted(&c, lowering.release, lowering.contracts_verify_proved, &roots).map_err(|diags| {
+        let program = super::scope::lower_confined(&c, policy, lowering.release, lowering.contracts_verify_proved, &roots).map_err(|diags| {
             let msgs: Vec<String> = diags.iter().map(|d| d.render(&c.sources)).collect();
             PkgError::new("E_BUILD_LOWER_FAILED", format!("package `{}` failed to lower:\n{}", name, msgs.join("\n")))
         })?;
-        super::scope::instrument(&mut program, policy);
         let provide: BTreeSet<String> = roots.iter().map(|d| c.resolved.def(*d).qualified.clone()).collect();
         // Compile to a private temporary name, then publish under the
         // object's own digest (an atomic rename; an existing file of that
@@ -2617,6 +2667,7 @@ impl BuildCoordinator {
         if !c.ok() {
             return Err(check_failed(&c, &format!("package `{}`", root.name)));
         }
+        check_c_symbols(&wb.graph, &built, (&root_name, &foreign_parts(&c, &scope)))?;
         let (native_c, _) = self.prepare_native_c(&wb, &c, &scope, opts, &profile)?;
         let root = &wb.graph.packages[&root_name];
         if let Some(h) = c.holes().first() {
@@ -2631,11 +2682,10 @@ impl BuildCoordinator {
             ));
         }
         let binary = if test.is_some() || root.dir.join("src/main.ker").is_file() {
-            let mut program = crate::lower::lower_program_with(&c, c.opts.release, c.opts.contracts_verify_proved).map_err(|diags| {
+            let mut program = super::scope::lower_confined(&c, &policy, c.opts.release, c.opts.contracts_verify_proved, &[]).map_err(|diags| {
                 let msgs: Vec<String> = diags.iter().map(|d| d.render(&c.sources)).collect();
                 PkgError::new("E_BUILD_LOWER_FAILED", format!("package `{}` failed to lower:\n{}", root_name, msgs.join("\n")))
             })?;
-            super::scope::instrument(&mut program, &policy);
             if let Some(id) = test {
                 let Some(func) = program.tests.iter().find(|t| crate::proptest::test_identity(&program, t.source, &t.name) == *id).map(|t| t.func) else {
                     return Err(PkgError::new("E_TEST_NOT_FOUND", format!("package `{}` has no test {:?} in {}", root_name, id.1, id.0)));
@@ -2680,7 +2730,8 @@ impl BuildCoordinator {
     }
 
     /// Use the same verified prototype stamps and C objects for test
-    /// lookup and linking. Only called after the workspace capability check.
+    /// lookup and linking. Only called after the workspace capability check
+    /// and the C symbol check of the same root check.
     pub(crate) fn prepare_native_c(&mut self, wb: &WorkspaceBuild, c: &Checked, scope: &PackageScope, opts: &NativeOptions, profile: &str) -> PkgResult<(Vec<NativeCBuild>, String)> {
         let mut builds = Vec::new();
         let mut inputs = HashBuf::new("ker.native-compile-inputs/v1");
@@ -2755,6 +2806,24 @@ impl BuildCoordinator {
             }
         }
         let homebrew_prefixes = hb.prefixes.clone();
+        let lock_files: BTreeSet<String> = super::lock::tree_files(&pkg.dir)?.into_iter().collect();
+        let mut hashed_pkg_files: BTreeSet<PathBuf> = BTreeSet::new();
+        for f in nd
+            .c_sources
+            .iter()
+            .chain(&nd.headers)
+            .chain(&nd.include_files)
+            .chain(&nd.macos.c_sources)
+            .chain(&nd.macos.headers)
+            .chain(&nd.linux.c_sources)
+            .chain(&nd.linux.headers)
+        {
+            if lock_files.contains(&f.path) {
+                if let Ok(canon) = pkg.dir.join(&f.path).canonicalize() {
+                    hashed_pkg_files.insert(canon);
+                }
+            }
+        }
         let input = NativeCompileInput {
             pkg: pkg.name.clone(),
             sources,
@@ -2775,9 +2844,9 @@ impl BuildCoordinator {
             }
             let mut hin = input.clone();
             hin.include_dirs.insert(0, pkg.dir.clone());
-            inputs.str(&crate::native::link::checked_header_digest(&hin, &headers, prototypes, opts, &out_dir).map_err(native_c_error)?);
+            inputs.str(&crate::native::link::checked_header_digest_with_hashed(&hin, Some(&hashed_pkg_files), &headers, prototypes, opts, &out_dir).map_err(native_c_error)?);
         }
-        let objects = compile_native_sources(&input, opts, &out_dir).map_err(native_c_error)?;
+        let objects = crate::native::link::compile_native_sources_with_hashed(&input, Some(&hashed_pkg_files), opts, &out_dir).map_err(native_c_error)?;
         inputs.u64(objects.len() as u64);
         for object in &objects {
             inputs.str(&object.key);

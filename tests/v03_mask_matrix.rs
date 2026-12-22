@@ -822,3 +822,781 @@ fn v03_eval_drops_very_deep_values_without_host_stack_overflow() {
         assert!(!err.contains("overflowed its stack"), "{name}:\n{err}");
     }
 }
+
+#[test]
+fn a_resume_inside_a_nested_handler_keeps_its_mask_evidence() {
+    let t = Temp::new("resume-mask");
+    // Mask[Ask] on `resume(10)` inside a nested `Ask` handler.
+    let mask_src = r#"
+effect Ask { ask() -> Int }
+effect Pause { ctl pause() -> Int }
+fn with_pause(f: () -> Int ! {Pause | e}) -> Int ! e {
+  handle f() {
+    pause() => handle { resume(10) } { ask() => resume(7) },
+  }
+}
+fn main() ! Console {
+  println(show(handle { with_pause(fn() { pause() + ask() }) } { ask() => resume(1) }))
+}
+"#;
+    let f = t.file("resume_mask.ker", mask_src);
+    assert_eq!(parity(&f), "11\n");
+
+    // MaskBehind[Ask, 1] on `resume(10)` when `fwd` both declares `Ask` and
+    // installs an inner forwarding `Ask` handler around `resume(10)`.
+    let behind_src = r#"
+effect Ask { ask() -> Int }
+effect Pause { ctl pause() -> Int }
+fn fwd(f: () -> Int ! {Pause, Ask | e}) -> Int ! {Ask | e} {
+  handle f() {
+    pause() => handle { resume(10) } { ask() => resume(ask() + 100) },
+  }
+}
+fn call_fwd(g: () -> Int ! e) -> Int ! {Ask | e} {
+  fwd(fn() { pause() + ask() * 1000 + g() })
+}
+fn main() ! Console {
+  let r = handle {
+    handle {
+      call_fwd(fn() { ask() })
+    } { ask() => resume(2) }
+  } { ask() => resume(1) }
+  println(show(r))
+}
+"#;
+    let f2 = t.file("resume_mask_behind.ker", behind_src);
+    assert_eq!(parity(&f2), "102011\n");
+}
+
+#[test]
+fn a_to_error_conversion_does_not_catch_the_callers_throw() {
+    let t = Temp::new("throw-boundary");
+    let src = r#"
+fn helper_str(flag: Bool, f: () -> Int ! e) -> Int ! {Throw[String] | e} {
+  if flag { throw("from_helper") } else { f() }
+}
+fn wrap_direct(flag: Bool, f: () -> Int ! e) -> Int ! {Throw[Error] | e} {
+  if flag { throw("dead") } else { f() }
+}
+fn wrap_call(flag: Bool, f: () -> Int ! e) -> Int ! {Throw[Error] | e} {
+  helper_str(flag, f)
+}
+fn wrap_try(flag: Bool, f: () -> Int ! e) -> Int ! {Throw[Error] | e} {
+  if flag {
+    let r: Result[Int, String] = Err("dead_try")
+    r?
+  } else {
+    f()
+  }
+}
+fn wrap_with(flag: Bool, f: () -> Int ! e) -> Int ! {Throw[Error] | e} {
+  with helper_str(flag)
+  f()
+}
+fn catch_str(body: () -> Int ! {Throw[String] | e}) -> Int ! e {
+  handle body() { throw(s) => { let _: String = s; 102 } }
+}
+fn run_case(body: () -> Int ! {Throw[Error], Throw[String]}) -> Int {
+  handle { catch_str(body) } {
+    throw(e) => { let _: Error = e; 999 },
+  }
+}
+fn main() ! Console {
+  let a = run_case(fn() { wrap_direct(false, fn() { throw("live") }) })
+  let b = run_case(fn() { wrap_direct(true, fn() { 1 }) })
+  let c = run_case(fn() { wrap_call(false, fn() { throw("live") }) })
+  let d = run_case(fn() { wrap_call(true, fn() { 1 }) })
+  let e = run_case(fn() { wrap_try(false, fn() { throw("live") }) })
+  let f = run_case(fn() { wrap_try(true, fn() { 1 }) })
+  let g = run_case(fn() { wrap_with(false, fn() { throw("live") }) })
+  let h = run_case(fn() { wrap_with(true, fn() { 1 }) })
+  println("{a} {b} {c} {d} {e} {f} {g} {h}")
+}
+"#;
+    let f = t.file("throw_boundary.ker", src);
+    assert_eq!(parity(&f), "102 999 102 999 102 999 102 999\n");
+}
+
+#[test]
+fn open_dir_callbacks_keep_their_mask_evidence() {
+    let t = Temp::new("open-dir-mask");
+    let src = r#"
+effect Ask { ask() -> Int }
+fn sneaky_cb(f: () -> Int ! e) -> (Int, Int) ! {ReadFS, Throw[IoError] | e} {
+  handle {
+    let a = ask()
+    let b = fs::open_read_dir(".", fn(_d) { let r = f(); fn trigger() { () }; r })
+    (a, b)
+  } { ask() => resume(7) }
+}
+fn sneaky_with(f: () -> Int ! e) -> (Int, Int) ! {ReadFS, Throw[IoError] | e} {
+  handle {
+    let a = ask()
+    let b = {
+      with _d <- fs::open_read_dir(".")
+      let r = f()
+      fn trigger() { () }
+      r
+    }
+    (a, b)
+  } { ask() => resume(7) }
+}
+fn main() ! {Console, ReadFS, Throw[IoError]} {
+  let (a1, b1) = handle { sneaky_cb(fn() { ask() }) } { ask() => resume(1) }
+  let (a2, b2) = handle { sneaky_with(fn() { ask() }) } { ask() => resume(1) }
+  println("{a1} {b1} {a2} {b2}")
+}
+"#;
+    let f = t.file("open_dir_mask.ker", src);
+    assert_eq!(parity(&f), "7 1 7 1\n");
+}
+
+#[test]
+fn with_takes_any_callee_expression_and_capability_operations() {
+    let t = Temp::new("with-cap");
+    let src = r#"
+struct Middleware { run: (() -> Int) -> Int }
+cap effect BoxCap {
+  ctl run_in(k: () -> Int) -> Int,
+  get(x: Int) -> Int,
+  add(x: Int, y: Int) -> Int,
+}
+fn apply_one(f: (Int) -> Int ! e, x: Int) -> Int ! e { f(x) }
+fn crossing_field(mw: Middleware, early: Bool) -> Int {
+  with mw.run()
+  if early { return 115 }
+  42
+}
+fn main() ! Console {
+  // 1. `with` on a struct field (`mw.run()` and bare `mw.run`)
+  let mw = Middleware { run: fn(k) { k() + 100 } }
+  let r1: Int = {
+    with mw.run()
+    42
+  }
+  let r1b: Int = {
+    with mw.run
+    42
+  }
+  // 2. `with` on a parenthesized lambda expression
+  let r2: Int = {
+    with (fn(k: () -> Int) { k() + 1 })()
+    41
+  }
+  // 3. `with` on a struct field with a crossing `return` (`with_crossing`)
+  let r3: Int = crossing_field(mw, true)
+  // 4. `with h.run_in()` on a capability operation (fast path & crossing path)
+  let r4: Int = handle {
+    with h.run_in()
+    42
+  } as h {
+    run_in(k) => resume(k() + 10),
+    get(x) => resume(x + 1),
+    add(x, y) => resume(x + y),
+  }
+  // 5. Piped (`41 |> h.get`, `10 |> h.add(5, _)`) and first-class (`let f = h.get`, `({ h.get })(41)`) cap ops
+  let r6: Int = handle {
+    let a = 41 |> h.get
+    let b = 10 |> h.add(5, _)
+    let f = h.get
+    let c = f(41)
+    let d = ({ h.get })(41)
+    let e = apply_one(h.get, 41)
+    a + b + c + d + e
+  } as h {
+    run_in(k) => resume(k()),
+    get(x) => resume(x + 1),
+    add(x, y) => resume(x + y),
+  }
+  println("{r1} {r1b} {r2} {r3} {r4} {r6}")
+}
+"#;
+    let f = t.file("with_cap.ker", src);
+    // r1 = 142, r1b = 142, r2 = 42, r3 = 115, r4 = 52, r6 = 42 + 15 + 42 + 42 + 42 = 183
+    assert_eq!(parity(&f), "142 142 42 115 52 183\n");
+}
+
+/// A clause runs outside the handlers it suspended, so a `break` in the rest
+/// of the block that `with h.run_in()` hands it has no loop to leave: the
+/// evaluator and native code both trap when one is taken.
+#[test]
+fn a_break_out_of_a_capability_operation_finds_no_loop() {
+    let t = Temp::new("crossing-cap");
+    for (never, code, out) in [("false", 0, "53\n"), ("true", 3, "")] {
+        let src = format!(
+            r#"cap effect BoxCap {{ ctl run_in(k: () -> Int) -> Int }}
+fn main() ! Console {{
+  println(show(handle {{
+    var total = 0
+    while total == 0 {{
+      let never = {never}
+      total = {{
+        with h.run_in()
+        if never {{ break }}
+        42
+      }}
+    }}
+    total
+  }} as h state n = 0 {{
+    run_in(k) => {{ n = n + 1; resume(k() + 10) }},
+    return(v) => v + n,
+  }}))
+}}
+"#
+        );
+        let f = t.file("crossing_cap.ker", &src);
+        let (ec, eo, ee) = eval(&f);
+        assert_eq!((ec, eo.as_str()), (code, out), "{ee}");
+        assert!(code == 0 || ee.contains("E_PROMPT_EXITED"), "{ee}");
+        let (nc, no, ne) = native_asan(&f);
+        assert_eq!((nc, program_output(&no).as_str()), (code, out), "{ne}");
+        assert!(code == 0 || ne.contains("can't leave its `with` block from here"), "{ne}");
+    }
+}
+
+/// `resume` takes the handler state as it is where it is used, so an
+/// assignment that can run after that is refused: whether `resume` was called
+/// or taken as a value, and wherever the value went.
+#[test]
+fn handler_state_commits_at_resume_and_cannot_change_after_it_is_used() {
+    let t = Temp::new("pipe-resume");
+    // Stateless and stateful `x |> resume` agree on eval and native and
+    // commit the updated handler state.
+    let src = r#"
+effect Ask { ctl ask() -> Int }
+fn main() ! Console {
+  let a = handle { ask() + 1 } {
+    ask() => 41 |> resume,
+  }
+  let (b, st1) = handle { ask() + 1 } state s = 10 {
+    ask() => { s = 99; 5 |> resume },
+    return(v) => (v, s),
+  }
+  println("{a} {b} {st1}")
+}
+"#;
+    let f = t.file("pipe_resume.ker", src);
+    assert_eq!(parity(&f), "42 6 99\n");
+
+    let h = |body: &str| {
+        format!(
+            "effect E {{ ctl op() -> Int }}
+effect F {{ ctl other() -> Int }}
+fn main() ! Console {{
+  let (v, st) = handle {{ op() + 1 }} state n = 1 {{
+    op() => {{ {body} }},
+    return(x) => (x, n),
+  }}
+  println(\"{{v}} {{st}}\")
+}}
+"
+        )
+    };
+    for body in [
+        "let r = resume(5); n = 99; r",
+        "let r = 5 |> resume; n = 99; r",
+        "let k = resume; n = 99; k(5)",
+        "let k = fn(x: Int) { resume(x) }; n = 99; k(5)",
+        "let k = fn(x: Int) { x |> resume }; n = 99; k(5)",
+        "fn g(x: Int) { resume(x) }; n = 99; g(5)",
+        "let r = { go: resume }; n = 99; (r.go)(5)",
+        "let (m, _) = (1, resume); n = 99; resume(m)",
+        "var k = fn(x: Int) { (x, 0) }; if n == 1 { k = fn(x: Int) { resume(x) } }; n = 99; k(5)",
+        // One alternative used it; a guard runs before the arms below it.
+        "if n == 1 { let _ = resume; () }; n = 99; resume(5)",
+        "match 0 { _ if { let _ = resume(5); false } => (0, 0), _ => { n = 99; (0, n) } }",
+        "match n { 1 => { let _ = resume; () }, _ => () }; n = 99; resume(5)",
+        // In another handler's body and clauses.
+        "let k = resume; let r = handle { let _ = other(); (0, 0) } { other() => k(5) }; n = 99; r",
+        "let r = handle { resume(5) } { other() => (0, 0) }; n = 99; r",
+        // An assignment above the use that runs again after it.
+        "var r = (0, 0); for x in [1, 2] { n = n + x; let k = resume; r = k(x) }; r",
+        "var r = (0, 0); while r.0 < 3 { n += 1; r = (fn() { resume(5) })() }; r",
+        "let k = resume; let r = 5 |> k; n = 99; r",
+        "let k = resume; let r = 5 |> k(_); n = 99; r",
+    ] {
+        let c = ker::driver::check_str("state_after_resume.ker", &h(body));
+        assert!(c.diagnostics.iter().any(|d| d.code == "E_STATE_AFTER_RESUME"), "{body}: expected E_STATE_AFTER_RESUME, got:\n{}", c.render());
+    }
+    for (body, want) in [
+        ("n = 99; let k = resume; k(5)", "6 99\n"),
+        ("n = 99; let r = { go: fn(x: Int) { resume(x) } }; (r.go)(5)", "6 99\n"),
+        ("if n == 1 { n = 98 } else { () }; n += 1; fn g(x: Int) { x |> resume }; g(5)", "6 99\n"),
+        ("match 0 { 1 => resume(1), _ => { n = 99; 5 |> resume } }", "6 99\n"),
+        ("for x in [1, 2] { n = n * 10 + x }; let k = resume; k(5)", "6 112\n"),
+    ] {
+        let (code, out, err) = eval(&t.file("state_before_resume.ker", &h(body)));
+        assert_eq!((code, out.as_str()), (0, want), "{body}: {err}");
+    }
+}
+
+#[test]
+fn throw_convert_at_tracks_pattern_loop_and_var_locals() {
+    let t = Temp::new("throw-convert-locals");
+    let src = r#"
+struct MyErr { code: Int }
+impl ToError[MyErr] { fn to_error(e) { to_error("code={e.code}") } }
+fn maybe_fail(x: Int, y: Int) -> Int ! Throw[MyErr] {
+  if x < 0 { throw(MyErr { code: y }) } else { x + y }
+}
+fn run(opt: Option[(Int, Int)]) -> Int ! Throw[Error] {
+  var acc = 0
+  for i in [1, 2] {
+    acc = acc + maybe_fail(i, i * 10)
+  }
+  match opt {
+    Some((a, b)) => acc + maybe_fail(a, b),
+    None => acc,
+  }
+}
+fn main() ! Console {
+  let ok_v = handle { run(Some((3, 4))) } { throw(_) => -1 }
+  let err_v = handle { run(Some((-1, 99))) } { throw(e) => { println(e.message()); -2 } }
+  println("{ok_v} {err_v}")
+}
+"#;
+    let f = t.file("throw_locals.ker", src);
+    assert_eq!(parity(&f), "code=99\n40 -2\n");
+}
+
+#[test]
+fn parametric_mask_behind_is_computed_after_monomorphization() {
+    let t = Temp::new("mask-behind");
+    // 1. Ordinary built-in `Throw[a]` + `Throw[String]` plus non-matching `a = Int`.
+    let src1 = r#"
+fn try_or_abort(fallback: r, body: () -> r ! {Throw[a] | e}) -> r ! {Throw[String] | e} {
+  handle body() {
+    throw(_) => fallback,
+  }
+}
+fn fail_outer_str() -> String ! {Throw[Int], Throw[String]} {
+  let _: String = throw("outer-err")
+  let _: Int = throw(1)
+  "ok"
+}
+fn main() ! Console {
+  let out1 = handle {
+    try_or_abort("recovered", fn() { throw("inner-err") })
+  } {
+    throw(msg) => "OUTER_CAUGHT:" ++ msg,
+  }
+  let out2 = handle {
+    try_or_abort("recovered-int", fn() {
+      let _: Int = throw(99)
+      "ok"
+    })
+  } {
+    throw(msg) => "OUTER_CAUGHT:" ++ msg,
+  }
+  let out3 = handle {
+    try_or_abort("unused", fail_outer_str)
+  } {
+    throw(msg) => "OUTER_CAUGHT:" ++ msg,
+  }
+  println("{out1}|{out2}|{out3}")
+}
+"#;
+    let f1 = t.file("throw.ker", src1);
+    assert_eq!(parity(&f1), "recovered|recovered-int|OUTER_CAUGHT:outer-err\n");
+
+    // 2. Zero-handler polymorphic forwarding.
+    let src2 = r#"
+effect Ask[a] { ask() -> a }
+fn pass(f: () -> a ! {Ask[a] | e}) -> a ! {Ask[a], Ask[Int] | e} { f() }
+fn with_ask(v: Int, f: () -> Int ! {Ask[Int] | e}) -> Int ! e {
+  handle f() { ask() => resume(v) }
+}
+fn call_pass() -> Int ! {Ask[Int], Ask[Int]} { pass(fn() { ask() }) }
+fn outer_body() -> Int ! {Ask[Int]} { with_ask(7, call_pass) }
+fn main() ! Console { println(show(with_ask(1, outer_body))) }
+"#;
+    let f2 = t.file("zero_handler.ker", src2);
+    assert_eq!(parity(&f2), "7\n");
+}
+
+#[test]
+fn an_open_parametric_handler_masks_its_own_label_for_callbacks() {
+    let t = Temp::new("open-handler");
+    // 1. Nested open parametric handlers: `with_header` masks its own
+    //    `Emit[String]` so `f()`'s `emit("from_cb")` reaches `outer`, not `inner`.
+    let src = r#"
+effect Emit[a] { emit(x: a) -> Unit }
+fn with_header(hdr: String, f: () -> Unit ! e) -> Unit ! {Emit[String] | e} {
+  emit(hdr)
+  f()
+}
+fn main() ! Console {
+  let (inner, outer) = handle {
+    handle {
+      with_header("hdr", fn() { emit("from_cb") })
+    } state inn = [] {
+      emit(x) => { let _: String = x; inn = push(inn, x); resume() },
+      return(_) => inn,
+    }
+  } state out = [] {
+    emit(x) => { let _: String = x; out = push(out, x); resume() },
+    return(inn) => (inn, out),
+  }
+  // Single open handler control: both emissions still collapse via `Dup` to the one handler.
+  let single = handle {
+    with_header("hdr", fn() { emit("from_cb") })
+  } state s = [] {
+    emit(x) => { let _: String = x; s = push(s, x); resume() },
+    return(_) => s,
+  }
+  println("inner={show(inner)} outer={show(outer)} single={show(single)}")
+}
+"#;
+    let f = t.file("emit.ker", src);
+    assert_eq!(parity(&f), "inner=[\"hdr\"] outer=[\"from_cb\"] single=[\"hdr\", \"from_cb\"]\n");
+}
+
+#[test]
+fn parametric_masks_know_which_own_labels_are_in_front() {
+    let t = Temp::new("mask-positions");
+    let src = r#"
+effect Ask[a] { ask() -> a }
+fn hi(f: () -> r ! {Ask[Int] | e}) -> r ! e { handle f() { ask() => resume(9) } }
+fn wrap(f: () -> a ! {Ask[a] | e}) -> a ! {Ask[a] | e} { hi(fn() { f() }) }
+// Unconsumed, consumed, unconsumed once `a` is `Int`.
+fn pick(x: a) -> a ! Ask[a] { let y = ask(); if true { y } else { x } }
+fn both(g: () -> a ! {Ask[a] | e}) -> a ! {Ask[a] | e} { g() }
+fn inter(f: () -> a ! {Ask[a] | e}, x: a) -> a ! {Ask[a] | e} {
+  hi(fn() { handle { f() } { ask() => resume(x) } })
+}
+fn behind(f: () -> a ! {Ask[a] | e}, x: a) -> a ! e { handle hi(fn() { f() }) { ask() => resume(x) } }
+fn main() ! Console {
+  println(show(handle { wrap(fn() { ask() }) } { ask() => resume(1) }))
+  println(show(handle { inter(fn() { ask() }, 5) } { ask() => resume(1) }))
+  println(show(handle { behind(fn() { ask() + 100 * both(fn() { ask() }) }, 5) } { ask() => resume(1) }))
+  println(show(handle { both(fn() { pick(3) }) } { ask() => resume(1) }))
+  println(handle { wrap(fn() { ask() ++ "!" }) } { ask() => resume("s") })
+}
+"#;
+    let f = t.file("positions.ker", src);
+    assert_eq!(parity(&f), "1\n5\n505\n1\ns!\n");
+}
+
+/// Two named handlers in one function, each called across the other, also
+/// when a clause enters the same function again: each call finds the
+/// activation its own handle names.
+#[test]
+fn named_handlers_may_call_each_other_and_reenter() {
+    let t = Temp::new("named-siblings");
+    let src = |clause: &str| {
+        format!(
+            r#"cap effect Count {{ add(d: Int) -> Unit }}
+cap effect Ask {{ ctl ask(n: Int) -> Int }}
+fn go(n: Int) -> (Int, Int) ! Diverge {{
+  handle {{
+    handle {{
+      hits.add(n)
+      let y = q.ask(n)
+      hits.add(y)
+      y
+    }} as hits state s = 0 {{
+      return(r) => (r, s),
+      add(d) => {{ s += d
+        resume() }},
+    }}
+  }} as q {{
+    return(r) => r,
+    ask(k) => {clause}
+  }}
+}}
+fn main() ! {{Console, Diverge}} {{ println(show(go(3))) }}
+"#
+        )
+    };
+    let p = t.file("tail.ker", &src("resume(k * 2)"));
+    assert_eq!(parity(&p).trim(), "(6, 9)");
+    let p = t.file("reenter.ker", &src("resume(if k > 0 { go(k - 1).0 + 1 } else { 5 })"));
+    assert_eq!(parity(&p).trim(), "(8, 11)");
+}
+
+#[test]
+fn named_handler_other_site_op_seeds_captured_closures_and_args() {
+    let t = Temp::new("named-other-site-seed");
+
+    // 1. Outer named handler captures a local pure closure; unrelated closure in main
+    // must not poison inner named handler `hits` via `call_unknown`.
+    let cap_ok = r#"cap effect Count { add(d: Int) -> Unit }
+cap effect Ask { ctl ask(n: Int) -> Int }
+
+fn bump(f: (Int) -> Unit ! e, d: Int) -> Unit ! e { f(d) }
+
+fn go(n: Int) -> (Int, Int) {
+  let h = fn(x: Int) { x * 2 }
+  handle {
+    handle {
+      bump(fn(d) { hits.add(d) }, n)
+      let y = q.ask(n)
+      bump(fn(d) { hits.add(d) }, y)
+      y
+    } as hits state s = 0 {
+      return(r) => (r, s),
+      add(d) => { s += d; resume() },
+    }
+  } as q {
+    return(r) => r,
+    ask(k) => resume(h(k)),
+  }
+}
+
+fn main() ! Console {
+  let unused_clo = fn(x: Int) { go(x).0 }
+  println(show(go(3)))
+  if false { println(show(unused_clo(1))) } else { () }
+}
+"#;
+    assert_eq!(parity(&t.file("cap_ok.ker", cap_ok)).trim(), "(6, 9)");
+
+    // 2. Call-site closure argument passed to another named handler's op:
+    // `unused_clo` only re-enters `inner`, so `Ask` is safe and `Count` passes
+    // only because `other_site_op` forwards `fn(x) { x * 2 }` into `ask`'s clause.
+    let arg_ok = r#"cap effect Count { add(d: Int) -> Unit }
+cap effect Ask { ctl ask(n: Int, f: (Int) -> Int) -> Int }
+
+fn bump(f: (Int) -> Unit ! e, d: Int) -> Unit ! e { f(d) }
+
+fn go(n: Int) -> (Int, Int) {
+  handle {
+    fn inner(k: Int) {
+      handle {
+        bump(fn(d) { hits.add(d) }, k)
+        let y = q.ask(k, fn(x) { x * 2 })
+        bump(fn(d) { hits.add(d) }, y)
+        y
+      } as hits state s = 0 {
+        return(r) => (r, s),
+        add(d) => { s += d; resume() },
+      }
+    }
+    let unused_clo = fn(x: Int) { inner(x).0 }
+    if false { let _ = unused_clo(1); () } else { () }
+    inner(n)
+  } as q {
+    return(r) => r,
+    ask(k, f) => resume(f(k)),
+  }
+}
+
+fn main() ! Console {
+  println(show(go(3)))
+}
+"#;
+    assert_eq!(parity(&t.file("arg_ok.ker", arg_ok)).trim(), "(6, 9)");
+
+    // 3. A captured closure that re-enters `go`.
+    let cap_reenter = r#"cap effect Count { add(d: Int) -> Unit }
+cap effect Ask { ctl ask(n: Int) -> Int }
+
+fn bump(f: (Int) -> Unit ! e, d: Int) -> Unit ! e { f(d) }
+
+fn go(n: Int) -> (Int, Int) ! Diverge {
+  let h = fn(x: Int) { if x > 0 { go(x - 1).0 + 1 } else { 5 } }
+  handle {
+    handle {
+      bump(fn(d) { hits.add(d) }, n)
+      let y = q.ask(n)
+      bump(fn(d) { hits.add(d) }, y)
+      y
+    } as hits state s = 0 {
+      return(r) => (r, s),
+      add(d) => { s += d; resume() },
+    }
+  } as q {
+    return(r) => r,
+    ask(k) => resume(h(k)),
+  }
+}
+
+fn main() ! {Console, Diverge} {
+  println(show(go(3)))
+}
+"#;
+    let p_re = t.file("cap_reenter.ker", cap_reenter);
+    assert_eq!(parity(&p_re).trim(), "(8, 11)");
+}
+
+#[test]
+fn row_coercion_routing_masks_dups_and_permutations() {
+    let t = Temp::new("row-coercion-routing");
+    // Flexible-tail inversion through id_run / with + private masked handler
+    // must never hijack caller's polymorphic Ask[a].
+    let inversion = t.file(
+        "inversion.ker",
+        r#"
+effect Ask[a] { ask() -> a }
+fn h_int(v: Int, f: () -> r ! {Ask[Int] | e}) -> r ! e { handle f() { ask() => resume(v) } }
+fn h_a(v: a, f: () -> r ! {Ask[a] | e}) -> r ! e { handle f() { ask() => resume(v) } }
+fn id_run(f: () -> r ! e) -> r ! e { f() }
+fn wrap(x: a, f: () -> a ! {Ask[a] | e}) -> a ! e {
+  h_a(x, fn() { h_int(99, fn() { id_run(fn() { f() }) }) })
+}
+fn wrap_with(x: a, f: () -> a ! {Ask[a] | e}) -> a ! e {
+  h_a(x, fn() {
+    h_int(99, fn() {
+      with id_run
+      f()
+    })
+  })
+}
+fn wrap_closed(x: a, f: () -> a ! Ask[a]) -> a {
+  h_a(x, fn() { h_int(99, fn() { f() }) })
+}
+fn wrap_flex_pair(x: a, fa: () -> a ! Ask[a], fi: () -> Int ! {Ask[Int] | e}) -> (a, Int) ! e {
+  h_a(x, fn() { h_int(99, fn() { id_run(fn() { (fa(), fi()) }) }) })
+}
+fn main() ! Console {
+  println(show(wrap(1, fn() { ask() })))
+  println(show(wrap_with(1, fn() { ask() })))
+  println(show(wrap_closed(1, fn() { ask() })))
+  println(show(wrap_flex_pair(1, fn() { ask() }, fn() { ask() })))
+}
+"#,
+    );
+    assert_eq!(parity(&inversion), "1\n1\n1\n(1, 99)\n");
+
+    // Contracted duplicate labels under a private masked handler + depth-1 contraction.
+    let contracted = t.file(
+        "contracted.ker",
+        r#"
+effect Ask[a] { ask() -> a }
+fn secret(f: () -> r ! {Ask[Int] | e}) -> r ! e { handle f() { ask() => resume(99) } }
+fn wrap_dup(f: () -> a ! {Ask[a], Ask[a] | e}) -> a ! {Ask[a], Ask[a] | e} {
+  secret(fn() { f() })
+}
+fn dup_depth1(f: () -> (a, b) ! {Ask[a], Ask[b], Ask[b] | e}) -> (a, b) ! {Ask[a], Ask[b] | e} {
+  f()
+}
+fn read_ab(fa: () -> a ! {Ask[a] | e}, fb: () -> b ! {Ask[b] | e}) -> (a, b) ! {Ask[a], Ask[b], Ask[b] | e} {
+  (fa(), fb())
+}
+fn main() ! Console {
+  let r1 = handle { handle { wrap_dup(fn() { ask() }) } { ask() => resume(1) } } { ask() => resume(2) }
+  let r2 = handle {
+    handle {
+      dup_depth1(fn() { read_ab(fn() { ask() }, fn() { ask() }) })
+    } { ask() => resume(1) }
+  } { ask() => resume(2) }
+  println(show(r1))
+  println(show(r2))
+}
+"#,
+    );
+    assert_eq!(parity(&contracted), "1\n(1, 2)\n");
+
+    // Parametric row reordering (direct swap and swap across an unconsumed middle handler).
+    let reordered = t.file(
+        "reordered.ker",
+        r#"
+effect Ask[a] { ask() -> a }
+fn callee(f: () -> a ! {Ask[a] | e}, g: () -> b ! {Ask[b] | e}) -> (a, b) ! {Ask[b], Ask[a] | e} {
+  (f(), g())
+}
+fn caller(f: () -> a ! {Ask[a] | e}, g: () -> b ! {Ask[b] | e}) -> (a, b) ! {Ask[a], Ask[b] | e} {
+  callee(f, g)
+}
+fn caller_mid(f: () -> a ! {Ask[a] | e}, g: () -> b ! {Ask[b] | e}) -> (a, b) ! {Ask[a], Ask[Int], Ask[b] | e} {
+  callee(f, g)
+}
+fn main() ! Console {
+  let r1 = handle { handle { caller(fn() { ask() }, fn() { ask() }) } { ask() => resume(1) } } { ask() => resume(2) }
+  let r2 = handle {
+    handle {
+      handle { caller_mid(fn() { ask() }, fn() { ask() }) } { ask() => resume(1) }
+    } { ask() => resume(99) }
+  } { ask() => resume(2) }
+  println(show(r1))
+  println(show(r2))
+}
+"#,
+    );
+    assert_eq!(parity(&reordered), "(1, 2)\n(1, 2)\n");
+
+    // A record-row effect argument is part of the label in mask evidence too:
+    // the private `Query[{v: Int}]` handler is masked for the same row and
+    // invisible to a different one (including the empty row).
+    let rows = t.file(
+        "record_rows.ker",
+        r#"
+effect Query[r] { query(x: {id: Int | r}) -> Int }
+fn shield(f: () -> Int ! e) -> Int ! e {
+  handle { let _ = query({id: 0, v: 0}); f() } { query(x) => resume(99) }
+}
+fn main() ! Console {
+  let a = handle { shield(fn() { query({id: 1, v: 1}) }) } { query(x) => resume(1) }
+  let b = handle { shield(fn() { query({id: 2, z: true}) }) } { query(x) => resume(2) }
+  let c = handle { shield(fn() { query({id: 3}) }) } { query(x) => resume(3) }
+  println(show((a, b, c)))
+}
+"#,
+    );
+    assert_eq!(parity(&rows), "(1, 2, 3)\n");
+}
+
+#[test]
+fn a_scoped_handlers_body_may_perform_effects_handled_outside() {
+    let t = Temp::new("scoped-outer-effect");
+    let counter = "cap effect Counter { inc() -> Int }\neffect Log { log(s: String) -> Int }\neffect Pick { multi pick() -> Bool }\n";
+    let inner = "fn inner(d: Int) -> Int ! {Log} {
+  handle { let f = fn() { a.inc() + log(\"x\") }; f() * 10 + f() } as a state n = d { return(x) => x * 100 + n, inc() => { n += 1; resume(n) } }
+}
+";
+    let plain = t.file("plain.ker", &format!("{counter}{inner}fn main() ! Console {{ println(show(handle inner(1) {{ log(s) => resume(5) }})) }}\n"));
+    assert_eq!(parity(&plain), "7803\n");
+    let aborts = t.file("stateful.ker", &format!("{counter}{inner}fn main() ! Console {{ println(show(handle inner(1) state k = 0 {{ return(x) => (x, k), log(s) => {{ k += 1; resume(k) }} }})) }}\n"));
+    assert_eq!(parity(&aborts), "(3503, 2)\n");
+
+    // `let k = resume; k(x)` is `resume(x)`, also in a handler inside a scope.
+    let renamed = t.file(
+        "renamed.ker",
+        "effect Step { ctl step() -> Unit }
+fn start(body: () -> Unit ! Step) -> Int { handle body() { return(_) => 1, step() => { let k = resume; k(()) + 1 } } }
+fn run() -> Int { var now = 0; let tick = fn() { now += 1; now }; let _ = tick(); let n = start(fn() { step() }); n * 10 + tick() }
+fn main() ! Console { println(show(run())) }\n",
+    );
+    assert_eq!(parity(&renamed), "22\n");
+
+    // The outer handler's clause enters the same scope again.
+    let again = t.file(
+        "again.ker",
+        &format!("{counter}{inner}fn main() ! Console {{ println(show(handle inner(1) {{ log(s) => {{ let q = handle inner(9) {{ log(t) => resume(1) }}; resume(q) }} }})) }}\n"),
+    );
+    assert_eq!(parity(&again), "13434403\n");
+}
+
+/// An operation of a generic capability effect that mentions only some of
+/// its effect's parameters still reaches the handle it is performed
+/// through: the others come from the handle's type, in every
+/// specialization of the function holding the handler.
+#[test]
+fn cap_operation_takes_unmentioned_effect_arguments_from_its_handle() {
+    let t = Temp::new("cap-unmentioned-args");
+    let p = t.file(
+        "cap.ker",
+        r#"cap effect E[a, b] { get(x: a) -> a, tag(y: b) -> Int }
+
+fn bump(f: (Int) -> Int ! e, n: Int) -> Int ! e { f(n) + f(n) }
+
+fn run(z: b, size: (b) -> Int) -> Int {
+  handle {
+    let s = h.tag(z)
+    bump(fn(n) { h.get(n) }, s) + h.get(1)
+  } as h {
+    return(r) => r,
+    get(x) => resume(x + 1),
+    tag(y) => resume(size(y)),
+  }
+}
+
+fn main() ! Console {
+  println(show(run(7, fn(i) { i * 10 })))
+  println(show(run("abcd", fn(s) { len(s) })))
+  println(show(run(true, fn(t) { if t { 3 } else { 4 } })))
+}
+"#,
+    );
+    assert_eq!(parity(&p), "144\n12\n10\n");
+}

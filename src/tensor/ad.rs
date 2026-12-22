@@ -812,6 +812,11 @@ impl DiffGraph {
     }
 
     pub fn dot(&mut self, a: NodeId, b: NodeId) -> AResult<NodeId> {
+        self.check(a)?;
+        self.check(b)?;
+        if self.shape(a).len() != 1 || self.shape(b).len() != 1 {
+            return gerr("dot expects rank-1 operands".into());
+        }
         self.dot_general(a, b, DotDims { lhs_contract: vec![0], rhs_contract: vec![0], ..DotDims::default() })
     }
 

@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::*;
 use crate::diag::Diagnostic;
 use crate::infer::Typed;
-use crate::resolve::{DefId, DefKind, LocalId, Res, Resolved, ValueRef};
+use crate::resolve::{CallableId, DefId, DefKind, LocalId, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::totality::Child;
 
@@ -165,6 +165,134 @@ struct TotalDecreases<'r> {
     measure: &'r Expr,
 }
 
+/// The state that belongs to the body being walked. Checking another body
+/// (probing a callee or a `let` initializer, a local `fn`, a summary) swaps
+/// the whole of it in and out with [`Prover::scoped`], so nothing set for
+/// one body can leak into the next.
+#[derive(Clone)]
+struct Ctx<'r> {
+    /// Source of the body being walked.
+    source: SourceId,
+    /// Collect call-site violations and `total fn` obligations only during the main walk.
+    report_calls: bool,
+    /// Currently checking the body of a `total fn` (enforces `E_TOTAL_OBLIGATION`).
+    in_total: bool,
+    /// Enclosing function name (used in `E_TOTAL_OBLIGATION` diagnostics).
+    cur_fn_name: String,
+    /// Active `total fn` termination measure being statically proved.
+    cur_decreases: Option<TotalDecreases<'r>>,
+    /// Whether the function being checked may take a `requires`: an impl of
+    /// a trait method may not (`E_IMPL_REQUIRES`).
+    may_lift_requires: bool,
+    /// When the function being checked is total because the trait it
+    /// implements declares the method `total`: that method's name. Dropping
+    /// `total` from the impl would not lift its obligations.
+    trait_total: Option<String>,
+    /// Whether every recursive call of the active `total fn` statically proved `decreases`.
+    decreases_all_proved: bool,
+    /// Set when the expression being evaluated may trap
+    /// (overflow, division by zero, a failing `assert` or callee contract,
+    /// an unknown callee, ...). A condition that may trap is never `Proved`:
+    /// erasing it would erase the trap.
+    trap: bool,
+    /// Subset of `trap` for non-overflow domain traps (used by `CalleeRequires`
+    /// inside `total fn`, since 64-bit `Int` overflow sits outside `total fn`
+    /// domain obligations).
+    domain_trap: bool,
+    /// Instantiated `Data[t]` predicates in scope for the function being
+    /// checked (discharges `shared::new`, never `shared::swap`).
+    cur_data_givens: Vec<crate::types::Ty>,
+    /// Functions whose preconditions are being evaluated (a contract that
+    /// reaches its own function is rejected elsewhere; here it is unknown).
+    checking: Vec<NodeId>,
+    /// Locals a condition being assumed may have changed while it was
+    /// evaluated: `assume` derives no fact from a comparison or
+    /// membership test that mentions one, since re-reading it in the
+    /// post-condition environment would describe the new value, not the
+    /// one the test saw.
+    stale: HashSet<NodeId>,
+}
+
+/// One part of the hint for an obligation of code checked as `total`.
+#[derive(Clone, Copy)]
+pub(super) enum Hint<'a> {
+    /// Something the code itself can do.
+    Do(&'a str),
+    /// Adding or strengthening the function's `requires`.
+    Lift(&'a str),
+    /// Dropping `total`, as an option of the list.
+    Drop(&'a str),
+    /// Dropping `total`, as a sentence of its own after the list.
+    DropSentence(&'a str),
+}
+
+/// The usual last option of an obligation's hint.
+const DROP_TOTAL: Hint<'static> = Hint::Drop("drop `total`");
+
+impl Diagnostic {
+    /// Finish an obligation's diagnostic with the hint `parts` make for the
+    /// function `ctx` is checking: the options joined as a list
+    /// (`a, b, or c.`), leaving out a `requires` it may not take and a
+    /// `total` that isn't its to drop, plus a note saying where the `total`
+    /// comes from when that is the trait.
+    fn total_hint(self, ctx: &Ctx<'_>, parts: &[Hint<'_>]) -> Diagnostic {
+        let may_drop = ctx.trait_total.is_none();
+        let list: Vec<&str> = parts
+            .iter()
+            .filter_map(|p| match *p {
+                Hint::Do(s) => Some(s),
+                Hint::Lift(s) => ctx.may_lift_requires.then_some(s),
+                Hint::Drop(s) => may_drop.then_some(s),
+                Hint::DropSentence(_) => None,
+            })
+            .collect();
+        let mut h = match list.split_last() {
+            Some((last, [])) => last.to_string(),
+            Some((last, init)) => format!("{}, or {last}", init.join(", ")),
+            None => String::new(),
+        };
+        if let Some(first) = h.get(..1) {
+            let up = first.to_uppercase();
+            h.replace_range(..1, &up);
+        }
+        h.push('.');
+        for p in parts {
+            if let (Hint::DropSentence(s), true) = (p, may_drop) {
+                h.push(' ');
+                h.push_str(s);
+                h.push('.');
+            }
+        }
+        let d = self.with_hint(h);
+        match &ctx.trait_total {
+            Some(m) => d.with_note(format!("The trait declares `{m}` `total`, so every impl of it is checked as total code.")),
+            None => d,
+        }
+    }
+}
+
+impl<'r> Ctx<'r> {
+    /// A fresh context for walking a body as `total` code and reporting its
+    /// obligations.
+    fn total(cur_fn_name: String, source: SourceId, cur_data_givens: Vec<crate::types::Ty>, cur_decreases: Option<TotalDecreases<'r>>) -> Self {
+        Ctx {
+            source,
+            report_calls: true,
+            in_total: true,
+            cur_fn_name,
+            cur_decreases,
+            may_lift_requires: true,
+            trait_total: None,
+            decreases_all_proved: true,
+            trap: false,
+            domain_trap: false,
+            cur_data_givens,
+            checking: Vec::new(),
+            stale: HashSet::new(),
+        }
+    }
+}
+
 struct Prover<'r> {
     r: &'r Resolved,
     typed: &'r Typed,
@@ -176,26 +304,15 @@ struct Prover<'r> {
     /// contain loops, call O(n) builtins/helpers, or make higher-order calls.
     non_o1_locals: HashSet<NodeId>,
     /// Result value of a non-recursive function, and whether running its
-    /// body (or checking its contracts) may trap.
-    summaries: HashMap<DefId, (AV, bool)>,
+    /// body (or checking its contracts) may trap (any trap, or a non-overflow
+    /// domain trap).
+    summaries: HashMap<DefId, (AV, bool, bool)>,
     in_progress: Vec<DefId>,
+    /// Value of each top-level `Float` `let` read so far.
+    let_values: HashMap<DefId, AV>,
     diags: Vec<Diagnostic>,
-    source: SourceId,
-    /// Collect call-site violations and `total fn` obligations only during the main walk.
-    report_calls: bool,
-    /// Currently checking the body of a `total fn` (enforces `E_TOTAL_OBLIGATION`).
-    in_total: bool,
-    /// Enclosing function name (used in `E_TOTAL_OBLIGATION` diagnostics).
-    cur_fn_name: String,
-    /// Active `total fn` termination measure being statically proved.
-    cur_decreases: Option<TotalDecreases<'r>>,
-    /// Whether every recursive call of the active `total fn` statically proved `decreases`.
-    decreases_all_proved: bool,
-    /// Review S4: set when the expression being evaluated may trap
-    /// (overflow, division by zero, a failing `assert` or callee contract,
-    /// an unknown callee, ...). A condition that may trap is never `Proved`:
-    /// erasing it would erase the trap.
-    trap: bool,
+    /// What the walk is checking; see [`Ctx`].
+    ctx: Ctx<'r>,
     /// Joined abstract value of every `return` executed in the current
     /// function body (reset per function and saved/restored across nested
     /// lambdas, local `fn`s, summaries and condition checks).
@@ -204,19 +321,20 @@ struct Prover<'r> {
     diverged: bool,
     /// Local `fn` declarations by binder (review S14), with their defining source.
     local_fns: HashMap<NodeId, (&'r FnDecl, SourceId)>,
-    /// Functions whose preconditions are being evaluated (a contract that
-    /// reaches its own function is rejected elsewhere; here it is unknown).
-    checking: Vec<NodeId>,
-    /// Locals a condition being assumed may have changed while it was
-    /// evaluated (Fable H1): `assume` derives no fact from a comparison or
-    /// membership test that mentions one, since re-reading it in the
-    /// post-condition environment would describe the new value, not the
-    /// one the test saw.
-    stale: HashSet<NodeId>,
-    /// Fable H2: whether a non-`total` function's body may trap on an
-    /// unproved domain obligation (see [`Prover::domain_traps`]), by its
-    /// declaration.
-    domain_cache: HashMap<NodeId, bool>,
+    /// The initializer of every plain `let x = ...` binding, by binder.
+    let_inits: HashMap<NodeId, &'r Expr>,
+    /// Every `var` and handler `state` binder that no assignment writes.
+    never_assigned: HashSet<NodeId>,
+    /// The definition of every top-level and impl function, by `FnDecl` id.
+    fn_defs: HashMap<NodeId, DefId>,
+    /// What each immutable `let` binder resolves to as a place (see
+    /// [`Prover::path`]), memoized.
+    aliases: std::cell::RefCell<HashMap<NodeId, Option<PlaceKey>>>,
+    /// Whether a non-`total` (or `@kernel` called from a non-kernel
+    /// `total fn`) function's body may trap on an unproved domain obligation
+    /// (see [`Prover::domain_traps`]), and where it first may, keyed by
+    /// `(FnDecl id, allow_kernel_gather)`.
+    domain_cache: HashMap<(NodeId, bool), Option<Span>>,
     /// Functions whose bodies are being probed for domain traps.
     domain_probing: Vec<NodeId>,
     /// A probe reached a function already being probed: its result is
@@ -231,12 +349,18 @@ struct Prover<'r> {
     /// [`kernel_only_fns`]), whose gathers and scatters report index
     /// validity through the kernel's exported guard.
     kernel_only: HashSet<NodeId>,
+    /// Whether the current host/kernel checking context allows unproved
+    /// `tensor::gather` / `tensor::scatter_add` (true only inside a `@kernel`
+    /// export or kernel-only helper, false in a non-kernel `total fn`).
+    allow_kernel_gather: bool,
     /// The definition the main walk is checking (sites are attributed to it).
     cur_def: Option<DefId>,
     /// Domain obligation sites the main walk met: whether each was proved
     /// (on every visit) and its definition, plus first-visit order.
     sites: HashMap<SiteKey, (DefId, bool)>,
     site_order: Vec<SiteKey>,
+    /// Interner for pure field/tuple projection suffixes (`s.items`, `result.0`).
+    projs: std::cell::RefCell<ProjInterner>,
 }
 
 /// v0.8-final (Fable H3): the `@kernel` functions plus every user function
@@ -255,9 +379,10 @@ fn kernel_only_fns(r: &Resolved) -> HashSet<NodeId> {
     if work.is_empty() {
         return HashSet::new();
     }
-    let n = r.graph.edges.len();
+    let g = r.graph_with_dispatch();
+    let n = g.edges.len();
     let mut users: Vec<Vec<DefId>> = vec![Vec::new(); n];
-    for (i, deps) in r.graph.edges.iter().enumerate() {
+    for (i, deps) in g.edges.iter().enumerate() {
         for x in deps {
             if let Some(u) = users.get_mut(x.index()) {
                 u.push(DefId(i as u32));
@@ -267,7 +392,7 @@ fn kernel_only_fns(r: &Resolved) -> HashSet<NodeId> {
     let mut set: HashSet<DefId> = HashSet::new();
     while let Some(d) = work.pop() {
         if set.insert(d) {
-            work.extend(r.graph.edges[d.index()].iter().copied().filter(|x| {
+            work.extend(g.edges[d.index()].iter().copied().filter(|x| {
                 let info = r.def(*x);
                 !info.is_std && info.kind == DefKind::Fn
             }));
@@ -288,19 +413,34 @@ fn kernel_only_fns(r: &Resolved) -> HashSet<NodeId> {
 
 pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsResult {
     let mut local_fns: HashMap<NodeId, (&FnDecl, SourceId)> = HashMap::new();
+    let mut let_inits: HashMap<NodeId, &Expr> = HashMap::new();
+    let mut fn_defs: HashMap<NodeId, DefId> = HashMap::new();
+    let mut never_assigned: HashSet<NodeId> = HashSet::new();
+    let mut targets: Vec<NodeId> = Vec::new();
     for d in &r.defs {
-        let mut found = HashMap::new();
-        collect_local_fns(r.item(d.id), &mut found);
-        for (id, f) in found {
-            local_fns.insert(id, (f, d.source));
+        let mut found = Bindings::default();
+        found.collect(r.item(d.id));
+        local_fns.extend(found.fns.into_iter().map(|(id, f)| (id, (f, d.source))));
+        let_inits.extend(found.lets);
+        never_assigned.extend(found.mutable);
+        targets.extend(found.targets);
+        if let Some(f) = r.fn_decl(d.id) {
+            fn_defs.insert(f.id, d.id);
+        }
+    }
+    for t in targets {
+        if let Some(Res::Local(LocalId(id))) = r.res.get(&t) {
+            never_assigned.remove(id);
         }
     }
     let (non_o1, non_o1_locals) = compute_non_o1(r, typed, &local_fns);
     let mut total_impl_methods = HashSet::new();
+    let mut trait_impl_methods = HashSet::new();
     for imp in &r.impls {
         let Some(tr) = imp.trait_id else { continue };
         let methods = &r.trait_(tr).methods;
         for (name, md) in &imp.methods {
+            trait_impl_methods.insert(*md);
             if methods.iter().any(|m| m.name == *name && m.is_total) {
                 total_impl_methods.insert(*md);
             }
@@ -314,28 +454,74 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
         non_o1_locals,
         summaries: HashMap::new(),
         in_progress: Vec::new(),
+        let_values: HashMap::new(),
         diags: Vec::new(),
-        source: SourceId(0),
-        report_calls: false,
-        in_total: false,
-        cur_fn_name: String::new(),
-        cur_decreases: None,
-        decreases_all_proved: true,
-        trap: false,
+        ctx: Ctx {
+            source: SourceId(0),
+            report_calls: false,
+            in_total: false,
+            cur_fn_name: String::new(),
+            cur_decreases: None,
+            may_lift_requires: true,
+            trait_total: None,
+            decreases_all_proved: true,
+            trap: false,
+            domain_trap: false,
+            cur_data_givens: Vec::new(),
+            checking: Vec::new(),
+            stale: HashSet::new(),
+        },
         returned: None,
         diverged: false,
         local_fns,
-        checking: Vec::new(),
-        stale: HashSet::new(),
+        let_inits,
+        never_assigned,
+        fn_defs,
+        aliases: std::cell::RefCell::new(HashMap::new()),
         domain_cache: HashMap::new(),
         domain_probing: Vec::new(),
         domain_cycle: false,
         total_impl_methods,
         kernel_only: kernel_only_fns(r),
+        allow_kernel_gather: false,
         cur_def: None,
         sites: HashMap::new(),
         site_order: Vec::new(),
+        projs: std::cell::RefCell::new(ProjInterner::new()),
     };
+    // A trait method's callers see only the trait's signature, so an impl
+    // can't add a precondition to it: a generic caller could never prove it.
+    for imp in &r.impls {
+        let Some(tr) = imp.trait_id else { continue };
+        for (name, md) in &imp.methods {
+            let d = r.def(*md);
+            let Some(f) = r.fn_decl(*md) else { continue };
+            let Some(c) = f.contracts.iter().find(|c| c.kind == ContractKind::Requires) else { continue };
+            let tname = &r.trait_(tr).name;
+            p.diags.push(
+                Diagnostic::error(
+                    "E_IMPL_REQUIRES",
+                    d.source,
+                    c.span,
+                    format!(
+                        "This impl of `{tname}.{name}` adds a precondition the trait doesn't declare, and callers through `{tname}` can't see it."
+                    ),
+                )
+                .with_hint(if Some(tr) == r.trait_named("Arbitrary") {
+                    "The built-in `Arbitrary` already promises `size >= 0`, so `arbitrary` may assume it: remove the `requires`, and check anything stronger in the body.".to_string()
+                } else {
+                    format!(
+                        "Make `{name}` handle every argument (return an `Option` or `Result` for the bad ones), or move the checked operation out of the impl into a plain function with this `requires`."
+                    )
+                }),
+            );
+        }
+    }
+    // The built-in `Arbitrary` promises every impl a `size` of at least 0.
+    let sized_arbitrary: HashSet<DefId> = r
+        .trait_named("Arbitrary")
+        .map(|tr| r.impls.iter().filter(|i| i.trait_id == Some(tr)).flat_map(|i| i.methods.iter().map(|(_, md)| *md)).collect())
+        .unwrap_or_default();
     let mut reports = Vec::new();
     for d in &r.defs {
         // Vacuous invariant lint on user structs and sum types.
@@ -360,10 +546,13 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
             continue;
         }
         let Some(f) = r.fn_decl(d.id) else { continue };
-        p.source = d.source;
+        p.ctx.source = d.source;
         let mut env = Env::new();
         for prm in &f.params {
             env.insert(prm.id, AV::Top);
+        }
+        if !d.is_std {
+            check_duplicate_decreases(&mut p, f, d.source);
         }
         // Preconditions: `requires` (O(1), may be proved and assumed) and
         // `spec requires` (arbitrary pure predicate, NEVER proved, NEVER assumed).
@@ -374,7 +563,7 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
                         p.check_o1_contract(&f.name, Some(d.id), None, c, d.source);
                         p.check_vacuous(c.kind.as_str(), &f.name, &c.expr, c.span, d.source);
                     }
-                    let (v, may_trap) = p.eval_cond(&c.expr, &mut env.clone());
+                    let (v, may_trap, _) = p.eval_cond(&c.expr, &mut env.clone());
                     let status = status_of(&v, may_trap);
                     if status == ContractStatus::FailedStatic && !d.is_std {
                         p.diags.push(
@@ -404,7 +593,7 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
                         p.check_vacuous(c.kind.as_str(), &f.name, &c.expr, c.span, d.source);
                     }
                     // Never mark `spec` contracts as Proved and NEVER assume them!
-                    let (v, _) = p.eval_cond(&c.expr, &mut env.clone());
+                    let (v, _, _) = p.eval_cond(&c.expr, &mut env.clone());
                     let status = if v == AV::Bool(Some(false)) { ContractStatus::FailedStatic } else { ContractStatus::RuntimeCheck };
                     if status == ContractStatus::FailedStatic && !d.is_std {
                         p.diags.push(
@@ -435,7 +624,7 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
         if ensures.is_empty() {
             continue;
         }
-        let result = p.eval_fn_body(&f.body, &mut env.clone());
+        let result = p.eval_fn_body(&f.body, &f.contracts, &mut env.clone());
         for (i, c) in ensures {
             let (status, what) = match c.kind {
                 ContractKind::Decreases => (ContractStatus::RuntimeCheck, "termination measure"),
@@ -444,18 +633,16 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
                         p.check_o1_contract(&f.name, Some(d.id), None, c, d.source);
                         p.check_vacuous(c.kind.as_str(), &f.name, &c.expr, c.span, d.source);
                     }
-                    let mut e2 = env.clone();
-                    e2.insert(c.result_id, result.clone());
-                    let (v, may_trap) = p.eval_cond(&c.expr, &mut e2);
+                    let mut e2 = result.ensures_env(&env, c.result_id);
+                    let (v, may_trap, _) = p.eval_cond(&c.expr, &mut e2);
                     (status_of(&v, may_trap), "postcondition")
                 }
                 ContractKind::SpecEnsures => {
                     if !d.is_std {
                         p.check_vacuous(c.kind.as_str(), &f.name, &c.expr, c.span, d.source);
                     }
-                    let mut e2 = env.clone();
-                    e2.insert(c.result_id, result.clone());
-                    let (v, _) = p.eval_cond(&c.expr, &mut e2);
+                    let mut e2 = result.ensures_env(&env, c.result_id);
+                    let (v, _, _) = p.eval_cond(&c.expr, &mut e2);
                     // Never mark `spec` contracts as Proved.
                     let st = if v == AV::Bool(Some(false)) { ContractStatus::FailedStatic } else { ContractStatus::RuntimeCheck };
                     (st, "spec postcondition")
@@ -492,9 +679,9 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
     let mut locals: Vec<(&FnDecl, SourceId, bool)> = Vec::new();
     let mut seen_locals = std::collections::HashSet::new();
     for d in &r.defs {
-        let mut found = HashMap::new();
-        collect_local_fns(r.item(d.id), &mut found);
-        let mut fs: Vec<&FnDecl> = found.into_values().filter(|f| seen_locals.insert(f.id)).collect();
+        let mut found = Bindings::default();
+        found.collect(r.item(d.id));
+        let mut fs: Vec<&FnDecl> = found.fns.into_values().filter(|f| seen_locals.insert(f.id)).collect();
         fs.sort_by_key(|f| f.span.start);
         locals.extend(fs.into_iter().map(|f| (f, d.source, d.is_std)));
     }
@@ -502,16 +689,16 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
         if is_std {
             continue;
         }
-        p.source = source;
+        p.ctx.source = source;
         static_contracts(&mut p, f, source);
     }
     // Call-site checks and `total fn` obligations over every body.
-    p.report_calls = true;
+    p.ctx.report_calls = true;
     for d in &r.defs {
         if d.is_std {
             continue;
         }
-        p.source = d.source;
+        p.ctx.source = d.source;
         p.cur_def = Some(d.id);
         let mut env = Env::new();
         match (&d.kind, &r.item(d.id).kind) {
@@ -520,40 +707,47 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
                     for prm in &f.params {
                         env.insert(prm.id, AV::Top);
                     }
-                    for c in &f.contracts {
-                        // NEVER assume `SpecRequires`!
-                        if c.kind == ContractKind::Requires {
-                            p.assume(&c.expr, true, &mut env);
-                        }
+                    if let Some(size) = f.params.first().filter(|_| sized_arbitrary.contains(&d.id)) {
+                        env.insert(size.id, AV::Int(Iv { lo: Some(0), hi: None }));
                     }
                     let is_total = f.is_total || p.total_impl_methods.contains(&d.id);
-                    p.in_total = is_total;
-                    p.cur_fn_name = f.name.clone();
+                    p.ctx.in_total = is_total;
+                    p.ctx.may_lift_requires = !trait_impl_methods.contains(&d.id);
+                    p.ctx.trait_total = p.total_impl_methods.contains(&d.id).then(|| f.name.clone());
+                    p.allow_kernel_gather = p.kernel_only.contains(&f.id);
+                    p.ctx.cur_fn_name = f.name.clone();
+                    p.ctx.cur_data_givens = p.data_givens_for_def(d.id);
+                    p.check_entry_contracts(f, &mut env);
                     let dec_entry = if is_total {
                         f.contracts.iter().enumerate().find(|(_, c)| c.kind == ContractKind::Decreases)
                     } else {
                         None
                     };
-                    p.decreases_all_proved = true;
-                    p.cur_decreases = dec_entry.map(|(_, dc)| TotalDecreases {
+                    p.ctx.decreases_all_proved = true;
+                    p.ctx.cur_decreases = dec_entry.map(|(_, dc)| TotalDecreases {
                         def: Some(d.id),
                         local_id: None,
                         fn_name: f.name.clone(),
                         params: &f.params,
                         measure: &dc.expr,
                     });
-                    p.eval_fn_body(&f.body, &mut env);
+                    let result = p.eval_fn_body(&f.body, &f.contracts, &mut env.clone());
                     if let Some((dc_idx, _)) = dec_entry {
-                        if p.decreases_all_proved {
+                        if p.ctx.decreases_all_proved {
                             if let Some(rep) = reports.iter_mut().find(|rep| rep.def == d.id && rep.index == dc_idx) {
                                 rep.status = ContractStatus::Proved;
                                 rep.detail = "termination measure proved statically".to_string();
                             }
                         }
                     }
-                    p.in_total = false;
-                    p.cur_fn_name.clear();
-                    p.cur_decreases = None;
+                    p.ctx.cur_decreases = None;
+                    p.check_exit_contracts(f, &env, &result);
+                    p.ctx.in_total = false;
+                    p.ctx.may_lift_requires = true;
+                    p.ctx.trait_total = None;
+                    p.allow_kernel_gather = false;
+                    p.ctx.cur_fn_name.clear();
+                    p.ctx.cur_data_givens.clear();
                 }
             }
             (DefKind::Trait, ItemKind::Trait(t)) => {
@@ -573,11 +767,14 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
                             env.insert(id, AV::Top);
                         }
                     }
-                    p.in_total = method.is_total;
-                    p.cur_fn_name = method.name.clone();
-                    p.eval_fn_body(body, &mut env);
-                    p.in_total = false;
-                    p.cur_fn_name.clear();
+                    p.ctx.in_total = method.is_total;
+                    p.ctx.cur_fn_name = method.name.clone();
+                    p.ctx.cur_data_givens = p.data_givens_for_default(tr, i as u32);
+                    p.eval_fn_body(body, &[], &mut env);
+                    p.ctx.in_total = false;
+                    p.allow_kernel_gather = false;
+                    p.ctx.cur_fn_name.clear();
+                    p.ctx.cur_data_givens.clear();
                 }
             }
             (DefKind::Let, ItemKind::Let(l)) => {
@@ -614,18 +811,41 @@ fn status_of(v: &AV, may_trap: bool) -> ContractStatus {
     }
 }
 
+fn check_duplicate_decreases(p: &mut Prover<'_>, f: &FnDecl, source: SourceId) {
+    let mut seen = false;
+    for c in &f.contracts {
+        if c.kind == ContractKind::Decreases {
+            if seen {
+                p.diags.push(
+                    Diagnostic::error(
+                        "E_DUPLICATE_DECREASES",
+                        source,
+                        c.span,
+                        format!("`{}` declares more than one `decreases` clause; only one termination measure is allowed.", f.name),
+                    )
+                    .with_hint("Combine the termination argument into a single `decreases` expression."),
+                );
+            } else {
+                seen = true;
+            }
+        }
+    }
+}
+
 /// `E_CONTRACT_FAILS`, `E_RECURSIVE_CONTRACT`, and `W_VACUOUS_CONTRACT` for a local function.
 fn static_contracts<'r>(p: &mut Prover<'r>, f: &'r FnDecl, source: SourceId) {
+    check_duplicate_decreases(p, f, source);
     let mut env = Env::new();
     for prm in &f.params {
         env.insert(prm.id, AV::Top);
     }
+    p.seed_captured_vars_for_fn(f, &mut env);
     for c in &f.contracts {
         match c.kind {
             ContractKind::Requires => {
                 p.check_o1_contract(&f.name, None, Some(f.id), c, source);
                 p.check_vacuous(c.kind.as_str(), &f.name, &c.expr, c.span, source);
-                let (v, _) = p.eval_cond(&c.expr, &mut env.clone());
+                let (v, _, _) = p.eval_cond(&c.expr, &mut env.clone());
                 if v == AV::Bool(Some(false)) {
                     p.diags.push(Diagnostic::error("E_CONTRACT_FAILS", source, c.span, format!("This precondition of `{}` is always false, so `{}` can never be called.", f.name, f.name)).with_hint("Fix the condition, or remove the function."));
                 }
@@ -633,7 +853,7 @@ fn static_contracts<'r>(p: &mut Prover<'r>, f: &'r FnDecl, source: SourceId) {
             }
             ContractKind::SpecRequires => {
                 p.check_vacuous(c.kind.as_str(), &f.name, &c.expr, c.span, source);
-                let (v, _) = p.eval_cond(&c.expr, &mut env.clone());
+                let (v, _, _) = p.eval_cond(&c.expr, &mut env.clone());
                 if v == AV::Bool(Some(false)) {
                     p.diags.push(Diagnostic::error("E_CONTRACT_FAILS", source, c.span, format!("This spec precondition of `{}` is always false, so `{}` can never be called.", f.name, f.name)).with_hint("Fix the `spec requires` condition, or remove the function."));
                 }
@@ -644,7 +864,7 @@ fn static_contracts<'r>(p: &mut Prover<'r>, f: &'r FnDecl, source: SourceId) {
     if !f.contracts.iter().any(|c| c.kind.is_ensures()) {
         return;
     }
-    let result = p.eval_fn_body(&f.body, &mut env.clone());
+    let result = p.eval_fn_body(&f.body, &f.contracts, &mut env.clone());
     for c in &f.contracts {
         if !c.kind.is_ensures() {
             continue;
@@ -653,9 +873,8 @@ fn static_contracts<'r>(p: &mut Prover<'r>, f: &'r FnDecl, source: SourceId) {
             p.check_o1_contract(&f.name, None, Some(f.id), c, source);
         }
         p.check_vacuous(c.kind.as_str(), &f.name, &c.expr, c.span, source);
-        let mut e2 = env.clone();
-        e2.insert(c.result_id, result.clone());
-        let (v, _) = p.eval_cond(&c.expr, &mut e2);
+        let mut e2 = result.ensures_env(&env, c.result_id);
+        let (v, _, _) = p.eval_cond(&c.expr, &mut e2);
         if v == AV::Bool(Some(false)) {
             let loc = format_loc(p.sources, source, c.span);
             let what = if c.kind.is_spec() { "spec postcondition" } else { "postcondition" };

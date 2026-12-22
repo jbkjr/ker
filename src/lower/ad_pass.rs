@@ -9,7 +9,7 @@
 //! end therefore run the very same derivative code, and `grad(grad(f))`
 //! differentiates the emitted derivative again.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use crate::core_ir::{Atom, BuiltinOp, EffectIdx, Field, FnId, FnKind, Function, IrExpr, IrRhs, IrType, LocalId, Program, TensorOp};
 use crate::diag::Diagnostic;
@@ -89,69 +89,83 @@ impl FnHalf {
 /// Every function with a half-precision scalar in its signature.
 pub(crate) type HalfTable = std::collections::HashMap<FnId, FnHalf>;
 
-/// Resolve every `ad::*` call. `unbounded_multi` lists the `multi`
-/// operations (effect, op) whose result ranges over an unbounded type.
+/// Resolve every `ad::*` call, or report each one that cannot be (but not
+/// those that differentiate code with such a call in it, which wait on it).
+/// `unbounded_multi` lists the `multi` operations (effect, op) whose result
+/// ranges over an unbounded type; `exact_roots` are the functions `@exact`
+/// instances answer for, their own parameter defaults included
+/// (`tensor_attrs::roots`).
 pub(super) fn resolve_ad(prog: &mut Program, unbounded_multi: &HashSet<(u32, u32)>, spans: &std::collections::HashMap<(String, u32), crate::span::Span>, exact_roots: &[FnId], halves: &mut HalfTable) -> Vec<Diagnostic> {
-    let mut diags = Vec::new();
+    let mut diags: Vec<Diagnostic> = Vec::new();
     let mut counter = 0usize;
+    // The calls that cannot be resolved: the function each is in, its local.
+    let mut failed: HashSet<(usize, LocalId)> = HashSet::new();
     loop {
-        let sites = collect_sites(prog);
+        let mut sites = collect_sites(prog);
+        let site_funcs: HashSet<usize> = sites.iter().map(|s| s.func).collect();
+        sites.retain(|s| !failed.contains(&(s.func, s.var)));
         if sites.is_empty() {
             break;
         }
-        // rc2 (Fable H1): functions an `@exact` function runs.
-        let exact_reach: BTreeSet<usize> = exact_roots.iter().flat_map(|f| reachable(prog, *f)).collect();
-        let site_funcs: HashSet<usize> = sites.iter().map(|s| s.func).collect();
+        // The functions an `@exact` instance runs.
+        let exact_reach: HashSet<FnId> = prog.runs(exact_roots).functions().iter().copied().collect();
         let mut progressed = false;
+        // The first call that waits on others, none of them a failed one.
+        let mut stuck: Option<&Site> = None;
         for s in &sites {
-            let f = &prog.functions[s.func];
-            let (src, span) = (f.source, spans.get(&(f.name.clone(), s.var.0)).copied().unwrap_or(f.span));
-            let target = match resolve_target(&prog.functions[s.func], &s.args[0]) {
-                Some(t) => t,
-                None => {
-                    diags.push(Diagnostic::error(
-                        "E_AD_UNSUPPORTED",
-                        SourceId(src),
-                        span,
-                        format!("`ad::{}` needs the function it differentiates at compile time: pass a named function or a lambda, not a function-typed parameter or a value chosen at run time.", ad_name(s.op)),
-                    ));
-                    return diags;
+            let fault = match resolve_target(&prog.functions[s.func], &s.args[0]) {
+                None => Some((
+                    "E_AD_UNSUPPORTED".to_string(),
+                    format!("`ad::{}` needs the function it differentiates at compile time: pass a named function or a lambda, not a function-typed parameter or a value chosen at run time.", ad_name(s.op)),
+                )),
+                Some(target) => {
+                    let reach = prog.runs(&[target.func]);
+                    if reach.functions().iter().any(|f| site_funcs.contains(&f.index())) {
+                        if stuck.is_none() && !reach.functions().iter().any(|f| failed.iter().any(|(g, _)| *g == f.index())) {
+                            stuck = Some(s);
+                        }
+                        continue;
+                    }
+                    if let Some((e, o)) = reach.functions().iter().find_map(|f| unbounded_perform(&prog.functions[f.index()].body, unbounded_multi)) {
+                        let op = &prog.effects[e.0 as usize].ops[o as usize].name;
+                        Some((
+                            "E_AD_UNBOUNDED_MULTI".to_string(),
+                            format!("`ad::{}` differentiates a computation that performs `multi` operation `{}` over an unbounded type; exact differentiation enumerates every branch, so its result must range over a finite index set (`Bool`, `Fin[K]` or a `derive(Ix)` enum).", ad_name(s.op), op),
+                        ))
+                    } else {
+                        counter += 1;
+                        let exact = exact_reach.contains(&FnId(s.func as u32));
+                        differentiate(prog, s, &target, counter, exact, halves).err().map(|(code, msg)| (code, format!("`ad::{}`: {}", ad_name(s.op), msg)))
+                    }
                 }
             };
-            let reach = reachable(prog, target.func);
-            if reach.iter().any(|f| site_funcs.contains(f)) {
-                continue;
-            }
-            if let Some((e, o)) = reach.iter().find_map(|f| unbounded_perform(&prog.functions[*f].body, unbounded_multi)) {
-                let op = &prog.effects[e.0 as usize].ops[o as usize].name;
-                diags.push(Diagnostic::error(
-                    "E_AD_UNBOUNDED_MULTI",
-                    SourceId(src),
-                    span,
-                    format!("`ad::{}` differentiates a computation that performs `multi` operation `{}` over an unbounded type; exact differentiation enumerates every branch, so its result must range over a finite index set (`Bool`, `Fin[K]` or a `derive(Ix)` enum).", ad_name(s.op), op),
-                ));
-                return diags;
-            }
-            counter += 1;
-            if let Err((code, msg)) = differentiate(prog, s, &target, counter, exact_reach.contains(&s.func), halves) {
-                diags.push(Diagnostic::error(&code, SourceId(src), span, format!("`ad::{}`: {}", ad_name(s.op), msg)));
-                return diags;
-            }
             progressed = true;
+            if let Some((code, msg)) = fault {
+                failed.insert((s.func, s.var));
+                let f = &prog.functions[s.func];
+                let span = spans.get(&(f.name.clone(), s.var.0)).copied().unwrap_or(f.span);
+                let d = Diagnostic::error(&code, SourceId(f.source), span, msg);
+                // Two instances of a generic function report one error.
+                if !diags.iter().any(|x| x.code == d.code && x.source == d.source && x.span == d.span && x.message == d.message) {
+                    diags.push(d);
+                }
+            }
             break;
         }
         if !progressed {
-            let s = &sites[0];
-            let f = &prog.functions[s.func];
-            diags.push(Diagnostic::error(
-                "E_AD_UNSUPPORTED",
-                SourceId(f.source),
-                f.span,
-                format!("`ad::{}` differentiates a function that (directly or through its callees) differentiates itself; differentiation must be resolvable at compile time.", ad_name(s.op)),
-            ));
+            if let Some(s) = stuck {
+                let f = &prog.functions[s.func];
+                diags.push(Diagnostic::error(
+                    "E_AD_UNSUPPORTED",
+                    SourceId(f.source),
+                    f.span,
+                    format!("`ad::{}` differentiates a function that (directly or through its callees) differentiates itself; differentiation must be resolvable at compile time.", ad_name(s.op)),
+                ));
+            }
             break;
         }
     }
+    crate::diag::sort_diagnostics(&mut diags);
     diags
 }
 
@@ -170,7 +184,7 @@ fn is_ad(op: BuiltinOp) -> bool {
 
 // ---- walking ---------------------------------------------------------------
 
-fn walk_expr<'a>(e: &'a IrExpr, f: &mut dyn FnMut(&'a IrExpr)) {
+pub(super) fn walk_expr<'a>(e: &'a IrExpr, f: &mut dyn FnMut(&'a IrExpr)) {
     f(e);
     match e {
         IrExpr::Let { rhs, body, .. } => {
@@ -192,7 +206,7 @@ fn walk_expr<'a>(e: &'a IrExpr, f: &mut dyn FnMut(&'a IrExpr)) {
 fn walk_rhs<'a>(r: &'a IrRhs, f: &mut dyn FnMut(&'a IrExpr)) {
     match r {
         IrRhs::Expr(e) | IrRhs::Loop { body: e, .. } => walk_expr(e, f),
-        IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => walk_rhs(body, f),
+        IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => walk_rhs(body, f),
         _ => {}
     }
 }
@@ -219,7 +233,7 @@ fn walk_expr_mut(e: &mut IrExpr, f: &mut dyn FnMut(&mut IrExpr)) {
 fn walk_rhs_mut(r: &mut IrRhs, f: &mut dyn FnMut(&mut IrExpr)) {
     match r {
         IrRhs::Expr(e) | IrRhs::Loop { body: e, .. } => walk_expr_mut(e, f),
-        IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => walk_rhs_mut(body, f),
+        IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => walk_rhs_mut(body, f),
         _ => {}
     }
 }
@@ -260,45 +274,6 @@ fn resolve_target(f: &Function, a: &Atom) -> Option<Target> {
         }
     }
     None
-}
-
-fn rhs_funcs(r: &IrRhs, out: &mut Vec<FnId>) {
-    match r {
-        IrRhs::MakeClosure { func, .. } | IrRhs::CallDirect { func, .. } => out.push(*func),
-        IrRhs::Handle(h) => {
-            out.push(h.body.func);
-            if let Some(c) = &h.ret {
-                out.push(c.func);
-            }
-            if let Some(c) = &h.finally {
-                out.push(c.func);
-            }
-            for c in &h.clauses {
-                out.push(c.handler.func);
-            }
-        }
-        IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => rhs_funcs(body, out),
-        _ => {}
-    }
-}
-
-/// Functions reachable from `root` (itself included), as indices.
-fn reachable(prog: &Program, root: FnId) -> BTreeSet<usize> {
-    let mut seen = BTreeSet::new();
-    let mut todo = vec![root.0 as usize];
-    while let Some(i) = todo.pop() {
-        if i >= prog.functions.len() || !seen.insert(i) {
-            continue;
-        }
-        let mut next = Vec::new();
-        walk_expr(&prog.functions[i].body, &mut |e| {
-            if let IrExpr::Let { rhs, .. } = e {
-                rhs_funcs(rhs, &mut next);
-            }
-        });
-        todo.extend(next.into_iter().map(|f| f.0 as usize));
-    }
-    seen
 }
 
 fn unbounded_perform(body: &IrExpr, unbounded: &HashSet<(u32, u32)>) -> Option<(EffectIdx, u32)> {
@@ -551,16 +526,6 @@ fn tensor_ty(dt: DType, shape: &[usize]) -> IrType {
     IrType::Tensor(dt, shape.iter().map(|d| *d as i64).collect())
 }
 
-fn elem_ty(dt: DType) -> IrType {
-    match dt {
-        DType::F64 => IrType::Float,
-        DType::F32 | DType::BF16 | DType::F16 => IrType::F32,
-        DType::I64 => IrType::Int,
-        DType::I32 => IrType::I32,
-        DType::Bool => IrType::Bool,
-    }
-}
-
 impl Emitter {
     fn new(captures: u32) -> Self {
         Emitter { next: captures, binds: Vec::new() }
@@ -629,7 +594,7 @@ impl Emitter {
             (ArgTree::Leaf { dtype, scalar, .. }, _) => {
                 let x = outs.next().expect("derivative output");
                 if *scalar {
-                    self.op(elem_ty(*dtype), TensorOp::ToScalar, vec![x])
+                    self.op(IrType::elem(*dtype), TensorOp::ToScalar, vec![x])
                 } else {
                     x
                 }
@@ -659,9 +624,15 @@ impl Emitter {
                 DiffOp::Input { index, .. } => ins[*index].clone(),
                 DiffOp::Const(t) => self.constant(t),
                 DiffOp::Unary(u) => self.op(ty, TensorOp::Unary(*u), vec![x(0, &at)]),
-                DiffOp::Binary(b) => self.op(ty, TensorOp::Binary(*b), vec![x(0, &at), x(1, &at)]),
-                DiffOp::Compare(d) => self.op(ty, TensorOp::Compare(*d), vec![x(0, &at), x(1, &at)]),
-                DiffOp::Select => self.op(ty, TensorOp::Select, vec![x(0, &at), x(1, &at), x(2, &at)]),
+                DiffOp::Binary(_) | DiffOp::Compare(_) | DiffOp::Select => {
+                    let op = match &n.op {
+                        DiffOp::Binary(b) => TensorOp::Binary(*b),
+                        DiffOp::Compare(d) => TensorOp::Compare(*d),
+                        _ => TensorOp::Select,
+                    };
+                    let xs = (0..n.inputs.len()).map(|k| self.stretched(g, n.inputs[k], x(k, &at), &n.shape)).collect();
+                    self.op(ty, op, xs)
+                }
                 // rc2 (Fable FB3 / Astra H4): kept as the barrier builtin
                 // (the identity at run time), so differentiating the
                 // emitted derivative again still sees it.
@@ -738,13 +709,15 @@ impl Emitter {
                 DiffOp::ScatterAddInto { axis } => self.op(ty, TensorOp::ScatterAddInto, vec![x(0, &at), x(1, &at), x(2, &at), Atom::Int(*axis as i64)]),
                 DiffOp::FiniteEnum { .. } => {
                     let w = x(0, &at);
+                    let out = self.ints(&n.shape);
                     let mut acc: Option<Atom> = None;
                     for k in 0..n.inputs.len() - 1 {
                         let (s, l) = (self.ints(&[k]), self.ints(&[1]));
                         let wk = self.op(tensor_ty(n.dtype, &[1]), TensorOp::Slice, vec![w.clone(), s, l]);
                         let e = self.ints(&[]);
                         let wk = self.op(tensor_ty(n.dtype, &[]), TensorOp::Reshape, vec![wk, e]);
-                        let bk = x(k + 1, &at);
+                        let wk = self.op(ty.clone(), TensorOp::BroadcastTo, vec![wk, out.clone()]);
+                        let bk = self.stretched(g, n.inputs[k + 1], x(k + 1, &at), &n.shape);
                         let term = self.op(ty.clone(), TensorOp::Binary(crate::tensor::ad::BinaryOp::Mul), vec![wk, bk]);
                         acc = Some(match acc {
                             None => term,
@@ -760,6 +733,17 @@ impl Emitter {
             at[id] = Some(a);
         }
         g.outputs().iter().map(|o| at[o.0].clone().ok_or_else(|| ("E_AD_GRAPH".to_string(), "internal: output not emitted".to_string()))).collect()
+    }
+
+    /// Operand `a`, the value of node `id`, at `shape`. A graph's
+    /// elementwise node broadcasts its operands; the IR's elementwise
+    /// operations take one shape, so the broadcast is an operation there.
+    fn stretched(&mut self, g: &DiffGraph, id: crate::tensor::NodeId, a: Atom, shape: &[usize]) -> Atom {
+        if g.shape(id) == shape {
+            return a;
+        }
+        let d = self.ints(shape);
+        self.op(tensor_ty(g.dtype(id), shape), TensorOp::BroadcastTo, vec![a, d])
     }
 
     fn conv(&mut self, cfg: &crate::tensor::ConvCfg) -> Atom {
@@ -817,7 +801,7 @@ fn tree_ty(t: &ArgTree) -> IrType {
     match t {
         ArgTree::Leaf { dtype, shape, scalar } => {
             if *scalar {
-                elem_ty(*dtype)
+                IrType::elem(*dtype)
             } else {
                 tensor_ty(*dtype, shape)
             }

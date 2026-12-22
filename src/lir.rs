@@ -28,8 +28,6 @@ pub enum Rep {
     Evidence,
     Prompt,
     Token(Layout),
-    /// Typed internal function address; never an unchecked cast from Erased.
-    FnPtr(Sig),
     I8,
     I16,
     U16,
@@ -145,10 +143,17 @@ pub struct LayoutDef {
     pub align: u32,
     pub fields: Vec<Val>,
     pub offsets: Vec<u32>,
-    pub tags: BTreeSet<u16>,
+    /// Each tag and the field slots its cells use, ascending. A tag with no
+    /// slots is an immortal singleton; a heap cell of a tag with slots sets
+    /// exactly those (the other slots of a multi-variant layout stay zero).
+    pub tag_slots: BTreeMap<u16, Vec<u32>>,
     pub allocation_class: u32,
 }
 impl LayoutDef {
+    /// The given tags, each using all `n` field slots.
+    pub fn every_slot(tags: impl IntoIterator<Item = u16>, n: usize) -> BTreeMap<u16, Vec<u32>> {
+        tags.into_iter().map(|t| (t, (0..n as u32).collect())).collect()
+    }
     /// Canonical opaque layout for a runtime object (no LIR-visible fields).
     pub fn runtime(obj: RtObj) -> Self {
         Self {
@@ -157,7 +162,7 @@ impl LayoutDef {
             align: 8,
             fields: vec![],
             offsets: vec![],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 0),
             allocation_class: 0,
         }
     }
@@ -300,6 +305,7 @@ pub fn primitive(id: PrimId) -> Option<Primitive> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandlerDesc {
     pub label: Label,
+    /// Each activation's prompt gets a key of its own (`Op::PromptKey`).
     pub scoped_instance: bool,
     pub clauses: Vec<Sym>,
     pub state: Option<Val>,
@@ -325,6 +331,11 @@ pub struct Lir {
     /// prompt (`kt_prompt_find_ev` returns NULL), operation `op_idx` falls back to
     /// the runtime host call `host_effects[label][op_idx]` (if `Some`).
     pub host_effects: BTreeMap<Label, Vec<Option<RtOp>>>,
+    /// Effect labels belonging to `std::Throw` (uncaught `throw` exits 1).
+    pub throw_effects: BTreeSet<Label>,
+    /// Functions whose body the C emitter writes itself: the prelude's
+    /// `list::sort` instances ([`crate::mir::Mir::native_list_sorts`]).
+    pub native_list_sorts: BTreeSet<Sym>,
     /// Optional static diagnostic text appended to a trap's category prefix.
     pub trap_messages: BTreeMap<(TrapCode, SpanId), String>,
     /// `@tco` functions (v0.3): every recursive call compiles to a loop.
@@ -334,9 +345,9 @@ pub struct Lir {
     /// of its cycle. A merged member keeps a copy of the others' bodies, so
     /// their calls no longer show the cycle; `@tco` is checked against it.
     pub tail_cycles: BTreeMap<Sym, BTreeSet<Sym>>,
-    /// v0.8-rc2b: expected `(dtype, dims)` for shared-library exported tensor
-    /// parameters (`(export Sym, user_param_index) -> ExportTensorSpec`).
-    pub export_tensor_params: BTreeMap<(Sym, usize), ExportTensorSpec>,
+    /// What each shared-library export's C wrapper checks and converts
+    /// beyond its signature.
+    pub export_abis: BTreeMap<Sym, ExportAbi>,
     /// v1.1: the unit's `std::device` pins and kernel specs (emission bakes
     /// them into static tables; unused when `device.used` is false).
     pub device: crate::device::DeviceUnit,
@@ -356,6 +367,31 @@ pub struct ExportTensorSpec {
     pub dtype: u16,
     pub dims: Vec<i64>,
 }
+/// A shared-library export's boundary facts, by user parameter (after any
+/// evidence parameter) and for its result.
+#[derive(Debug, Clone)]
+pub struct ExportAbi {
+    pub params: Vec<ExportParamAbi>,
+    /// The canonical handle identity of a handle result.
+    pub result_handle: ExportHandleSpec,
+}
+#[derive(Debug, Clone)]
+pub struct ExportParamAbi {
+    /// The canonical handle identity of a handle parameter.
+    pub handle: ExportHandleSpec,
+    /// v0.8-rc2b: the expected dtype and dims of a tensor parameter.
+    pub tensor: Option<ExportTensorSpec>,
+    /// Scalar `F16` / `BF16`: quantize the incoming `float`.
+    pub half: Option<crate::tensor::DType>,
+    /// `Fin[n]`: range-check the incoming integer.
+    pub fin: Option<u64>,
+}
+/// Canonical Ker handle type identity at a shared-library export boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportHandleSpec {
+    pub kind_name: String,
+    pub type_tag: u64,
+}
 impl Default for Lir {
     fn default() -> Self {
         Self {
@@ -367,10 +403,12 @@ impl Default for Lir {
             externs: BTreeMap::new(),
             globals: vec![],
             host_effects: BTreeMap::new(),
+            throw_effects: BTreeSet::new(),
+            native_list_sorts: BTreeSet::new(),
             trap_messages: BTreeMap::new(),
             tco: BTreeSet::new(),
             tail_cycles: BTreeMap::new(),
-            export_tensor_params: BTreeMap::new(),
+            export_abis: BTreeMap::new(),
             device: Default::default(),
             entry_reads_args: false,
             ffi: Default::default(),
@@ -378,6 +416,21 @@ impl Default for Lir {
     }
 }
 impl Lir {
+    /// The boundary facts of user parameter `i` of export `f`.
+    pub fn export_param(&self, f: &Sym, i: usize) -> Option<&ExportParamAbi> {
+        self.export_abis.get(f).and_then(|a| a.params.get(i))
+    }
+
+    /// The call target of a function named by symbol: an extern if the
+    /// program declares one by that name, else a defined function.
+    pub fn named_target(&self, f: &Sym) -> Target {
+        if self.externs.contains_key(f) {
+            Target::Extern(f.clone())
+        } else {
+            Target::Direct(f.clone())
+        }
+    }
+
     /// The (unique) layout registered for a runtime object kind.
     pub fn runtime_layout(&self, obj: RtObj) -> Option<Layout> {
         self.layouts
@@ -421,7 +474,6 @@ pub struct Block {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Direct(Sym),
-    Indirect(V, Sig),
     Extern(Sym),
     Prim(PrimId),
     /// Uniform indirect closure call: `V` is an (Owned or Borrowed, never consumed)
@@ -433,8 +485,6 @@ pub enum Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
     Const(Literal),
-    /// Materialize an internal callable with its checked ABI signature.
-    FnRef(Sym),
     Pure(PrimId, Vec<V>),
     Pack(Layout, Vec<V>),
     /// Tagged Heap ADT allocation. Empty field list yields a zero-allocation
@@ -448,7 +498,7 @@ pub enum Op {
     Dup(V),
     Drop(V),
     DropReuse(Layout, V),
-    AllocReuse(Layout, V, u16, Vec<V>),
+    AllocReuse(Layout, V, u16, Vec<(u32, V)>),
     FreeToken(V),
     PushPrompt {
         prompt: V,
@@ -483,8 +533,9 @@ pub enum Op {
         op_id: u32,
         packet: Option<V>,
     },
-    /// Save owned captures for a normal-return, unit finalizer at this prompt.
-    ArmFinally(V, Target, Vec<V>),
+    /// Save owned captures for a normal-return, unit finalizer at this
+    /// prompt: the function named, defined or extern ([`Lir::named_target`]).
+    ArmFinally(V, Sym, Vec<V>),
     /// Run and disarm the top pending finalizer via kt_finalizer_run (containing
     /// inner finalizer traps until outer language finalizers complete).
     RunFinally(V),
@@ -495,12 +546,17 @@ pub enum Op {
     /// Inside a clause of handler `HandlerId`: read capture `idx` stored on
     /// its prompt (an owned retained reference, or a copy).
     PromptCap(HandlerId, V, u32),
+    /// The key (`I64`) of an active prompt whose handler is a
+    /// `scoped_instance`: what a `Term::Perform` with a `key` looks up.
+    PromptKey(V),
     Mask(V, Label),
     /// `MaskBehind[L, k]` (`k > 0`, Fable rc3 B1): like `Mask`, but the
     /// extra skip applies only to a perform already at least `k` skips deep
     /// at this frame (an `L` from the callee's tail, behind its own `k`).
     MaskBehind(V, Label, u32),
-    DupEvidence(V, Label),
+    /// General per-label row coercion `d -> map[d]` (for `d < map.len()`) or
+    /// `tail_base + (d - map.len())` (otherwise).
+    Reindex(V, Label, Vec<u32>, u32),
     Call(Target, Vec<V>),
     /// Allocate a first-class closure of uniform type `clo` (a `Runtime(Closure(sig))`
     /// layout) whose cell is the user `Heap` layout `env`, initialized field-by-field
@@ -535,16 +591,6 @@ pub enum Op {
     /// v0.3: hand a handler state (consumed) to the head frame of the next
     /// resumed continuation (`kt_cont_set_resume_state`, `resume(v, s)`).
     ContResumeState(V),
-    /// v0.3: the clause that claimed detached continuation `k` (borrowed)
-    /// ends; unwinds it under evidence `ev` if it must not stay resumable
-    /// (`kt_cont_clause_end`). On the clause's normal exit the third operand
-    /// is its answer (consumed; one output, owned like it): the unwind may
-    /// abort outwards (the answer is dropped, the output is zero and status
-    /// is K_ABORT), or a handler suspended in the unwound continuation may
-    /// catch an abort its `finally` raised and run the rest of it to
-    /// completion, whose answer then replaces the clause's (as in the
-    /// reference evaluator).
-    ContClauseEnd(V, V, Option<V>),
 }
 pub type Edge = (B, Vec<V>);
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -574,6 +620,9 @@ pub enum TrapCode {
     /// (`--contracts=verify-proved`).
     ProverSoundness,
     Stack,
+    /// An operation performed through a handle whose handler is not
+    /// running there ([`crate::core_ir::Program::prompt_exited_message`]).
+    PromptExited,
 }
 impl TrapCode {
     /// `(KT_ERR_* constant, stderr category prefix, default detail)`.
@@ -600,6 +649,7 @@ impl TrapCode {
                 "a contract proved by the prover failed at runtime",
             ),
             TrapCode::Stack => ("KT_ERR_STACK", "stack overflow", "recursion too deep (native stack limit)"),
+            TrapCode::PromptExited => ("KT_ERR_CONT_EXPIRED", "continuation", "an operation was performed through a handle whose handler is no longer running"),
         }
     }
 }
@@ -616,9 +666,12 @@ pub enum Term {
         suspend: Option<Suspend>,
     },
     /// Direct evidence-passing effect perform (`kt_prompt_find_ev` + clause call).
+    /// A `scoped_instance` label needs the `key` of the activation it means,
+    /// and traps when that activation is gone.
     Perform {
         evidence: V,
         label: Label,
+        key: Option<V>,
         op_idx: u32,
         args: Vec<V>,
         result: Val,
@@ -655,6 +708,23 @@ pub enum Term {
         prompt: V,
         arms: Vec<(u32, bool, Edge)>,
         unmatched: Edge,
+    },
+    /// v0.3: end a `Yield` handler clause that claimed detached continuation
+    /// `k`, unwinding `k` under evidence `ev` (`kt_cont_clause_end_v`).
+    /// On normal clause exit (`answer = Some(av)`), `av` is consumed; on abort
+    /// exit (`answer = None`), status is `K_ABORT`. If an inner handler in `k`
+    /// catches a `finally` abort and runs to completion, its recovered value
+    /// replaces `answer` (or supersedes the abort) and branches to `ok` (1
+    /// implicit param of type `result`). If inner recovery yields to an outer
+    /// live prompt, this terminator suspends like `Invoke` and resumes into
+    /// `ok` or `abort`. Otherwise an abort in flight branches to `abort`.
+    ContClauseEnd {
+        k: V,
+        ev: V,
+        answer: Option<V>,
+        result: Val,
+        ok: Edge,
+        abort: Edge,
     },
 }
 impl fmt::Display for Lir {
@@ -894,8 +964,6 @@ pub enum RtOp {
     ArrayEnsureUniqueVal,
     /// `(unique arr, idx) -> (unique arr, owned elem)`: moves slot out, leaves unit.
     ArrayTakeSlotVal,
-    /// `(unique arr, idx, owned elem) -> unique arr`: writes slot, drops prior value.
-    ArrayPutSlotVal,
     // ---- Strings & Bytes ----------------------------------------------------
     StrConcat,
     StrByteLen,
@@ -911,6 +979,8 @@ pub enum RtOp {
     StrFromCodepoint,
     /// v0.6 `prim::panic(msg)`: traps (`panic: msg`).
     Panic,
+    /// `prim::bounds_trap(msg)`: traps (`bounds: msg`).
+    BoundsTrap,
     /// v0.6 `std::shared`: an RCU cell (`rt_rcu`) by handle; values are
     /// copied in (borrowed) and out (owned).
     TaskScope,
@@ -923,8 +993,10 @@ pub enum RtOp {
     IsolateRun,
     /// v0.6 `par_map(xs, f)` through `kt_par_map`: input array kind and
     /// result array kind (0 = `I64`, 1 = `F64`, 2 = `Val`); `f` (a
-    /// one-argument closure as a value) is called on pool workers.
-    ParMap(u8, u8),
+    /// one-argument closure as a value) is called on pool workers. The flag:
+    /// a result may hold a closure or continuation, so it is checked for
+    /// `Send` also when the map runs sequentially.
+    ParMap(u8, u8, bool),
     /// v0.6 host `Net` (blocking TCP, matching `NetTable` in src/host.rs):
     /// the fallible ones result `(status: I32, value, error message, error
     /// path)` with the `KT_IO_*` status codes; handles are process-wide.
@@ -962,14 +1034,16 @@ pub enum RtOp {
     CapsScopeDial,
     CapsScopeSpawn,
     /// Wave 6A (DB-1) dynamic scope (src/pkg/scope.rs): `scope_enter(pkgs)`
-    /// adds packages to the context's active set and gives the previous
-    /// set, `scope_leave(prev)` restores it, `scope_path(table, mode,
-    /// path)` probes `path` for each active package the table restricts,
-    /// `scope_view(table)` gives their chain-spec entries.
+    /// pushes packages on the context's stack of active scopes and gives a
+    /// token that names that entry, `scope_leave(token)` pops the entry and
+    /// what is above it, `scope_path(table, mode, path)` probes `path` for
+    /// each active package the table restricts, `scope_view(table)` gives
+    /// their chain-spec entries.
     CapsScopeEnter,
     CapsScopeLeave,
     CapsScopePath,
     CapsScopeView,
+    CapsScopeProbe,
     StrSplit,
     StrJoin,
     StrCmp,
@@ -1175,6 +1249,7 @@ impl RtOp {
                 | CapsScopeLeave
                 | CapsScopePath
                 | CapsScopeView
+                | CapsScopeProbe
         )
     }
 }
@@ -1217,7 +1292,7 @@ pub fn ffi_spec(op: FfiRt) -> RtSpec {
     match op {
         FfiRt::OutAlloc => rt_spec(vec![(RtTy::I64, Cp)], vec![(RtTy::Obj(RtObj::Bytes), Ow)], true, true, "kt_ffi_out_alloc($c, $0)"),
         FfiRt::IsNull => rt_spec(vec![h_b], vec![(RtTy::Bool, Cp)], false, false, "kt_ffi_is_null($0)"),
-        FfiRt::Close => rt_spec(vec![h_b], vec![(RtTy::Unit, Cp)], false, true, "(kt_ffi_close($c, $0), (uint8_t)0)"),
+        FfiRt::Close => rt_spec(vec![h_b], vec![(RtTy::Unit, Cp)], true, true, "(kt_ffi_close($c, $0), (uint8_t)0)"),
     }
 }
 /// Abstract runtime-call operand type, resolved against a `Lir` by `rt_op_sig`.
@@ -1371,11 +1446,6 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
             unique_results: vec![0],
             ..rt_spec(vec![arr(O::ArrayVal, Ow), i], vec![arr(O::ArrayVal, Ow), val_o], false, true, "")
         },
-        RtOp::ArrayPutSlotVal => RtSpec {
-            unique_params: vec![0],
-            unique_results: vec![0],
-            ..rt_spec(vec![arr(O::ArrayVal, Ow), i, val_o], vec![arr(O::ArrayVal, Ow)], false, true, "")
-        },
         RtOp::StrConcat => rt_spec(vec![s_b, s_b], vec![s_o], true, true, "kt_str_concat($c, $0, $1)"),
         RtOp::StrByteLen => rt_spec(vec![s_b], vec![i], false, false, "(int64_t)kt_str_byte_len($0)"),
         RtOp::StrCharLen => rt_spec(vec![s_b], vec![i], false, false, "(int64_t)kt_str_char_len($0)"),
@@ -1387,6 +1457,7 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::StrTrim => rt_spec(vec![s_b], vec![s_o], true, true, "kt_str_trim($c, $0)"),
         RtOp::StrFromCodepoint => rt_spec(vec![i], vec![s_o], true, true, "kt_str_from_codepoint($c, $0)"),
         RtOp::Panic => rt_spec(vec![s_b], vec![u], true, true, "kt_c6_panic($c, $0)"),
+        RtOp::BoundsTrap => rt_spec(vec![s_b], vec![u], true, true, "kt_c6_bounds_trap($c, $0)"),
         RtOp::TaskScope => rt_spec(vec![], vec![i], false, true, "kt_task_scope($c)"),
         RtOp::SharedNew => rt_spec(vec![val_b], vec![o(T::Obj(O::Bytes))], true, true, "kt_rcu_handle_new($c, $0)"),
         RtOp::SharedRead => rt_spec(vec![b(T::Obj(O::Bytes))], vec![val_o], true, true, "kt_rcu_handle_read($c, $0)"),
@@ -1408,6 +1479,7 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::CapsScopeLeave => rt_spec(vec![s_b], vec![u], false, false, "(kt_caps_dyn_leave($c, $0), (uint8_t)0)"),
         RtOp::CapsScopePath => rt_spec(vec![s_b, s_b, s_b], vec![s_o], true, true, "kt_caps_dyn_path($c, $0, $1, $2)"),
         RtOp::CapsScopeView => rt_spec(vec![s_b], vec![s_o], true, true, "kt_caps_dyn_view($c, $0)"),
+        RtOp::CapsScopeProbe => rt_spec(vec![s_b, s_b], vec![s_o], true, true, "kt_caps_probe($c, $0, $1)"),
         RtOp::NetPort => rt_spec(vec![i], vec![i], false, false, "kt_c6_net_port($0)"),
         RtOp::NetClose => rt_spec(vec![i], vec![u], false, false, "(kt_c6_net_close($0), (uint8_t)0)"),
         RtOp::ProcessSpawn => rt_spec(
@@ -1417,7 +1489,7 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
             false,
             "",
         ),
-        RtOp::ParMap(ik, ok) => {
+        RtOp::ParMap(ik, ok, _) => {
             let kind = |k: u8| match k {
                 0 => O::ArrayI64,
                 1 => O::ArrayF64,
@@ -1441,7 +1513,7 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::BytesIsUtf8 => rt_spec(vec![b(T::Obj(O::Bytes))], vec![bl], false, false, "kt_bytes_is_utf8($0)"),
         RtOp::BytesToStr => rt_spec(vec![b(T::Obj(O::Bytes))], vec![s_o], true, true, "kt_bytes_to_str($c, $0)"),
         RtOp::ParseInt => rt_spec(vec![s_b], vec![bl, i], false, false, ""),
-        RtOp::ParseFloat => rt_spec(vec![s_b], vec![bl, f], false, false, ""),
+        RtOp::ParseFloat => rt_spec(vec![s_b], vec![bl, f], true, false, ""),
         RtOp::ShowInt => rt_spec(vec![i], vec![s_o], true, true, "kt_show_int($c, $0)"),
         RtOp::ShowU64 => rt_spec(vec![c(T::Scalar(ScalarKind::U64))], vec![s_o], true, true, "kt_show_u64($c, $0)"),
         RtOp::ShowF32 => rt_spec(vec![c(T::Scalar(ScalarKind::F32))], vec![s_o], true, true, "kt_show_f32($c, $0)"),
@@ -1573,8 +1645,10 @@ pub enum TRt {
     Select,
     /// Consumes its operand (Perceus FBIP: in place when unique).
     Unary(u8),
-    /// Consumes both operands (in place when one is unique and full-shape).
+    /// Consumes both operands (in place when one is unique).
     Binary(u8),
+    /// A rank-0 tensor times a tensor. Consumes both, as `Binary` does.
+    Scale,
     Compare(u8),
     RowMaxDetached,
     Softmax,
@@ -1662,6 +1736,7 @@ pub fn tensor_spec(op: TRt) -> RtSpec {
         TRt::Select => sp(vec![t, t, t], to, "kt_tg_select($c, $0, $1, $2)"),
         TRt::Unary(k) => sp(vec![to], to, &format!("kt_tg_unary($c, $0, {k})")),
         TRt::Binary(k) => sp(vec![to, to], to, &format!("kt_tg_binary($c, $0, $1, {k})")),
+        TRt::Scale => sp(vec![to, to], to, "kt_tg_scale($c, $0, $1)"),
         TRt::Compare(k) => sp(vec![t, t], to, &format!("kt_tg_compare($c, $0, $1, {k})")),
         TRt::RowMaxDetached => sp(vec![t], to, "kt_tg_row_max_detached($c, $0)"),
         TRt::Softmax => sp(vec![t, i], to, "kt_tg_softmax($c, $0, $1)"),

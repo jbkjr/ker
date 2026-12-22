@@ -449,23 +449,23 @@ pub fn guard_no_symlinks_for(base: &Path, path: &Path, reason: &str) -> PkgResul
 }
 
 /// Refuse (`E_TREE_SYMLINK`) when the directory `path` a command writes
-/// into is a symlink or, for a relative `path`, any existing directory on
-/// the way to it is: `../X/api` checks `..`, `../X` and `../X/api` (Fable
-/// rc4 High). A missing directory (created later as a real one) does not
-/// end the walk, and `..` steps back over the component before it, which
-/// was checked not to be a link, so `nope/../lnk/api` checks `lnk` (Fable
-/// rc5 High).
+/// into is a symlink or any existing directory on the way to it is
+/// (after normalizing trusted OS system-symlink prefixes on absolute paths).
+/// A missing directory (created later as a real one) does not end the walk,
+/// and `..` steps back over the component before it, which was checked not
+/// to be a link, so `nope/../lnk/api` checks `lnk`.
 pub fn guard_out_dir(path: &Path, reason: &str) -> PkgResult<()> {
     use std::path::Component;
     let path: PathBuf = path.components().collect();
-    if path.is_absolute() {
-        return guard_no_symlinks_for(&path, &path, reason);
-    }
+    let path = crate::fs_atomic::normalize_trusted_prefix(&path);
     let mut cur = PathBuf::new();
     for c in path.components() {
         match c {
             Component::ParentDir if matches!(cur.components().next_back(), Some(Component::Normal(_))) => {
                 cur.pop();
+                continue;
+            }
+            Component::ParentDir if matches!(cur.components().next_back(), Some(Component::RootDir)) => {
                 continue;
             }
             Component::CurDir => continue,

@@ -572,6 +572,30 @@ impl Semver {
         }
         Ok(Semver { major: out[0], minor: out[1], patch: out[2], pre, build })
     }
+    /// Semver 2.0.0 precedence order, ignoring build metadata.
+    pub fn cmp_precedence(&self, other: &Semver) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => {
+                    for (a, b) in self.pre.iter().zip(&other.pre) {
+                        let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
+                            (Ok(x), Ok(y)) => x.cmp(&y),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            (Err(_), Err(_)) => a.cmp(b),
+                        };
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    self.pre.len().cmp(&other.pre.len())
+                }
+            })
+    }
 }
 
 impl fmt::Display for Semver {
@@ -596,28 +620,7 @@ impl PartialOrd for Semver {
 impl Ord for Semver {
     /// Semver precedence; build metadata breaks ties only so the order is total.
     fn cmp(&self, other: &Semver) -> Ordering {
-        (self.major, self.minor, self.patch)
-            .cmp(&(other.major, other.minor, other.patch))
-            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
-                (true, true) => Ordering::Equal,
-                (true, false) => Ordering::Greater,
-                (false, true) => Ordering::Less,
-                (false, false) => {
-                    for (a, b) in self.pre.iter().zip(&other.pre) {
-                        let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
-                            (Ok(x), Ok(y)) => x.cmp(&y),
-                            (Ok(_), Err(_)) => Ordering::Less,
-                            (Err(_), Ok(_)) => Ordering::Greater,
-                            (Err(_), Err(_)) => a.cmp(b),
-                        };
-                        if ord != Ordering::Equal {
-                            return ord;
-                        }
-                    }
-                    self.pre.len().cmp(&other.pre.len())
-                }
-            })
-            .then_with(|| self.build.cmp(&other.build))
+        self.cmp_precedence(other).then_with(|| self.build.cmp(&other.build))
     }
 }
 
@@ -645,13 +648,13 @@ impl VersionReq {
 
     pub fn matches(&self, v: &Semver) -> bool {
         match self {
-            VersionReq::Exact(want) => v.major == want.major && v.minor == want.minor && v.patch == want.patch && v.pre == want.pre,
+            VersionReq::Exact(want) => v.cmp_precedence(want) == Ordering::Equal,
             VersionReq::Caret(min) | VersionReq::Tilde(min) => {
                 // Pre-releases only match a requirement naming the same core version.
                 if !v.pre.is_empty() && (v.major, v.minor, v.patch) != (min.major, min.minor, min.patch) {
                     return false;
                 }
-                if v < min {
+                if v.cmp_precedence(min) == Ordering::Less {
                     return false;
                 }
                 match self {
@@ -1167,6 +1170,9 @@ fn parse_deps(doc: &TomlDoc, section: &str) -> PkgResult<BTreeMap<String, Depend
             }
             DepSource::Path(p)
         } else if let Some(url) = git {
+            if url.is_empty() || url.contains('#') {
+                return Err(PkgError::at("E_MANIFEST_DEP_SOURCE", &doc.file, e.line, e.col, format!("git URL for `{}` cannot be empty or contain `#`", name)));
+            }
             if tbl.contains_key("version") {
                 return Err(PkgError::at("E_MANIFEST_DEP_SOURCE", &doc.file, e.line, e.col, format!("`version` does not apply to git dependency `{}`", name)));
             }
@@ -1720,6 +1726,7 @@ pub fn ker_new(parent: &Path, name: &str, kind: ScaffoldKind) -> PkgResult<Scaff
 
 /// `ker init [--lib]` in `dir` (name derived from the directory unless given).
 pub fn ker_init(dir: &Path, name: Option<&str>, kind: ScaffoldKind) -> PkgResult<ScaffoldReport> {
+    super::guard_out_dir(dir, "`ker new` / `ker init` never write through a symlink")?;
     scaffold_package(dir, name, kind, ScaffoldMode::Init)
 }
 

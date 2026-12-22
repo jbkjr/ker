@@ -43,6 +43,8 @@ KtTensor *kt_tg_select(KtCtx *c, KtTensor *cond, KtTensor *a, KtTensor *b);
 KtTensor *kt_tg_unary(KtCtx *c, KtTensor *t, int op);
 /* Consumes a and b (FBIP: in place when unique). */
 KtTensor *kt_tg_binary(KtCtx *c, KtTensor *a, KtTensor *b, int op);
+/* Consumes s, of rank 0, and t (FBIP: in place when t is unique). */
+KtTensor *kt_tg_scale(KtCtx *c, KtTensor *s, KtTensor *t);
 KtTensor *kt_tg_compare(KtCtx *c, KtTensor *a, KtTensor *b, int dir);
 KtTensor *kt_tg_row_max_detached(KtCtx *c, KtTensor *t);
 KtTensor *kt_tg_softmax(KtCtx *c, KtTensor *t, int64_t axis);

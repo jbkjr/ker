@@ -769,7 +769,7 @@ fn extern_symbols_abi_and_types_are_checked() {
 
     // A C symbol declared twice in a package.
     write_native_pkg(&t, "dup", "pub extern \"C\" {\n  fn ok_fn() -> Int ! Foreign\n  fn again() -> Int = \"ok_fn\" ! Foreign\n}\n", h, c);
-    ker(&t.path("dup"), &["check", "."]).fails(1, "E_EXTERN_DUPLICATE").mentions("`ok_fn`");
+    ker(&t.path("dup"), &["check", "."]).fails(1, "E_EXTERN_DUPLICATE").mentions("`ok_fn`").mentions("lib.ker:3:");
 
     // Only `extern "C"`.
     write_native_pkg(&t, "abi", "pub extern \"Rust\" {\n  fn ok_fn() -> Int ! Foreign\n}\n", h, c);
@@ -1020,6 +1020,8 @@ fn trust_ker_certifies_total_wrappers_and_rejects_tampering() {
         ("fn main() -> () ! {Console, Diverge} {\n  println(\"{par_map([1.0, 2.0], fn(x) { c_math::fast_half(x) })}\")\n}\n", "E_FOREIGN_NOT_THREAD_SAFE"),
         // `@exact` refuses foreign code even when certified.
         ("@exact\nfn ex(x: Float) -> Float {\n  c_math::fast_half(x)\n}\n\nfn main() -> () ! {Console, Diverge} {\n  println(\"{ex(1.0)}\")\n}\n", "E_EXACT_FOREIGN"),
+        // ... and `ffi::close`, which runs the handle's C drop function.
+        ("@exact\nfn fin(c: c_math::Counter) -> () ! Foreign {\n  ffi::close(c)\n}\n\nfn main() -> () ! {Foreign, Diverge} {\n  fin(c_math::cm_counter_new(1))\n}\n", "E_EXACT_FOREIGN"),
         // An uncertified extern may diverge.
         ("total fn live() -> Int ! Foreign {\n  c_math::cm_live()\n}\n\nfn main() -> () ! {Console, Foreign, Diverge} {\n  println(\"{live()}\")\n}\n", "E_DIVERGENCE"),
         // ... and keeps `Foreign` in the row.
@@ -1032,6 +1034,10 @@ fn trust_ker_certifies_total_wrappers_and_rejects_tampering() {
         let cmd = if src.contains("test \"") { "test" } else { "check" };
         ker(&t.path("app"), &[cmd, "."]).fails(1, code);
     }
+    // A handle dropped at the end of an `@exact` function's scope is memory
+    // management.
+    t.write("app/src/main.ker", "use c_math\n\n@exact\nfn keep(c: c_math::Counter) -> Int {\n  1\n}\n\nfn main() -> () ! {Console, Foreign, Diverge} {\n  println(\"{keep(c_math::cm_counter_new(1))}\")\n}\n");
+    ker(&t.path("app"), &["check", "."]).ok();
 
     // Tests: a hermetic test of a certified wrapper runs natively and is
     // cached; an `itest` runs natively every time.
@@ -1105,15 +1111,32 @@ fn thread_safe_certificate_admits_par_map() {
         "{\n    let g = fn(x) { c_math::fast_half(x) }\n    par_map([1.0, 2.0], g)\n  }",
     ] {
         t.write("app/src/main.ker", &format!("use c_math\n\nfn main() -> () ! {{Console, Diverge}} {{\n  let ys = {body}\n  println(\"{{ys}}\")\n}}\n"));
-        ker(&t.path("app"), &["check", "."]).fails(1, "E_FOREIGN_NOT_THREAD_SAFE").mentions("c_math::cm_half");
+        ker(&t.path("app"), &["check", "."]).fails(1, "E_FOREIGN_NOT_THREAD_SAFE").mentions("thread_safe = true").mentions("`c_math::cm_half`").mentions("`c_math::fast_half`");
     }
+    // An uncertified extern performs `Foreign`, which no function that runs
+    // on another thread may perform: a callback, a closure bound to a name,
+    // an isolate or a task's cleanup function.
+    for body in [
+        "par_map([1.0, 2.0], c_math::cm_half)",
+        "{\n    let g = fn(x) { c_math::cm_half(x) }\n    par_map([1.0, 2.0], g)\n  }",
+        "match isolate::run(fn() { c_math::cm_half(9.0) }) {\n    Ok(v) => [v],\n    Err(_) => [],\n  }",
+        "{\n    let (_, _) = task::group(fn() {\n      let t = task::spawn_finally(fn() { 1.0 }, fn() { c_math::cm_half(9.0) })\n      task::join(t)\n    })\n    [1.0]\n  }",
+    ] {
+        t.write("app/src/main.ker", &format!("use c_math\n\nfn main() -> () ! {{Console, Diverge, Foreign}} {{\n  let ys = {body}\n  println(\"{{ys}}\")\n}}\n"));
+        let r = ker(&t.path("app"), &["check", "."]);
+        assert!(r.code == 1 && (r.has_code("E_EFFECT_MISMATCH") || r.has_code("E_UNHANDLED_EFFECT")) && r.all().contains("`Foreign`"), "must be refused:\n{}", r.dump());
+    }
+    // Only the callback crosses to the pool: an argument computed before
+    // the map starts runs on this thread.
+    t.write("app/src/main.ker", "use c_math\n\nfn main() -> () ! {Console, Diverge} {\n  let ys = par_map([c_math::fast_half(4.0), 1.0], fn(x) { x + 1.0 })\n  println(\"{ys}\")\n}\n");
+    assert_eq!(ker(&t.path("app"), &["run", "."]).ok().out, "[3.0, 2.0]\n");
     // Without `thread_safe = true` the original program is refused.
     t.write("app/src/main.ker", "use c_math\n\nfn main() -> () ! {Console, Diverge} {\n  let xs = par_map([1, 2, 3, 4, 5, 6, 7, 8], fn(x) { c_math::safe_add(x, x) })\n  println(\"{xs}\")\n}\n");
     let mut certs = certify_c_math(&t);
     certs[0].thread_safe = false;
     t.write("c_math/trust.ker", &trust_text(&certs));
     grant(&t, "app", &[("c_math", FFI)]);
-    ker(&t.path("app"), &["run", "."]).fails(1, "E_FOREIGN_NOT_THREAD_SAFE").mentions("c_math::cm_add");
+    ker(&t.path("app"), &["run", "."]).fails(1, "E_FOREIGN_NOT_THREAD_SAFE").mentions("thread_safe = true");
 }
 
 // ---------------------------------------------------------------------------
@@ -1183,16 +1206,22 @@ fn non_thread_safe_wrappers_reach_no_thread_by_any_route() {
         ("closure", "par_map(xs, fn(x) { halve(x) })", "[1.5, 2.5, 4.5]"),
         ("isolate", "match isolate::run(fn() { c_math::fast_half(9.0) }) {\n    Ok(v) => [v],\n    Err(_) => [],\n  }", "[4.5]"),
         ("isolate var", "{\n    let g = fn() { halve(9.0) }\n    match isolate::run(g) {\n      Ok(v) => [v],\n      Err(_) => [],\n    }\n  }", "[4.5]"),
+        // Through a recursive group, and through a caller of one.
+        ("mutual", "par_map(xs, mc)", "[1.5, 2.5, 4.5]"),
+        ("mutual, a hop further", "par_map(xs, fd)", "[1.5, 2.5, 4.5]"),
     ];
     let program = |body: &str| {
         format!(
-            "use c_math\n\nfn halve(x: Float) -> Float {{\n  c_math::fast_half(x)\n}}\n\nfn apply(xs: Array[Float], f) -> Array[Float] {{\n  par_map(xs, f)\n}}\n\nfn main() -> () ! {{Console, Diverge}} {{\n  let xs = [3.0, 5.0, 9.0]\n  let ys = {body}\n  println(\"{{ys}}\")\n}}\n"
+            "use c_math\n\nfn halve(x: Float) -> Float {{\n  c_math::fast_half(x)\n}}\n\nfn apply(xs: Array[Float], f) -> Array[Float] {{\n  par_map(xs, f)\n}}\n\n\
+fn ma(x: Float, n: Int) -> Float {{\n  if n <= 0 {{ c_math::fast_half(x) }} else {{ mb(x, n - 1) }}\n}}\n\nfn mb(x: Float, n: Int) -> Float {{\n  ma(x, n - 1)\n}}\n\nfn mc(x: Float) -> Float {{\n  mb(x, 2)\n}}\n\n\
+fn fa(x: Float, n: Int) -> Float {{\n  if n <= 0 {{ halve(x) }} else {{ fb(x, n - 1) }}\n}}\n\nfn fb(x: Float, n: Int) -> Float {{\n  fa(x, n - 1)\n}}\n\nfn fc(x: Float) -> Float {{\n  fb(x, 2)\n}}\n\nfn fd(x: Float) -> Float {{\n  fc(x)\n}}\n\nfn main() -> () ! {{Console, Diverge}} {{\n  let xs = [3.0, 5.0, 9.0]\n  let ys = {body}\n  println(\"{{ys}}\")\n}}\n"
         )
     };
     for (route, body, _) in routes {
         t.write("app/src/main.ker", &program(body));
         let r = ker(&t.path("app"), &["check", "."]);
         assert!(r.code == 1 && r.has_code("E_FOREIGN_NOT_THREAD_SAFE"), "route `{route}` must be refused:\n{}", r.dump());
+        assert!(r.all().contains("through the wrapper `c_math::fast_half`"), "route `{route}` must name the wrapper:\n{}", r.dump());
     }
 
     // Certified `thread_safe = true`, every route checks and runs.
@@ -1203,6 +1232,95 @@ fn non_thread_safe_wrappers_reach_no_thread_by_any_route() {
         t.write("app/src/main.ker", &program(body));
         let r = ker(&t.path("app"), &["run", "."]);
         assert!(r.code == 0 && r.out == format!("{want}\n"), "route `{route}` must run:\n{}", r.dump());
+    }
+}
+
+/// A recursive group `r` that calls the pure-only `fast_half` on this
+/// thread, and is given `f`, does not stop `m` from also handing `f` to
+/// `par_map`: the marker stays with `r`, not with the functions it takes.
+#[test]
+fn a_function_given_to_a_group_reaching_a_pure_only_wrapper_may_still_go_to_par_map() {
+    let t = Temp::new("unsync_arg");
+    write_c_math(&t, CM_CERTIFIED);
+    certify_c_math(&t);
+    write_app(&t, "app", &["c_math"], "fn main() {}\n");
+    grant(&t, "app", &[("c_math", FFI)]);
+    let head = "use c_math\nfn halve(x: Float) -> Float { c_math::fast_half(x) }\n";
+    let tail = "fn m(f) { r(f, 1.0) + par_map([1.0], f)[0] }\nfn main() -> () ! {Console, Diverge} { println(\"{m(fn(y) { y + 1.0 })}\") }\n";
+    let cases = [
+        ("alias of itself", "fn r(g, x) { if x <= 0.0 { let h = r; h(g, x - 1.0) } else { g(x) + halve(x) } }\n", "4.5"),
+        ("calls itself", "fn r(g, x) { if x <= 0.0 { r(g, x - 1.0) } else { g(x) + halve(x) } }\n", "4.5"),
+        (
+            "mutual, through map and a lambda",
+            "fn s(x: Float) -> Float { if x <= 0.0 { map([x], fn(y) { r(fn(z) { z }, y) })[0] } else { halve(x) } }\nfn r(g, x) { if x <= 0.0 { g(x) } else { s(x - 1.0) } }\n",
+            "2.0",
+        ),
+        (
+            "mutual, through map",
+            "fn s(x: Float) -> Float { if x <= 0.0 { halve(x) } else { r(fn(y) { y }, x - 1.0) } }\nfn r(g, x) { if x <= 0.0 { g(x) } else { map([x], s)[0] } }\n",
+            "2.0",
+        ),
+    ];
+    for (label, group, want) in cases {
+        t.write("app/src/main.ker", &format!("{head}{group}{tail}"));
+        let r = ker(&t.path("app"), &["check", "."]);
+        assert_eq!(r.code, 0, "{label} must check:\n{}", r.dump());
+        let r = ker(&t.path("app"), &["run", "--native", "."]);
+        assert!(r.code == 0 && r.out == format!("{want}\n"), "{label} must print {want}:\n{}", r.dump());
+    }
+}
+
+/// A closure that reaches the pure-only `fast_half`, sent to `par_map` as
+/// a value, is `NOT SEND`; the message says why in the user's terms and
+/// names the trust.ker entry to review.
+#[test]
+fn not_send_for_a_closure_reaching_a_pure_only_wrapper_names_its_trust_entry() {
+    let t = Temp::new("unsync_msg");
+    write_c_math(&t, CM_CERTIFIED);
+    certify_c_math(&t);
+    write_app(&t, "app", &["c_math"], "fn main() {}\n");
+    grant(&t, "app", &[("c_math", FFI)]);
+    for main in [
+        "use c_math\nfn main() -> () ! {Console, Diverge} {\n  let fs = [fn(x: Float) { c_math::fast_half(x) }]\n  let ys = par_map(fs, fn(f) { 1.0 })\n  println(\"{ys}\")\n}\n",
+        "use c_math\nfn halve(x: Float) -> Float { c_math::fast_half(x) }\nfn main() -> () ! {Console, Diverge} {\n  let ys = par_map([halve], fn(f) { 1.0 })\n  println(\"{ys}\")\n}\n",
+    ] {
+        t.write("app/src/main.ker", main);
+        let r = ker(&t.path("app"), &["check", "."]);
+        r.fails(1, "E_NOT_SEND")
+            .mentions("it is a closure that calls foreign code that trust.ker does not certify `thread_safe = true`")
+            .mentions("add `thread_safe = true` to the entry `trusted pure fast_half` in the trust.ker of package `c_math`");
+        assert!(!r.all().contains("Foreign~unsync"), "an internal label leaked:\n{}", r.dump());
+    }
+}
+
+/// An extern is thread-safe only when every trust.ker entry for it says so.
+/// When the wrapper sent to `par_map` says so and another of the same extern
+/// does not, the message and the hint name that other entry, the hint as
+/// trust.ker spells it, and following the hint makes the program run.
+#[test]
+fn thread_safety_of_a_shared_extern_names_the_entry_that_lacks_it() {
+    const NEXT: &str = "pub total fn next(a: Int) -> Int {\n  cm_add(a, 1)\n}\n";
+    for (entry, wrapper) in [("next", "c_math::next"), ("c_math::steps::next", "c_math::steps::next")] {
+        let t = Temp::new("unsync_shared");
+        let (in_lib, import) = if entry == "next" { (NEXT, "") } else { ("", "use c_math::steps\n") };
+        write_c_math(&t, &format!("\npub total fn safe_add(a: Int, b: Int) -> Int {{\n  cm_add(a, b)\n}}\n\n{in_lib}"));
+        if in_lib.is_empty() {
+            t.write("c_math/src/steps.ker", &format!("use c_math::{{cm_add}}\n\n{NEXT}"));
+        }
+        let mut certs = certify(&t, "c_math", &[("safe_add", "cm_add", true), (entry, "cm_add", false)]);
+        write_app(&t, "app", &["c_math"], &format!("use c_math\n{import}\nfn main() -> () ! {{Console, Diverge}} {{\n  let xs = par_map([1, 2], fn(x) {{ c_math::safe_add(x, x) }})\n  println(\"{{xs}}\")\n}}\n"));
+        grant(&t, "app", &[("c_math", FFI)]);
+        let r = ker(&t.path("app"), &["check", "."]);
+        r.fails(1, "E_FOREIGN_NOT_THREAD_SAFE")
+            .mentions("the extern `c_math::cm_add`, through the wrapper `c_math::safe_add`")
+            .mentions(&format!("see `{wrapper}`"))
+            .mentions(&format!("add `thread_safe = true` to the entry `trusted pure {entry}` in the trust.ker of package `c_math`"));
+        assert!(!r.all().contains("trusted pure safe_add"), "`safe_add` already says `thread_safe = true`:\n{}", r.dump());
+
+        certs[1].thread_safe = true;
+        t.write("c_math/trust.ker", &trust_text(&certs));
+        grant(&t, "app", &[("c_math", FFI)]);
+        assert_eq!(ker(&t.path("app"), &["run", "."]).ok().out, "[2, 4]\n");
     }
 }
 
@@ -1507,4 +1625,897 @@ fn external_headers_invalidate_prototypes_and_native_test_results() {
     for target in ["warm", "clean"] {
         run("test", target).mentions("0 hit(s), 1 ran").mentions("1 failed");
     }
+}
+
+#[test]
+fn native_tests_never_drop_their_sibling_tests() {
+    // In a module with a test that runs natively, the evaluator's tests and
+    // properties still run, in either order.
+    let t = Temp::new("dup-native");
+    write_native_pkg(
+        &t,
+        "dup1",
+        "extern \"C\" {\n  fn c_id(x: Int) -> Int ! Foreign\n}\nitest \"native\" {\n  let v = c_id(1)\n  assert(v == 1)\n}\ntest \"pure\" {\n  assert(false)\n}\ntest \"prop\" (x: Int) {\n  false\n}\n",
+        "#include <stdint.h>\nint64_t c_id(int64_t x);\n",
+        "#include \"x.h\"\nint64_t c_id(int64_t x) { return x; }\n",
+    );
+    let r1 = ker(&t.path("dup1"), &["test", "--no-cache", "."]);
+    assert_eq!(r1.code, 1, "sibling failing test & prop must run and fail:\n{}", r1.dump());
+    r1.mentions("1 passed").mentions("2 failed");
+
+    // Reverse order: passing pure test first, failing native itest second.
+    write_native_pkg(
+        &t,
+        "dup2",
+        "extern \"C\" {\n  fn c_id(x: Int) -> Int ! Foreign\n}\ntest \"pure\" {\n  assert(true)\n}\nitest \"native\" {\n  let v = c_id(1)\n  assert(v == 2)\n}\n",
+        "#include <stdint.h>\nint64_t c_id(int64_t x);\n",
+        "#include \"x.h\"\nint64_t c_id(int64_t x) { return x; }\n",
+    );
+    let r2 = ker(&t.path("dup2"), &["test", "--no-cache", "."]);
+    assert_eq!(r2.code, 1, "failing native itest after passing pure test must fail:\n{}", r2.dump());
+    r2.mentions("1 passed").mentions("1 failed");
+}
+
+#[test]
+fn a_foreign_parameter_default_runs_only_where_a_call_omits_the_argument() {
+    // The function answers for its default (the wrapper's certificate covers
+    // it), but a run that passes every argument never executes it, so the
+    // evaluator runs the program and samples the property.
+    let t = Temp::new("foreign-default");
+    let lib = "extern \"C\" {\n  fn c_id(x: Int) -> Int ! Foreign\n}\ntotal fn safe_id(x: Int) -> Int = c_id(x)\npub total fn choose(n: Int = safe_id(5)) -> Int { n }\ntest \"explicit\" (x: Int) { choose(x) == x }\n";
+    write_native_pkg(&t, "dflt", lib, "#include <stdint.h>\nint64_t c_id(int64_t x);\n", "#include \"x.h\"\nint64_t c_id(int64_t x) { return x; }\n");
+    certify(&t, "dflt", &[("safe_id", "c_id", true)]);
+    let pkg = t.path("dflt");
+    t.write("dflt/src/main.ker", "use dflt::choose\nfn main() ! Console { println(show(choose(31))) }\n");
+    for args in [&["run", "--eval", "."][..], &["run", "--record", "trace.ndjson", "."]] {
+        ker(&pkg, args).ok().mentions("31");
+    }
+    ker(&pkg, &["test", "--no-cache", "."]).ok().mentions("1 passed");
+
+    // A call that omits the argument runs the default, so it runs natively.
+    t.write("dflt/src/main.ker", "use dflt::choose\nfn main() ! Console { println(show(choose())) }\n");
+    ker(&pkg, &["run", "--eval", "."]).fails(2, "E_EVAL_FOREIGN").mentions("dflt::c_id");
+    ker(&pkg, &["run", "."]).ok().mentions("5");
+    t.write("dflt/src/lib.ker", &format!("{lib}test \"omitted\" (x: Int) {{ choose() == 5 }}\n"));
+    ker(&pkg, &["test", "--no-cache", "."]).fails(1, "E_NATIVE_PROPERTY_UNSUPPORTED").mentions("omitted");
+}
+
+#[test]
+fn a_run_reaches_the_impls_its_own_uses_select_through_generic_code() {
+    // `Val[Bool]` calls C and `Val[Int]` does not. Each program uses `Val`
+    // through generic code at one type: at `Bool` it reaches C (the
+    // evaluator refuses it), at `Int` it does not, so it runs on the
+    // evaluator although the generic code could dispatch to the foreign impl.
+    let t = Temp::new("foreign-dispatch");
+    let lib = "extern \"C\" {\n  fn c_id(x: Int) -> Int ! Foreign\n}\npub total fn safe_id(x: Int) -> Int = c_id(x)\n";
+    write_native_pkg(&t, "fx", lib, "#include <stdint.h>\nint64_t c_id(int64_t x);\n", "#include \"x.h\"\nint64_t c_id(int64_t x) { return x; }\n");
+    certify(&t, "fx", &[("safe_id", "c_id", true)]);
+    let head = "use fx::safe_id\ntrait Val[a] { total fn val(x: a) -> Int }\nimpl Val[Int] { total fn val(x: Int) -> Int { x } }\nimpl Val[Bool] { total fn val(x: Bool) -> Int { safe_id(7) } }\n";
+    let get = "fn get(x: a) -> Int where Val[a] { val(x) }\n";
+    let main = |e: &str| format!("fn main() ! Console {{ println(show({e})) }}\n");
+    let boxed = "type Box[a] = Box(a)\nimpl Val[Box[a]] where Val[a] { total fn val(x: Box[a]) -> Int { match x { Box(y) => val(y) } } }\n";
+    let chain = "trait D[a] {\n  total fn base(x: a) -> Int\n  total fn mid(x: a) -> Int { base(x) }\n  total fn outer(x: a) -> Int { mid(x) }\n}\nimpl D[Int] { total fn base(x: Int) -> Int { x } }\nimpl D[Bool] { total fn base(x: Bool) -> Int { safe_id(7) } }\n";
+    let sub = "trait Sub[a] : Val[a] { total fn outer(x: a) -> Int { val(x) } }\nimpl Sub[Int] {}\nimpl Sub[Bool] {}\n";
+    let cases: Vec<(&str, String)> = vec![
+        ("an inferred bound", format!("fn get(x) {{ val(x) }}\n{}", main("get({V})"))),
+        ("a supertrait method through a subtrait bound", format!("{sub}fn get(x: a) -> Int where Sub[a] {{ val(x) }}\n{}", main("get({V})"))),
+        ("a conditional impl two deep", format!("{boxed}{get}{}", main("get(Box(Box({V})))"))),
+        ("an associated type's bound", format!("trait Holder[h] {{\n  type Elem\n  total fn first(x: h) -> Elem\n}}\ntype Cell[a] = Cell(a)\nimpl Holder[Cell[a]] {{\n  type Elem = a\n  total fn first(x: Cell[a]) -> a {{ match x {{ Cell(y) => y }} }}\n}}\nfn get(x: h) -> Int where Holder[h, Elem = e], Val[e] {{ val(first(x)) }}\n{}", main("get(Cell({V}))"))),
+        ("an inherited default calling its own trait's inherited default", format!("{chain}fn get(x: a) -> Int where D[a] {{ outer(x) }}\n{}", main("get({V}) + outer({V})"))),
+        ("an inherited default calling another trait", format!("{sub}fn get(x: a) -> Int where Sub[a] {{ outer(x) }}\n{}", main("get({V}) + outer({V})"))),
+        ("a generic function as a value", format!("{get}fn main() ! Console {{ let f = get; println(show(f({{V}}))) }}\n")),
+        ("a generic function passed to a higher-order function", format!("{get}fn apply(f: (b) -> Int, x: b) -> Int {{ f(x) }}\n{}", main("apply(get, {V})"))),
+        ("a generic function stored in data", format!("{get}struct H[b] {{ f: (b) -> Int }}\nfn main() ! Console {{ let h = H {{ f: get }}; let g = h.f; println(show(g({{V}}))) }}\n")),
+        ("polymorphic recursion", format!("fn pr(x: a, n: Int) -> Int where Val[a] {{ if n <= 0 {{ val(x) }} else {{ pr(n, n - 1) + val(x) }} }}\n{}", main("pr({V}, 2)"))),
+        ("a handler clause in generic code", format!("effect Ask[a] {{ ask(x: a) -> Int }}\nfn handled(x: a) -> Int where Val[a] {{ handle ask(x) {{ ask(y) => resume(val(y)) }} }}\n{}", main("handled({V})"))),
+        ("a handler for an operation performed elsewhere", format!("effect Ask[a] {{ ask(x: a) -> Int }}\nfn asker(x: a) -> Int ! Ask[a] {{ ask(x) }}\nfn handler(f: () -> Int ! Ask[a]) -> Int where Val[a] {{ handle f() {{ ask(y) => resume(val(y)) }} }}\n{}", main("handler(fn() { asker({V}) })"))),
+        ("a std trait's generic impl", format!("struct W[a] {{ v: a }}\nimpl Eq[W[a]] where Val[a] {{ fn eq(p: W[a], q: W[a]) -> Bool {{ val(p.v) == val(q.v) }} }}\nfn same(x: a) -> Bool where Eq[a] {{ x == x }}\n{}", main("same(W { v: {V} })"))),
+        ("a generic local fn", format!("fn main() ! Console {{\n  fn loc(x: b) -> Int where Val[b] {{ val(x) }}\n  println(show(loc({{V}})))\n}}\n")),
+        ("an unannotated local fn", format!("fn main() ! Console {{\n  fn loc(x) {{ val(x) }}\n  println(show(loc({{V}})))\n}}\n")),
+        ("a generic local fn of a generic function", format!("fn get(x: a) -> Int where Val[a] {{\n  fn loc(y: b) -> Int where Val[b] {{ val(y) }}\n  loc(x)\n}}\n{}", main("get({V})"))),
+        ("a local fn in a generic function", format!("fn get(x: a) -> Int where Val[a] {{\n  fn loc() -> Int {{ val(x) }}\n  loc()\n}}\n{}", main("get({V})"))),
+        ("a generic function's parameter default", format!("trait Mk[a] {{ total fn mk() -> a }}\nimpl Mk[Int] {{ total fn mk() -> Int {{ 0 }} }}\nimpl Mk[Bool] {{ total fn mk() -> Bool {{ safe_id(7) == 7 }} }}\nfn get(x: a, n: a = mk()) -> Int where Mk[a] {{ 1 }}\n{}", main("get({V})"))),
+    ];
+    let pkg = t.path("fx");
+    for (what, code) in &cases {
+        for (ty, v, foreign) in [("Bool", "true", true), ("Int", "31", false)] {
+            t.write("fx/src/main.ker", &format!("{head}{}", code.replace("{V}", v)));
+            let r = ker(&pkg, &["run", "--eval", "."]);
+            if foreign {
+                assert!(r.code == 2 && r.has_code("E_EVAL_FOREIGN"), "{what} at {ty} reaches C, so the evaluator must refuse it:\n{}", r.dump());
+            } else {
+                assert_eq!(r.code, 0, "{what} at {ty} does not reach C, so the evaluator must run it:\n{}", r.dump());
+            }
+        }
+    }
+    // What a selected impl runs that its own bounds don't name: a
+    // supertrait method through an impl with a predicate, and the iterator
+    // of a `for` at an inferred type.
+    for (body, foreign) in [("safe_id(77)", true), ("77", false)] {
+        let sup = format!("struct W[a] {{ x: a }}\ntrait Base[a] {{ total fn value(x: a) -> Int }}\ntrait Sub[a] : Base[a] {{ total fn ok(x: a) -> Bool }}\nimpl Base[W[a]] {{ total fn value(x: W[a]) -> Int {{ {body} }} }}\nimpl Sub[W[a]] where Send[a] {{ total fn ok(x: W[a]) -> Bool {{ true }} }}\nfn work(y: a) -> Int where Sub[a] {{ value(y) }}\n{}", main("work(W { x: 1 })"));
+        let iter = format!("struct It {{ n: Int }}\nstruct Bag[a] {{ x: a }}\nimpl Iterator[It] {{\n  type Item = Int\n  fn next(it: It) -> Option[(Int, It)] {{ if it.n < 2 {{ Some(({body}, It {{ n: 2 }})) }} else {{ None }} }}\n}}\nimpl Iterable[Bag[a]] {{\n  type Item = Int\n  type Iter = It\n  total fn iter(c: Bag[a]) -> It {{ It {{ n: 1 }} }}\n}}\nfn count(x) {{ var n = 0; for v in (Bag {{ x: x }}) {{ n += v }}; n }}\n{}", main("count(1)"));
+        for (what, code) in [("a supertrait method through an impl with a predicate", sup), ("the iterator a `for` runs at an inferred type", iter)] {
+            t.write("fx/src/main.ker", &format!("{head}{code}"));
+            let r = ker(&pkg, &["run", "--eval", "."]);
+            if foreign {
+                assert!(r.code == 2 && r.has_code("E_EVAL_FOREIGN"), "{what} reaches C, so the evaluator must refuse it:\n{}", r.dump());
+            } else {
+                assert_eq!(r.code, 0, "{what} does not reach C, so the evaluator must run it:\n{}", r.dump());
+            }
+        }
+    }
+    // Checking a property also builds its generated collections, which
+    // compares their elements. An effect law's comparison runs on the
+    // evaluator, which can't call C.
+    for (ty, v, foreign) in [("Bool", "true", true), ("Int", "31", false)] {
+        let x = format!("struct X {{ x: Int }}\nimpl Ord[X] {{ total fn cmp(a: X, b: X) -> Ordering {{ cmp(val({v}) + a.x, val({v}) + b.x) }} }}\nimpl Eq[X] {{ total fn eq(a: X, b: X) -> Bool {{ val({v}) + a.x == val({v}) + b.x }} }}\nfn main() ! Console {{ println(\"x\") }}\n");
+        let law = "effect E {\n  op() -> X\n  law same() { op() } == { op() }\n}\nfn run_e(body: () -> a ! {E | e}) -> a ! e = handle body() { op() => resume(X { x: 1 }) }\ntest laws E for run_e\n";
+        for (what, prop) in [("a generated set", "test \"set\" (xs: Set[X]) { true }\n"), ("an effect law's observations", law)] {
+            t.write("fx/src/main.ker", &format!("{head}{x}{prop}"));
+            let r = ker(&pkg, &["test", "--no-cache", "."]);
+            if foreign {
+                let code = if prop.contains("law") { "E_EVAL_FOREIGN" } else { "E_NATIVE_PROPERTY_UNSUPPORTED" };
+                assert!(r.code == 1 && r.has_code(code), "{what} at {ty} compares through C:\n{}", r.dump());
+            } else {
+                assert_eq!(r.code, 0, "{what} at {ty} runs on the evaluator:\n{}", r.dump());
+            }
+        }
+    }
+    // A law is a generic function that each impl's property runs.
+    for (ty, foreign) in [("Bool", true), ("Int", false)] {
+        let law = format!("fn get(x: a) -> Int where Val[a] {{ val(x) }}\ntrait L[a] : Val[a] {{\n  total fn l(x: a) -> Int\n  law same(x: a) {{ get(x) == get(x) }}\n}}\nimpl L[{ty}] {{ total fn l(x: {ty}) -> Int {{ 0 }} }}\nfn main() ! Console {{ println(\"x\") }}\n");
+        t.write("fx/src/main.ker", &format!("{head}{law}"));
+        let r = ker(&pkg, &["test", "--no-cache", "."]);
+        if foreign {
+            r.fails(1, "E_NATIVE_PROPERTY_UNSUPPORTED");
+        } else {
+            r.ok().mentions("1 passed");
+        }
+    }
+}
+
+#[test]
+fn an_effect_law_runs_the_eq_impls_of_what_it_compares_only() {
+    // `Eq[X]` calls C, and the unselected test compares an `X`. A law runs
+    // it only where it compares an `X`: in the default handler state, or
+    // in what a closure in that state captured. It does so on the
+    // evaluator, which can't call C.
+    let t = Temp::new("foreign-law");
+    let lib = "extern \"C\" {\n  fn c_id(x: Int) -> Int ! Foreign\n}\npub total fn safe_id(x: Int) -> Int = c_id(x)\n";
+    write_native_pkg(&t, "fl", lib, "#include <stdint.h>\nint64_t c_id(int64_t x);\n", "#include \"x.h\"\nint64_t c_id(int64_t x) { return x; }\n");
+    certify(&t, "fl", &[("safe_id", "c_id", true)]);
+    let pkg = t.path("fl");
+    let head = "use fl::safe_id\nstruct X { x: Int }\ntest \"other\" { assert([X { x: 0 }] != [X { x: 1 }]) }\neffect E {\n  op(x: X) -> Int\n  law same() { op(X { x: 1 }) } == { op(X { x: 1 }) }\n}\nfn main() ! Console { println(\"x\") }\n";
+    let state = "fn run_e(body: () -> a ! {E | e}) -> a ! e = handle body() state st = (X { x: 1 }) { op(x) => resume(st.x) }\n";
+    let held = "fn hold(x: X) -> () -> X { fn() { x } }\nfn run_e(body: () -> a ! {E | e}) -> a ! e = handle body() state st = hold(X { x: 1 }) { op(x) => resume(st().x) }\n";
+    let stateless = "fn run_e(body: () -> a ! {E | e}) -> a ! e = handle body() { op(x) => resume(x.x) }\n";
+    let cases = [
+        ("the final state", format!("{state}test laws E for run_e\n"), true),
+        ("a closure's captures in the final state", format!("{held}test laws E for run_e\n"), true),
+        ("a state left out", format!("{state}test laws E for run_e without state\n"), false),
+        ("a state observed through obs", format!("{state}fn obs() -> Int ! E {{ op(X {{ x: 2 }}) }}\ntest laws E for run_e by obs\n"), false),
+        ("the recorded operation arguments", format!("{stateless}test laws E for run_e\n"), false),
+    ];
+    for (eq, foreign_eq) in [("safe_id(a.x) == b.x", true), ("a.x == b.x", false)] {
+        for (what, code, compares_x) in &cases {
+            t.write("fl/src/main.ker", &format!("{head}impl Eq[X] {{ total fn eq(a: X, b: X) -> Bool {{ {eq} }} }}\n{code}"));
+            let r = ker(&pkg, &["test", "--no-cache", "--filter", "law", "."]);
+            if foreign_eq && *compares_x {
+                assert!(r.code == 1 && r.has_code("E_EVAL_FOREIGN"), "a law comparing {what} runs `Eq[X]`:\n{}", r.dump());
+            } else {
+                assert!(r.code == 0 && r.out.contains("1 passed"), "a law comparing {what} runs on the evaluator:\n{}", r.dump());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_comparison_stops_at_a_fields_override_inside_a_generic_type() {
+    // `Boxed[X]` holds only a `Wrap[X]`, whose own `Eq` never looks at the
+    // `X`, so the property never runs `Eq[X]` (which calls C and which the
+    // unselected test compares with).
+    let t = Temp::new("foreign-override");
+    let lib = "extern \"C\" {\n  fn c_id(x: Int) -> Int ! Foreign\n}\npub total fn safe_id(x: Int) -> Int = c_id(x)\n";
+    write_native_pkg(&t, "fo", lib, "#include <stdint.h>\nint64_t c_id(int64_t x);\n", "#include \"x.h\"\nint64_t c_id(int64_t x) { return x; }\n");
+    certify(&t, "fo", &[("safe_id", "c_id", true)]);
+    let pkg = t.path("fo");
+    let head = "use fo::safe_id\nstruct X { x: Int }\nimpl Eq[X] { total fn eq(a: X, b: X) -> Bool { safe_id(a.x) == b.x } }\nstruct Wrap[a] { v: a }\nstruct Boxed[a] { value: Wrap[a] }\ntest \"other\" { assert([X { x: 2 }] != [X { x: 3 }]) }\ntest \"pure\" (n: Int) { let b = Boxed { value: Wrap { v: X { x: n } } }; [b] == [b] }\nfn main() ! Console { println(\"x\") }\n";
+    t.write("fo/src/main.ker", &format!("{head}impl Eq[Wrap[X]] {{ total fn eq(a: Wrap[X], b: Wrap[X]) -> Bool {{ true }} }}\n"));
+    ker(&pkg, &["test", "--no-cache", "--filter", "pure", "."]).ok().mentions("1 passed");
+    t.write("fo/src/main.ker", &head);
+    ker(&pkg, &["test", "--no-cache", "--filter", "pure", "."]).fails(1, "E_NATIVE_PROPERTY_UNSUPPORTED");
+}
+
+#[test]
+fn a_local_fn_declared_in_an_assignment_index_is_code_its_function_runs() {
+    let t = Temp::new("foreign-place");
+    let lib = "extern \"C\" {\n  fn c_id(x: Int) -> Int ! Foreign\n}\ntotal fn safe_id(x: Int) -> Int = c_id(x)\npub fn setval(x: Int) -> Int {\n  var xs = [0, 0]\n  xs[{ fn idx(n: Int) -> Int { safe_id(n) }; idx(x) }] = 7\n  xs[0]\n}\ntest \"index\" {\n  let v = setval(0)\n  assert(v == 7)\n}\n";
+    write_native_pkg(&t, "place", lib, "#include <stdint.h>\nint64_t c_id(int64_t x);\n", "#include \"x.h\"\nint64_t c_id(int64_t x) { return x; }\n");
+    certify(&t, "place", &[("safe_id", "c_id", true)]);
+    let pkg = t.path("place");
+    t.write("place/src/main.ker", "use place::setval\nfn main() ! Console { println(show(setval(0))) }\n");
+    ker(&pkg, &["run", "--eval", "."]).fails(2, "E_EVAL_FOREIGN").mentions("place::c_id");
+    ker(&pkg, &["run", "."]).ok().mentions("7");
+    ker(&pkg, &["test", "--no-cache", "."]).ok().mentions("1 passed");
+}
+
+#[test]
+fn the_audit_lists_every_definition_that_may_run_foreign_code() {
+    // `Val.outer` reaches C through the default it calls; `generic` and
+    // `via_local` (through its local fn) through whichever impl of `D` their
+    // caller picks; `pure_use` and `local_at_int` pick one that does not.
+    let t = Temp::new("foreign-audit");
+    let lib = "extern \"C\" {\n  fn c_id(x: Int) -> Int ! Foreign\n}\ntotal fn safe_id(x: Int) -> Int = c_id(x)\n\
+pub trait Val[a] {\n  total fn val(x: a) -> Int { safe_id(7) }\n  total fn outer(x: a) -> Int { val(x) }\n}\nimpl Val[Int] {}\npub total fn get(x: Int) -> Int { outer(x) }\n\
+pub trait D[a] {\n  total fn base(x: a) -> Int\n  total fn mid(x: a) -> Int { base(x) }\n  total fn top(x: a) -> Int { mid(x) }\n}\n\
+impl D[Int] { total fn base(x: Int) -> Int { x } }\nimpl D[Bool] { total fn base(x: Bool) -> Int { safe_id(7) } }\n\
+pub total fn generic(x: a) -> Int where D[a] { top(x) }\npub total fn pure_use(x: Int) -> Int { top(x) }\n\
+pub total fn via_local(x: a) -> Int where D[a] {\n  total fn loc() -> Int { top(x) }\n  loc()\n}\npub total fn local_at_int(x: Int) -> Int {\n  total fn loc(y: b) -> Int where D[b] { top(y) }\n  loc(x)\n}\n";
+    write_native_pkg(&t, "fa", lib, "#include <stdint.h>\nint64_t c_id(int64_t x);\n", "#include \"x.h\"\nint64_t c_id(int64_t x) { return x; }\n");
+    certify(&t, "fa", &[("safe_id", "c_id", true)]);
+    let r = ker(&t.path("fa"), &["audit", "--json", "."]);
+    r.ok();
+    let j = ker::json::Json::parse(&r.out).unwrap();
+    let foreign: Vec<&str> = j.get("foreign").and_then(|f| f.get("definitions")).and_then(|a| a.as_array()).unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert_eq!(foreign, ["D.mid", "D.top", "D[Bool].base", "Val.outer", "Val.val", "c_id", "generic", "get", "safe_id", "via_local"]);
+}
+
+#[test]
+fn top_level_let_calling_trusted_pure_extern_c_does_not_break_tests() {
+    // A top-level `let` calling a certified `trusted pure`
+    // extern "C" wrapper must not break native-only runs or pure tests.
+    let t = Temp::new("global-extern");
+    write_native_pkg(
+        &t,
+        "global_let",
+        "extern \"C\" {\n  fn c_id(x: Int) -> Int ! Foreign\n}\nfn safe_id(x: Int) -> Int { c_id(x) }\nlet g: Int = safe_id(10)\n\ntest \"pure_test\" { assert(1 + 1 == 2) }\ntest \"native_test\" { assert(g == 10) }\n",
+        "#include <stdint.h>\nint64_t c_id(int64_t x);\n",
+        "#include \"x.h\"\nint64_t c_id(int64_t x) { return x; }\n",
+    );
+    certify(&t, "global_let", &[("safe_id", "c_id", false)]);
+    ker(&t.path("global_let"), &["test", "--no-cache", "--filter", "native_test", "."]).ok().mentions("1 passed");
+    ker(&t.path("global_let"), &["test", "--no-cache", "."]).ok().mentions("2 passed");
+}
+
+#[test]
+fn tests_reaching_extern_c_via_eq_ord_or_interpolation_route_natively() {
+    // Tests reaching extern "C" through `==`, `<`, or string
+    // interpolation (`Show`) must route natively, and props must report
+    // `E_NATIVE_PROPERTY_UNSUPPORTED`.
+    let t = Temp::new("op-interp-extern");
+    write_native_pkg(
+        &t,
+        "op_interp",
+        r#"extern "C" {
+  fn c_id(x: Int) -> Int ! Foreign
+}
+fn safe_id(x: Int) -> Int { c_id(x) }
+
+struct Boxed { v: Int }
+impl Eq[Boxed] { fn eq(a: Boxed, b: Boxed) -> Bool { safe_id(a.v) == safe_id(b.v) } }
+impl Ord[Boxed] { fn cmp(a: Boxed, b: Boxed) -> Ordering { cmp(safe_id(a.v), safe_id(b.v)) } }
+impl Show[Boxed] { fn show(a: Boxed) -> String { show(safe_id(a.v)) } }
+
+test "eq_uses_c" { assert(Boxed { v: 1 } == Boxed { v: 1 }) }
+test "lt_uses_c" { assert(Boxed { v: 1 } < Boxed { v: 2 }) }
+test "interp_uses_c" { let s = "{Boxed { v: 5 }}"; assert(s == "5") }
+"#,
+        "#include <stdint.h>\nint64_t c_id(int64_t x);\n",
+        "#include \"x.h\"\nint64_t c_id(int64_t x) { return x; }\n",
+    );
+    certify(&t, "op_interp", &[("safe_id", "c_id", true)]);
+    ker(&t.path("op_interp"), &["test", "--no-cache", "."]).ok().mentions("3 passed");
+    ker(&t.path("op_interp"), &["test", "--asan", "--no-cache", "."]).ok().mentions("3 passed");
+
+    // A property reaching C via `==` must be rejected upfront as unsupported natively.
+    t.write(
+        "op_interp/src/lib.ker",
+        &format!("{}\ntest \"prop_uses_c\" (b: Boxed) {{ b == b }}\n", t.read("op_interp/src/lib.ker")),
+    );
+    ker(&t.path("op_interp"), &["test", "--no-cache", "."]).fails(1, "E_NATIVE_PROPERTY_UNSUPPORTED");
+}
+
+#[test]
+fn trust_ker_refuses_externs_reached_through_closures_first_class_values_and_boxes() {
+    let t = Temp::new("trust-closures");
+    let h = "#include <stdint.h>\nint64_t tp_bump(int64_t x);\n";
+    let c = "#include \"x.h\"\nstatic int64_t g = 0;\nint64_t tp_bump(int64_t x) { g += x; return g; }\n";
+
+    // (a) Single package, no struct: a `thread_safe = false`
+    // wrapper passing `fn(x) { tp_bump(x) }` to a fixed-pure helper calling `par_map`
+    // must be rejected with `E_FOREIGN_NOT_THREAD_SAFE`.
+    let lib_par = r#"extern "C" {
+  fn tp_bump(x: Int) -> Int ! Foreign
+}
+
+fn run_it(f: (Int) -> Int) -> Array[Int] ! {Diverge} {
+  par_map([1, 2, 3, 4], f)
+}
+
+pub fn leak_par() -> Array[Int] ! {Diverge} {
+  run_it(fn(x: Int) { tp_bump(x) })
+}
+"#;
+    write_native_pkg(&t, "p_par", lib_par, h, c);
+    let native_par = {
+        let resolved = resolve_workspace(&t.path("p_par"), &ResolveOptions::default()).unwrap();
+        resolved.packages["p_par"].native_digest.clone().unwrap()
+    };
+    let leak_par_src = "pub fn leak_par() -> Array[Int] ! {Diverge} {\n  run_it(fn(x: Int) { tp_bump(x) })\n}";
+    let run_it_src = "fn run_it(f: (Int) -> Int) -> Array[Int] ! {Diverge} {\n  par_map([1, 2, 3, 4], f)\n}";
+    let mut buf = String::from(leak_par_src);
+    buf.push_str("\n\0ker.trust.helpers/v1\0");
+    buf.push_str("p_par::run_it\0");
+    buf.push_str(run_it_src);
+    buf.push('\0');
+    let src_par = ker::pkg::digest_of(buf.as_bytes());
+    t.write(
+        "p_par/trust.ker",
+        &trust_text(&[Cert { wrapper: "leak_par", symbol: "tp_bump", thread_safe: false, native: native_par.clone(), source: src_par }]),
+    );
+    ker(&t.path("p_par"), &["check", "."]).fails(1, "E_FOREIGN_NOT_THREAD_SAFE");
+
+    // (b) First-class extern value inside a `thread_safe = true` wrapper must NOT
+    // strip `Foreign`/`Diverge`.
+    let lib_fc = r#"extern "C" {
+  fn tp_bump(x: Int) -> Int ! Foreign
+}
+
+fn apply_pure(f: (Int) -> Int) -> Int {
+  f(1)
+}
+
+pub fn leak_fc() -> Int {
+  apply_pure(tp_bump)
+}
+"#;
+    write_native_pkg(&t, "p_fc", lib_fc, h, c);
+    let native_fc = {
+        let resolved = resolve_workspace(&t.path("p_fc"), &ResolveOptions::default()).unwrap();
+        resolved.packages["p_fc"].native_digest.clone().unwrap()
+    };
+    let leak_fc_src = "pub fn leak_fc() -> Int {\n  apply_pure(tp_bump)\n}";
+    let apply_src = "fn apply_pure(f: (Int) -> Int) -> Int {\n  f(1)\n}";
+    let mut buf_fc = String::from(leak_fc_src);
+    buf_fc.push_str("\n\0ker.trust.helpers/v1\0");
+    buf_fc.push_str("p_fc::apply_pure\0");
+    buf_fc.push_str(apply_src);
+    buf_fc.push('\0');
+    let src_fc = ker::pkg::digest_of(buf_fc.as_bytes());
+    t.write(
+        "p_fc/trust.ker",
+        &trust_text(&[Cert { wrapper: "leak_fc", symbol: "tp_bump", thread_safe: true, native: native_fc, source: src_fc }]),
+    );
+    let r_fc = ker(&t.path("p_fc"), &["check", "."]);
+    assert!(r_fc.code == 1 && (r_fc.has_code("E_EFFECT_MISMATCH") || r_fc.has_code("E_UNHANDLED_EFFECT")), "first-class extern must keep Foreign/Diverge:\n{}", r_fc.dump());
+
+    // (c) Struct / alias wrapping a function in a `trusted pure` wrapper signature
+    // must be rejected with `E_TRUST_FOREIGN`.
+    let lib_box = r#"extern "C" {
+  fn tp_bump(x: Int) -> Int ! Foreign
+}
+
+pub struct FnBox { f: (Int) -> Int }
+pub alias FnAlias = FnBox
+
+pub total fn leak_box() -> FnAlias {
+  let _ = tp_bump(0)
+  FnBox { f: fn(x) { x } }
+}
+"#;
+    write_native_pkg(&t, "p_box", lib_box, h, c);
+    let native_box = {
+        let resolved = resolve_workspace(&t.path("p_box"), &ResolveOptions::default()).unwrap();
+        resolved.packages["p_box"].native_digest.clone().unwrap()
+    };
+    let leak_box_src = "pub total fn leak_box() -> FnAlias {\n  let _ = tp_bump(0)\n  FnBox { f: fn(x) { x } }\n}";
+    let src_box = ker::pkg::digest_of(leak_box_src.as_bytes());
+    t.write(
+        "p_box/trust.ker",
+        &trust_text(&[Cert { wrapper: "leak_box", symbol: "tp_bump", thread_safe: false, native: native_box, source: src_box }]),
+    );
+    ker(&t.path("p_box"), &["check", "."]).fails(1, "E_TRUST_FOREIGN");
+
+    // (d) Control: ordinary `thread_safe = false` wrapper calling C through
+    // effect-polymorphic `list::map(xs, fn(x) { tp_bump(x) })` must still compile and run.
+    let lib_ok = r#"use std::list::{List}
+
+extern "C" {
+  fn tp_bump(x: Int) -> Int ! Foreign
+}
+
+pub fn map_bump(xs: List[Int]) -> List[Int] ! {Diverge} {
+  list::map(xs, fn(x) { tp_bump(x) })
+}
+
+test "map_bump works" {
+  let out = map_bump([1, 2, 3].to_list())
+  assert(out.to_array() == [1, 3, 6])
+}
+"#;
+    write_native_pkg(&t, "p_ok", lib_ok, h, c);
+    certify(&t, "p_ok", &[("map_bump", "tp_bump", false)]);
+    ker(&t.path("p_ok"), &["test", "--no-cache", "."]).ok().mentions("1 passed");
+}
+
+#[test]
+fn an_extern_drop_cannot_be_a_callable_fn_but_handles_may_share_one() {
+    let t = Temp::new("drop-dup");
+    let h = "#include <stdint.h>\nvoid *de_new(void);\nvoid de_free(void *p);\n";
+    let c = "#include \"x.h\"\n#include <stdlib.h>\nvoid *de_new(void) { return malloc(8); }\nvoid de_free(void *p) { free(p); }\n";
+
+    // Declaring a handle's `drop` symbol as a callable `extern "C" fn` must fail `E_EXTERN_DUPLICATE`.
+    let lib_bad1 = r#"extern "C" {
+  type H drop de_free
+  fn de_new() -> H ! Foreign
+  fn de_free(h: H) -> Unit ! Foreign
+}
+"#;
+    write_native_pkg(&t, "bad1", lib_bad1, h, c);
+    ker(&t.path("bad1"), &["check", "."]).fails(1, "E_EXTERN_DUPLICATE").mentions("lib.ker:4:");
+
+    // Same in reverse order (`fn` declared before `type ... drop`).
+    let lib_bad2 = r#"extern "C" {
+  fn de_free(h: H) -> Unit ! Foreign
+  type H drop de_free
+  fn de_new() -> H ! Foreign
+}
+"#;
+    write_native_pkg(&t, "bad2", lib_bad2, h, c);
+    ker(&t.path("bad2"), &["check", "."]).fails(1, "E_EXTERN_DUPLICATE").mentions("lib.ker:3:");
+
+    // Control: two handle types sharing one `drop` function remain valid and memory-safe.
+    let h_ok = "#include <stdint.h>\nvoid *de_new1(void);\nvoid *de_new2(void);\nvoid de_free(void *p);\n";
+    let c_ok = "#include \"x.h\"\n#include <stdlib.h>\nvoid *de_new1(void) { return malloc(8); }\nvoid *de_new2(void) { return malloc(8); }\nvoid de_free(void *p) { free(p); }\n";
+    let lib_ok = r#"extern "C" {
+  type H1 drop de_free
+  type H2 drop de_free
+  fn de_new1() -> H1 ! Foreign
+  fn de_new2() -> H2 ! Foreign
+}
+
+itest "shared drop runs cleanly" {
+  let _a = de_new1()
+  let _b = de_new2()
+  assert(true)
+}
+"#;
+    write_native_pkg(&t, "ok_shared", lib_ok, h_ok, c_ok);
+    ker(&t.path("ok_shared"), &["test", "--asan", "--no-cache", "."]).ok().mentions("1 passed");
+}
+
+#[test]
+fn an_object_like_macro_in_a_header_is_not_an_extern_function() {
+    let t = Temp::new("macro");
+    let h = "#include <stdint.h>\nint64_t real_fn(int64_t x);\n#define fake_fn real_fn\n";
+    let c = "#include <stdint.h>\nint64_t real_fn(int64_t x) { return x + 100; }\nint64_t fake_fn(int64_t a, int64_t b, int64_t c, int64_t d) { return a + b + c + d; }\n";
+    let lib = r#"extern "C" {
+  fn fake_fn(x: Int) -> Int ! Foreign
+}
+
+itest "calls fake_fn" {
+  let v = fake_fn(42)
+  assert(v == 142)
+}
+"#;
+    write_native_pkg(&t, "macro_pkg", lib, h, c);
+    ker(&t.path("macro_pkg"), &["test", "--no-cache", "."]).fails(1, "E_EXTERN_SIG_MISMATCH");
+
+    // Even when the macro redirects to a same-ABI function, reject it because
+    // `__asm__` binds the raw symbol name rather than the macro target.
+    let h_same = "#include <stdint.h>\nint64_t real_fn(int64_t x);\n#define alias_fn real_fn\n";
+    let c_same = "#include <stdint.h>\nint64_t real_fn(int64_t x) { return x + 100; }\nint64_t alias_fn(int64_t x) { return x - 100; }\n";
+    let lib_same = r#"extern "C" {
+  fn alias_fn(x: Int) -> Int ! Foreign
+}
+
+itest "calls alias_fn" {
+  let v = alias_fn(42)
+  assert(v == 142)
+}
+"#;
+    write_native_pkg(&t, "macro_same", lib_same, h_same, c_same);
+    ker(&t.path("macro_same"), &["test", "--no-cache", "."]).fails(1, "E_EXTERN_SIG_MISMATCH");
+
+    // A macro next to a real declaration is ordinary C: the function is called.
+    let h_fn = "#include <stdint.h>\nint64_t both(int64_t x);\n#define both(x) (both(x) + 1)\n";
+    let c_fn = "#include \"x.h\"\n#undef both\nint64_t both(int64_t x) { return x * 2; }\n";
+    let lib_fn = "extern \"C\" {\n  fn both(x: Int) -> Int ! Foreign\n}\n\nitest \"calls the function\" {\n  let v = both(21)\n  assert(v == 42)\n}\n";
+    write_native_pkg(&t, "macro_fn", lib_fn, h_fn, c_fn);
+    ker(&t.path("macro_fn"), &["test", "--no-cache", "."]).ok();
+}
+
+#[test]
+fn trust_ker_refuses_foreign_handles_wrapped_in_types() {
+    let t = Temp::new("handle-wrap");
+    let h = "#include <stdint.h>\nvoid *hp_new(int64_t x);\nint64_t hp_bump(void *p);\nvoid hp_free(void *p);\n";
+    let c = "#include \"x.h\"\n#include <stdlib.h>\nvoid *hp_new(int64_t x) { int64_t *p = malloc(sizeof *p); *p = x; return p; }\nint64_t hp_bump(void *p) { return ++(*(int64_t *)p); }\nvoid hp_free(void *p) { free(p); }\n";
+    let lib = r#"extern "C" {
+  type Boxed drop hp_free
+  fn hp_new(x: Int) -> Boxed ! Foreign
+  fn hp_bump(p: Boxed) -> Int ! Foreign
+}
+
+pub struct HWrap { h: Boxed }
+pub struct Outer { w: HWrap }
+pub enum MaybeH { Yes(Boxed), No }
+pub struct GenWrap[a] { v: a }
+
+pub total fn mk_wrap(x: Int) -> HWrap {
+  HWrap { h: hp_new(x) }
+}
+
+pub total fn bump_wrap(w: HWrap) -> Int {
+  hp_bump(w.h)
+}
+
+pub total fn mk_outer(x: Int) -> Outer {
+  Outer { w: HWrap { h: hp_new(x) } }
+}
+
+pub total fn mk_maybe(x: Int) -> MaybeH {
+  MaybeH::Yes(hp_new(x))
+}
+
+pub total fn mk_gen(x: Int) -> GenWrap[Boxed] {
+  GenWrap { v: hp_new(x) }
+}
+"#;
+    write_native_pkg(&t, "hpkg", lib, h, c);
+    let native = {
+        let resolved = resolve_workspace(&t.path("hpkg"), &ResolveOptions::default()).unwrap();
+        resolved.packages["hpkg"].native_digest.clone().unwrap()
+    };
+    for (wrapper, symbol) in [
+        ("mk_wrap", "hp_new"),
+        ("bump_wrap", "hp_bump"),
+        ("mk_outer", "hp_new"),
+        ("mk_maybe", "hp_new"),
+        ("mk_gen", "hp_new"),
+    ] {
+        t.write(
+            "hpkg/trust.ker",
+            &trust_text(&[Cert { wrapper, symbol, thread_safe: false, native: native.clone(), source: UNREVIEWED.into() }]),
+        );
+        ker(&t.path("hpkg"), &["check", "."]).fails(1, "E_TRUST_FOREIGN_HANDLE");
+    }
+}
+
+#[test]
+fn cross_package_extern_mismatches_and_drop_collisions_are_rejected() {
+    let t = Temp::new("cross-pkg");
+
+    // (a) Incompatible C prototypes across two dependency packages -> E_EXTERN_SIG_MISMATCH.
+    write_native_pkg(
+        &t,
+        "pkg_a",
+        "pub extern \"C\" {\n  fn collide_sym(x: Int) -> Int ! Foreign\n}\n",
+        "#include <stdint.h>\nint64_t collide_sym(int64_t x);\n",
+        "#include \"x.h\"\nint64_t collide_sym(int64_t x) { return x + 1; }\n",
+    );
+    t.write(
+        "pkg_b/ker.toml",
+        "[package]\nname = \"pkg_b\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[native]\nheaders = [\"csrc/b.h\"]\nc_sources = [\"csrc/b.c\"]\n",
+    );
+    t.write("pkg_b/csrc/b.h", "#include <stdint.h>\nvoid *collide_sym(int64_t x);\nvoid b_drop(void *p);\n");
+    t.write("pkg_b/csrc/b.c", "#include <stdlib.h>\nvoid b_drop(void *p) { free(p); }\n");
+    t.write(
+        "pkg_b/src/lib.ker",
+        "pub extern \"C\" {\n  type FakePtr drop b_drop\n  fn collide_sym(x: Int) -> FakePtr ! Foreign\n}\n",
+    );
+    write_app(
+        &t,
+        "app_mismatch",
+        &["pkg_a", "pkg_b"],
+        "use pkg_a\nuse pkg_b\nfn main() -> () ! {Foreign, Diverge} {\n  let _ = pkg_a::collide_sym(1)\n  let _ = pkg_b::collide_sym(2)\n}\n",
+    );
+    grant(&t, "app_mismatch", &[("pkg_a", FFI), ("pkg_b", FFI)]);
+    ker(&t.path("app_mismatch"), &["check", "."]).fails(1, "E_EXTERN_SIG_MISMATCH");
+
+    // (b) Private externs colliding across two dependency packages -> still E_EXTERN_SIG_MISMATCH.
+    write_native_pkg(
+        &t,
+        "priv_a",
+        "extern \"C\" {\n  fn priv_collide(x: Int) -> Int ! Foreign\n}\npub fn call_a(x: Int) -> Int ! {Foreign, Diverge} { priv_collide(x) }\n",
+        "#include <stdint.h>\nint64_t priv_collide(int64_t x);\n",
+        "#include \"x.h\"\nint64_t priv_collide(int64_t x) { return x; }\n",
+    );
+    write_native_pkg(
+        &t,
+        "priv_b",
+        "extern \"C\" {\n  fn priv_collide(x: Float) -> Float ! Foreign\n}\npub fn call_b(x: Float) -> Float ! {Foreign, Diverge} { priv_collide(x) }\n",
+        "#include <stdint.h>\ndouble priv_collide(double x);\n",
+        "#include \"x.h\"\ndouble priv_collide(double x) { return x; }\n",
+    );
+    write_app(
+        &t,
+        "app_priv",
+        &["priv_a", "priv_b"],
+        "use priv_a\nuse priv_b\nfn main() -> () ! {Foreign, Diverge} {\n  let _ = priv_a::call_a(1)\n  let _ = priv_b::call_b(1.0)\n}\n",
+    );
+    grant(&t, "app_priv", &[("priv_a", FFI), ("priv_b", FFI)]);
+    ker(&t.path("app_priv"), &["check", "."]).fails(1, "E_EXTERN_SIG_MISMATCH");
+
+    // (c) Cross-package `fn`-vs-`drop` collision -> E_EXTERN_DUPLICATE.
+    write_native_pkg(
+        &t,
+        "drop_a",
+        "pub extern \"C\" {\n  type H drop cross_free\n  fn cross_new() -> H ! Foreign\n}\n",
+        "#include <stdint.h>\nvoid *cross_new(void);\nvoid cross_free(void *p);\n",
+        "#include \"x.h\"\n#include <stdlib.h>\nvoid *cross_new(void) { return malloc(8); }\nvoid cross_free(void *p) { free(p); }\n",
+    );
+    write_native_pkg(
+        &t,
+        "drop_b",
+        "pub extern \"C\" {\n  fn cross_free(x: Int) -> Unit ! Foreign\n}\n",
+        "#include <stdint.h>\nvoid cross_free(int64_t x);\n",
+        "#include \"x.h\"\nvoid cross_free(int64_t x) { (void)x; }\n",
+    );
+    write_app(
+        &t,
+        "app_drop",
+        &["drop_a", "drop_b"],
+        "use drop_a\nuse drop_b\nfn main() -> () ! {Foreign, Diverge} {\n  let _ = drop_a::cross_new()\n  drop_b::cross_free(0)\n}\n",
+    );
+    grant(&t, "app_drop", &[("drop_a", FFI), ("drop_b", FFI)]);
+    ker(&t.path("app_drop"), &["check", "."]).fails(1, "E_EXTERN_DUPLICATE");
+
+    // (d) Control: two packages declaring the same C symbol with IDENTICAL prototypes remain valid.
+    write_native_pkg(
+        &t,
+        "same_a",
+        "pub extern \"C\" {\n  fn shared_ext(x: Int) -> Int ! Foreign\n}\n",
+        "#include <stdint.h>\nint64_t shared_ext(int64_t x);\n",
+        "#include \"x.h\"\nint64_t shared_ext(int64_t x) { return x * 2; }\n",
+    );
+    t.write(
+        "same_b/ker.toml",
+        "[package]\nname = \"same_b\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[native]\nheaders = [\"csrc/b.h\"]\n",
+    );
+    t.write("same_b/csrc/b.h", "#include <stdint.h>\nint64_t shared_ext(int64_t x);\n");
+    t.write(
+        "same_b/src/lib.ker",
+        "pub extern \"C\" {\n  fn shared_ext(x: Int) -> Int ! Foreign\n}\n",
+    );
+    write_app(
+        &t,
+        "app_same",
+        &["same_a", "same_b"],
+        "use same_a\nuse same_b\nfn main() -> () ! {Console, Foreign, Diverge} {\n  println(\"{same_a::shared_ext(3) + same_b::shared_ext(4)}\")\n}\n",
+    );
+    grant(&t, "app_same", &[("same_a", FFI), ("same_b", FFI)]);
+    assert_eq!(ker(&t.path("app_same"), &["run", "."]).ok().out, "14\n");
+}
+
+#[test]
+fn a_top_level_let_calling_extern_c_runs_natively_and_eval_refuses_it_upfront() {
+    let t = Temp::new("top-let");
+    write_native_pkg(
+        &t,
+        "c_dep",
+        "extern \"C\" {\n  fn g_inc(x: Int) -> Int ! Foreign\n}\npub total fn inc(x: Int) -> Int {\n  g_inc(x)\n}\n",
+        "#include <stdint.h>\nint64_t g_inc(int64_t x);\n",
+        "#include \"x.h\"\nint64_t g_inc(int64_t x) { return x + 1; }\n",
+    );
+    certify(&t, "c_dep", &[("inc", "g_inc", true)]);
+
+    // `main` does not reference `side`, yet `side` is initialized before `main`.
+    write_app(
+        &t,
+        "app",
+        &["c_dep"],
+        "use c_dep\n\nlet side: Int = c_dep::inc(41)\n\nfn main() -> () ! Console {\n  println(\"ok\")\n}\n\ntest \"pure\" {\n  assert(1 + 1 == 2)\n}\n\ntest \"uses_side\" {\n  assert(side == 42)\n}\n",
+    );
+    grant(&t, "app", &[("c_dep", FFI)]);
+
+    // Plain `ker run` must route natively and exit 0 (not trap E_EVAL_FOREIGN).
+    assert_eq!(ker(&t.path("app"), &["run", "."]).ok().out, "ok\n");
+    // `--eval` must refuse upfront with exit 2 (E_EVAL_FOREIGN), not runtime trap exit 3.
+    ker(&t.path("app"), &["run", "--eval", "."]).fails(2, "E_EVAL_FOREIGN");
+    // `ker test` runs pure tests in the evaluator and native tests natively.
+    ker(&t.path("app"), &["test", "--no-cache", "."]).ok().mentions("2 passed");
+}
+
+#[test]
+fn doc_tests_defer_foreign_globals_of_unrelated_packages() {
+    let t = Temp::new("doc-foreign");
+    let h = "#include <stdint.h>\nint64_t c_id(int64_t x);\n";
+    let c = "#include \"x.h\"\nint64_t c_id(int64_t x) { return x; }\n";
+
+    // 1. Unrelated foreign top-level lets (including transitive) do not break pure main/let/test doctests.
+    let lib_ok = r#"extern "C" { fn c_id(x: Int) -> Int ! Foreign }
+pub total fn safe_id(x: Int) -> Int = c_id(x)
+pub let g: Int = safe_id(10)
+let g2: Int = g + 1
+
+/// ```ker
+/// use docok::{pure_fn}
+/// fn main() { let _ = pure_fn(); () }
+/// ```
+///
+/// ```ker
+/// use docok::{pure_fn}
+/// let x: Int = pure_fn()
+/// ```
+///
+/// ```ker
+/// use docok::{pure_fn}
+/// test "doc_t" { assert(pure_fn() == 42) }
+/// ```
+pub total fn pure_fn() -> Int = 42
+"#;
+    write_native_pkg(&t, "docok", lib_ok, h, c);
+    certify(&t, "docok", &[("safe_id", "c_id", true)]);
+    ker(&t.path("docok"), &["doc", "--test", "."]).ok().mentions("3 passed, 0 failed");
+
+    // 2. Doctests that read the package's foreign global or define their own foreign global MUST fail E_EVAL_FOREIGN.
+    let lib_bad = r#"extern "C" { fn c_id(x: Int) -> Int ! Foreign }
+pub total fn safe_id(x: Int) -> Int = c_id(x)
+pub let g: Int = safe_id(10)
+
+/// ```ker
+/// use docbad::{g}
+/// fn main() { assert(g == 10) }
+/// ```
+///
+/// ```ker
+/// use docbad::{g}
+/// let x: Int = g
+/// ```
+///
+/// ```ker
+/// use docbad::{safe_id}
+/// let x: Int = safe_id(1)
+/// ```
+pub total fn pure_fn() -> Int = 42
+"#;
+    write_native_pkg(&t, "docbad", lib_bad, h, c);
+    certify(&t, "docbad", &[("safe_id", "c_id", true)]);
+    ker(&t.path("docbad"), &["doc", "--test", "."]).fails(1, "E_EVAL_FOREIGN").mentions("0 passed, 3 failed");
+
+    // 3. A pure trapping top-level let in the package still fails main and let doctests.
+    let lib_trap = r#"let boom: Int = 1 % 0
+
+/// ```ker
+/// use doctrap::{pure_fn}
+/// fn main() { let _ = pure_fn(); () }
+/// ```
+///
+/// ```ker
+/// use doctrap::{pure_fn}
+/// let x: Int = pure_fn()
+/// ```
+pub total fn pure_fn() -> Int = 42
+"#;
+    t.write("doctrap/ker.toml", "[package]\nname = \"doctrap\"\nversion = \"0.1.0\"\nedition = \"2026\"\n");
+    t.write("doctrap/src/lib.ker", lib_trap);
+    ker(&t.path("doctrap"), &["doc", "--test", "."]).fails(1, "0 passed, 2 failed");
+}
+
+#[test]
+fn an_asm_redirect_in_a_header_is_an_extern_signature_mismatch() {
+    let t = Temp::new("asm");
+    let pfx = if cfg!(target_os = "macos") { "_" } else { "" };
+
+    // 1. Header redirects `api_fn` via `__asm__` to a different linker symbol.
+    let h_fn = format!("#include <stdint.h>\nint64_t api_fn(int64_t x) __asm__(\"{pfx}api_fn_v2\");\n");
+    let c_fn = "#include <stdint.h>\nint64_t api_fn_v2(int64_t x) { return x + 100; }\nint64_t api_fn(int64_t a, int64_t b, int64_t c, int64_t d) { return a + b + c + d; }\n";
+    let lib_fn = "extern \"C\" {\n  fn api_fn(x: Int) -> Int ! Foreign\n}\nitest \"calls api_fn\" {\n  let v = api_fn(42)\n  assert(v == 142)\n}\n";
+    write_native_pkg(&t, "asm_fn", lib_fn, &h_fn, c_fn);
+    ker(&t.path("asm_fn"), &["test", "--no-cache", "."]).fails(1, "E_EXTERN_SIG_MISMATCH");
+
+    // 2. Header redirects a foreign type's `drop` function via `__asm__`.
+    let h_drop = format!("#include <stdint.h>\nvoid *mk_h(void);\nvoid drop_h(void *p) __asm__(\"{pfx}drop_h_v2\");\n");
+    let c_drop = "#include <stdlib.h>\nvoid *mk_h(void) { return malloc(8); }\nvoid drop_h_v2(void *p) { free(p); }\nvoid drop_h(void *p, int64_t extra) { (void)extra; free(p); }\n";
+    let lib_drop = "extern \"C\" {\n  type H drop drop_h\n  fn mk_h() -> H ! Foreign\n}\nitest \"uses H\" {\n  let _ = mk_h()\n  assert(true)\n}\n";
+    write_native_pkg(&t, "asm_drop", lib_drop, &h_drop, c_drop);
+    ker(&t.path("asm_drop"), &["test", "--no-cache", "."]).fails(1, "E_EXTERN_SIG_MISMATCH");
+
+    // 3. Swapped `__asm__` labels between two declared externs.
+    let h_swap = format!("#include <stdint.h>\nint64_t fa(int64_t x) __asm__(\"{pfx}fb\");\nint64_t fb(int64_t x) __asm__(\"{pfx}fa\");\n");
+    let c_swap = "#include <stdint.h>\nint64_t fa(int64_t x) { return x + 1; }\nint64_t fb(int64_t x) { return x + 2; }\n";
+    let lib_swap = "extern \"C\" {\n  fn fa(x: Int) -> Int ! Foreign\n  fn fb(x: Int) -> Int ! Foreign\n}\nitest \"calls both\" {\n  let v = fa(1) + fb(1)\n  assert(v == 5)\n}\n";
+    write_native_pkg(&t, "asm_swap", lib_swap, &h_swap, c_swap);
+    ker(&t.path("asm_swap"), &["test", "--no-cache", "."]).fails(1, "E_EXTERN_SIG_MISMATCH");
+
+    // 4. Control: `static inline` helper calling `ok_fn` plus identity `__asm__` label must still pass.
+    let h_ok = format!(
+        "#include <stdint.h>\n\
+int64_t ok_fn(int64_t x);\n\
+static inline int64_t ok_helper(int64_t x) {{ return ok_fn(x) + 1; }}\n\
+int64_t id_fn(int64_t x) __asm__(\"{pfx}id_fn\");\n"
+    );
+    let c_ok = "#include \"x.h\"\nint64_t ok_fn(int64_t x) { return x * 2; }\nint64_t id_fn(int64_t x) { return x + 3; }\n";
+    let lib_ok = "extern \"C\" {\n  fn ok_fn(x: Int) -> Int ! Foreign\n  fn id_fn(x: Int) -> Int ! Foreign\n}\nitest \"ok controls\" {\n  let a = ok_fn(20)\n  let b = id_fn(2)\n  assert(a == 40 and b == 5)\n}\n";
+    write_native_pkg(&t, "asm_ok", lib_ok, &h_ok, c_ok);
+    ker(&t.path("asm_ok"), &["test", "--no-cache", "."]).ok().mentions("1 passed");
+}
+
+#[cfg(unix)]
+#[test]
+fn native_test_cache_keys_include_preload_and_framework_env_vars() {
+    let t = Temp::new("preload-cache");
+    write_native_pkg(
+        &t,
+        "demo",
+        "pub extern \"C\" {\n  fn get_one() -> Int ! Foreign\n}\npub total fn one() -> Int { get_one() }\ntest \"one\" {\n  let x = one()\n  assert(x == 1)\n}\n",
+        "#include <stdint.h>\nint64_t get_one(void);\n",
+        "#include \"x.h\"\nint64_t get_one(void) { return 1; }\n",
+    );
+    certify(&t, "demo", &[("one", "get_one", false)]);
+
+    // A library that exists and does nothing: preloading it must still miss
+    // the cache, because what is preloaded can change the test.
+    let empty_c = t.write("empty.c", "int ker_test_preload_empty;\n");
+    let lib_ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib = t.path(&format!("libempty.{lib_ext}"));
+    let mut cc = Command::new("cc");
+    if cfg!(target_os = "macos") {
+        cc.arg("-dynamiclib");
+    } else {
+        cc.args(["-shared", "-fPIC"]);
+    }
+    let cc_out = cc.arg(&empty_c).arg("-o").arg(&lib).output().unwrap();
+    assert!(cc_out.status.success(), "cc libempty failed: {}", String::from_utf8_lossy(&cc_out.stderr));
+
+    let run_env = |envs: &[(&str, &str)]| {
+        let mut cmd = Command::new(KER);
+        cmd.current_dir(t.path("demo"))
+            .args(["test", "."])
+            .env("KER_MEM_LIMIT_MB", "1024")
+            .env_remove("KER_TARGET_DIR")
+            .env_remove("DYLD_INSERT_LIBRARIES")
+            .env_remove("LD_PRELOAD")
+            .env_remove("DYLD_FRAMEWORK_PATH")
+            .env_remove("DYLD_FALLBACK_FRAMEWORK_PATH");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let o = cmd.output().unwrap();
+        Run {
+            code: o.status.code().unwrap_or(-1),
+            out: String::from_utf8_lossy(&o.stdout).into_owned(),
+            err: String::from_utf8_lossy(&o.stderr).into_owned(),
+        }
+    };
+
+    // Warm the cache cleanly.
+    run_env(&[]).ok().mentions("0 hit(s), 1 ran");
+    run_env(&[]).ok().mentions("1 hit(s), 0 ran");
+
+    // Each variable the dynamic loader reads is part of the key.
+    let (preload, other_preload) = if cfg!(target_os = "macos") { ("DYLD_INSERT_LIBRARIES", "LD_PRELOAD") } else { ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES") };
+    let lib = lib.to_string_lossy();
+    for (var, val) in [
+        (preload, &*lib),
+        (other_preload, "/nonexistent/preload"),
+        ("DYLD_FRAMEWORK_PATH", "/nonexistent/fw"),
+        ("DYLD_FALLBACK_FRAMEWORK_PATH", "/nonexistent/fbfw"),
+    ] {
+        let r = run_env(&[(var, val)]);
+        r.ok().mentions("0 hit(s), 1 ran");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn native_test_cache_keys_the_working_directory_from_the_package_root() {
+    let t = Temp::new("native-cache-cwd");
+    write_native_pkg(
+        &t,
+        "demo",
+        "pub extern \"C\" {\n  fn get_one() -> Int ! Foreign\n}\npub total fn one() -> Int { get_one() }\ntest \"one\" {\n  let x = one()\n  assert(x == 1)\n}\n",
+        "#include <stdint.h>\nint64_t get_one(void);\n",
+        "#include \"x.h\"\nint64_t get_one(void) { return 1; }\n",
+    );
+    certify(&t, "demo", &[("one", "get_one", false)]);
+    let run = |cwd: &Path, pkg: &Path| {
+        let o = Command::new(KER).current_dir(cwd).arg("test").arg(pkg).env("KER_MEM_LIMIT_MB", "1024").env_remove("KER_TARGET_DIR").output().unwrap();
+        Run { code: o.status.code().unwrap_or(-1), out: String::from_utf8_lossy(&o.stdout).into_owned(), err: String::from_utf8_lossy(&o.stderr).into_owned() }
+    };
+    run(&t.path("demo"), Path::new(".")).ok().mentions("0 hit(s), 1 ran");
+    // C code may open paths relative to the working directory.
+    run(&t.path("demo/src"), Path::new("..")).ok().mentions("0 hit(s), 1 ran");
+    run(&t.path("demo"), &t.path("demo")).ok().mentions("1 hit(s), 0 ran");
+    run(&t.path("demo/src"), &t.path("demo")).ok().mentions("1 hit(s), 0 ran");
 }

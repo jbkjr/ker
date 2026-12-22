@@ -89,7 +89,7 @@ fn mangle_layout(src: &str) -> String {
 }
 
 fn query_names(c: &Checked, q: &str) -> Vec<String> {
-    tools::query(c, q).unwrap_or_else(|e| panic!("query `{}` failed: {}", q, e)).hits.into_iter().map(|h| h.name).collect()
+    tools::query(c, q, None).unwrap_or_else(|e| panic!("query `{}` failed: {}", q, e)).hits.into_iter().map(|h| h.name).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -196,22 +196,22 @@ fn flagship_c_sprinkler() {
     }).collect();
     assert!(!clauses.is_empty());
     // Exact enumeration resumes more than once.
-    let multi = p.functions.iter().any(|f| ir_has_resume_kind(&f.body, core_ir::ResumeKind::Many));
+    let multi = p.functions.iter().any(|f| ir_has_resume_kind(&p, &f.body, core_ir::ResumeKind::Many));
     assert!(multi, "enumerate's flip clause is multi-shot");
 }
 
-fn ir_has_resume_kind(e: &core_ir::IrExpr, want: core_ir::ResumeKind) -> bool {
+fn ir_has_resume_kind(p: &core_ir::Program, e: &core_ir::IrExpr, want: core_ir::ResumeKind) -> bool {
     use core_ir::{IrExpr, IrRhs};
     match e {
         IrExpr::Let { rhs, body, .. } => {
             let here = match rhs {
-                IrRhs::Handle(h) => h.clauses.iter().any(|c| c.resume == want),
-                IrRhs::Expr(inner) => ir_has_resume_kind(inner, want),
+                IrRhs::Handle(h) => h.clauses.iter().any(|c| p.resume_kind(h, c) == want),
+                IrRhs::Expr(inner) => ir_has_resume_kind(p, inner, want),
                 _ => false,
             };
-            here || ir_has_resume_kind(body, want)
+            here || ir_has_resume_kind(p, body, want)
         }
-        IrExpr::Switch { arms, default, .. } => arms.iter().any(|a| ir_has_resume_kind(&a.body, want)) || default.as_ref().is_some_and(|d| ir_has_resume_kind(d, want)),
+        IrExpr::Switch { arms, default, .. } => arms.iter().any(|a| ir_has_resume_kind(p, &a.body, want)) || default.as_ref().is_some_and(|d| ir_has_resume_kind(p, d, want)),
         _ => false,
     }
 }
@@ -525,6 +525,60 @@ fn audit_reports_capabilities_with_provenance() {
 }
 
 #[test]
+fn a_definition_has_a_divergence_reason_when_its_body_makes_its_own_row_diverge() {
+    let c = check(
+        r#"effect Log { log(msg: String) -> Unit }
+fn quiet(body: () -> a ! {Log | e}) -> a ! e where OneShot[e] {
+  handle body() { log(m) => resume() }
+}
+fn call_lam(n: Int) -> Int {
+  let f = fn() {
+    var s = 0
+    while s < n { s += 1 }
+    s
+  }
+  f()
+}
+fn under_with(n: Int) -> Int {
+  var s = 0
+  with quiet()
+  while s < n {
+    log("x")
+    s += 1
+  }
+  s
+}
+fn mk() -> () -> Int ! {Diverge} {
+  fn() {
+    var s = 0
+    while s < 3 { s += 1 }
+    s
+  }
+}
+trait Steps[p] {
+  fn steps(self: p) -> Int {
+    var s = 0
+    while s < 3 { s += 1 }
+    s
+  }
+}
+"#,
+    );
+    assert!(c.ok(), "{}", c.render());
+    let a = tools::audit(&c);
+    let chain = |n: &str| a.entries.iter().find(|e| e.name == n).and_then(|e| e.provenance.iter().find(|(l, _)| l == "Diverge")).map(|(_, ch)| ch.clone());
+    for n in ["call_lam", "under_with"] {
+        assert!(c.typed.div_reasons.contains_key(&def_id(&c, n)), "{n}");
+        assert_eq!(chain(n).unwrap(), [n, "possible non-termination"]);
+    }
+    // `mk` only returns a closure that may diverge; a trait has no row.
+    for n in ["mk", "Steps"] {
+        assert!(!c.typed.div_reasons.contains_key(&def_id(&c, n)), "{n}");
+    }
+    assert_eq!(chain("mk"), None);
+}
+
+#[test]
 fn audit_of_flagship_programs() {
     let c = check_program("c_sprinkler");
     let a = tools::audit(&c);
@@ -555,9 +609,9 @@ fn query_by_type_and_effect() {
     assert_eq!(query_names(&c, "! {FS}"), ["load"]);
     assert_eq!(query_names(&c, "exact ! {}"), ["double"]);
     assert_eq!(query_names(&c, "subset ! {Console, Rand}"), ["double", "greet", "roll", "shout"]);
-    assert!(tools::query(&c, "! Console").is_err());
+    assert!(tools::query(&c, "! Console", None).is_err());
 
-    let res = tools::query(&c, "! {FS}").unwrap();
+    let res = tools::query(&c, "! {FS}", None).unwrap();
     let j = Json::parse(&res.to_json().to_compact()).unwrap();
     let hits = j.get("results").and_then(Json::as_array).unwrap();
     assert_eq!(hits[0].get("name").and_then(Json::as_str), Some("load"));
@@ -565,6 +619,58 @@ fn query_by_type_and_effect() {
     let bank = check_program("a_bank");
     assert_eq!(query_names(&bank, "exact ! {}"), ["atomic", "leaky"]);
     assert_eq!(query_names(&bank, "! {Console}"), ["main"]);
+}
+
+#[test]
+fn query_type_patterns_handle_aliases_effect_args_and_row_tails() {
+    // Row aliases, type aliases, parameterized effect args,
+    // and closed vs open row tails in `ker query` type patterns.
+    let src = "\
+effect State[s] {
+  get() -> s
+  put(v: s) -> Unit
+}
+alias Num = Int
+alias MyEff = {Stdout, Stderr}
+
+pub total fn uses_console() -> Unit ! Console { println(\"hi\") }
+pub total fn uses_myeff() -> Unit ! MyEff { println(\"hi\") }
+pub total fn add_num(x: Num) -> Num = x + 1
+pub total fn state_str() -> String ! State[String] = get()
+pub total fn poly_stdout(f: () -> Unit ! e) -> Unit ! {Stdout | e} { println(\"a\"); f() }
+alias Vec3 = Tensor[Float, Fin[3]]
+alias Pair[a] = (a, a)
+alias Closed = (() -> Int ! {}) -> Int ! {}
+fn apply(f: () -> Int ! e) -> Int ! e { f() }
+fn pure(f: () -> Int ! {}) -> Int { f() }
+pub total fn norm(v: Tensor[Float, Fin[3]]) -> Float = 0.0
+pub total fn idx(i: Fin[3]) -> Int = 0
+pub total fn swap(p: (Int, Int)) -> (Int, Int) = (p.1, p.0)
+";
+    let c = check(src);
+    // A pattern is a type in the entry module's scope, lowered as the
+    // checker lowers one; an unknown name is an error, not "no match".
+    assert_eq!(query_names(&c, "(Vec3) -> Float"), ["norm"]);
+    assert_eq!(query_names(&c, "(Tensor[Float, Fin[3]]) -> Float"), ["norm"]);
+    assert_eq!(query_names(&c, "(Fin[3]) -> Int"), ["idx"]);
+    assert_eq!(query_names(&c, "(Pair[Int]) -> Pair[Int]"), ["swap"]);
+    let err = tools::query(&c, "(Nope) -> Int", None).unwrap_err();
+    assert!(err.contains("`Nope`"), "{err}");
+    let err = tools::query(&c, "(Pair) -> Int", None).unwrap_err();
+    assert!(err.contains("takes 1 type argument"), "{err}");
+    assert_eq!(query_names(&c, "() -> Unit ! {Console}"), ["uses_console"]);
+    assert_eq!(query_names(&c, "() -> Unit ! Console"), ["uses_console"]);
+    assert_eq!(query_names(&c, "() -> Unit ! {MyEff}"), ["uses_myeff"]);
+    assert_eq!(query_names(&c, "(Num) -> Num"), ["add_num"]);
+    assert_eq!(query_names(&c, "() -> a ! {State[Int]}"), Vec::<String>::new());
+    assert_eq!(query_names(&c, "() -> a ! {State[String]}"), ["state_str"]);
+    assert_eq!(query_names(&c, "(() -> Unit ! e) -> Unit ! {Stdout}"), Vec::<String>::new());
+    assert_eq!(query_names(&c, "(() -> Unit ! e) -> Unit ! {Stdout | e}"), ["poly_stdout"]);
+    // Closedness is read from the lowered pattern, so an alias of a closed
+    // arrow means what its expansion means.
+    for q in ["Closed", "(() -> Int ! {}) -> Int ! {}"] {
+        assert_eq!(query_names(&c, q), ["pure"], "{q}");
+    }
 }
 
 #[test]
@@ -625,8 +731,9 @@ fn core_ir_is_versioned_and_verified() {
 fn is_monomorphic(t: &core_ir::IrType) -> bool {
     use core_ir::IrType::*;
     match t {
-        Param(_) => false,
-        Int | Float | Bool | String | Unit | Erased => true,
+        Param(_) | ParamValue(_) | OpenRecord(..) | TensorOf(..) => false,
+        Int | Float | Bool | String | Unit | Never | Erased | Dtype(_) => true,
+        IndexSet(_, v) => is_monomorphic(v),
         Array(a) => is_monomorphic(a),
         Tuple(ts) | Adt(_, ts) => ts.iter().all(is_monomorphic),
         Record(fs) => fs.iter().all(|(_, t)| is_monomorphic(t)),
@@ -710,13 +817,15 @@ fn a5_contracts_after_with_are_not_proved_from_the_block_tail() {
 }
 
 #[test]
-fn a6_resume_inside_a_with_thunk_is_multi_shot() {
-    let c = accepts("effect Ask { ctl ask() -> Int, }\nfn twice(k: () -> Int) -> Int { k() + k() }\nfn main() -> Int { handle ask() { ask() => { with twice; resume(1) }, } }\n");
-    let p = lower_ok(&c);
-    let main = &p.functions[p.entry.unwrap().index()];
-    let all: Vec<&core_ir::IrExpr> = std::iter::once(&main.body).chain(p.functions.iter().map(|f| &f.body)).collect();
-    assert!(all.iter().any(|b| ir_has_resume_kind(b, core_ir::ResumeKind::Many)), "the clause must be classified Many");
-    assert!(!all.iter().any(|b| ir_has_resume_kind(b, core_ir::ResumeKind::Tail) || ir_has_resume_kind(b, core_ir::ResumeKind::Once)));
+fn a_resume_inside_a_with_thunk_captures_the_continuation() {
+    for (op, want) in [("ctl", core_ir::ResumeKind::Once), ("multi", core_ir::ResumeKind::Many)] {
+        let c = accepts(&format!("effect Ask {{ {op} ask() -> Int, }}\nfn twice(k: () -> Int) -> Int {{ k() + k() }}\nfn main() -> Int {{ handle ask() {{ ask() => {{ with twice; resume(1) }}, }} }}\n"));
+        let p = lower_ok(&c);
+        let has = |kind| p.functions.iter().any(|f| ir_has_resume_kind(&p, &f.body, kind));
+        for kind in [core_ir::ResumeKind::Never, core_ir::ResumeKind::Tail, core_ir::ResumeKind::Once, core_ir::ResumeKind::Many] {
+            assert_eq!(has(kind), kind == want, "{op}: {kind:?}");
+        }
+    }
 }
 
 // v0.2a: unmarked private functions infer `Diverge`, so the v0.1 "declared
@@ -728,7 +837,7 @@ fn a7_negative_recursion_through_let_destructuring_needs_div() {
 
 #[test]
 fn a8_self_referential_effects_through_aliases_need_div() {
-    rejects("alias Act = () -> Int ! {E}\neffect E { do_it(k: Act) -> Int, }\ntotal fn sample() -> Int { handle 1 { do_it(k) => 2, } }\n", "E_NOT_TOTAL");
+    rejects("alias Act = () -> Int ! {E}\neffect E { get_it() -> Act, }\ntotal fn sample() -> Int { handle 1 { get_it() => resume(fn() { 2 }), } }\n", "E_NOT_TOTAL");
 }
 
 #[test]
@@ -843,4 +952,157 @@ fn one_armed_if_is_unit() {
     accepts(src);
     formats_idempotently(src);
     rejects("fn f() -> Unit {\n  if true { 5 };\n  ()\n}\n", "E_TYPE_MISMATCH");
+}
+
+#[test]
+fn alternating_type_and_row_aliases_enforce_total_depth_cap() {
+    // 1. Alternating type/row aliases past 64 total nesting levels fail with E_TYPE_TOO_DEEP.
+    let mut alt = String::from("effect E[a] { op(x: a) -> () }\nalias T0 = Int\nalias R0 = { E[T0] }\n");
+    for i in 1..40 {
+        alt.push_str(&format!("alias T{i} = () -> () ! R{}\nalias R{i} = {{ E[T{i}] }}\n", i - 1));
+    }
+    alt.push_str("fn f(x: T39) -> Int = 0\n");
+    rejects(&alt, "E_TYPE_TOO_DEEP");
+
+    // 2. Large alternating chain (n=250) rejects fast with E_TYPE_TOO_DEEP (no cubic slowdown).
+    let mut big = String::from("effect E[a] { op(x: a) -> () }\nalias T0 = Int\nalias R0 = { E[T0] }\n");
+    for i in 1..250 {
+        big.push_str(&format!("alias T{i} = () -> () ! R{}\nalias R{i} = {{ E[T{i}] }}\n", i - 1));
+    }
+    big.push_str("fn f(x: T249) -> Int = 0\n");
+    let t0 = std::time::Instant::now();
+    let c = rejects(&big, "E_TYPE_TOO_DEEP");
+    assert!(t0.elapsed().as_secs() < 2, "alternating alias check took {:?}", t0.elapsed());
+    // Reported once, at the first alias too deep on its own: what contains
+    // it says nothing more.
+    assert_eq!(c.user_diagnostics().count(), 1, "{}", c.render());
+
+    // 3. Control: a shallow row alias inside 40 levels of ordinary types still passes.
+    let mut deep_ok = String::from("alias IO = {Console}\nfn f(x: ");
+    for _ in 0..40 {
+        deep_ok.push_str("Option[");
+    }
+    deep_ok.push_str("() -> Int ! IO");
+    for _ in 0..40 {
+        deep_ok.push(']');
+    }
+    deep_ok.push_str(") -> Int = 0\n");
+    accepts(&deep_ok);
+
+    // 4. Control: a 35-level pure row alias chain still fails with E_TYPE_TOO_DEEP.
+    let mut row_deep = String::from("alias R0 = {Console}\n");
+    for i in 1..35 {
+        row_deep.push_str(&format!("alias R{i} = {{ R{} }}\n", i - 1));
+    }
+    row_deep.push_str("fn f() -> Unit ! R34 { () }\n");
+    rejects(&row_deep, "E_TYPE_TOO_DEEP");
+}
+
+#[test]
+fn a_record_witness_shows_rest_only_when_open_and_its_repair_checks() {
+    let apply_first_repair = |src: &str, d: &ker::diag::Diagnostic| -> String {
+        let rep = d.repairs.first().expect("expected non-exhaustive repair edit");
+        let mut out = String::new();
+        out.push_str(&src[..rep.start]);
+        out.push_str(&rep.replacement.replace("?todo", "0"));
+        out.push_str(&src[rep.end..]);
+        out
+    };
+
+    // 1. Open record `{ x: Bool, y: Bool | rest }`: witness must include `, ..` and repair must typecheck.
+    let open_src = "fn f(r: { x: Bool, y: Bool | rest }) -> Int {\n  match r {\n    { x: true, .. } => 1,\n    { y: true, .. } => 2,\n  }\n}\n";
+    let c_open = check(open_src);
+    let d_open = only_diag(&c_open, "E_NONEXHAUSTIVE");
+    assert_eq!(d_open.witness.as_deref(), Some("{x: false, y: false, ..}"), "open witness: {:?}", d_open.witness);
+    let repaired_open = apply_first_repair(open_src, d_open);
+    let c_open_rep = check(&repaired_open);
+    assert!(c_open_rep.ok(), "open record repair must typecheck:\n{repaired_open}\n{}", c_open_rep.render());
+
+    // 2. Closed record `{ x: Bool, y: Bool }`: witness must NOT include `, ..` and repair must typecheck.
+    let closed_src = "fn f(r: { x: Bool, y: Bool }) -> Int {\n  match r {\n    { x: true, .. } => 1,\n    { y: true, .. } => 2,\n  }\n}\n";
+    let c_closed = check(closed_src);
+    let d_closed = only_diag(&c_closed, "E_NONEXHAUSTIVE");
+    assert_eq!(d_closed.witness.as_deref(), Some("{x: false, y: false}"), "closed witness: {:?}", d_closed.witness);
+    let repaired_closed = apply_first_repair(closed_src, d_closed);
+    let c_closed_rep = check(&repaired_closed);
+    assert!(c_closed_rep.ok(), "closed record repair must typecheck:\n{repaired_closed}\n{}", c_closed_rep.render());
+}
+
+#[test]
+fn test_names_are_unique_within_a_module() {
+    for (label, src) in [
+        ("two tests", "test \"same\" { assert true }\ntest \"same\" { assert true }\n"),
+        ("test and property", "test \"same\" { assert true }\ntest \"same\" (x: Int) { x == x }\n"),
+        ("test and itest", "test \"same\" { assert true }\nitest \"same\" { assert true }\n"),
+    ] {
+        let c = check(src);
+        let d = only_diag(&c, "E_DUPLICATE");
+        assert!(d.message.contains("\"same\"") && d.message.contains("rename one"), "{label}: {}", d.message);
+    }
+    let c = check("test \"one\" { assert true }\ntest \"two\" { assert true }\n");
+    assert!(c.ok(), "{}", c.render());
+}
+
+#[test]
+fn duplicate_traits_params_and_pattern_binders_are_rejected() {
+    // 1. Duplicate trait declarations.
+    let c_tr = check("trait Dup[a] { fn m1(self: a) -> Int }\ntrait Dup[a] { fn m2(self: a) -> Int }\n");
+    assert!(user_diags(&c_tr).iter().any(|d| d.code == "E_DUPLICATE"), "duplicate trait:\n{}", c_tr.render());
+
+    // 2. Duplicate function parameters (including defaults, without leaking synthetic `$default:`).
+    let c_fn = check("fn f(x: Int, x: Int = 99) -> Int { x }\n");
+    assert!(user_diags(&c_fn).iter().any(|d| d.code == "E_DUPLICATE"), "duplicate fn param:\n{}", c_fn.render());
+
+    let c_def = check("fn g(x: Int = 1, x: Int = 2) -> Int { x }\n");
+    assert!(user_diags(&c_def).iter().any(|d| d.code == "E_DUPLICATE"), "duplicate default param:\n{}", c_def.render());
+    assert!(
+        user_diags(&c_def).iter().all(|d| !d.message.contains("$default:")),
+        "must not leak synthetic $default: diagnostic:\n{}",
+        c_def.render()
+    );
+
+    // 3. Duplicate lambda, trait method, and effect operation parameters.
+    let c_lam = check("fn main() -> Int { let h = fn(x: Int, x: Int) { x }; h(1, 2) }\n");
+    assert!(user_diags(&c_lam).iter().any(|d| d.code == "E_DUPLICATE"), "duplicate lambda param:\n{}", c_lam.render());
+
+    let c_tm = check("trait T[a] { fn m(self: a, x: Int, x: Int) -> Int }\n");
+    assert!(user_diags(&c_tm).iter().any(|d| d.code == "E_DUPLICATE"), "duplicate trait method param:\n{}", c_tm.render());
+
+    let c_eff = check("effect E { op(x: Int, x: Int) -> Int }\n");
+    assert!(user_diags(&c_eff).iter().any(|d| d.code == "E_DUPLICATE"), "duplicate effect op param:\n{}", c_eff.render());
+
+    // 4. Duplicate pattern binders (`(a, a)`, `(b, _) as b`, record `{ x: v, y: v }`).
+    for (label, src) in [
+        ("tuple", "fn main() -> Int { let (a, a) = (1, 2); a }\n"),
+        ("as_pat", "fn main() -> Int { let (b, _) as b = (1, 2); 0 }\n"),
+        ("record", "fn main() -> Int { let { x: v, y: v } = { x: 1, y: 2 }; v }\n"),
+    ] {
+        let c = check(src);
+        assert!(user_diags(&c).iter().any(|d| d.code == "E_DUPLICATE"), "duplicate {label} binder:\n{}", c.render());
+    }
+
+    // 5. Control: repeated `_` wildcards in parameters and patterns remain allowed.
+    let c_ok = check("fn ok(_: Int, _: Int) -> Int { let (_, _) = (1, 2); 0 }\n");
+    assert!(c_ok.ok(), "wildcards must stay allowed:\n{}", c_ok.render());
+}
+
+#[test]
+fn a_match_on_a_value_that_failed_to_check_reports_only_that_failure() {
+    for scrut in ["nope::parse(\"42\")", "undefined_x"] {
+        let c = check(&format!("fn main() -> Int {{ match {scrut} {{ Ok(_) => 1, Err(_) => 0 }} }}\n"));
+        let codes: Vec<&str> = user_diags(&c).iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(codes, ["E_UNBOUND"], "{}", c.render());
+    }
+}
+
+#[test]
+fn a_missing_instance_quotes_a_name_but_not_a_phrase() {
+    let c = driver::check_str(
+        "origin.ker",
+        "struct F { g: Int }\nfn a(f: () -> Int) -> String { \"{f}\" }\nfn b(x: F) { for y in x { let _ = y } }\nfn c(f: () -> Int) -> Dict[() -> Int, Int] { [f: 1] }\n",
+    );
+    let msgs: Vec<String> = c.errors().map(|d| d.message.clone()).collect();
+    for start in ["String interpolation needs `Display[", "`for` needs `Iterable[F]`", "A dict literal needs `Ord["] {
+        assert!(msgs.iter().any(|m| m.starts_with(start)), "{start}: {msgs:#?}");
+    }
 }

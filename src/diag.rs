@@ -300,13 +300,14 @@ pub fn render_snippet(file: &crate::span::SourceFile, span: Span) -> String {
         // display column of the `i`-th character so the carets still line up.
         let mut shown = String::with_capacity(text.len());
         let mut disp = Vec::with_capacity(text.len() + 1);
+        let mut shown_chars = 0usize;
         for c in text.chars() {
-            disp.push(shown.chars().count());
-            push_escaped(&mut shown, c);
+            disp.push(shown_chars);
+            shown_chars += push_escaped(&mut shown, c);
         }
-        disp.push(shown.chars().count());
+        disp.push(shown_chars);
         out.push_str(&format!("{:>w$} | {}\n", line, shown, w = width));
-        let chars = text.chars().count();
+        let chars = disp.len() - 1;
         let from = if line == start.line { start.col - 1 } else { text.chars().take_while(|c| c.is_whitespace()).count() };
         let to = if line == end.line { (end.col - 1).max(from + 1) } else { chars.max(from + 1) };
         let to = if span.is_empty() { from + 1 } else { to };
@@ -323,11 +324,16 @@ fn is_terminal_control(c: char) -> bool {
     (c < ' ' && c != '\t') || ('\u{7f}'..='\u{9f}').contains(&c)
 }
 
-fn push_escaped(out: &mut String, c: char) {
+fn push_escaped(out: &mut String, c: char) -> usize {
     if is_terminal_control(c) {
-        out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        use std::fmt::Write;
+        let before = out.len();
+        let _ = write!(out, "\\u{{{:x}}}", c as u32);
+        // `\u{...}` is purely ASCII, so byte delta equals character count.
+        out.len() - before
     } else {
         out.push(c);
+        1
     }
 }
 

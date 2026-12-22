@@ -452,10 +452,11 @@ fn gate_05_nested_place_updates_in_place_when_unique() {
         out,
         "unique grid = 8390656 queue = 10432\nshared new = -1 -1  snapshot = 198 107\nsums new = 8390457 10324  snapshot = 8390656 10432\n"
     );
-    // 2 * 64 * 64 element updates and 2 * 64 field updates: no array or
-    // row is copied (the one non-ADT allocation is the report label).
+    // 2 * 64 * 64 element updates, each writing the row and then the grid
+    // in place, and 2 * 64 field updates: no array or row is copied (the one
+    // non-ADT allocation is the report label).
     let g = stats(&native, "unique_grid");
-    assert_eq!(g["reuses"], 2 * 64 * 64, "{g:?}");
+    assert_eq!(g["reuses"], 2 * 2 * 64 * 64, "{g:?}");
     assert!(g["allocs"] - g["adt_allocs"] <= 1, "grid rows were copied: {g:?}");
     let q = stats(&native, "unique_queue");
     assert_eq!(q["adt_reuses"], 2 * 64, "{q:?}");
@@ -1444,6 +1445,10 @@ pub fn bool_eq_true(b: Bool) -> Int {
   if b == true { 1 } else { 0 }
 }
 
+pub fn row(i: Fin[3]) -> String {
+  "{i}"
+}
+
 pub fn small(x: I8) -> I8 {
   x
 }
@@ -1539,6 +1544,16 @@ int main(void) {
         if (!trapped(c, kt_export_char_text(c, 0x110000U, &v), "Char")) return 31;
         kt_ctx_free(c);
     }
+    {
+        KtCtx *c = kt_ctx_new();
+        KtBytesView v = { NULL, 0 };
+        if (kt_export_row(a, 2, &v) != KT_STATUS_OK || v.len != 1) return 32;
+        if (!trapped(c, kt_export_row(c, 3, &v), "Fin[3]")) return 33;
+        kt_ctx_free(c);
+        c = kt_ctx_new();
+        if (!trapped(c, kt_export_row(c, -1, &v), "Fin[3]")) return 34;
+        kt_ctx_free(c);
+    }
     if (kt_ctx_poisoned(a) || kt_ctx_poisoned(b)) return 40;
     if (kt_handle_drop(b, fb) != KT_STATUS_OK) return 41;
     kt_ctx_free(a);
@@ -1624,6 +1639,141 @@ fn rc2_shared_rejects_effectful_and_colliding_exports() {
         let err = text(&o.stderr);
         assert!(!o.status.success() && err.contains("E_NATIVE_UNSUPPORTED") && err.contains(want), "{name}:\n{err}");
     }
+}
+
+#[test]
+fn shared_libs_export_ordinary_names_and_python_methods_avoid_context_members() {
+    let t = Temp::new("plain_names");
+    let src = r#"pub fn sin(x: Float) -> Float { x }
+pub fn add_t(x: Int) -> Int { x + 1 }
+pub fn total_cost(x: Int) -> Int { x }
+pub fn tokenize(x: Int) -> Int { x }
+pub fn stride(x: Int) -> Int { x }
+pub fn member(x: Int) -> Int { x }
+pub fn issue_id(x: Int) -> Int { x }
+pub fn close(x: Int) -> Int { x + 10 }
+pub fn poisoned(x: Int) -> Int { x + 1 }
+pub fn device(x: Int) -> Int { x + 2 }
+pub fn take_tensor(x: Int) -> Int { x + 3 }
+pub fn tensor_from_dlpack(x: Int) -> Int { x + 4 }
+pub fn tensor_to_dlpack(x: Int) -> Int { x + 5 }
+"#;
+    let (_, header, gen) = shared_lib(&t, "plain_names", src);
+    let h = std::fs::read_to_string(&header).unwrap();
+    for sym in [
+        "kt_export_sin",
+        "kt_export_add_t",
+        "kt_export_total_cost",
+        "kt_export_tokenize",
+        "kt_export_stride",
+        "kt_export_member",
+        "kt_export_issue_id",
+        "kt_export_close",
+        "kt_export_poisoned",
+    ] {
+        assert!(h.contains(sym), "missing {sym} in header:\n{h}");
+    }
+    let py = r#"
+import sys
+sys.path.insert(0, sys.argv[1])
+import plain_names as m
+
+with m.KerContext() as ctx:
+    assert ctx.poisoned is False
+    assert ctx.sin(1.5) == 1.5
+    assert ctx.add_t(1) == 2
+    assert ctx.total_cost(3) == 3
+    assert ctx.tokenize(4) == 4
+    assert ctx.stride(5) == 5
+    assert ctx.member(6) == 6
+    assert ctx.issue_id(7) == 7
+    assert ctx.poisoned_(41) == 42
+    assert ctx.device_(5) == 7
+    assert ctx.take_tensor_(5) == 8
+    assert ctx.tensor_from_dlpack_(5) == 9
+    assert ctx.tensor_to_dlpack_(5) == 10
+    assert ctx.close_(1) == 11
+
+assert ctx.poisoned is True
+print("PLAIN_NAMES_OK")
+"#;
+    assert!(run_python(&t, "plain_names", py).contains("PLAIN_NAMES_OK"), "dir={}", gen.display());
+
+    // Also verify `emit_python_wrapper` chains disambiguation when both `close` and `close_`
+    // exist and leaves parameter names like `device` and `close` unmangled.
+    let py_chain = ker::bindgen::emit_python_wrapper(
+        "m",
+        "libm.so",
+        "sha256:0",
+        &[
+            ker::bindgen::ExportSig {
+                name: "close".into(),
+                c_symbol: "kt_export_close".into(),
+                params: vec![ker::bindgen::ExportParam { name: "device".into(), ty: ker::bindgen::AbiTy::I64 }],
+                ret: ker::bindgen::AbiTy::I64,
+                doc: None,
+            },
+            ker::bindgen::ExportSig {
+                name: "close_".into(),
+                c_symbol: "kt_export_close_1".into(),
+                params: vec![ker::bindgen::ExportParam { name: "close".into(), ty: ker::bindgen::AbiTy::I64 }],
+                ret: ker::bindgen::AbiTy::I64,
+                doc: None,
+            },
+        ],
+    );
+    assert!(py_chain.contains("def close(self) -> None:"), "{py_chain}");
+    assert!(py_chain.contains("def close_(self, device: int) -> int:"), "{py_chain}");
+    assert!(py_chain.contains("def close__(self, close: int) -> int:"), "{py_chain}");
+}
+
+#[test]
+fn shared_libs_do_not_export_synthetic_default_arg_helpers() {
+    let t = Temp::new("default_helpers");
+    let src = r#"pub struct Point { x: Int, y: Int }
+
+pub fn generic_with_default(v: a, p: Point = Point { x: 1, y: 2 }) -> a {
+  v
+}
+
+pub fn add_def(x: Int, y: Int = 42) -> Int {
+  x + y
+}
+
+pub fn caller(x: Int) -> Int {
+  add_def(x)
+}
+
+pub fn ok_add(a: Int, b: Int) -> Int {
+  a + b
+}
+"#;
+    let (_, header, _gen) = shared_lib(&t, "default_helpers", src);
+    let h = std::fs::read_to_string(&header).unwrap();
+    assert!(h.contains("kt_export_add_def"), "{h}");
+    assert!(h.contains("kt_export_caller"), "{h}");
+    assert!(h.contains("kt_export_ok_add"), "{h}");
+    assert!(!h.contains("default_"), "synthetic default helper leaked into C header:\n{h}");
+    assert!(!h.contains("generic_with_default"), "generic function leaked into C header:\n{h}");
+
+    let py_src = std::fs::read_to_string(t.0.join("default_helpers.py")).unwrap();
+    assert!(!py_src.contains("def default_"), "synthetic default helper leaked into Python wrapper:\n{py_src}");
+    assert!(!py_src.contains("generic_with_default"), "{py_src}");
+
+    let py = r#"
+import sys
+sys.path.insert(0, sys.argv[1])
+import default_helpers as m
+
+with m.KerContext() as ctx:
+    assert ctx.ok_add(2, 3) == 5
+    assert ctx.add_def(1, 2) == 3
+    assert ctx.caller(1) == 43
+    assert not hasattr(ctx, "default_add_def_y")
+
+print("DEFAULT_HELPERS_OK")
+"#;
+    assert!(run_python(&t, "default_helpers", py).contains("DEFAULT_HELPERS_OK"));
 }
 
 /// Runaway recursion through `with` handlers under ASan traps cleanly
@@ -2179,4 +2329,397 @@ fn rc3_immortal_handles_and_per_export_stack_c_and_python() {
     let (out, _) = run_c_host(&t, "rc3h_driver", &gen, &[("rc3h_driver.c", RC3_HANDLE_DRIVER)]);
     assert!(out.contains("C_RC3_HANDLES_OK"), "{out}");
     assert!(run_python(&t, "python rc3h", RC3_HANDLE_PY).contains("PY_RC3_HANDLES_OK"));
+}
+
+const ONE_OBJECT_LIB: &str = "pub fn no_count() -> Option[Int] { None }\n\
+pub fn no_slot() -> Option[Fin[3]] { None }\n\
+pub fn some_count(n: Int) -> Option[Int] { Some(n) }\n\
+pub fn count_or(o: Option[Int], d: Int) -> Int { match o { Some(n) => n, None => d } }\n\
+pub fn slot_or(o: Option[Fin[3]], d: Int) -> Int { match o { Some(_) => 0, None => d } }\n";
+
+const ONE_OBJECT_DRIVER: &str = r#"#include "one_object.h"
+#include <stdio.h>
+#include <string.h>
+int main(void) {
+    KtCtx *c = kt_ctx_new();
+    KtOpaqueHandle *a = NULL, *b = NULL, *s = NULL;
+    int64_t o = 0;
+    const char *msg = NULL;
+    if (!c || kt_export_no_count(c, &a) != KT_STATUS_OK || kt_export_no_slot(c, &b) != KT_STATUS_OK) return 2;
+    if (a != b) return 3; /* one static object for both types */
+    /* each handle at its own type, both open */
+    if (kt_export_count_or(c, a, 1, &o) != KT_STATUS_OK || o != 1) return 4;
+    if (kt_export_slot_or(c, b, 2, &o) != KT_STATUS_OK || o != 2) return 5;
+    /* and after the handle issued first is dropped */
+    if (kt_handle_drop(c, a) != KT_STATUS_OK) return 6;
+    if (kt_export_slot_or(c, b, 2, &o) != KT_STATUS_OK || o != 2) return 7;
+    if (kt_handle_drop(c, b) != KT_STATUS_OK || kt_ctx_poisoned(c)) return 8;
+    /* an object that was returned only as Option[Int] is not an Option[Fin[3]] */
+    if (kt_export_some_count(c, 7, &s) != KT_STATUS_OK) return 9;
+    if (kt_export_slot_or(c, s, 2, &o) != KT_STATUS_TRAP || !kt_ctx_poisoned(c)) return 10;
+    kt_ctx_error(c, NULL, NULL, &msg);
+    if (!msg || !strstr(msg, "wrong type")) return 11;
+    kt_ctx_free(c);
+    /* neither is `None`, once no Option[Fin[3]] handle is open */
+    c = kt_ctx_new();
+    if (!c || kt_export_no_slot(c, &b) != KT_STATUS_OK || kt_handle_drop(c, b) != KT_STATUS_OK) return 12;
+    if (kt_export_no_count(c, &a) != KT_STATUS_OK) return 13;
+    if (kt_export_slot_or(c, a, 2, &o) != KT_STATUS_TRAP || !kt_ctx_poisoned(c)) return 14;
+    kt_ctx_free(c);
+    puts("C_ONE_OBJECT_OK");
+    return 0;
+}
+"#;
+
+const ONE_OBJECT_PY: &str = r#"
+import sys
+sys.path.insert(0, sys.argv[1])
+import one_object
+with one_object.KerContext() as c:
+    a, b = c.no_count(), c.no_slot()
+    assert (c.count_or(a, 1), c.slot_or(b, 2)) == (1, 2)
+    a.close()
+    assert c.slot_or(b, 2) == 2
+    b.close()
+    assert not c.poisoned
+print("PY_ONE_OBJECT_OK")
+"#;
+
+/// `None: Option[Int]` and `None: Option[Fin[3]]` are one object, so their
+/// handles are one address. Each is accepted at its own type while both are
+/// open, whichever is dropped first; a type the object was not returned at
+/// is still refused.
+#[test]
+fn handles_to_one_object_at_two_types_are_each_accepted_at_their_own() {
+    let t = Temp::new("one_object");
+    let (_, _, gen) = shared_lib(&t, "one_object", ONE_OBJECT_LIB);
+    let (out, _) = run_c_host(&t, "one_object_driver", &gen, &[("one_object_driver.c", ONE_OBJECT_DRIVER)]);
+    assert!(out.contains("C_ONE_OBJECT_OK"), "{out}");
+    assert!(run_python(&t, "python one_object", ONE_OBJECT_PY).contains("PY_ONE_OBJECT_OK"));
+}
+
+/// Pod layouts larger or smaller than the 16-byte placeholder must be
+/// finalized in dependency order before any tuple, record, struct, or heap
+/// ADT embeds them, while recursive heap types continue to work.
+#[test]
+fn pod_layout_finalize_dependency_order_parity_and_asan() {
+    let t = Temp::new("pod_order");
+    let cases = [
+        (
+            "var_branch.ker",
+            r#"struct Point2 { x: Float, y: Float }
+struct Best { point: Point2, d2: Float, visited: Int }
+struct V { x: Float, y: Float, z: Float }
+
+fn pick_best(b: Best, flag: Bool) -> Option[Best] {
+  var cur = b
+  if flag {
+    cur = Best { ..cur, visited: cur.visited + 1 }
+  }
+  Some(cur)
+}
+
+fn bump_v(v: V, flag: Bool) -> V {
+  var cur = v
+  if flag {
+    cur = V { x: cur.x + 1.0, y: cur.y + 2.0, z: cur.z + 3.0 }
+  } else {
+    cur = V { x: cur.x - 1.0, y: cur.y, z: cur.z }
+  }
+  cur
+}
+
+fn main() ! Console {
+  let b = Best { point: Point2 { x: 1.0, y: 2.0 }, d2: 1.0, visited: 0 }
+  println(show(pick_best(b, true)))
+  println(show(pick_best(b, false)))
+  let v = V { x: 1.0, y: 2.0, z: 3.0 }
+  println(show(bump_v(v, true)))
+  println(show(bump_v(v, false)))
+}
+"#,
+            "Some(Best { point: Point2 { x: 1.0, y: 2.0 }, d2: 1.0, visited: 1 })\n\
+             Some(Best { point: Point2 { x: 1.0, y: 2.0 }, d2: 1.0, visited: 0 })\n\
+             V { x: 2.0, y: 4.0, z: 6.0 }\n\
+             V { x: 0.0, y: 2.0, z: 3.0 }\n",
+        ),
+        (
+            "var_loop.ker",
+            r#"struct V { x: Float, y: Float, z: Float }
+
+fn main() ! Console {
+  var p = V { x: 0.0, y: 0.0, z: 0.0 }
+  for i in range(0, 3) {
+    p = V { x: p.x + 1.0, y: p.y + 2.0, z: p.z + 3.0 }
+  }
+  println(show(p))
+  var k = 0
+  while k < 2 {
+    p = V { x: p.x + 0.5, y: p.y, z: p.z - 1.0 }
+    k += 1
+  }
+  println(show(p))
+}
+"#,
+            "V { x: 3.0, y: 6.0, z: 9.0 }\n\
+             V { x: 4.0, y: 6.0, z: 7.0 }\n",
+        ),
+        (
+            "tuple_and_record.ker",
+            r#"struct V { x: Float, y: Float, z: Float }
+
+fn main() ! Console {
+  let v = V { x: 1.0, y: 2.0, z: 3.0 }
+  let t1 = (v, 7)
+  let t2 = (9, v, 11)
+  let t3 = (v, "hi")
+  let r1 = { v: v, x: 42 }
+  let r2 = { v: v, s: "ok" }
+  println("{t1.0.z} {t1.1} {t2.0} {t2.1.y} {t2.2} {t3.0.x} {t3.1}")
+  println("{r1.v.x} {r1.v.z} {r1.x} {r2.v.y} {r2.s}")
+}
+"#,
+            "3.0 7 9 2.0 11 1.0 hi\n\
+             1.0 3.0 42 2.0 ok\n",
+        ),
+        (
+            "option_and_enum.ker",
+            r#"struct V { x: Float, y: Float, z: Float }
+type A = Mk(V) | Empty
+type ZEnum = ZMk(V, Int) | ZEmpty
+
+fn read_opt(o: Option[V]) -> Float {
+  match o {
+    Some(v) => v.x + v.y + v.z,
+    None => -1.0,
+  }
+}
+
+fn read_a(a: A) -> Float {
+  match a {
+    Mk(v) => v.z * 10.0 + v.x,
+    Empty => 0.0,
+  }
+}
+
+fn read_z(z: ZEnum) -> Float {
+  match z {
+    ZMk(v, n) => v.y + to_float(n),
+    ZEmpty => -2.0,
+  }
+}
+
+fn main() ! Console {
+  let v = V { x: 1.0, y: 2.0, z: 3.0 }
+  let none_v: Option[V] = None
+  println(show(Some(v)))
+  println("{read_opt(Some(v))} {read_opt(none_v)}")
+  println("{read_a(Mk(v))} {read_a(Empty)}")
+  println("{read_z(ZMk(v, 5))} {read_z(ZEmpty)}")
+}
+"#,
+            "Some(V { x: 1.0, y: 2.0, z: 3.0 })\n\
+             6.0 -1.0\n\
+             31.0 0.0\n\
+             7.0 -2.0\n",
+        ),
+        (
+            "struct_in_struct_orders.ker",
+            r#"struct AWrap { v: V, tag: Int }
+struct ATup { p: (V, Int) }
+struct ARec { r: { v: V, k: Int } }
+struct AHeap { v: V, label: String }
+struct ABig { v0: V, v1: V, v2: V, v3: V, v4: V, v5: V }
+struct V { x: Float, y: Float, z: Float }
+struct ZWrap { v: V, tag: Int }
+
+fn main() ! Console {
+  let v = V { x: 1.5, y: 2.5, z: 3.5 }
+  let a = AWrap { v: v, tag: 10 }
+  let z = ZWrap { v: v, tag: 20 }
+  let at = ATup { p: (v, 30) }
+  let ar = ARec { r: { v: v, k: 40 } }
+  let ah = AHeap { v: v, label: "heap" }
+  let ab = ABig { v0: v, v1: v, v2: v, v3: v, v4: v, v5: V { x: 9.5, y: 8.5, z: 7.5 } }
+  println("{a.v.x} {a.v.z} {a.tag}")
+  println("{z.v.y} {z.tag}")
+  println("{at.p.0.z} {at.p.1}")
+  println("{ar.r.v.y} {ar.r.k}")
+  println("{ah.v.x} {ah.v.z} {ah.label}")
+  println("{ab.v0.x} {ab.v5.z}")
+}
+"#,
+            "1.5 3.5 10\n\
+             2.5 20\n\
+             3.5 30\n\
+             2.5 40\n\
+             1.5 3.5 heap\n\
+             1.5 7.5\n",
+        ),
+        (
+            "two_levels_nesting.ker",
+            r#"struct L0 { mid: L1, k: Int }
+struct L1 { inner: L2, ok: Bool }
+struct L2 { x: Float, y: Float, z: Float }
+
+struct N0 { x: Float, y: Float, z: Float }
+struct N1 { inner: N0, ok: Bool }
+struct N2 { mid: N1, k: Int }
+
+fn main() ! Console {
+  let a = L0 { mid: L1 { inner: L2 { x: 1.0, y: 2.0, z: 3.0 }, ok: true }, k: 99 }
+  let b = N2 { mid: N1 { inner: N0 { x: 4.0, y: 5.0, z: 6.0 }, ok: false }, k: 77 }
+  println("{a.mid.inner.x} {a.mid.inner.y} {a.mid.inner.z} {a.mid.ok} {a.k}")
+  println("{b.mid.inner.x} {b.mid.inner.y} {b.mid.inner.z} {b.mid.ok} {b.k}")
+}
+"#,
+            "1.0 2.0 3.0 true 99\n\
+             4.0 5.0 6.0 false 77\n",
+        ),
+        (
+            "array_of_pods.ker",
+            r#"struct L0 { mid: L1, k: Int }
+struct L1 { inner: V, ok: Bool }
+struct V { x: Float, y: Float, z: Float }
+
+fn main() ! Console {
+  var vs = [V { x: 1.0, y: 2.0, z: 3.0 }, V { x: 4.0, y: 5.0, z: 6.0 }]
+  for i in range(0, len(vs)) {
+    vs[i].x += 10.0
+    vs[i].z -= 1.0
+  }
+  let more = vs ++ [V { x: 7.0, y: 8.0, z: 9.0 }]
+  println(show(more))
+  var ls = [L0 { mid: L1 { inner: vs[0], ok: true }, k: 1 }, L0 { mid: L1 { inner: vs[1], ok: false }, k: 2 }]
+  ls[1].mid.inner.y += 100.0
+  println("{ls[0].mid.inner.x} {ls[1].mid.inner.y} {ls[1].k}")
+}
+"#,
+            "[V { x: 11.0, y: 2.0, z: 2.0 }, V { x: 14.0, y: 5.0, z: 5.0 }, V { x: 7.0, y: 8.0, z: 9.0 }]\n\
+             11.0 105.0 2\n",
+        ),
+        (
+            "recursive_heap_with_pod.ker",
+            r#"struct V { x: Float, y: Float, z: Float }
+type AList = ANil | ACons(V, AList)
+type ATree = ALeaf | ANode(ATree, (V, Int), ATree)
+
+fn sum_list(xs: AList) -> Float {
+  match xs {
+    ANil => 0.0,
+    ACons(v, rest) => v.x + v.y + v.z + sum_list(rest),
+  }
+}
+
+fn sum_tree(tr: ATree) -> Float {
+  match tr {
+    ALeaf => 0.0,
+    ANode(l, (v, w), r) => sum_tree(l) + v.z * to_float(w) + sum_tree(r),
+  }
+}
+
+fn main() ! Console {
+  let v1 = V { x: 1.0, y: 2.0, z: 3.0 }
+  let v2 = V { x: 4.0, y: 5.0, z: 6.0 }
+  let xs = ACons(v1, ACons(v2, ANil))
+  let tr = ANode(ANode(ALeaf, (v1, 2), ALeaf), (v2, 3), ALeaf)
+  println("{sum_list(xs)} {sum_tree(tr)}")
+}
+"#,
+            "21.0 24.0\n",
+        ),
+    ];
+    for (name, src, want) in cases {
+        let f = t.file(name, src);
+        assert_eq!(parity(&f).0, want, "{name}");
+    }
+}
+
+/// A Pod struct smaller than 16 bytes embedded in a tuple or another struct
+/// must carry its real size and alignment rather than the 16-byte placeholder.
+#[test]
+fn pod_under_16_bytes_in_tuple_exact_layout_and_parity() {
+    let t = Temp::new("pod_small");
+    let src = r#"struct ATiny { t: Tiny1, b: Bool }
+struct Tiny1 { a: U8 }
+struct Tiny4 { a: I32 }
+struct Tiny8 { x: Int }
+struct Zst { u: Unit }
+
+fn mk_t0(b: U8) -> (Zst, U8) {
+  (Zst { u: () }, b)
+}
+
+fn mk_t1(a: U8, b: U8) -> (Tiny1, U8) {
+  (Tiny1 { a: a }, b)
+}
+
+fn mk_t4(a: I32, b: I32) -> (Tiny4, I32) {
+  (Tiny4 { a: a }, b)
+}
+
+fn mk_t8(a: Int, b: Int) -> (Tiny8, Int) {
+  (Tiny8 { x: a }, b)
+}
+
+fn main() ! Console {
+  let p0 = mk_t0(4)
+  let p1 = mk_t1(7, 9)
+  let p4 = mk_t4(100, 200)
+  let p8 = mk_t8(1000, 2000)
+  let aw = ATiny { t: Tiny1 { a: 5 }, b: true }
+  let ph = (Tiny1 { a: 3 }, "tag")
+  println("{p0.1} {p1.0.a} {p1.1} {p4.0.a} {p4.1} {p8.0.x} {p8.1} {aw.t.a} {aw.b} {ph.0.a} {ph.1}")
+}
+"#;
+    let f = t.file("small_pod_tuple.ker", src);
+    assert_eq!(parity(&f).0, "4 7 9 100 200 1000 2000 5 true 3 tag\n");
+
+    let mir = ker::lower_mir::lower_core_to_mir(&checked(src), &NativeOptions::default()).unwrap();
+    let lir = ker::lower_lir::lower_mir_to_lir(&mir).unwrap();
+    let has_pod_layout = |size: u32, align: u32, offsets: &[u32], second_rep: ker::lir::Rep| {
+        lir.layouts.iter().any(|d| {
+            d.kind == ker::lir::LayoutKind::Pod
+                && d.size == size
+                && d.align == align
+                && d.offsets == offsets
+                && matches!(d.fields.first().map(|v| v.rep), Some(ker::lir::Rep::Pod(_)))
+                && d.fields.get(1).map(|v| v.rep) == Some(second_rep)
+        })
+    };
+    assert!(
+        has_pod_layout(1, 1, &[0, 0], ker::lir::Rep::U8),
+        "(Zst, U8) must have size 1, align 1, offsets [0, 0]; layouts: {:?}",
+        lir.layouts
+    );
+    assert!(
+        has_pod_layout(2, 1, &[0, 1], ker::lir::Rep::Bool),
+        "ATiny must have size 2, align 1, offsets [0, 1]; layouts: {:?}",
+        lir.layouts
+    );
+    assert!(
+        has_pod_layout(2, 1, &[0, 1], ker::lir::Rep::U8),
+        "(Tiny1, U8) must have size 2, align 1, offsets [0, 1]; layouts: {:?}",
+        lir.layouts
+    );
+    assert!(
+        has_pod_layout(8, 4, &[0, 4], ker::lir::Rep::I32),
+        "(Tiny4, I32) must have size 8, align 4, offsets [0, 4]; layouts: {:?}",
+        lir.layouts
+    );
+    assert!(
+        has_pod_layout(16, 8, &[0, 8], ker::lir::Rep::I64),
+        "(Tiny8, Int) must have size 16, align 8, offsets [0, 8]; layouts: {:?}",
+        lir.layouts
+    );
+    assert!(
+        lir.layouts.iter().any(|d| {
+            d.kind == ker::lir::LayoutKind::Heap
+                && d.size == 32
+                && d.align == 8
+                && matches!(d.fields.get(1).map(|v| v.rep), Some(ker::lir::Rep::Pod(_)))
+        }),
+        "(Tiny1, String) heap tuple must have size 32, align 8; layouts: {:?}",
+        lir.layouts
+    );
 }

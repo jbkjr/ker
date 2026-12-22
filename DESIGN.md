@@ -31,6 +31,13 @@ source ─ lexer ─ parser ─ AST ─┬─ fmt (canonical text, comments kept
                                                            eval (M2A)        native → C11 (M2B)
 ```
 
+Type checking and the recursion check decide each other: a function that
+may run forever carries `Div`, and types decide which impl and which
+function each call runs. So the driver (`check_with_foreign`) runs them in
+rounds, each type check under the previous round's answer, until a round's
+answer is the one it ran under; a program whose answer comes back to an
+earlier one is refused.
+
 | Module | Role |
 |---|---|
 | `sha256` | FIPS 180-4 SHA-256 (source digests, content hashes) |
@@ -270,16 +277,55 @@ patterns must be irrefutable (`E_REFUTABLE_PATTERN`).
 
 A function without `Div` in its row must terminate:
 
-* **D1** a recursive function must be self-recursive with some fixed
-  parameter position receiving a strict structural subterm (a variable
-  bound under a constructor pattern of that parameter) at every recursive
-  call, or carry `decreases m`, an `Int` measure checked at run time to be
-  `>= 0` and strictly smaller at each recursive call. Mutual recursion is
-  always `Div`;
-* **D2** matching on a negatively recursive type (a type that occurs to the
-  left of an arrow in its own definition) is `Div`;
-* **D3** handling a self-referential effect (one whose operations mention
-  that effect in a function type) is `Div`.
+* **D1** recursion must shrink a value. Functions that call each other,
+  directly, through functions they are handed to, or through the trait
+  impls they reach, form a group; a function calling itself is a group of
+  one. However the group's calls follow one another, some parameter must
+  be passed a strict part of its own value each time round (the
+  size-change principle): a variable a pattern binds from it, a field or
+  element read from it, or a value read back out of a standard-library
+  call that only hands back what it is given. The parameter that shrinks
+  may differ from call to call, so `merge(xs, b)` beside `merge(a, ys)`,
+  and a pair of functions calling each other on parts, both end. A
+  function that calls itself directly may instead carry `decreases m`, an
+  `Int` measure that must be `>= 0` and smaller at each such call (proved
+  in a `total fn`, checked at run time in a plain `fn`); it covers no
+  other member of a group and no call through a value. A use the check
+  cannot follow (the function stored or returned as a value, handed to
+  code it does not read, or reached through a dispatch it cannot account
+  for) counts as one that does not shrink. The cases are in
+  `docs/reference/01-surface-and-effects.md`, section 4, under
+  "Structural recursion";
+* **D2** matching on a negatively recursive type (a value of it can meet a
+  value of the same type through a flip: to the left of an arrow, or
+  through an argument of a data type or effect that takes it in, at any
+  depth) is `Div`. An effect's argument goes the way it occurs in the
+  operations: out through a parameter, in through a result, both ways
+  when it occurs both ways. An argument `t` of `E[t]@s` that mentions the
+  instance `s` goes nowhere, since no handler can supply it. A type that
+  does not show what it holds (`Shared`) holds its parameter as a field
+  would. A path through an effect's own operations is not D2's: D3 asks at
+  every handler of that effect, refusing a path that brings a function
+  performing it in (an odd number of flips) and accepting one that only
+  hands such a function out (an even number);
+* **D3** handling a self-referential effect is `Div`: one whose operations
+  can hand a function performing that effect to the code that performs
+  it. An effect whose declaration alone does so is refused whatever the
+  handler's arguments are. Otherwise the question is asked at the
+  handler's arguments, where a type variable a generic function is
+  written over is apart from every other type (a value made at it is the
+  data-type rule's business where it is taken apart). An operation's own
+  type variable may be anything in the operation's result, which its
+  performer gets back at what it chose; in one of its parameters, a
+  function performing an effect at it, or at it as the instance, is taken
+  to reach no handler. That rests on two facts: every handler makes a
+  fresh instance, and the label check (`Lowerer::label_args`) refuses a
+  handler at a label whose argument names an operation's own type
+  variable, which the running program does not know. If such a handler
+  becomes installable (by passing operations' type variables at run
+  time), this must be derived again. The question gives up past
+  fixed limits on the size of the arguments it follows and the number of
+  declarations it visits, and giving up counts as self-referential.
 
 A violation is `E_DIVERGENCE` with a machine-applicable repair adding
 `! {Div}`. `Div` propagates through callers like any effect.

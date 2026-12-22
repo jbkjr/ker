@@ -18,6 +18,7 @@
 #endif
 
 #include "rt_tensor.h"
+#include "rt_round.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -319,24 +320,12 @@ static int64_t elem_read_i64(uint16_t dtype, const unsigned char *p) {
     }
 }
 
-static float rt_f64_to_f32_round_odd(double x) {
-    if (!isfinite(x)) return (float)x;
-    float t = (float)x;
-    if ((double)t == x) return t;
-    uint32_t bits;
-    memcpy(&bits, &t, sizeof bits);
-    if (fabs((double)t) > fabs(x)) bits -= 1u;
-    bits |= 1u;
-    memcpy(&t, &bits, sizeof t);
-    return t;
-}
-
 static void elem_write_f64(uint16_t dtype, unsigned char *p, double v) {
     switch (dtype) {
     case KT_DTYPE_F64: memcpy(p, &v, sizeof v); break;
     case KT_DTYPE_F32: { float f = (float)v; memcpy(p, &f, sizeof f); break; }
-    case KT_DTYPE_BF16: { uint16_t b = kt_f32_to_bf16(rt_f64_to_f32_round_odd(v)); memcpy(p, &b, sizeof b); break; }
-    case KT_DTYPE_F16: { uint16_t h = kt_f32_to_f16(rt_f64_to_f32_round_odd(v)); memcpy(p, &h, sizeof h); break; }
+    case KT_DTYPE_BF16: { uint16_t b = kt_f32_to_bf16(ker_f64_to_f32_round_odd(v)); memcpy(p, &b, sizeof b); break; }
+    case KT_DTYPE_F16: { uint16_t h = kt_f32_to_f16(ker_f64_to_f32_round_odd(v)); memcpy(p, &h, sizeof h); break; }
     case KT_DTYPE_I64: { int64_t i = (int64_t)v; memcpy(p, &i, sizeof i); break; }
     case KT_DTYPE_I32: { int32_t i = (int32_t)v; memcpy(p, &i, sizeof i); break; }
     case KT_DTYPE_BOOL: p[0] = (v != 0.0) ? 1u : 0u; break;
@@ -357,12 +346,14 @@ static void elem_write_f32(uint16_t dtype, unsigned char *p, float v) {
     }
 }
 
+/* An integer element of any dtype, rounded once to a float one. */
 static void elem_write_i64(KtCtx *c, uint16_t dtype, unsigned char *p, int64_t v) {
     switch (dtype) {
     case KT_DTYPE_I64: memcpy(p, &v, sizeof v); break;
     case KT_DTYPE_I32: { int32_t i = kt_i32_from_i64(c, v); memcpy(p, &i, sizeof i); break; }
     case KT_DTYPE_BOOL: p[0] = v ? 1u : 0u; break;
-    default: elem_write_f64(dtype, p, (double)v); break;
+    case KT_DTYPE_F64: elem_write_f64(dtype, p, (double)v); break;
+    default: elem_write_f64(dtype, p, ker_i64_to_f64_round_odd(v)); break;
     }
 }
 
@@ -385,7 +376,7 @@ static uint32_t broadcast_shapes2(KtCtx *c, uint32_t na, const int64_t *da,
         if (a_d == b_d) out_dims[i] = a_d;
         else if (a_d == 1) out_dims[i] = b_d;
         else if (b_d == 1) out_dims[i] = a_d;
-        else kt_trap(c, KT_ERR_INVALID, 0, "incompatible broadcast shapes");
+        else kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: incompatible broadcast shapes");
     }
     return out_n;
 }
@@ -889,20 +880,14 @@ KtTensor *kt_tensor_cast(KtCtx *c, const KtTensor *t, uint16_t dst_dtype) {
     do {
         const unsigned char *sp = base + coord_byte_offset(t->ndim, strides, coord, src_elem);
         unsigned char *dp = dst + flat * dst_elem;
-        if (src_dtype == KT_DTYPE_I64 && (dst_dtype == KT_DTYPE_I32 || dst_dtype == KT_DTYPE_BOOL)) {
+        if (src_dtype == KT_DTYPE_I64 || src_dtype == KT_DTYPE_I32 || src_dtype == KT_DTYPE_BOOL) {
             elem_write_i64(c, dst_dtype, dp, elem_read_i64(src_dtype, sp));
-        } else if (src_dtype == KT_DTYPE_I32 && (dst_dtype == KT_DTYPE_I64 || dst_dtype == KT_DTYPE_BOOL)) {
-            elem_write_i64(c, dst_dtype, dp, elem_read_i64(src_dtype, sp));
-        } else if (src_dtype == KT_DTYPE_BOOL) {
-            elem_write_i64(c, dst_dtype, dp, sp[0] ? 1 : 0);
         } else if (dst_dtype == KT_DTYPE_I64) {
             int64_t v = kt_f64_to_i64(c, elem_read_f64(src_dtype, sp));
             memcpy(dp, &v, sizeof v);
         } else if (dst_dtype == KT_DTYPE_I32) {
             int32_t v = kt_i32_from_f64(c, elem_read_f64(src_dtype, sp));
             memcpy(dp, &v, sizeof v);
-        } else if (dst_dtype == KT_DTYPE_F32 || dst_dtype == KT_DTYPE_BF16 || dst_dtype == KT_DTYPE_F16) {
-            elem_write_f32(dst_dtype, dp, elem_read_f32(src_dtype, sp));
         } else {
             elem_write_f64(dst_dtype, dp, elem_read_f64(src_dtype, sp));
         }
@@ -1768,12 +1753,12 @@ static void matmul_2d_raw(KtCtx *c, uint16_t dtype, size_t M, size_t K, size_t N
             for (size_t i = 0; i < mk; i++) da[i] = (double)kt_bf16_to_f32(ua[i]);
             for (size_t i = 0; i < kn; i++) db[i] = (double)kt_bf16_to_f32(ub[i]);
             gemm_dispatch_f64(0, 0, M, N, K, da, K, db, N, 0.0, dc, N);
-            for (size_t i = 0; i < mn; i++) uc[i] = kt_f32_to_bf16(rt_f64_to_f32_round_odd(dc[i]));
+            for (size_t i = 0; i < mn; i++) uc[i] = kt_f32_to_bf16(ker_f64_to_f32_round_odd(dc[i]));
         } else {
             for (size_t i = 0; i < mk; i++) da[i] = (double)kt_f16_to_f32(ua[i]);
             for (size_t i = 0; i < kn; i++) db[i] = (double)kt_f16_to_f32(ub[i]);
             gemm_dispatch_f64(0, 0, M, N, K, da, K, db, N, 0.0, dc, N);
-            for (size_t i = 0; i < mn; i++) uc[i] = kt_f32_to_f16(rt_f64_to_f32_round_odd(dc[i]));
+            for (size_t i = 0; i < mn; i++) uc[i] = kt_f32_to_f16(ker_f64_to_f32_round_odd(dc[i]));
         }
         kt_drop(c, &sc->h);
         kt_drop(c, &sb->h);

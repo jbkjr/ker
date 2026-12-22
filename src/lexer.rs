@@ -386,40 +386,15 @@ pub fn lex_range(src: &str, lo: usize, hi: usize, source: SourceId) -> Lexed {
             continue;
         }
         // Raw strings: `r"..."` or `r#"..."#` (no escapes, no interpolation).
-        if c == b'r' {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j] == b'#' {
-                j += 1;
+        if let Some((content_start, end)) = scan_raw_string(bytes, i, false) {
+            let (content_end, next) = end.unwrap_or_else(|stop| (stop, stop));
+            i = next;
+            let span = Span::new(start, i);
+            if end.is_err() {
+                err(&mut out, span, "This raw string is missing its closing delimiter.".into());
             }
-            if j < bytes.len() && bytes[j] == b'"' {
-                let hashes = j - (i + 1);
-                let content_start = j + 1;
-                i = content_start;
-                let mut closed = false;
-                let mut content_end = bytes.len();
-                while i < bytes.len() {
-                    if bytes[i] == b'"' {
-                        let mut k = 0;
-                        while k < hashes && i + 1 + k < bytes.len() && bytes[i + 1 + k] == b'#' {
-                            k += 1;
-                        }
-                        if k == hashes {
-                            content_end = i;
-                            i = i + 1 + hashes;
-                            closed = true;
-                            break;
-                        }
-                    }
-                    let ch = src[i..].chars().next().unwrap_or('\u{fffd}');
-                    i += ch.len_utf8();
-                }
-                let span = Span::new(start, i);
-                if !closed {
-                    err(&mut out, span, "This raw string is missing its closing delimiter.".into());
-                }
-                out.tokens.push(Token { tok: Tok::Str(src[content_start..content_end].to_string()), span });
-                continue;
-            }
+            out.tokens.push(Token { tok: Tok::Str(src[content_start..content_end].to_string()), span });
+            continue;
         }
         // Identifiers and keywords.
         if c.is_ascii_alphabetic() || c == b'_' {
@@ -709,18 +684,68 @@ pub fn lex_range(src: &str, lo: usize, hi: usize, source: SourceId) -> Lexed {
 /// before the lexer gives up (it scans them recursively).
 pub const MAX_INTERP_NESTING: usize = 64;
 
+/// If `bytes[i..]` starts a raw string literal (`r"..."` or `r#"..."#`) at an
+/// identifier boundary (relative to `min_start`), return `Some(Ok(end))` just
+/// after its closing delimiter, or `Some(Err(stop))` on a newline or EOF.
+pub(crate) fn try_skip_raw_string(bytes: &[u8], i: usize, min_start: usize) -> Option<Result<usize, usize>> {
+    if i > min_start && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+        return None;
+    }
+    let (_, end) = scan_raw_string(bytes, i, true)?;
+    Some(end.map(|(_, next)| next))
+}
+
+/// The raw string `r"..."` or `r#"..."#` starting at `bytes[i]`, if one
+/// does: where its content starts, and either where the content ends and the
+/// index after the closing delimiter, or `Err` with where scanning stopped
+/// (the end of input, or with `one_line` the first newline).
+fn scan_raw_string(bytes: &[u8], i: usize, one_line: bool) -> Option<(usize, Result<(usize, usize), usize>)> {
+    if bytes.get(i) != Some(&b'r') {
+        return None;
+    }
+    let mut j = i + 1;
+    while bytes.get(j) == Some(&b'#') {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    let hashes = j - (i + 1);
+    let content_start = j + 1;
+    let mut k = content_start;
+    while k < bytes.len() {
+        match bytes[k] {
+            b'\n' if one_line => return Some((content_start, Err(k))),
+            b'"' => {
+                let m = bytes[k + 1..].iter().take(hashes).take_while(|&&b| b == b'#').count();
+                if m == hashes {
+                    return Some((content_start, Ok((k, k + 1 + m))));
+                }
+                k += 1 + m;
+            }
+            _ => k += 1,
+        }
+    }
+    Some((content_start, Err(bytes.len())))
+}
+
 /// From just after an interpolation's `{`, find its matching `}`, skipping
-/// nested braces and nested (possibly interpolated) strings. `Err(pos)` is
-/// where scanning stopped: a newline, the end of input, or (anywhere else)
+/// nested braces and nested (possibly raw or interpolated) strings. `Err(pos)`
+/// is where scanning stopped: a newline, the end of input, or (anywhere else)
 /// nesting deeper than [`MAX_INTERP_NESTING`].
 fn skip_braced(bytes: &[u8], mut i: usize, nesting: usize) -> Result<usize, usize> {
     if nesting >= MAX_INTERP_NESTING {
         return Err(i);
     }
+    let start = i;
     let mut depth = 1usize;
     while i < bytes.len() {
         match bytes[i] {
             b'\n' => return Err(i),
+            b'r' => match try_skip_raw_string(bytes, i, start) {
+                Some(res) => i = res?,
+                None => i += 1,
+            },
             b'"' => i = skip_string(bytes, i, nesting + 1)?,
             b'{' => {
                 depth += 1;
@@ -740,13 +765,18 @@ fn skip_braced(bytes: &[u8], mut i: usize, nesting: usize) -> Result<usize, usiz
 }
 
 /// From a string's opening `"`, return the index just after its closing `"`.
-fn skip_string(bytes: &[u8], mut i: usize, nesting: usize) -> Result<usize, usize> {
+pub(crate) fn skip_string(bytes: &[u8], mut i: usize, nesting: usize) -> Result<usize, usize> {
     i += 1;
     while i < bytes.len() {
         match bytes[i] {
             b'"' => return Ok(i + 1),
             b'\n' => return Err(i),
-            b'\\' => i += 2,
+            b'\\' => {
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    return Err(i + 1);
+                }
+                i = (i + 2).min(bytes.len());
+            }
             b'{' if bytes.get(i + 1) == Some(&b'{') => i += 2,
             b'{' => i = skip_braced(bytes, i + 1, nesting)? + 1,
             _ => i += 1,

@@ -195,6 +195,28 @@ fn float_show_matches_rust_debug_on_both_back_ends() {
     assert!(out.starts_with("5.684341886080802e-14\n"), "{}", out);
 }
 
+/// `1 - 2^-54` rounds to `1`; a fused multiply-add keeps the difference.
+#[test]
+fn array_dot_rounds_every_step() {
+    let dir = TempDir::new("dot");
+    let src = "@exact\nfn d() -> Float {\n  let e = 1.0 / 134217728.0\n  array::dot([1.0, 1.0 + e], [-1.0, 1.0 - e])\n}\nfn main() ! Console {\n  println(show(d()))\n}\n";
+    let (out, end) = parity_src(&dir, "dot", src, false);
+    assert_eq!((out.as_str(), end), ("0.0\n", Ending::Exit0));
+}
+
+/// `float::checked_to_int` is total: `None` for NaN, the infinities and
+/// values outside `Int`, the truncation otherwise, so a `total fn` can use it.
+#[test]
+fn float_checked_to_int_is_total_and_agrees() {
+    let dir = TempDir::new("checked-to-int");
+    let src = "total fn isqrt(n: Int) -> Int\n  requires n >= 0\n{\n  match float::checked_to_int(sqrt(to_float(n))) {\n    Some(r) => r,\n    None => 0,\n  }\n}\nfn main() ! Console {\n  let inf = 1.0 / 0.0\n  for x in [0.0 / 0.0, inf, 0.0 - inf, 9223372036854775808.0, 9223372036854774784.0, -9223372036854775808.0, -9223372036854777856.0, -2.7, 2.7, -0.0] {\n    println(show(float::checked_to_int(x)))\n  }\n  println(show(isqrt(17)))\n}\n";
+    let (out, end) = parity_src(&dir, "checked_to_int", src, false);
+    assert_eq!(
+        (out.as_str(), end),
+        ("None\nNone\nNone\nNone\nSome(9223372036854774784)\nSome(-9223372036854775808)\nNone\nSome(-2)\nSome(2)\nSome(0)\n4\n", Ending::Exit0)
+    );
+}
+
 #[test]
 fn integer_edge_cases_agree() {
     let dir = TempDir::new("ints");
@@ -202,6 +224,106 @@ fn integer_edge_cases_agree() {
     let (out, ending) = parity_src(&dir, "ints", src, false);
     assert_eq!(ending, Ending::Exit0);
     assert_eq!(out, "0\ntrue\n-3\n-1\n1\n-9223372036854775808\n-9223372036854775808\n-9223372036854775808\n15\n");
+}
+
+#[test]
+fn f32_from_int_does_not_double_round() {
+    let dir = TempDir::new("f32-from-int");
+    let src = r#"fn to_f32(n: Int) -> F32 { from_int(n) }
+
+fn main() ! Console {
+  let lo = -9223372036854775807 - 1
+  let hi = 9223372036854775807
+  let lit: F32 = 9007199791611905
+  println(show(to_f32(9007199791611905)))
+  println(show(lit))
+  println(show(to_f32(-9007199791611905)))
+  println(show(to_f32(9007199791611904)))
+  println(show(to_f32(9007200865353728)))
+  println(show(to_f32(hi)))
+  println(show(to_f32(lo)))
+}
+"#;
+    let (out, ending) = parity_src(&dir, "f32_from_int", src, true);
+    assert_eq!(ending, Ending::Exit0);
+    let expected = [
+        9007199791611905_i64 as f32,
+        9007199791611905_i64 as f32,
+        (-9007199791611905_i64) as f32,
+        9007199791611904_i64 as f32,
+        9007200865353728_i64 as f32,
+        i64::MAX as f32,
+        i64::MIN as f32,
+    ]
+    .iter()
+    .map(|v| format!("{:?}\n", v))
+    .collect::<String>();
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn range_edge_of_int_operations_do_not_overflow() {
+    let dir = TempDir::new("range-edges");
+    let src = r#"use std::list
+
+total fn check_edges() -> String {
+  let lo = -9223372036854775807 - 1
+  let hi = 9223372036854775807
+  let l1 = list::to_array(range::to_list(range(0, lo)))
+  let l2 = list::to_array(range::to_list(range(hi, -1)))
+  let l3 = list::to_array(range::to_list(range(lo, lo)))
+  let l4 = list::to_array(range::to_list(range(lo, lo + 1)))
+  let l5 = list::to_array(range::to_list(range(lo, lo + 2)))
+  let l6 = list::to_array(range::to_list(range(hi - 2, hi)))
+  let l7 = list::to_array(range::to_list(range(-2, 2)))
+  let l8 = list::to_array(range::to_list(range(-1, 0)))
+
+  let f1 = range::fold(range(1, lo), 42, fn(a, x) { a + x })
+  let f2 = range::fold(range(hi, lo), 7, fn(a, x) { a + x })
+  let f3 = range::fold(range(-2, 2), [], fn(a, x) { push(a, x) })
+  let f4 = range::fold(range(-1, 0), [], fn(a, x) { push(a, x) })
+
+  let m1 = range::map(range(1, lo), fn(x) { x })
+  let m2 = range::map(range(lo, lo + 2), fn(x) { x == lo })
+  let m3 = range::map(range(hi - 2, hi), fn(x) { hi - x })
+
+  let fl1 = range::filter(range(1, lo), fn(_) { true })
+  let fl2 = range::filter(range(-2, 2), fn(x) { x != 0 })
+
+  let a1 = range::any(range(1, lo), fn(_) { true })
+  let a2 = range::any(range(lo, 0), fn(x) { x == lo })
+  let a3 = range::any(range(lo, hi), fn(x) { x == lo })
+  let a4 = range::any(range(-2, 2), fn(x) { x == -1 })
+  let a5 = range::any(range(-2, 2), fn(x) { x == 1 })
+  let a6 = range::any(range(-2, 2), fn(x) { x == 5 })
+
+  let b1 = range::all(range(1, lo), fn(_) { false })
+  let b2 = range::all(range(lo, 0), fn(x) { x > lo })
+  let b3 = range::all(range(lo, hi), fn(x) { x > lo })
+  let b4 = range::all(range(-2, 2), fn(x) { x < 2 })
+  let b5 = range::all(range(-2, 2), fn(x) { x != -1 })
+  let b6 = range::all(range(-2, 2), fn(x) { x != 1 })
+
+  let s1 = "{show(l1)}|{show(l2)}|{show(l3)}|{show(l4)}|{show(l5)}|{show(l6)}|{show(l7)}|{show(l8)}"
+  let s2 = "{f1}|{f2}|{show(f3)}|{show(f4)}"
+  let s3 = "{show(m1)}|{show(m2)}|{show(m3)}|{show(fl1)}|{show(fl2)}"
+  let s4 = "{a1},{a2},{a3},{a4},{a5},{a6}|{b1},{b2},{b3},{b4},{b5},{b6}"
+  "{s1}\n{s2}\n{s3}\n{s4}"
+}
+
+fn main() ! Console {
+  println(check_edges())
+}
+"#;
+    let (out, ending) = parity_src(&dir, "range_edges", src, true);
+    assert_eq!(ending, Ending::Exit0);
+    assert_eq!(
+        out,
+        "[]|[]|[]|[-9223372036854775808]|[-9223372036854775808, -9223372036854775807]|[9223372036854775805, 9223372036854775806]|[-2, -1, 0, 1]|[-1]\n\
+         42|7|[-2, -1, 0, 1]|[-1]\n\
+         []|[true, false]|[2, 1]|[]|[-2, -1, 1]\n\
+         false,true,true,true,true,false|true,false,false,true,false,false\n"
+    );
 }
 
 const ASK_LOG: &str = "effect Ask {\n  ask() -> Int,\n}\n\neffect Log {\n  log(msg: String) -> Unit,\n}\n\n\
@@ -540,6 +662,32 @@ fn seeded_generated_programs_agree() {
 }
 
 #[test]
+fn unannotated_recursive_functions_specialize_at_their_callers_types() {
+    // A use inside a function's own recursive group is at the group's type,
+    // and lowering needs its type arguments like any other use's.
+    let dir = TempDir::new("recursive_groups");
+    let cases: [(&str, &str, &str); 12] = [
+        ("self", "fn f(n, x) { if n <= 0 { [x] } else { f(n - 1, x) } }\nfn main() ! Console { println(show(f(2, \"a\"))); println(show(f(1, 3))) }\n", "[\"a\"]\n[3]\n"),
+        ("member_order", "fn f(n, x, y) { if n <= 0 { show(x) ++ \"/\" ++ show(y) } else { g(n - 1, y, x) } }\nfn g(n, a, b) { if n <= 0 { show(a) ++ \":\" ++ show(b) } else { f(n - 1, b, a) } }\nfn main() ! Console { println(f(3, 1, \"s\")); println(f(2, 1, \"s\")); println(g(1, true, 2.5)) }\n", "\"s\":1\n1/\"s\"\n2.5/true\n"),
+        ("open_in_caller", "fn f(n) { if n <= 0 { 0 } else { g(n - 1, []) } }\nfn g(n, x) { if n <= 0 { len(x) } else { f(n - 1) } }\nfn main() ! Console { println(show(f(3))); println(show(g(0, [\"a\", \"b\"]))) }\n", "0\n2\n"),
+        ("open_in_caller_defaulted", "fn g(n, xs) { if len(xs) == 0 { f(n) } else { let y = xs[0] + xs[0]\n  len([y]) } }\nfn f(n) { if n <= 0 { 0 } else { g(n - 1, []) } }\nfn main() ! Console { println(show(f(3))); println(show(g(0, [2]))) }\n", "0\n1\n"),
+        ("open_in_caller_show", "fn f(n) { if n <= 0 { \"\" } else { g(n - 1, []) } }\nfn g(n, x) { if n <= 0 { show(x) } else { f(n - 1) } }\nfn main() ! Console { println(f(3)); println(g(0, [1, 2])) }\n", "[]\n[1, 2]\n"),
+        ("partly_annotated", "fn f(n: Int, x) -> Array[a] { if n <= 0 { [x, x] } else { f(n - 1, x) } }\nfn h(n, x: a) { if n <= 0 { show(x) } else { h(n - 1, x) } }\nfn main() ! Console { println(show(f(2, \"c\"))); println(h(3, [1])) }\n", "[\"c\", \"c\"]\n[1]\n"),
+        ("as_value", "fn apply(g, a, b) { g(a, b) }\nfn f(n, x) { if n <= 0 { [x] } else { let k = f; k(n - 1, x) } }\nfn h(n, x) { if n <= 0 { [x] } else { apply(h, n - 1, x) } }\nfn main() ! Console { println(show(f(2, \"a\"))); println(show(h(2, 7))) }\n", "[\"a\"]\n[7]\n"),
+        ("inferred_bounds", "trait T[a] { fn t(self: a) -> String }\ntype Box[a] = B(Array[a])\nimpl T[Box[Int]] { fn t(self) = \"int\" }\nimpl T[Box[String]] { fn t(self) = \"str\" }\nfn f(n, xs) { if n <= 0 { B(xs).t() } else { g(n - 1, xs) } }\nfn g(n, xs) { if n <= 0 { show(xs) ++ f(0, xs) } else { f(n - 1, xs) } }\nfn sum_all(c, acc) { match next(c) { Some((x, rest)) => sum_all(rest, acc + x), None => acc } }\nfn main() ! Console { println(f(3, [1])); println(g(2, [\"a\"])); println(show(sum_all(iter([4, 5]), 0))); println(show(sum_all(iter([0.5]), 0.25))) }\n", "[1]int\n[\"a\"]str\n9\n0.75\n"),
+        ("effect_rows", "fn rep(n, g) { if n <= 0 { () } else { g(); rep(n - 1, g) } }\nfn ping(n, g) { if n <= 0 { 0 } else { g(n); pong(n - 1, g) } }\nfn pong(n, g) { if n <= 0 { 1 } else { ping(n - 1, g) } }\nfn main() ! Console { rep(2, fn() { println(\"hi\") }); println(show(ping(3, fn(i) { println(show(i)) }))); println(show(pong(2, fn(i) { () }))) }\n", "hi\nhi\n3\n1\n1\n1\n"),
+        ("split_by_annotation", "fn f(n, x) { if n <= 0 { [x] } else { h(n - 1, x) } }\nfn h(n: Int, x: a) -> Array[a] { if n <= 0 { [x, x] } else { f(n - 1, x) } }\nfn main() ! Console { println(show(f(3, \"a\"))); println(show(h(2, 1))); println(show(f(2, true))) }\n", "[\"a\", \"a\"]\n[1, 1]\n[true]\n"),
+        ("omitted_default", "fn f(n: Int, x, sep: String = \"-\") { if n <= 0 { show(x) ++ sep } else { f(n - 1, x) } }\nfn main() ! Console { println(f(2, 1)); println(f(1, \"a\", \"+\")) }\n", "1-\n\"a\"-\n"),
+        ("two_types", "fn rev(xs, i, acc) { if i >= len(xs) { acc } else { rev(xs, i + 1, [xs[i]] ++ acc) } }\nfn count(xs, i, p) { if i >= len(xs) { 0 } else { (if p(xs[i]) { 1 } else { 0 }) + count(xs, i + 1, p) } }\nfn main() ! Console { println(show(rev([1, 2, 3], 0, []))); println(show(rev([\"a\", \"b\"], 0, []))); println(show(count([1, 5, 9], 0, fn(x) { x > 2 }))); println(show(count([\"x\", \"yy\"], 0, fn(s) { str::char_len(s) > 1 }))) }\n", "[3, 2, 1]\n[\"b\", \"a\"]\n2\n1\n"),
+    ];
+    for (name, src, want) in cases {
+        let (out, end) = parity_src(&dir, name, src, false);
+        assert_eq!(end, Ending::Exit0, "{name}");
+        assert_eq!(out, want, "{name}");
+    }
+}
+
+#[test]
 fn get_or_evaluates_defaults_and_preserves_owned_values() {
     let dir = TempDir::new("get_or");
     let src = r#"
@@ -562,4 +710,78 @@ fn main() ! Console {
     let (out, end) = parity_src(&dir, "owned", src, true);
     assert_eq!(end, Ending::Exit0);
     assert_eq!(out, "3\n4\n5\n6\n([1, 2], [1], [1], [5], [6])\n");
+}
+
+#[test]
+fn user_types_named_like_std_collections_show_as_user_types() {
+    let dir = TempDir::new("user_collection_names");
+    // 1. Entry-module `struct Set` shadowing prelude `Set`.
+    let (out1, end1) = parity_src(
+        &dir,
+        "shadow_set",
+        "struct Set { items: Array[Int], tag: String }\nfn main() ! Console { println(show(Set { items: [1, 2], tag: \"keep\" })) }\n",
+        true,
+    );
+    assert_eq!(end1, Ending::Exit0);
+    assert_eq!(out1, "Set { items: [1, 2], tag: \"keep\" }\n");
+
+    // 2. Entry-module `type Set = FooRepr(Array[Int])` must NOT be registered as std Set.
+    let (out2, end2) = parity_src(
+        &dir,
+        "shadow_repr",
+        "type Set = FooRepr(Array[Int])\nfn main() ! Console { println(show(FooRepr([3, 1, 2]))) }\n",
+        true,
+    );
+    assert_eq!(end2, Ending::Exit0);
+    assert_eq!(out2, "FooRepr([3, 1, 2])\n");
+
+    // 3. Submodule `m::Dict` alongside real std `Dict` / `Set`.
+    dir.write("m.ker", "pub struct Dict { items: Array[(Int, Int)], extra: Int }\n");
+    let main_p = dir.write(
+        "sub_dict.ker",
+        "use m\nfn main() ! Console {\n  println(show(m::Dict { items: [(1, 2)], extra: 10 }))\n  println(show([1: 2]))\n  println(show(set::from_array([2, 1])))\n}\n",
+    );
+    let ev = ker_run(&main_p, &["--eval"]);
+    let nat = ker_run(&main_p, &["--native", "--native-only"]);
+    assert_eq!(ev.ending, Ending::Exit0, "eval stderr: {}", ev.stderr);
+    assert_eq!(nat.ending, Ending::Exit0, "native stderr: {}", nat.stderr);
+    assert_eq!(ev.stdout, nat.stdout, "eval vs native mismatch");
+    assert_eq!(ev.stdout, "Dict { items: [(1, 2)], extra: 10 }\n[1: 2]\nSet([1, 2])\n");
+}
+
+#[test]
+fn user_cap_effects_named_readdir_or_writedir_compile_natively() {
+    let dir = TempDir::new("user_dir_cap_effects");
+    // 1. Entry-module `cap effect ReadDir` shadowing prelude `ReadDir`.
+    let (out1, end1) = parity_src(
+        &dir,
+        "shadow_readdir",
+        r#"cap effect ReadDir { ping() -> Int }
+fn main() ! Console {
+  let v = handle { h.ping() } as h { ping() => resume(42) }
+  println("{v}")
+}
+"#,
+        true,
+    );
+    assert_eq!(end1, Ending::Exit0);
+    assert_eq!(out1, "42\n");
+
+    // 2. Submodule `pub cap effect WriteDir` imported into main.
+    dir.write("m.ker", "pub cap effect WriteDir { ping() -> Int }\n");
+    let main_p = dir.write(
+        "sub_writedir.ker",
+        r#"use m::{WriteDir, ping}
+fn main() ! Console {
+  let v = handle { h.ping() } as h { ping() => resume(99) }
+  println("{v}")
+}
+"#,
+    );
+    let ev = ker_run(&main_p, &["--eval"]);
+    let nat = ker_run(&main_p, &["--native", "--native-only"]);
+    assert_eq!(ev.ending, Ending::Exit0, "eval stderr: {}", ev.stderr);
+    assert_eq!(nat.ending, Ending::Exit0, "native stderr: {}", nat.stderr);
+    assert_eq!(ev.stdout, nat.stdout, "eval vs native mismatch");
+    assert_eq!(ev.stdout, "99\n");
 }

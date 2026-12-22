@@ -66,15 +66,14 @@ pub fn perf_diagnostics(c: &Checked) -> Vec<PerfDiag> {
         reuse_lost(d.source, f, &mut out);
         copy_in_loop(r, d.source, c.sources.get(d.source), &f.body, &mut out);
     }
-    for (d, source, span, why) in crate::tco::non_tail_recursive_calls(r) {
-        let name = &r.def(d).name;
+    for (name, source, span, why) in crate::tco::non_tail_recursive_calls(r, &c.typed) {
         out.push(PerfDiag::new(
             "tco_broken",
             "W_PERF_TCO_BROKEN",
             source,
             span,
             format!("`{}` is recursive, but {}: every step uses a stack frame instead of running as a loop.", name, why),
-            "Make the recursive call the last thing the function does (pass an accumulator), or return it wrapped in one constructor (`Cons(x, f(rest))`).",
+            &format!("{}.", why.advice()),
         ));
     }
     backend_tco(c, &mut out);
@@ -531,7 +530,8 @@ fn non_tail_handlers(c: &Checked, out: &mut Vec<PerfDiag>) {
                         match r {
                             IrRhs::Handle(h) => {
                                 for cl in &h.clauses {
-                                    if !matches!(cl.resume, ResumeKind::Once | ResumeKind::Many) {
+                                    let shape = p.resume_kind(h, cl);
+                                    if !matches!(shape, ResumeKind::Once | ResumeKind::Many) {
                                         continue;
                                     }
                                     let cf = &p.functions[cl.handler.func.index()];
@@ -540,7 +540,7 @@ fn non_tail_handlers(c: &Checked, out: &mut Vec<PerfDiag>) {
                                     }
                                     let effect = &p.effects[h.effect.index()];
                                     let op = effect.ops.get(cl.op as usize).map(|o| o.name.as_str()).unwrap_or("?");
-                                    let (shape, what) = if cl.resume == ResumeKind::Many { ("Many", "multi-shot") } else { ("Once", "one-shot") };
+                                    let (shape, what) = if shape == ResumeKind::Many { ("Many", "multi-shot") } else { ("Once", "one-shot") };
                                     out.push(PerfDiag::new(
                                         "non_tail_handler",
                                         "W_PERF_NON_TAIL_HANDLER",
@@ -555,7 +555,7 @@ fn non_tail_handlers(c: &Checked, out: &mut Vec<PerfDiag>) {
                             _ => {}
                         }
                         match r {
-                            IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => r = body,
+                            IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => r = body,
                             _ => break,
                         }
                     }

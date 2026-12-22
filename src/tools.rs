@@ -7,10 +7,9 @@ use crate::ast::*;
 use crate::contracts::ContractStatus;
 use crate::driver::Checked;
 use crate::hash::{self, Digests};
-use crate::infer::type_vars_of;
 use crate::json::Json;
-use crate::resolve::{DefId, DefKind, Res, Resolved, ValueRef};
-use crate::types::{label_name, Kind, Scheme, Subst, Ty, TyCon, TyPrinter};
+use crate::resolve::{CallableId, Code, DefId, DefKind, EffectId, Res, Resolved, ValueRef};
+use crate::types::{label_name, Pred, Scheme, Subst, Ty, TyCon, TyPrinter};
 
 // ---------------------------------------------------------------------------
 // Signatures
@@ -69,12 +68,31 @@ pub fn signature_params(c: &Checked, d: DefId) -> (String, Vec<(usize, usize)>) 
         s.push_str(" ! ");
         s.push_str(&row_s);
     }
-    if !sc.bounds.is_empty() {
-        let bs: Vec<String> = sc.bounds.iter().map(|(t, b)| format!("{}[{}]", r.trait_(*t).name, pr.ty(b))).collect();
+    // Every bound a caller must meet: traits, then the built-in predicates
+    // (`Send[a]`, `Pure[e]`, ...). `Carries` has no surface form; `iface`
+    // words it (see `carried_divergence`).
+    let mut bs: Vec<String> = sc.bounds.iter().map(|(t, b)| format!("{}[{}]", r.trait_(*t).name, pr.ty(b))).collect();
+    bs.extend(sc.preds.iter().filter(|p| !matches!(p, Pred::Carries(..))).map(|p| format!("{}[{}]", p.name(), pr.ty(p.subject()))));
+    if !bs.is_empty() {
         s.push_str(" where ");
         s.push_str(&bs.join(", "));
     }
     (s, spans)
+}
+
+/// The parameters of `d` whose function may make `d` diverge: `d` hands
+/// them to `isolate::run` or `par_map`, which finish only if that function
+/// does, and `d`'s own row takes its `Diverge` from theirs (`Carries`).
+fn carried_divergence(c: &Checked, d: DefId) -> Vec<String> {
+    let (Some(sc), Some(f)) = (c.typed.schemes.get(&d), c.resolved.fn_decl(d)) else { return Vec::new() };
+    let Ty::Fn(params, ..) = &sc.ty else { return Vec::new() };
+    let carried: Vec<Ty> = sc.preds.iter().filter_map(|p| if let Pred::Carries(from, _) = p { Some(from.row_parts().1) } else { None }).collect();
+    let mentions = |t: &Ty| {
+        let mut hit = false;
+        t.walk(&mut |x| hit |= carried.contains(x));
+        hit
+    };
+    f.params.iter().zip(params).filter(|(_, t)| mentions(t)).map(|(p, _)| format!("`{}`", p.name)).collect()
 }
 
 fn location(c: &Checked, d: DefId) -> (String, usize, usize) {
@@ -84,14 +102,16 @@ fn location(c: &Checked, d: DefId) -> (String, usize, usize) {
     (f.name.clone(), lc.line, lc.col)
 }
 
-/// Definitions the user wrote: not the prelude, and not the functions the
-/// resolver derives from v0.4 sugar (`$default:f.x`, `State::record`).
+/// Definitions the user wrote: not the prelude, and not those the compiler
+/// or the REPL made (`$default:f.x`, `State::record`, a variable's snapshot).
 fn user_defs(c: &Checked) -> Vec<DefId> {
     c.resolved.defs.iter().filter(|d| !d.is_std && !is_derived(d)).map(|d| d.id).collect()
 }
 
+/// Did the compiler make this definition? A name no program can write says
+/// so. (An impl and its methods are named after their type, `a::T` say.)
 fn is_derived(d: &crate::resolve::DefInfo) -> bool {
-    matches!(d.kind, DefKind::Fn | DefKind::Type) && crate::resolve::is_synthetic_name(&d.name)
+    matches!(d.kind, DefKind::Fn | DefKind::Let | DefKind::Type) && crate::resolve::is_synthetic_name(&d.name)
 }
 
 fn is_fn(r: &Resolved, d: DefId) -> bool {
@@ -103,7 +123,6 @@ fn is_fn(r: &Resolved, d: DefId) -> bool {
 
 #[derive(Clone, Debug)]
 pub struct AuditEntry {
-    pub def: DefId,
     pub name: String,
     pub signature: String,
     /// Concrete effect labels the definition may perform.
@@ -392,7 +411,7 @@ impl NumericalAudit {
                 }
             })
             .collect();
-        let names = |k: AttrKind| crate::tensor_attrs::attributed(r, k).into_iter().map(|d| r.def(d).name.clone()).collect();
+        let names = |k: AttrKind| crate::tensor_attrs::attributed_names(r, k);
         NumericalAudit { backend: crate::pkg::manifest::NumericalBackend::Reference.as_str().to_string(), fast_contractions: fast, exact: names(AttrKind::Exact), kernels: names(AttrKind::Kernel) }
     }
 
@@ -542,51 +561,157 @@ pub(crate) fn latent_foreign(c: &Checked, d: DefId) -> bool {
     latent_effects(c, d, &used).0.iter().any(|l| l == "Foreign")
 }
 
-fn row_of(c: &Checked, d: DefId) -> Option<(Vec<String>, bool)> {
-    let row = c.typed.fn_rows.get(&d)?;
+fn row_labels_and_poly(row: &Ty) -> (Vec<String>, bool) {
     let (labels, tail) = row.row_parts();
     // The hidden `Foreign~unsync` (Wave 6A F2) is a typing marker; the audit
     // reports the certified wrapper behind it as `Foreign` TCB.
     let mut ls: Vec<String> = labels.into_iter().map(|(l, _)| l).filter(|l| l != crate::types::FOREIGN_UNSYNC).collect();
     ls.sort();
     ls.dedup();
-    Some((ls, !matches!(tail, Ty::RowEmpty)))
+    (ls, !matches!(tail, Ty::RowEmpty))
+}
+
+fn row_of(c: &Checked, d: DefId) -> Option<(Vec<String>, bool)> {
+    let row = c.typed.fn_rows.get(&d)?;
+    Some(row_labels_and_poly(row))
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AdtParamUse {
+    pub pos_val: bool,
+    pub neg_val: bool,
+    pub pos_eff_row: bool,
+    pub neg_eff_row: bool,
+}
+
+fn instantiate_op_ty(osc: &crate::types::Scheme, eff_params: usize, args: &[Ty]) -> Ty {
+    osc.ty.map_vars(&mut |x| match *x {
+        Ty::Gen(j) => {
+            let idx = j as usize;
+            if idx < eff_params && idx < args.len() {
+                Some(args[idx].clone())
+            } else if osc.kinds.get(idx).is_some_and(|k| k.is_row()) {
+                Some(Ty::RowEmpty)
+            } else {
+                Some(Ty::Error)
+            }
+        }
+        _ => None,
+    })
+}
+
+/// Most distinct effect instantiations one type walk expands. The
+/// arguments of a recursive effect can keep growing; past this many the walk
+/// assumes the worst.
+const MAX_EFFECT_EXPANSIONS: usize = 256;
+
+type EffectSeen = HashSet<(crate::resolve::EffectId, bool, Vec<Ty>)>;
+
+/// Push the operation signatures of the effect named by row label `label`,
+/// instantiated at `args`: parameters at polarity `pos`, results flipped.
+/// Returns false, pushing nothing more, once the walk would expand more
+/// than [`MAX_EFFECT_EXPANSIONS`] instantiations.
+fn expand_effect_ops(c: &Checked, label: &str, args: &[Ty], pos: bool, seen: &mut EffectSeen, push: &mut dyn FnMut(Ty, bool)) -> bool {
+    let base = label.split('@').next().unwrap_or(label);
+    for eff in c.resolved.effects.iter().filter(|e| e.label == base) {
+        let key = (eff.id, pos, args.to_vec());
+        if seen.contains(&key) {
+            continue;
+        }
+        if seen.len() >= MAX_EFFECT_EXPANSIONS {
+            return false;
+        }
+        seen.insert(key);
+        for op_id in &eff.ops {
+            if let Some(osc) = c.typed.op_schemes.get(op_id.index()) {
+                if let Ty::Fn(ps, ret, _) = c.typed.subst.zonk(&instantiate_op_ty(osc, eff.params.len(), args)) {
+                    for p in ps {
+                        push(p, pos);
+                    }
+                    push(*ret, !pos);
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Push each argument of an ADT whose parameter uses are `uses`, once per
+/// way its parameter is used: `(arg, polarity, in_effect_row)`.
+fn push_adt_args(uses: &[AdtParamUse], args: Vec<Ty>, pos: bool, push: &mut dyn FnMut(Ty, bool, bool)) {
+    for (i, arg) in args.into_iter().enumerate() {
+        let u = uses.get(i).copied().unwrap_or_default();
+        for (on, p, row) in [(u.pos_val, pos, false), (u.neg_val, !pos, false), (u.pos_eff_row, pos, true), (u.neg_eff_row, !pos, true)] {
+            if on {
+                push(arg.clone(), p, row);
+            }
+        }
+    }
 }
 
 /// For every ADT in `c`, compute which of its type parameters actually appear
-/// in a value/result position of some reachable constructor field (least fixed
-/// point, ignoring unused/phantom parameters and function-parameter positions).
-/// Because this operates on `TypeId`s without expanding instantiations, even
-/// polymorphic-recursive ADTs (`type Bomb[a] = More(Bomb[(a, a, a, a)]) | Stop`)
-/// finish in linear time with zero type-size blowup.
-pub(crate) fn adt_used_params(c: &Checked) -> Vec<Vec<bool>> {
-    let mut used: Vec<Vec<bool>> = c.resolved.types.iter().map(|ti| vec![false; ti.params.len()]).collect();
-    fn mark_positive(t: &Ty, used: &[Vec<bool>], out: &mut [bool]) -> bool {
+/// in positive or negative value/result positions or `Ty::Fn` effect-row
+/// positions of some reachable constructor field (least fixed point, ignoring
+/// unused/phantom parameters). Because this operates on `TypeId`s without
+/// expanding instantiations, even polymorphic-recursive ADTs
+/// (`type Bomb[a] = More(Bomb[(a, a, a, a)]) | Stop`) finish in linear time
+/// with zero type-size blowup.
+pub(crate) fn adt_used_params(c: &Checked) -> Vec<Vec<AdtParamUse>> {
+    let mut used: Vec<Vec<AdtParamUse>> = c.resolved.types.iter().map(|ti| vec![AdtParamUse::default(); ti.params.len()]).collect();
+    for ti in &c.resolved.types {
+        if ti.name == "Shared" && c.resolved.modules[ti.module].is_std() && !used[ti.id.index()].is_empty() {
+            used[ti.id.index()][0].pos_val = true;
+            used[ti.id.index()][0].neg_val = true;
+        }
+    }
+    fn mark_params(t: &Ty, c: &Checked, used: &[Vec<AdtParamUse>], out: &mut [AdtParamUse]) -> bool {
         let mut changed = false;
-        let mut work = vec![t];
-        while let Some(cur) = work.pop() {
+        let mut seen_effs = EffectSeen::new();
+        let mut work: Vec<(Ty, bool, bool)> = vec![(t.clone(), true, false)];
+        while let Some((cur, pos, in_eff_row)) = work.pop() {
             match cur {
                 Ty::Gen(i) => {
-                    if let Some(slot) = out.get_mut(*i as usize) {
-                        if !*slot {
-                            *slot = true;
+                    if let Some(slot) = out.get_mut(i as usize) {
+                        let flag = match (pos, in_eff_row) {
+                            (true, false) => &mut slot.pos_val,
+                            (false, false) => &mut slot.neg_val,
+                            (true, true) => &mut slot.pos_eff_row,
+                            (false, true) => &mut slot.neg_eff_row,
+                        };
+                        if !*flag {
+                            *flag = true;
                             changed = true;
                         }
                     }
                 }
-                Ty::Fn(_, ret, _) => work.push(ret),
-                Ty::Con(TyCon::Adt(tid), args) => {
-                    for (i, arg) in args.iter().enumerate() {
-                        if used[tid.index()].get(i).copied().unwrap_or(false) {
-                            work.push(arg);
-                        }
+                Ty::Fn(ps, ret, row) => {
+                    for p in ps {
+                        work.push((p, !pos, false));
+                    }
+                    work.push((*ret, pos, false));
+                    work.push((*row, pos, true));
+                }
+                Ty::Con(TyCon::Adt(tid), args) => push_adt_args(&used[tid.index()], args, pos, &mut |a, p, row| work.push((a, p, row))),
+                Ty::Con(_, args) | Ty::Tuple(args) => {
+                    for a in args {
+                        work.push((a, pos, false));
                     }
                 }
-                Ty::Con(_, args) | Ty::Tuple(args) => work.extend(args.iter()),
-                Ty::Record(row) => work.push(row),
-                Ty::RowExt(_, args, rest) => {
-                    work.extend(args.iter());
-                    work.push(rest);
+                Ty::Record(row) => work.push((*row, pos, false)),
+                Ty::RowExt(label, args, rest) => {
+                    for a in &args {
+                        work.push((a.clone(), pos, false));
+                    }
+                    work.push((*rest, pos, in_eff_row));
+                    if in_eff_row && !expand_effect_ops(c, &label, &args, pos, &mut seen_effs, &mut |t, p| work.push((t, p, false))) {
+                        // Past the limit: assume every use.
+                        let all = AdtParamUse { pos_val: true, neg_val: true, pos_eff_row: true, neg_eff_row: true };
+                        for slot in out.iter_mut() {
+                            changed |= *slot != all;
+                            *slot = all;
+                        }
+                        return changed;
+                    }
                 }
                 _ => {}
             }
@@ -600,7 +725,7 @@ pub(crate) fn adt_used_params(c: &Checked) -> Vec<Vec<bool>> {
             for ctor in &ti.ctors {
                 if let Some(Ty::Fn(fields, _, _)) = c.typed.ctor_schemes.get(ctor.index()).map(|sc| &sc.ty) {
                     for f in fields {
-                        if mark_positive(f, &used, &mut next) {
+                        if mark_params(f, c, &used, &mut next) {
                             changed = true;
                         }
                     }
@@ -615,12 +740,13 @@ pub(crate) fn adt_used_params(c: &Checked) -> Vec<Vec<bool>> {
     used
 }
 
-/// Effect labels and row-polymorphism of the functions inside definition `d`'s
-/// result type, and of what those functions return in turn (review D3).
-/// Parameters of a returned function are skipped: effects of a callback it
-/// calls show up in its own row.
-pub(crate) fn latent_effects(c: &Checked, d: DefId, used_params: &[Vec<bool>]) -> (Vec<String>, bool) {
-    let root = match c.resolved.def(d).kind {
+/// Effect labels and row-polymorphism of the functions a definition can hand
+/// out — through its return value, nested closures (tracking variance so
+/// even-negation CPS closures are collected while contravariant callbacks are
+/// skipped), effect-row type arguments, and declared effect operation
+/// signatures.
+pub(crate) fn latent_effects(c: &Checked, d: DefId, used_params: &[Vec<AdtParamUse>]) -> (Vec<String>, bool) {
+    match c.resolved.def(d).kind {
         DefKind::Let => match c
             .typed
             .schemes
@@ -628,51 +754,103 @@ pub(crate) fn latent_effects(c: &Checked, d: DefId, used_params: &[Vec<bool>]) -
             .map(|sc| c.typed.subst.zonk(&sc.ty))
             .or_else(|| c.typed.def_types.get(&d).map(|t| c.typed.subst.zonk(t)))
         {
-            Some(t) => t,
-            None => return (vec![], false),
+            Some(t) => latent_effects_of_ty(c, t, false, used_params),
+            None => (vec![], false),
         },
         _ => match c.typed.schemes.get(&d).map(|sc| c.typed.subst.zonk(&sc.ty)) {
-            Some(Ty::Fn(_, ret, _)) => *ret,
-            _ => return (vec![], false),
+            Some(t) => latent_effects_of_ty(c, t, true, used_params),
+            None => (vec![], false),
         },
-    };
+    }
+}
+
+pub(crate) fn latent_effects_of_ty(c: &Checked, root_ty: Ty, is_fn_sig: bool, used_params: &[Vec<AdtParamUse>]) -> (Vec<String>, bool) {
     let mut labels: BTreeSet<String> = BTreeSet::new();
     let mut latent_poly = false;
-    let mut seen_adts: HashSet<crate::resolve::TypeId> = HashSet::new();
-    let mut work = vec![root];
-    while let Some(t) = work.pop() {
-        match t {
-            Ty::Fn(_, r, row) => {
-                let (ls, tail) = row.row_parts();
-                labels.extend(ls.into_iter().map(|(l, _)| l).filter(|l| l != crate::types::FOREIGN_UNSYNC));
-                if !matches!(tail, Ty::RowEmpty) {
-                    latent_poly = true;
+    let mut seen_adts: HashSet<(crate::resolve::TypeId, bool)> = HashSet::new();
+    let mut seen_effs = EffectSeen::new();
+    // Each entry: `(ty, pos, in_eff_row, from_adt_ctor)`.
+    let mut work: Vec<(Ty, bool, bool, bool)> = Vec::new();
+    let collect_row = |row: &Ty,
+                       pos: bool,
+                       from_adt_ctor: bool,
+                       record_labels: bool,
+                       labels: &mut BTreeSet<String>,
+                       latent_poly: &mut bool,
+                       seen_effs: &mut EffectSeen,
+                       work: &mut Vec<(Ty, bool, bool, bool)>| {
+        let (ls, tail) = row.row_parts();
+        for (l, args) in ls {
+            if record_labels && pos && l != crate::types::FOREIGN_UNSYNC {
+                labels.insert(l.clone());
+            }
+            for a in &args {
+                work.push((a.clone(), pos, false, from_adt_ctor));
+            }
+            if !expand_effect_ops(c, &l, &args, pos, seen_effs, &mut |t, p| work.push((t, p, false, from_adt_ctor))) {
+                // Past the limit: the closures may perform anything.
+                *latent_poly = true;
+            }
+        }
+        if record_labels && pos && !matches!(tail, Ty::RowEmpty) && !(from_adt_ctor && matches!(tail, Ty::Gen(_))) {
+            *latent_poly = true;
+        }
+    };
+    if is_fn_sig {
+        match root_ty {
+            Ty::Fn(params, ret, row) => {
+                work.push((*ret, true, false, false));
+                for p in params {
+                    work.push((p, false, false, false));
                 }
-                work.push(*r);
+                collect_row(&row, true, false, false, &mut labels, &mut latent_poly, &mut seen_effs, &mut work);
+            }
+            _ => return (vec![], false),
+        }
+    } else {
+        work.push((root_ty, true, false, false));
+    }
+    while let Some((t, pos, in_eff_row, from_adt_ctor)) = work.pop() {
+        if in_eff_row {
+            collect_row(&t, pos, from_adt_ctor, true, &mut labels, &mut latent_poly, &mut seen_effs, &mut work);
+            continue;
+        }
+        match t {
+            Ty::Fn(ps, r, row) => {
+                collect_row(&row, pos, from_adt_ctor, true, &mut labels, &mut latent_poly, &mut seen_effs, &mut work);
+                work.push((*r, pos, false, from_adt_ctor));
+                for p in ps {
+                    work.push((p, !pos, false, from_adt_ctor));
+                }
             }
             Ty::Con(TyCon::Adt(tid), args) => {
                 // Only traverse type arguments that actually appear in a
                 // reachable constructor field (avoids phantom false positives),
-                // and expand each ADT's constructor fields at most once without
-                // instantiating (avoids polymorphic-recursive ADT blowup).
-                for (i, arg) in args.into_iter().enumerate() {
-                    if used_params[tid.index()].get(i).copied().unwrap_or(false) {
-                        work.push(arg);
-                    }
-                }
-                if seen_adts.insert(tid) {
+                // and expand each ADT's constructor fields at most once per
+                // polarity without instantiating (avoids polymorphic-recursive
+                // ADT blowup).
+                push_adt_args(&used_params[tid.index()], args, pos, &mut |a, p, row| work.push((a, p, row, from_adt_ctor)));
+                if seen_adts.insert((tid, pos)) {
                     for ctor in &c.resolved.ty(tid).ctors {
                         if let Some(Ty::Fn(fields, _, _)) = c.typed.ctor_schemes.get(ctor.index()).map(|sc| &sc.ty) {
-                            work.extend(fields.iter().cloned());
+                            for f in fields {
+                                work.push((f.clone(), pos, false, true));
+                            }
                         }
                     }
                 }
             }
-            Ty::Con(_, args) | Ty::Tuple(args) => work.extend(args),
-            Ty::Record(row) => work.push(*row),
+            Ty::Con(_, args) | Ty::Tuple(args) => {
+                for a in args {
+                    work.push((a, pos, false, from_adt_ctor));
+                }
+            }
+            Ty::Record(row) => work.push((*row, pos, false, from_adt_ctor)),
             Ty::RowExt(_, args, rest) => {
-                work.extend(args);
-                work.push(*rest);
+                for a in args {
+                    work.push((a, pos, false, from_adt_ctor));
+                }
+                work.push((*rest, pos, false, from_adt_ctor));
             }
             _ => {}
         }
@@ -680,12 +858,69 @@ pub(crate) fn latent_effects(c: &Checked, d: DefId, used_params: &[Vec<bool>]) -
     (labels.into_iter().collect(), latent_poly)
 }
 
-/// Effects a definition performs directly (operations it names, including
-/// scoped `cap effect` operations recorded in `typed.insts`).
-fn direct_ops(c: &Checked, d: DefId) -> Vec<(String, String)> {
+/// The code definition `d` runs as a whole (its local `fn`s' included): a
+/// function's contracts and body, or a top-level `let`'s initializer.
+fn def_code(r: &Resolved, d: DefId) -> Vec<Code<'_>> {
+    if is_fn(r, d) || r.def(d).kind == DefKind::Let {
+        r.callable_code(CallableId::Def(d))
+    } else {
+        Vec::new()
+    }
+}
+
+fn visit_code(code: &[Code], f: &mut dyn FnMut(&Expr)) {
+    for piece in code {
+        piece.visit(f);
+    }
+}
+
+/// Call `f` on every block in `code`, nested ones and local `fn` bodies included.
+fn for_each_block(code: &[Code], f: &mut dyn FnMut(&Block)) {
+    fn block(b: &Block, f: &mut dyn FnMut(&Block)) {
+        f(b);
+        for s in &b.stmts {
+            match s {
+                Stmt::Fn(fd) => {
+                    for c in &fd.contracts {
+                        expr(&c.expr, f);
+                    }
+                    block(&fd.body, f);
+                }
+                Stmt::Assign { target, value, .. } => {
+                    for seg in &target.segs {
+                        if let PlaceSeg::Index(i) = seg {
+                            expr(i, f);
+                        }
+                    }
+                    expr(value, f);
+                }
+                Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Expr(value) | Stmt::With { expr: value, .. } => expr(value, f),
+            }
+        }
+        if let Some(t) = &b.tail {
+            expr(t, f);
+        }
+    }
+    fn expr(e: &Expr, f: &mut dyn FnMut(&Block)) {
+        crate::totality::for_each_child(e, &mut |c| match c {
+            crate::totality::Child::Expr(x) => expr(x, f),
+            crate::totality::Child::Block(b) => block(b, f),
+        });
+    }
+    for piece in code {
+        match piece {
+            Code::Block(b) => block(b, f),
+            Code::Expr(e) => expr(e, f),
+        }
+    }
+}
+
+/// Effect operations `code` performs directly (operations it names,
+/// including scoped `cap effect` operations recorded in `typed.insts`).
+fn direct_ops(c: &Checked, code: &[Code]) -> Vec<(String, String)> {
     let r = &c.resolved;
     let mut out = Vec::new();
-    let mut visit = |e: &Expr| {
+    visit_code(code, &mut |e| {
         let op_id = match r.res.get(&e.id) {
             Some(Res::Value(ValueRef::Op(o))) => Some(*o),
             _ => match c.typed.insts.get(&e.id).map(|i| &i.target) {
@@ -698,18 +933,7 @@ fn direct_ops(c: &Checked, d: DefId) -> Vec<(String, String)> {
             let eff = r.effect(op.effect);
             out.push((eff.label.clone(), format!("{}.{}", eff.name, op.name)));
         }
-    };
-    let item = r.item(d);
-    match &item.kind {
-        ItemKind::Fn(f) => crate::totality::visit_block(&f.body, &mut visit),
-        ItemKind::Let(l) => crate::totality::visit_expr(&l.value, &mut visit),
-        ItemKind::Impl(imp) => {
-            if let Some(f) = r.def(d).method.and_then(|m| imp.methods.get(m)) {
-                crate::totality::visit_block(&f.body, &mut visit)
-            }
-        }
-        _ => {}
-    }
+    });
     out
 }
 
@@ -717,159 +941,85 @@ fn label_matches(a: &str, b: &str) -> bool {
     a == b || label_name(a) == label_name(b)
 }
 
-/// All leaf operations reachable from `start` whose effect label escapes in
-/// `effects` or `latent` (direct calls and returned closures), sorted & deduped.
-fn leaf_sinks(c: &Checked, start: DefId, effects: &[String], latent: &[String], used_params: &[Vec<bool>]) -> Vec<String> {
-    if effects.is_empty() && latent.is_empty() {
-        return Vec::new();
-    }
-    let r = &c.resolved;
-    let want: Vec<&str> = effects.iter().chain(latent.iter()).map(|s| s.as_str()).collect();
-    let wants = |l: &str| want.iter().any(|w| label_matches(l, w));
-    let mut sinks: BTreeSet<String> = BTreeSet::new();
-    let mut seen: HashSet<DefId> = HashSet::from([start]);
-    let mut q = VecDeque::from([start]);
-    while let Some(d) = q.pop_front() {
-        for (l, op) in direct_ops(c, d) {
-            if wants(&l) {
-                sinks.insert(op);
-            }
-        }
-        for dep in r.graph_with_dispatch().deps(d) {
-            if (!is_fn(r, *dep) && r.def(*dep).kind != DefKind::Let) || seen.contains(dep) {
-                continue;
-            }
-            let performs = row_of(c, *dep).map(|(ls, _)| ls.iter().any(|l| wants(l))).unwrap_or(false);
-            let lat = latent_effects(c, *dep, used_params).0.iter().any(|l| wants(l));
-            if performs || lat {
-                seen.insert(*dep);
-                q.push_back(*dep);
-            }
-        }
-    }
-    sinks.into_iter().collect()
-}
-
-/// Built-in host effects that definition `d` installs a `handle` over.
-fn intercepts_host(c: &Checked, d: DefId) -> Vec<String> {
+/// Built-in host effects that `code` installs a `handle` over.
+fn intercepts_host(c: &Checked, code: &[Code]) -> Vec<String> {
     let r = &c.resolved;
     let mut hosts: BTreeSet<String> = BTreeSet::new();
-    let mut visit = |e: &Expr| {
+    visit_code(code, &mut |e| {
         if matches!(e.kind, ExprKind::Handle(..)) {
-            if let Some(hi) = c.typed.handlers.get(&e.id) {
-                if let Some(eff) = hi.effect {
-                    let info = r.effect(eff);
-                    if info.host {
-                        hosts.insert(info.name.clone());
-                    }
+            if let Some(eff) = c.typed.handlers.get(&e.id).and_then(|hi| hi.effect) {
+                let info = r.effect(eff);
+                if info.host {
+                    hosts.insert(info.name.clone());
                 }
             }
         }
-    };
-    let item = r.item(d);
-    match &item.kind {
-        ItemKind::Fn(f) => crate::totality::visit_block(&f.body, &mut visit),
-        ItemKind::Let(l) => crate::totality::visit_expr(&l.value, &mut visit),
-        ItemKind::Impl(imp) => {
-            if let Some(f) = r.def(d).method.and_then(|m| imp.methods.get(m)) {
-                crate::totality::visit_block(&f.body, &mut visit);
-            }
-        }
-        _ => {}
-    }
+    });
     hosts.into_iter().collect()
 }
 
-fn propagate_reverse(r: &Resolved, set: &mut HashSet<DefId>) {
-    let g = r.graph_with_dispatch();
-    loop {
-        let mut changed = false;
-        for d in &r.defs {
-            if set.contains(&d.id) {
-                continue;
-            }
-            if g.deps(d.id).iter().any(|dep| set.contains(dep)) {
-                set.insert(d.id);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
+/// `code` declares a local function that relies on a run-time `decreases`.
+fn has_runtime_decreases(code: &[Code]) -> bool {
+    let mut hit = false;
+    for_each_block(code, &mut |b| {
+        hit |= b.stmts.iter().any(|s| matches!(s, Stmt::Fn(lf) if !lf.is_total && lf.contracts.iter().any(|c| c.kind == ContractKind::Decreases)));
+    });
+    hit
+}
+
+/// Whether callable `c` is written `total` (it proves its `decreases`
+/// statically).
+fn callable_is_total(r: &Resolved, c: CallableId) -> bool {
+    match c {
+        CallableId::Def(d) => r.fn_decl(d).is_some_and(|f| f.is_total),
+        CallableId::Default(..) | CallableId::Inherited(..) => r.callable_trait_method(c).and_then(|(tr, i)| r.trait_(tr).methods.get(i as usize)).is_some_and(|m| m.is_total),
+        CallableId::Local(b) => r.local_fn(b).is_some_and(|f| f.is_total),
     }
 }
 
-/// Definitions that rely (directly or transitively) on a runtime-checked
+/// Callables that rely (directly or transitively) on a runtime-checked
 /// `decreases` measure for termination. `total fn` proves `decreases`
 /// statically and is never reported as `guarded`.
-fn compute_guarded_defs(r: &Resolved) -> HashSet<DefId> {
-    let mut set = HashSet::new();
-    for d in &r.defs {
-        if d.is_std {
-            continue;
-        }
-        if let Some(f) = r.fn_decl(d.id) {
-            if !f.is_total && f.contracts.iter().any(|c| c.kind == ContractKind::Decreases) {
-                set.insert(d.id);
-                continue;
-            }
-            let mut local_dec = false;
-            crate::totality::visit_block(&f.body, &mut |e| {
-                if let ExprKind::Block(b) = &e.kind {
-                    for s in &b.stmts {
-                        if let Stmt::Fn(lf) = s {
-                            if !lf.is_total && lf.contracts.iter().any(|c| c.kind == ContractKind::Decreases) {
-                                local_dec = true;
-                            }
-                        }
-                    }
-                }
-            });
-            if local_dec {
-                set.insert(d.id);
-            }
-        }
-    }
-    propagate_reverse(r, &mut set);
-    set.retain(|d| !r.fn_decl(*d).is_some_and(|f| f.is_total));
+fn compute_guarded(r: &Resolved) -> HashSet<CallableId> {
+    let seeds = r
+        .callables
+        .callables()
+        .iter()
+        .copied()
+        .filter(|&c| !r.callable_is_std(c))
+        .filter(|&c| {
+            let decl = match c {
+                CallableId::Def(d) => r.fn_decl(d),
+                CallableId::Local(b) => r.local_fn(b),
+                _ => None,
+            };
+            decl.is_some_and(|f| !f.is_total && f.contracts.iter().any(|k| k.kind == ContractKind::Decreases)) || has_runtime_decreases(&r.callable_code(c))
+        })
+        .collect();
+    let mut set = r.callables.reaching(seeds, &HashMap::new(), |_| false);
+    set.retain(|&c| !callable_is_total(r, c));
     set
 }
 
-/// Definitions that directly or transitively call `debug_trace`.
-fn compute_debug_trace_defs(r: &Resolved) -> HashSet<DefId> {
-    let mut set = HashSet::new();
-    let is_dt = |e: &Expr| matches!(r.res.get(&e.id), Some(Res::Value(ValueRef::Builtin(b))) if r.builtins[b.index()].name == "debug_trace");
-    for d in &r.defs {
-        let mut hit = false;
-        let mut visit = |e: &Expr| {
-            if is_dt(e) {
-                hit = true;
-            }
-        };
-        match &r.item(d.id).kind {
-            ItemKind::Fn(f) => {
-                for c in &f.contracts {
-                    crate::totality::visit_expr(&c.expr, &mut visit);
-                }
-                crate::totality::visit_block(&f.body, &mut visit);
-            }
-            ItemKind::Let(l) => crate::totality::visit_expr(&l.value, &mut visit),
-            ItemKind::Impl(imp) => {
-                if let Some(f) = d.method.and_then(|m| imp.methods.get(m)) {
-                    for c in &f.contracts {
-                        crate::totality::visit_expr(&c.expr, &mut visit);
-                    }
-                    crate::totality::visit_block(&f.body, &mut visit);
-                }
-            }
-            _ => {}
-        }
-        if hit {
-            set.insert(d.id);
-        }
-    }
-    propagate_reverse(r, &mut set);
-    set
+fn calls_debug_trace(r: &Resolved, code: &[Code]) -> bool {
+    let mut hit = false;
+    visit_code(code, &mut |e| {
+        hit |= matches!(r.res.get(&e.id), Some(Res::Value(ValueRef::Builtin(b))) if r.builtins[b.index()].name == "debug_trace");
+    });
+    hit
+}
+
+/// Callables that may run an `extern "C"` function, through a certified
+/// wrapper or not.
+fn compute_foreign(r: &Resolved) -> HashSet<CallableId> {
+    let seeds = r.callables.callables().iter().copied().filter(|&c| matches!(c, CallableId::Def(d) if crate::ffi::is_extern(r, d))).collect();
+    r.callables.reaching(seeds, &HashMap::new(), |_| false)
+}
+
+/// Callables that directly or transitively call `debug_trace`.
+fn compute_debug_trace(r: &Resolved) -> HashSet<CallableId> {
+    let seeds = r.callables.callables().iter().copied().filter(|&c| calls_debug_trace(r, &r.callable_code(c))).collect();
+    r.callables.reaching(seeds, &HashMap::new(), |_| false)
 }
 
 fn is_trap_free_builtin(name: &str, module: Option<&str>) -> bool {
@@ -955,509 +1105,564 @@ fn collect_core_trait_deps(
     }
 }
 
-/// Definitions that may trap at runtime (conservatively `true` when unknown).
-fn compute_may_trap_defs(c: &Checked) -> HashSet<DefId> {
-    let r = &c.resolved;
-    let mut set = HashSet::new();
-    let mut extra_deps: HashMap<DefId, Vec<DefId>> = HashMap::new();
-    let types_with_invariants: HashSet<crate::resolve::TypeId> = c.typed.invariants.iter().map(|i| i.type_id).collect();
-    let is_float = |e: &Expr| {
-        c.typed
-            .expr_types
-            .get(&e.id)
-            .is_some_and(|t| matches!(c.typed.subst.zonk(t), Ty::Con(TyCon::Float | TyCon::F32, _)))
-    };
-    let is_std_compare_wrapper = |d: DefId| {
-        let di = r.def(d);
-        di.is_std && matches!(di.name.as_str(), "eq" | "cmp" | "lt" | "le" | "gt" | "ge")
-    };
-    let check_block = |b: &Block, is_std_wrapper: bool, deps: &mut Vec<DefId>| -> bool {
-        let mut traps = false;
-        let scan_stmts = |blk: &Block, traps: &mut bool| {
-            for s in &blk.stmts {
-                if let Stmt::Assign { target, op, .. } = s {
-                    if op.is_some() || target.segs.iter().any(|seg| matches!(seg, PlaceSeg::Index(_))) {
-                        *traps = true;
-                    }
-                }
-            }
-        };
-        scan_stmts(b, &mut traps);
-        crate::totality::visit_block(b, &mut |e| {
-            match &e.kind {
-                ExprKind::Block(inner) => scan_stmts(inner, &mut traps),
-                ExprKind::Index(..)
-                | ExprKind::Assert(_)
-                | ExprKind::Hole(_)
-                | ExprKind::Handle(..)
-                | ExprKind::Resume(_)
-                | ExprKind::For { .. }
-                | ExprKind::While { .. }
-                | ExprKind::Try(_) => {
-                    traps = true;
-                }
-                ExprKind::Interp(parts) => {
-                    for part in parts {
-                        if let InterpPart::Expr { expr, spec } = part {
-                            if spec.as_ref().is_some_and(|s| !s.is_empty()) {
-                                traps = true;
-                            } else if let Some(ty) = c.typed.expr_types.get(&expr.id) {
-                                let mut poly = false;
-                                collect_core_trait_deps(c, &["Display", "Show"], ty, deps, &mut poly, &mut HashSet::new());
-                                if poly {
-                                    traps = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                ExprKind::Binary(BinOp::Mod, ..) => traps = true,
-                ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, ..) => {
-                    if !is_float(e) {
-                        traps = true;
-                    }
-                }
-                ExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), a, _) => {
-                    if !is_std_wrapper {
-                        if let Some(ty) = c.typed.expr_types.get(&a.id) {
-                            let trs: &[&str] = match op {
-                                BinOp::Eq | BinOp::Ne => &["Eq"],
-                                _ => &["Ord"],
-                            };
-                            let mut poly = false;
-                            collect_core_trait_deps(c, trs, ty, deps, &mut poly, &mut HashSet::new());
-                            if poly {
-                                traps = true;
-                            }
-                        }
-                    }
-                }
-                ExprKind::Unary(UnOp::Neg, _) => {
-                    if !is_float(e) {
-                        traps = true;
-                    }
-                }
-                ExprKind::StructLit { .. } => {
-                    if let Some(t) = c.typed.expr_types.get(&e.id) {
-                        if let Ty::Con(TyCon::Adt(tid), _) = c.typed.subst.zonk(t) {
-                            if types_with_invariants.contains(&tid) {
-                                traps = true;
-                            }
-                        }
-                    }
-                }
-                ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
-                    let Some((callee, args)) = e.call_parts() else { return };
-                    // Receiver dot-call (e.g. `x.show()`, `xs.eq(ys)`, `xs.cmp(ys)`).
-                    if let Some(dc) = c.typed.dot_calls.get(&e.id) {
-                        let recv_ty = match &callee.kind {
-                            ExprKind::Field(base, _, _) => c.typed.expr_types.get(&base.id),
-                            _ => None,
-                        };
-                        match dc {
-                            crate::infer::DotCall::Fn(ValueRef::Builtin(b)) => {
-                                let bi = &r.builtins[b.index()];
-                                if !is_trap_free_builtin(bi.name, bi.module) {
-                                    traps = true;
-                                } else if bi.module.is_none() && matches!(bi.name, "show" | "cmp") {
-                                    let trs: &[&str] = if bi.name == "show" { &["Show"] } else { &["Ord"] };
-                                    if let Some(ty) = recv_ty {
-                                        let mut poly = false;
-                                        collect_core_trait_deps(c, trs, ty, deps, &mut poly, &mut HashSet::new());
-                                        if poly {
-                                            traps = true;
-                                        }
-                                    }
-                                }
-                            }
-                            crate::infer::DotCall::Fn(ValueRef::Def(cd)) => {
-                                let di = r.def(*cd);
-                                let trs: Option<&[&str]> = if di.is_std {
-                                    match di.name.as_str() {
-                                        "eq" => Some(&["Eq"]),
-                                        "cmp" | "lt" | "le" | "gt" | "ge" => Some(&["Ord"]),
-                                        "to_string" | "display" => Some(&["Display", "Show"]),
-                                        _ => None,
-                                    }
-                                } else {
-                                    None
-                                };
-                                if let Some(trs) = trs {
-                                    if let Some(ty) = recv_ty {
-                                        let mut poly = false;
-                                        collect_core_trait_deps(c, trs, ty, deps, &mut poly, &mut HashSet::new());
-                                        if poly {
-                                            traps = true;
-                                        }
-                                    }
-                                } else {
-                                    deps.push(*cd);
-                                }
-                            }
-                            _ => {
-                                if r.dispatch_uses.get(&callee.id).is_none_or(|u| u.direct.is_none()) {
-                                    traps = true;
-                                }
-                            }
-                        }
-                        return;
-                    }
-                    match r.res.get(&callee.id) {
-                        Some(Res::Value(ValueRef::Builtin(b))) => {
-                            let bi = &r.builtins[b.index()];
-                            if !is_trap_free_builtin(bi.name, bi.module) {
-                                traps = true;
-                            } else if bi.module.is_none() && matches!(bi.name, "show" | "cmp") {
-                                let trs: &[&str] = if bi.name == "show" { &["Show"] } else { &["Ord"] };
-                                if let Some(arg0) = args.first().and_then(|a| c.typed.expr_types.get(&a.id)) {
-                                    let mut poly = false;
-                                    collect_core_trait_deps(c, trs, arg0, deps, &mut poly, &mut HashSet::new());
-                                    if poly {
-                                        traps = true;
-                                    }
-                                }
-                            }
-                        }
-                        Some(Res::Value(ValueRef::Def(cd))) => {
-                            let di = r.def(*cd);
-                            let trs: Option<&[&str]> = if di.is_std {
-                                match di.name.as_str() {
-                                    "eq" => Some(&["Eq"]),
-                                    "cmp" | "lt" | "le" | "gt" | "ge" => Some(&["Ord"]),
-                                    "to_string" | "display" => Some(&["Display", "Show"]),
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            };
-                            if let Some(trs) = trs {
-                                if let Some(arg0) = args.first().and_then(|a| c.typed.expr_types.get(&a.id)) {
-                                    let mut poly = false;
-                                    collect_core_trait_deps(c, trs, arg0, deps, &mut poly, &mut HashSet::new());
-                                    if poly {
-                                        traps = true;
-                                    }
-                                }
-                            }
-                        }
-                        Some(Res::Value(ValueRef::Ctor(cid))) => {
-                            if types_with_invariants.contains(&r.ctor(*cid).type_id) {
-                                traps = true;
-                            }
-                        }
-                        Some(Res::Value(ValueRef::Method(tr, _)))
-                            if crate::contracts::is_builtin_len_call(r, &c.typed, *tr, args.first().copied())
-                                || (r.trait_(*tr).name == "Wrapping"
-                                    && r.modules[r.trait_(*tr).module].is_std()
-                                    && args.first().and_then(|a| c.typed.expr_types.get(&a.id)).is_some_and(|t| {
-                                        matches!(c.typed.subst.zonk(t), Ty::Con(con, _) if con.is_integer())
-                                    })) => {}
-                        _ => {
-                            if r.dispatch_uses.get(&callee.id).is_none_or(|u| u.direct.is_none()) {
-                                traps = true;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        });
-        traps
-    };
-    for d in &r.defs {
-        if let Some(f) = r.fn_decl(d.id) {
-            let poly = row_of(c, d.id).map(|(_, p)| p).unwrap_or(false);
-            let mut deps = Vec::new();
-            let direct_trap = check_block(&f.body, is_std_compare_wrapper(d.id), &mut deps);
-            if !f.contracts.is_empty() || poly || direct_trap {
-                set.insert(d.id);
-            }
-            if !deps.is_empty() {
-                extra_deps.insert(d.id, deps);
-            }
-        }
-    }
-    let g = r.graph_with_dispatch();
-    loop {
-        let mut changed = false;
-        for d in &r.defs {
-            if set.contains(&d.id) || is_std_compare_wrapper(d.id) {
-                continue;
-            }
-            let via_graph = g.deps(d.id).iter().any(|dep| set.contains(dep));
-            let via_extra = extra_deps.get(&d.id).is_some_and(|ds| ds.iter().any(|dep| set.contains(dep)));
-            if via_graph || via_extra {
-                set.insert(d.id);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    set
+/// Whether a literal at a type parameter may not fit the type it is
+/// instantiated at (one at a fixed-width type is checked where it is written).
+fn generic_lit_may_overflow(n: i64, ty: &Ty) -> bool {
+    matches!(ty, Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_)) && !(0..=127).contains(&n)
 }
 
-/// Definitions that directly or transitively perform checked integer arithmetic
-/// that can overflow (`+`, `-`, `*`, unary `-`, signed `int::quot`/`floor_div`,
-/// `to_int`).
-fn compute_may_overflow_defs(c: &Checked) -> HashSet<DefId> {
+/// Whether some type in `ty` needs a core-trait impl (`trs`) the checker
+/// cannot name; the impls it can name go to `deps`.
+fn core_trait_poly(c: &Checked, trs: &[&str], ty: Option<&Ty>, deps: &mut Vec<DefId>) -> bool {
+    let Some(ty) = ty else { return false };
+    let mut poly = false;
+    collect_core_trait_deps(c, trs, ty, deps, &mut poly, &mut HashSet::new());
+    poly
+}
+
+/// What a call or pipe `e` calls, and the value it is called on: a
+/// dot-call's receiver, otherwise the first argument.
+fn call_target<'e>(c: &Checked, e: &'e Expr) -> Option<(Option<ValueRef>, Option<&'e Expr>)> {
+    let (callee, args) = e.call_parts()?;
+    Some(match c.typed.dot_calls.get(&e.id) {
+        Some(dc) => {
+            let recv = match &callee.kind {
+                ExprKind::Field(base, _, _) => Some(&**base),
+                _ => None,
+            };
+            let target = match dc {
+                crate::infer::DotCall::Fn(v) => *v,
+                crate::infer::DotCall::Method(tr, i) => ValueRef::Method(*tr, *i),
+            };
+            (Some(target), recv)
+        }
+        None => {
+            let target = match c.resolved.res.get(&callee.id) {
+                Some(Res::Value(v)) => Some(*v),
+                _ => None,
+            };
+            (target, args.first().copied())
+        }
+    })
+}
+
+/// Whether `code` itself may trap (overflow aside). Callees whose trapping
+/// decides it, beyond the call graph, go to `deps`: the impls behind `==`,
+/// an interpolation or `show`, and functions named by a dot-call.
+fn code_may_trap(c: &Checked, invariant_types: &HashSet<crate::resolve::TypeId>, code: &[Code], is_std_wrapper: bool, deps: &mut Vec<DefId>) -> bool {
     let r = &c.resolved;
-    let mut set = HashSet::new();
-    let mut extra_deps: HashMap<DefId, Vec<DefId>> = HashMap::new();
-    let is_int_or_poly = |ty: &Ty| match c.typed.subst.zonk(ty) {
+    let ty_of = |e: &Expr| c.typed.expr_types.get(&e.id);
+    let is_float = |e: &Expr| ty_of(e).is_some_and(|t| matches!(c.typed.subst.zonk(t), Ty::Con(TyCon::Float | TyCon::F32, _)));
+    let has_invariant = |t: Option<&Ty>| t.is_some_and(|t| matches!(c.typed.subst.zonk(t), Ty::Con(TyCon::Adt(tid), _) if invariant_types.contains(&tid)));
+    let mut traps = false;
+    for_each_block(code, &mut |b| {
+        traps |= b.stmts.iter().any(|s| {
+            matches!(s, Stmt::Assign { target, op, .. } if op.is_some() || target.segs.iter().any(|seg| matches!(seg, PlaceSeg::Index(_))))
+        });
+    });
+    visit_code(code, &mut |e| match &e.kind {
+        ExprKind::For { .. } | ExprKind::While { .. } => traps = true,
+        ExprKind::Int(n) => traps |= ty_of(e).is_some_and(|ty| generic_lit_may_overflow(*n, &c.typed.subst.zonk(ty))),
+        ExprKind::Index(..) | ExprKind::Assert(_) | ExprKind::Hole(_) | ExprKind::Handle(..) | ExprKind::Resume(_) | ExprKind::Try(_) => {
+            traps = true;
+        }
+        ExprKind::Interp(parts) => {
+            for part in parts {
+                if let InterpPart::Expr { expr, spec } = part {
+                    traps |= spec.as_ref().is_some_and(|s| !s.is_empty()) || core_trait_poly(c, &["Display", "Show"], ty_of(expr), deps);
+                }
+            }
+        }
+        ExprKind::Binary(BinOp::Mod, ..) => traps = true,
+        ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::MatMul, ..) | ExprKind::Unary(UnOp::Neg, _) => {
+            traps |= !is_float(e);
+        }
+        ExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), a, _) if !is_std_wrapper => {
+            let trs: &[&str] = if matches!(op, BinOp::Eq | BinOp::Ne) { &["Eq"] } else { &["Ord"] };
+            traps |= core_trait_poly(c, trs, ty_of(a), deps);
+        }
+        ExprKind::StructLit { .. } => traps |= has_invariant(ty_of(e)),
+        ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
+            let Some((target, subject)) = call_target(c, e) else { return };
+            let subject_ty = subject.and_then(ty_of);
+            match target {
+                Some(ValueRef::Builtin(b)) => {
+                    let bi = &r.builtins[b.index()];
+                    traps |= if !is_trap_free_builtin(bi.name, bi.module) {
+                        true
+                    } else if bi.module.is_none() && matches!(bi.name, "show" | "cmp") {
+                        core_trait_poly(c, if bi.name == "show" { &["Show"] } else { &["Ord"] }, subject_ty, deps)
+                    } else {
+                        false
+                    };
+                }
+                Some(ValueRef::Def(cd)) => {
+                    let di = r.def(cd);
+                    let trs: Option<&[&str]> = match di.name.as_str() {
+                        "eq" if di.is_std => Some(&["Eq"]),
+                        "cmp" | "lt" | "le" | "gt" | "ge" if di.is_std => Some(&["Ord"]),
+                        "to_string" | "display" if di.is_std => Some(&["Display", "Show"]),
+                        _ => None,
+                    };
+                    match trs {
+                        Some(trs) => traps |= core_trait_poly(c, trs, subject_ty, deps),
+                        None => deps.push(cd),
+                    }
+                }
+                Some(ValueRef::Ctor(cid)) => traps |= invariant_types.contains(&r.ctor(cid).type_id),
+                Some(ValueRef::Method(tr, _))
+                    if crate::contracts::is_builtin_len_call(r, &c.typed, tr, subject)
+                        || (r.trait_(tr).name == "Wrapping"
+                            && r.modules[r.trait_(tr).module].is_std()
+                            && subject_ty.is_some_and(|t| matches!(c.typed.subst.zonk(t), Ty::Con(con, _) if con.is_integer()))) => {}
+                _ => {
+                    let callee = e.call_parts().map(|(f, _)| f.id);
+                    traps |= callee.is_none_or(|id| r.dispatch(id).is_none_or(|u| u.direct.is_none()));
+                }
+            }
+        }
+        _ => {}
+    });
+    traps
+}
+
+/// Whether `code` itself performs checked integer arithmetic that can
+/// overflow (`+`, `-`, `*`, unary `-`, signed `/`, narrowing `from_int`,
+/// out-of-range literals, integer tensor arithmetic). Functions named by a
+/// dot-call go to `deps`.
+fn code_may_overflow(c: &Checked, code: &[Code], deps: &mut Vec<DefId>) -> bool {
+    let r = &c.resolved;
+    let ty_of = |e: &Expr| c.typed.expr_types.get(&e.id);
+    let elem_ty = |ty: &Ty| match c.typed.subst.zonk(ty) {
+        Ty::Con(TyCon::Tensor, args) if !args.is_empty() => c.typed.subst.zonk(&args[0]),
+        other => other,
+    };
+    let is_int_or_poly = |ty: &Ty| match elem_ty(ty) {
         Ty::Con(con, _) => con.is_integer(),
         Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) => true,
         _ => false,
     };
-    let is_signed_int_or_poly = |ty: &Ty| match c.typed.subst.zonk(ty) {
+    let is_signed_int_or_poly = |ty: &Ty| match elem_ty(ty) {
         Ty::Con(con, _) => con.is_integer() && !con.is_unsigned(),
         Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) => true,
         _ => false,
     };
-    let check_block = |b: &Block, deps: &mut Vec<DefId>| -> bool {
-        let mut ov = false;
-        fn scan_stmts(
-            blk: &Block,
-            c: &Checked,
-            is_int_or_poly: &impl Fn(&Ty) -> bool,
-            ov: &mut bool,
-        ) {
-            for s in &blk.stmts {
-                match s {
-                    Stmt::Assign { op: Some(aop), value, .. } => {
-                        if matches!(aop, AssignOp::Add | AssignOp::Sub | AssignOp::Mul)
-                            && c.typed.expr_types.get(&value.id).is_some_and(is_int_or_poly)
-                        {
-                            *ov = true;
-                        }
-                    }
-                    Stmt::Fn(fd) => scan_stmts(&fd.body, c, is_int_or_poly, ov),
-                    _ => {}
-                }
+    let is_narrowing_int_or_poly = |ty: &Ty| match c.typed.subst.zonk(ty) {
+        Ty::Con(con, _) => con.is_integer() && con != TyCon::Int,
+        Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) => true,
+        _ => false,
+    };
+    let mut ov = false;
+    for_each_block(code, &mut |b| {
+        for s in &b.stmts {
+            if let Stmt::Assign { op: Some(aop), value, .. } = s {
+                ov |= match aop {
+                    AssignOp::Add | AssignOp::Sub | AssignOp::Mul => ty_of(value).is_some_and(is_int_or_poly),
+                    AssignOp::Div => ty_of(value).is_some_and(is_signed_int_or_poly),
+                };
             }
         }
-        scan_stmts(b, c, &is_int_or_poly, &mut ov);
-        crate::totality::visit_block(b, &mut |e| match &e.kind {
-            ExprKind::Block(inner)
-            | ExprKind::Lambda(_, inner)
-            | ExprKind::If(_, inner, _)
-            | ExprKind::For { body: inner, .. }
-            | ExprKind::While { body: inner, .. } => {
-                scan_stmts(inner, c, &is_int_or_poly, &mut ov);
-            }
-            ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul, ..) => {
-                if c.typed.expr_types.get(&e.id).is_some_and(&is_int_or_poly) {
-                    ov = true;
+    });
+    visit_code(code, &mut |e| match &e.kind {
+        ExprKind::Int(n) => ov |= ty_of(e).is_some_and(|ty| generic_lit_may_overflow(*n, &c.typed.subst.zonk(ty))),
+        ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::MatMul, ..) => ov |= ty_of(e).is_some_and(is_int_or_poly),
+        ExprKind::Binary(BinOp::Div, ..) | ExprKind::Unary(UnOp::Neg, _) => ov |= ty_of(e).is_some_and(is_signed_int_or_poly),
+        ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
+            let res_ty = ty_of(e);
+            match call_target(c, e) {
+                Some((Some(ValueRef::Builtin(b)), _)) => {
+                    let bi = &r.builtins[b.index()];
+                    ov |= match (bi.module, bi.name) {
+                        (Some("int"), "quot") | (None, "to_int" | "floor_div") | (Some("tensor"), "cast_i64") => true,
+                        (
+                            Some("tensor"),
+                            "add" | "sub" | "mul" | "scale" | "matmul" | "bmm" | "dot" | "conv2d" | "scatter_add" | "sum_strict" | "reduce_sum"
+                            | "__sum_for1" | "__sum_for2" | "__sum_for3" | "__reduce_sum_for1" | "__reduce_sum_for2" | "__reduce_sum_for3",
+                        ) => res_ty.is_some_and(is_int_or_poly),
+                        (Some("tensor"), "neg" | "abs" | "div") => res_ty.is_some_and(is_signed_int_or_poly),
+                        _ => false,
+                    };
                 }
-            }
-            ExprKind::Unary(UnOp::Neg, _) => {
-                if c.typed.expr_types.get(&e.id).is_some_and(&is_signed_int_or_poly) {
-                    ov = true;
+                Some((Some(ValueRef::Def(cd)), _)) => deps.push(cd),
+                Some((Some(ValueRef::Method(tr, _)), _)) => {
+                    ov |= match r.trait_(tr).name.as_str() {
+                        "Add" | "Sub" | "Mul" => res_ty.is_some_and(is_int_or_poly),
+                        "Neg" | "Div" => res_ty.is_some_and(is_signed_int_or_poly),
+                        "FromInt" => res_ty.is_some_and(is_narrowing_int_or_poly),
+                        _ => false,
+                    };
                 }
+                _ => {}
             }
-            ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
-                let Some((callee, _)) = e.call_parts() else { return };
-                if let Some(dc) = c.typed.dot_calls.get(&e.id) {
-                    match dc {
-                        crate::infer::DotCall::Fn(ValueRef::Builtin(b)) => {
-                            let bi = &r.builtins[b.index()];
-                            if (bi.module == Some("int") && bi.name == "quot")
-                                || (bi.module.is_none() && matches!(bi.name, "to_int" | "floor_div"))
-                            {
-                                ov = true;
-                            }
-                        }
-                        crate::infer::DotCall::Fn(ValueRef::Def(cd)) => {
-                            deps.push(*cd);
-                        }
-                        crate::infer::DotCall::Method(tr, _) => {
-                            let tn = r.trait_(*tr).name.as_str();
-                            if matches!(tn, "Add" | "Sub" | "Mul") && c.typed.expr_types.get(&e.id).is_some_and(&is_int_or_poly) {
-                                ov = true;
-                            } else if tn == "Neg" && c.typed.expr_types.get(&e.id).is_some_and(&is_signed_int_or_poly) {
-                                ov = true;
-                            }
-                        }
-                        _ => {}
-                    }
-                    return;
-                }
-                match r.res.get(&callee.id) {
-                    Some(Res::Value(ValueRef::Builtin(b))) => {
-                        let bi = &r.builtins[b.index()];
-                        if (bi.module == Some("int") && bi.name == "quot")
-                            || (bi.module.is_none() && matches!(bi.name, "to_int" | "floor_div"))
-                        {
-                            ov = true;
-                        }
-                    }
-                    Some(Res::Value(ValueRef::Method(tr, _))) => {
-                        let tn = r.trait_(*tr).name.as_str();
-                        if matches!(tn, "Add" | "Sub" | "Mul") && c.typed.expr_types.get(&e.id).is_some_and(&is_int_or_poly) {
-                            ov = true;
-                        } else if tn == "Neg" && c.typed.expr_types.get(&e.id).is_some_and(&is_signed_int_or_poly) {
-                            ov = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        });
-        ov
-    };
-    for d in &r.defs {
-        if d.is_std {
-            if matches!(d.name.as_str(), "floor_div" | "abs" | "sum" | "range::len" | "range__len") {
-                set.insert(d.id);
+        }
+        _ => {}
+    });
+    ov
+}
+
+/// Callables that directly or transitively may overflow. `std` code is
+/// trusted except for the functions listed here.
+fn compute_may_overflow(c: &Checked) -> HashSet<CallableId> {
+    let r = &c.resolved;
+    let mut seeds = HashSet::new();
+    let mut extra: HashMap<CallableId, Vec<CallableId>> = HashMap::new();
+    for &k in r.callables.callables() {
+        if r.callable_is_std(k) {
+            if matches!(k, CallableId::Def(d) if matches!(r.def(d).name.as_str(), "floor_div" | "abs" | "sum" | "range::len" | "range__len")) {
+                seeds.insert(k);
             }
             continue;
         }
-        if let Some(f) = r.fn_decl(d.id) {
-            let mut deps = Vec::new();
-            if check_block(&f.body, &mut deps) {
-                set.insert(d.id);
-            }
-            if !deps.is_empty() {
-                extra_deps.insert(d.id, deps);
-            }
+        let mut deps = Vec::new();
+        if code_may_overflow(c, &r.callable_code(k), &mut deps) {
+            seeds.insert(k);
         }
+        extra.insert(k, deps.into_iter().map(CallableId::Def).collect());
     }
-    let g = r.graph_with_dispatch();
-    loop {
-        let mut changed = false;
-        for d in &r.defs {
-            if d.is_std || set.contains(&d.id) {
-                continue;
-            }
-            let via_graph = g.deps(d.id).iter().any(|dep| set.contains(dep));
-            let via_extra = extra_deps.get(&d.id).is_some_and(|ds| ds.iter().any(|dep| set.contains(dep)));
-            if via_graph || via_extra {
-                set.insert(d.id);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    set
+    r.callables.reaching(seeds, &extra, |k| r.callable_is_std(k))
 }
 
-fn provenance(c: &Checked, start: DefId, label: &str, used_params: &[Vec<bool>]) -> Vec<String> {
+fn is_std_compare_wrapper(r: &Resolved, d: DefId) -> bool {
+    let di = r.def(d);
+    di.is_std && matches!(di.name.as_str(), "eq" | "cmp" | "lt" | "le" | "gt" | "ge")
+}
+
+/// The proved and unproved domain obligations in callable `k`'s code.
+fn obligation_counts(c: &Checked, k: CallableId) -> (usize, usize) {
+    let count = |(p, n): (usize, usize), proved: bool| if proved { (p + 1, n) } else { (p, n + 1) };
+    if let CallableId::Def(d) = k {
+        return c.obligations.for_def(d).fold((0, 0), |acc, s| count(acc, s.proved));
+    }
+    let code = c.resolved.callable_code(k);
+    let mut nodes: HashSet<NodeId> = HashSet::new();
+    visit_code(&code, &mut |e| {
+        nodes.insert(e.id);
+    });
+    for_each_block(&code, &mut |b| {
+        nodes.extend(b.stmts.iter().filter_map(|s| match s {
+            Stmt::Assign { target, .. } => Some(target.id),
+            _ => None,
+        }))
+    });
+    c.obligations.sites.iter().filter(|s| nodes.contains(&s.node)).fold((0, 0), |acc, s| count(acc, s.proved))
+}
+
+/// Callables that may trap at run time (conservatively `true` when
+/// unknown): everything that may overflow, and anything with a contract, an
+/// effect-polymorphic row, an unproved domain obligation, or code that may
+/// trap, plus their callers.
+fn compute_may_trap(c: &Checked, may_overflow: &HashSet<CallableId>, invariant_types: &HashSet<crate::resolve::TypeId>) -> HashSet<CallableId> {
     let r = &c.resolved;
-    let mut prev: HashMap<DefId, DefId> = HashMap::new();
-    let mut seen: HashSet<DefId> = HashSet::from([start]);
-    let mut q = VecDeque::from([start]);
-    while let Some(d) = q.pop_front() {
-        let leaf = if label == crate::types::DIVERGE {
-            c.typed.div_reasons.get(&d).map(|_| "possible non-termination".to_string())
-        } else {
-            direct_ops(c, d).into_iter().find(|(l, _)| label_matches(l, label)).map(|(_, op)| op)
+    let wrapper = |k: CallableId| matches!(k, CallableId::Def(d) if is_std_compare_wrapper(r, d));
+    let mut seeds = may_overflow.clone();
+    let mut extra: HashMap<CallableId, Vec<CallableId>> = HashMap::new();
+    for &k in r.callables.callables() {
+        let code = r.callable_code(k);
+        if code.is_empty() {
+            continue;
+        }
+        let mut deps = Vec::new();
+        let contracts = match k {
+            CallableId::Def(d) => r.fn_decl(d),
+            CallableId::Local(b) => r.local_fn(b),
+            _ => None,
         };
-        if let Some(leaf) = leaf {
-            let mut chain = vec![leaf];
-            let mut cur = d;
-            chain.push(r.def(cur).name.clone());
-            while let Some(p) = prev.get(&cur) {
-                cur = *p;
-                chain.push(r.def(cur).name.clone());
+        let direct = contracts.is_some_and(|f| !f.contracts.is_empty())
+            || r.callable_row(&c.typed, k).is_some_and(|row| row_labels_and_poly(&c.typed.subst.zonk(&row)).1)
+            || obligation_counts(c, k).1 > 0
+            || code_may_trap(c, invariant_types, &code, wrapper(k), &mut deps);
+        if direct {
+            seeds.insert(k);
+        }
+        extra.insert(k, deps.into_iter().map(CallableId::Def).collect());
+    }
+    r.callables.reaching(seeds, &extra, wrapper)
+}
+
+/// One audit row: a function, a top-level `let`, or a trait method's
+/// default body (with its parameter defaults).
+struct Unit<'a> {
+    name: String,
+    /// The callable the row is for: its flags are that callable's.
+    callable: CallableId,
+    /// The definition the row is for (a trait default has none of its own).
+    def: Option<DefId>,
+    /// The definition whose digests the row carries.
+    digest_def: Option<DefId>,
+    signature: String,
+    /// The callable's type, for a function or method.
+    fn_ty: Option<Ty>,
+    declared_row: bool,
+    effects: (Vec<String>, bool),
+    latent: (Vec<String>, bool),
+    may_div: bool,
+    code: Vec<Code<'a>>,
+}
+
+/// Facts computed once per program that every row reads.
+struct RowFacts<'a> {
+    c: &'a Checked,
+    digests: Digests,
+    used_params: Vec<Vec<AdtParamUse>>,
+    guarded: HashSet<CallableId>,
+    debug_trace: HashSet<CallableId>,
+    may_overflow: HashSet<CallableId>,
+    may_trap: HashSet<CallableId>,
+    foreign: HashSet<CallableId>,
+}
+
+impl RowFacts<'_> {
+    /// The labels callable `k` performs or returns closures performing:
+    /// its row's and its latent effects.
+    fn callable_labels(&self, k: CallableId) -> Vec<String> {
+        let (c, r) = (self.c, &self.c.resolved);
+        let ty = match k {
+            CallableId::Def(d) => return row_of(c, d).map(|(ls, _)| ls).unwrap_or_default().into_iter().chain(latent_effects(c, d, &self.used_params).0).collect(),
+            CallableId::Default(..) | CallableId::Inherited(..) => r.callable_trait_method(k).and_then(|m| c.typed.method_schemes.get(&m)).map(|sc| sc.ty.clone()),
+            CallableId::Local(b) => c.typed.binder_types.get(&b).cloned(),
+        };
+        match ty.map(|t| c.typed.subst.zonk(&t)) {
+            Some(t @ Ty::Fn(_, _, _)) => {
+                let Ty::Fn(_, _, row) = &t else { unreachable!() };
+                let mut ls = row_labels_and_poly(row).0;
+                ls.extend(latent_effects_of_ty(c, t.clone(), true, &self.used_params).0);
+                ls
             }
-            chain.reverse();
+            _ => Vec::new(),
+        }
+    }
+
+    /// Breadth-first over the callables `u` reaches through callees whose
+    /// own row or returned closures carry a label `want` accepts, until
+    /// `stop` accepts one. Returns the path from `u` to that callable.
+    fn search_callees(&self, u: &Unit, want: &dyn Fn(&str) -> bool, stop: &mut dyn FnMut(CallableId) -> bool) -> Option<Vec<CallableId>> {
+        let r = &self.c.resolved;
+        let mut prev: HashMap<CallableId, CallableId> = HashMap::new();
+        let mut seen: HashSet<CallableId> = HashSet::from([u.callable]);
+        let mut q: VecDeque<CallableId> = VecDeque::new();
+        let mut enqueue = |from: CallableId, q: &mut VecDeque<CallableId>, prev: &mut HashMap<CallableId, CallableId>| {
+            for (dep, _) in r.callables.callees(from) {
+                let code_def = |d: DefId| is_fn(r, d) || r.def(d).kind == DefKind::Let;
+                if matches!(dep, CallableId::Def(d) if !code_def(d)) || seen.contains(&dep) {
+                    continue;
+                }
+                if self.callable_labels(dep).iter().any(|l| want(l)) {
+                    seen.insert(dep);
+                    if from != u.callable {
+                        prev.insert(dep, from);
+                    }
+                    q.push_back(dep);
+                }
+            }
+        };
+        enqueue(u.callable, &mut q, &mut prev);
+        while let Some(k) = q.pop_front() {
+            if stop(k) {
+                let mut path = vec![k];
+                while let Some(p) = prev.get(path.last().unwrap()) {
+                    path.push(*p);
+                }
+                path.reverse();
+                return Some(path);
+            }
+            enqueue(k, &mut q, &mut prev);
+        }
+        None
+    }
+
+    /// A call chain from `u` to the operation (or reason) that introduces `label`.
+    fn provenance(&self, u: &Unit, label: &str) -> Vec<String> {
+        let (c, r) = (self.c, &self.c.resolved);
+        let leaf = |k: CallableId, code: &[Code]| {
+            if label == crate::types::DIVERGE {
+                matches!(k, CallableId::Def(d) if c.typed.div_reasons.contains_key(&d)).then(|| "possible non-termination".to_string())
+            } else {
+                direct_ops(c, code).into_iter().find(|(l, _)| label_matches(l, label)).map(|(_, op)| op)
+            }
+        };
+        if let Some(op) = leaf(u.callable, &u.code) {
+            return vec![u.name.clone(), op];
+        }
+        let mut found = None;
+        let path = self.search_callees(u, &|l| l == label, &mut |k| {
+            found = leaf(k, &r.callable_code(k));
+            found.is_some()
+        });
+        if let (Some(path), Some(op)) = (path, found) {
+            let mut chain = vec![u.name.clone()];
+            chain.extend(path.iter().map(|k| r.callable_qualified_name(*k)));
+            chain.push(op);
             return chain;
         }
-        for dep in r.graph_with_dispatch().deps(d) {
-            if (!is_fn(r, *dep) && r.def(*dep).kind != DefKind::Let) || seen.contains(dep) {
-                continue;
-            }
-            // Follow callees that perform the effect, and callees that
-            // return a closure performing it (review D3).
-            let performs = row_of(c, *dep).map(|(ls, _)| ls.iter().any(|l| l == label)).unwrap_or(false);
-            if performs || latent_effects(c, *dep, used_params).0.iter().any(|l| l == label) {
-                seen.insert(*dep);
-                prev.insert(*dep, d);
-                q.push_back(*dep);
-            }
-        }
-    }
-    // A label the signature grants (`! {Console}` grants `Stdout`, `Stderr`
-    // and `Stdin`; so does a returned `() -> String ! {FS}` for its closure)
-    // that no callee and no function argument performs.
-    let mentions = |t: &Ty| {
-        let mut hit = false;
-        t.walk(&mut |t| hit |= matches!(t, Ty::RowExt(l, _, _) if l == label));
-        hit
-    };
-    let (from_args, in_result) = match c.typed.schemes.get(&start).map(|sc| &sc.ty) {
-        Some(Ty::Fn(params, ret, _)) => (params.iter().any(|p| mentions(p)), mentions(ret)),
-        _ => (false, false),
-    };
-    if !from_args && (in_result || r.fn_decl(start).is_some_and(|f| f.row.is_some())) {
-        return vec![r.def(start).name.clone(), "(declared in the signature)".to_string()];
-    }
-    vec![r.def(start).name.clone(), "(effect from a function argument or handler)".to_string()]
-}
-
-pub fn audit(c: &Checked) -> Audit {
-    let r = &c.resolved;
-    let digests = hash::digest_program(r);
-    let used_params = adt_used_params(c);
-    let guarded_defs = compute_guarded_defs(r);
-    let debug_trace_defs = compute_debug_trace_defs(r);
-    let may_trap_defs = compute_may_trap_defs(c);
-    let may_overflow_defs = compute_may_overflow_defs(c);
-    let mut entries = Vec::new();
-    for d in user_defs(c) {
-        if !is_fn(r, d) {
-            continue;
-        }
-        let Some((effects, polymorphic)) = row_of(c, d) else { continue };
-        let chains = |ls: &[String]| ls.iter().map(|l| (l.clone(), provenance(c, d, l, &used_params))).collect();
-        let (latent, latent_polymorphic) = latent_effects(c, d, &used_params);
-        let (provenance, latent_provenance) = (chains(&effects), chains(&latent));
-        let may_div = effects.iter().any(|l| l == crate::types::DIVERGE)
-            || c.typed.div_reasons.contains_key(&d)
-            || c.div.contains_key(&crate::totality::DivKey::Def(d));
-        let termination = if may_div {
-            "may-diverge".to_string()
-        } else if guarded_defs.contains(&d) {
-            "guarded".to_string()
-        } else {
-            "proved".to_string()
+        // A label the signature grants (`! {Console}` grants `Stdout`,
+        // `Stderr` and `Stdin`; so does a returned `() -> String ! {FS}` for
+        // its closure) that no callee and no function argument performs.
+        let mentions = |t: &Ty| {
+            let mut hit = false;
+            t.walk(&mut |t| hit |= matches!(t, Ty::RowExt(l, _, _) if l == label));
+            hit
         };
-        let sinks = leaf_sinks(c, d, &effects, &latent, &used_params);
-        let host_intercepts = intercepts_host(c, d);
-        let (proved_obligations, unproved_domain_obligations) =
-            c.obligations.for_def(d).fold((0, 0), |(p, u), s| if s.proved { (p + 1, u) } else { (p, u + 1) });
-        let ensures = c.contracts.iter().filter(|x| x.def == d && x.kind.is_ensures());
-        let (proved_ensures, total_ensures) = ensures.fold((0, 0), |(p, t), x| (p + usize::from(x.status == ContractStatus::Proved), t + 1));
-        entries.push(AuditEntry {
-            def: d,
-            name: r.def(d).name.clone(),
-            signature: signature(c, d),
+        let (from_args, in_result) = match &u.fn_ty {
+            Some(Ty::Fn(params, ret, _)) => (params.iter().any(|p| mentions(p)), mentions(ret)),
+            _ => (false, false),
+        };
+        if !from_args && (in_result || u.declared_row) {
+            return vec![u.name.clone(), "(declared in the signature)".to_string()];
+        }
+        vec![u.name.clone(), "(effect from a function argument or handler)".to_string()]
+    }
+
+    /// Every leaf operation `u` reaches whose label escapes in its effects
+    /// or latent effects, sorted and deduplicated.
+    fn leaf_sinks(&self, u: &Unit) -> Vec<String> {
+        let (c, r) = (self.c, &self.c.resolved);
+        let want: Vec<&str> = u.effects.0.iter().chain(&u.latent.0).map(String::as_str).collect();
+        if want.is_empty() {
+            return Vec::new();
+        }
+        let wants = |l: &str| want.iter().any(|w| label_matches(l, w));
+        let mut sinks: BTreeSet<String> = BTreeSet::new();
+        let mut collect = |code: &[Code]| sinks.extend(direct_ops(c, code).into_iter().filter(|(l, _)| wants(l)).map(|(_, op)| op));
+        collect(&u.code);
+        self.search_callees(u, &wants, &mut |k| {
+            collect(&r.callable_code(k));
+            false
+        });
+        sinks.into_iter().collect()
+    }
+
+    /// The row for `u`, and whether it uses `Foreign` code.
+    fn entry(&self, u: Unit) -> (AuditEntry, bool) {
+        let c = self.c;
+        let ((effects, polymorphic), (latent, latent_polymorphic)) = (u.effects.clone(), u.latent.clone());
+        let (proved_obligations, unproved_domain_obligations) = obligation_counts(c, u.callable);
+        let has = |set: &HashSet<CallableId>| set.contains(&u.callable);
+        let (may_trap, may_overflow, debug_trace, guarded) = (has(&self.may_trap), has(&self.may_overflow), has(&self.debug_trace), has(&self.guarded));
+        let (proved_ensures, total_ensures) = c
+            .contracts
+            .iter()
+            .filter(|x| Some(x.def) == u.def && x.kind.is_ensures())
+            .fold((0, 0), |(p, t), x| (p + usize::from(x.status == ContractStatus::Proved), t + 1));
+        let foreign = effects.iter().chain(&latent).any(|l| l == "Foreign") || has(&self.foreign);
+        let chains = |ls: &[String]| ls.iter().map(|l| (l.clone(), self.provenance(&u, l))).collect();
+        let entry = AuditEntry {
+            name: u.name.clone(),
+            signature: u.signature.clone(),
             pure_total: effects.is_empty() && !polymorphic && latent.is_empty() && !latent_polymorphic,
-            effects,
-            polymorphic,
-            provenance,
-            latent_effects: latent,
-            latent_polymorphic,
-            latent_provenance,
-            termination,
-            may_trap: may_trap_defs.contains(&d),
-            may_overflow: may_overflow_defs.contains(&d),
+            provenance: chains(&effects),
+            latent_provenance: chains(&latent),
+            termination: if u.may_div {
+                "may-diverge"
+            } else if guarded {
+                "guarded"
+            } else {
+                "proved"
+            }
+            .to_string(),
+            may_trap,
+            may_overflow,
             proved_obligations,
             unproved_domain_obligations,
             proved_ensures,
             total_ensures,
-            debug_trace: debug_trace_defs.contains(&d),
-            leaf_sinks: sinks,
-            intercepts_host: host_intercepts,
-            digest: digests.def_digest(d).to_string(),
-            dep_digest: digests.dep_digest(d).to_string(),
+            debug_trace,
+            leaf_sinks: self.leaf_sinks(&u),
+            intercepts_host: intercepts_host(c, &u.code),
+            digest: u.digest_def.map(|d| self.digests.def_digest(d).to_string()).unwrap_or_default(),
+            dep_digest: u.digest_def.map(|d| self.digests.dep_digest(d).to_string()).unwrap_or_default(),
+            effects,
+            polymorphic,
+            latent_effects: latent,
+            latent_polymorphic,
+        };
+        (entry, foreign)
+    }
+}
+
+pub fn audit(c: &Checked) -> Audit {
+    let r = &c.resolved;
+    let may_overflow = compute_may_overflow(c);
+    let invariant_types: HashSet<crate::resolve::TypeId> = c.typed.invariants.iter().map(|i| i.type_id).collect();
+    let facts = RowFacts {
+        c,
+        digests: hash::digest_program(r),
+        used_params: adt_used_params(c),
+        guarded: compute_guarded(r),
+        debug_trace: compute_debug_trace(r),
+        may_trap: compute_may_trap(c, &may_overflow, &invariant_types),
+        may_overflow,
+        foreign: compute_foreign(r),
+    };
+    let mut units: Vec<Unit> = Vec::new();
+    for d in user_defs(c) {
+        let is_let = r.def(d).kind == DefKind::Let;
+        if !is_let && r.fn_decl(d).is_none() {
+            continue;
+        }
+        let effects = match row_of(c, d) {
+            Some(row) => row,
+            None if is_let => (Vec::new(), false),
+            None => continue,
+        };
+        let may_div = effects.0.iter().any(|l| l == crate::types::DIVERGE)
+            || c.typed.div_reasons.contains_key(&d)
+            || c.div.contains_key(&crate::totality::DivKey::Def(d));
+        units.push(Unit {
+            name: r.def(d).name.clone(),
+            callable: CallableId::Def(d),
+            def: Some(d),
+            digest_def: Some(d),
+            signature: signature(c, d),
+            fn_ty: c.typed.schemes.get(&d).map(|sc| sc.ty.clone()),
+            declared_row: r.fn_decl(d).is_some_and(|f| f.row.is_some()),
+            latent: latent_effects(c, d, &facts.used_params),
+            effects,
+            may_div,
+            code: def_code(r, d),
         });
     }
+    for &m in r.callables.callables() {
+        let CallableId::Default(tid, mi) = m else { continue };
+        let (tr, op) = (r.trait_(tid), &r.trait_(tid).methods[mi as usize]);
+        let helpers = r.owned_defaults(m);
+        if r.callable_is_std(m) || op.default_body.is_none() && helpers.is_empty() {
+            continue;
+        }
+        let Some(sc) = c.typed.method_schemes.get(&(tid, mi)) else { continue };
+        let ty = c.typed.subst.zonk(&sc.ty);
+        let effects = match &ty {
+            Ty::Fn(_, _, row) => row_labels_and_poly(row),
+            _ => continue,
+        };
+        let name = r.callable_name(m);
+        units.push(Unit {
+            signature: format!("fn {}: {}", name, TyPrinter::new(r, &c.typed.subst).ty(&ty)),
+            name,
+            callable: m,
+            def: None,
+            digest_def: tr.def,
+            declared_row: op.row.is_some(),
+            latent: latent_effects_of_ty(c, ty.clone(), true, &facts.used_params),
+            may_div: effects.0.iter().any(|l| l == crate::types::DIVERGE) || !op.is_total,
+            effects,
+            fn_ty: Some(ty),
+            code: r.callable_code(m).into_iter().chain(helpers.iter().filter_map(|h| r.fn_decl(*h)).map(|f| Code::Block(&f.body))).collect(),
+        });
+    }
+    let mut entries = Vec::new();
+    let mut foreign: Vec<String> = Vec::new();
+    for u in units {
+        let (entry, uses_foreign) = facts.entry(u);
+        if uses_foreign {
+            foreign.push(entry.name.clone());
+        }
+        entries.push(entry);
+    }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
+    // `Foreign` stays in the audit even where a `trusted pure` certificate
+    // erased it from a wrapper's row.
+    foreign.sort();
+    foreign.dedup();
     let entry_mod = r.entry_module();
     let program = match r.scopes[entry_mod].values.get("main") {
         Some(ValueRef::Def(m)) => row_of(c, *m).map(|(l, _)| l).unwrap_or_default(),
@@ -1465,14 +1670,6 @@ pub fn audit(c: &Checked) -> Audit {
     };
     let entry_file = c.sources.get(c.entry);
     let effects_use_device = entries.iter().any(|e| e.effects.iter().chain(&e.latent_effects).any(|l| l == "DeviceOpen" || l.starts_with("Device")));
-    // v1.2 Wave 3: `Foreign` stays in the audit even where a `trusted
-    // pure` certificate erased it from a wrapper's row.
-    let foreign: Vec<String> = entries
-        .iter()
-        .filter(|e| e.effects.iter().chain(&e.latent_effects).any(|l| l == "Foreign") || !crate::ffi::reachable_externs(r, &[e.def]).is_empty())
-        .map(|e| e.name.clone())
-        .collect();
-    let externs = ExternAudit::of(c);
     Audit {
         file: entry_file.name.clone(),
         source_digest: entry_file.sha256_digest().to_string(),
@@ -1483,7 +1680,7 @@ pub fn audit(c: &Checked) -> Audit {
         numerical: NumericalAudit::of(c),
         device: DeviceAudit::of(c, effects_use_device),
         foreign,
-        externs,
+        externs: ExternAudit::of(c),
     }
 }
 
@@ -1682,23 +1879,30 @@ impl Audit {
 #[derive(Clone, Debug, PartialEq)]
 enum RowQuery {
     /// Performs at least these effects.
-    Includes(Vec<Vec<String>>),
+    Includes(Vec<Vec<EffectId>>),
     /// Performs exactly these effects (and nothing polymorphic).
-    Exact(Vec<Vec<String>>),
+    Exact(Vec<Vec<EffectId>>),
     /// Performs only effects from this set.
-    Subset(Vec<Vec<String>>),
+    Subset(Vec<Vec<EffectId>>),
 }
 
-/// Each query label as the set of effect names it stands for: an effect is
-/// itself, a row alias (`Console`, `FS`) its expansion. A function
-/// "includes" an alias when it performs any effect of it.
-fn expand_query_labels(c: &Checked, names: Vec<String>) -> Vec<Vec<String>> {
-    let r = &c.resolved;
-    let m = r.entry_module();
+/// Each query label as the set of effects it stands for: an effect is
+/// itself, a row alias (`Console`, `FS`) its expansion, each leaf read in
+/// the module that declares the alias. A function "includes" an alias when
+/// it performs any effect of it. A name that is neither in scope is an
+/// error.
+fn expand_query_labels(r: &Resolved, scope: &QueryScope, names: Vec<String>) -> Result<Vec<Vec<EffectId>>, String> {
+    let m = scope.module;
     names
         .into_iter()
         .map(|n| {
-            let Some(a) = r.lookup_row_alias(m, &Path::simple(n.clone(), crate::span::Span::new(0, 0))) else { return vec![n] };
+            let mut segs: Vec<String> = n.split("::").map(|s| s.trim().to_string()).collect();
+            let mut path = Path::simple(segs.pop().unwrap_or_default(), crate::span::Span::new(0, 0));
+            path.qual = segs;
+            scope.read(r, &mut path, |p| r.lookup_effect(m, p).is_some() || r.lookup_row_alias(m, p).is_some());
+            let Some(a) = r.lookup_row_alias(m, &path) else {
+                return r.lookup_effect(m, &path).map(|e| vec![e]).ok_or_else(|| format!("I can't find an effect named `{n}`."));
+            };
             let mut out = Vec::new();
             let mut stack = vec![a];
             let mut seen = HashSet::new();
@@ -1710,13 +1914,13 @@ fn expand_query_labels(c: &Checked, names: Vec<String>) -> Vec<Vec<String>> {
                 for l in &info.row.labels {
                     match r.lookup_row_alias(info.module, &l.name) {
                         Some(b) => stack.push(b),
-                        None => out.push(l.name.name.clone()),
+                        None => out.extend(r.lookup_effect(info.module, &l.name)),
                     }
                 }
             }
             out.sort();
             out.dedup();
-            out
+            Ok(out)
         })
         .collect()
 }
@@ -1750,18 +1954,49 @@ fn parse_row_labels(text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Where a query reads names: the module, and in a package the package's
+/// name, which names the package's modules by their paths.
+struct QueryScope<'a> {
+    module: usize,
+    package: Option<&'a str>,
+}
+
+impl QueryScope<'_> {
+    /// `path` as the query reads it: a path through the package's name
+    /// (`units_core::Qty`, `units_core::dim::Meter`) names that module's
+    /// view, as a client's `use` line does, when the module does not bind
+    /// the name itself and `found` accepts the result.
+    fn read(&self, r: &Resolved, path: &mut Path, found: impl Fn(&Path) -> bool) {
+        let module_binds = |n: &str| r.scopes[self.module].modules.contains_key(n) || r.scopes[self.module].effects.contains_key(n);
+        if path.qual.first().is_some_and(|q| Some(q.as_str()) == self.package && !module_binds(q)) {
+            if let Some(p) = r.in_module_named(path).filter(|p| found(p)) {
+                *path = p;
+            }
+        }
+    }
+}
+
 /// Run a query: a type pattern (`(Int) -> Int`, `(List[a]) -> List[a]`),
 /// an effect query (`! {Console}`), `exact ! {}` or `subset ! {Console, Rand}`.
-pub fn query(c: &Checked, q: &str) -> Result<QueryResult, String> {
+/// Names are read in a single file's entry module, or in a package's root
+/// module (`main.ker`, or `lib.ker` of a library) where the package's name
+/// also names its modules.
+pub fn query(c: &Checked, q: &str, package: Option<&str>) -> Result<QueryResult, String> {
     let r = &c.resolved;
+    let entry = r.entry_module();
+    // A library's entry is the empty module that loads its sources.
+    let lib_root = || r.modules.iter().position(|m| package.is_some_and(|p| m.path == [p]));
+    let module = if r.modules[entry].ast.items.is_empty() { lib_root().unwrap_or(entry) } else { entry };
+    let scope = QueryScope { module, package };
     let digests = hash::digest_program(r);
     let trimmed = q.trim();
+    let labels = |text: &str| expand_query_labels(r, &scope, parse_row_labels(text)?);
     let row_q = if let Some(rest) = trimmed.strip_prefix("exact") {
-        Some(RowQuery::Exact(expand_query_labels(c, parse_row_labels(rest)?)))
+        Some(RowQuery::Exact(labels(rest)?))
     } else if let Some(rest) = trimmed.strip_prefix("subset") {
-        Some(RowQuery::Subset(expand_query_labels(c, parse_row_labels(rest)?)))
+        Some(RowQuery::Subset(labels(rest)?))
     } else if trimmed.starts_with('!') {
-        Some(RowQuery::Includes(expand_query_labels(c, parse_row_labels(trimmed)?)))
+        Some(RowQuery::Includes(labels(trimmed)?))
     } else {
         None
     };
@@ -1773,12 +2008,11 @@ pub fn query(c: &Checked, q: &str) -> Result<QueryResult, String> {
                     continue;
                 }
                 let Some((labels, poly)) = row_of(c, d) else { continue };
-                // Match by effect name: a shadowed user effect's label
-                // carries a `#id` suffix (and an instanced one an `@`) that
-                // queries never spell.
-                let labels: Vec<String> = labels.iter().map(|l| label_name(l).to_string()).collect();
-                let hits_all = |groups: &[Vec<String>]| groups.iter().all(|g| g.iter().any(|w| labels.contains(w)));
-                let within = |groups: &[Vec<String>]| labels.iter().all(|l| groups.iter().any(|g| g.contains(l)));
+                // Match by effect: a label that names none (a hidden one)
+                // is within no query's set.
+                let effects: Vec<Option<EffectId>> = labels.iter().map(|l| r.effect_of_label(l)).collect();
+                let hits_all = |groups: &[Vec<EffectId>]| groups.iter().all(|g| g.iter().any(|w| effects.contains(&Some(*w))));
+                let within = |groups: &[Vec<EffectId>]| effects.iter().all(|e| e.is_some_and(|e| groups.iter().any(|g| g.contains(&e))));
                 let ok = match &rq {
                     RowQuery::Includes(want) => hits_all(want),
                     RowQuery::Exact(want) => !poly && hits_all(want) && within(want),
@@ -1793,15 +2027,13 @@ pub fn query(c: &Checked, q: &str) -> Result<QueryResult, String> {
             }
         }
         None => {
-            let mut next = 0u32;
-            let te = crate::parser::parse_type_str(trimmed, &mut next).map_err(|d| format!("cannot parse the type pattern: {}", d.message))?;
-            let has_row = matches!(&te, TypeExpr::Fn { row: Some(_), .. });
+            let (pat, s) = lower_pattern(c, &scope, trimmed)?;
             for d in user_defs(c) {
                 if !is_fn(r, d) {
                     continue;
                 }
                 let Some(sc) = c.typed.schemes.get(&d) else { continue };
-                if matches_pattern(c, sc, &te, has_row) {
+                if matches_pattern(&pat, s.clone(), sc) {
                     hits.push(hit(c, &digests, d));
                 }
             }
@@ -1817,77 +2049,89 @@ fn hit(c: &Checked, digests: &Digests, d: DefId) -> QueryHit {
     QueryHit { def: d, name: di.name.clone(), kind: di.kind.as_str().to_string(), signature: signature(c, d), file, line, col, span: di.span, digest: digests.def_digest(d).to_string() }
 }
 
-/// Does the scheme unify with the pattern? Pattern type variables are
-/// flexible; a pattern without `!` matches any effects.
-fn matches_pattern(c: &Checked, sc: &Scheme, te: &TypeExpr, has_row: bool) -> bool {
+/// A type pattern read in the query's scope, lowered by the checker: a
+/// lowercase name it does not know is a flexible variable, and a function
+/// arrow written without `!` matches any effects. Returns the pattern and
+/// the substitution its variables live in.
+fn lower_pattern(c: &Checked, scope: &QueryScope, text: &str) -> Result<(Ty, Subst), String> {
     let r = &c.resolved;
-    let mut s: Subst = c.typed.subst.clone();
-    let args: Vec<Ty> = sc.kinds.iter().map(|k| s.fresh(*k)).collect();
-    let ty = sc.ty.instantiate(&args);
-    let mut vars: HashMap<String, Ty> = HashMap::new();
-    for v in type_vars_of(te) {
-        let fresh = s.fresh(Kind::Type);
-        vars.insert(v, fresh);
+    let mut next = 0u32;
+    let mut te = crate::parser::parse_type_str(text, &mut next).map_err(|d| format!("cannot parse the type pattern: {}", d.message))?;
+    open_unwritten_rows(&mut te, &mut 0);
+    let module = scope.module;
+    for_each_path(&mut te, &mut |path, is_type| {
+        scope.read(r, path, |p| if is_type { r.lookup_type(module, p).is_some() } else { r.lookup_effect(module, p).is_some() || r.lookup_row_alias(module, p).is_some() })
+    });
+    let mut diags = crate::resolve::check_type_names(r, module, r.modules[module].source, &te);
+    let (pat, s, more) = crate::infer::lower_pattern(r, &c.div, c.typed.subst.clone(), module, &te);
+    diags.extend(more);
+    if let Some(d) = diags.iter().find(|d| d.is_error()) {
+        return Err(match &d.hint {
+            Some(h) => format!("{} {}", d.message, h),
+            None => d.message.clone(),
+        });
     }
-    let Some(pat) = pattern_ty(r, te, &mut vars, &mut s) else { return false };
-    let (pat, ty) = match (pat, ty) {
-        (Ty::Fn(pp, pr, prow), Ty::Fn(tp, tr, trow)) => {
-            if has_row {
-                let want: BTreeSet<String> = prow.row_parts().0.into_iter().map(|(l, _)| l).collect();
-                let have: BTreeSet<String> = s.zonk(&trow).row_parts().0.into_iter().map(|(l, _)| l).collect();
-                if want != have {
-                    return false;
-                }
-            }
-            let rv = s.fresh_erow();
-            let rv2 = s.fresh_erow();
-            (Ty::Fn(pp, pr, Box::new(rv)), Ty::Fn(tp, tr, Box::new(rv2)))
-        }
-        other => other,
-    };
-    s.unify(&pat, &ty).is_ok()
+    Ok((pat, s))
 }
 
-fn pattern_ty(r: &Resolved, te: &TypeExpr, vars: &mut HashMap<String, Ty>, s: &mut Subst) -> Option<Ty> {
-    use crate::resolve::TypeRef;
-    use crate::types::TyCon;
-    Some(match te {
-        TypeExpr::Var(v, _) => vars.get(v).cloned()?,
-        TypeExpr::Infer(_) => s.fresh_ty(),
-        TypeExpr::Nat(n, _) => Ty::Con(crate::types::TyCon::Fin(*n), vec![]),
-        TypeExpr::Tuple(items, _) if items.is_empty() => Ty::unit(),
-        TypeExpr::Tuple(items, _) => Ty::Tuple(items.iter().map(|i| pattern_ty(r, i, vars, s)).collect::<Option<_>>()?),
-        TypeExpr::Fn { params, ret, row, .. } => {
-            let p = params.iter().map(|i| pattern_ty(r, i, vars, s)).collect::<Option<_>>()?;
-            let rt = pattern_ty(r, ret, vars, s)?;
-            let row = match row {
-                Some(rw) => {
-                    // Review N6: an unknown effect label matches nothing
-                    // (instead of being dropped from the pattern).
-                    let labels: Vec<(String, Vec<Ty>)> = rw.labels.iter().map(|l| r.lookup_effect(r.entry_module(), &l.name).map(|e| (r.effect(e).label.clone(), vec![]))).collect::<Option<_>>()?;
-                    Ty::row(labels, Ty::RowEmpty)
+/// Give every function arrow written without `!` (and not `total`) a row
+/// variable of its own, which no pattern can name.
+fn open_unwritten_rows(te: &mut TypeExpr, n: &mut usize) {
+    match te {
+        TypeExpr::Fn { params, ret, row, is_total, span } => {
+            params.iter_mut().for_each(|p| open_unwritten_rows(p, n));
+            open_unwritten_rows(ret, n);
+            match row {
+                Some(rw) => rw.labels.iter_mut().flat_map(|l| l.args.iter_mut().chain(l.instance.as_mut())).for_each(|a| open_unwritten_rows(a, n)),
+                None if !*is_total => {
+                    *n += 1;
+                    *row = Some(RowExpr { labels: Vec::new(), rest: Some(format!("${n}")), span: *span });
                 }
-                None => s.fresh_erow(),
-            };
-            Ty::Fn(p, Box::new(rt), Box::new(row))
-        }
-        TypeExpr::Record { fields, rest, .. } => {
-            let tail = if rest.is_some() { s.fresh_rrow() } else { Ty::RowEmpty };
-            let labels = fields.iter().map(|(n, t)| Some((crate::types::field_label(n), vec![pattern_ty(r, t, vars, s)?]))).collect::<Option<Vec<_>>>()?;
-            Ty::Record(Box::new(Ty::row(labels, tail)))
-        }
-        TypeExpr::Named { path, args, .. } => {
-            let args: Vec<Ty> = args.iter().map(|a| pattern_ty(r, a, vars, s)).collect::<Option<_>>()?;
-            match r.lookup_type(r.entry_module(), path)? {
-                TypeRef::Type(tid) => {
-                    let ti = r.ty(tid);
-                    let con = ti.builtin.map(|b| b.tycon()).unwrap_or(TyCon::Adt(tid));
-                    Ty::Con(con, args)
-                }
-                TypeRef::Alias(_) => return None,
+                None => {}
             }
         }
-    })
+        TypeExpr::Named { args: items, .. } | TypeExpr::Tuple(items, _) => items.iter_mut().for_each(|a| open_unwritten_rows(a, n)),
+        TypeExpr::Record { fields, .. } => fields.iter_mut().for_each(|(_, t)| open_unwritten_rows(t, n)),
+        TypeExpr::Var(..) | TypeExpr::Infer(_) | TypeExpr::Nat(..) => {}
+    }
+}
+
+/// Every name a type expression writes, with whether it names a type (or
+/// else an effect label of a row).
+fn for_each_path(te: &mut TypeExpr, f: &mut dyn FnMut(&mut Path, bool)) {
+    match te {
+        TypeExpr::Named { path, args, .. } => {
+            f(path, true);
+            args.iter_mut().for_each(|a| for_each_path(a, f));
+        }
+        TypeExpr::Fn { params, ret, row, .. } => {
+            params.iter_mut().for_each(|p| for_each_path(p, f));
+            for_each_path(ret, f);
+            for l in row.iter_mut().flat_map(|rw| rw.labels.iter_mut()) {
+                f(&mut l.name, false);
+                l.args.iter_mut().chain(l.instance.as_mut()).for_each(|a| for_each_path(a, f));
+            }
+        }
+        TypeExpr::Tuple(items, _) => items.iter_mut().for_each(|a| for_each_path(a, f)),
+        TypeExpr::Record { fields, .. } => fields.iter_mut().for_each(|(_, t)| for_each_path(t, f)),
+        TypeExpr::Var(..) | TypeExpr::Infer(_) | TypeExpr::Nat(..) => {}
+    }
+}
+
+/// Does the scheme unify with the pattern? A pattern whose outermost row
+/// is closed once lowered (`! {}`, `! {Console}`, or an alias of such a
+/// type) does not match an open (effect-polymorphic) function row.
+fn matches_pattern(pat: &Ty, mut s: Subst, sc: &Scheme) -> bool {
+    let args: Vec<Ty> = sc.kinds.iter().map(|k| s.fresh(*k)).collect();
+    let ty = sc.ty.instantiate(&args);
+    if let (Ty::Fn(_, _, prow), Ty::Fn(_, _, trow)) = (pat, &ty) {
+        let (_, ptail) = s.zonk(prow).row_parts();
+        let (_, ttail) = s.zonk(trow).row_parts();
+        if matches!(ptail, Ty::RowEmpty) && !matches!(ttail, Ty::RowEmpty) {
+            return false;
+        }
+    }
+    s.unify(pat, &ty).is_ok()
 }
 
 impl QueryResult {
@@ -1949,7 +2193,7 @@ pub fn iface(c: &Checked) -> String {
             }
             let item = &m.ast.items[d.item];
             match (&item.kind, d.kind) {
-                (ItemKind::Type(_) | ItemKind::Alias(_) | ItemKind::Effect(_) | ItemKind::Trait(_), _) => {
+                (ItemKind::Type(_) | ItemKind::Struct(_) | ItemKind::Alias(_) | ItemKind::Row(_) | ItemKind::Effect(_) | ItemKind::Trait(_), _) => {
                     let text = c.sources.get(m.source).slice(item.span).to_string();
                     out.push('\n');
                     out.push_str(&strip_bodies_decl(&text));
@@ -1957,7 +2201,7 @@ pub fn iface(c: &Checked) -> String {
                 }
                 (ItemKind::Fn(f), DefKind::Fn) => {
                     out.push('\n');
-                    let vis = if f.vis.is_pub() { "pub " } else { "" };
+                    let vis = f.vis.prefix();
                     out.push_str(vis);
                     out.push_str(&signature(c, d.id));
                     out.push('\n');
@@ -1973,6 +2217,10 @@ pub fn iface(c: &Checked) -> String {
                     }
                     if let Some(reason) = c.typed.div_reasons.get(&d.id) {
                         out.push_str(&format!("  // may diverge: {}\n", reason));
+                    }
+                    let carried = carried_divergence(c, d.id);
+                    if !carried.is_empty() {
+                        out.push_str(&format!("  // may diverge if the function given as {} may\n", carried.join(" or ")));
                     }
                 }
                 (ItemKind::Impl(imp), DefKind::Impl) => {

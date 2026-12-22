@@ -1,11 +1,12 @@
 //! The hermetic test cache (PLAN_V1.md §2.4).
 //!
 //! A test result may be reused only when *everything* that could change it
-//! is identical. The key has twelve fields:
+//! is identical. The key has fourteen fields:
 //!
 //! `(semantic_dep_hash, compiler_build_id, runtime_abi_hash, target_triple,
 //!   backend, profile_opt_level, cc_id_and_flags_incl_sanitizers,
-//!   contract_mode, foreign_lib_digests, fixture_digests, seed, samples)`
+//!   contract_mode, caps_scope, run_env, foreign_lib_digests,
+//!   fixture_digests, seed, samples)`
 //!
 //! A live host integration test (`itest`) observes the outside world, so
 //! it is never cacheable: [`HermeticTestKey::eligibility`] returns
@@ -29,6 +30,15 @@ pub struct HermeticTestKey {
     pub profile_opt_level: String,
     pub cc_id_and_flags_incl_sanitizers: String,
     pub contract_mode: String,
+    /// Digest of the scopes (directories, network hosts, environment
+    /// variables) the root's `ker.caps` grants its dependencies (empty
+    /// without one).
+    pub caps_scope: String,
+    /// `NAME=value` settings of the run that can change an outcome
+    /// (order-insensitive): `KER_MEM_LIMIT_MB`, and for a native test the
+    /// working directory relative to the package root and the dynamic-loader
+    /// variables.
+    pub run_env: Vec<String>,
     /// Digests of linked foreign libraries (order-insensitive).
     pub foreign_lib_digests: Vec<String>,
     /// Digests of test fixtures read by the test (order-insensitive).
@@ -39,8 +49,8 @@ pub struct HermeticTestKey {
     pub is_itest: bool,
 }
 
-/// Names of the twelve key fields, in encoding order.
-pub const KEY_FIELDS: [&str; 12] = [
+/// Names of the key fields, in encoding order.
+pub const KEY_FIELDS: [&str; 14] = [
     "semantic_dep_hash",
     "compiler_build_id",
     "runtime_abi_hash",
@@ -49,6 +59,8 @@ pub const KEY_FIELDS: [&str; 12] = [
     "profile_opt_level",
     "cc_id_and_flags_incl_sanitizers",
     "contract_mode",
+    "caps_scope",
+    "run_env",
     "foreign_lib_digests",
     "fixture_digests",
     "seed",
@@ -71,12 +83,12 @@ impl HermeticTestKey {
         v
     }
 
-    /// The key digest over all twelve fields (`None` for an `itest`).
+    /// The key digest over every field (`None` for an `itest`).
     pub fn digest(&self) -> Option<String> {
         if self.is_itest {
             return None;
         }
-        let mut h = HashBuf::new("ker.test-cache-key/v1");
+        let mut h = HashBuf::new("ker.test-cache-key/v2");
         h.u64(KEY_FIELDS.len() as u64);
         h.str(KEY_FIELDS[0]).str(&self.semantic_dep_hash);
         h.str(KEY_FIELDS[1]).str(&self.compiler_build_id);
@@ -86,15 +98,16 @@ impl HermeticTestKey {
         h.str(KEY_FIELDS[5]).str(&self.profile_opt_level);
         h.str(KEY_FIELDS[6]).str(&self.cc_id_and_flags_incl_sanitizers);
         h.str(KEY_FIELDS[7]).str(&self.contract_mode);
-        for (name, list) in [(KEY_FIELDS[8], &self.foreign_lib_digests), (KEY_FIELDS[9], &self.fixture_digests)] {
+        h.str(KEY_FIELDS[8]).str(&self.caps_scope);
+        for (name, list) in [(KEY_FIELDS[9], &self.run_env), (KEY_FIELDS[10], &self.foreign_lib_digests), (KEY_FIELDS[11], &self.fixture_digests)] {
             let list = Self::sorted(list);
             h.str(name).u64(list.len() as u64);
             for d in &list {
                 h.str(d);
             }
         }
-        h.str(KEY_FIELDS[10]).u64(self.seed);
-        h.str(KEY_FIELDS[11]).u64(self.samples as u64);
+        h.str(KEY_FIELDS[12]).u64(self.seed);
+        h.str(KEY_FIELDS[13]).u64(self.samples as u64);
         Some(h.digest())
     }
 

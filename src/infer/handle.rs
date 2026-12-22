@@ -10,6 +10,7 @@ use crate::resolve::*;
 use crate::types::*;
 
 use super::tables::std_adt_name;
+use super::effects::Captures;
 use super::{Collector, EffCtx, HandlerInfo, Infer, OneShotTail, OpenHandler, PendingIrrefutable, VarScope};
 
 impl<'r> Infer<'r> {
@@ -46,9 +47,26 @@ impl<'r> Infer<'r> {
     }
 
 
+    /// A contract may not name the `resume` of a handler outside it, to call
+    /// it or as a value. Whether that was reported.
+    pub(super) fn resume_in_contract(&mut self, b: NodeId, span: Span, called: bool) -> bool {
+        let Some(&(_, cont_mark)) = self.contract_marks.last() else { return false };
+        if self.active_conts[cont_mark.min(self.active_conts.len())..].contains(&b) {
+            return false;
+        }
+        let msg = if called {
+            "A contract or assertion can't resume a handler outside it: `resume` runs the rest of the handled code."
+        } else {
+            "A contract or assertion can't resume a handler outside it, so it can't take its continuation (`resume`) either."
+        };
+        self.error("E_IMPURE_CONTRACT", span, msg).hint = Some("Call `resume(...)` outside the contract or assertion.".into());
+        true
+    }
+
     pub(super) fn resume_expr(&mut self, e: &'r Expr, args: &'r [Expr]) -> Ty {
         let r = self.r;
         let Some(b) = r.resume_of.get(&e.id) else { return Ty::Error };
+        let refused = self.resume_in_contract(*b, e.span, true);
         let kt = self.out.binder_types.get(b).cloned().unwrap_or(Ty::Error);
         match self.s.shallow(&kt) {
             Ty::Fn(params, ret, row) => {
@@ -72,9 +90,12 @@ impl<'r> Infer<'r> {
                 // `resume`'s latent row is excluded from its own
                 // clause's `OneShot` region (PLAN_V1 §1.2), not from
                 // the regions of handlers nested in that clause.
-                let pos = self.cont_pos.get(b).copied();
-                self.collect_from(&row, e.span, Some(pos.unwrap_or(usize::MAX)));
-                self.use_effects_at(&row, e.span, "resume", None, false);
+                // A refused `resume` is reported once, not again for the
+                // effects of the code it would run.
+                if !refused {
+                    let pos = self.cont_pos.get(b).copied();
+                    self.use_call_effects(&row, e.span, "resume", Some(e.id), false, Some(Some(pos.unwrap_or(usize::MAX))));
+                }
                 *ret
             }
             _ => Ty::Error,
@@ -102,8 +123,17 @@ impl<'r> Infer<'r> {
                 return self.with_tensor_set(expr, callee, *bi, args, pat, b, rest, expected);
             }
         }
+        let pmark = self.pending_preds.len();
         let ft = self.expr(callee, None);
-        let n = args.len() + 1;
+        let callee_preds: Vec<_> = self.pending_preds.drain(pmark.min(self.pending_preds.len())..).collect();
+        // `with h.op(args)`: the operation's named and default arguments.
+        let plan = match (callee.as_method(), self.out.insts.get(&callee.id)) {
+            (Some((_, fname, _)), Some(&super::Inst { target: super::Target::Value(op @ ValueRef::Op(_)), .. })) if matches!(expr.kind, ExprKind::Call(..)) => {
+                self.match_dot_args(expr, op, fname, false, &args, true)
+            }
+            _ => None,
+        };
+        let n = plan.as_ref().map_or(args.len(), |m| m.slots.len() + m.overflow.len()) + 1;
         let params: Vec<Ty> = (0..n).map(|_| self.s.fresh_ty()).collect();
         let ret = self.expected_or_fresh(expected);
         let row = self.s.fresh_erow();
@@ -112,9 +142,17 @@ impl<'r> Infer<'r> {
             let msg = format!("`with` needs a function whose last parameter is a function, but this is `{}`.", self.show(&ft));
             self.error("E_TYPE_MISMATCH", expr.span, msg);
         }
-        for (a, p) in args.iter().zip(&params) {
-            self.expr(a, Some(p));
-        }
+        let crosses = self.send_params(&callee_preds, &params);
+        let filled = match &plan {
+            Some(m) => self.matched_args(expr, m, &params, &args, 0),
+            None => {
+                for (a, p) in args.iter().zip(&params) {
+                    self.expr(a, Some(p));
+                }
+                args.iter().copied().enumerate().collect()
+            }
+        };
+        self.check_contract_call(expr.span, Some(callee), None, &args);
         // A4: `with f(args); rest` is `f(args, fn() { rest })`, so the last
         // parameter must accept a thunk; `with p <- f(args); rest` is
         // `f(args, fn(p) { rest })`.
@@ -143,7 +181,8 @@ impl<'r> Infer<'r> {
             }
         };
         let saved = std::mem::replace(&mut self.ambient, lam_row.clone());
-        self.ctx.push(EffCtx::Lambda);
+        let outer_collectors = std::mem::take(&mut self.collectors);
+        self.enter_fn_value();
         let mark = self.scope.len();
         if let (Some(p), Some(pt)) = (pat, k_params.first()) {
             self.pat(p, pt);
@@ -154,16 +193,33 @@ impl<'r> Infer<'r> {
         self.block_from(b, rest, Some(&lam_ret));
         self.scope.truncate(mark);
         self.ctx.pop();
+        self.collectors = outer_collectors;
         self.ambient = saved;
+        for &(k, a) in &filled {
+            if crosses.get(k).copied().unwrap_or(false) {
+                let captured = self.closure_captures(a);
+                self.check_send_captures(captured, a.span);
+            }
+        }
+        if crosses[n - 1] {
+            let captured = Captures::Closure(self.block_captures(b, rest, None));
+            self.check_send_captures(captured, expr.span);
+        }
+        for (p, sp, src) in callee_preds {
+            self.check_pred(&p, sp, src);
+        }
         let name = match &callee.kind {
             ExprKind::Var(p) => p.to_text(),
             _ => "with".into(),
         };
         // The `with` call expression is the call site of the elaborated
         // `f(args, fn() { rest })`: its `Mask`/`Dup` evidence is kept there.
-        self.use_effects_at(&row, expr.span, &name, Some(expr.id), true);
+        let flex = self.callee_row_flexible(callee, false, &row, &params);
+        self.use_call_effects(&row, expr.span, &name, Some(expr.id), flex, None);
         self.out.with_info.insert(expr.id, (Ty::Fn(k_params, Box::new(lam_ret), Box::new(lam_row)), ret.clone()));
-        self.out.expr_types.insert(expr.id, ret.clone());
+        if matches!(expr.kind, ExprKind::Call(..)) {
+            self.out.expr_types.insert(expr.id, ret.clone());
+        }
         ret
     }
 
@@ -180,13 +236,14 @@ impl<'r> Infer<'r> {
         let r = self.r;
         let n0 = self.s.var_count();
         let trail = self.s.trail_start();
-        let sk = self.s.fresh_rigid(name, Kind::Type);
+        let sk = self.scope_var(name);
         let Ty::Rigid(skolem) = sk else { return };
         let label = instanced_label(&r.effect(r.local_state_effect).label);
         let args = vec![t.clone(), sk];
         let outer = self.ambient.clone();
         self.ambient = Ty::RowExt(label.clone(), args.clone(), Box::new(outer.clone()));
         self.var_rows.insert(id, Ty::RowExt(label, args, Box::new(Ty::RowEmpty)));
+        self.active_skolems.push((skolem, n0));
         self.var_scopes.push(VarScope { name: name.to_string(), span, skolem, outer, n0, trail });
     }
 
@@ -199,6 +256,9 @@ impl<'r> Infer<'r> {
         while self.var_scopes.len() > mark {
             let vs = self.var_scopes.pop().expect("var scope");
             let v = vs.skolem;
+            if let Some(pos) = self.active_skolems.iter().rposition(|(rv, _)| *rv == v) {
+                self.active_skolems.remove(pos);
+            }
             let mut escaped = mentions_rigid(&self.s.zonk(result), v) || mentions_rigid(&self.s.zonk(&vs.outer), v);
             if !escaped {
                 let older: Vec<u32> = self.s.trail_since(vs.trail.1).iter().copied().filter(|u| *u < vs.n0).collect();
@@ -243,12 +303,14 @@ impl<'r> Infer<'r> {
         if self.weaken(&row, &amb, span, None).is_empty() {
             return;
         }
-        let msg = format!(
-            "This function value uses the `var` `{}` declared outside it, so it needs that `var`'s scoped state (`LocalState@{}`), but a function value here may only use {}.",
-            name,
-            name,
-            self.show_row(&amb)
-        );
+        let fn_value = self.ctx.iter().rev().find_map(|c| match c {
+            EffCtx::Lambda(n) => Some(*n),
+            _ => None,
+        });
+        if !self.var_uses_reported.insert((b, fn_value)) {
+            return;
+        }
+        let msg = format!("This function value uses the `var` `{}` declared outside it, but a function value here {}.", name, self.allowed_effects(&amb));
         self.error("E_UNHANDLED_EFFECT", span, msg).hint = Some(format!(
             "Pass the closure to a parameter that allows effects (`(...) -> b ! e`), or copy `{}` into a `let` before the closure and use that.",
             name
@@ -269,8 +331,14 @@ impl<'r> Infer<'r> {
             }
         };
         let mut visit = |e: &Expr| note(e.id, &mut used);
+        for c in &f.contracts {
+            crate::totality::visit_expr(&c.expr, &mut visit);
+        }
         crate::totality::visit_block(&f.body, &mut visit);
         let mut places: Vec<NodeId> = Vec::new();
+        for c in &f.contracts {
+            collect_place_ids_expr(&c.expr, &mut places);
+        }
         collect_place_ids(&f.body, &mut places);
         for p in places {
             note(p, &mut used);
@@ -295,7 +363,10 @@ impl<'r> Infer<'r> {
             }
         }
         let eff_args: Vec<Ty> = match effect {
-            Some(eff) => r.effect(eff).params.iter().map(|_| self.s.fresh_ty()).collect(),
+            Some(eff) => {
+                let ei = r.effect(eff);
+                (0..ei.params.len()).map(|i| self.s.fresh(ei.param_kinds.get(i).copied().unwrap_or(Kind::Type))).collect()
+            }
             None => vec![],
         };
         // State.
@@ -316,7 +387,7 @@ impl<'r> Infer<'r> {
                 let ei = r.effect(eff);
                 match &h.as_name {
                     Some((_, name, _)) => {
-                        let sk = self.s.fresh_rigid(&format!("{}@{}", ei.name, name), Kind::Type);
+                        let sk = self.scope_var(name);
                         if let Ty::Rigid(v) = sk {
                             skolem = Some(v);
                         }
@@ -355,10 +426,18 @@ impl<'r> Infer<'r> {
         self.nest += 1;
         let pos = self.nest;
         if has_finally {
-            self.collectors.push(Collector { depth: self.handled.len() + 1, nest: pos + 1, labels: vec![], tails: vec![] });
+            self.collectors.push(Collector { what: "The body of a handler with `finally`".into(), depth: self.handled.len() + 1, nest: pos + 1, labels: vec![], tails: vec![] });
         }
         self.handled.push((label.clone(), label_args.clone()));
+        if let Some(v) = skolem {
+            self.active_skolems.push((v, n0));
+        }
         let bt = self.expr(body, None);
+        if let Some(v) = skolem {
+            if let Some(pos) = self.active_skolems.iter().rposition(|(rv, _)| *rv == v) {
+                self.active_skolems.remove(pos);
+            }
+        }
         self.handled.pop();
         let body_region = if has_finally { self.collectors.pop() } else { None };
         self.scope.truncate(scope_mark);
@@ -370,7 +449,7 @@ impl<'r> Infer<'r> {
         let result = self.expected_or_fresh(expected);
         // Return clause.
         if has_finally {
-            self.collectors.push(Collector { depth: self.handled.len(), nest: pos, labels: vec![], tails: vec![] });
+            self.collectors.push(Collector { what: "The `return` clause of a handler with `finally`".into(), depth: self.handled.len(), nest: pos, labels: vec![], tails: vec![] });
         }
         match &h.ret {
             Some((p, rb)) => {
@@ -387,7 +466,10 @@ impl<'r> Infer<'r> {
                 self.scope.truncate(mark);
             }
             None => {
-                if !self.s.unify(&result, &bt).is_ok() {
+                // A body value that still uses the capability is reported
+                // as its escape below, whatever type is expected.
+                let escapes = skolem.is_some_and(|v| mentions_rigid(&self.s.zonk(&bt), v));
+                if !self.s.unify(&result, &bt).is_ok() && !escapes {
                     let msg = format!("Without a `return(...)` clause the handler returns the body's value (`{}`), but `{}` is expected.", self.show(&bt), self.show(&result));
                     self.error("E_TYPE_MISMATCH", body.span, msg);
                 }
@@ -403,12 +485,20 @@ impl<'r> Infer<'r> {
                 self.error("E_DUPLICATE_CLAUSE", c.op.span, msg);
             }
             covered.push(*o);
-            let modifier = r.op(*o).sig.op_mod();
+            let modifier = r.op(*o).kind;
             let sc = self.out.op_schemes[o.index()].clone();
             let np = eff_args.len();
+            let clause_n0 = self.s.var_count();
+            let (c_was_trail, c_trail_mark) = self.s.trail_start();
             let mut args = eff_args.clone();
+            let mut op_sks = Vec::new();
             for i in np..sc.kinds.len() {
-                args.push(self.s.fresh_rigid(&sc.names[i], sc.kinds[i]));
+                let sk = self.s.fresh_rigid(&sc.names[i], sc.kinds[i]);
+                if let Ty::Rigid(v) = sk {
+                    self.out.op_vars.insert(v, *o);
+                }
+                op_sks.push(sk.clone());
+                args.push(sk);
             }
             let (ptys, ret_b) = match sc.ty.instantiate(&args) {
                 Ty::Fn(p, rt, _) => (p, *rt),
@@ -438,16 +528,16 @@ impl<'r> Infer<'r> {
             // its own effects (not `resume`'s latent row) may not include
             // `multi` operations (PLAN_V1 §1.2).
             if modifier != OpMod::Multi {
-                self.collectors.push(Collector { depth: self.handled.len(), nest: pos, labels: vec![], tails: vec![] });
+                let mlabel = if modifier.as_str().is_empty() { "one-shot" } else { modifier.as_str() };
+                let what = format!("The clause for `{}` (a `{}` operation)", r.op(*o).name, mlabel);
+                self.collectors.push(Collector { what, depth: self.handled.len(), nest: pos, labels: vec![], tails: vec![] });
             }
             self.active_conts.push(c.resume_id);
             self.expr(&c.body, Some(&result));
             self.active_conts.pop();
             if modifier != OpMod::Multi {
                 let region = self.collectors.pop().expect("clause collector");
-                let mlabel = if modifier.as_str().is_empty() { "one-shot" } else { modifier.as_str() };
-                let what = format!("The clause for `{}` (a `{}` operation)", r.op(*o).name, mlabel);
-                self.check_oneshot_region(region, &what);
+                self.check_oneshot_region(region);
             }
             if modifier == OpMod::Plain && !self.tail_resumptive(&c.body, c.resume_id) {
                 let msg = format!(
@@ -458,6 +548,19 @@ impl<'r> Infer<'r> {
                     Some(format!("Declare the operation `ctl {}(...)` if the clause needs to skip `resume`, store it, or run code after it.", r.op(*o).name));
             }
             self.scope.truncate(mark);
+            if !op_sks.is_empty() {
+                let mut escaped = self.skolems_escape(&op_sks, &result, clause_n0, c_trail_mark);
+                if !escaped {
+                    escaped = state_ty.as_ref().is_some_and(|st| self.mentions_skolems(st, &op_sks))
+                        || eff_args.iter().any(|a| self.mentions_skolems(a, &op_sks));
+                }
+                if escaped {
+                    let msg = format!("A type or effect variable of operation `{}` escapes its handler clause (through the handler's result, its state, or an outer variable).", r.op(*o).name);
+                    self.error("E_SKOLEM_ESCAPE", c.body.span, msg).hint =
+                        Some("Keep values of operation-polymorphic types inside the clause and pass them only to `resume(...)`.".into());
+                }
+            }
+            self.s.trail_end(c_was_trail);
         }
         // `finally`: runs once when the handler is left; the body, the
         // `return` clause and `finally` itself must be `OneShot`, or a
@@ -467,47 +570,30 @@ impl<'r> Infer<'r> {
             if let (Some((id, name, _)), Some(st)) = (&h.state, &state_ty) {
                 self.bind(*id, name, st.clone());
             }
-            self.collectors.push(Collector { depth: self.handled.len(), nest: pos, labels: vec![], tails: vec![] });
+            self.collectors.push(Collector { what: "A `finally` clause".into(), depth: self.handled.len(), nest: pos, labels: vec![], tails: vec![] });
             self.expr(&fin.body, None);
             let fin_region = self.collectors.pop().expect("finally collector");
             self.scope.truncate(mark);
             if let Some(b) = body_region {
-                self.check_oneshot_region(b, "The body of a handler with `finally`");
+                self.check_oneshot_region(b);
             }
             if let Some(rr) = ret_region {
-                self.check_oneshot_region(rr, "The `return` clause of a handler with `finally`");
+                self.check_oneshot_region(rr);
             }
-            self.check_oneshot_region(fin_region, "A `finally` clause");
+            self.check_oneshot_region(fin_region);
         }
         // Skolem escape: the instance `s` of a named handler may not leave
-        // the `handle` in its result type, the outer environment (older
-        // type variables), closures or effect-label arguments.
+        // the `handle`: not in the body's value (which leaves the handler,
+        // to the caller or to the `return` clause), its result type, the
+        // outer row, an older type variable (an outer `var`, closure or
+        // binder) or an open handler's instance. Every use of the capability
+        // performs `E@s`, so a value that leaves without the instance in its
+        // type can't use it.
         if let Some(v) = skolem {
-            let mut escaped = mentions_rigid(&self.s.zonk(&result), v) || mentions_rigid(&self.s.zonk(&outer), v);
-            if !escaped {
-                let older: Vec<u32> = self.s.trail_since(trail_mark).iter().copied().filter(|u| *u < n0).collect();
-                escaped = older.iter().any(|u| mentions_rigid(&self.s.zonk(&Ty::Var(*u)), v));
-            }
-            // An enclosing unannotated handler records the instances it
-            // will handle without unifying them yet (`Throw[() -> Int ! {Cap@s}]`).
-            if !escaped {
-                escaped = self.open_handlers.iter().any(|oh| oh.seen.iter().any(|(args, _)| args.iter().any(|a| mentions_rigid(&self.s.zonk(a), v))));
-            }
-            // A closure whose type doesn't mention the instance may still
-            // capture the capability, directly or through `let` aliases
-            // (audit H3).
-            if !escaped {
-                let mut refs = Vec::new();
-                self.value_refs(body, &mut refs);
-                if let Some((_, rb)) = &h.ret {
-                    self.value_refs(rb, &mut refs);
-                }
-                let cap_id = h.as_name.as_ref().map(|(id, _, _)| *id);
-                escaped = refs.iter().any(|b| Some(*b) == cap_id || self.out.binder_types.get(b).is_some_and(|t| mentions_rigid(&self.s.zonk(t), v)));
-            }
-            if escaped {
+            let sk = Ty::Rigid(v);
+            if mentions_rigid(&self.s.zonk(&bt), v) || self.skolems_escape(std::slice::from_ref(&sk), &result, n0, trail_mark) || mentions_rigid(&self.s.zonk(&outer), v) {
                 let name = h.as_name.as_ref().map(|(_, n, _)| n.clone()).unwrap_or_default();
-                let msg = format!("The capability `{}` escapes its `handle`: a value that can still use it (directly, in a closure, or in an effect's type) outlives the handler.", name);
+                let msg = format!("The capability `{}` escapes its `handle`: a value whose type can still use it outlives the handler.", name);
                 self.error("E_SKOLEM_ESCAPE", e.span, msg).hint = Some(format!("Use `{}` only inside the handled body, and return plain data from it.", name));
             }
         }
@@ -517,28 +603,66 @@ impl<'r> Infer<'r> {
             if !missing.is_empty() {
                 let names: Vec<String> = missing.iter().map(|o| format!("`{}`", r.op(*o).name)).collect();
                 let msg = format!("This handler for `{}` doesn't handle {}. A handler must cover every operation of its effect.", r.effect(eff).name, names.join(", "));
-                let stubs: String = missing
+                let stub_list: Vec<String> = missing
                     .iter()
                     .map(|o| {
                         let op = r.op(*o);
                         let ps: Vec<&str> = op.sig.params.iter().map(|_| "_").collect();
-                        format!("{}({}) => ?todo, ", op.name, ps.join(", "))
+                        let rhs = if r.op(*o).kind == OpMod::Plain { "resume(?todo)" } else { "?todo" };
+                        format!("{}({}) => {}", op.name, ps.join(", "), rhs)
                     })
                     .collect();
-                let at = h.span.end.saturating_sub(1);
+                let rbrace = h.span.end.saturating_sub(1);
+                let last_end = h
+                    .clauses
+                    .iter()
+                    .map(|c| c.span.end)
+                    .chain(h.ret.as_ref().map(|(_, b)| b.span.end))
+                    .chain(h.finally.as_ref().map(|f| f.span.end))
+                    .max();
+                let (at, replacement) = match last_end {
+                    Some(prev_end) => {
+                        let tail = self.slice(Span::new(prev_end, rbrace));
+                        let toks = crate::lexer::lex(&tail, self.source).tokens;
+                        if let Some(comma) = toks.iter().find(|t| matches!(t.tok, crate::lexer::Tok::Comma)) {
+                            let comma_end = prev_end + comma.span.end;
+                            (comma_end, format!(" {},", stub_list.join(", ")))
+                        } else {
+                            (prev_end, format!(", {}", stub_list.join(", ")))
+                        }
+                    }
+                    None => (rbrace, format!("{}, ", stub_list.join(", "))),
+                };
                 let d = self.error("E_MISSING_OP", e.span, msg);
                 d.repairs.push(RepairEdit {
                     description: "add the missing clauses".into(),
                     start: at,
                     end: at,
-                    replacement: stubs,
+                    replacement,
                     required_digest: String::new(),
                     applicability: "has-placeholders".into(),
                 });
             }
+            // An effect whose declaration alone hands a function performing
+            // it to the code that performs it is refused whatever the
+            // handler's arguments are: a generic handler of `Src[a]` whose
+            // operation hands in a `Parcel` holding a function performing
+            // `Src[Int]` loops at `a = Int`, though its own `a` is apart
+            // from `Int`. A type variable in a handler's arguments is left
+            // to the data-type rule at the code that takes the value apart.
             if self.out.self_ref_effects.contains(&eff) {
-                let msg = format!("Handling `{}` may not terminate: its operations mention `{}` itself, so a handler can loop forever.", r.effect(eff).name, r.effect(eff).name);
+                let msg = format!("Handling `{}` may not terminate: its operations can hand a function performing `{}` to the code that performs it, so a handler can loop forever.", r.effect(eff).name, r.effect(eff).name);
                 self.require_div(&msg, e.span, "allow `Div` in the enclosing function's effects");
+            } else if !eff_args.is_empty() {
+                self.pending_handles.push(super::PendingHandle {
+                    eff,
+                    eff_args: eff_args.clone(),
+                    span: e.span,
+                    ambient: self.ambient.clone(),
+                    ctx: self.ctx.last().cloned(),
+                    source: self.source,
+                    div: self.div_ctx(),
+                });
             }
         }
         self.out.handlers.insert(
@@ -586,7 +710,8 @@ impl<'r> Infer<'r> {
 
     /// Report `multi` effects (and rigid tails without `OneShot`) collected
     /// in a region that must be one-shot.
-    fn check_oneshot_region(&mut self, region: Collector, what: &str) {
+    fn check_oneshot_region(&mut self, region: Collector) {
+        let what = region.what.as_str();
         let mut reported: HashSet<String> = HashSet::new();
         for (l, span) in region.labels {
             if let Some((eff, op)) = self.multi_op(&l) {
@@ -597,7 +722,7 @@ impl<'r> Infer<'r> {
             }
         }
         for (tail, span, handled) in region.tails {
-            let ob = OneShotTail { tail, handled, span, source: self.source, what: what.to_string() };
+            let ob = OneShotTail { tail, handled, span, source: self.source, what: what.to_string(), givens: self.pred_givens.clone() };
             self.check_oneshot_tail(ob, true, &mut reported);
         }
     }
@@ -615,7 +740,7 @@ fn mentions_rigid(t: &Ty, v: u32) -> bool {
     found
 }
 
-impl Infer<'_> {
+impl<'r> Infer<'r> {
     /// Fable Stage-2 rule for a call-like clause: every control-flow path
     /// ends in a tail `resume(...)` or in an expression of type `Never`
     /// (`throw(...)`, another `-> Never` operation), and `resume` is
@@ -666,9 +791,9 @@ impl Infer<'_> {
                         }
                     }
                 }
-                // A local function may not capture the continuation.
+                // A local function (including its contracts) may not capture the continuation.
                 Stmt::Fn(f) => {
-                    let mut ok = true;
+                    let mut ok = f.contracts.iter().all(|c| no_resume(&c.expr));
                     crate::totality::visit_block(&f.body, &mut |y| ok &= no_resume(y));
                     if !ok {
                         return false;
@@ -700,5 +825,12 @@ fn collect_place_ids(b: &Block, out: &mut Vec<NodeId>) {
         if let Stmt::Assign { target, .. } = s {
             out.push(target.id);
         }
+    });
+}
+
+fn collect_place_ids_expr(e: &Expr, out: &mut Vec<NodeId>) {
+    crate::totality::for_each_child(e, &mut |c| match c {
+        crate::totality::Child::Expr(x) => collect_place_ids_expr(x, out),
+        crate::totality::Child::Block(b) => collect_place_ids(b, out),
     });
 }

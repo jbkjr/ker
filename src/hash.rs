@@ -48,11 +48,14 @@ pub fn digest_program(r: &Resolved) -> Digests {
         out.def.insert(d.id, to_hex(&sha256(&enc.buf)));
     }
     // SCCs come dependencies-first, so every external dependency's digest is
-    // known when its dependents' component is hashed.
+    // known when its dependents' component is hashed. They are taken over
+    // every dependency, the defaults a function owns included, not only
+    // over calls.
     let key = |d: DefId| -> String { format!("{}:{}", r.def(d).kind.as_str(), r.def(d).qualified) };
     // Dependencies include the impl methods trait dispatch selects (review
     // S9), so editing an impl changes the `dep_digest` of its callers.
     let graph = r.graph_with_dispatch();
+    let graph = crate::resolve::DepGraph::new(graph.edges.iter().map(|e| e.iter().copied().collect()).collect());
     for scc in &graph.sccs {
         // A lone definition's own name is not part of its meaning (a
         // self-call is encoded as `self`); members of a mutually recursive
@@ -269,7 +272,9 @@ impl<'r> Enc<'r> {
                 }
                 self.tyvars = e.params.clone();
                 self.n(e.params.len() as u64);
-                self.op_sigs(&e.ops);
+                let eid = self.r.def(self.me).effect_id.expect("an effect item defines an effect");
+                let kinds: Vec<OpMod> = self.r.effect(eid).ops.iter().map(|o| self.r.op(*o).kind).collect();
+                self.op_sigs(&e.ops, &kinds);
                 self.laws(&e.laws);
             }
             (ItemKind::Trait(t), _) => {
@@ -288,7 +293,8 @@ impl<'r> Enc<'r> {
                         self.s(n);
                     }
                 }
-                self.op_sigs(&t.methods);
+                // A trait method is called like a function: `plain`.
+                self.op_sigs(&t.methods, &vec![OpMod::Plain; t.methods.len()]);
                 self.laws(&t.laws);
             }
             (ItemKind::Test(t), _) => {
@@ -355,13 +361,13 @@ impl<'r> Enc<'r> {
         }
     }
 
-    fn op_sigs(&mut self, ops: &[OpSig]) {
+    fn op_sigs(&mut self, ops: &[OpSig], kinds: &[OpMod]) {
         self.n(ops.len() as u64);
-        for o in ops {
+        for (o, kind) in ops.iter().zip(kinds) {
             self.attrs(&o.attrs);
             // The operation kind (`plain` / `ctl` / `multi` / `never`)
             // decides what its handler clauses may do.
-            self.tag(o.op_mod().kind_name());
+            self.tag(kind.kind_name());
             if let Some(b) = &o.default_body {
                 self.tag("default");
                 self.block(b);

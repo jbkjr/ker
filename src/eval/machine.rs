@@ -2,11 +2,13 @@
 //! handling (`perform`/`resume`/`handle`/`mask`/`dup`), and the liveness
 //! pre-pass.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
+use crate::caps_scope::{CapsScope, CapsSlice};
 use crate::core_ir::*;
 use crate::host::{EvalStats, HostEnv};
 use crate::span::Span;
@@ -17,7 +19,7 @@ use super::trap::{EvalError, TrapCategory, KEY_ERROR_PREFIX};
 /// million nested calls.
 pub(crate) const MAX_EVAL_FRAMES: usize = 2_000_000;
 
-use super::value::{compare_checked, key_cmp_checked, register_collections, show, type_name, ClosureValue, Value, MAX_VALUE_DEPTH};
+use super::value::{key_cmp_checked, register_collections, show, type_name, ClosureValue, Value, MAX_VALUE_DEPTH};
 
 /// The life cycle of a continuation, tracked explicitly (never inferred
 /// from `Rc` counts, so an aliased one-shot continuation can't be resumed
@@ -40,6 +42,8 @@ pub struct ContValue<'p> {
     /// May be resumed more than once (the operation is `multi`).
     multi: bool,
     state: std::cell::Cell<ContState>,
+    /// The dynamic `ker.caps` scope of `frames`.
+    caps: CapsSlice,
 }
 
 impl<'p> ContValue<'p> {
@@ -111,7 +115,7 @@ fn rhs_locals(r: &IrRhs, out: &mut Vec<u32>) {
                 atom_local(t, out);
             }
         }
-        IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => rhs_locals(body, out),
+        IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => rhs_locals(body, out),
         IrRhs::Loop { .. } | IrRhs::Continue { .. } => {}
         IrRhs::Record(fs) => fs.iter().for_each(|(_, a)| atom_local(a, out)),
         IrRhs::RecordUpdate { base, fields } => {
@@ -237,7 +241,7 @@ fn live(e: &IrExpr, after: &HashSet<u32>, out: &mut HashMap<usize, Vec<u32>>, cx
                 out.remove(&key);
             }
             match r {
-                IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => r = body,
+                IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => r = body,
                 _ => break,
             }
         }
@@ -265,8 +269,9 @@ enum Frame<'p> {
     /// with `behind = k > 0` (`MaskBehind`), only those that already carry
     /// at least `k` pending skips here.
     Mask(&'p EffectKey, u32),
-    /// Evidence: cancels one pending `Mask` skip of this label.
-    Dup(&'p EffectKey),
+    /// Evidence: general per-label depth reindexing `d -> map[d]` (for
+    /// `d < map.len()`) or `tail_base + (d - map.len())` (otherwise).
+    Reindex(&'p EffectKey, &'p [u32], u32),
     /// A `finally` that no longer belongs to an installed handler: the
     /// own `finally` of a handler whose clause is running (or of the head
     /// handler of a dropped continuation). A value returning through it, or
@@ -290,6 +295,9 @@ enum Frame<'p> {
     /// is unwound (its `finally` clauses run, innermost first, each under
     /// its own enclosing handlers).
     ClauseEnd(Rc<ContValue<'p>>),
+    /// Return boundary of a non-empty `par_map`: verify the result carries
+    /// no captured continuation, matching native `kt_par_map`'s transfer check.
+    ParMapResult,
 }
 
 /// An unwind in progress: frames are popped one at a time from the top,
@@ -334,8 +342,11 @@ struct HandlerFrame<'p> {
     args: &'p [IrType],
     /// Reached only by performs that target `prompt`.
     scoped: bool,
+    /// Where it sits in the dynamic `ker.caps` scope.
+    scope: u64,
     caps: Rc<HandlerCaps<'p>>,
     state: Option<Value<'p>>,
+    state_ty: Option<&'p IrType>,
     fin: Option<Rc<FinState<'p>>>,
 }
 
@@ -388,11 +399,14 @@ pub(crate) struct Machine<'p, 'h> {
     moves: &'p Moves,
     pub(super) host: &'h mut dyn HostEnv,
     /// v1.2 Wave 6A (DB-1): the dynamic `ker.caps` scope, the restricted
-    /// packages whose code is active on the stack (`\u{1}`-separated, see
-    /// `crate::pkg::scope` and [`crate::host::caps_dyn_union`]).
-    pub(super) caps_dyn: String,
+    /// packages whose code is active on the stack (see `crate::pkg::scope`).
+    pub(super) caps_scope: CapsScope,
     /// `None` until the global's initializer has run.
     globals: Vec<Option<Value<'p>>>,
+    /// Globals whose initializers trapped with `E_EVAL_FOREIGN` during
+    /// `init_globals_for_tests`, so pure tests can still run while any test
+    /// reading one of them traps with `E_EVAL_FOREIGN`.
+    foreign_globals: HashSet<GlobalId>,
     /// Set when an operand reads a global before its initializer finished
     /// (impossible in checked programs: cyclic constants are rejected
     /// statically); the run loop turns it into a trap.
@@ -410,19 +424,36 @@ pub(crate) struct Machine<'p, 'h> {
     pub(super) empty: Rc<[Value<'p>]>,
     pub(super) option_ty: Option<TypeIdx>,
     pub(super) ordering_ty: Option<TypeIdx>,
+    /// The environment variables the `Process.spawn` that follows a
+    /// restricted package's `CapsScope.scope_spawn` may pass on (see
+    /// [`crate::host::caps_scope_spawn`]). The instrumentation performs only
+    /// `CapsScope` operations between the two, so the next other operation,
+    /// whoever handles it, consumes the list.
+    pub(super) spawn_inherit: Option<Vec<String>>,
     /// v0.8: the compile-time AD tracer, while one is recording.
     pub(crate) tracer: Option<Box<super::trace::Tracer>>,
     /// Step count at which a trace gives up (`E_AD_UNBOUNDED_MULTI`).
     pub(crate) trace_budget: u64,
-    /// Hand-written core-trait impls by type (`Program::core_impls`).
-    pub(super) core: HashMap<(TypeIdx, CoreTrait), FnId>,
+    /// Hand-written core-trait impls by data type and trait, each with the
+    /// type arguments it is registered at (`Program::core_impls`).
+    pub(super) core: HashMap<(TypeIdx, CoreTrait), Vec<&'p CoreImpl>>,
     /// v0.4-rc3: the law harness's evaluator intrinsics (functions the
     /// resolver generates as `$law::begin` / `$law::snapshot` /
     /// `$law::reject`), by function.
     law_fns: Vec<(FnId, LawIntrinsic)>,
-    /// The stack depth `$law::begin` recorded: `$law::snapshot` reads the
-    /// state of every handler installed above it.
-    law_base: usize,
+    /// The stack depth `$law::begin` recorded (`None` outside a law observation).
+    law_base: Option<usize>,
+    /// Prompts of handlers enclosing the law body (marked by `$law::mark`),
+    /// outermost first, excluding `E::record` and handlers local to the law side.
+    law_prompts: Vec<u64>,
+    /// Final states (and their concrete `IrType`s) of marked handlers, recorded as each exits.
+    law_states: HashMap<u64, Vec<(Value<'p>, Option<&'p IrType>)>>,
+    /// Unresumed `multi` continuations that left their clause while still `ContState::Live`:
+    /// recorded at `LawIntrinsic::Snapshot` only if never resumed before the snapshot.
+    law_unresumed_multi: Vec<Rc<ContValue<'p>>>,
+    /// Per-snapshot state type lists captured during one effect-law run
+    /// (`[0]` = LHS, `[1]` = RHS), used by `law_equal_for`.
+    law_snapshots: Vec<Vec<Option<&'p IrType>>>,
     /// The stack length at which the depth limit is checked next (see
     /// `run`): [`MAX_EVAL_FRAMES`] until constructor-continuation frames
     /// push the stack past it.
@@ -442,15 +473,17 @@ pub(crate) struct Machine<'p, 'h> {
     par_map_fns: Vec<FnId>,
 }
 
-/// v1.0-final (Fable H1): whether `v` holds a continuation anywhere, through
-/// data and closures' captures: what native `kt_header_mark_shared` refuses
-/// to publish to another thread. Each shared node is visited once.
-fn holds_continuation(v: &Value) -> bool {
+/// Whether `v` holds a value bound to its thread anywhere, through data and
+/// closures' captures: a continuation, or a device tensor (`device_tensor`
+/// is its type). Native `kt_header_mark_shared` and `kt_xfer_pack` refuse to
+/// move such a value to another thread. Each shared node is visited once.
+pub(super) fn holds_thread_bound(v: &Value, device_tensor: Option<TypeIdx>) -> bool {
     let mut seen: HashSet<*const ()> = HashSet::new();
     let mut work: Vec<&Value> = vec![v];
     while let Some(v) = work.pop() {
         match v {
             Value::Cont(_) => return true,
+            Value::Ctor(t, _, _) if Some(*t) == device_tensor => return true,
             Value::Tuple(xs) | Value::Ctor(_, _, xs) => {
                 if seen.insert(Rc::as_ptr(xs) as *const ()) {
                     work.extend(xs.iter());
@@ -485,8 +518,9 @@ fn holds_continuation(v: &Value) -> bool {
 enum LawIntrinsic {
     /// Mark the stack depth below which handlers are the harness's own.
     Begin,
-    /// The state of every stateful handler frame (handler `state` and
-    /// captured `var` cells) installed above the mark, outermost first.
+    /// Record prompts of all handler frames installed above `law_base`.
+    Mark,
+    /// Return the recorded final states of marked handlers after the handler exits.
     Snapshot,
     /// `reject()`: a `requires` guard rejected the sample, which is
     /// discarded (the trap the property runner counts as a rejection; Astra
@@ -494,23 +528,25 @@ enum LawIntrinsic {
     Reject,
 }
 
-/// The trap message of a sample a law's `requires` guard rejected (the
-/// one `proptest` counts as a rejection, not a failure).
-const REQUIRES_REJECTED: &str = "ker:requires-rejected";
+/// The trap code of a sample the law harness discarded (`reject()`):
+/// `proptest` counts it as a rejection, not a failure. Only the intrinsic
+/// raises it.
+pub const PROP_REJECTED: &str = "E_PROP_REJECTED";
 
 pub(super) type R<T> = Result<T, EvalError>;
 
 impl<'p, 'h> Machine<'p, 'h> {
     pub(crate) fn new(prog: &'p Program, moves: &'p Moves, host: &'h mut dyn HostEnv) -> Machine<'p, 'h> {
         register_collections(prog);
-        let option_ty = prog.types.iter().find(|t| t.name == "Option" || t.name == "std::Option").map(|t| t.id);
-        let ordering_ty = prog.types.iter().find(|t| t.name == "Ordering" || t.name == "std::Ordering").map(|t| t.id);
+        let option_ty = prog.std_type("Option");
+        let ordering_ty = prog.std_type("Ordering");
         Machine {
             prog,
             moves,
             host,
-            caps_dyn: String::new(),
+            caps_scope: CapsScope::default(),
             globals: Vec::new(),
+            foreign_globals: HashSet::new(),
             uninit_read: std::cell::Cell::new(None),
             stack: Vec::new(),
             env: Vec::new(),
@@ -523,15 +559,24 @@ impl<'p, 'h> Machine<'p, 'h> {
             empty: Rc::from(Vec::new()),
             option_ty,
             ordering_ty,
+            spawn_inherit: None,
             tracer: None,
             trace_budget: u64::MAX,
-            core: prog.core_impls.iter().map(|c| ((c.ty, c.trait_), c.func)).collect(),
+            core: {
+                let mut map: HashMap<(TypeIdx, CoreTrait), Vec<&'p CoreImpl>> = HashMap::new();
+                for c in &prog.core_impls {
+                    map.entry((c.ty, c.trait_)).or_default().push(c);
+                }
+                map
+            },
             law_fns: prog
                 .functions
                 .iter()
                 .filter_map(|f| {
                     let k = if f.name.contains("$law::begin") {
                         LawIntrinsic::Begin
+                    } else if f.name.contains("$law::mark") {
+                        LawIntrinsic::Mark
                     } else if f.name.contains("$law::snapshot") {
                         LawIntrinsic::Snapshot
                     } else if f.name.contains("$law::reject") {
@@ -542,7 +587,11 @@ impl<'p, 'h> Machine<'p, 'h> {
                     Some((f.id, k))
                 })
                 .collect(),
-            law_base: 0,
+            law_base: None,
+            law_prompts: Vec::new(),
+            law_states: HashMap::new(),
+            law_unresumed_multi: Vec::new(),
+            law_snapshots: Vec::new(),
             depth_limit: MAX_EVAL_FRAMES,
             fn_class: vec![u32::MAX; prog.functions.len()],
             class_ids: HashMap::new(),
@@ -564,21 +613,30 @@ impl<'p, 'h> Machine<'p, 'h> {
         }
     }
 
+    /// [`holds_thread_bound`] for this program's device tensor type.
+    pub(super) fn thread_bound(&self, v: &Value<'p>) -> bool {
+        holds_thread_bound(v, self.prog.std_type("DeviceTensor"))
+    }
+
     /// v0.6 `prim::isolate_run`: call closure `f` with no arguments under a
     /// trap boundary. A trap (any category but an uncaught `Throw`, which
     /// a pure thunk cannot raise) becomes `Err((category, message))`; the
     /// machine's own stack is restored either way.
     pub(super) fn isolate_call(&mut self, f: &Value<'p>) -> R<Result<Value<'p>, (String, String)>> {
         let Value::Closure(c) = f else { return Err(self.internal("isolate::run: not a closure")) };
-        // v1.0-final (Fable H1): a continuation the checker could not see
-        // (smuggled through a destructuring `let`) cannot cross to the
-        // isolate, as native `kt_xfer_pack` refuses it.
-        if holds_continuation(f) {
+        // A value bound to its thread cannot cross to the isolate, as native
+        // `kt_xfer_pack` refuses it.
+        if self.thread_bound(f) {
             return Ok(Err(("internal".to_string(), "the input cannot cross the isolate boundary".to_string())));
         }
         let (func, caps) = (c.func, c.captures.clone());
         match self.call_nested(func, caps) {
-            Ok(v) => Ok(Ok(v)),
+            Ok(v) => {
+                if self.thread_bound(&v) {
+                    return Ok(Err(("internal".to_string(), "the result cannot cross the isolate boundary".to_string())));
+                }
+                Ok(Ok(v))
+            }
             Err(e) if e.is_unhandled_throw || self.host.fatal_error().is_some() => Err(e),
             Err(e) => Ok(Err((crate::eval::trap::trap_info_category(e.category).to_string(), e.message))),
         }
@@ -630,26 +688,73 @@ impl<'p, 'h> Machine<'p, 'h> {
         c
     }
 
+    /// Whether `f` is a handler whose final state the running law compares.
+    fn law_marked(&self, f: &Frame<'p>) -> bool {
+        self.law_base.is_some() && matches!(f, Frame::Handler(h) if self.law_prompts.contains(&h.prompt))
+    }
+
+    /// Mark the handlers installed above the running law's base.
+    fn mark_law_handlers(&mut self) {
+        let Some(base) = self.law_base else { return };
+        for f in &self.stack[base.min(self.stack.len())..] {
+            if let Frame::Handler(h) = f {
+                if !self.law_prompts.contains(&h.prompt) {
+                    self.law_prompts.push(h.prompt);
+                }
+            }
+        }
+    }
+
+    fn record_law_handler_state(&mut self, h: &HandlerFrame<'p>) {
+        if self.law_base.is_some() && self.law_prompts.contains(&h.prompt) {
+            if let Some(s) = &h.state {
+                self.law_states.entry(h.prompt).or_default().push((s.clone(), h.state_ty));
+            }
+        }
+    }
+
     /// Run a law-harness intrinsic in place of entering its function.
     fn law_intrinsic(&mut self, k: LawIntrinsic) -> R<Step<'p>> {
         match k {
             LawIntrinsic::Begin => {
                 // The call's own return frame (if any) is popped on return.
-                self.law_base = self.stack.len().saturating_sub(usize::from(matches!(self.stack.last(), Some(Frame::Let { .. }))));
+                let base = self.stack.len().saturating_sub(usize::from(matches!(self.stack.last(), Some(Frame::Let { .. }))));
+                self.law_base = Some(base);
+                self.law_prompts.clear();
+                self.law_states.clear();
+                self.law_unresumed_multi.clear();
+                Ok(Step::Return(Value::Unit))
+            }
+            LawIntrinsic::Mark => {
+                self.mark_law_handlers();
                 Ok(Step::Return(Value::Unit))
             }
             LawIntrinsic::Snapshot => {
-                let base = self.law_base.min(self.stack.len());
-                let states: Vec<Value<'p>> = self.stack[base..]
-                    .iter()
-                    .filter_map(|f| match f {
-                        Frame::Handler(h) => h.state.clone(),
-                        _ => None,
-                    })
-                    .collect();
+                let unresumed = std::mem::take(&mut self.law_unresumed_multi);
+                for k in unresumed {
+                    if k.state.get() == ContState::Live {
+                        for f in k.frames.borrow().iter().rev() {
+                            if let Frame::Handler(h) = f {
+                                self.record_law_handler_state(h);
+                            }
+                        }
+                    }
+                }
+                self.law_base = None;
+                let prompts = std::mem::take(&mut self.law_prompts);
+                let mut recorded = std::mem::take(&mut self.law_states);
+                let mut states = Vec::with_capacity(prompts.len());
+                let mut tys = Vec::with_capacity(prompts.len());
+                for p in prompts {
+                    for (v, t) in recorded.remove(&p).unwrap_or_default() {
+                        states.push(v);
+                        tys.push(t);
+                    }
+                }
+                self.law_snapshots.push(tys);
                 Ok(Step::Return(Value::Array(Rc::new(states))))
             }
-            LawIntrinsic::Reject => Err(self.trap(TrapCategory::Internal, "E_TRAP", REQUIRES_REJECTED)),
+            LawIntrinsic::Reject => Err(self.trap(TrapCategory::Internal, PROP_REJECTED, "a law's sample was rejected")),
         }
     }
 
@@ -663,9 +768,9 @@ impl<'p, 'h> Machine<'p, 'h> {
         // The nested call (an isolate, a builtin's callback) starts in the
         // caller's dynamic `ker.caps` scope; a trap inside it never leaves
         // its packages behind.
-        let caps_dyn = self.caps_dyn.clone();
+        let caps_scope = self.caps_scope.clone();
         let r = self.enter(func, args).and_then(|s| self.run(s));
-        self.caps_dyn = caps_dyn;
+        self.caps_scope = caps_scope;
         self.stack = stack;
         self.env = env;
         self.pending_ev = ev;
@@ -674,10 +779,10 @@ impl<'p, 'h> Machine<'p, 'h> {
         r
     }
 
-    /// `v` with every nested value whose type has a hand-written `Show`
-    /// replaced by that impl's text.
-    pub(super) fn shown(&mut self, v: &Value<'p>) -> R<Value<'p>> {
-        self.shown_at(v, 0)
+    /// `v`, a value of static type `ty`, with every nested value whose type
+    /// has a hand-written `Show` replaced by that impl's text.
+    pub(super) fn shown(&mut self, v: &Value<'p>, ty: Option<&IrType>) -> R<Value<'p>> {
+        self.shown_at(v, ty, 0)
     }
 
     /// The trap for a continuation stack past [`MAX_EVAL_FRAMES`] (Fable
@@ -695,261 +800,282 @@ impl<'p, 'h> Machine<'p, 'h> {
         self.trap(TrapCategory::StackOverflow, "E_TRAP_STACK_OVERFLOW", format!("stack overflow: a value is nested more than {} levels deep to compare, show or use as a key.", MAX_VALUE_DEPTH))
     }
 
-    fn shown_at(&mut self, v: &Value<'p>, depth: usize) -> R<Value<'p>> {
+    fn shown_at(&mut self, v: &Value<'p>, ty: Option<&IrType>, depth: usize) -> R<Value<'p>> {
         if depth > MAX_VALUE_DEPTH {
             return Err(self.too_deep());
         }
         let d = depth + 1;
         Ok(match v {
-            Value::Ctor(ty, _, fs) => {
-                if let Some(f) = self.core.get(&(*ty, CoreTrait::Show)).copied() {
-                    let r = self.call_nested(f, vec![v.clone()])?;
-                    return Ok(match &r {
-                        Value::Str(s) => Value::Shown(s.clone()),
-                        _ => r,
-                    });
-                }
-                if fs.is_empty() {
-                    return Ok(v.clone());
-                }
+            Value::Ctor(..) => {
                 // Walk the spine of last fields iteratively (long lists),
                 // recursing only into the other fields; rebuild bottom-up.
                 let mut spine: Vec<(TypeIdx, u32, Vec<Value<'p>>)> = Vec::new();
-                let mut cur = v;
-                while let Value::Ctor(ty, tag, fs) = cur {
-                    if fs.is_empty() || self.core.contains_key(&(*ty, CoreTrait::Show)) {
-                        break;
+                let (mut cur, mut cur_ty) = (v, ty.cloned());
+                let mut acc = loop {
+                    let Value::Ctor(t, tag, fs) = cur else { break self.shown_at(cur, cur_ty.as_ref(), d)? };
+                    if let Some(f) = self.core_impl(*t, CoreTrait::Show, cur_ty.as_ref(), false)? {
+                        let r = self.call_nested(f, vec![cur.clone()])?;
+                        break match &r {
+                            Value::Str(s) => Value::Shown(s.clone()),
+                            _ => r,
+                        };
                     }
-                    let n = fs.len();
-                    let prefix: Vec<Value<'p>> = fs[..n - 1].iter().map(|x| self.shown_at(x, d)).collect::<R<_>>()?;
-                    spine.push((*ty, *tag, prefix));
-                    cur = &fs[n - 1];
-                }
-                let mut acc = self.shown_at(cur, d)?;
+                    let Some(n) = fs.len().checked_sub(1) else { break cur.clone() };
+                    let mut ftys = self.field_tys(cur_ty.as_ref(), *t, *tag);
+                    let prefix: Vec<Value<'p>> = fs[..n].iter().enumerate().map(|(i, x)| self.shown_at(x, ftys.get(i), d)).collect::<R<_>>()?;
+                    spine.push((*t, *tag, prefix));
+                    cur_ty = (ftys.len() > n).then(|| ftys.swap_remove(n));
+                    cur = &fs[n];
+                };
                 while let Some((ty, tag, mut fields)) = spine.pop() {
                     fields.push(acc);
                     acc = Value::Ctor(ty, tag, Rc::from(fields));
                 }
                 acc
             }
-            Value::Tuple(xs) => Value::Tuple(Rc::from(xs.iter().map(|x| self.shown_at(x, d)).collect::<R<Vec<_>>>()?)),
-            Value::Array(xs) => Value::Array(Rc::new(xs.iter().map(|x| self.shown_at(x, d)).collect::<R<Vec<_>>>()?)),
-            Value::Record(fs) => Value::Record(Rc::from(fs.iter().map(|(l, x)| Ok((*l, self.shown_at(x, d)?))).collect::<R<Vec<_>>>()?)),
+            Value::Tuple(xs) => {
+                let ts = match ty {
+                    Some(IrType::Tuple(ts)) => ts.as_slice(),
+                    _ => &[],
+                };
+                Value::Tuple(Rc::from(xs.iter().enumerate().map(|(i, x)| self.shown_at(x, ts.get(i), d)).collect::<R<Vec<_>>>()?))
+            }
+            Value::Array(xs) => {
+                let et = match ty {
+                    Some(IrType::Array(e)) => Some(&**e),
+                    _ => None,
+                };
+                Value::Array(Rc::new(xs.iter().map(|x| self.shown_at(x, et, d)).collect::<R<Vec<_>>>()?))
+            }
+            Value::Record(fs) => {
+                let fts = match ty {
+                    Some(IrType::Record(fts)) => fts.as_slice(),
+                    _ => &[],
+                };
+                Value::Record(Rc::from(fs.iter().enumerate().map(|(i, (l, x))| Ok((*l, self.shown_at(x, fts.get(i).map(|(_, t)| t), d)?))).collect::<R<Vec<_>>>()?))
+            }
             other => other.clone(),
         })
     }
 
-    /// Are two law observations the same (v0.4-rc4b, Fable High)? Values
-    /// of a data type with a hand-written `Eq` impl (registered in
-    /// `Program::core_impls`) are compared with that impl wherever they
-    /// occur, so a handler state or result is compared as its type defines
-    /// equality; everything else is compared structurally with the key
-    /// order (NaN equal to itself; closures by code class, then captures,
-    /// themselves compared this way; continuations by identity).
-    pub(crate) fn law_equal(&mut self, a: &Value<'p>, b: &Value<'p>) -> R<bool> {
-        self.law_equal_at(a, b, 0)
+    /// The field types of constructor `tag` of data type `t` at static type
+    /// `ty` (empty when `ty` does not name `t`'s arguments).
+    fn field_tys(&self, ty: Option<&IrType>, t: TypeIdx, tag: u32) -> Vec<IrType> {
+        match ty {
+            Some(IrType::Adt(at, args)) if *at == t => self.prog.types.get(t.index()).and_then(|td| td.ctors.get(tag as usize)).map(|c| c.fields.iter().map(|f| f.subst(args)).collect()).unwrap_or_default(),
+            _ => Vec::new(),
+        }
     }
 
-    fn law_equal_at(&mut self, a: &Value<'p>, b: &Value<'p>, depth: usize) -> R<bool> {
-        if depth > MAX_VALUE_DEPTH {
-            return Err(self.too_deep());
-        }
-        let (mut a, mut b) = (a, b);
-        loop {
-            let (xs, ys): (&[Value<'p>], &[Value<'p>]) = match (a, b) {
-                (Value::Ctor(t1, _, _), Value::Ctor(t2, _, _)) if t1 == t2 && self.core.contains_key(&(*t1, CoreTrait::Eq)) => {
-                    let f = self.core[&(*t1, CoreTrait::Eq)];
-                    let r = self.call_nested(f, vec![a.clone(), b.clone()])?;
-                    return Ok(matches!(r, Value::Bool(true)));
-                }
-                (Value::Ctor(t1, c1, f1), Value::Ctor(t2, c2, f2)) => {
-                    if t1 != t2 || c1 != c2 || f1.len() != f2.len() {
+    /// Are two effect-law observations the same? A law compares values
+    /// structurally, except that a value of a data type with a hand-written
+    /// `Eq` impl that has no type parameters is compared with that impl.
+    /// The result is compared at the law function's result type, each
+    /// handler state at the type its handler declared (`law_snapshots`).
+    pub(crate) fn law_equal_for(&mut self, a: &Value<'p>, b: &Value<'p>, func: FnId) -> R<bool> {
+        let part_ty = self.prog.functions.get(func.index()).and_then(|f| match &f.ret {
+            IrType::Tuple(ts) => ts.first(),
+            _ => None,
+        });
+        // An equivalence law with handler state: each side is
+        // `(result, entered, finished, states)`.
+        if let ([snap_l, snap_r], Value::Tuple(oa), Value::Tuple(ob)) = (self.law_snapshots.as_slice(), a, b) {
+            if let (4, 4, Value::Array(sa), Value::Array(sb)) = (oa.len(), ob.len(), &oa[3], &ob[3]) {
+                let (snap_l, snap_r) = (snap_l.clone(), snap_r.clone());
+                let tys = match part_ty {
+                    Some(IrType::Tuple(ts)) => Some(ts.as_slice()),
+                    _ => None,
+                };
+                for i in 0..3 {
+                    if !self.law_same(&oa[i], &ob[i], tys.and_then(|t| t.get(i)))? {
                         return Ok(false);
                     }
-                    let n = f1.len();
-                    if n == 0 {
-                        return Ok(true);
-                    }
-                    for (x, y) in f1[..n - 1].iter().zip(&f2[..n - 1]) {
-                        if !self.law_equal_at(x, y, depth + 1)? {
-                            return Ok(false);
-                        }
-                    }
-                    // Loop on the last field instead of recursing (long lists).
-                    a = &f1[n - 1];
-                    b = &f2[n - 1];
-                    continue;
                 }
-                (Value::Tuple(xs), Value::Tuple(ys)) => (&xs[..], &ys[..]),
-                (Value::Array(xs), Value::Array(ys)) => (&xs[..], &ys[..]),
-                (Value::Record(xs), Value::Record(ys)) => {
-                    if xs.len() != ys.len() || xs.iter().zip(ys.iter()).any(|((l, _), (k, _))| l != k) {
-                        return Ok(false);
-                    }
-                    let xv: Vec<Value<'p>> = xs.iter().map(|(_, v)| v.clone()).collect();
-                    let yv: Vec<Value<'p>> = ys.iter().map(|(_, v)| v.clone()).collect();
-                    if xv.len() != yv.len() {
-                        return Ok(false);
-                    }
-                    for (x, y) in xv.iter().zip(&yv) {
-                        if !self.law_equal_at(x, y, depth + 1)? {
-                            return Ok(false);
-                        }
-                    }
-                    return Ok(true);
-                }
-                (Value::Closure(x), Value::Closure(y)) if x.class == y.class => (&x.captures[..], &y.captures[..]),
-                _ => return Ok(key_cmp_checked(a, b).map_err(|_| self.too_deep())? == Ordering::Equal),
-            };
-            if xs.len() != ys.len() {
-                return Ok(false);
-            }
-            for (x, y) in xs.iter().zip(ys) {
-                if !self.law_equal_at(x, y, depth + 1)? {
+                if sa.len() != sb.len() {
                     return Ok(false);
                 }
+                for (i, (x, y)) in sa.iter().zip(sb.iter()).enumerate() {
+                    // States of handlers of different state types differ.
+                    let ty = match (snap_l.get(i).copied().flatten(), snap_r.get(i).copied().flatten()) {
+                        (Some(tl), Some(tr)) if tl == tr => tl,
+                        _ => return Ok(false),
+                    };
+                    if !self.law_same(x, y, Some(ty))? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
             }
-            return Ok(true);
         }
+        self.law_same(a, b, part_ty)
     }
 
-    /// Structural comparison that calls hand-written `Eq` (when `eq_only`)
-    /// or `Ord` impls on the values nested inside.
-    pub(super) fn compare_hooked(&mut self, a: &Value<'p>, b: &Value<'p>, eq_only: bool) -> R<Option<Ordering>> {
-        self.compare_hooked_at(a, b, eq_only, 0)
+    /// [`Machine::law_equal_for`] of two values of static type `ty`.
+    fn law_same(&mut self, a: &Value<'p>, b: &Value<'p>, ty: Option<&IrType>) -> R<bool> {
+        if self.core.is_empty() {
+            return Ok(key_cmp_checked(a, b).map_err(|_| self.too_deep())? == Ordering::Equal);
+        }
+        Ok(self.cmp_hooked_at(a, b, CoreTrait::Eq, true, ty, 0)? == Ordering::Equal)
     }
 
-    /// `compare` at the leaves, trapping on values nested too deeply.
-    fn compare_leaf(&self, a: &Value<'p>, b: &Value<'p>) -> R<Option<Ordering>> {
-        compare_checked(a, b, false).map_err(|_| self.too_deep())
+    /// The structural order of `a` and `b`, values of static type `ty`,
+    /// calling the hand-written `hook` impl (`Eq` or `Ord`, never the other)
+    /// registered for each data-type instantiation inside them. An `Eq`
+    /// impl gives `Equal` or `Less` (unequal values have no order; only
+    /// equality asks). Leaves compare by the total order of `cmp`, closures
+    /// by their code, then their captures at their types.
+    pub(crate) fn cmp_hooked(&mut self, a: &Value<'p>, b: &Value<'p>, hook: CoreTrait, ty: Option<&IrType>) -> R<Ordering> {
+        if self.core.is_empty() {
+            return key_cmp_checked(a, b).map_err(|_| self.too_deep());
+        }
+        self.cmp_hooked_at(a, b, hook, false, ty, 0)
     }
 
-    fn compare_hooked_at(&mut self, a: &Value<'p>, b: &Value<'p>, eq_only: bool, depth: usize) -> R<Option<Ordering>> {
+    /// [`Machine::cmp_hooked`], with only the impls an effect law uses when `law`.
+    fn cmp_hooked_at(&mut self, a: &Value<'p>, b: &Value<'p>, hook: CoreTrait, law: bool, ty: Option<&IrType>, depth: usize) -> R<Ordering> {
         if depth > MAX_VALUE_DEPTH {
             return Err(self.too_deep());
         }
-        let seq = |m: &mut Self, xs: &[Value<'p>], ys: &[Value<'p>]| -> R<Option<Ordering>> {
-            for (x, y) in xs.iter().zip(ys) {
-                match m.compare_hooked_at(x, y, eq_only, depth + 1)? {
-                    Some(Ordering::Equal) => {}
-                    other => return Ok(other),
-                }
+        let (mut a, mut b, mut ty) = (a, b, ty.map(Cow::Borrowed));
+        // Loop on a constructor's last field instead of recursing (long lists).
+        while let (Value::Ctor(t, c1, f1), Value::Ctor(_, c2, f2)) = (a, b) {
+            if let Some(f) = self.core_impl(*t, hook, ty.as_deref(), law)? {
+                let r = self.call_nested(f, vec![a.clone(), b.clone()])?;
+                return match hook {
+                    CoreTrait::Eq => Ok(if matches!(r, Value::Bool(true)) { Ordering::Equal } else { Ordering::Less }),
+                    _ => self.ordering_of(&r),
+                };
             }
-            Ok(Some(xs.len().cmp(&ys.len())))
-        };
-        let (mut a, mut b) = (a, b);
-        loop {
-            return match (a, b) {
-                (Value::Ctor(t1, _, _), Value::Ctor(t2, _, _)) if t1 == t2 && (self.core.contains_key(&(*t1, CoreTrait::Eq)) || self.core.contains_key(&(*t1, CoreTrait::Ord))) => {
-                    let prog = self.prog;
-                    if eq_only {
-                        if let Some(f) = self.core.get(&(*t1, CoreTrait::Eq)).copied() {
-                            let r = self.call_nested(f, vec![a.clone(), b.clone()])?;
-                            // Unequal values have no order here: only `==`/`!=` ask.
-                            return Ok(Some(if matches!(r, Value::Bool(true)) { Ordering::Equal } else { Ordering::Less }));
-                        }
-                    }
-                    match self.core.get(&(*t1, CoreTrait::Ord)).copied() {
-                        Some(f) => match self.call_nested(f, vec![a.clone(), b.clone()])? {
-                            Value::Ctor(ot, tag, _) => {
-                                let name = prog.types.get(ot.index()).and_then(|t| t.ctors.get(tag as usize)).map(|c| c.name.as_str()).unwrap_or("");
-                                Ok(Some(match name {
-                                    "Less" => Ordering::Less,
-                                    "Greater" => Ordering::Greater,
-                                    _ => Ordering::Equal,
-                                }))
-                            }
-                            _ => self.compare_leaf(a, b),
-                        },
-                        None => self.compare_leaf(a, b),
-                    }
-                }
-                (Value::Ctor(_, t1, _), Value::Ctor(_, t2, _)) if t1 != t2 => Ok(Some(t1.cmp(t2))),
-                (Value::Ctor(_, _, f1), Value::Ctor(_, _, f2)) if !f1.is_empty() && f1.len() == f2.len() => {
-                    let n = f1.len();
-                    match seq(self, &f1[..n - 1], &f2[..n - 1])? {
-                        Some(Ordering::Equal) => {}
-                        other => return Ok(other),
-                    }
-                    // Loop on the last field instead of recursing (long lists).
-                    a = &f1[n - 1];
-                    b = &f2[n - 1];
-                    continue;
-                }
-                (Value::Ctor(_, _, f1), Value::Ctor(_, _, f2)) => seq(self, f1, f2),
-                (Value::Tuple(xs), Value::Tuple(ys)) => seq(self, xs, ys),
-                (Value::Array(xs), Value::Array(ys)) => seq(self, xs, ys),
-                (Value::Record(xs), Value::Record(ys)) => {
-                    let xv: Vec<Value<'p>> = xs.iter().map(|(_, v)| v.clone()).collect();
-                    let yv: Vec<Value<'p>> = ys.iter().map(|(_, v)| v.clone()).collect();
-                    seq(self, &xv, &yv)
-                }
-                _ => self.compare_leaf(a, b),
-            };
-        }
-    }
-
-    /// `cmp` with hand-written `Ord` impls nested inside the values: the
-    /// NumPy total order at the leaves, the impls where a type has one.
-    pub(super) fn total_cmp_hooked(&mut self, a: &Value<'p>, b: &Value<'p>) -> R<Ordering> {
-        self.total_cmp_hooked_at(a, b, 0)
-    }
-
-    fn total_cmp_hooked_at(&mut self, a: &Value<'p>, b: &Value<'p>, depth: usize) -> R<Ordering> {
-        if depth > MAX_VALUE_DEPTH {
-            return Err(self.too_deep());
-        }
-        let seq = |m: &mut Self, xs: &[Value<'p>], ys: &[Value<'p>]| -> R<Ordering> {
-            for (x, y) in xs.iter().zip(ys) {
-                match m.total_cmp_hooked_at(x, y, depth + 1)? {
-                    Ordering::Equal => {}
-                    other => return Ok(other),
-                }
+            if c1 != c2 {
+                return Ok(c1.cmp(c2));
             }
-            Ok(xs.len().cmp(&ys.len()))
-        };
-        let (mut a, mut b) = (a, b);
-        loop {
-            return match (a, b) {
-                (Value::Ctor(t1, _, _), Value::Ctor(t2, _, _)) if t1 == t2 && self.core.contains_key(&(*t1, CoreTrait::Ord)) => {
-                    let o = self.compare_hooked_at(a, b, false, depth + 1)?;
-                    Ok(o.unwrap_or(Ordering::Equal))
-                }
-                (Value::Ctor(_, t1, _), Value::Ctor(_, t2, _)) if t1 != t2 => Ok(t1.cmp(t2)),
-                (Value::Ctor(_, _, f1), Value::Ctor(_, _, f2)) if !f1.is_empty() && f1.len() == f2.len() => {
-                    let n = f1.len();
-                    match seq(self, &f1[..n - 1], &f2[..n - 1])? {
-                        Ordering::Equal => {}
-                        other => return Ok(other),
-                    }
-                    // Loop on the last field instead of recursing (long lists).
-                    a = &f1[n - 1];
-                    b = &f2[n - 1];
-                    continue;
-                }
-                (Value::Ctor(_, _, f1), Value::Ctor(_, _, f2)) => seq(self, f1, f2),
-                (Value::Tuple(xs), Value::Tuple(ys)) => seq(self, xs, ys),
-                (Value::Array(xs), Value::Array(ys)) => seq(self, xs, ys),
-                (Value::Record(xs), Value::Record(ys)) => {
-                    let xv: Vec<Value<'p>> = xs.iter().map(|(_, v)| v.clone()).collect();
-                    let yv: Vec<Value<'p>> = ys.iter().map(|(_, v)| v.clone()).collect();
-                    seq(self, &xv, &yv)
-                }
-                _ => key_cmp_checked(a, b).map_err(|_| self.too_deep()),
-            };
+            let mut fields = self.field_tys(ty.as_deref(), *t, *c1);
+            let n = f1.len();
+            if n == 0 || n != f2.len() {
+                return self.cmp_hooked_seq(f1, f2, hook, law, &|i| fields.get(i), depth);
+            }
+            match self.cmp_hooked_seq(&f1[..n - 1], &f2[..n - 1], hook, law, &|i| fields.get(i), depth)? {
+                Ordering::Equal => {}
+                other => return Ok(other),
+            }
+            (a, b) = (&f1[n - 1], &f2[n - 1]);
+            ty = (fields.len() >= n).then(|| Cow::Owned(fields.swap_remove(n - 1)));
+        }
+        let ty = ty.as_deref();
+        match (a, b) {
+            (Value::Tuple(xs), Value::Tuple(ys)) => {
+                let ts = if let Some(IrType::Tuple(ts)) = ty { ts.as_slice() } else { &[] };
+                self.cmp_hooked_seq(xs, ys, hook, law, &|i| ts.get(i), depth)
+            }
+            (Value::Array(xs), Value::Array(ys)) => {
+                let et = if let Some(IrType::Array(e)) = ty { Some(&**e) } else { None };
+                self.cmp_hooked_seq(xs, ys, hook, law, &|_| et, depth)
+            }
+            (Value::Record(xs), Value::Record(ys)) => {
+                let fts = if let Some(IrType::Record(fs)) = ty { fs.as_slice() } else { &[] };
+                let xv: Vec<Value<'p>> = xs.iter().map(|(_, v)| v.clone()).collect();
+                let yv: Vec<Value<'p>> = ys.iter().map(|(_, v)| v.clone()).collect();
+                self.cmp_hooked_seq(&xv, &yv, hook, law, &|i| fts.get(i).map(|(_, t)| t), depth)
+            }
+            // Closures of one class whose captures have the same types;
+            // others compare as `key_cmp_checked` does.
+            (Value::Closure(x), Value::Closure(y)) if x.class == y.class && !Rc::ptr_eq(x, y) && self.capture_tys(x.func) == self.capture_tys(y.func) => {
+                let prog = self.prog;
+                let xf = x.func;
+                self.cmp_hooked_seq(&x.captures, &y.captures, hook, law, &|i| prog.functions.get(xf.index()).and_then(|f| f.captures.get(i)).map(|(_, t)| t), depth)
+            }
+            _ => key_cmp_checked(a, b).map_err(|_| self.too_deep()),
         }
     }
 
+    fn capture_tys(&self, f: FnId) -> Option<Vec<&'p IrType>> {
+        self.prog.functions.get(f.index()).map(|f| f.captures.iter().map(|(_, t)| t).collect())
+    }
+
+    /// Lexicographic [`Machine::cmp_hooked_at`] of two sequences, then by length.
+    fn cmp_hooked_seq<'t>(&mut self, xs: &[Value<'p>], ys: &[Value<'p>], hook: CoreTrait, law: bool, ty_at: &dyn Fn(usize) -> Option<&'t IrType>, depth: usize) -> R<Ordering> {
+        for (i, (x, y)) in xs.iter().zip(ys).enumerate() {
+            match self.cmp_hooked_at(x, y, hook, law, ty_at(i), depth + 1)? {
+                Ordering::Equal => {}
+                other => return Ok(other),
+            }
+        }
+        Ok(xs.len().cmp(&ys.len()))
+    }
+
+    /// The hand-written `tr` impl for a value of data type `t` whose static
+    /// type is `ty`: the one registered at its type arguments. Every
+    /// structural site passes its operands' types, so a value of a data type
+    /// with impls reached without its type is an internal error, never a
+    /// guess between them. An effect law's comparison (`law`) uses only an
+    /// impl with no type parameters, and compares structurally what it
+    /// can't match to one.
+    fn core_impl(&self, t: TypeIdx, tr: CoreTrait, ty: Option<&IrType>, law: bool) -> R<Option<FnId>> {
+        let Some(entries) = self.core.get(&(t, tr)) else { return Ok(None) };
+        let used = |c: &&&CoreImpl| !(law && c.generic);
+        match ty {
+            Some(IrType::Adt(at, args)) if *at == t => Ok(entries.iter().find(|c| type_args_match(&c.args, args)).filter(used).map(|c| c.func)),
+            _ if law => Ok(entries.iter().find(|c| c.args.is_empty()).filter(used).map(|c| c.func)),
+            _ => {
+                let name = self.prog.types.get(t.index()).map_or("?", |td| td.name.as_str());
+                Err(self.internal(format!("a `{name}` value reached a structural comparison or `show` without its static type")))
+            }
+        }
+    }
+
+    /// The result of a hand-written `Ord::cmp`: the prelude's `Ordering`,
+    /// whose constructors are `Less | Equal | Greater` in that order.
+    fn ordering_of(&self, v: &Value<'p>) -> R<Ordering> {
+        match v {
+            Value::Ctor(_, 0, _) => Ok(Ordering::Less),
+            Value::Ctor(_, 1, _) => Ok(Ordering::Equal),
+            Value::Ctor(_, 2, _) => Ok(Ordering::Greater),
+            _ => Err(self.internal("Ord::cmp did not return an Ordering")),
+        }
+    }
+
+    /// Run every top-level constant's initializer, in order; the first trap
+    /// fails the run.
     pub(crate) fn init_globals(&mut self) -> R<()> {
+        self.run_initializers(false)
+    }
+
+    /// [`Self::init_globals`] for a test run (`ker test`, documentation
+    /// examples): a constant whose initializer calls `extern "C"`, which the
+    /// evaluator cannot run (`E_EVAL_FOREIGN`), is deferred instead, so the
+    /// tests that never read it still run; reading it traps with that code.
+    /// Any other trap still fails the run.
+    pub(crate) fn init_globals_for_tests(&mut self) -> R<()> {
+        self.run_initializers(true)
+    }
+
+    fn run_initializers(&mut self, defer_foreign: bool) -> R<()> {
         let prog = self.prog;
         self.globals = vec![None; prog.globals.len()];
+        self.foreign_globals.clear();
         for g in &prog.globals {
-            let v = self.call(g.init, Vec::new())?;
-            if let Some(slot) = self.globals.get_mut(g.id.index()) {
-                *slot = Some(v);
+            match self.call(g.init, Vec::new()) {
+                Ok(v) => {
+                    if let Some(slot) = self.globals.get_mut(g.id.index()) {
+                        *slot = Some(v);
+                    }
+                }
+                Err(e) if defer_foreign && e.code == "E_EVAL_FOREIGN" => {
+                    self.foreign_globals.insert(g.id);
+                }
+                Err(e) => return Err(e),
             }
         }
         Ok(())
+    }
+
+    /// Read the top-level constant `g` as a program does: one that was never
+    /// initialized (deferred by [`Self::init_globals_for_tests`]) traps.
+    pub(crate) fn read_global(&self, g: GlobalId) -> R<()> {
+        match self.globals.get(g.index()) {
+            Some(Some(_)) => Ok(()),
+            _ => Err(self.uninit_global(g)),
+        }
     }
 
     /// Run `func(args)` to completion on a fresh stack.
@@ -957,8 +1083,11 @@ impl<'p, 'h> Machine<'p, 'h> {
         self.stack.clear();
         // Each entry (`main`, a test, a global's initializer) starts with no
         // restricted package active (a trapped test leaves none behind).
-        self.caps_dyn.clear();
-        self.law_base = 0;
+        self.caps_scope.clear();
+        self.law_base = None;
+        self.law_prompts.clear();
+        self.law_states.clear();
+        self.law_snapshots.clear();
         self.depth_limit = MAX_EVAL_FRAMES;
         let r = self.enter(func, args).and_then(|s| self.run(s));
         self.stack.clear();
@@ -1028,6 +1157,7 @@ impl<'p, 'h> Machine<'p, 'h> {
                 Ok(Step::Eval(body))
             }
             Frame::Handler(h) => {
+                self.record_law_handler_state(&h);
                 // The handled computation returned normally: `finally`
                 // (once), then the `return` clause outside the handler.
                 let then = match &h.caps.ret {
@@ -1056,7 +1186,13 @@ impl<'p, 'h> Machine<'p, 'h> {
                 self.tail = false;
                 Ok(Step::Eval(body))
             }
-            Frame::Mask(..) | Frame::Dup(_) | Frame::Mark(_) => Ok(Step::Return(v)),
+            Frame::Mask(..) | Frame::Reindex(..) | Frame::Mark(_) => Ok(Step::Return(v)),
+            Frame::ParMapResult => {
+                if self.thread_bound(&v) {
+                    return Err(self.trap(TrapCategory::Internal, "E_CONT_THREAD", "par_map: a result cannot cross threads"));
+                }
+                Ok(Step::Return(v))
+            }
             Frame::Fin(fin, state) => {
                 if fin.done.get() {
                     return Ok(Step::Return(v));
@@ -1071,17 +1207,31 @@ impl<'p, 'h> Machine<'p, 'h> {
                 if k.state.get() != ContState::Live {
                     return Ok(Step::Return(v));
                 }
-                k.state.set(ContState::Unwound);
-                let frames = std::mem::take(&mut *k.frames.borrow_mut());
-                if !has_fins(&frames) {
+                if !has_fins(&k.frames.borrow()) {
+                    if k.multi {
+                        if self.law_base.is_some() && k.frames.borrow().iter().any(|f| self.law_marked(f)) {
+                            self.law_unresumed_multi.push(k);
+                        }
+                    } else {
+                        for f in k.frames.borrow().iter().rev() {
+                            if let Frame::Handler(h) = f {
+                                self.record_law_handler_state(h);
+                            }
+                        }
+                        k.state.set(ContState::Unwound);
+                        k.frames.borrow_mut().clear();
+                    }
                     return Ok(Step::Return(v));
                 }
+                k.state.set(ContState::Unwound);
+                let frames = std::mem::take(&mut *k.frames.borrow_mut());
                 // The dropped continuation goes back on the stack above a
                 // mark and is unwound frame by frame: each of its `finally`
                 // clauses runs under its own enclosing handlers.
                 self.next_prompt += 1;
                 let id = self.next_prompt;
                 self.stack.push(Frame::Mark(id));
+                self.caps_scope.resume(&k.caps);
                 self.push_dropped(frames);
                 self.unwind_to(Unwind::Mark(id, Then::Return(v)))
             }
@@ -1121,6 +1271,7 @@ impl<'p, 'h> Machine<'p, 'h> {
             };
             match f {
                 Frame::Handler(h) => {
+                    self.record_law_handler_state(&h);
                     if matches!(&u, Unwind::Prompt(p, ..) if *p == h.prompt) {
                         let Unwind::Prompt(_, func, mut args) = u else { unreachable!() };
                         // The clause gets the state the handler holds now.
@@ -1167,10 +1318,11 @@ impl<'p, 'h> Machine<'p, 'h> {
                     if k.state.get() == ContState::Live {
                         k.state.set(ContState::Unwound);
                         let frames = std::mem::take(&mut *k.frames.borrow_mut());
+                        self.caps_scope.resume(&k.caps);
                         self.push_dropped(frames);
                     }
                 }
-                Frame::AfterFin(_) | Frame::Let { .. } | Frame::Loop { .. } | Frame::Mask(..) | Frame::Dup(_) => {}
+                Frame::AfterFin(_) | Frame::Let { .. } | Frame::Loop { .. } | Frame::Mask(..) | Frame::Reindex(..) | Frame::ParMapResult => {}
             }
         }
     }
@@ -1191,6 +1343,13 @@ impl<'p, 'h> Machine<'p, 'h> {
 
     fn uninit_global(&self, g: GlobalId) -> EvalError {
         let name = self.prog.globals.get(g.index()).map(|g| g.name.as_str()).unwrap_or("?");
+        if self.foreign_globals.contains(&g) {
+            return self.trap(
+                TrapCategory::Internal,
+                "E_EVAL_FOREIGN",
+                format!("the top-level constant `{}` calls `extern \"C\"` code, which the reference evaluator cannot execute", name),
+            );
+        }
         self.trap(TrapCategory::Internal, "E_TRAP_UNINIT_GLOBAL", format!("the top-level constant `{}` was read before its initializer finished", name))
     }
 
@@ -1256,12 +1415,15 @@ impl<'p, 'h> Machine<'p, 'h> {
                 return self.law_intrinsic(k);
             }
         }
-        // v1.0-final (Fable H1): `par_map`'s elements and closure cross to
-        // pool threads on native, which refuses a continuation among them
-        // (a non-empty input only, as `kt_par_map`); the evaluator traps
-        // the same way instead of resuming it in place.
-        if self.par_map_fns.contains(&func) && matches!(args.first(), Some(Value::Array(xs)) if !xs.is_empty()) && args.iter().any(holds_continuation) {
-            return Err(self.trap(TrapCategory::Continuation, "E_CONT_THREAD", "par_map: a continuation cannot cross threads"));
+        // `par_map`'s elements and closure cross to pool threads on native,
+        // which refuses a value bound to its thread among them (a non-empty
+        // input only, as `kt_par_map`); the evaluator traps the same way
+        // instead of running it in place.
+        if self.par_map_fns.contains(&func) && matches!(args.first(), Some(Value::Array(xs)) if !xs.is_empty()) {
+            if args.iter().any(|a| self.thread_bound(a)) {
+                return Err(self.trap(TrapCategory::Continuation, "E_CONT_THREAD", "par_map: a continuation cannot cross threads (nor can a device tensor or foreign handle)"));
+            }
+            self.stack.push(Frame::ParMapResult);
         }
         let mut env = vec![Value::Poison; f.num_locals as usize];
         for ((l, _), v) in f.captures.iter().chain(&f.params).zip(args) {
@@ -1469,7 +1631,7 @@ impl<'p, 'h> Machine<'p, 'h> {
                 Value::Closure(Rc::new(ClosureValue { func: *func, captures, class }))
             }
             IrRhs::Builtin { op: BuiltinOp::Tensor(t), args, .. } => self.tensor_builtin(*t, args, mv)?,
-            IrRhs::Builtin { op, args, .. } => self.builtin(*op, args, mv)?,
+            IrRhs::Builtin { op, args, arg_types } => self.builtin(*op, args, arg_types, mv)?,
             IrRhs::ContractCheck { kind, cond, message, source, blame, proved, .. } => match self.atom(cond) {
                 Value::Bool(true) => Value::Unit,
                 Value::Bool(false) => {
@@ -1537,11 +1699,13 @@ impl<'p, 'h> Machine<'p, 'h> {
                 return self.break_to(*id, Some(v));
             }
             IrRhs::Continue { id } => return self.break_to(*id, None),
-            IrRhs::Mask { label, body: inner, .. } | IrRhs::Dup { label, body: inner } => {
-                if matches!(**inner, IrRhs::CallDirect { .. } | IrRhs::CallIndirect { .. } | IrRhs::Perform { .. } | IrRhs::Handle(_) | IrRhs::Resume { .. } | IrRhs::Mask { .. } | IrRhs::Dup { .. }) {
+            IrRhs::Mask { label, body: inner, .. }
+            | IrRhs::Reindex { label, body: inner, .. } => {
+                if matches!(**inner, IrRhs::CallDirect { .. } | IrRhs::CallIndirect { .. } | IrRhs::Perform { .. } | IrRhs::Handle(_) | IrRhs::Resume { .. } | IrRhs::Mask { .. } | IrRhs::Reindex { .. }) {
                     self.pending_ev.push(match rhs {
+                        IrRhs::Reindex { map, tail_base, .. } => Frame::Reindex(label, map, *tail_base),
                         IrRhs::Mask { behind, .. } => Frame::Mask(label, *behind),
-                        _ => Frame::Dup(label),
+                        _ => unreachable!("matched Mask or Reindex above"),
                     });
                     return self.eval_rhs(var, inner, body, false);
                 }
@@ -1553,6 +1717,7 @@ impl<'p, 'h> Machine<'p, 'h> {
     }
 
     fn handle(&mut self, var: LocalId, body: &'p IrExpr, h: &'p Handler, mv: Option<&[u32]>, tail_ret: bool) -> R<Step<'p>> {
+        let state_ty = h.state.as_ref().map(|(t, _)| t);
         let state = h.state.as_ref().map(|(_, a)| self.arg(a, mv));
         let ret = h.ret.as_ref().map(|c| (c.func, self.args(&c.captures, mv)));
         let mut clauses = Vec::with_capacity(h.clauses.len());
@@ -1570,30 +1735,36 @@ impl<'p, 'h> Machine<'p, 'h> {
         self.next_prompt += 1;
         self.stats.handlers += 1;
         let prompt = self.next_prompt;
-        self.stack.push(Frame::Handler(HandlerFrame { prompt, effect: h.effect, args: &h.effect_args, scoped: h.scoped, caps: Rc::new(HandlerCaps { ret, clauses }), state, fin }));
+        self.stack.push(Frame::Handler(HandlerFrame { prompt, effect: h.effect, args: &h.effect_args, scoped: h.scoped, scope: self.caps_scope.mark(), caps: Rc::new(HandlerCaps { ret, clauses }), state, state_ty, fin }));
         if h.scoped {
             body_caps.push(Value::Prompt(prompt));
         }
         self.enter(h.body.func, body_caps)
     }
 
-    /// The handler a perform of `(effect, args)` reaches: the innermost
-    /// matching ambient handler, after the pending `Mask` skips (each
-    /// cancelled by a `Dup` above it) pass over handlers. A `MaskBehind`
-    /// (`behind = k`) adds its skip only to a perform already `k` or more
-    /// skips deep there: one from the callee's tail, behind its own `k`
-    /// occurrences of the label (Fable rc3 B1).
+    /// Handler routing rule (identical to `kt_prompt_find_ev` in `runtime_v2.c`):
+    ///
+    /// A perform of `(effect, args)` starts at skip-depth `skip = 0` and walks
+    /// outward through pending evidence frames and the evaluation stack:
+    /// - `Frame::Reindex(k, map, tail_base)` on a matching key maps `skip` to
+    ///   `map[skip]` if `skip < map.len()`, else `tail_base + (skip - map.len())`.
+    /// - `Frame::Mask(k, behind)` is the special case `map = [0..behind]`,
+    ///   `tail_base = behind + 1` (lifting only `skip >= behind` by +1).
+    /// - Each matching ambient `Frame::Handler` handles the operation if
+    ///   `skip == 0`, otherwise decrements `skip` by 1 and continues outward.
     fn find_handler(&self, effect: EffectIdx, args: &[IrType]) -> Option<usize> {
         let mut skip = 0u32;
         let mut look = |f: &Frame<'p>| -> bool {
             match f {
+                Frame::Reindex(k, map, tail_base) if k.matches(effect, args) => {
+                    skip = map.get(skip as usize).copied().unwrap_or_else(|| tail_base.saturating_add(skip - map.len() as u32));
+                }
                 Frame::Mask(k, behind) if k.matches(effect, args) => {
                     if skip >= *behind {
                         skip = skip.saturating_add(1);
                     }
                 }
-                Frame::Dup(k) if k.matches(effect, args) => skip = skip.saturating_sub(1),
-                Frame::Handler(h) if !h.scoped && h.effect == effect && type_args_match(h.args, args) => {
+                Frame::Handler(h) if !h.scoped && same_label(h.effect, h.args, effect, args) => {
                     if skip == 0 {
                         return true;
                     }
@@ -1614,14 +1785,24 @@ impl<'p, 'h> Machine<'p, 'h> {
         self.stats.performs += 1;
         let prog = self.prog;
         let Some(e) = prog.effects.get(effect.index()) else { return Err(self.internal("unknown effect")) };
+        let spawn_inherit = if e.host && e.name == "CapsScope" { None } else { self.spawn_inherit.take() };
         let opname = e.ops.get(op as usize).map(|o| o.name.as_str()).unwrap_or("?");
         let found = match &target {
             None => self.find_handler(effect, effect_args),
             Some(Value::Prompt(p)) => {
-                let found = self.stack.iter().rposition(|f| matches!(f, Frame::Handler(h) if h.prompt == *p));
+                // A `par_map` task sees no handler outside it.
+                let found = self
+                    .stack
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .take_while(|(_, f)| !matches!(f, Frame::ParMapResult))
+                    .find(|(_, f)| matches!(f, Frame::Handler(h) if h.prompt == *p))
+                    .map(|(i, _)| i);
                 if found.is_none() {
                     self.pending_ev.clear();
-                    return Err(self.trap(TrapCategory::Continuation, "E_PROMPT_EXITED", format!("`{}.{}` was performed through a handle whose handler has already returned.", e.name, opname)));
+                    let msg = prog.prompt_exited_message(effect, op);
+                    return Err(self.trap(TrapCategory::Continuation, "E_PROMPT_EXITED", msg));
                 }
                 found
             }
@@ -1637,12 +1818,11 @@ impl<'p, 'h> Machine<'p, 'h> {
         let Some(i) = found else {
             self.pending_ev.clear();
             if e.host {
-                let v = self.host_op(e, op, args)?;
+                let v = self.host_op(e, op, args, spawn_inherit)?;
                 self.bind(var, v);
                 return Ok(Step::Eval(body));
             }
-            let base = e.name.rsplit("::").next().unwrap_or(&e.name);
-            if base == "Throw" && opname == "throw" {
+            if prog.throw_effect == Some(effect) {
                 let shown = args.first().map(|v| match v {
                     Value::Str(s) => s.to_string(),
                     v => show(prog, v),
@@ -1653,9 +1833,9 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             return Err(self.trap(TrapCategory::UnhandledEffect, "E_UNHANDLED_EFFECT", format!("`{}.{}` was performed, but no handler for `{}` is installed.", e.name, opname, e.name)));
         };
-        let (func, mut argv, state, prompt) = match &self.stack[i] {
+        let (func, mut argv, state, prompt, scope) = match &self.stack[i] {
             Frame::Handler(h) => match h.caps.clauses.get(op as usize) {
-                Some((f, caps)) => (*f, caps.clone(), h.state.clone(), h.prompt),
+                Some((f, caps)) => (*f, caps.clone(), h.state.clone(), h.prompt, h.scope),
                 None => return Err(self.internal("handler has no clause for this operation")),
             },
             _ => return Err(self.internal("continuation does not start at a handler")),
@@ -1670,7 +1850,7 @@ impl<'p, 'h> Machine<'p, 'h> {
             // clause's exit.
             self.pending_ev.clear();
             // The clause has no `resume`; what it receives is already unwound.
-            let k = Rc::new(ContValue { frames: std::cell::RefCell::new(Vec::new()), multi: false, state: std::cell::Cell::new(ContState::Unwound) });
+            let k = Rc::new(ContValue { frames: std::cell::RefCell::new(Vec::new()), multi: false, state: std::cell::Cell::new(ContState::Unwound), caps: CapsSlice::default() });
             argv.extend(args);
             argv.push(Value::Cont(k));
             // The handler state is appended when the unwind reaches the
@@ -1686,9 +1866,10 @@ impl<'p, 'h> Machine<'p, 'h> {
         // clauses it holds), so resuming it later — after it escaped the
         // clause — traps `E_PROMPT_EXITED` instead of re-entering a handler
         // that has already returned (Sol H4). A `multi` continuation is only
-        // tracked when it holds `finally` clauses.
-        let track = !multi || has_fins(&frames);
-        let k = Rc::new(ContValue { frames: std::cell::RefCell::new(frames), multi, state: std::cell::Cell::new(ContState::Live) });
+        // tracked when it holds `finally` clauses or a handler whose final
+        // state an effect law compares.
+        let track = !multi || has_fins(&frames) || frames.iter().any(|f| self.law_marked(f));
+        let k = Rc::new(ContValue { frames: std::cell::RefCell::new(frames), multi, state: std::cell::Cell::new(ContState::Live), caps: self.caps_scope.capture(scope) });
         if track {
             self.stack.push(Frame::ClauseEnd(k.clone()));
         }
@@ -1728,6 +1909,7 @@ impl<'p, 'h> Machine<'p, 'h> {
         } else {
             self.push_ret(var, body);
         }
+        self.caps_scope.resume(&c.caps);
         self.stats.resumes += 1;
         c.state.set(ContState::Used);
         // One-shot continuations are moved out; a multi-shot one is copied
@@ -1740,6 +1922,10 @@ impl<'p, 'h> Machine<'p, 'h> {
                 }
             }
             _ => return Err(self.internal("continuation does not start at a handler")),
+        }
+        // Handlers a clause installed around `resume` hold the body too.
+        if frames.iter().any(|f| self.law_marked(f)) {
+            self.mark_law_handlers();
         }
         self.stack.extend(frames);
         Ok(Step::Return(v))

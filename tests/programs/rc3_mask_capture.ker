@@ -30,7 +30,7 @@ fn fwd2(body: () -> Int ! {Ask | e}, f: () -> Int ! e) -> Int ! {Ask | e} {
 
 // C5/C6: the body lambda calls `with_extra`, whose two `Ask`s (its own and
 // the inner lambda's) meet the lambda's flexible row `{Ask | e}`. Ker
-// contracts the duplicate onto the one `Ask` there (`Dup[Ask]`) rather than
+// contracts the duplicate onto the one `Ask` there (`Reindex[Ask]`) rather than
 // extending the tail with a second copy (reference §3.2), so both reach the
 // handler of `plus100` / `const7`.
 fn plus100(body: () -> a ! {Ask | e}) -> a ! {Ask | e} {

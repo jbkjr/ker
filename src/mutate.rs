@@ -396,8 +396,16 @@ enum RunEnd {
     TimedOut,
 }
 
+fn resolve_ker_exe(ker: &Path) -> PathBuf {
+    if ker.is_absolute() || ker.components().count() <= 1 {
+        ker.to_path_buf()
+    } else {
+        std::env::current_dir().map(|d| d.join(ker)).unwrap_or_else(|_| ker.to_path_buf())
+    }
+}
+
 fn suite_cmd(opts: &MutateOptions, file: &Path) -> Command {
-    let mut cmd = Command::new(&opts.ker);
+    let mut cmd = Command::new(resolve_ker_exe(&opts.ker));
     cmd.arg("test").arg("--seed").arg(opts.seed.to_string());
     if let Some(n) = opts.samples {
         cmd.arg("--samples").arg(n.to_string());
@@ -414,37 +422,171 @@ fn run_suite(opts: &MutateOptions, file: &Path, limit: Duration) -> Result<RunEn
     run_ker(suite_cmd(opts, file), file, limit)
 }
 
-/// `ker check DIR` (a package copy) with a deadline: whether a mutant
-/// still compiles.
-fn check_package(opts: &MutateOptions, dir: &Path, limit: Duration) -> Result<RunEnd, MutateError> {
-    let mut cmd = Command::new(&opts.ker);
-    cmd.arg("check");
-    run_ker(cmd, dir, limit)
+/// Run `ker test --no-cache --json DIR` on a mutated package copy, classifying
+/// compile/lowering/package-check failures (including in `tests/`) as `Unviable`.
+fn run_package_mutant(opts: &MutateOptions, dir: &Path, limit: Duration) -> Result<Outcome, MutateError> {
+    let mut cmd = suite_cmd(opts, dir);
+    cmd.arg("--json");
+    match run_ker_stdio(cmd, dir, limit)? {
+        (RunEnd::Exit(0), _, _) => Ok(Outcome::Survived),
+        (RunEnd::TimedOut, _, _) => Ok(Outcome::TimedOut),
+        (RunEnd::Exit(code), stdout, _) => {
+            if let Ok(doc) = crate::json::Json::parse(&stdout) {
+                if let Some(phase) = doc.get("phase").and_then(crate::json::Json::as_str) {
+                    if matches!(phase, "check" | "lower" | "package") {
+                        let reason = doc
+                            .get("diagnostics")
+                            .and_then(crate::json::Json::as_array)
+                            .and_then(|ds| ds.first())
+                            .and_then(|d| d.get("message"))
+                            .and_then(crate::json::Json::as_str)
+                            .or_else(|| doc.get("error").and_then(crate::json::Json::as_str))
+                            .unwrap_or("the mutated package does not check");
+                        return Ok(Outcome::Unviable(reason.to_string()));
+                    }
+                }
+            }
+            Ok(Outcome::Killed(code))
+        }
+    }
+}
+
+#[cfg(unix)]
+mod sig {
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+    static STOP: AtomicI32 = AtomicI32::new(0);
+    static DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    const SIG_DFL: usize = 0;
+
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+        fn raise(sig: i32) -> i32;
+    }
+
+    extern "C" fn on_signal(sig: i32) {
+        STOP.store(sig, Ordering::SeqCst);
+    }
+
+    pub struct Guard {
+        prev_int: usize,
+        prev_term: usize,
+        installed: bool,
+    }
+
+    impl Guard {
+        pub fn install() -> Self {
+            if DEPTH.fetch_add(1, Ordering::SeqCst) == 0 {
+                STOP.store(0, Ordering::SeqCst);
+                // SAFETY: `on_signal` only performs an atomic store (async-signal-safe).
+                unsafe {
+                    let prev_int = signal(SIGINT, on_signal as *const () as usize);
+                    let prev_term = signal(SIGTERM, on_signal as *const () as usize);
+                    Self { prev_int, prev_term, installed: true }
+                }
+            } else {
+                Self { prev_int: SIG_DFL, prev_term: SIG_DFL, installed: false }
+            }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.installed {
+                unsafe {
+                    signal(SIGINT, self.prev_int);
+                    signal(SIGTERM, self.prev_term);
+                }
+            }
+            DEPTH.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    pub fn stopped() -> Option<i32> {
+        let s = STOP.load(Ordering::Relaxed);
+        (s != 0).then_some(s)
+    }
+
+    pub fn reraise(sig: i32) -> ! {
+        unsafe {
+            signal(sig, SIG_DFL);
+            raise(sig);
+        }
+        std::process::exit(128 + sig);
+    }
+}
+
+#[cfg(not(unix))]
+mod sig {
+    pub struct Guard;
+    impl Guard {
+        pub fn install() -> Self {
+            Self
+        }
+    }
+    pub fn stopped() -> Option<i32> {
+        None
+    }
+    pub fn reraise(_sig: i32) -> ! {
+        std::process::exit(130);
+    }
+}
+
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    crate::host::kill_process_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn prepare_ker_target(cmd: &mut Command, file: &Path) {
+    if file.is_dir() {
+        cmd.current_dir(file).arg(".");
+    } else {
+        cmd.arg(file);
+    }
+    crate::host::own_process_group(cmd);
 }
 
 fn run_ker(mut cmd: Command, file: &Path, limit: Duration) -> Result<RunEnd, MutateError> {
-    cmd.arg(file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if sig::stopped().is_some() {
+        return Err(err("E_MUTATE_INTERRUPTED", "mutation testing interrupted"));
+    }
+    prepare_ker_target(&mut cmd, file);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let mut child = cmd.spawn().map_err(|e| err("E_MUTATE_SPAWN", format!("cannot run {}: {e}", cmd.get_program().to_string_lossy())))?;
     let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(RunEnd::Exit(status.code().unwrap_or(-1))),
+            Ok(None) if sig::stopped().is_some() => {
+                kill_child_tree(&mut child);
+                return Err(err("E_MUTATE_INTERRUPTED", "mutation testing interrupted"));
+            }
             Ok(None) if start.elapsed() >= limit => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(&mut child);
                 return Ok(RunEnd::TimedOut);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(e) => return Err(err("E_MUTATE_SPAWN", format!("waiting for ker test: {e}"))),
+            Err(e) => {
+                kill_child_tree(&mut child);
+                return Err(err("E_MUTATE_SPAWN", format!("waiting for ker test: {e}")));
+            }
         }
     }
 }
 
-/// Run a `ker` command for baseline validation, capturing stderr/stdout so a
-/// failing baseline reports the underlying diagnostic.
-fn run_ker_captured(mut cmd: Command, file: &Path, limit: Duration) -> Result<(RunEnd, String), MutateError> {
+/// Run a `ker` command capturing stdout and stderr separately.
+fn run_ker_stdio(mut cmd: Command, file: &Path, limit: Duration) -> Result<(RunEnd, String, String), MutateError> {
     use std::io::Read;
-    cmd.arg(file).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if sig::stopped().is_some() {
+        return Err(err("E_MUTATE_INTERRUPTED", "mutation testing interrupted"));
+    }
+    prepare_ker_target(&mut cmd, file);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| err("E_MUTATE_SPAWN", format!("cannot run {}: {e}", cmd.get_program().to_string_lossy())))?;
     let drain = |r: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
@@ -460,18 +602,31 @@ fn run_ker_captured(mut cmd: Command, file: &Path, limit: Duration) -> Result<(R
     let start = Instant::now();
     let end = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break RunEnd::Exit(status.code().unwrap_or(-1)),
+            Ok(Some(status)) => break Ok(RunEnd::Exit(status.code().unwrap_or(-1))),
+            Ok(None) if sig::stopped().is_some() => {
+                kill_child_tree(&mut child);
+                break Err(err("E_MUTATE_INTERRUPTED", "mutation testing interrupted"));
+            }
             Ok(None) if start.elapsed() >= limit => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break RunEnd::TimedOut;
+                kill_child_tree(&mut child);
+                break Ok(RunEnd::TimedOut);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(e) => return Err(err("E_MUTATE_SPAWN", format!("waiting for ker: {e}"))),
+            Err(e) => {
+                kill_child_tree(&mut child);
+                break Err(err("E_MUTATE_SPAWN", format!("waiting for ker: {e}")));
+            }
         }
     };
     let stdout = out_t.join().unwrap_or_default();
     let stderr = err_t.join().unwrap_or_default();
+    Ok((end?, stdout, stderr))
+}
+
+/// Run a `ker` command for baseline validation, capturing stderr/stdout so a
+/// failing baseline reports the underlying diagnostic.
+fn run_ker_captured(cmd: Command, file: &Path, limit: Duration) -> Result<(RunEnd, String), MutateError> {
+    let (end, stdout, stderr) = run_ker_stdio(cmd, file, limit)?;
     let detail = if !stderr.trim().is_empty() { stderr.trim().to_string() } else { stdout.trim().to_string() };
     Ok((end, detail))
 }
@@ -484,8 +639,9 @@ impl Drop for Scratch {
     }
 }
 
-/// The `.ker` sources of a package (relative path, text), excluding package
-/// metadata, generated roots and hidden directories, in path order.
+/// The `.ker` sources under a package's `src/`, or under a plain directory
+/// (relative path, text), excluding hidden entries, in path order. Package tests (`tests/`) and nested dependencies or
+/// examples outside `src/` are not mutated as part of the package's sources.
 fn package_sources(root: &Path) -> Result<Vec<(PathBuf, String)>, MutateError> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<(), MutateError> {
         let rd = std::fs::read_dir(dir).map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", dir.display())))?;
@@ -506,7 +662,11 @@ fn package_sources(root: &Path) -> Result<Vec<(PathBuf, String)>, MutateError> {
         Ok(())
     }
     let mut out = Vec::new();
-    walk(root, root, &mut out)?;
+    let package = root.join("ker.toml").is_file();
+    let start = if package { root.join("src") } else { root.to_path_buf() };
+    if start.is_dir() {
+        walk(root, &start, &mut out)?;
+    }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
 }
@@ -658,6 +818,7 @@ fn ensure_any_viable(target: &Path, results: &[MutantResult]) -> Result<(), Muta
 /// unviable, otherwise `ker test --no-cache` judges it. Each mutant's
 /// `item` names its file (`src/util.ker: fn clamp`).
 fn run_package(root: &Path, opts: &MutateOptions) -> Result<MutationReport, MutateError> {
+    let _sig = sig::Guard::install();
     let files = package_sources(root)?;
     let mut all: Vec<(usize, Mutant)> = Vec::new();
     for (fi, (rel, src)) in files.iter().enumerate() {
@@ -688,7 +849,7 @@ fn run_package(root: &Path, opts: &MutateOptions) -> Result<MutationReport, Muta
     // deps or scratch setup fail loudly instead of marking every mutant unviable.
     let w0 = scratch.0.join("w0");
     copy_package(root, &w0).map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", w0.display())))?;
-    let mut check_cmd = Command::new(&opts.ker);
+    let mut check_cmd = Command::new(resolve_ker_exe(&opts.ker));
     check_cmd.arg("check");
     match run_ker_captured(check_cmd, &w0, timeout)? {
         (RunEnd::Exit(0), _) => {}
@@ -729,14 +890,9 @@ fn run_package(root: &Path, opts: &MutateOptions) -> Result<MutationReport, Muta
                     }
                     let (rel, src) = &files[*fi];
                     let path = dir.join(rel);
-                    let judged = std::fs::write(&path, apply(src, m)).map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", path.display()))).and_then(|_| match check_package(opts, &dir, timeout)? {
-                        RunEnd::Exit(0) => Ok(match run_suite(opts, &dir, timeout)? {
-                            RunEnd::Exit(0) => Outcome::Survived,
-                            RunEnd::Exit(code) => Outcome::Killed(code),
-                            RunEnd::TimedOut => Outcome::TimedOut,
-                        }),
-                        _ => Ok(Outcome::Unviable("the mutated package does not check".into())),
-                    });
+                    let judged = std::fs::write(&path, apply(src, m))
+                        .map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", path.display())))
+                        .and_then(|_| run_package_mutant(opts, &dir, timeout));
                     let restored = std::fs::write(&path, src);
                     match (judged, restored) {
                         (Ok(outcome), Ok(())) => results.lock().unwrap().push(MutantResult { mutant: m.clone(), outcome }),
@@ -768,6 +924,7 @@ pub fn run(file: &Path, opts: &MutateOptions) -> Result<MutationReport, MutateEr
     if file.is_dir() {
         return run_package(file, opts);
     }
+    let _sig = sig::Guard::install();
     let src = std::fs::read_to_string(file).map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", file.display())))?;
     let all = mutants(&src).map_err(|e| err("E_MUTATE_PARSE", e))?;
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "main.ker".into());
@@ -970,6 +1127,11 @@ pub fn run_cli(ker: &Path, args: &[String], out: &mut dyn std::io::Write, errw: 
             }
         }
         Err(e) => {
+            if e.code == "E_MUTATE_INTERRUPTED" {
+                if let Some(sig_num) = sig::stopped() {
+                    sig::reraise(sig_num);
+                }
+            }
             let _ = writeln!(errw, "{e}");
             2
         }

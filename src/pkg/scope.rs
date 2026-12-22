@@ -2,16 +2,20 @@
 //!
 //! A grant's `read_dirs` / `write_dirs` narrow what a dependency's code may
 //! touch. The capability check (`check_caps`) only sees effect rows, so the
-//! scope is enforced when the program runs: [`instrument`] rewrites the core
+//! scope is enforced when the program runs: [`lower_confined`] lowers every
+//! package program through [`instrument`], which rewrites the core
 //! IR so that every file-system operation a dependency performs (a host
 //! `read_file` / `write_file`, `fs::open_read_dir` / `open_write_dir`, also
 //! inside the standard-library wrappers it calls) first asks the host, through
-//! a *probe* (see [`crate::host::caps_probe`]), whether the path lies under a
-//! granted directory. The probe is a host `ReadFS.read_file` on a synthetic
-//! effect nothing handles, so the reference evaluator (`StdHost`) and the
-//! native runtime (`kt_host_read_file`) answer it alike, and a handler the
-//! program installs cannot intercept it. A denied path is replaced by a
-//! marker every host file operation refuses with `PermissionDenied`.
+//! a *probe* (see [`crate::host::caps_probe_spec`]), whether the path lies
+//! under a granted directory. The probe is the operation `scope_probe` of the
+//! host effect `CapsScope`, which exists only in the rewritten core IR: no
+//! program can name it, so no handler a program installs answers it. The
+//! reference evaluator (`HostEnv::check_path_scope`) and the native runtime
+//! (`kt_caps_probe`) answer it alike. A denied path is replaced by a
+//! marker that the operation refuses with `PermissionDenied` before any
+//! host sees it (the evaluator before calling its `HostEnv`, the native
+//! runtime in its host functions).
 //!
 //! Attribution is by the source a function was lowered from: `pkg:NAME/..`
 //! (a package's own modules) and `kiface:NAME/..` (a dependency's templates
@@ -20,8 +24,8 @@
 //! v0.6: `net_hosts` scopes `Net` the same way. Every `net_connect` /
 //! `net_listen` a dependency performs first probes the host with the
 //! dependency's host patterns (mode `connect to` / `listen on`); a host
-//! outside them is replaced by a denial marker that the host's network
-//! layer refuses with `E_NET_DENIED` before any socket is created. A
+//! outside them is replaced by a denial marker that the operation refuses
+//! with `E_NET_DENIED` before any socket is created. A
 //! dependency without a `Net` grant, or with no `net_hosts`, reaches no
 //! host (deny by default).
 //!
@@ -46,8 +50,10 @@ use std::path::{Component, Path, PathBuf};
 use super::caps::{Capability, CapsFile, CAPS_FILE};
 use super::lock::DepGraph;
 use super::PkgResult;
-use crate::core_ir::{Atom, BuiltinOp, EffectDef, EffectIdx, FnId, GlobalId, IrExpr, IrRhs, IrType, LocalId, OpDef, Program, SwitchArm, SwitchPat, TypeIdx};
-use crate::host::{CAPS_DENIED_PREFIX, CAPS_PROBE_MAGIC};
+use crate::core_ir::{Atom, BuiltinOp, EffectDef, EffectIdx, FnId, GlobalId, IrExpr, IrRhs, IrType, LocalId, OpDef, Program, SwitchArm, SwitchPat};
+use crate::diag::Diagnostic;
+use crate::driver::Checked;
+use crate::resolve::DefId;
 
 /// Where one package's file operations may go, per path-scoped capability:
 /// `None` = anywhere (granted without a directory list), `Some(dirs)` = only
@@ -108,11 +114,7 @@ impl ScopePolicy {
                 let s = match grant {
                     Some(g) if g.caps.contains(&cap) || g.caps.contains(&file_cap) => {
                         let dirs = if cap.writes() { &g.write_dirs } else { &g.read_dirs };
-                        if dirs.is_empty() {
-                            None
-                        } else {
-                            Some(dirs.iter().filter_map(|d| scope_dir(&base, d)).collect())
-                        }
+                        dirs.as_ref().map(|ds| ds.iter().filter_map(|d| scope_dir(&base, d)).collect())
                     }
                     _ => Some(Vec::new()),
                 };
@@ -177,7 +179,7 @@ fn scope_dir(base: &Path, dir: &str) -> Option<String> {
     }
     let out: PathBuf = std::fs::canonicalize(&out).unwrap_or(out);
     let s = out.to_str()?.to_string();
-    if s.contains(['\u{0}', '\u{1}', '\u{2}']) {
+    if s.chars().any(char::is_control) {
         return None;
     }
     Some(s)
@@ -190,21 +192,16 @@ pub fn source_package(source: &str) -> Option<&str> {
 }
 
 struct Probe {
-    effect: EffectIdx,
-    res: TypeIdx,
-    res_ty: IrType,
-    ok_tag: u32,
-    err_tag: u32,
-    ioe_ty: IrType,
     /// The synthetic `CapsScope` effect (`scope_env`, `scope_dial`,
-    /// `scope_spawn`).
+    /// `scope_spawn`, `scope_enter`, `scope_leave`, `scope_path`,
+    /// `scope_view`, `scope_probe`).
     scope: EffectIdx,
 }
 
 /// What a scoped operation needs before it runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Site {
-    /// A `ReadFS` probe of the path (or host) argument per package.
+    /// `CapsScope.scope_probe` on the path (or host) argument, per package.
     Probe(Capability),
     /// `CapsScope.scope_env` on the name argument.
     Env,
@@ -232,7 +229,7 @@ fn site(p: &Program, probe: &[EffectIdx], rhs: &IrRhs) -> Option<Site> {
         }
         IrRhs::Builtin { op: BuiltinOp::OpenReadDir, args, .. } if !args.is_empty() => Some(Site::Probe(Capability::ReadDir)),
         IrRhs::Builtin { op: BuiltinOp::OpenWriteDir, args, .. } if !args.is_empty() => Some(Site::Probe(Capability::WriteDir)),
-        IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => site(p, probe, body),
+        IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => site(p, probe, body),
         _ => None,
     }
 }
@@ -241,7 +238,7 @@ fn site(p: &Program, probe: &[EffectIdx], rhs: &IrRhs) -> Option<Site> {
 fn net_listen_site(p: &Program, rhs: &IrRhs) -> bool {
     match rhs {
         IrRhs::Perform { effect, op, .. } => p.effects.get(effect.index()).and_then(|e| e.ops.get(*op as usize)).is_some_and(|o| o.name == "net_listen"),
-        IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => net_listen_site(p, body),
+        IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => net_listen_site(p, body),
         _ => false,
     }
 }
@@ -251,7 +248,7 @@ fn net_listen_site(p: &Program, rhs: &IrRhs) -> bool {
 fn path_arg(rhs: &mut IrRhs) -> Option<&mut Atom> {
     match rhs {
         IrRhs::Perform { args, .. } | IrRhs::Builtin { args, .. } => args.first_mut(),
-        IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => path_arg(body),
+        IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => path_arg(body),
         _ => None,
     }
 }
@@ -265,8 +262,8 @@ enum Dyn {
     /// pure callbacks, which perform no scoped operation; their child
     /// contexts start with a copy of the caller's scope all the same.)
     Enter,
-    /// A non-tail `resume`: the scope is restored after the continuation
-    /// returns.
+    /// A non-tail `resume`: its own entry marks where the resumer's scope
+    /// ends, so that nothing the continuation leaves behind outlives it.
     Mark,
 }
 
@@ -274,53 +271,17 @@ enum Dyn {
 fn dyn_site(p: &Program, synthetic: &[EffectIdx], rhs: &IrRhs) -> Option<Dyn> {
     match rhs {
         IrRhs::CallIndirect { .. } => Some(Dyn::Enter),
-        // A user effect's handler (compiler-internal `#var` / `#with` /
-        // `#finally` prompts excepted; host effects are scoped sites).
-        IrRhs::Perform { effect, .. } if !synthetic.contains(effect) && p.effects.get(effect.index()).is_some_and(|e| !e.host && !e.name.contains('#')) => Some(Dyn::Enter),
+        // Any non-synthetic effect (user or host) may be intercepted by a
+        // handler in a more-privileged caller (compiler-internal `#var` /
+        // `#with` / `#finally` prompts excepted).
+        IrRhs::Perform { effect, .. } if !synthetic.contains(effect) && p.effects.get(effect.index()).is_some_and(|e| !e.name.contains('#')) => Some(Dyn::Enter),
         IrRhs::Resume { .. } => Some(Dyn::Mark),
-        IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => dyn_site(p, synthetic, body),
+        IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => dyn_site(p, synthetic, body),
         _ => None,
     }
 }
 
 /// Visit every atom an rhs reads directly (not nested expressions).
-fn rhs_atoms_mut(r: &mut IrRhs, f: &mut dyn FnMut(&mut Atom)) {
-    match r {
-        IrRhs::Atom(a) | IrRhs::FieldGet { base: a, .. } | IrRhs::ContractCheck { cond: a, .. } | IrRhs::Assign { value: a, .. } | IrRhs::Break { value: a, .. } => f(a),
-        IrRhs::Construct { args, .. } | IrRhs::Tuple(args) | IrRhs::ArrayLit(args) | IrRhs::CallDirect { args, .. } | IrRhs::Builtin { args, .. } | IrRhs::MakeClosure { captures: args, .. } => args.iter_mut().for_each(f),
-        IrRhs::Record(fs) => fs.iter_mut().for_each(|(_, a)| f(a)),
-        IrRhs::RecordUpdate { base, fields } => {
-            f(base);
-            fields.iter_mut().for_each(|(_, a)| f(a));
-        }
-        IrRhs::CallIndirect { callee, args } => {
-            f(callee);
-            args.iter_mut().for_each(f);
-        }
-        IrRhs::Perform { args, target, .. } => {
-            args.iter_mut().for_each(&mut *f);
-            if let Some(t) = target {
-                f(t);
-            }
-        }
-        IrRhs::Handle(h) => {
-            if let Some((_, a)) = &mut h.state {
-                f(a);
-            }
-            let h = &mut **h;
-            for c in std::iter::once(&mut h.body).chain(h.ret.iter_mut()).chain(h.clauses.iter_mut().map(|c| &mut c.handler)).chain(h.finally.iter_mut()) {
-                c.captures.iter_mut().for_each(&mut *f);
-            }
-        }
-        IrRhs::Resume { k, args } => {
-            f(k);
-            args.iter_mut().for_each(f);
-        }
-        IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => rhs_atoms_mut(body, f),
-        IrRhs::Expr(_) | IrRhs::Loop { .. } | IrRhs::Continue { .. } => {}
-    }
-}
-
 /// The globals an rhs reads directly or in its nested expressions.
 fn rhs_globals(r: &IrRhs, out: &mut Vec<GlobalId>) {
     let mut push = |a: &Atom| {
@@ -350,7 +311,7 @@ fn rhs_globals(r: &IrRhs, out: &mut Vec<GlobalId>) {
                 c.captures.iter().for_each(&mut push);
             }
         }
-        IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => rhs_globals(body, out),
+        IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => rhs_globals(body, out),
         IrRhs::Expr(e) | IrRhs::Loop { body: e, .. } => expr_globals(e, out),
         IrRhs::Continue { .. } => {}
     }
@@ -389,7 +350,7 @@ fn rhs_refs(r: &IrRhs, out: &mut Vec<FnId>) {
             out.extend(h.clauses.iter().map(|c| c.handler.func));
         }
         IrRhs::Expr(e) | IrRhs::Loop { body: e, .. } => expr_refs(e, out),
-        IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => rhs_refs(body, out),
+        IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => rhs_refs(body, out),
         _ => {}
     }
 }
@@ -410,13 +371,50 @@ fn expr_refs(e: &IrExpr, out: &mut Vec<FnId>) {
     }
 }
 
+/// Handler clause functions (`h.clauses[i].handler.func`), the only functions
+/// whose top-level tail `resume` can be tail-resumptive.
+fn collect_clause_fns(p: &Program) -> BTreeSet<FnId> {
+    fn rhs(r: &IrRhs, out: &mut BTreeSet<FnId>) {
+        match r {
+            IrRhs::Handle(h) => {
+                for c in &h.clauses {
+                    out.insert(c.handler.func);
+                }
+            }
+            IrRhs::Expr(e) | IrRhs::Loop { body: e, .. } => expr(e, out),
+            IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => rhs(body, out),
+            _ => {}
+        }
+    }
+    fn expr(e: &IrExpr, out: &mut BTreeSet<FnId>) {
+        match e {
+            IrExpr::Let { rhs: r, body, .. } => {
+                rhs(r, out);
+                expr(body, out);
+            }
+            IrExpr::Switch { arms, default, .. } => {
+                arms.iter().for_each(|a| expr(&a.body, out));
+                if let Some(d) = default {
+                    expr(d, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    for f in &p.functions {
+        expr(&f.body, &mut out);
+    }
+    out
+}
+
 fn expr_has_site(p: &Program, probe: &[EffectIdx], e: &IrExpr) -> bool {
     fn rhs_has(p: &Program, probe: &[EffectIdx], r: &IrRhs) -> bool {
         site(p, probe, r).is_some()
             || dyn_site(p, probe, r).is_some()
             || match r {
                 IrRhs::Expr(e) | IrRhs::Loop { body: e, .. } => expr_has_site(p, probe, e),
-                IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => rhs_has(p, probe, body),
+                IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => rhs_has(p, probe, body),
                 _ => false,
             }
     }
@@ -430,22 +428,27 @@ fn expr_has_site(p: &Program, probe: &[EffectIdx], e: &IrExpr) -> bool {
 /// A set of restricted packages on a static call chain (sorted).
 type Chain = Vec<String>;
 
+/// Lower a program checked in package mode, to run or compile it, with
+/// every dependency's operations confined to its `ker.caps` grants
+/// ([`instrument`]). Every program lowered from a package graph goes through
+/// here, so none runs or compiles unconfined. `roots` are the functions a
+/// package object exports ([`crate::lower::lower_program_rooted`]).
+pub fn lower_confined(c: &Checked, policy: &ScopePolicy, release: bool, verify_proved: bool, roots: &[DefId]) -> Result<Program, Vec<Diagnostic>> {
+    let mut p = crate::lower::lower_program_rooted(c, release, verify_proved, roots)?;
+    instrument(&mut p, policy);
+    Ok(p)
+}
+
 /// Instrument `p` for `policy` (see the module documentation). Returns the
 /// number of scope checks inserted.
-pub fn instrument(p: &mut Program, policy: &ScopePolicy) -> usize {
+fn instrument(p: &mut Program, policy: &ScopePolicy) -> usize {
     let restricted: BTreeMap<&str, &DirScope> = policy.packages.iter().filter(|(_, s)| s.restricted()).map(|(n, s)| (n.as_str(), s)).collect();
     if restricted.is_empty() {
         return 0;
     }
-    let (Some(res), Some(ioe)) = (p.std_type("Result"), p.std_type("IoError")) else { return 0 };
-    let tags = |name: &str| p.types[res.index()].ctors.iter().find(|c| c.name == name || c.name.ends_with(&format!("::{}", name))).map(|c| c.tag);
-    let (Some(ok_tag), Some(err_tag)) = (tags("Ok"), tags("Err")) else { return 0 };
-    let ioe_ty = IrType::Adt(ioe, vec![]);
-    let res_ty = IrType::Adt(res, vec![IrType::String, ioe_ty.clone()]);
-    let effect = EffectIdx(p.effects.len() as u32);
-    let scope_eff = EffectIdx(p.effects.len() as u32 + 1);
-    let synthetic = [effect, scope_eff];
-    let probe = Probe { effect, res, res_ty: res_ty.clone(), ok_tag, err_tag, ioe_ty, scope: scope_eff };
+    let scope_eff = EffectIdx(p.effects.len() as u32);
+    let synthetic = [scope_eff];
+    let probe = Probe { scope: scope_eff };
     // The restricted package each function belongs to (its home chain),
     // and which functions reach a scoped operation (directly, or through
     // functions they refer to).
@@ -483,14 +486,6 @@ pub fn instrument(p: &mut Program, policy: &ScopePolicy) -> usize {
         }
     }
     p.effects.push(EffectDef {
-        id: effect,
-        name: "ReadFS".to_string(),
-        params: vec![],
-        ops: vec![OpDef { name: "read_file".to_string(), params: vec![IrType::String], ret: res_ty, multi: false, abort: false }],
-        host: true,
-        cap: false,
-    });
-    p.effects.push(EffectDef {
         id: scope_eff,
         name: "CapsScope".to_string(),
         params: vec![],
@@ -498,18 +493,21 @@ pub fn instrument(p: &mut Program, policy: &ScopePolicy) -> usize {
             OpDef { name: "scope_env".to_string(), params: vec![IrType::String, IrType::String], ret: IrType::String, multi: false, abort: false },
             OpDef { name: "scope_dial".to_string(), params: vec![IrType::String, IrType::String], ret: IrType::String, multi: false, abort: false },
             OpDef { name: "scope_spawn".to_string(), params: vec![IrType::String], ret: IrType::Unit, multi: false, abort: false },
-            // Wave 6A (DB-1): the dynamic scope. `scope_enter(pkgs)` adds
-            // packages and answers the previous scope, which
-            // `scope_leave(prev)` restores; `scope_path(table, mode, path)`
-            // probes `path` for every active package `table` restricts;
-            // `scope_view(table)` gives their chain-spec entries.
+            // Wave 6A (DB-1): the dynamic scope (`crate::caps_scope`).
+            // `scope_enter(pkgs)` adds packages and answers a token, with
+            // which `scope_leave(token)` removes them; `scope_path(table,
+            // mode, path)` probes `path` for every active package `table`
+            // restricts; `scope_view(table)` gives their chain-spec entries;
+            // `scope_probe(spec, path)` runs one static path/host probe.
             OpDef { name: "scope_enter".to_string(), params: vec![IrType::String], ret: IrType::String, multi: false, abort: false },
             OpDef { name: "scope_leave".to_string(), params: vec![IrType::String], ret: IrType::Unit, multi: false, abort: false },
             OpDef { name: "scope_path".to_string(), params: vec![IrType::String, IrType::String, IrType::String], ret: IrType::String, multi: false, abort: false },
             OpDef { name: "scope_view".to_string(), params: vec![IrType::String], ret: IrType::String, multi: false, abort: false },
+            OpDef { name: "scope_probe".to_string(), params: vec![IrType::String, IrType::String], ret: IrType::String, multi: false, abort: false },
         ],
         host: true,
         cap: false,
+        is_std: false,
     });
     // Each scoped capability's grants for the dynamic checks: every
     // restricted package with a list for it (`pkg \1 item \2 item`, `\3`).
@@ -530,6 +528,7 @@ pub fn instrument(p: &mut Program, policy: &ScopePolicy) -> usize {
             work.push((FnId(i as u32), h.clone()));
         }
     }
+    let mut clause_fns = collect_clause_fns(p);
     let mut probes = 0;
     while let Some((fid, chain)) = work.pop() {
         let mut f = std::mem::replace(&mut p.functions[fid.index()].body, IrExpr::Atom(Atom::Unit));
@@ -565,6 +564,9 @@ pub fn instrument(p: &mut Program, policy: &ScopePolicy) -> usize {
                     c.name = format!("{}#caps_{}", c.name, target.join("+"));
                     c.origin = None;
                     p.functions.push(c);
+                    if clause_fns.contains(&g) {
+                        clause_fns.insert(id);
+                    }
                     clones.insert(key, id);
                     work.push((id, target));
                     id
@@ -574,7 +576,7 @@ pub fn instrument(p: &mut Program, policy: &ScopePolicy) -> usize {
         }
         let mut redirect = |g: FnId| map.get(&g.0).copied().unwrap_or(g);
         let mut cx = Rewriter { p, probe: &probe, synthetic: &synthetic, restricted: &restricted, tables: &tables, chain: &chain, next_local: &mut next, probes: 0, redirect: &mut redirect };
-        f = cx.expr(f);
+        f = cx.expr(f, clause_fns.contains(&fid));
         probes += cx.probes;
         let func = &mut p.functions[fid.index()];
         func.body = f;
@@ -595,14 +597,14 @@ pub fn instrument(p: &mut Program, policy: &ScopePolicy) -> usize {
     probes
 }
 
-/// `prev = scope_enter(spec); var = rhs; _ = scope_leave(prev); body`.
+/// `token = scope_enter(spec); var = rhs; _ = scope_leave(token); body`.
 fn scoped_let(scope: EffectIdx, spec: String, next: &mut u32, var: LocalId, ty: IrType, rhs: IrRhs, body: IrExpr) -> IrExpr {
-    let (prev, u) = (LocalId(*next), LocalId(*next + 1));
+    let (token, u) = (LocalId(*next), LocalId(*next + 1));
     *next += 2;
     let enter = IrRhs::Perform { effect: scope, op: 3, args: vec![Atom::Str(spec)], effect_args: vec![], target: None };
-    let leave = IrRhs::Perform { effect: scope, op: 4, args: vec![Atom::Local(prev)], effect_args: vec![], target: None };
+    let leave = IrRhs::Perform { effect: scope, op: 4, args: vec![Atom::Local(token)], effect_args: vec![], target: None };
     IrExpr::Let {
-        var: prev,
+        var: token,
         ty: IrType::String,
         rhs: enter,
         body: Box::new(IrExpr::Let { var, ty, rhs, body: Box::new(IrExpr::Let { var: u, ty: IrType::Unit, rhs: leave, body: Box::new(body) }) }),
@@ -621,7 +623,7 @@ fn mark_handles(e: IrExpr, scope: EffectIdx, next: &mut u32) -> IrExpr {
     fn is_handle(r: &IrRhs) -> bool {
         match r {
             IrRhs::Handle(_) => true,
-            IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => is_handle(body),
+            IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => is_handle(body),
             _ => false,
         }
     }
@@ -643,6 +645,15 @@ fn mark_handles(e: IrExpr, scope: EffectIdx, next: &mut u32) -> IrExpr {
         },
         other => other,
     }
+}
+
+/// A `Result[ok, err]` whose `err` is `IoError`, with `IoError`'s fields.
+struct IoResult {
+    res: crate::core_ir::TypeIdx,
+    ioe: crate::core_ir::TypeIdx,
+    ok: IrType,
+    err: IrType,
+    fields: Vec<IrType>,
 }
 
 struct Rewriter<'a> {
@@ -683,7 +694,7 @@ impl Rewriter<'_> {
     /// reads them instead.
     fn hoist_globals(&mut self, rhs: &mut IrRhs, pre: &mut Vec<(LocalId, IrType, IrRhs)>) {
         let mut gs: Vec<GlobalId> = Vec::new();
-        rhs_atoms_mut(rhs, &mut |a| {
+        rhs.atoms_mut(&mut |a| {
             if let Atom::Global(g) = a {
                 if !gs.contains(g) {
                     gs.push(*g);
@@ -701,7 +712,7 @@ impl Rewriter<'_> {
             }
         }
         if !repl.is_empty() {
-            rhs_atoms_mut(rhs, &mut |a| {
+            rhs.atoms_mut(&mut |a| {
                 if let Atom::Global(g) = a {
                     if let Some((_, t)) = repl.iter().find(|(x, _)| x == g) {
                         *a = Atom::Local(*t);
@@ -729,24 +740,52 @@ impl Rewriter<'_> {
         out
     }
 
-    fn expr(&mut self, e: IrExpr) -> IrExpr {
+    fn expr(&mut self, e: IrExpr, in_tail: bool) -> IrExpr {
         match e {
             IrExpr::Let { var, ty, rhs, body } => {
                 let mut rhs = self.rhs(rhs);
-                let body = self.expr(*body);
+                let body = self.expr(*body, in_tail);
                 // Bindings evaluated before the operation, innermost last.
                 let mut pre: Vec<(LocalId, IrType, IrRhs)> = Vec::new();
                 self.hoist_globals(&mut rhs, &mut pre);
-                if let Some(site) = site(self.p, self.synthetic, &rhs) {
-                    self.check_site(site, &mut rhs, &mut pre);
-                }
+                let site = site(self.p, self.synthetic, &rhs);
+                let given = site.and_then(|site| self.check_site(site, &mut rhs, &mut pre));
                 // DB-1: code the static chain cannot see runs under this
-                // function's chain too (see [`Dyn`]); a tail `resume` needs
-                // no mark (its clause returns right away).
-                let tail = matches!(&body, IrExpr::Atom(Atom::Local(x)) if *x == var);
+                // function's chain too (see [`Dyn`]). A handler clause's own
+                // tail `resume` (not one in an inner lambda) needs no entry:
+                // nothing runs after it, and the continuation brings back the
+                // scope it was performed in, which this package's handler is
+                // part of. Wrapping it would make the clause capture a
+                // continuation for every operation.
+                let tail = in_tail && matches!(&body, IrExpr::Atom(Atom::Local(x)) if *x == var);
+                // The operation saw the checked path (resolved, or a denial
+                // marker); its `IoError` reports the path the caller gave. A
+                // directory open's result holds a capability, which native
+                // code cannot store: it is matched where it is bound, so its
+                // matches' `Err` arms are fixed instead of the result.
+                let (var, body) = match (given, self.io_result(&ty)) {
+                    (Some(g), Some(io)) if matches!(site, Some(Site::Probe(Capability::ReadDir | Capability::WriteDir))) => (var, self.fix_err_arms(body, var, &io, &g)),
+                    (Some(g), Some(io)) => {
+                        let (op, err, fixed, out) = (self.local(), self.local(), self.local(), self.local());
+                        let rebuild = IrExpr::Let { var: out, ty: ty.clone(), rhs: IrRhs::Construct { ty: io.res, tag: 1, args: vec![Atom::Local(fixed)] }, body: Box::new(IrExpr::Atom(Atom::Local(out))) };
+                        let on_err = self.with_path(&io, err, fixed, &g, rebuild);
+                        let ok = self.local();
+                        let restore = IrExpr::Switch {
+                            scrut: Atom::Local(op),
+                            ty: ty.clone(),
+                            arms: vec![
+                                SwitchArm { pat: SwitchPat::Ctor { ty: io.res, tag: 0 }, bindings: vec![(ok, io.ok.clone())], body: IrExpr::Atom(Atom::Local(op)) },
+                                SwitchArm { pat: SwitchPat::Ctor { ty: io.res, tag: 1 }, bindings: vec![(err, io.err.clone())], body: on_err },
+                            ],
+                            default: None,
+                        };
+                        (op, IrExpr::Let { var, ty: ty.clone(), rhs: IrRhs::Expr(Box::new(restore)), body: Box::new(body) })
+                    }
+                    _ => (var, body),
+                };
                 let out = match dyn_site(self.p, self.synthetic, &rhs) {
                     Some(Dyn::Enter) if !self.chain.is_empty() => scoped_let(self.probe.scope, self.chain.join("\u{1}"), self.next_local, var, ty, rhs, body),
-                    Some(Dyn::Mark) if !tail => scoped_let(self.probe.scope, String::new(), self.next_local, var, ty, rhs, body),
+                    Some(Dyn::Mark) if !tail => scoped_let(self.probe.scope, self.chain.join("\u{1}"), self.next_local, var, ty, rhs, body),
                     _ => IrExpr::Let { var, ty, rhs, body: Box::new(body) },
                 };
                 Self::wrap_pre(pre, out)
@@ -757,8 +796,8 @@ impl Rewriter<'_> {
                 let out = IrExpr::Switch {
                     scrut,
                     ty,
-                    arms: arms.into_iter().map(|a| SwitchArm { pat: a.pat, bindings: a.bindings, body: self.expr(a.body) }).collect(),
-                    default: default.map(|d| Box::new(self.expr(*d))),
+                    arms: arms.into_iter().map(|a| SwitchArm { pat: a.pat, bindings: a.bindings, body: self.expr(a.body, in_tail) }).collect(),
+                    default: default.map(|d| Box::new(self.expr(*d, in_tail))),
                 };
                 Self::wrap_pre(pre, out)
             }
@@ -771,10 +810,65 @@ impl Rewriter<'_> {
         }
     }
 
+    /// `ty` as a `Result[_, IoError]`, if it is one.
+    fn io_result(&self, ty: &IrType) -> Option<IoResult> {
+        let (res, ioe) = (self.p.std_type("Result")?, self.p.std_type("IoError")?);
+        let IrType::Adt(t, args) = ty else { return None };
+        if *t != res || args.len() != 2 || args[1] != IrType::Adt(ioe, vec![]) {
+            return None;
+        }
+        let fields = self.p.types[ioe.index()].ctors.first()?.fields.clone();
+        (fields.len() == 3 && fields[1] == IrType::String).then(|| IoResult { res, ioe, ok: args[0].clone(), err: args[1].clone(), fields })
+    }
+
+    /// `body` with `into` bound to the `IoError` `from` with path `path`.
+    fn with_path(&mut self, io: &IoResult, from: LocalId, into: LocalId, path: &Atom, body: IrExpr) -> IrExpr {
+        let parts: Vec<(LocalId, IrType)> = io.fields.iter().map(|f| (self.local(), f.clone())).collect();
+        let mut args: Vec<Atom> = parts.iter().map(|(l, _)| Atom::Local(*l)).collect();
+        args[1] = path.clone();
+        let rebuilt = IrExpr::Let { var: into, ty: io.err.clone(), rhs: IrRhs::Construct { ty: io.ioe, tag: 0, args }, body: Box::new(body) };
+        IrExpr::Switch { scrut: Atom::Local(from), ty: io.err.clone(), arms: vec![SwitchArm { pat: SwitchPat::Ctor { ty: io.ioe, tag: 0 }, bindings: parts, body: rebuilt }], default: None }
+    }
+
+    /// `e` with the `Err` arm of every match on `var` seeing its `IoError`
+    /// with path `path`.
+    fn fix_err_arms(&mut self, e: IrExpr, var: LocalId, io: &IoResult, path: &Atom) -> IrExpr {
+        match e {
+            IrExpr::Let { var: v, ty, rhs, body } => {
+                let rhs = match rhs {
+                    IrRhs::Expr(x) => IrRhs::Expr(Box::new(self.fix_err_arms(*x, var, io, path))),
+                    other => other,
+                };
+                IrExpr::Let { var: v, ty, rhs, body: Box::new(self.fix_err_arms(*body, var, io, path)) }
+            }
+            IrExpr::Switch { scrut, ty, arms, default } => {
+                let on_var = scrut == Atom::Local(var);
+                let arms = arms
+                    .into_iter()
+                    .map(|mut a| {
+                        a.body = self.fix_err_arms(a.body, var, io, path);
+                        if on_var && a.pat == (SwitchPat::Ctor { ty: io.res, tag: 1 }) {
+                            if let Some((into, _)) = a.bindings.first_mut() {
+                                let from = self.local();
+                                let into = std::mem::replace(into, from);
+                                a.body = self.with_path(io, from, into, path, a.body);
+                            }
+                        }
+                        a
+                    })
+                    .collect();
+                let default = default.map(|d| Box::new(self.fix_err_arms(*d, var, io, path)));
+                IrExpr::Switch { scrut, ty, arms, default }
+            }
+            other => other,
+        }
+    }
+
     /// The checks of scoped operation `site` (the rhs `rhs`): one static
     /// probe per restricted package of the chain, then (DB-1) one dynamic
     /// check of the packages active on the stack. Bindings go to `pre`.
-    fn check_site(&mut self, site: Site, rhs: &mut IrRhs, pre: &mut Vec<(LocalId, IrType, IrRhs)>) {
+    /// Returns the path argument as given when the checks replaced it.
+    fn check_site(&mut self, site: Site, rhs: &mut IrRhs, pre: &mut Vec<(LocalId, IrType, IrRhs)>) -> Option<Atom> {
         let pr = self.probe;
         let table = |me: &Self, cap: Capability| me.tables.get(&cap).cloned().unwrap_or_default();
         match site {
@@ -782,7 +876,7 @@ impl Rewriter<'_> {
                 let scoped: Vec<(&str, &Vec<String>)> = self.chain.iter().filter_map(|pkg| self.restricted.get(pkg.as_str()).and_then(|s| s.of(cap)).map(|d| (pkg.as_str(), d))).collect();
                 let dyn_table = table(self, cap);
                 if scoped.is_empty() && dyn_table.is_empty() {
-                    return;
+                    return None;
                 }
                 let mode = if cap == Capability::Net {
                     if net_listen_site(self.p, rhs) { "listen on" } else { "connect to" }
@@ -791,27 +885,16 @@ impl Rewriter<'_> {
                 } else {
                     "read"
                 };
-                let Some(path) = path_arg(rhs) else { return };
-                let mut cur = std::mem::replace(path, Atom::Unit);
+                let path = path_arg(rhs)?;
+                let given = std::mem::replace(path, Atom::Unit);
+                let mut cur = given.clone();
                 for (pkg, dirs) in scoped {
-                            let (s, r, x, err, p2) = (self.local(), self.local(), self.local(), self.local(), self.local());
-                            self.probes += 1;
-                            let prefix = format!("{}{}\u{1}{}\u{1}{}\u{1}", CAPS_PROBE_MAGIC, pkg, mode, dirs.join("\u{2}"));
-                            let denied = format!("{}dependency `{}`: the scope probe failed", CAPS_DENIED_PREFIX, pkg);
-                            let switch = IrExpr::Switch {
-                                scrut: Atom::Local(r),
-                                ty: pr.res_ty.clone(),
-                                arms: vec![
-                                    SwitchArm { pat: SwitchPat::Ctor { ty: pr.res, tag: pr.ok_tag }, bindings: vec![(x, IrType::String)], body: IrExpr::Atom(Atom::Local(x)) },
-                                    SwitchArm { pat: SwitchPat::Ctor { ty: pr.res, tag: pr.err_tag }, bindings: vec![(err, pr.ioe_ty.clone())], body: IrExpr::Atom(Atom::Str(denied)) },
-                                ],
-                                default: None,
-                            };
-                            pre.push((s, IrType::String, IrRhs::Builtin { op: BuiltinOp::StrConcat, args: vec![Atom::Str(prefix), cur], arg_types: vec![IrType::String, IrType::String] }));
-                            pre.push((r, pr.res_ty.clone(), IrRhs::Perform { effect: pr.effect, op: 0, args: vec![Atom::Local(s)], effect_args: vec![], target: None }));
-                            pre.push((p2, IrType::String, IrRhs::Expr(Box::new(switch))));
-                            cur = Atom::Local(p2);
-                        }
+                    let p2 = self.local();
+                    self.probes += 1;
+                    let spec = format!("{}\u{1}{}\u{1}{}", pkg, mode, dirs.join("\u{2}"));
+                    pre.push((p2, IrType::String, IrRhs::Perform { effect: pr.scope, op: 7, args: vec![Atom::Str(spec), cur], effect_args: vec![], target: None }));
+                    cur = Atom::Local(p2);
+                }
                 // DB-1: then every package active on the stack that the
                 // table restricts (the static chain cannot see a closure's
                 // caller).
@@ -822,6 +905,7 @@ impl Rewriter<'_> {
                     cur = Atom::Local(d);
                 }
                 *path_arg(rhs).expect("path argument") = cur;
+                Some(given)
             }
             Site::Env | Site::Dial | Site::Spawn => {
                 let (cap, op) = match site {
@@ -831,7 +915,7 @@ impl Rewriter<'_> {
                 };
                 let dyn_table = table(self, cap);
                 if self.chain.is_empty() && dyn_table.is_empty() {
-                    return;
+                    return None;
                 }
                 // The static chain's grants, then (DB-1) those of every
                 // package active on the stack.
@@ -846,13 +930,14 @@ impl Rewriter<'_> {
                 if site == Site::Spawn {
                     let u = self.local();
                     pre.push((u, IrType::Unit, IrRhs::Perform { effect: pr.scope, op, args: vec![spec], effect_args: vec![], target: None }));
-                    return;
+                    return None;
                 }
-                let Some(arg) = path_arg(rhs) else { return };
+                let arg = path_arg(rhs)?;
                 let orig = std::mem::replace(arg, Atom::Unit);
                 let checked = self.local();
                 *path_arg(rhs).expect("scoped argument") = Atom::Local(checked);
                 pre.push((checked, IrType::String, IrRhs::Perform { effect: pr.scope, op, args: vec![spec, orig], effect_args: vec![], target: None }));
+                None
             }
         }
     }
@@ -874,10 +959,10 @@ impl Rewriter<'_> {
                 }
                 IrRhs::Handle(h)
             }
-            IrRhs::Expr(e) => IrRhs::Expr(Box::new(self.expr(*e))),
-            IrRhs::Loop { id, body } => IrRhs::Loop { id, body: Box::new(self.expr(*body)) },
+            IrRhs::Expr(e) => IrRhs::Expr(Box::new(self.expr(*e, false))),
+            IrRhs::Loop { id, body } => IrRhs::Loop { id, body: Box::new(self.expr(*body, false)) },
             IrRhs::Mask { label, behind, body } => IrRhs::Mask { label, behind, body: Box::new(self.rhs(*body)) },
-            IrRhs::Dup { label, body } => IrRhs::Dup { label, body: Box::new(self.rhs(*body)) },
+            IrRhs::Reindex { label, map, tail_base, body } => IrRhs::Reindex { label, map, tail_base, body: Box::new(self.rhs(*body)) },
             other => other,
         }
     }

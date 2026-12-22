@@ -1,12 +1,13 @@
 //! Independent checker: no dependence on lowering's inferred use counts.
 use crate::lir::*;
-use crate::mir::{Instance, Label, Literal, Sym};
+use crate::mir::{Label, Literal, Sym};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 type Set<T> = BTreeSet<T>;
-/// The error a `unique_result` (or conditional `unique_result_from`)
-/// function's unprovable return raises; `withhold_unprovable_unique_results`
-/// keys on it.
+/// The errors a `unique_result` (or conditional `unique_result_from`)
+/// function's unprovable return or tail call raises (they also set
+/// [`FunReport::unique_result_unproved`]).
 const NON_UNIQUE_RESULT: &str = "unique_result function returned non-unique value";
+const NON_UNIQUE_TAILCALL: &str = "TailCall does not preserve unique_result postcondition";
 fn id(i: usize) -> B {
     B(i as u32)
 }
@@ -31,7 +32,7 @@ fn edges(t: &Term) -> Vec<&Edge> {
             .chain(std::iter::once(abort))
             .chain(suspend.iter().map(|s| &s.edge))
             .collect(),
-        Term::Perform { ok, abort, .. } => vec![ok, abort],
+        Term::Perform { ok, abort, .. } | Term::ContClauseEnd { ok, abort, .. } => vec![ok, abort],
         Term::ClaimYield {
             arms, unmatched, ..
         } => arms
@@ -44,15 +45,14 @@ fn edges(t: &Term) -> Vec<&Edge> {
 }
 fn target_uses(t: &Target) -> Vec<V> {
     match t {
-        Target::Indirect(v, _) | Target::Closure(v, _) => vec![*v],
+        Target::Closure(v, _) => vec![*v],
         _ => vec![],
     }
 }
 fn op_uses(o: &Op) -> Vec<V> {
     match o {
-        Op::Const(_) | Op::FnRef(_) | Op::GetGlobal(_) | Op::AllocLit(_) => vec![],
+        Op::Const(_) | Op::GetGlobal(_) | Op::AllocLit(_) => vec![],
         Op::ContResumeState(v) => vec![*v],
-        Op::ContClauseEnd(k, ev, av) => [*k, *ev].into_iter().chain(*av).collect(),
         Op::YieldStart { prompt, args, .. } => {
             std::iter::once(*prompt).chain(args.iter().copied()).collect()
         }
@@ -73,7 +73,7 @@ fn op_uses(o: &Op) -> Vec<V> {
         | Op::RunFinally(v)
         | Op::Mask(v, _)
         | Op::MaskBehind(v, _, _)
-        | Op::DupEvidence(v, _) => vec![*v],
+        | Op::Reindex(v, _, _, _) => vec![*v],
         Op::PromptResume {
             prompt,
             value,
@@ -89,7 +89,7 @@ fn op_uses(o: &Op) -> Vec<V> {
         Op::TapePush { prompt, caps, .. } | Op::StorePromptCaps(_, prompt, caps) => {
             std::iter::once(*prompt).chain(caps.iter().copied()).collect()
         }
-        Op::PromptCap(_, prompt, _) => vec![*prompt],
+        Op::PromptCap(_, prompt, _) | Op::PromptKey(prompt) => vec![*prompt],
         Op::TapeFold { prompt, value } => vec![*prompt, *value],
         Op::AbortPrompt { prompt, packet, .. } => {
             let mut u = vec![*prompt];
@@ -110,11 +110,10 @@ fn op_uses(o: &Op) -> Vec<V> {
             }
             u
         }
-        Op::AllocReuse(_, v, _, vs) => std::iter::once(*v).chain(vs.iter().copied()).collect(),
-        Op::ArmFinally(p, t, vs) => std::iter::once(*p)
-            .chain(target_uses(t))
-            .chain(vs.iter().copied())
-            .collect(),
+        Op::AllocReuse(_, v, _, kvs) => {
+            std::iter::once(*v).chain(kvs.iter().map(|(_, fv)| *fv)).collect()
+        }
+        Op::ArmFinally(p, _, vs) => std::iter::once(*p).chain(vs.iter().copied()).collect(),
         Op::Call(t, vs) => target_uses(t)
             .into_iter()
             .chain(vs.iter().copied())
@@ -130,9 +129,11 @@ fn term_uses(t: &Term) -> Vec<V> {
             .into_iter()
             .chain(args.iter().copied())
             .collect(),
-        Term::Perform { evidence, args, .. } => std::iter::once(*evidence)
+        Term::Perform { evidence, key, args, .. } => std::iter::once(*evidence)
+            .chain(*key)
             .chain(args.iter().copied())
             .collect(),
+        Term::ContClauseEnd { k, ev, answer, .. } => [*k, *ev].into_iter().chain(*answer).collect(),
         _ => vec![],
     };
     for (_, vs) in edges(t) {
@@ -152,8 +153,7 @@ fn size_align(l: &Lir, r: Rep) -> Option<(u32, u32)> {
         | Rep::Ref(_)
         | Rep::Evidence
         | Rep::Prompt
-        | Rep::Token(_)
-        | Rep::FnPtr(_) => (8, 8),
+        | Rep::Token(_) => (8, 8),
         Rep::Erased => (16, 8),
         Rep::Pod(k) => {
             let d = l.layouts.get(k.index())?;
@@ -184,7 +184,6 @@ fn valid_val(l: &Lir, v: Val) -> bool {
                 }
         }
         Rep::Erased => v.mode != Mode::Copy,
-        Rep::FnPtr(sig) => v.mode == Mode::Copy && sig.index() < l.sigs.len(),
         _ => v.mode == Mode::Copy,
     }
 }
@@ -273,7 +272,8 @@ fn validate_layouts(l: &Lir) -> Vec<String> {
         let mut ok = d.align.is_power_of_two()
             && d.size.checked_rem(d.align) == Some(0)
             && d.fields.len() == d.offsets.len()
-            && !d.tags.is_empty()
+            && !d.tag_slots.is_empty()
+            && d.tag_slots.values().all(|slots| slots.windows(2).all(|w| w[0] < w[1]) && slots.iter().all(|&f| (f as usize) < d.fields.len()))
             && image_descriptor_id(Layout(i as u32)).is_some();
         let mut end = if d.kind == LayoutKind::Heap { 16 } else { 0 };
         let mut pointers = true;
@@ -305,7 +305,9 @@ fn validate_layouts(l: &Lir) -> Vec<String> {
         } else {
             // Untagged Pod/Dual layouts have no stored discriminant: enforce singleton tag
             // and verify that complete boxed KtBox_N size (header + alignment padding + payload) fits in u32.
-            ok &= d.tags.len() == 1 && boxed_pod_size(d).is_some();
+            ok &= d.tag_slots.len() == 1
+                && d.tag_slots.values().all(|slots| slots.len() == d.fields.len())
+                && boxed_pod_size(d).is_some();
         }
         if d.kind == LayoutKind::Dual {
             ok &= d.size == 16
@@ -353,6 +355,12 @@ enum StatusPath {
 enum Root {
     Unknown,
     Local(V),
+    /// An owned reference acquired inside this function (call/invoke/perform/
+    /// runtime/global/prompt result) whose target memory may alias external
+    /// objects (so it is neither unique nor safe for in-place mutation beside
+    /// opaque borrows), yet carries its own reference count independent of any
+    /// caller-owned borrow (`owner == None`).
+    Acquired(V),
 }
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum MaskKey {
@@ -360,14 +368,20 @@ enum MaskKey {
     Scoped(Label, V),
     /// `MaskBehind[L, k]` frames (Fable rc3 B1), counted apart from plain
     /// masks: they never lift a perform's own (skip 0) occurrence, so they
-    /// never count as masking a clause's own label, and a `DupEvidence`
-    /// never cancels them in this abstraction.
+    /// never count as masking a clause's own label.
     Behind(Box<MaskKey>, u32),
+    /// General per-label `Reindex` frames, tracked apart from plain masks so
+    /// CFG joins check matching evidence without crediting a `Reindex` as
+    /// masking a clause's own label.
+    Reindex(Box<MaskKey>, Vec<u32>, u32),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Info {
     roots: Set<Root>,
     unique: bool,
+    /// True when a `Rep::Ref` value is statically known not to be an immortal
+    /// nullary singleton tag (e.g. proven by a non-immortal `Switch` arm or fresh allocation).
+    non_immortal: bool,
     deep_unique: bool,
     /// True when the cell started deeply unique and has not been aliased/leaked, so
     /// destroying it (`Drop`/`DropReuse`) safely promotes singly-extracted direct children.
@@ -375,6 +389,11 @@ struct Info {
     /// so the parent can still be destroyed (promoting its children) but CANNOT be passed
     /// as a `unique_params` argument or packed into a `deep_unique` structure.
     tree_destructible: bool,
+    /// True when heap fields reachable from this value may contain an entry
+    /// parameter or `Dup` of an unknown-origin value (`Root::Unknown`). False
+    /// for freshly allocated cells whose fields carry only `Local` / `Acquired`
+    /// provenance and for acquired owned results.
+    child_unknown: bool,
     owner: Option<V>,
     field_idx: Option<u32>,
     pending_tree_child: Option<(V, u32)>,
@@ -393,13 +412,24 @@ impl Info {
     fn unknown() -> Self {
         Self {
             roots: Set::from([Root::Unknown]),
+            child_unknown: true,
             ..Self::default()
         }
+    }
+    fn acquired(v: V) -> Self {
+        Self {
+            roots: Set::from([Root::Acquired(v)]),
+            ..Self::default()
+        }
+    }
+    fn may_reach_unknown(&self) -> bool {
+        self.child_unknown || self.roots.contains(&Root::Unknown)
     }
     fn unique(v: V) -> Self {
         Self {
             roots: Set::from([Root::Local(v)]),
             unique: true,
+            non_immortal: true,
             deep_unique: true,
             tree_destructible: true,
             ..Self::default()
@@ -445,8 +475,23 @@ struct Flow<'a> {
     clause_has_prompt_take: bool,
     /// `ArmFinally` is checking its target (which may take its own prompt).
     arming_finalizer: bool,
+    /// A uniqueness postcondition of this function could not be proved.
+    unique_result_unproved: bool,
 }
 impl Flow<'_> {
+    fn unique_result_err(&mut self, msg: &str) {
+        self.unique_result_unproved = true;
+        self.err(msg);
+    }
+    /// Whether the handlers of `label` give each activation its own key.
+    fn is_scoped(&self, label: &Label) -> bool {
+        self.lir.handlers.iter().any(|h| h.scoped_instance && h.label == *label)
+    }
+    /// The label of the handler that prompt `pv`, installed here, belongs to.
+    fn prompt_label(&self, s: &State, pv: V) -> Option<&Label> {
+        let hid = s.prompt_handlers.get(&pv)?;
+        self.lir.handlers.get(hid.index()).map(|h| &h.label)
+    }
     fn val(&self, v: V) -> Val {
         self.fun.vals[v.index()]
     }
@@ -471,13 +516,6 @@ impl Flow<'_> {
                 .and_then(|s| self.lir.sigs.get(s.index()))
                 .cloned(),
             Target::Prim(p) => primitive(*p).map(|p| p.sig),
-            Target::Indirect(v, sig) => {
-                if self.val(*v) == Val::copy(Rep::FnPtr(*sig)) {
-                    self.lir.sigs.get(sig.index()).cloned()
-                } else {
-                    None
-                }
-            }
             Target::Closure(v, sig) => {
                 let w = self.val(*v);
                 if w.mode != Mode::Copy
@@ -513,16 +551,33 @@ impl Flow<'_> {
         !a.roots.is_disjoint(&b.roots)
             || (!a.roots.is_empty()
                 && !b.roots.is_empty()
-                && (a.roots.contains(&Root::Unknown) || b.roots.contains(&Root::Unknown)))
+                && (a.roots.iter().any(|r| matches!(r, Root::Unknown | Root::Acquired(_)))
+                    || b.roots.iter().any(|r| matches!(r, Root::Unknown | Root::Acquired(_)))))
     }
-    /// rc2 (Fable H1): consuming an owned value with only known roots (made
-    /// in this function) cannot invalidate a borrow of unknown provenance
-    /// (a borrowed parameter's, or one projected from it): that borrow's
-    /// owner is outside this function, and a borrow derived from the
-    /// consumed value would carry its roots.
-    fn fresh_beside_opaque(fresh: &Info, borrow: &Info) -> bool {
-        !fresh.roots.is_empty()
-            && !fresh.roots.contains(&Root::Unknown)
+    /// Consuming an owned value with only known local roots
+    /// (allocated in this function) cannot invalidate a borrow of unknown
+    /// provenance unless that borrow was directly owned by `v`.
+    fn fresh_beside_opaque(v: V, fresh: &Info, borrow: &Info) -> bool {
+        borrow.owner != Some(v)
+            && !fresh.roots.is_empty()
+            && fresh.roots.iter().all(|r| matches!(r, Root::Local(_)))
+            && !borrow.roots.is_empty()
+            && borrow
+                .roots
+                .iter()
+                .all(|r| matches!(r, Root::Unknown | Root::Acquired(_)))
+    }
+    /// A non-mutating call consuming an owned reference acquired inside
+    /// this function (`Local` / `Acquired`, carrying no `Unknown` root from an
+    /// entry parameter or a `Dup` of a borrow) holds its own reference count
+    /// distinct from any caller-owned borrow (`owner == None`). Dropping or
+    /// COW-reusing it cannot free or overwrite the caller's live borrow;
+    /// local borrows (`owner == Some(_)`) and mutating / `unique_params` calls
+    /// are NOT exempted.
+    fn acquired_beside_caller_borrow(owned: &Info, borrow: &Info) -> bool {
+        borrow.owner.is_none()
+            && !owned.roots.is_empty()
+            && owned.roots.iter().all(|r| matches!(r, Root::Local(_) | Root::Acquired(_)))
             && !borrow.roots.is_empty()
             && borrow.roots.iter().all(|r| *r == Root::Unknown)
     }
@@ -535,11 +590,38 @@ impl Flow<'_> {
             _ => false,
         }
     }
-    fn invalidate_children_of(&self, s: &mut State, owner: V) {
-        for i in s.vals.values_mut() {
-            if i.pending_tree_child.is_some_and(|(o, _)| o == owner) {
-                i.pending_tree_child = None;
+    fn pending_or_destructible_node(&self, s: &State, mut v: V) -> bool {
+        let mut steps = 0;
+        while steps <= s.vals.len() {
+            let Some(info) = s.vals.get(&v) else {
+                return false;
+            };
+            if info.unique && info.tree_destructible {
+                return true;
             }
+            let non_imm = info.non_immortal || !self.has_immortal_tags(self.val(v).rep);
+            if non_imm {
+                if let Some((parent, _)) = info.pending_tree_child {
+                    v = parent;
+                    steps += 1;
+                    continue;
+                }
+            }
+            return false;
+        }
+        false
+    }
+    fn invalidate_children_of(&self, s: &mut State, owner: V) {
+        let mut work = vec![owner];
+        while let Some(cur) = work.pop() {
+            let mut next = Vec::new();
+            for (&v, i) in &mut s.vals {
+                if i.pending_tree_child.is_some_and(|(o, _)| o == cur) {
+                    i.pending_tree_child = None;
+                    next.push(v);
+                }
+            }
+            work.extend(next);
         }
     }
     fn promote_children_of(&self, s: &mut State, owner: V) {
@@ -558,10 +640,37 @@ impl Flow<'_> {
             let has_imm = self.has_immortal_tags(self.val(c).rep);
             if let Some(ci) = s.vals.get_mut(&c) {
                 ci.pending_tree_child = None;
-                ci.deep_unique = true;
+                ci.deep_unique = ci.extracted_fields.is_empty();
                 ci.tree_destructible = true;
-                ci.unique = !has_imm;
+                ci.unique = !has_imm || ci.non_immortal;
+                ci.child_unknown = false;
                 ci.roots = Set::from([Root::Local(c)]);
+            }
+            // Rebase `roots` of any live pending descendants (and loans thereof)
+            // onto `c` so aliasing `c` or a descendant still overlaps.
+            let mut subtree = Set::from([c]);
+            loop {
+                let mut added = false;
+                for (&v, i) in &s.vals {
+                    if !subtree.contains(&v)
+                        && (i.pending_tree_child.is_some_and(|(o, _)| subtree.contains(&o))
+                            || (self.val(v).mode == Mode::Borrowed
+                                && i.owner.is_some_and(|o| subtree.contains(&o))))
+                    {
+                        subtree.insert(v);
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+            for v in subtree {
+                if v != c {
+                    if let Some(vi) = s.vals.get_mut(&v) {
+                        vi.roots = Set::from([Root::Local(c)]);
+                    }
+                }
             }
         }
     }
@@ -633,12 +742,11 @@ impl Flow<'_> {
         if let Target::Closure(cv, _) = t {
             let ci = self.read(s, *cv);
             // An owned closure value, or one the caller lent us for our whole
-            // body (an entry parameter), holds its own reference for the
-            // call: consuming another argument cannot free the cell. Only a
-            // borrowed view (whose owner might be consumed here) needs the
-            // overlap check.
-            let stable = self.val(*cv).mode == Mode::Owned
-                || self.fun.blocks[self.fun.entry.index()].params.contains(cv);
+            // body (an entry parameter or field projected from one), holds its
+            // own reference for the call: consuming another argument cannot
+            // free the cell. Only a locally-owned borrow (whose owner might be
+            // consumed here) needs the overlap check.
+            let stable = self.val(*cv).mode == Mode::Owned || ci.owner.is_none();
             for (a, w) in args.iter().zip(&sig.params) {
                 if w.mode == Mode::Owned
                     && (*a == *cv || (!stable && Self::overlaps(&self.read(s, *a), &ci)))
@@ -732,15 +840,25 @@ impl Flow<'_> {
             }
             if w.mode != Mode::Copy {
                 for j in 0..i {
+                    let mut_or_uniq = mutations.contains(&i)
+                        || mutations.contains(&j)
+                        || sig.unique_params.contains(&i)
+                        || sig.unique_params.contains(&j);
+                    let distinct_caller_borrow = !mut_or_uniq
+                        && *v != args[j]
+                        && ((w.mode == Mode::Owned
+                            && sig.params[j].mode == Mode::Borrowed
+                            && Self::acquired_beside_caller_borrow(&infos[i], &infos[j]))
+                            || (w.mode == Mode::Borrowed
+                                && sig.params[j].mode == Mode::Owned
+                                && Self::acquired_beside_caller_borrow(&infos[j], &infos[i])));
                     if sig.params[j].mode != Mode::Copy
                         && ((w.mode == Mode::Owned && sig.params[j].mode == Mode::Borrowed)
                             || (w.mode == Mode::Borrowed && sig.params[j].mode == Mode::Owned)
-                            || mutations.contains(&i)
-                            || mutations.contains(&j)
-                            || sig.unique_params.contains(&i)
-                            || sig.unique_params.contains(&j)
+                            || mut_or_uniq
                             || *v == args[j] && w.mode == Mode::Owned)
                         && (*v == args[j] || Self::overlaps(&infos[i], &infos[j]))
+                        && !distinct_caller_borrow
                         && !alias_safe
                     {
                         self.err("conflicting simultaneous call aliases");
@@ -751,11 +869,13 @@ impl Flow<'_> {
                 self.err("mutating primitive requires owned operand");
             }
             if w.mode == Mode::Owned || mutations.contains(&i) {
+                let mutates = mutations.contains(&i);
                 for (b, bi) in &s.vals {
                     if self.val(*b).mode == Mode::Borrowed
                         && (live.contains(b) || args.contains(b))
                         && Self::overlaps(&infos[i], bi)
-                        && !Self::fresh_beside_opaque(&infos[i], bi)
+                        && !Self::fresh_beside_opaque(*v, &infos[i], bi)
+                        && !(!mutates && Self::acquired_beside_caller_borrow(&infos[i], bi))
                         && !(alias_safe && args.contains(b) && !live.contains(b))
                     {
                         self.err("call consumes alias with live borrow");
@@ -771,10 +891,16 @@ impl Flow<'_> {
                 // known unique: every alias of that owner carries its root,
                 // and lending such an alias has already cleared it. So the
                 // callee can share only that owner's children.
-                let opaque = infos[i].roots.iter().all(|r| *r == Root::Unknown);
+                let opaque = infos[i]
+                    .roots
+                    .iter()
+                    .all(|r| matches!(r, Root::Unknown | Root::Acquired(_)));
                 for j in s.vals.values_mut() {
                     if Self::overlaps(j, &infos[i]) {
-                        if !(opaque && j.unique && !j.roots.contains(&Root::Unknown)) {
+                        if !(opaque
+                            && j.unique
+                            && !j.roots.iter().any(|r| matches!(r, Root::Unknown | Root::Acquired(_))))
+                        {
                             j.unique = false;
                         }
                         j.deep_unique = false;
@@ -806,6 +932,32 @@ impl Flow<'_> {
             Val::copy(Rep::Pod(k))
         }
     }
+    /// The field writes of a tagged heap cell: exactly the slots of `tag`
+    /// (an omitted slot would be left zero). Returns whether every owned
+    /// field is deeply unique and whether any may reach unknown memory.
+    fn tag_fields(&mut self, s: &mut State, d: &LayoutDef, tag: u16, kvs: &[(u32, V)], live: &Set<V>, op: &str) -> (bool, bool) {
+        let mut written: Vec<u32> = kvs.iter().map(|(f, _)| *f).collect();
+        written.sort_unstable();
+        if d.tag_slots.get(&tag) != Some(&written) {
+            self.err(format!("{op} must set exactly the fields of tag {tag}"));
+        }
+        let (mut all_deep, mut any_unknown) = (true, false);
+        for (fidx, fv) in kvs {
+            let Some(&w) = d.fields.get(*fidx as usize) else {
+                continue;
+            };
+            self.expect(*fv, w);
+            if w.mode == Mode::Owned {
+                all_deep &= s.vals.get(fv).is_some_and(|i| i.deep_unique);
+                any_unknown |= s.vals.get(fv).is_some_and(Info::may_reach_unknown);
+                self.consume(s, *fv, live);
+            } else {
+                self.read(s, *fv);
+            }
+        }
+        (all_deep, any_unknown)
+    }
+
     fn fields(&mut self, s: &mut State, vs: &[V], d: &LayoutDef, live: &Set<V>) {
         if vs.len() != d.fields.len() {
             self.err("layout field arity mismatch");
@@ -844,6 +996,9 @@ impl Flow<'_> {
                 if self.sig.fbip {
                     self.err("@fbip(0) YieldStart allocates a continuation");
                 }
+                if args.len() > 8 {
+                    self.err("YieldStart supports at most 8 operation arguments");
+                }
                 for a in args {
                     let w = self.val(*a);
                     if !kt_value_marshalable(self.lir, w.rep) || w.mode == Mode::Borrowed {
@@ -863,42 +1018,15 @@ impl Flow<'_> {
                 if !kt_value_marshalable(self.lir, w.rep) || w.mode == Mode::Borrowed {
                     self.err("resume state cannot be marshaled into KtValue");
                 }
+                if self.sig.fbip && matches!(w.rep, Rep::Pod(_)) {
+                    self.err("@fbip(0) ContResumeState boxes POD/Dual value");
+                }
                 if w.mode == Mode::Owned {
                     self.consume(s, *v, live);
                 } else {
                     self.read(s, *v);
                 }
                 None
-            }
-            Op::ContClauseEnd(k, ev, av) => {
-                self.expect(*ev, Val::copy(Rep::Evidence));
-                self.read(s, *ev);
-                if !matches!(self.lir.rt_obj_of(self.val(*k).rep), Some(RtObj::Closure(_))) {
-                    self.err("ContClauseEnd requires a continuation closure");
-                }
-                self.read(s, *k);
-                match av {
-                    Some(av) => {
-                        let w = self.val(*av);
-                        if w.mode == Mode::Borrowed || !kt_value_marshalable(self.lir, w.rep) {
-                            self.err("ContClauseEnd answer must be owned or copy and marshalable");
-                        }
-                        if w.mode == Mode::Owned {
-                            self.consume(s, *av, live);
-                        } else {
-                            self.read(s, *av);
-                        }
-                        Some((w, Info::default()))
-                    }
-                    None => None,
-                }
-            }
-            Op::FnRef(sym) => {
-                let Some(fun) = self.lir.funcs.get(sym) else {
-                    self.err("FnRef requires internal function");
-                    return;
-                };
-                Some((Val::copy(Rep::FnPtr(fun.sig)), Info::default()))
             }
             Op::Const(l) => {
                 let r = match l {
@@ -945,7 +1073,7 @@ impl Flow<'_> {
                 let Some(d) = self.layout(*k) else {
                     return;
                 };
-                if d.tags.len() != 1 {
+                if d.tag_slots.len() != 1 {
                     self.err("Pack requires an unambiguous tag");
                 }
                 if matches!(d.kind, LayoutKind::Runtime(_)) {
@@ -954,6 +1082,9 @@ impl Flow<'_> {
                 }
                 let all_deep = vs.iter().zip(&d.fields).all(|(v, w)| {
                     w.mode != Mode::Owned || s.vals.get(v).is_some_and(|i| i.deep_unique)
+                });
+                let any_unknown = vs.iter().zip(&d.fields).any(|(v, w)| {
+                    w.mode == Mode::Owned && s.vals.get(v).is_some_and(Info::may_reach_unknown)
                 });
                 self.fields(s, vs, &d, live);
                 if d.kind == LayoutKind::Heap && self.sig.fbip {
@@ -965,6 +1096,7 @@ impl Flow<'_> {
                         let mut info = Info::unique(*v);
                         info.deep_unique = all_deep;
                         info.tree_destructible = all_deep;
+                        info.child_unknown = any_unknown;
                         info
                     }),
                 ))
@@ -973,29 +1105,11 @@ impl Flow<'_> {
                 let Some(d) = self.layout(*k) else {
                     return;
                 };
-                if d.kind != LayoutKind::Heap || !d.tags.contains(tag) {
+                if d.kind != LayoutKind::Heap || !d.tag_slots.contains_key(tag) {
                     self.err("AllocTag requires heap layout and valid tag");
                     return;
                 }
-                let mut seen_idx = Set::new();
-                let mut all_deep = true;
-                for (fidx, fv) in kvs {
-                    if !seen_idx.insert(*fidx) {
-                        self.err("duplicate field index in AllocTag");
-                        continue;
-                    }
-                    let Some(&w) = d.fields.get(*fidx as usize) else {
-                        self.err("invalid field index in AllocTag");
-                        continue;
-                    };
-                    self.expect(*fv, w);
-                    if w.mode == Mode::Owned {
-                        all_deep &= s.vals.get(fv).is_some_and(|i| i.deep_unique);
-                        self.consume(s, *fv, live);
-                    } else {
-                        self.read(s, *fv);
-                    }
-                }
+                let (all_deep, any_unknown) = self.tag_fields(s, &d, *tag, kvs, live, "AllocTag");
                 if kvs.is_empty() {
                     // Nullary immortal singleton (rc = 0, zero heap allocations).
                     Some((
@@ -1013,6 +1127,7 @@ impl Flow<'_> {
                             let mut info = Info::unique(*v);
                             info.deep_unique = all_deep;
                             info.tree_destructible = all_deep;
+                            info.child_unknown = any_unknown;
                             info
                         }),
                     ))
@@ -1036,10 +1151,14 @@ impl Flow<'_> {
                 };
                 if w.mode == Mode::Owned {
                     let is_owned_base = self.val(*v).mode == Mode::Owned;
-                    let (field_idx, roots) = if is_owned_base && base.tree_destructible {
-                        (Some(*i), base.roots.clone())
+                    let (field_idx, roots, child_unknown) =
+                        if is_owned_base && (base.tree_destructible || self.pending_or_destructible_node(s, *v)) {
+                            (Some(*i), base.roots.clone(), false)
+                        } else if !base.may_reach_unknown() {
+                        let r = outs.first().map_or(Root::Unknown, |out| Root::Acquired(*out));
+                        (None, Set::from([r]), matches!(r, Root::Unknown))
                     } else {
-                        (None, Set::from([Root::Unknown]))
+                        (None, Set::from([Root::Unknown]), true)
                     };
                     Some((
                         Val::borrowed(w.rep),
@@ -1047,6 +1166,7 @@ impl Flow<'_> {
                             owner: if is_owned_base { Some(*v) } else { base.owner },
                             field_idx,
                             roots,
+                            child_unknown,
                             ..Info::default()
                         },
                     ))
@@ -1063,17 +1183,34 @@ impl Flow<'_> {
                     self.err("linear Dir capability cannot be boxed");
                 }
                 self.expect(*v, w);
-                if w.mode == Mode::Owned {
-                    self.consume(s, *v, live);
-                }
+                let (roots, child_unknown) = if w.mode == Mode::Owned {
+                    let i = self.consume(s, *v, live);
+                    let cu = i.may_reach_unknown();
+                    let rs = if i.roots.is_empty() {
+                        Set::from([Root::Unknown])
+                    } else {
+                        i.roots
+                    };
+                    (rs, cu)
+                } else {
+                    (
+                        outs.first().map_or_else(
+                            || Set::from([Root::Unknown]),
+                            |out| Set::from([Root::Local(*out)]),
+                        ),
+                        false,
+                    )
+                };
                 if self.sig.fbip {
                     self.err("@fbip(0) Box");
                 }
                 Some((
                     Val::owned(Rep::Erased),
                     Info {
+                        roots,
+                        child_unknown,
                         descriptor: Some(*k),
-                        ..Info::unknown()
+                        ..Info::default()
                     },
                 ))
             }
@@ -1086,7 +1223,17 @@ impl Flow<'_> {
                 if i.descriptor != Some(*k) {
                     self.err("Unbox lacks checked descriptor evidence");
                 }
-                Some((Self::layout_val(*k, &d), Info::unknown()))
+                let lv = Self::layout_val(*k, &d);
+                let info = if lv.mode == Mode::Owned && !i.roots.is_empty() {
+                    Info {
+                        roots: i.roots,
+                        child_unknown: i.child_unknown,
+                        ..Info::default()
+                    }
+                } else {
+                    Info::unknown()
+                };
+                Some((lv, info))
             }
             Op::Borrow(v) => {
                 let i = self.read(s, *v);
@@ -1100,6 +1247,7 @@ impl Flow<'_> {
                     Info {
                         owner: Some(*v),
                         roots: i.roots,
+                        child_unknown: i.child_unknown,
                         ..Info::default()
                     },
                 ))
@@ -1121,11 +1269,7 @@ impl Flow<'_> {
                 // or packed into a `deep_unique` outer cell while the extracted child is live).
                 let tree_extract = if self.val(*v).mode == Mode::Borrowed {
                     match (i.owner, i.field_idx) {
-                        (Some(ov), Some(fidx))
-                            if s.vals
-                                .get(&ov)
-                                .is_some_and(|oi| oi.unique && oi.tree_destructible) =>
-                        {
+                        (Some(ov), Some(fidx)) if self.pending_or_destructible_node(s, ov) => {
                             Some((ov, fidx))
                         }
                         _ => None,
@@ -1161,24 +1305,34 @@ impl Flow<'_> {
                                     pi.unique = false;
                                     pi.deep_unique = false;
                                     pi.tree_destructible = false;
-                                    pi.roots.insert(Root::Unknown);
+                                    pi.roots.insert(Root::Acquired(ov));
                                 }
+                                self.invalidate_children_of(s, pv);
                             }
                             if let Some(oi) = s.vals.get_mut(&ov) {
                                 oi.deep_unique = false;
                                 oi.extracted_fields.insert(fidx, None);
                             }
-                            Some((Val::owned(self.val(*v).rep), Info::unknown()))
+                            let info = outs
+                                .first()
+                                .map_or(Info::unknown(), |out| Info::acquired(*out));
+                            Some((Val::owned(self.val(*v).rep), info))
                         }
                     }
                 } else {
                     // As for borrowed calls: a duplicate of a value of unknown
                     // provenance is never an alias of an owner still known
                     // unique, only possibly of one of its children.
-                    let opaque = i.roots.iter().all(|r| *r == Root::Unknown);
+                    let opaque = i
+                        .roots
+                        .iter()
+                        .all(|r| matches!(r, Root::Unknown | Root::Acquired(_)));
                     for j in s.vals.values_mut() {
                         if Self::overlaps(j, &i) {
-                            if !(opaque && j.unique && !j.roots.contains(&Root::Unknown)) {
+                            if !(opaque
+                                && j.unique
+                                && !j.roots.iter().any(|r| matches!(r, Root::Unknown | Root::Acquired(_))))
+                            {
                                 j.unique = false;
                             }
                             j.deep_unique = false;
@@ -1220,7 +1374,7 @@ impl Flow<'_> {
                     },
                 ))
             }
-            Op::AllocReuse(k, v, tag, vs) => {
+            Op::AllocReuse(k, v, tag, kvs) => {
                 let Some(d) = self.layout(*k) else {
                     return;
                 };
@@ -1228,23 +1382,24 @@ impl Flow<'_> {
                     self.err("AllocReuse requires token");
                     return;
                 };
-                if !self.reuse_compatible(from, *k) || !d.tags.contains(tag) {
+                if !self.reuse_compatible(from, *k) || !d.tag_slots.contains_key(tag) {
                     self.err("AllocReuse layout/tag mismatch");
+                }
+                if kvs.is_empty() {
+                    self.err("AllocReuse requires at least one field");
                 }
                 let i = self.consume(s, *v, live);
                 if self.sig.fbip && !i.nonnull {
                     self.err("@fbip(0) nullable reuse token fallback");
                 }
-                let all_deep = vs.iter().zip(&d.fields).all(|(fv, w)| {
-                    w.mode != Mode::Owned || s.vals.get(fv).is_some_and(|fi| fi.deep_unique)
-                });
-                self.fields(s, vs, &d, live);
+                let (all_deep, any_unknown) = self.tag_fields(s, &d, *tag, kvs, live, "AllocReuse");
                 Some((
                     Val::owned(Rep::Ref(*k)),
                     outs.first().map_or(Info::unknown(), |v| {
                         let mut info = Info::unique(*v);
                         info.deep_unique = all_deep;
                         info.tree_destructible = all_deep;
+                        info.child_unknown = any_unknown;
                         info
                     }),
                 ))
@@ -1297,7 +1452,8 @@ impl Flow<'_> {
                 s.prompt_ev_frames.insert(*v, outer_ev_info.ev_frames);
                 None
             }
-            Op::ArmFinally(v, target, args) => {
+            Op::ArmFinally(v, fin, args) => {
+                let target = &self.lir.named_target(fin);
                 self.expect(*v, Val::copy(Rep::Prompt));
                 self.read(s, *v);
                 if s.status != StatusPath::Ok
@@ -1425,7 +1581,28 @@ impl Flow<'_> {
                 if ov.mode == Mode::Borrowed {
                     self.err("PromptCap result must be owned or copy");
                 }
-                Some((ov, Info::unknown()))
+                let info = if ov.mode == Mode::Owned && matches!(ov.rep, Rep::Ref(_) | Rep::Erased) {
+                    Info::acquired(out)
+                } else {
+                    Info::unknown()
+                };
+                Some((ov, info))
+            }
+            Op::PromptKey(v) => {
+                if s.status != StatusPath::Ok {
+                    self.err("PromptKey requires OK status");
+                }
+                self.expect(*v, Val::copy(Rep::Prompt));
+                self.read(s, *v);
+                let scoped = s.prompts.contains(v)
+                    && s.prompt_handlers
+                        .get(v)
+                        .and_then(|hid| self.lir.handlers.get(hid.index()))
+                        .is_some_and(|h| h.scoped_instance);
+                if !scoped {
+                    self.err("PromptKey requires an active scoped prompt");
+                }
+                Some((Val::copy(Rep::I64), Info::unknown()))
             }
             Op::PromptTake(handler, v) => {
                 if s.status != StatusPath::Ok {
@@ -1451,7 +1628,12 @@ impl Flow<'_> {
                     return;
                 };
                 let st_ty = h.state.unwrap_or(Val::copy(Rep::Unit));
-                Some((st_ty, Info::unknown()))
+                let info = if st_ty.mode == Mode::Owned && matches!(st_ty.rep, Rep::Ref(_) | Rep::Erased) {
+                    outs.first().map_or(Info::unknown(), |out| Info::acquired(*out))
+                } else {
+                    Info::unknown()
+                };
+                Some((st_ty, info))
             }
             Op::PromptResume {
                 handler,
@@ -1509,7 +1691,12 @@ impl Flow<'_> {
                     self.read(s, *value);
                 }
                 s.prompt_occupied.insert(*prompt, true);
-                Some((val_ty, Info::unknown()))
+                let info = if val_ty.mode == Mode::Owned && matches!(val_ty.rep, Rep::Ref(_) | Rep::Erased) {
+                    outs.first().map_or(Info::unknown(), |out| Info::acquired(*out))
+                } else {
+                    Info::unknown()
+                };
+                Some((val_ty, info))
             }
             Op::TapePush { prompt, post, caps } => {
                 if s.status != StatusPath::Ok {
@@ -1578,7 +1765,12 @@ impl Flow<'_> {
                 } else {
                     self.read(s, *value);
                 }
-                Some((val_ty, Info::unknown()))
+                let info = if val_ty.mode == Mode::Owned && matches!(val_ty.rep, Rep::Ref(_) | Rep::Erased) {
+                    outs.first().map_or(Info::unknown(), |out| Info::acquired(*out))
+                } else {
+                    Info::unknown()
+                };
+                Some((val_ty, info))
             }
             Op::AbortPrompt {
                 prompt,
@@ -1608,32 +1800,24 @@ impl Flow<'_> {
                 s.abort_nonmatch.clear();
                 None
             }
-            Op::Mask(v, l) | Op::MaskBehind(v, l, _) | Op::DupEvidence(v, l) => {
+            Op::Mask(v, l) | Op::MaskBehind(v, l, _) | Op::Reindex(v, l, _, _) => {
                 self.expect(*v, Val::copy(Rep::Evidence));
                 if let Op::MaskBehind(_, _, 0) = op {
                     self.err("MaskBehind with behind 0 must be a plain Mask");
                 }
                 let mut i = self.read(s, *v);
-                let is_scoped = matches!(l.instance, Instance::Skolem(_))
-                    || self
-                        .lir
-                        .handlers
-                        .iter()
-                        .any(|h| h.scoped_instance && h.label == *l);
-                let mask_key = if is_scoped {
-                    let active_scoped = s.prompts.iter().rev().find(|pv| {
-                        s.prompt_handlers
-                            .get(*pv)
-                            .and_then(|hid| self.lir.handlers.get(hid.index()))
-                            .is_some_and(|h| h.scoped_instance && h.label == *l)
-                    });
-                    if let Some(&pv) = active_scoped {
-                        MaskKey::Scoped(l.clone(), pv)
-                    } else {
-                        self.err(
-                            "scoped evidence operation lacks active scoped prompt for dynamic label key",
-                        );
-                        MaskKey::Ambient(l.clone())
+                let mask_key = if self.is_scoped(l) {
+                    // A scoped prompt of the label installed here, or the
+                    // one this clause or finalizer runs for.
+                    let prompt = s.prompts.iter().rev().copied().find(|pv| self.prompt_label(s, *pv) == Some(l)).or(self.clause_prompt);
+                    match prompt {
+                        Some(pv) => MaskKey::Scoped(l.clone(), pv),
+                        None => {
+                            self.err(
+                                "scoped evidence operation lacks active scoped prompt for dynamic label key",
+                            );
+                            MaskKey::Ambient(l.clone())
+                        }
                     }
                 } else {
                     MaskKey::Ambient(l.clone())
@@ -1652,21 +1836,14 @@ impl Flow<'_> {
                 }
                 let mask_key = match op {
                     Op::MaskBehind(_, _, k) => MaskKey::Behind(Box::new(mask_key), *k),
+                    Op::Reindex(_, _, map, tail_base) => MaskKey::Reindex(Box::new(mask_key), map.clone(), *tail_base),
                     _ => mask_key,
                 };
                 let n = i.masks.entry(mask_key).or_default();
-                if matches!(op, Op::Mask(..) | Op::MaskBehind(..)) {
-                    if let Some(m) = n.checked_add(1) {
-                        *n = m;
-                    } else {
-                        self.err("mask depth overflow");
-                    }
-                } else if let Some(m) = n.checked_sub(1) {
-                    *n = m;
-                } else {
-                    self.err("dup depth underflow");
+                match n.checked_add(1) {
+                    Some(m) => *n = m,
+                    None => self.err("mask depth overflow"),
                 }
-                i.masks.retain(|_, n| *n != 0);
                 Some((Val::copy(Rep::Evidence), i))
             }
             Op::MakeClosure {
@@ -1682,7 +1859,7 @@ impl Flow<'_> {
                     self.err("MakeClosure requires a runtime closure layout");
                     return;
                 };
-                if ed.kind != LayoutKind::Heap || ed.tags.len() != 1 {
+                if ed.kind != LayoutKind::Heap || ed.tag_slots.len() != 1 {
                     self.err("MakeClosure env must be a single-tag heap layout");
                     return;
                 }
@@ -1697,6 +1874,9 @@ impl Flow<'_> {
                 if !caps.is_empty() && self.sig.fbip {
                     self.err("@fbip(0) fresh closure allocation");
                 }
+                let any_unknown = caps.iter().zip(&ed.fields).any(|(cv, w)| {
+                    w.mode == Mode::Owned && s.vals.get(cv).is_some_and(Info::may_reach_unknown)
+                });
                 self.fields(s, caps, &ed, live);
                 Some((
                     Val::owned(Rep::Ref(*clo)),
@@ -1707,6 +1887,7 @@ impl Flow<'_> {
                             Info {
                                 roots: Set::from([Root::Local(*v)]),
                                 unique: true,
+                                child_unknown: any_unknown,
                                 ..Info::default()
                             }
                         }
@@ -1721,7 +1902,12 @@ impl Flow<'_> {
                 if self.sig.fbip {
                     self.err("@fbip(0) global read lacks zero-allocation proof");
                 }
-                Some((g.val, Info::unknown()))
+                let info = if g.val.mode == Mode::Owned && matches!(g.val.rep, Rep::Ref(_) | Rep::Erased) {
+                    outs.first().map_or(Info::unknown(), |out| Info::acquired(*out))
+                } else {
+                    Info::unknown()
+                };
+                Some((g.val, info))
             }
             Op::SetGlobal(idx, v) => {
                 let Some(g) = self.lir.globals.get(*idx as usize).cloned() else {
@@ -1791,6 +1977,8 @@ impl Flow<'_> {
                             Info::unique(*v)
                         }
                     })
+                } else if sig.result.mode == Mode::Owned && matches!(sig.result.rep, Rep::Ref(_) | Rep::Erased) {
+                    outs.first().map_or(Info::unknown(), |v| Info::acquired(*v))
                 } else {
                     Info::unknown()
                 };
@@ -1873,14 +2061,20 @@ impl Flow<'_> {
                     unique: true,
                     ..Info::default()
                 }
-            } else if w.mode == Mode::Owned && matches!(w.rep, Rep::Ref(_)) && operand_roots.len() <= 16 {
-                // An object reached from the operands shares their roots (a
-                // later alias of it carries them too); only a result with no
-                // reference operands needs a root of its own. Long operand
-                // chains (a literal's thousands of pushes) keep one root set,
-                // and an unusually wide one is widened to unknown.
-                let roots = if operand_roots.is_empty() { Set::from([Root::Local(*o)]) } else { operand_roots.clone() };
-                Info { roots, ..Info::default() }
+            } else if w.mode == Mode::Owned && matches!(w.rep, Rep::Ref(_) | Rep::Erased) {
+                // An object reached from local operands shares their local roots;
+                // a result with no reference operands gets a fresh local root;
+                // otherwise it is an acquired owned reference distinct from
+                // caller-owned borrows.
+                if operand_roots.is_empty() {
+                    Info { roots: Set::from([Root::Local(*o)]), ..Info::default() }
+                } else if operand_roots.len() <= 16
+                    && operand_roots.iter().all(|r| matches!(r, Root::Local(_)))
+                {
+                    Info { roots: operand_roots.clone(), ..Info::default() }
+                } else {
+                    Info::acquired(*o)
+                }
             } else {
                 Info::unknown()
             };
@@ -1939,7 +2133,12 @@ impl Flow<'_> {
         }
         for (idx, w) in implicits.iter().enumerate() {
             if w.mode != Mode::Copy || w.rep == Rep::Evidence {
-                self.insert(&mut s, params[idx], Info::unknown());
+                let info = if w.mode == Mode::Owned && matches!(w.rep, Rep::Ref(_) | Rep::Erased) {
+                    Info::acquired(params[idx])
+                } else {
+                    Info::unknown()
+                };
+                self.insert(&mut s, params[idx], info);
             }
         }
         for ((v, p), mut i) in e.1.iter().zip(params.iter().skip(skip)).zip(infos) {
@@ -2048,6 +2247,9 @@ impl Flow<'_> {
                     if implicits.len() < 1 + n_state {
                         self.err("yield claim arm lacks its continuation parameter");
                     } else {
+                        if implicits.len() - 1 - n_state > 8 {
+                            self.err("yield claim arm supports at most 8 operation arguments");
+                        }
                         let k = implicits[implicits.len() - 1 - n_state];
                         if k.mode != Mode::Owned
                             || !matches!(self.lir.rt_obj_of(k.rep), Some(RtObj::Closure(_)))
@@ -2147,7 +2349,7 @@ impl Flow<'_> {
                             !matches!(self.lir.layouts[k.index()].kind, LayoutKind::Runtime(_))
                                 && u16::try_from(*tag)
                                     .ok()
-                                    .is_some_and(|t| self.lir.layouts[k.index()].tags.contains(&t))
+                                    .is_some_and(|t| self.lir.layouts[k.index()].tag_slots.contains_key(&t))
                         }
                         _ => false,
                     };
@@ -2168,15 +2370,36 @@ impl Flow<'_> {
                     for (tag, e) in arms {
                         let mut arm_s = s.clone();
                         if let Rep::Ref(k) = r {
-                            if self.val(*v).mode == Mode::Owned
-                                && !self
-                                    .immortal_tags
-                                    .get(&k)
-                                    .is_some_and(|ts| ts.contains(&(*tag as u16)))
+                            if !self
+                                .immortal_tags
+                                .get(&k)
+                                .is_some_and(|ts| ts.contains(&(*tag as u16)))
                             {
-                                if let Some(info) = arm_s.vals.get_mut(v) {
-                                    if info.deep_unique {
-                                        info.unique = true;
+                                if self.val(*v).mode == Mode::Owned {
+                                    if let Some(info) = arm_s.vals.get_mut(v) {
+                                        info.non_immortal = true;
+                                        if info.deep_unique || info.tree_destructible {
+                                            info.unique = true;
+                                        }
+                                    }
+                                } else if self.val(*v).mode == Mode::Borrowed {
+                                    let owner = arm_s.vals.get(v).and_then(|info| {
+                                        if info.field_idx.is_none() {
+                                            info.owner
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    if let Some(info) = arm_s.vals.get_mut(v) {
+                                        info.non_immortal = true;
+                                    }
+                                    if let Some(ov) = owner {
+                                        if let Some(oi) = arm_s.vals.get_mut(&ov) {
+                                            oi.non_immortal = true;
+                                            if oi.deep_unique || oi.tree_destructible {
+                                                oi.unique = true;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2204,7 +2427,7 @@ impl Flow<'_> {
                         ret_info.unique && ret_info.deep_unique
                     };
                     if !ok {
-                        self.err(NON_UNIQUE_RESULT);
+                        self.unique_result_err(NON_UNIQUE_RESULT);
                     }
                 }
                 if matches!(self.val(*v).rep, Rep::Evidence | Rep::Prompt) {
@@ -2257,7 +2480,7 @@ impl Flow<'_> {
                         self.err("tail borrowed arguments lack proven surviving caller lifetime");
                     }
                     if self.sig.unique_result && (!(sig.unique_result || unique_from) || matches!(t, Target::Extern(_))) {
-                        self.err("TailCall does not preserve unique_result postcondition");
+                        self.unique_result_err(NON_UNIQUE_TAILCALL);
                     }
                 }
                 if s.status != StatusPath::Ok {
@@ -2277,6 +2500,7 @@ impl Flow<'_> {
             Term::Perform {
                 evidence,
                 label,
+                key,
                 op_idx,
                 args,
                 result,
@@ -2294,12 +2518,7 @@ impl Flow<'_> {
                             self.err("clause Perform while prompt state slot is empty");
                         }
                     }
-                    let has_local_prompt = s.prompts.iter().any(|pv| {
-                        s.prompt_handlers
-                            .get(pv)
-                            .and_then(|hid| self.lir.handlers.get(hid.index()))
-                            .is_some_and(|h| h.label == *label)
-                    });
+                    let has_local_prompt = s.prompts.iter().any(|pv| self.prompt_label(&s, *pv) == Some(label));
                     if !has_local_prompt {
                         if self.clause_has_prompt_take
                             && !s.clause_prompt_taken
@@ -2311,7 +2530,10 @@ impl Flow<'_> {
                         } else if self.clause_labels.contains(label)
                             && ev_info
                                 .masks
-                                .get(&MaskKey::Ambient(label.clone()))
+                                .get(&match self.clause_prompt {
+                                    Some(cp) if self.is_scoped(label) => MaskKey::Scoped(label.clone(), cp),
+                                    _ => MaskKey::Ambient(label.clone()),
+                                })
                                 .copied()
                                 .unwrap_or(0)
                                 <= 0
@@ -2397,22 +2619,13 @@ impl Flow<'_> {
                 if self.sig.fbip {
                     self.err("@fbip(0) Perform lacks verified zero-allocation summary");
                 }
-                let is_scoped = matches!(label.instance, Instance::Skolem(_))
-                    || self
-                        .lir
-                        .handlers
-                        .iter()
-                        .any(|h| h.scoped_instance && h.label == *label);
-                if is_scoped {
-                    let active_scoped = s.prompts.iter().rev().any(|pv| {
-                        s.prompt_handlers
-                            .get(pv)
-                            .and_then(|hid| self.lir.handlers.get(hid.index()))
-                            .is_some_and(|h| h.scoped_instance && h.label == *label)
-                    });
-                    if !active_scoped {
-                        self.err("scoped Perform lacks active scoped prompt");
+                match (key, self.is_scoped(label)) {
+                    (Some(k), _) => {
+                        self.expect(*k, Val::copy(Rep::I64));
+                        self.read(&s, *k);
                     }
+                    (None, true) => self.err("scoped Perform lacks the key of the activation it means"),
+                    (None, false) => {}
                 }
                 let mut live = Set::new();
                 for e in [ok, abort] {
@@ -2428,11 +2641,19 @@ impl Flow<'_> {
                     if w.mode != Mode::Copy {
                         for j in 0..i {
                             let wj = self.val(args[j]);
+                            let distinct_caller_borrow = *v != args[j]
+                                && ((w.mode == Mode::Owned
+                                    && wj.mode == Mode::Borrowed
+                                    && Self::acquired_beside_caller_borrow(&infos[i], &infos[j]))
+                                    || (w.mode == Mode::Borrowed
+                                        && wj.mode == Mode::Owned
+                                        && Self::acquired_beside_caller_borrow(&infos[j], &infos[i])));
                             if wj.mode != Mode::Copy
                                 && ((w.mode == Mode::Owned && wj.mode == Mode::Borrowed)
                                     || (w.mode == Mode::Borrowed && wj.mode == Mode::Owned)
                                     || (*v == args[j] && w.mode == Mode::Owned))
                                 && (*v == args[j] || Self::overlaps(&infos[i], &infos[j]))
+                                && !distinct_caller_borrow
                             {
                                 self.err("conflicting simultaneous Perform aliases");
                             }
@@ -2443,7 +2664,8 @@ impl Flow<'_> {
                             if self.val(*b).mode == Mode::Borrowed
                                 && (live.contains(b) || args.contains(b))
                                 && Self::overlaps(&infos[i], bi)
-                                && !Self::fresh_beside_opaque(&infos[i], bi)
+                                && !Self::fresh_beside_opaque(*v, &infos[i], bi)
+                                && !Self::acquired_beside_caller_borrow(&infos[i], bi)
                             {
                                 self.err("Perform consumes alias with live borrow");
                             }
@@ -2473,6 +2695,63 @@ impl Flow<'_> {
                 vec![
                     (ok.0, self.edge(s, ok, &[*result])),
                     (abort.0, self.edge(a, abort, &[])),
+                ]
+            }
+            Term::ContClauseEnd {
+                k,
+                ev,
+                answer,
+                result,
+                ok,
+                abort,
+            } => {
+                let mut live = Set::new();
+                for e in [ok, abort] {
+                    live.extend(&e.1);
+                    live.extend(&self.live_in[e.0.index()]);
+                }
+                self.expect(*ev, Val::copy(Rep::Evidence));
+                self.read(&s, *ev);
+                if !matches!(self.lir.rt_obj_of(self.val(*k).rep), Some(RtObj::Closure(_))) {
+                    self.err("ContClauseEnd requires a continuation closure");
+                }
+                self.read(&s, *k);
+                if self.sig.fbip {
+                    self.err("@fbip(0) ContClauseEnd may unwind and allocate");
+                }
+                if !abi_val(self.lir, *result)
+                    || result.mode == Mode::Borrowed
+                    || !kt_value_marshalable(self.lir, result.rep)
+                {
+                    self.err("ContClauseEnd result must be owned or copy and marshalable");
+                }
+                match answer {
+                    Some(av) => {
+                        if s.status != StatusPath::Ok {
+                            self.err("ContClauseEnd with answer requires OK status");
+                        }
+                        self.expect(*av, *result);
+                        if result.mode == Mode::Owned {
+                            self.consume(&mut s, *av, &live);
+                        } else {
+                            self.read(&s, *av);
+                        }
+                    }
+                    None => {
+                        if s.status != StatusPath::Abort {
+                            self.err("ContClauseEnd without answer requires abort status");
+                        }
+                    }
+                }
+                let mut ok_s = s.clone();
+                ok_s.status = StatusPath::Ok;
+                ok_s.abort_nonmatch.clear();
+                let mut ab_s = s;
+                ab_s.status = StatusPath::Abort;
+                ab_s.abort_nonmatch.clear();
+                vec![
+                    (ok.0, self.edge(ok_s, ok, &[*result])),
+                    (abort.0, self.edge(ab_s, abort, &[])),
                 ]
             }
             Term::Invoke {
@@ -2604,8 +2883,10 @@ impl Flow<'_> {
             let j = &new.vals[v];
             i.roots.extend(&j.roots);
             i.unique &= j.unique;
+            i.non_immortal &= j.non_immortal;
             i.deep_unique &= j.deep_unique;
             i.tree_destructible &= j.tree_destructible;
+            i.child_unknown |= j.child_unknown;
             i.nonnull &= j.nonnull;
             i.prompt_used |= j.prompt_used;
             i.finalizer_armed |= j.finalizer_armed;
@@ -2705,19 +2986,32 @@ impl Flow<'_> {
         }
     }
 }
+/// What checking one function found.
+struct FunReport {
+    errors: Vec<String>,
+    /// Some error is a uniqueness postcondition that does not hold.
+    unique_result_unproved: bool,
+}
+
+impl From<Vec<String>> for FunReport {
+    fn from(errors: Vec<String>) -> FunReport {
+        FunReport { errors, unique_result_unproved: false }
+    }
+}
+
 fn verify_fun(
     l: &Lir,
     sym: &Sym,
     f: &Fun,
     immortal_tags: &BTreeMap<Layout, Set<u16>>,
-) -> Vec<String> {
+) -> FunReport {
     let mut errors = vec![];
     let Some(sig) = l.sigs.get(f.sig.index()) else {
-        return vec![format!("{sym:?}: invalid signature")];
+        return vec![format!("{sym:?}: invalid signature")].into();
     };
     let n = f.blocks.len();
     if f.entry.index() >= n {
-        return vec!["invalid entry block".into()];
+        return vec!["invalid entry block".into()].into();
     }
     if f.vals.iter().any(|v| !valid_val(l, *v)) {
         errors.push("invalid SSA Val representation/mode".into());
@@ -2761,7 +3055,7 @@ fn verify_fun(
         errors.push("entry must have no predecessors".into());
     }
     if !errors.is_empty() {
-        return errors;
+        return errors.into();
     }
     let mut reachable = Set::new();
     let mut queue = vec![f.entry];
@@ -2771,7 +3065,7 @@ fn verify_fun(
         }
     }
     if reachable.len() != n {
-        return vec!["unreachable block".into()];
+        return vec!["unreachable block".into()].into();
     }
     // Exact immediate dominators (Cooper, Harvey & Kennedy's iterative
     // algorithm over reverse postorder): near-linear, where intersecting
@@ -2903,7 +3197,7 @@ fn verify_fun(
         errors.push("entry signature mismatch".into());
     }
     if !errors.is_empty() {
-        return errors;
+        return errors.into();
     }
     // Backwards liveness (all edge operands are simultaneous uses, block parameters definitions).
     let mut live_in = vec![Set::new(); n];
@@ -2978,6 +3272,7 @@ fn verify_fun(
         clause_labels,
         clause_has_prompt_take,
         arming_finalizer: false,
+        unique_result_unproved: false,
     };
     flow.run();
     if let (true, Some((c, live_in, live_after, clause_labels))) = (flow.errors.is_empty(), second) {
@@ -2993,14 +3288,16 @@ fn verify_fun(
             clause_labels,
             clause_has_prompt_take,
             arming_finalizer: false,
+            unique_result_unproved: false,
         };
         cond.run();
+        flow.unique_result_unproved |= cond.unique_result_unproved;
         flow.errors.extend(cond.errors.into_iter().map(|e| format!("conditional unique_result: {e}")));
     }
-    flow.errors
-        .into_iter()
-        .map(|e| format!("{sym:?}: {e}"))
-        .collect()
+    FunReport {
+        errors: flow.errors.into_iter().map(|e| format!("{sym:?}: {e}")).collect(),
+        unique_result_unproved: flow.unique_result_unproved,
+    }
 }
 /// Nullary constructors are statically allocated (immortal), so returning
 /// one never breaks a uniqueness postcondition.
@@ -3037,7 +3334,7 @@ pub(crate) fn withhold_unprovable_unique_results(l: &mut Lir, inferred: &Set<Sym
                     .get(f.sig.index())
                     .is_some_and(|sig| sig.unique_result || !sig.unique_result_from.is_empty())
             })
-            .filter(|(s, f)| verify_fun(l, s, f, &immortal_tags).iter().any(|e| e.contains(NON_UNIQUE_RESULT)))
+            .filter(|(s, f)| verify_fun(l, s, f, &immortal_tags).unique_result_unproved)
             .map(|(_, f)| f.sig)
             .collect();
         if failing.is_empty() {
@@ -3067,7 +3364,7 @@ pub fn verify_lir(l: &Lir) -> Result<(), Vec<String>> {
     for f in l.funcs.values() {
         for b in &f.blocks {
             for (_, op, _) in &b.insts {
-                if let Op::ArmFinally(_, Target::Direct(s), _) = op {
+                if let Op::ArmFinally(_, s, _) = op {
                     clause_syms.insert(s);
                 }
             }
@@ -3081,21 +3378,9 @@ pub fn verify_lir(l: &Lir) -> Result<(), Vec<String>> {
         } else {
             non_clause_sigs.insert(f.sig);
         }
-        for v in &f.vals {
-            if let Rep::FnPtr(fsig) = v.rep {
-                non_clause_sigs.insert(fsig);
-            }
-        }
     }
     for &esig in l.externs.values() {
         non_clause_sigs.insert(esig);
-    }
-    for sig in &l.sigs {
-        for v in sig.params.iter().chain(std::iter::once(&sig.result)) {
-            if let Rep::FnPtr(fsig) = v.rep {
-                non_clause_sigs.insert(fsig);
-            }
-        }
     }
     for (i, s) in l.sigs.iter().enumerate() {
         let sid = Sig(i as u32);
@@ -3106,9 +3391,6 @@ pub fn verify_lir(l: &Lir) -> Result<(), Vec<String>> {
     }
     let mut label_scoping: BTreeMap<&Label, bool> = BTreeMap::new();
     for (i, h) in l.handlers.iter().enumerate() {
-        if matches!(h.label.instance, Instance::Skolem(_)) && !h.scoped_instance {
-            errors.push(format!("skolem handler {i} must set scoped_instance = true"));
-        }
         if let Some(&prev) = label_scoping.get(&h.label) {
             if prev != h.scoped_instance {
                 errors.push(format!("conflicting scoped_instance for handler {i} label"));
@@ -3119,7 +3401,7 @@ pub fn verify_lir(l: &Lir) -> Result<(), Vec<String>> {
         if let Some(st) = h.state {
             if !abi_val(l, st)
                 || st.mode == Mode::Borrowed
-                || matches!(st.rep, Rep::Evidence | Rep::FnPtr(_))
+                || st.rep == Rep::Evidence
             {
                 errors.push(format!("invalid handler state {i}"));
             }
@@ -3151,7 +3433,6 @@ pub fn verify_lir(l: &Lir) -> Result<(), Vec<String>> {
         if !init_ok
             || !storage_val(l, g.val)
             || !kt_value_marshalable(l, g.val.rep)
-            || matches!(g.val.rep, Rep::FnPtr(_))
         {
             errors.push(format!("invalid global {gi}"));
         }
@@ -3216,7 +3497,7 @@ pub fn verify_lir(l: &Lir) -> Result<(), Vec<String>> {
     let immortal_tags = immortal_tags_of(l);
     if errors.is_empty() {
         for (s, f) in &l.funcs {
-            errors.extend(verify_fun(l, s, f, &immortal_tags));
+            errors.extend(verify_fun(l, s, f, &immortal_tags).errors);
         }
     }
     if errors.is_empty() {
@@ -3262,7 +3543,7 @@ fn target_suspends(l: &Lir, t: &Target) -> bool {
             .and_then(|sig_id| l.sigs.get(sig_id.index()))
             .is_some_and(|sig| sig.status.suspend),
         Target::Prim(p) => primitive(*p).is_some_and(|p| p.sig.status.suspend),
-        Target::Indirect(_, sig_id) | Target::Closure(_, sig_id) => l
+        Target::Closure(_, sig_id) => l
             .sigs
             .get(sig_id.index())
             .is_some_and(|sig| sig.status.suspend),
@@ -3322,7 +3603,7 @@ fn kt_value_marshalable(l: &Lir, rep: Rep) -> bool {
         | Rep::Erased => true,
         Rep::Ref(_) => rt_refcounted(l, rep),
         Rep::Pod(k) => l.layouts.get(k.index()).is_some_and(|d| d.align <= 64),
-        Rep::Evidence | Rep::Prompt | Rep::Token(_) | Rep::FnPtr(_) => false,
+        Rep::Evidence | Rep::Prompt | Rep::Token(_) => false,
     }
 }
 /// v0.2b's emission gate differs from structural verification of reserved frame metadata.
@@ -3442,7 +3723,7 @@ pub fn verify_lir_for_emission(l: &Lir) -> Result<(), Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mir::{Binder, DefPath, SpanId};
+    use crate::mir::{DefPath, SpanId};
 
     fn sym(name: &str) -> Sym {
         Sym(
@@ -3470,14 +3751,13 @@ mod tests {
     }
 
     #[test]
-    fn f5_scoped_mask_rejects_cross_instance_dup_evidence() {
+    fn a_contraction_on_one_scoped_instance_does_not_cancel_a_mask_on_another() {
         let p = Val::copy(Rep::Prompt);
         let ev = Val::copy(Rep::Evidence);
         let u = Val::copy(Rep::Unit);
         let skolem_lbl = Label {
             effect: sym("ScopedE"),
             args: vec![],
-            instance: Instance::Skolem(Binder(0)),
         };
         let mk_lir = |insts: Vec<(Vec<V>, Op, SpanId)>, vals: Vec<Val>, ret_v: u32| -> Lir {
             let mut l = Lir {
@@ -3502,26 +3782,26 @@ mod tests {
             l
         };
 
-        // 1. DupEvidence on a scoped label WITHOUT an active scoped prompt MUST still fail!
+        // 1. contraction (`Reindex`) on a scoped label WITHOUT an active scoped prompt MUST still fail!
         let l_no_prompt = mk_lir(
             vec![
                 inst(&[0], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
-                inst(&[1], Op::DupEvidence(V(0), skolem_lbl.clone())),
+                inst(&[1], Op::Reindex(V(0), skolem_lbl.clone(), vec![0], 0)),
                 inst(&[2], Op::Const(Literal::Unit)),
             ],
             vec![ev, ev, u],
             2,
         );
         let err = verify_lir(&l_no_prompt)
-            .expect_err("scoped DupEvidence without active scoped prompt MUST fail");
+            .expect_err("scoped contraction without active scoped prompt MUST fail");
         assert!(
             err.iter()
                 .any(|e| e.contains("lacks active scoped prompt")),
             "expected scoped prompt error, got: {err:?}"
         );
 
-        // 2. Normative Dup-outside-Mask (`dup { mask }`) on nested scoped prompts SUCCEEDS!
-        //    Push P0, Dup(P0), Mask(P0), Push P1, Dup(P1), Mask(P1), Pop P1, Pop P0.
+        // 2. A contraction outside a mask on nested scoped prompts SUCCEEDS!
+        //    Push P0, Contract(P0), Mask(P0), Push P1, Contract(P1), Mask(P1), Pop P1, Pop P0.
         let l_dup_outside_mask = mk_lir(
             vec![
                 inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
@@ -3536,7 +3816,7 @@ mod tests {
                         state: None,
                     },
                 ),
-                inst(&[3], Op::DupEvidence(V(2), skolem_lbl.clone())),
+                inst(&[3], Op::Reindex(V(2), skolem_lbl.clone(), vec![0], 0)),
                 inst(&[4], Op::Mask(V(3), skolem_lbl.clone())),
                 inst(
                     &[],
@@ -3547,7 +3827,7 @@ mod tests {
                         state: None,
                     },
                 ),
-                inst(&[5], Op::DupEvidence(V(4), skolem_lbl.clone())),
+                inst(&[5], Op::Reindex(V(4), skolem_lbl.clone(), vec![0], 0)),
                 inst(&[6], Op::Mask(V(5), skolem_lbl.clone())),
                 inst(&[], Op::PopPrompt(V(1))),
                 inst(&[], Op::PopPrompt(V(0))),
@@ -3558,8 +3838,8 @@ mod tests {
         );
         assert_eq!(verify_lir(&l_dup_outside_mask), Ok(()));
 
-        // 3. Cross-instance DupEvidence on inner P1 does NOT cancel P0's scoped mask entry:
-        //    joining `ev_p0_only` (masks={P0:+1}) with `ev_p1_dup` (masks={P0:+1, P1:-1})
+        // 3. Cross-instance contraction (`Reindex`) on inner P1 does NOT cancel P0's scoped mask entry:
+        //    joining `ev_p0_only` (masks={P0:+1}) with `ev_p1_contracted` (P0's mask and P1's contraction)
         //    MUST be rejected as incompatible mask evidence at CFG join!
         let mut l_cross_join = Lir {
             sigs: vec![Signature::normal(vec![Val::copy(Rep::Bool)], u)],
@@ -3608,7 +3888,7 @@ mod tests {
                     ),
                     block(
                         &[],
-                        vec![inst(&[5], Op::DupEvidence(V(4), skolem_lbl.clone()))],
+                        vec![inst(&[5], Op::Reindex(V(4), skolem_lbl.clone(), vec![0], 0))],
                         Term::Jump((B(3), vec![V(5)])),
                     ),
                     block(&[], vec![], Term::Jump((B(3), vec![V(4)]))),
@@ -3625,7 +3905,7 @@ mod tests {
             },
         );
         let err_join = verify_lir(&l_cross_join)
-            .expect_err("incompatible scoped DupEvidence at CFG join MUST fail");
+            .expect_err("incompatible scoped contraction at CFG join MUST fail");
         assert!(
             err_join
                 .iter()
@@ -3639,7 +3919,7 @@ mod tests {
     /// `k = 0` must be spelled `Mask`; scoped labels still need their prompt.
     #[test]
     fn rc3_mask_behind_is_not_an_own_label_mask() {
-        let lbl = Label { effect: sym("StateE"), args: vec![], instance: Instance::Ambient };
+        let lbl = Label { effect: sym("StateE"), args: vec![] };
         let ev = Val::copy(Rep::Evidence);
         let p = Val::copy(Rep::Prompt);
         let i64v = Val::copy(Rep::I64);
@@ -3657,6 +3937,7 @@ mod tests {
                         Term::Perform {
                             evidence: V(3),
                             label: lbl.clone(),
+                            key: None,
                             op_idx: 0,
                             args: vec![],
                             result: i64v,
@@ -3683,7 +3964,7 @@ mod tests {
         assert!(e.iter().any(|m| m.contains("behind 0")), "{e:?}");
 
         // A scoped MaskBehind without an active scoped prompt is rejected like a scoped Mask.
-        let skolem_lbl = Label { effect: sym("ScopedE"), args: vec![], instance: Instance::Skolem(Binder(0)) };
+        let skolem_lbl = Label { effect: sym("ScopedE"), args: vec![] };
         let u = Val::copy(Rep::Unit);
         let mut l = Lir {
             sigs: vec![Signature::normal(vec![], u)],
@@ -3716,7 +3997,6 @@ mod tests {
         let lbl = Label {
             effect: sym("Eff"),
             args: vec![],
-            instance: Instance::Ambient,
         };
         let ev = Val::copy(Rep::Evidence);
         let p = Val::copy(Rep::Prompt);
@@ -3757,6 +4037,7 @@ mod tests {
                         Term::Perform {
                             evidence: V(0),
                             label: lbl.clone(),
+                            key: None,
                             op_idx,
                             args,
                             result: res,
@@ -3836,7 +4117,7 @@ mod tests {
             align: 8,
             fields: vec![i64v, i64v],
             offsets: vec![16, 24],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 2),
             allocation_class: 1,
         };
         let pair_layout = LayoutDef {
@@ -3845,7 +4126,7 @@ mod tests {
             align: 8,
             fields: vec![r_cell, i64v],
             offsets: vec![16, 24],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 2),
             allocation_class: 1,
         };
 
@@ -3990,7 +4271,7 @@ mod tests {
                             inst(&[6], Op::DropReuse(Layout(0), V(2))),
                             inst(
                                 &[7],
-                                Op::AllocReuse(Layout(0), V(6), 0, vec![V(5), V(4)]),
+                                Op::AllocReuse(Layout(0), V(6), 0, vec![(0, V(5)), (1, V(4))]),
                             ),
                         ],
                         Term::Return(V(7)),
@@ -4007,11 +4288,78 @@ mod tests {
     }
 
     #[test]
+    fn a_tagged_cell_sets_exactly_the_fields_of_its_tag() {
+        // Tag 0 uses slot 0, tag 1 slots 0 and 1: slot 1 of a tag-0 cell
+        // stays zero, but a tag-1 cell must set it.
+        let i64v = Val::copy(Rep::I64);
+        let r0 = Val::owned(Rep::Ref(Layout(0)));
+        let k0 = Val::owned(Rep::Token(Layout(0)));
+        let layout = LayoutDef {
+            kind: LayoutKind::Heap,
+            size: 32,
+            align: 8,
+            fields: vec![i64v, i64v],
+            offsets: vec![16, 24],
+            tag_slots: BTreeMap::from([(0, vec![0]), (1, vec![0, 1])]),
+            allocation_class: 1,
+        };
+        let check = |reuse: bool, tag: u16, kvs: Vec<(u32, V)>| {
+            let fun = if reuse {
+                Fun {
+                    sig: Sig(0),
+                    entry: B(0),
+                    vals: vec![r0, i64v, i64v, k0, r0],
+                    blocks: vec![block(
+                        &[0],
+                        vec![
+                            inst(&[1], Op::Const(Literal::I64(1))),
+                            inst(&[2], Op::Const(Literal::I64(2))),
+                            inst(&[3], Op::DropReuse(Layout(0), V(0))),
+                            inst(&[4], Op::AllocReuse(Layout(0), V(3), tag, kvs)),
+                        ],
+                        Term::Return(V(4)),
+                    )],
+                }
+            } else {
+                Fun {
+                    sig: Sig(0),
+                    entry: B(0),
+                    vals: vec![r0, i64v, i64v, r0],
+                    blocks: vec![block(
+                        &[0],
+                        vec![
+                            inst(&[], Op::Drop(V(0))),
+                            inst(&[1], Op::Const(Literal::I64(1))),
+                            inst(&[2], Op::Const(Literal::I64(2))),
+                            inst(&[3], Op::AllocTag(Layout(0), tag, kvs)),
+                        ],
+                        Term::Return(V(3)),
+                    )],
+                }
+            };
+            let mut l = Lir {
+                layouts: vec![layout.clone()],
+                sigs: vec![Signature::normal(vec![r0], r0)],
+                ..Lir::default()
+            };
+            l.funcs.insert(sym("f"), fun);
+            verify_lir(&l)
+        };
+        for reuse in [true, false] {
+            check(reuse, 0, vec![(0, V(1))]).unwrap();
+            check(reuse, 1, vec![(1, V(2)), (0, V(1))]).unwrap();
+            for (tag, kvs) in [(1, vec![(0, V(1))]), (0, vec![(0, V(1)), (1, V(2))]), (1, vec![(0, V(1)), (0, V(2))])] {
+                let e = check(reuse, tag, kvs).expect_err("wrong field set must be rejected");
+                assert!(e.iter().any(|m| m.contains("must set exactly the fields of tag")), "{e:?}");
+            }
+        }
+    }
+
+    #[test]
     fn fable_probe_m3b_clause_perform_before_prompt_take_and_unmasked_self_perform() {
         let lbl = Label {
             effect: sym("StateE"),
             args: vec![],
-            instance: Instance::Ambient,
         };
         let ev = Val::copy(Rep::Evidence);
         let p = Val::copy(Rep::Prompt);
@@ -4033,6 +4381,7 @@ mod tests {
                         Term::Perform {
                             evidence: V(0),
                             label: lbl.clone(),
+                            key: None,
                             op_idx: 0,
                             args: vec![],
                             result: i64v,
@@ -4090,6 +4439,7 @@ mod tests {
                         Term::Perform {
                             evidence: V(0),
                             label: lbl.clone(),
+                            key: None,
                             op_idx: 0,
                             args: vec![],
                             result: i64v,
@@ -4132,6 +4482,7 @@ mod tests {
                         Term::Perform {
                             evidence: V(0),
                             label: lbl.clone(),
+                            key: None,
                             op_idx: 0,
                             args: vec![],
                             result: i64v,
@@ -4173,5 +4524,61 @@ mod tests {
                 "expected empty-slot perform error, got: {e:?}"
             );
         }
+    }
+
+    #[test]
+    fn withhold_unprovable_tailcall_keeps_declared_check_intact() {
+        let cell = Layout(0);
+        let r_cell = Val::owned(Rep::Ref(cell));
+        let i64v = Val::copy(Rep::I64);
+        let cell_layout = LayoutDef {
+            kind: LayoutKind::Heap,
+            size: 24,
+            align: 8,
+            fields: vec![i64v],
+            offsets: vec![16],
+            tag_slots: LayoutDef::every_slot([0], 1),
+            allocation_class: 1,
+        };
+        let s_plain = Signature::normal(vec![r_cell], r_cell);
+        let mut s_caller = Signature::normal(vec![r_cell], r_cell);
+        s_caller.unique_result_from.insert(0);
+
+        let callee = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![r_cell],
+            blocks: vec![block(&[0], vec![], Term::Return(V(0)))],
+        };
+        let caller = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![r_cell],
+            blocks: vec![block(&[0], vec![], Term::TailCall(Target::Direct(sym("callee")), vec![V(0)]))],
+        };
+
+        // 1. Declared (not in `inferred`): withhold does NOT strip it, and verify_lir MUST reject it.
+        let mut declared = Lir {
+            layouts: vec![cell_layout.clone()],
+            sigs: vec![s_plain.clone(), s_caller.clone()],
+            ..Lir::default()
+        };
+        declared.funcs.insert(sym("callee"), callee.clone());
+        declared.funcs.insert(sym("caller"), caller.clone());
+        withhold_unprovable_unique_results(&mut declared, &Set::new());
+        let err = verify_lir(&declared).expect_err("declared unique_result_from tailcall must still fail");
+        assert!(err.iter().any(|m| m.contains(NON_UNIQUE_TAILCALL)), "got: {err:?}");
+
+        // 2. Inferred: withhold clears `caller`'s unprovable `unique_result_from`, then verify_lir passes.
+        let mut inferred = Lir {
+            layouts: vec![cell_layout],
+            sigs: vec![s_plain, s_caller],
+            ..Lir::default()
+        };
+        inferred.funcs.insert(sym("callee"), callee);
+        inferred.funcs.insert(sym("caller"), caller);
+        withhold_unprovable_unique_results(&mut inferred, &Set::from([sym("caller")]));
+        assert!(inferred.sigs[1].unique_result_from.is_empty());
+        assert_eq!(verify_lir(&inferred), Ok(()));
     }
 }

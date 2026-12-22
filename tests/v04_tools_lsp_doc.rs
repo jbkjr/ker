@@ -466,3 +466,218 @@ fn body_sensitive_contract_clients_are_not_stale() {
     assert_eq!(db.fingerprints("util.ker").unwrap().interface, old_iface);
     assert!(diags.iter().any(|d| d.is_error()), "{diags:?}");
 }
+
+#[test]
+fn every_tool_reports_backend_errors() {
+    // Differentiation is resolved, and `@tco` loops are compiled, after the
+    // front end: `ker check`, the language server and `compile_fail` doc
+    // examples all report what a build would.
+    let ad = "fn g(x: Float) -> Float ! Stdout { println(\"\"); x }\nfn main() ! Stdout { let _ = ad::grad(g)(1.0) }\n";
+    let tco = include_str!("rc2/a14_fbip_unique_mutual.ker");
+    for (name, src, code) in [("ad", ad, "E_AD_OUTER_EFFECT"), ("tco", tco, "E_TCO")] {
+        let mut c = ker::driver::check_str("t.ker", src);
+        assert!(c.ok(), "{name}: {}", c.render());
+        ker::driver::check_backend(&mut c);
+        assert!(c.diagnostics.iter().any(|d| d.code == code), "{name}: ker check: {}", c.render());
+
+        let mut db = KerdDb::new();
+        db.set_file("t.ker", src);
+        let diags = db.diagnostics("t.ker");
+        assert!(diags.iter().any(|d| d.code == code), "{name}: language server: {diags:?}");
+
+        let doc: String = src.lines().map(|l| format!("/// {l}\n")).collect();
+        let doc_src = format!("/// ```ker,compile_fail\n{doc}/// ```\npub fn f() -> Int {{ 1 }}\n");
+        db.set_file("doc.ker", &doc_src);
+        let checked = db.checked("doc.ker").unwrap();
+        let module = &docgen::extract_docs(checked)[0];
+        assert_eq!(docgen::run_doctests(module)[0].status, docgen::DocTestStatus::Pass, "{name}: doc test");
+    }
+}
+
+#[test]
+fn lsp_crlf_positions_round_trip_through_byte_offset_and_code_action() {
+    // CRLF diagnostic spans ending after `\r` must publish
+    // UTF-16 columns that `byte_offset` and `textDocument/codeAction` accept.
+    use ker::ide::kerd::{byte_offset, position};
+    let text = "\"a\r\n";
+    let (line, col) = position(text, 3);
+    assert_eq!((line, col), (0, 2));
+    assert!(byte_offset(text, line, col).is_some(), "position(3) must round-trip");
+    let text2 = "a\r\nb\u{1F600}c\nd";
+    let got: Vec<_> = [1, 2, 3, 8, 10, 99].iter().map(|&o| position(text2, o)).collect();
+    assert_eq!(got, [(0, 1), (0, 1), (1, 0), (1, 3), (2, 0), (2, 1)]);
+
+    let mut srv = LspServer::new();
+    srv.handle(request(1, "initialize", Json::obj()));
+    let uri = "file:///crlf.ker";
+    let msgs = srv.handle(Json::obj()
+        .with("jsonrpc", "2.0")
+        .with("method", "textDocument/didOpen")
+        .with("params", Json::obj().with("textDocument", Json::obj()
+            .with("uri", uri)
+            .with("languageId", "ker")
+            .with("version", 1_i64)
+            .with("text", text))));
+    let diag_range = msgs.iter()
+        .find(|m| m.get("method").and_then(Json::as_str) == Some("textDocument/publishDiagnostics"))
+        .and_then(|m| m.get("params"))
+        .and_then(|p| p.get("diagnostics"))
+        .and_then(Json::as_array)
+        .and_then(|a| a.first())
+        .and_then(|d| d.get("range"))
+        .expect("expected diagnostic on unterminated CRLF string")
+        .clone();
+    let res = srv.handle(Json::obj()
+        .with("jsonrpc", "2.0")
+        .with("id", 2_i64)
+        .with("method", "textDocument/codeAction")
+        .with("params", Json::obj()
+            .with("textDocument", Json::obj().with("uri", uri))
+            .with("range", diag_range)
+            .with("context", Json::obj().with("diagnostics", Json::Array(vec![])))));
+    assert!(
+        res[0].get("error").is_none(),
+        "codeAction on published CRLF diagnostic range must not fail: {:?}",
+        res[0]
+    );
+}
+
+#[test]
+fn hole_validation_preserves_field_and_named_arg_labels_matching_fn_name() {
+    // `rename_self` must not rename struct field labels or
+    // named arguments that happen to share the enclosing function's name.
+    let mut db = KerdDb::new();
+    db.set_file(
+        "self_field.ker",
+        "struct Box { f: Int }\nfn f(b: Box) -> Int {\n  let x = Box { f: 1 }\n  ?ans\n}\n",
+    );
+    let r = db.holes("self_field.ker");
+    assert!(!r[0].candidates.is_empty(), "expected hole candidates in self_field.ker");
+
+    db.set_file(
+        "self_named_arg.ker",
+        "fn g(f: Int) -> Int = f\nfn f(a: Int) -> Int {\n  let x = g(f: a)\n  ?ans\n}\n",
+    );
+    let r2 = db.holes("self_named_arg.ker");
+    assert!(!r2[0].candidates.is_empty(), "expected hole candidates in self_named_arg.ker");
+}
+
+#[test]
+fn nodes_index_comprehension_and_named_arg_bodies_for_holes_and_hover() {
+    // Holes and hover inside tensor/generator comprehensions
+    // (and named arguments) must be indexed by `Nodes::expr`.
+    let mut db = KerdDb::new();
+    db.set_file(
+        "comp_hole.ker",
+        "fn f() -> Float {\n  let t: Tensor[Float, Fin[3]] = [i => 2.0]\n  sum(for i => ?v)\n}\n",
+    );
+    let r = db.holes("comp_hole.ker");
+    assert!(!r.is_empty(), "expected a hole report");
+    assert!(!r[0].candidates.is_empty(), "expected hole candidates inside comprehension: {:?}", r);
+    // Hover on `2.0` inside `[i => 2.0]` should also resolve.
+    assert!(db.hover("comp_hole.ker", 1, 39).is_some(), "expected hover inside tensor comprehension");
+}
+
+#[test]
+fn lsp_as_pattern_definition_and_struct_type_references() {
+    // An `as x` binder is the `x` after `as`, not an earlier field label `x`.
+    // A type's references are every place the checker resolved its name: in
+    // a signature (a trait method's and an effect operation's too), an alias,
+    // a struct literal and a struct pattern.
+    let src = "struct Point { x: Int = 0, y: Int = 0 }\nfn f(p: Point) -> Int {\n  let q = Point { x: 1, y: 2 }\n  let a = match p { Point { x: v, y: _ } as x => x.x }\n  q.x + a\n}\ntrait Mk[a] {\n  fn mk(x: a) -> Point\n}\neffect Get {\n  get() -> Point\n}\nalias Pt = Point\n";
+    let mut db = KerdDb::new();
+    db.set_file("as_pattern.ker", src);
+
+    // `x` in `=> x.x` (line 3, col 49) jumps to `as x` (col 44), not field `x` (col 28).
+    let def = db.goto_definition("as_pattern.ker", 3, 49).expect("expected definition for as-pattern binder");
+    let (_, def_col) = ker::ide::kerd::position(src, def.span.start);
+    assert_eq!(def_col, 44, "expected `as x` at col 44, got col {def_col} ({:?})", &src[def.span.start..def.span.end]);
+
+    // References on `Point` (line 0, col 8), without the declaration.
+    let refs = db.references("as_pattern.ker", 0, 8, false);
+    let mut at: Vec<(usize, usize)> = refs.iter().map(|r| ker::ide::kerd::position(src, r.span.start)).collect();
+    at.sort();
+    assert_eq!(at, [(1, 8), (2, 10), (3, 20), (7, 17), (10, 11), (12, 11)], "{refs:?}");
+    for r in &refs {
+        assert_eq!(&src[r.span.start..r.span.end], "Point");
+    }
+    // Go to definition from a trait method's return type.
+    let def = db.goto_definition("as_pattern.ker", 7, 18).expect("expected definition for `Point`");
+    assert_eq!(ker::ide::kerd::position(src, def.span.start), (0, 7));
+
+    // A constructor in a pattern goes to its declaration, and its
+    // references include the patterns, by name.
+    let shapes = "type Shape = Dot | Box(Int)\nfn f(s: Shape) -> Int {\n  match s { Dot => 0, Box(n) => n }\n}\nfn g() -> Shape = Box(1)\n";
+    db.set_file("shapes.ker", shapes);
+    for (col, want) in [(12, 13), (22, 19)] {
+        let def = db.goto_definition("shapes.ker", 2, col).expect("expected definition for a pattern constructor");
+        assert_eq!(ker::ide::kerd::position(shapes, def.span.start), (0, want), "{def:?}");
+    }
+    let refs = db.references("shapes.ker", 4, 18, false);
+    let mut at: Vec<(usize, usize)> = refs.iter().map(|r| ker::ide::kerd::position(shapes, r.span.start)).collect();
+    at.sort();
+    assert_eq!(at, [(2, 22), (4, 18)], "{refs:?}");
+    assert!(refs.iter().all(|r| &shapes[r.span.start..r.span.end] == "Box"), "{refs:?}");
+
+    // A qualified type name goes to the module that declares it.
+    db.set_file("b.ker", "pub struct Pt { x: Int }\n");
+    db.set_file("a.ker", "use b\npub fn f(p: b::Pt) -> Int { p.x }\n");
+    let def = db.goto_definition("a.ker", 1, 15).expect("expected definition for `b::Pt`");
+    assert!(def.uri.ends_with("b.ker"), "{def:?}");
+
+    // No synthetic `$default:` symbols.
+    let syms = db.symbols("as_pattern.ker");
+    assert!(syms.iter().all(|s| !s.name.starts_with('$')), "synthetic symbol leaked: {syms:?}");
+}
+
+#[test]
+fn lsp_colon_dot_completion_and_dot_signature_help() {
+    // A single `:` ends the completion prefix, `.` completes the receiver's
+    // fields and methods instead of globals, and `xs.push(|1` shows the
+    // dot-call target, not an unrelated free `push`.
+    let src = "struct Point { x_val: Int, y_val: Int }\nfn push(a: Int, b: Int) -> Int = a + b\nfn f(p: Point, xs: Array[Int], x:In) {\n  let a = p.\n  let q = xs.push(1)\n}\n";
+    let mut srv = LspServer::new();
+    srv.handle(request(1, "initialize", Json::obj()));
+    let uri = "file:///completion.ker";
+    srv.handle(notify("textDocument/didOpen", Json::obj().with("textDocument", doc(uri).with("text", src).with("version", 1_i64))));
+
+    // `x:In|` (line 2, col 35) completes `Int`.
+    let c_colon = srv.handle(request(2, "textDocument/completion", at(uri, 2, 35)));
+    let labels_colon: Vec<&str> = c_colon[0].get("result").and_then(Json::as_array).unwrap().iter().filter_map(|i| i.get("label").and_then(Json::as_str)).collect();
+    assert!(labels_colon.contains(&"Int"), "expected `Int` after `x:In`, got {labels_colon:?}");
+
+    // `p.|` (line 3, col 12) offers `x_val` and `y_val`, not the globals `Add` or `Args`.
+    let c_dot = srv.handle(request(3, "textDocument/completion", at(uri, 3, 12)));
+    let labels_dot: Vec<&str> = c_dot[0].get("result").and_then(Json::as_array).unwrap().iter().filter_map(|i| i.get("label").and_then(Json::as_str)).collect();
+    assert!(labels_dot.contains(&"x_val") && labels_dot.contains(&"y_val"), "expected Point fields on `p.`, got {labels_dot:?}");
+    assert!(!labels_dot.contains(&"Add") && !labels_dot.contains(&"Args"), "must not dump globals on `p.`, got {labels_dot:?}");
+
+    // A receiver is read from the checked program, never guessed from an
+    // annotation in the text: this `p` is the local Int.
+    let uri = "file:///shadowed.ker";
+    let src = "struct Point { x_val: Int, y_val: Int }\nfn f(p: Point) {\n  let p = 3\n  let a = p.\n}\n";
+    srv.handle(notify("textDocument/didOpen", Json::obj().with("textDocument", doc(uri).with("text", src).with("version", 1_i64))));
+    let c_dot = srv.handle(request(6, "textDocument/completion", at(uri, 3, 12)));
+    let labels_dot: Vec<&str> = c_dot[0].get("result").and_then(Json::as_array).unwrap().iter().filter_map(|i| i.get("label").and_then(Json::as_str)).collect();
+    assert!(!labels_dot.contains(&"x_val") && labels_dot.contains(&"to_float"), "expected Int's dot calls on the shadowing `p.`, got {labels_dot:?}");
+
+    // `xs.push(|1` being typed (line 2, col 18) does not show the free `fn push(a: Int, b: Int) -> Int`.
+    let uri = "file:///dot_sig.ker";
+    let src = "fn push(a: Int, b: Int) -> Int = a + b\nfn f(xs: Array[Int]) {\n  let q = xs.push(1\n}\n";
+    srv.handle(notify("textDocument/didOpen", Json::obj().with("textDocument", doc(uri).with("text", src).with("version", 1_i64))));
+    let sh = srv.handle(request(4, "textDocument/signatureHelp", at(uri, 2, 18)));
+    let sig_label = sh[0].get("result").and_then(|r| r.get("signatures")).and_then(Json::as_array).and_then(|a| a.first()).and_then(|s| s.get("label")).and_then(Json::as_str).unwrap_or("");
+    assert!(!sig_label.contains("a: Int, b: Int"), "dot-call signature help must not return unrelated free fn push: {sig_label}");
+    assert!(sig_label.contains("Array"), "expected Array push signature, got: {sig_label}");
+
+    // `h.op(|1)` shows the capability operation.
+    let src = "cap effect E { op(x: Int, y: Int = 20) -> Int }\nfn g() -> Int = handle { h.op(1) } as h { op(x, y) => resume(x + y) }\n";
+    let uri = "file:///cap_sig.ker";
+    srv.handle(notify("textDocument/didOpen", Json::obj().with("textDocument", doc(uri).with("text", src).with("version", 1_i64))));
+    let sh = srv.handle(request(5, "textDocument/signatureHelp", at(uri, 1, 30)));
+    let sig_label = sh[0].get("result").and_then(|r| r.get("signatures")).and_then(Json::as_array).and_then(|a| a.first()).and_then(|s| s.get("label")).and_then(Json::as_str).unwrap_or("");
+    assert!(sig_label.starts_with("op(Int, Int) -> Int"), "expected the operation's signature, got: {sig_label}");
+    // The capability is the receiver, not the operation's first parameter.
+    let active = sh[0].get("result").and_then(|r| r.get("activeParameter")).and_then(Json::as_i64);
+    assert_eq!(active, Some(0), "{:?}", sh[0]);
+}

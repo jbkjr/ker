@@ -1,0 +1,14 @@
+// An @tco loop that calls a handler whose clause drops its continuation:
+// with no `finally` to run, the clause's end cannot yield, so `go` is a loop.
+effect Fail { ctl fail() -> Int }
+fn body(x: Int) -> Int ! Fail { if x % 7 == 0 { fail() } else { x } }
+fn safe(x: Int) -> Int {
+  handle body(x) {
+    fail() => 0,
+  }
+}
+@tco
+fn go(n: Int, acc: Int) -> Int {
+  if n == 0 { acc } else { go(n - 1, acc + safe(n)) }
+}
+fn main() ! Console { println(show(go(3000000, 0))) }

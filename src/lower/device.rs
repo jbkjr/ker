@@ -18,7 +18,9 @@
 //! compiled kernel's function (the `@kernel` itself or its derivative) and
 //! emits its StableHLO (`Program::device`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+
+use crate::ast::NodeId;
 
 use crate::core_ir::*;
 use crate::device::{alias_pairs, DeviceKernelSpec};
@@ -32,9 +34,7 @@ use super::{wrap, Binds, FnCx, Lowerer};
 impl<'r> Lowerer<'r> {
     /// `{Throw[DeviceError]}` (the row of the helpers that may fail).
     fn device_throw_row(&self) -> Ty {
-        let r = self.r;
-        let label = r.effects.iter().find(|ef| ef.name == "Throw" && r.modules[ef.module].is_std()).map(|ef| ef.label.clone());
-        match (label, self.std_tid("DeviceError")) {
+        match (self.throw_label(), self.std_tid("DeviceError")) {
             (Some(l), Some(err)) => Ty::RowExt(l, vec![Ty::Con(TyCon::Adt(err), vec![])], Box::new(Ty::RowEmpty)),
             _ => Ty::RowEmpty,
         }
@@ -42,19 +42,19 @@ impl<'r> Lowerer<'r> {
 
     /// A `device::` call (the checker recorded its instantiation `inst`).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn device_call(&mut self, cx: &mut FnCx, callee: &crate::ast::Expr, bi: BuiltinId, inst: &Ty, args: Vec<Atom>, span: Span, b: &mut Binds) -> Atom {
+    pub(super) fn device_call(&mut self, cx: &mut FnCx, call_id: NodeId, callee: &crate::ast::Expr, bi: BuiltinId, inst: &Ty, args: Vec<Atom>, span: Span, b: &mut Binds) -> Atom {
         let r = self.r;
         let name = r.builtins[bi.index()].name;
         let fty = self.conc(cx, inst);
-        let Ty::Fn(ps, rt, row) = &fty else { return Atom::Unit };
+        let Ty::Fn(ps, rt, row) = &fty else { return self.missing(cx, "the type of a `device` builtin") };
         let throws = self.device_throw_row();
         let int = Ty::Con(TyCon::Int, vec![]);
         match name {
             "open" => {
-                let Some(Ty::Fn(_, cr, crow)) = ps.get(1) else { return Atom::Unit };
+                let Some(Ty::Fn(_, cr, crow)) = ps.get(1) else { return self.missing(cx, "the body type of `device::open`") };
                 let body = Ty::Fn(vec![int], cr.clone(), crow.clone());
                 let f = Ty::Fn(vec![Ty::string(), body], rt.clone(), row.clone());
-                self.std_call(cx, "prim__device_session", f, args, b)
+                self.std_call(cx, crate::device_checks::SESSION_HELPER, f, args, b)
             }
             "to_device" => {
                 let f = Ty::Fn(vec![int, ps[1].clone()], rt.clone(), Box::new(throws));
@@ -66,41 +66,28 @@ impl<'r> Lowerer<'r> {
             }
             "sync" => self.std_call(cx, "prim__device_sync", Ty::Fn(vec![int], Box::new(Ty::unit()), Box::new(throws)), args, b),
             "info" => self.std_call(cx, "prim__device_info", Ty::Fn(vec![int], Box::new(Ty::string()), Box::new(Ty::RowEmpty)), args, b),
-            _ => self.device_compile(cx, callee, &ps[1], rt, args, span, b),
+            _ => self.device_compile(cx, call_id, callee, &ps[1], rt, args, span, b),
         }
     }
 
     /// `device::compile(gpu, k)`: the callable over device tensors.
     #[allow(clippy::too_many_arguments)]
-    fn device_compile(&mut self, cx: &mut FnCx, callee: &crate::ast::Expr, kty: &Ty, callable: &Ty, args: Vec<Atom>, span: Span, b: &mut Binds) -> Atom {
+    fn device_compile(&mut self, cx: &mut FnCx, call_id: NodeId, callee: &crate::ast::Expr, kty: &Ty, callable: &Ty, args: Vec<Atom>, span: Span, b: &mut Binds) -> Atom {
         let key = self.t.device_kernels.get(&callee.id).map(|k| k.key(self.r)).unwrap_or_default();
         let throws = self.device_throw_row();
         let int = Ty::Con(TyCon::Int, vec![]);
         let kid = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::DeviceKernel, args: vec![args[1].clone(), Atom::Str(key.clone())], arg_types: vec![self.ir(kty), IrType::String] }, IrType::Int, b);
         let cf = Ty::Fn(vec![int.clone(), Ty::string(), int.clone()], Box::new(int.clone()), Box::new(throws.clone()));
         let prog = self.std_call(cx, "prim__device_compile", cf, vec![args[0].clone(), Atom::Str(key), kid], b);
-        let Ty::Fn(dps, dr, _) = callable else { return Atom::Unit };
+        self.evidence_last(cx, call_id, &prog, span, b);
+        let Ty::Fn(dps, dr, _) = callable else { return self.missing(cx, "the type of a compiled kernel") };
         // The callable: captures (session, program), the kernel's device-side
         // parameters.
         let fid = self.alloc_fn();
         let name = self.child_name(&cx.name, "device_kernel");
-        let mut child = FnCx {
-            name: name.clone(),
-            def: cx.def,
-            source: cx.source,
-            next: 0,
-            env: HashMap::new(),
-            mono: cx.mono.clone(),
-            measure: None,
-            fn_keys: Vec::new(),
-            vars: HashSet::new(),
-            loops: Vec::new(),
-            ret_loop: None,
-            escape: None,
-            cell_keys: Vec::new(),
-        };
-        let (h, p) = (child.fresh(), child.fresh());
-        let params: Vec<(LocalId, IrType)> = dps.iter().map(|t| (child.fresh(), self.ir(t))).collect();
+        let mut child = FnCx::child(cx, name.clone());
+        let (h, p) = (child.fresh_typed(IrType::Int), child.fresh_typed(IrType::Int));
+        let params: Vec<(LocalId, IrType)> = dps.iter().map(|t| { let it = self.ir(t); (child.fresh_typed(it.clone()), it) }).collect();
         let mut bb = Vec::new();
         let mut ins = Vec::new();
         for ((l, _), t) in params.iter().zip(dps.iter()) {
@@ -183,7 +170,7 @@ fn lets(e: &IrExpr, out: &mut HashMap<LocalId, IrRhs>) {
 fn lets_rhs(r: &IrRhs, out: &mut HashMap<LocalId, IrRhs>) {
     match r {
         IrRhs::Expr(e) | IrRhs::Loop { body: e, .. } => lets(e, out),
-        IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => lets_rhs(body, out),
+        IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => lets_rhs(body, out),
         _ => {}
     }
 }

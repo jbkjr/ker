@@ -1,14 +1,13 @@
 //! Property-based testing and unit test runner (`run_tests`), seeded
 //! size-bounded generators, deterministic shrinking, and replay formatting.
 
-use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use crate::core_ir::{FnId, IrType, Program, PropDef, TypeIdx};
-use crate::eval::machine::{Machine, Moves};
+use crate::eval::machine::{Machine, Moves, PROP_REJECTED};
 use crate::eval::value::collection_kind;
-use crate::eval::{key_cmp, on_big_stack, show, type_name, EvalError, TrapCategory, Value, DEFAULT_SAMPLES, DEFAULT_SEED};
+use crate::eval::{on_big_stack, show, type_name, EvalError, TrapCategory, Value, DEFAULT_SAMPLES, DEFAULT_SEED};
 use crate::host::{CaptureHost, SplitMix64};
 use crate::json::Json;
 use crate::span::{SourceMap, Span};
@@ -24,32 +23,30 @@ pub struct TestOptions {
     /// Match `filter` against the whole name instead of a substring (replay
     /// commands use this, so `--filter one` cannot also select `one more`).
     pub exact: bool,
-    /// Phrase replay hints as REPL `:test` commands instead of `ker test`.
-    pub repl_replay: bool,
+    /// Run only tests lowered from the source of this name (`--in`): the
+    /// module that tells apart tests of the same name in different modules.
+    pub in_source: Option<String>,
+    /// How a failing property's replay command is phrased.
+    pub replay: Replay,
     /// Source path used in replay commands.
     pub file: Option<String>,
-    /// Parameter names of each `prop`, in [`Program::props`] order.
-    pub prop_param_names: Vec<Vec<String>>,
     /// Upper bound on shrinking attempts per failing property.
     pub max_shrinks: u32,
-    /// v0.4: names of tests and properties not to run (hermetic cache hits).
-    pub skip: Vec<String>,
-    /// v0.4-rc2 A3: tests and properties not to run, by identity
-    /// `(source name, test name)` ([`test_identity`]): two modules may each
-    /// have a test of the same name.
+    /// Run `itest`s on the real host (`StdHost`); otherwise they run
+    /// hermetically like every other test (doctests).
+    pub live_itests: bool,
+    /// Tests and properties not to run, by identity `(source name, test
+    /// name)` ([`test_identity`]): cache hits, and tests that run natively.
     pub skip_ids: Vec<(String, String)>,
-    /// v0.4-rc2 A14: `itest`s, by identity. They run on the real host
-    /// (`StdHost`) instead of the hermetic one, and are never skipped.
-    pub live_ids: Vec<(String, String)>,
-    /// v0.4-rc2 F-M2: `(owner, law)` of every law with a `requires` guard. A
-    /// sample the guard rejects does not count, and a law whose guard
-    /// accepts none of the samples fails (it was never exercised).
-    pub guarded_laws: Vec<(String, String)>,
     /// v0.4-rc3: when non-empty, only tests and properties lowered from a
     /// source whose name starts with one of these prefixes run (`ker test`
     /// on a package passes `pkg:<root>/`: a dependency's tests and `itest`s
     /// run only under `ker test` of that dependency).
     pub source_prefixes: Vec<String>,
+    /// Include `--release` in printed `replay:` commands.
+    pub release: bool,
+    /// Include `--contracts=verify-proved` in printed `replay:` commands.
+    pub contracts_verify_proved: bool,
 }
 
 impl Default for TestOptions {
@@ -59,15 +56,15 @@ impl Default for TestOptions {
             samples: DEFAULT_SAMPLES,
             filter: None,
             exact: false,
-            repl_replay: false,
+            in_source: None,
+            replay: Replay::KerTest,
             file: None,
-            prop_param_names: Vec::new(),
             max_shrinks: 2000,
-            skip: Vec::new(),
+            live_itests: false,
             skip_ids: Vec::new(),
-            live_ids: Vec::new(),
-            guarded_laws: Vec::new(),
             source_prefixes: Vec::new(),
+            release: false,
+            contracts_verify_proved: false,
         }
     }
 }
@@ -78,54 +75,55 @@ impl TestOptions {
     pub fn covers_source(&self, program: &Program, source: u32) -> bool {
         self.source_prefixes.is_empty() || program.sources.get(source as usize).is_some_and(|s| self.source_prefixes.iter().any(|p| s.starts_with(p.as_str())))
     }
+
+    /// Why `in_source` selects nothing: it names none of `sources` (the
+    /// program's source names, as reports and replays print them).
+    pub fn unknown_in_source(&self, sources: &[String]) -> Option<String> {
+        let want = self.in_source.as_deref().filter(|w| !sources.iter().any(|s| s == w))?;
+        let near: Vec<&str> = sources.iter().map(String::as_str).filter(|s| s.ends_with(&format!("/{want}"))).collect();
+        Some(match near.as_slice() {
+            [] => format!("`--in {want}` names no source of this program; name a source as test reports and replays print it."),
+            _ => format!("`--in {want}` names no source of this program; did you mean `{}`?", near.join("` or `")),
+        })
+    }
+
+    /// Whether `filter`, `exact` and `in_source` select the test `name`
+    /// lowered from the source named `source`.
+    pub fn selects(&self, source: &str, name: &str) -> bool {
+        self.in_source.as_ref().is_none_or(|m| m == source) && self.filter.as_ref().is_none_or(|f| if self.exact { name == f } else { name.contains(f.as_str()) })
+    }
+}
+
+/// Names that tests or properties in more than one module of the run share.
+/// The report names their module, and their replay commands pass `--in`.
+pub fn shared_test_names(program: &Program, opts: &TestOptions) -> HashSet<String> {
+    let mut first: HashMap<&str, u32> = HashMap::new();
+    let mut shared = HashSet::new();
+    let all = program.tests.iter().map(|t| (t.name.as_str(), t.source)).chain(program.props.iter().map(|p| (p.name.as_str(), p.source)));
+    for (name, source) in all.filter(|(_, s)| opts.covers_source(program, *s)) {
+        if *first.entry(name).or_insert(source) != source {
+            shared.insert(name.to_string());
+        }
+    }
+    shared
+}
+
+/// The command a failing property's report gives to rerun it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replay {
+    /// `ker test --seed ... --exact --filter NAME FILE`.
+    KerTest,
+    /// The REPL's `:test --seed ... --exact NAME`.
+    Repl,
+    /// None: a doctest's report already names its example, and
+    /// `ker doc --test` reruns it with the same seed.
+    None,
 }
 
 /// A test's identity across modules: the name of the source it was lowered
 /// from (its module) and its name.
 pub fn test_identity(program: &Program, source: u32, name: &str) -> (String, String) {
     (program.sources.get(source as usize).cloned().unwrap_or_default(), name.to_string())
-}
-
-/// The trap message of a rejected `requires` guard: a law's generated guard
-/// calls the `$law::reject()` intrinsic (v0.4-rc4b, Astra H2), which the
-/// evaluator raises as this trap; the runner counts every trap with this
-/// exact message as a rejected sample, never as a pass or a failure.
-pub const REQUIRES_REJECTED: &str = "ker:requires-rejected";
-
-/// `(owner, law)` of every law with a `requires` guard in a checked program
-/// (for [`TestOptions::guarded_laws`]).
-pub fn guarded_laws(c: &crate::driver::Checked) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for m in &c.resolved.modules {
-        for item in &m.ast.items {
-            let (owner, laws) = match &item.kind {
-                crate::ast::ItemKind::Trait(t) => (&t.name, &t.laws),
-                crate::ast::ItemKind::Effect(e) => (&e.name, &e.laws),
-                _ => continue,
-            };
-            for l in laws.iter().filter(|l| l.requires.is_some()) {
-                out.push((owner.clone(), l.name.clone()));
-            }
-        }
-    }
-    out
-}
-
-/// Identities ([`test_identity`]) of the `itest`s of a checked and lowered
-/// program (for [`TestOptions::live_ids`]).
-pub fn itest_ids(c: &crate::driver::Checked, program: &Program) -> Vec<(String, String)> {
-    let mut live = HashSet::new();
-    for m in &c.resolved.modules {
-        let src = c.sources.get(m.source).name.clone();
-        for item in &m.ast.items {
-            if let crate::ast::ItemKind::Test(t) = &item.kind {
-                if t.itest {
-                    live.insert((src.clone(), t.name.clone()));
-                }
-            }
-        }
-    }
-    program.tests.iter().map(|t| test_identity(program, t.source, &t.name)).filter(|id| live.contains(id)).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,7 +158,7 @@ pub struct Counterexample {
     pub shrink_steps: u32,
     /// `returned false`, or the trap the shrunk input causes.
     pub failure: String,
-    pub replay_cmd: String,
+    pub replay_cmd: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -189,6 +187,8 @@ pub struct TestReport {
     pub outcomes: Vec<TestOutcome>,
     /// Initializing top-level constants failed (nothing ran).
     pub setup_error: Option<EvalError>,
+    /// [`shared_test_names`]: the report names these tests' modules.
+    pub shared_names: HashSet<String>,
 }
 
 fn fnv1a(s: &str) -> u64 {
@@ -201,13 +201,19 @@ fn fnv1a(s: &str) -> u64 {
 }
 
 /// The command that reruns exactly one property with the same inputs.
-fn replay_command(opts: &TestOptions, name: &str) -> String {
+/// `in_source` names its module when another module has a test of the same name.
+fn replay_command(opts: &TestOptions, name: &str, in_source: Option<&str>) -> Option<String> {
     let samples = if opts.samples != DEFAULT_SAMPLES { format!(" --samples {}", opts.samples) } else { String::new() };
-    if opts.repl_replay {
+    let module = in_source.map(|s| format!(" --in {}", shell_quote(s))).unwrap_or_default();
+    match opts.replay {
         // The REPL takes the rest of the line as the name, so it needs no quoting.
-        format!(":test --seed {}{} --exact {}", opts.seed, samples, name)
-    } else {
-        format!("ker test --seed {}{} --exact --filter {} {}", opts.seed, samples, shell_quote(name), shell_quote(opts.file.as_deref().unwrap_or("FILE.ker")))
+        Replay::Repl => Some(format!(":test --seed {}{}{} --exact {}", opts.seed, samples, module, name)),
+        Replay::KerTest => {
+            let release = if opts.release { " --release" } else { "" };
+            let contracts = if opts.contracts_verify_proved { " --contracts=verify-proved" } else { "" };
+            Some(format!("ker test --seed {}{}{}{}{} --exact --filter {} {}", opts.seed, samples, release, contracts, module, shell_quote(name), shell_quote(opts.file.as_deref().unwrap_or("FILE.ker"))))
+        }
+        Replay::None => None,
     }
 }
 
@@ -222,29 +228,26 @@ fn shell_quote(s: &str) -> String {
 /// Run every `test` and `prop` of `program` hermetically.
 pub fn run_tests(program: &Program, opts: &TestOptions) -> TestReport {
     on_big_stack(move || {
+        let shared_names = shared_test_names(program, opts);
+        let mut report = TestReport { seed: opts.seed, samples: opts.samples, file: opts.file.clone(), outcomes: Vec::new(), setup_error: None, shared_names };
+        let wanted = |source: u32, name: &str| {
+            let id = test_identity(program, source, name);
+            opts.covers_source(program, source) && !opts.skip_ids.contains(&id) && opts.selects(&id.0, name)
+        };
         let moves = Moves::build(program);
         let mut host = CaptureHost::new();
         let mut m = Machine::new(program, &moves, &mut host);
-        let mut report = TestReport { seed: opts.seed, samples: opts.samples, file: opts.file.clone(), outcomes: Vec::new(), setup_error: None };
-        if let Err(e) = m.init_globals() {
+        if let Err(e) = m.init_globals_for_tests() {
             report.setup_error = Some(e);
             return report;
         }
-        let live = |source: u32, name: &str| opts.live_ids.contains(&test_identity(program, source, name));
-        let wanted = |source: u32, name: &str| {
-            if !opts.covers_source(program, source) {
-                return false;
-            }
-            let skipped = !live(source, name) && (opts.skip.iter().any(|s| s == name) || opts.skip_ids.contains(&test_identity(program, source, name)));
-            !skipped && opts.filter.as_ref().map(|f| if opts.exact { name == f } else { name.contains(f.as_str()) }).unwrap_or(true)
-        };
         // `itest`s run on the real host, in a machine of their own; their stdout
         // goes to stderr so the report (or `--json` document) stays parseable.
         let mut std_host = crate::host::StdHost::for_tests();
-        let any_live = program.tests.iter().any(|t| live(t.source, &t.name) && wanted(t.source, &t.name));
+        let any_live = opts.live_itests && program.tests.iter().any(|t| t.itest && wanted(t.source, &t.name));
         let mut live_m: Option<Result<Machine, EvalError>> = if any_live {
             let mut lm = Machine::new(program, &moves, &mut std_host);
-            Some(lm.init_globals().map(|()| lm))
+            Some(lm.init_globals_for_tests().map(|()| lm))
         } else {
             None
         };
@@ -253,18 +256,18 @@ pub fn run_tests(program: &Program, opts: &TestOptions) -> TestReport {
                 continue;
             }
             let r = match live_m.as_mut() {
-                Some(Ok(lm)) if live(t.source, &t.name) => lm.call(t.func, Vec::new()),
-                Some(Err(e)) if live(t.source, &t.name) => Err(e.clone()),
+                Some(Ok(lm)) if t.itest => lm.call(t.func, Vec::new()),
+                Some(Err(e)) if t.itest => Err(e.clone()),
                 _ => m.call(t.func, Vec::new()),
             };
             report.outcomes.push(TestOutcome { kind: TestKind::Test, name: t.name.clone(), passed: r.is_ok(), source: t.source, span: t.span, samples_run: 0, error: r.err(), counterexample: None, law: None, law_status: None });
         }
-        for (pi, p) in program.props.iter().enumerate() {
+        for p in &program.props {
             if !wanted(p.source, &p.name) {
                 continue;
             }
-            let names = opts.prop_param_names.get(pi).cloned().unwrap_or_default();
-            report.outcomes.push(run_prop(&mut m, p, opts, names));
+            let in_source = report.shared_names.contains(&p.name).then(|| test_identity(program, p.source, &p.name).0);
+            report.outcomes.push(run_prop(&mut m, p, opts, in_source.as_deref()));
         }
         report
     })
@@ -274,7 +277,9 @@ enum PropRun<'p> {
     Pass,
     False,
     Trap(EvalError),
-    /// A `requires` guard rejected the input (`$law::reject()`, see [`REQUIRES_REJECTED`]).
+    /// The law harness discarded the input (`$law::reject()` trapped with
+    /// [`PROP_REJECTED`]): a `requires` guard refused it, or the handler
+    /// never ran the law body.
     Rejected,
     /// An effect law whose two sides were observably different:
     /// `(lhs, rhs, lhs_trace, rhs_trace)`.
@@ -285,18 +290,18 @@ fn check_once<'p>(m: &mut Machine<'p, '_>, func: FnId, args: Vec<Value<'p>>, eff
     match &m.call(func, args) {
         Ok(Value::Bool(true)) if !effect_law => PropRun::Pass,
         Ok(Value::Bool(false)) if !effect_law => PropRun::False,
-        Ok(Value::Tuple(parts)) if effect_law && parts.len() == 4 => match m.law_equal(&parts[0], &parts[1]) {
+        Ok(Value::Tuple(parts)) if effect_law && parts.len() == 4 => match m.law_equal_for(&parts[0], &parts[1], func) {
             Ok(true) => PropRun::Pass,
             Ok(false) => PropRun::Unequal(parts.to_vec()),
             Err(e) => PropRun::Trap(e),
         },
         Ok(_) => PropRun::Trap(EvalError::new(TrapCategory::Internal, "E_TRAP_INTERNAL", "property did not return a Bool")),
-        Err(e) if e.message == REQUIRES_REJECTED => PropRun::Rejected,
+        Err(e) if e.code == PROP_REJECTED => PropRun::Rejected,
         Err(e) => PropRun::Trap(e.clone()),
     }
 }
 
-fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, names: Vec<String>) -> TestOutcome {
+fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, in_source: Option<&str>) -> TestOutcome {
     let prog = m.prog;
     let samples = opts.samples.max(1);
     let mut rng = SplitMix64(opts.seed ^ fnv1a(&p.name));
@@ -304,40 +309,41 @@ fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, nam
     let law_status = p.law.as_ref().map(|_| crate::ast::LawStatus::Tested);
     let effect_law = p.law.as_ref().is_some_and(|l| l.is_effect);
     let mut outcome = TestOutcome { kind, name: p.name.clone(), passed: true, source: p.source, span: p.span, samples_run: 0, error: None, counterexample: None, law: p.law.clone(), law_status };
-    let names: Vec<String> = if names.len() == p.params.len() { names } else { (1..=p.params.len()).map(|i| format!("arg{}", i)).collect() };
     let inhabit = Inhabit::new(prog);
-    let guarded = p.law.as_ref().is_some_and(|l| opts.guarded_laws.iter().any(|(o, n)| *o == l.owner && *n == l.law));
     let mut accepted = 0u32;
-    for i in 0..samples {
-        let size = ((i as u64 * 31) / samples as u64).min(30) as u32;
-        let mut gen = Gen { prog, rng: &mut rng, depth: 0, inhabit: &inhabit };
+    let max_attempts = samples.saturating_mul(20).max(samples);
+    let mut attempts_total = 0u32;
+    while accepted < samples && attempts_total < max_attempts {
+        let size = ((attempts_total as u64 * 31) / samples as u64).min(30) as u32;
+        attempts_total += 1;
+        let mut gen = Gen { m, rng: &mut rng, depth: 0, inhabit: &inhabit, collections: &p.collections, trap: None };
         let args: Result<Vec<Value<'p>>, String> = p.params.iter().map(|t| gen.gen(t, size)).collect();
         let args = match args {
             Ok(a) => a,
             Err(msg) => {
                 outcome.passed = false;
-                outcome.error = Some(EvalError { category: TrapCategory::Internal, code: "E_PROP_GEN".into(), message: msg, source: Some(p.source), span: Some(p.span), is_unhandled_throw: false });
+                outcome.error = Some(gen.trap.take().unwrap_or(EvalError { category: TrapCategory::Internal, code: "E_PROP_GEN".into(), message: msg, source: Some(p.source), span: Some(p.span), is_unhandled_throw: false }));
                 return outcome;
             }
         };
-        outcome.samples_run = i + 1;
         let first = check_once(m, p.func, args.clone(), effect_law);
         if matches!(first, PropRun::Rejected) {
             continue;
         }
         accepted += 1;
+        outcome.samples_run = accepted;
         if matches!(first, PropRun::Pass) {
             continue;
         }
         // Shrink greedily: accept the first simpler input that still fails.
-        let raw: Vec<String> = args.iter().map(|v| show(prog, v)).collect();
+        let raw: Vec<String> = args.iter().zip(&p.params).map(|(v, t)| show_input(prog, v, t)).collect();
         let mut cur = args;
         let mut failure = first;
         let mut steps = 0u32;
         let mut attempts = 0u32;
         'outer: loop {
             for j in 0..cur.len() {
-                for cand in shrink_value(&inhabit, &cur[j], &p.params[j]) {
+                for cand in shrink_value(m, &inhabit, &p.collections, &cur[j], &p.params[j]) {
                     if attempts >= opts.max_shrinks {
                         break 'outer;
                     }
@@ -362,7 +368,7 @@ fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, nam
             PropRun::Trap(e) => format!("trapped: {} [{}]", e.message, e.category),
             PropRun::Pass | PropRun::Rejected => String::new(),
         };
-        let replay = replay_command(opts, &p.name);
+        let replay = replay_command(opts, &p.name, in_source);
         outcome.passed = false;
         outcome.error = match failure {
             PropRun::Trap(e) => Some(e),
@@ -370,24 +376,31 @@ fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, nam
         };
         outcome.counterexample = Some(Counterexample {
             seed: opts.seed,
-            passed_samples: i,
-            params: names,
+            passed_samples: accepted - 1,
+            params: p.param_names.clone(),
             raw_counterexample: raw,
-            shrunk_counterexample: cur.iter().map(|v| show(prog, v)).collect(),
+            shrunk_counterexample: cur.iter().zip(&p.params).map(|(v, t)| show_input(prog, v, t)).collect(),
             shrink_steps: steps,
             failure: failure_text,
             replay_cmd: replay,
         });
         return outcome;
     }
-    if guarded && accepted == 0 {
+    if accepted == 0 {
         outcome.passed = false;
-        outcome.error = Some(EvalError { category: TrapCategory::Internal, code: VACUOUS.into(), message: format!("the `requires` guard rejected all {} samples, so the law was never exercised (vacuous)", samples), source: Some(p.source), span: Some(p.span), is_unhandled_throw: false });
+        outcome.error = Some(EvalError {
+            category: TrapCategory::Internal,
+            code: VACUOUS.into(),
+            message: format!("all {} attempts were rejected (by the `requires` guard, or because the handler never ran the law body), so the law was never exercised (vacuous)", attempts_total),
+            source: Some(p.source),
+            span: Some(p.span),
+            is_unhandled_throw: false,
+        });
     }
     outcome
 }
 
-/// The code of a guarded law whose `requires` accepted no sample.
+/// The code of a property that accepted no sample.
 const VACUOUS: &str = "E_PROP_VACUOUS";
 
 /// An outcome's error as JSON. A vacuous law is a failed property, not an
@@ -408,7 +421,7 @@ fn effect_law_failure<'p>(prog: &'p Program, law: Option<&crate::ast::LawMeta>, 
     let s = |i: usize| parts.get(i).map(|v| show(prog, v)).unwrap_or_default();
     if law.is_some_and(|l| l.equivalence) {
         format!(
-            "the two sides are observably different: left (handler result, stdout, stderr) = {}, right = {}; left transcript (Call, Reply) = {}, right transcript = {}",
+            "the two sides are observably different: left ((handler result, stdout, stderr), entered the body, finished it, final state) = {}, right = {}; left transcript (Call, Reply) = {}, right transcript = {}",
             s(0),
             s(1),
             s(2),
@@ -430,11 +443,15 @@ const STRING_ALPHABET: &[char] = &[
 ];
 const STRING_EXOTIC: &[char] = &['é', 'λ', 'ß', '中', '🙂', '\n', '\t'];
 
-struct Gen<'p, 'r> {
-    prog: &'p Program,
+struct Gen<'p, 'r, 'h> {
+    m: &'r mut Machine<'p, 'h>,
     rng: &'r mut SplitMix64,
     depth: u32,
     inhabit: &'r Inhabit<'p>,
+    /// The `from_array` that builds each collection type (`PropDef::collections`).
+    collections: &'p [(IrType, FnId)],
+    /// What a collection's `from_array` trapped with (a user's `Ord`).
+    trap: Option<EvalError>,
 }
 
 /// Whether values of `t` can contain a value of the ADT `idx`, directly or
@@ -522,14 +539,17 @@ impl<'p> Inhabit<'p> {
         Inhabit { prog, ranks: std::cell::RefCell::new(HashMap::new()) }
     }
 
-    /// Analyse every ADT instance reachable from `t` (no-op when known).
+    /// Analyse every ADT instance reachable from `t` (no-op when known),
+    /// nearest first, so that an instance chain that grows without end
+    /// (`Nest[Array[a]]`) does not use up the cap before the fixed types
+    /// beside it.
     fn ensure(&self, t: &IrType) {
         let mut fresh = Vec::new();
         {
             let ranks = self.ranks.borrow();
-            let mut stack = vec![t.clone()];
+            let mut queue = VecDeque::from([t.clone()]);
             let mut seen: HashSet<String> = HashSet::new();
-            while let Some(t) = stack.pop() {
+            while let Some(t) = queue.pop_front() {
                 match &t {
                     IrType::Adt(idx, args) => {
                         let key = inst_key(*idx, args);
@@ -539,15 +559,15 @@ impl<'p> Inhabit<'p> {
                         if let Some(td) = self.prog.types.get(idx.index()) {
                             for c in &td.ctors {
                                 for f in &c.fields {
-                                    stack.push(f.subst(args));
+                                    queue.push_back(f.subst(args));
                                 }
                             }
                             fresh.push(t.clone());
                         }
                     }
-                    IrType::Array(e) => stack.push((**e).clone()),
-                    IrType::Tuple(ts) => stack.extend(ts.iter().cloned()),
-                    IrType::Record(fs) => stack.extend(fs.iter().map(|(_, t)| t.clone())),
+                    IrType::Array(e) => queue.push_back((**e).clone()),
+                    IrType::Tuple(ts) => queue.extend(ts.iter().cloned()),
+                    IrType::Record(fs) => queue.extend(fs.iter().map(|(_, t)| t.clone())),
                     _ => {}
                 }
             }
@@ -611,7 +631,22 @@ impl<'p> Inhabit<'p> {
 /// The rank of a type under the current (partial) analysis.
 fn type_rank(ranks: &HashMap<String, (IrType, Vec<Option<u32>>)>, t: &IrType) -> Option<u32> {
     match t {
-        IrType::Int | IrType::Float | IrType::Bool | IrType::Unit | IrType::String | IrType::Array(_) => Some(0),
+        IrType::Int
+        | IrType::Float
+        | IrType::Bool
+        | IrType::Unit
+        | IrType::String
+        | IrType::I8
+        | IrType::I16
+        | IrType::I32
+        | IrType::U8
+        | IrType::U16
+        | IrType::U32
+        | IrType::U64
+        | IrType::F32
+        | IrType::Char
+        | IrType::Bytes
+        | IrType::Array(_) => Some(0),
         IrType::Tuple(ts) => ts.iter().try_fold(0u32, |a, t| type_rank(ranks, t).map(|b| a.max(b))),
         IrType::Record(fs) => fs.iter().try_fold(0u32, |a, (_, t)| type_rank(ranks, t).map(|b| a.max(b))),
         IrType::Adt(idx, args) => ranks.get(&inst_key(*idx, args)).and_then(|e| e.1.iter().flatten().min().copied()),
@@ -619,10 +654,11 @@ fn type_rank(ranks: &HashMap<String, (IrType, Vec<Option<u32>>)>, t: &IrType) ->
     }
 }
 
-impl<'p> Gen<'p, '_> {
+impl<'p> Gen<'p, '_, '_> {
     fn gen(&mut self, ty: &IrType, size: u32) -> Result<Value<'p>, String> {
+        let prog = self.m.prog;
         if self.depth > GEN_MAX_DEPTH {
-            return Err(format!("`prop` gave up generating a value of `{}`: values nest more than {} levels deep.", type_name(self.prog, ty), GEN_MAX_DEPTH));
+            return Err(format!("`prop` gave up generating a value of `{}`: values nest more than {} levels deep.", type_name(prog, ty), GEN_MAX_DEPTH));
         }
         let s = size as i64;
         Ok(match ty {
@@ -638,6 +674,43 @@ impl<'p> Gen<'p, '_> {
             }),
             IrType::Bool => Value::Bool(self.rng.below(2) == 1),
             IrType::Unit => Value::Unit,
+            t if int_bounds(t).is_some() => {
+                let (lo, hi) = int_bounds(t).unwrap_or_default();
+                let mut specials: Vec<i64> = [0, 1, -1, 2, lo, hi].into_iter().filter(|v| (lo..=hi).contains(v)).collect();
+                specials.sort_unstable();
+                specials.dedup();
+                Value::Int(match self.rng.below(10) {
+                    0 => specials[self.rng.below(specials.len() as u64) as usize],
+                    1 => self.rng.range_i64(lo.max(-1_000_000), hi.min(1_000_000)),
+                    _ => self.rng.range_i64((-s).max(lo), s.min(hi)),
+                })
+            }
+            IrType::U64 => Value::U64(match self.rng.below(10) {
+                0 => [0, 1, 2, u64::MAX][self.rng.below(4) as usize],
+                1 => self.rng.below(1_000_001),
+                _ => self.rng.below(size as u64 + 1),
+            }),
+            IrType::F32 => Value::F32(match self.rng.below(10) {
+                0 => [0.0f32, 1.0, -1.0, 0.5, -0.5][self.rng.below(5) as usize],
+                1 => ((self.rng.next_f64() * 2.0 - 1.0) * 1e6) as f32,
+                _ => ((self.rng.next_f64() * 2.0 - 1.0) * (s.max(1) as f64)) as f32,
+            }),
+            IrType::Char => {
+                let ch = if self.rng.below(16) == 0 {
+                    STRING_EXOTIC[self.rng.below(STRING_EXOTIC.len() as u64) as usize]
+                } else {
+                    STRING_ALPHABET[self.rng.below(STRING_ALPHABET.len() as u64) as usize]
+                };
+                Value::Int(ch as u32 as i64)
+            }
+            IrType::Bytes => {
+                let len = self.rng.below(size.min(32) as u64 + 1);
+                let mut out = Vec::with_capacity(len as usize);
+                for _ in 0..len {
+                    out.push(self.rng.below(256) as u8);
+                }
+                Value::Bytes(Rc::from(out))
+            }
             IrType::String => {
                 let len = self.rng.below(size.min(16) as u64 + 1);
                 let mut out = String::new();
@@ -661,7 +734,7 @@ impl<'p> Gen<'p, '_> {
                 let mut xs: Vec<(&'p str, Value<'p>)> = Vec::with_capacity(fs.len());
                 for (n, t) in fs {
                     let v = self.gen(t, size)?;
-                    xs.push((program_label(self.prog, n), v));
+                    xs.push((program_label(prog, n), v));
                 }
                 Value::Record(Rc::from(xs))
             }
@@ -675,13 +748,29 @@ impl<'p> Gen<'p, '_> {
                 self.depth -= 1;
                 Value::Array(Rc::new(xs))
             }
+            IrType::Adt(idx, args) if collection_kind(*idx).is_some() => self.gen_collection(ty, *idx, args, size)?,
             IrType::Adt(idx, args) => self.gen_adt(*idx, args, size)?,
-            other => return Err(format!("`prop` cannot generate values of type `{}`; take data parameters and build functions inside the property.", type_name(self.prog, other))),
+            other => return Err(format!("`prop` cannot generate values of type `{}`; take data parameters and build functions inside the property.", type_name(prog, other))),
+        })
+    }
+
+    /// A `std` collection: exactly what its `from_array` returns for a
+    /// generated array of entries.
+    fn gen_collection(&mut self, ty: &IrType, idx: TypeIdx, args: &[IrType], size: u32) -> Result<Value<'p>, String> {
+        let prog = self.m.prog;
+        let (Some(&(_, ctor)), Some(entries)) = (self.collections.iter().find(|(t, _)| t == ty), prog.types[idx.index()].ctors.first().and_then(|c| c.fields.first())) else {
+            return Err(format!("`prop` has no constructor for `{}`.", type_name(prog, ty)));
+        };
+        let es = self.gen(&entries.subst(args), size)?;
+        self.m.call(ctor, vec![es]).map_err(|e| {
+            let msg = e.message.clone();
+            self.trap = Some(e);
+            msg
         })
     }
 
     fn gen_adt(&mut self, idx: TypeIdx, args: &[IrType], size: u32) -> Result<Value<'p>, String> {
-        let prog = self.prog;
+        let prog = self.m.prog;
         let td = prog.types.get(idx.index()).ok_or("unknown type")?;
         if td.ctors.is_empty() {
             return Err(format!("`prop` cannot generate a value of `{}`: it has no constructors.", td.name));
@@ -690,7 +779,7 @@ impl<'p> Gen<'p, '_> {
         let Some(min_rank) = ranks.iter().flatten().min().copied() else {
             return Err(format!("`prop` cannot generate a finite value of `{}`: every constructor needs another value of a type with no finite values.", type_name(prog, &IrType::Adt(idx, args.to_vec()))));
         };
-        let rec: Vec<usize> = td.ctors.iter().map(|c| c.fields.iter().filter(|f| type_reaches(prog, f, idx)).count()).collect();
+        let rec: Vec<usize> = td.ctors.iter().map(|c| c.fields.iter().filter(|f| type_reaches(prog, &f.subst(args), idx)).count()).collect();
         let choice = if size == 0 || self.depth > 24 {
             // Minimum-rank constructors: their fields strictly descend in rank.
             let base: Vec<usize> = (0..td.ctors.len()).filter(|&i| ranks[i] == Some(min_rank)).collect();
@@ -719,48 +808,38 @@ impl<'p> Gen<'p, '_> {
         let mut fields = Vec::with_capacity(ctor.fields.len());
         for f in &ctor.fields {
             let ft = f.subst(args);
-            let fsize = if type_reaches(prog, f, idx) { size.saturating_sub(1) / r } else { size };
+            let fsize = if type_reaches(prog, &ft, idx) { size.saturating_sub(1) / r } else { size };
             fields.push(self.gen(&ft, fsize)?);
         }
         self.depth -= 1;
-        Ok(normalize_collection(Value::Ctor(idx, choice as u32, Rc::from(fields))))
+        Ok(Value::Ctor(idx, choice as u32, Rc::from(fields)))
     }
-}
-
-/// Restore the `std::dict` invariants on a generated or shrunk collection:
-/// keys are distinct under `key_cmp` (the first occurrence wins), and the
-/// sorted kinds keep them in `key_cmp` order. Without this a `prop` over
-/// `Dict[k, v]` could see `[0: false, 0: false]`, a value no program can build.
-fn normalize_collection(v: Value<'_>) -> Value<'_> {
-    let Value::Ctor(idx, tag, fields) = &v else { return v };
-    let Some(kind) = collection_kind(*idx) else { return v };
-    let Some(Value::Array(es)) = fields.first() else { return v };
-    fn key<'a, 'p>(e: &'a Value<'p>) -> &'a Value<'p> {
-        match e {
-            Value::Tuple(kv) if kv.len() == 2 => &kv[0],
-            other => other,
-        }
-    }
-    let mut out: Vec<Value> = Vec::with_capacity(es.len());
-    for e in es.iter() {
-        if !out.iter().any(|o| key_cmp(key(o), key(e)) == Ordering::Equal) {
-            out.push(e.clone());
-        }
-    }
-    if matches!(kind, "SortedDict" | "Set") {
-        out.sort_by(|a, b| key_cmp(key(a), key(b)));
-    }
-    Value::Ctor(*idx, *tag, Rc::from(vec![Value::Array(Rc::new(out))]))
 }
 
 // ---- shrinking ------------------------------------------------------------
 
-fn shrink_int(n: i64) -> Vec<i64> {
+/// The range of a fixed-width integer type whose values are `Value::Int`
+/// (`U64` values are `Value::U64`; `Int` is the whole `i64` range).
+fn int_bounds(t: &IrType) -> Option<(i64, i64)> {
+    Some(match t {
+        IrType::I8 => (i8::MIN.into(), i8::MAX.into()),
+        IrType::I16 => (i16::MIN.into(), i16::MAX.into()),
+        IrType::I32 => (i32::MIN.into(), i32::MAX.into()),
+        IrType::U8 => (0, u8::MAX.into()),
+        IrType::U16 => (0, u16::MAX.into()),
+        IrType::U32 => (0, u32::MAX.into()),
+        _ => return None,
+    })
+}
+
+/// Integers in `lo..=hi` simpler than `n`: 0, then `-n`, then `n` moved
+/// half, a quarter, ... of the way to 0.
+fn shrink_int(n: i128, lo: i128, hi: i128) -> Vec<i128> {
     if n == 0 {
         return vec![];
     }
     let mut out = vec![0];
-    if n < 0 && n != i64::MIN {
+    if n < 0 {
         out.push(-n);
     }
     let mut i = n / 2;
@@ -771,7 +850,17 @@ fn shrink_int(n: i64) -> Vec<i64> {
         }
         i /= 2;
     }
+    out.retain(|c| (lo..=hi).contains(c));
     out
+}
+
+/// A property input as the counterexample shows it: a `Char` (a code point
+/// at run time) as a character.
+fn show_input(prog: &Program, v: &Value, ty: &IrType) -> String {
+    match (v, ty) {
+        (Value::Int(n), IrType::Char) => u32::try_from(*n).ok().and_then(char::from_u32).map(|c| format!("{:?}", c)).unwrap_or_else(|| show(prog, v)),
+        _ => show(prog, v),
+    }
 }
 
 fn shrink_float(x: f64) -> Vec<f64> {
@@ -794,7 +883,7 @@ fn shrink_float(x: f64) -> Vec<f64> {
     out
 }
 
-fn shrink_seq<'p>(xs: &[Value<'p>], shrink_elem: &dyn Fn(&Value<'p>) -> Vec<Value<'p>>) -> Vec<Vec<Value<'p>>> {
+fn shrink_seq<'p>(xs: &[Value<'p>], shrink_elem: &mut dyn FnMut(&Value<'p>) -> Vec<Value<'p>>) -> Vec<Vec<Value<'p>>> {
     let n = xs.len();
     let mut out = Vec::new();
     if n == 0 {
@@ -831,6 +920,11 @@ fn minimal<'p>(inh: &Inhabit<'p>, t: &IrType) -> Option<Value<'p>> {
         IrType::Bool => Value::Bool(false),
         IrType::String => Value::Str(Rc::from("")),
         IrType::Unit => Value::Unit,
+        t if int_bounds(t).is_some() => Value::Int(0),
+        IrType::U64 => Value::U64(0),
+        IrType::F32 => Value::F32(0.0),
+        IrType::Char => Value::Int('a' as i64),
+        IrType::Bytes => Value::Bytes(Rc::from(Vec::new())),
         IrType::Tuple(ts) => Value::Tuple(Rc::from(ts.iter().map(|t| minimal(inh, t)).collect::<Option<Vec<_>>>()?)),
         IrType::Record(fs) => {
             let vals = fs.iter().map(|(n, t)| Some((program_label(prog, n), minimal(inh, t)?))).collect::<Option<Vec<_>>>()?;
@@ -840,8 +934,10 @@ fn minimal<'p>(inh: &Inhabit<'p>, t: &IrType) -> Option<Value<'p>> {
         IrType::Adt(idx, args) => {
             let td = prog.types.get(idx.index())?;
             let ranks = inh.ctor_ranks(*idx, args);
-            let min = ranks.iter().flatten().min().copied()?;
-            let i = ranks.iter().position(|r| *r == Some(min))?;
+            let i = (0..td.ctors.len())
+                .filter_map(|j| ranks.get(j).copied().flatten().map(|r| ((r, td.ctors[j].fields.len(), j), j)))
+                .min_by_key(|(k, _)| *k)?
+                .1;
             let fields = td.ctors[i].fields.iter().map(|f| minimal(inh, &f.subst(args))).collect::<Option<Vec<_>>>()?;
             Value::Ctor(*idx, i as u32, Rc::from(fields))
         }
@@ -850,11 +946,56 @@ fn minimal<'p>(inh: &Inhabit<'p>, t: &IrType) -> Option<Value<'p>> {
 }
 
 /// Strictly simpler candidates for `v`, most aggressive first.
-fn shrink_value<'p>(inh: &Inhabit<'p>, v: &Value<'p>, ty: &IrType) -> Vec<Value<'p>> {
+fn shrink_value<'p>(m: &mut Machine<'p, '_>, inh: &Inhabit<'p>, cols: &[(IrType, FnId)], v: &Value<'p>, ty: &IrType) -> Vec<Value<'p>> {
     let prog = inh.prog;
     match (v, ty) {
-        (Value::Int(n), _) => shrink_int(*n).into_iter().map(Value::Int).collect(),
+        (Value::Int(n), IrType::Char) => {
+            if *n != 'a' as i64 {
+                vec![Value::Int('a' as i64)]
+            } else {
+                vec![]
+            }
+        }
+        (Value::Int(n), t) => {
+            let (lo, hi) = int_bounds(t).unwrap_or((i64::MIN, i64::MAX));
+            shrink_int((*n).into(), lo.into(), hi.into()).into_iter().map(|c| Value::Int(c as i64)).collect()
+        }
+        (Value::U64(n), _) => shrink_int((*n).into(), 0, u64::MAX.into()).into_iter().map(|c| Value::U64(c as u64)).collect(),
         (Value::Float(x), _) => shrink_float(*x).into_iter().map(Value::Float).collect(),
+        (Value::F32(x), _) => {
+            let mut out = Vec::new();
+            for c in shrink_float(*x as f64) {
+                let f = c as f32;
+                if f.to_bits() != x.to_bits() && !out.iter().any(|u: &f32| u.to_bits() == f.to_bits()) {
+                    out.push(f);
+                }
+            }
+            out.into_iter().map(Value::F32).collect()
+        }
+        (Value::Bytes(bs), _) => {
+            let n = bs.len();
+            let mut out: Vec<Vec<u8>> = Vec::new();
+            if n > 0 {
+                out.push(Vec::new());
+            }
+            if n > 1 {
+                out.push(bs[..n / 2].to_vec());
+                out.push(bs[n / 2..].to_vec());
+                for i in 0..n.min(32) {
+                    let mut v = bs.to_vec();
+                    v.remove(i);
+                    out.push(v);
+                }
+            }
+            for i in 0..n.min(32) {
+                if bs[i] != 0 {
+                    let mut v = bs.to_vec();
+                    v[i] = 0;
+                    out.push(v);
+                }
+            }
+            out.into_iter().map(|b| Value::Bytes(Rc::from(b))).collect()
+        }
         (Value::Bool(true), _) => vec![Value::Bool(false)],
         (Value::Str(s), _) => {
             let chars: Vec<char> = s.chars().collect();
@@ -884,7 +1025,7 @@ fn shrink_value<'p>(inh: &Inhabit<'p>, v: &Value<'p>, ty: &IrType) -> Vec<Value<
         (Value::Tuple(xs), IrType::Tuple(ts)) => {
             let mut out = Vec::new();
             for (i, t) in ts.iter().enumerate().take(xs.len()) {
-                for c in shrink_value(inh, &xs[i], t) {
+                for c in shrink_value(m, inh, cols, &xs[i], t) {
                     let mut v = xs.to_vec();
                     v[i] = c;
                     out.push(Value::Tuple(Rc::from(v)));
@@ -895,7 +1036,7 @@ fn shrink_value<'p>(inh: &Inhabit<'p>, v: &Value<'p>, ty: &IrType) -> Vec<Value<
         (Value::Record(fs), IrType::Record(ts)) => {
             let mut out = Vec::new();
             for (i, (_, t)) in ts.iter().enumerate().take(fs.len()) {
-                for c in shrink_value(inh, &fs[i].1, t) {
+                for c in shrink_value(m, inh, cols, &fs[i].1, t) {
                     let mut v = fs.to_vec();
                     v[i].1 = c;
                     out.push(Value::Record(Rc::from(v)));
@@ -905,20 +1046,39 @@ fn shrink_value<'p>(inh: &Inhabit<'p>, v: &Value<'p>, ty: &IrType) -> Vec<Value<
         }
         (Value::Array(xs), IrType::Array(t)) => {
             let t: &IrType = t;
-            shrink_seq(xs, &|e| shrink_value(inh, e, t)).into_iter().map(|v| Value::Array(Rc::new(v))).collect()
+            shrink_seq(xs, &mut |e| shrink_value(m, inh, cols, e, t)).into_iter().map(|v| Value::Array(Rc::new(v))).collect()
         }
         (Value::Ctor(_, tag, fields), IrType::Adt(idx, args)) => {
             let Some(td) = prog.types.get(idx.index()) else { return vec![] };
             let mut out = Vec::new();
-            // 1. A smaller (earlier, non-recursive) constructor. Recursion is
-            // transitive: under `type A = Aa(B) | Az; type B = Bb(A)`, `Aa`
-            // is recursive, and offering `Aa(Bb(Az))` for `Az` would grow it.
-            for (i, c) in td.ctors.iter().enumerate().take(*tag as usize) {
-                if c.fields.iter().any(|f| type_reaches(prog, f, *idx)) {
-                    continue;
-                }
-                if let Some(fs) = c.fields.iter().map(|f| minimal(inh, &f.subst(args))).collect::<Option<Vec<_>>>() {
-                    out.push(Value::Ctor(*idx, i as u32, Rc::from(fs)));
+            // 1. A strictly smaller (lower `(rank, arity, tag)` and non-recursive)
+            // constructor. Recursion is checked on substituted field types so
+            // parameterized wrappers like `Result[Node, Int]` do not grow into
+            // recursive towers, and lower arity beats earlier declaration order.
+            let ranks = inh.ctor_ranks(*idx, args);
+            let cur_key = td
+                .ctors
+                .get(*tag as usize)
+                .and_then(|c| ranks.get(*tag as usize).copied().flatten().map(|r| (r, c.fields.len(), *tag as usize)));
+            if let Some(cur_key) = cur_key {
+                let mut smaller: Vec<((u32, usize, usize), usize)> = td
+                    .ctors
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| {
+                        let r = ranks.get(i).copied().flatten()?;
+                        let k = (r, c.fields.len(), i);
+                        if k >= cur_key || c.fields.iter().any(|f| type_reaches(prog, &f.subst(args), *idx)) {
+                            return None;
+                        }
+                        Some((k, i))
+                    })
+                    .collect();
+                smaller.sort_by_key(|(k, _)| *k);
+                for (_, i) in smaller {
+                    if let Some(fs) = td.ctors[i].fields.iter().map(|f| minimal(inh, &f.subst(args))).collect::<Option<Vec<_>>>() {
+                        out.push(Value::Ctor(*idx, i as u32, Rc::from(fs)));
+                    }
                 }
             }
             let Some(ctor) = td.ctors.get(*tag as usize) else { return out };
@@ -931,10 +1091,14 @@ fn shrink_value<'p>(inh: &Inhabit<'p>, v: &Value<'p>, ty: &IrType) -> Vec<Value<
             // 3. Shrink one field in place.
             for (i, f) in ctor.fields.iter().enumerate().take(fields.len()) {
                 let ft = f.subst(args);
-                for c in shrink_value(inh, &fields[i], &ft) {
+                for c in shrink_value(m, inh, cols, &fields[i], &ft) {
                     let mut v = fields.to_vec();
                     v[i] = c;
-                    out.push(normalize_collection(Value::Ctor(*idx, *tag, Rc::from(v))));
+                    // A collection is rebuilt by its `from_array`.
+                    match cols.iter().find(|(t, _)| t == ty) {
+                        Some(&(_, ctor)) => out.extend(m.call(ctor, v).ok()),
+                        None => out.push(Value::Ctor(*idx, *tag, Rc::from(v))),
+                    }
                 }
             }
             out
@@ -985,11 +1149,18 @@ impl TestReport {
             out.push_str(&e.render(prog_sources, sources));
         }
         for o in &self.outcomes {
-            let label = match o.kind {
-                TestKind::Test => format!("test {:?}", o.name),
-                TestKind::Prop => format!("test {:?} ({} samples)", o.name, o.samples_run),
-                TestKind::Law => format!("{} ({} samples, {})", o.name, o.samples_run, o.law_status.as_ref().map(|s| s.as_str()).unwrap_or("tested")),
+            let mut label = match o.kind {
+                TestKind::Test | TestKind::Prop => format!("test {:?}", o.name),
+                TestKind::Law => o.name.clone(),
             };
+            if self.shared_names.contains(&o.name) {
+                label.push_str(&format!(" in {}", prog_sources.get(o.source as usize).map(String::as_str).unwrap_or("?")));
+            }
+            match o.kind {
+                TestKind::Test => {}
+                TestKind::Prop => label.push_str(&format!(" ({} samples)", o.samples_run)),
+                TestKind::Law => label.push_str(&format!(" ({} samples, {})", o.samples_run, o.law_status.as_ref().map(|s| s.as_str()).unwrap_or("tested"))),
+            }
             if o.passed {
                 out.push_str(&format!("  ok    {}\n", label));
                 continue;
@@ -1000,7 +1171,9 @@ impl TestReport {
                 out.push_str(&format!("        failed after {} passing sample(s): {}\n", cx.passed_samples, cx.failure));
                 out.push_str(&format!("        counterexample:  {}\n", fmt_args(&cx.raw_counterexample)));
                 out.push_str(&format!("        shrunk ({} step(s)): {}\n", cx.shrink_steps, fmt_args(&cx.shrunk_counterexample)));
-                out.push_str(&format!("        replay: {}\n", cx.replay_cmd));
+                if let Some(cmd) = &cx.replay_cmd {
+                    out.push_str(&format!("        replay: {}\n", cmd));
+                }
             }
             if let Some(e) = o.error.as_ref().filter(|e| e.code == VACUOUS) {
                 out.push_str(&format!("        PROPERTY NEVER EXERCISED [{}]: {}\n", e.code, e.message));
@@ -1031,7 +1204,7 @@ impl TestReport {
                         .with("shrunk_counterexample", c.shrunk_counterexample.clone())
                         .with("shrink_steps", c.shrink_steps)
                         .with("failure", c.failure.as_str())
-                        .with("replay_cmd", c.replay_cmd.as_str())
+                        .with("replay_cmd", c.replay_cmd.as_deref().map(Json::from).unwrap_or(Json::Null))
                 });
                 Json::obj()
                     .with("kind", o.kind.as_str())
@@ -1065,18 +1238,4 @@ impl TestReport {
             .with("setup_error", self.setup_error.as_ref().map(|e| e.to_json(prog_sources, sources)).unwrap_or(Json::Null))
             .with("tests", Json::Array(tests))
     }
-}
-
-/// Parameter names of every `prop` of a checked program, in the order the
-/// lowering emits them ([`Program::props`]).
-pub fn prop_param_names(c: &crate::driver::Checked) -> Vec<Vec<String>> {
-    let r = &c.resolved;
-    r.defs
-        .iter()
-        .filter(|d| !d.is_std && d.kind == crate::resolve::DefKind::Prop)
-        .filter_map(|d| match &r.item(d.id).kind {
-            crate::ast::ItemKind::Prop(p) => Some(p.params.iter().map(|x| x.name.clone()).collect()),
-            _ => None,
-        })
-        .collect()
 }

@@ -1912,6 +1912,17 @@ static int32_t km_execute(KaDevice *dev, KaProgram *prog,
         KmBuf **out_bufs = n_outputs ? (KmBuf **)calloc(n_outputs, sizeof *out_bufs) : NULL;
         if (n_outputs && !out_bufs) { km_fence_release_core(fence); return KA_E_OOM; }
 
+        int dup_stack[64];
+        int *duplicate_out_src = dup_stack;
+        if (n_outputs > 64u) {
+            duplicate_out_src = (int *)malloc((size_t)n_outputs * sizeof *duplicate_out_src);
+            if (!duplicate_out_src) {
+                free(out_bufs);
+                km_fence_release_core(fence);
+                return KA_E_OOM;
+            }
+        }
+
         /* Hold device mutex across pool pop + command-buffer encode + commit so
          * monotonic MTLEvent signal values match exact MTLCommandQueue submission order! */
         pthread_mutex_lock(&d->mu);
@@ -1957,6 +1968,7 @@ static int32_t km_execute(KaDevice *dev, KaProgram *prog,
                 }
             }
             pthread_mutex_unlock(&d->mu);
+            if (duplicate_out_src != dup_stack) free(duplicate_out_src);
             free(out_bufs);
             km_fence_release_core(fence);
             km_set_err(err_buf, err_cap, "ker_metal: output MTLBuffer allocation failed");
@@ -1980,12 +1992,11 @@ static int32_t km_execute(KaDevice *dev, KaProgram *prog,
         /* Handle duplicate output tensors in MLIR return list (e.g. `return %v, %v`) */
         NSMutableDictionary<MPSGraphTensor *, MPSGraphTensorData *> *resultsDict =
             [NSMutableDictionary dictionaryWithCapacity:n_outputs];
-        int duplicate_out_src[64];
         for (uint32_t o = 0; o < n_outputs; o++) {
-            if (o < 64u) duplicate_out_src[o] = -1;
+            duplicate_out_src[o] = -1;
             if ((id)out_tensors[o] == [NSNull null]) continue;
             MPSGraphTensor *ot = out_tensors[o];
-            if (resultsDict[ot] != nil && o < 64u) {
+            if (resultsDict[ot] != nil) {
                 for (uint32_t prev = 0; prev < o; prev++) {
                     if (out_tensors[prev] == ot) { duplicate_out_src[o] = (int)prev; break; }
                 }
@@ -2014,7 +2025,7 @@ static int32_t km_execute(KaDevice *dev, KaProgram *prog,
         }
 
         /* Blit any duplicate output aliases cleanly on GPU */
-        for (uint32_t o = 0; o < n_outputs && o < 64u; o++) {
+        for (uint32_t o = 0; o < n_outputs; o++) {
             if (duplicate_out_src[o] >= 0 && out_bufs[o]->logical_bytes > 0u) {
                 id<MTLBuffer> src_mb = (__bridge id<MTLBuffer>)out_bufs[duplicate_out_src[o]]->mtl_buf_retained;
                 id<MTLBuffer> dst_mb = (__bridge id<MTLBuffer>)out_bufs[o]->mtl_buf_retained;
@@ -2098,6 +2109,7 @@ static int32_t km_execute(KaDevice *dev, KaProgram *prog,
         d->stats.submissions++;
         pthread_mutex_unlock(&d->mu);
 
+        if (duplicate_out_src != dup_stack) free(duplicate_out_src);
         free(out_bufs);
         *out_fence = (KaFence *)fence;
         return KA_OK;

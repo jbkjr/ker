@@ -1,3 +1,9 @@
+/* No fused multiply-add: `array::dot` rounds each step, like the evaluator. */
+#if defined(__clang__)
+# pragma STDC FP_CONTRACT OFF
+#elif defined(__GNUC__)
+# pragma GCC optimize ("fp-contract=off")
+#endif
 #if defined(__APPLE__)
 # ifndef _DARWIN_C_SOURCE
 #  define _DARWIN_C_SOURCE 1
@@ -16,6 +22,7 @@
 #include "runtime_v2.h"
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -26,6 +33,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <arpa/inet.h>
 #include <locale.h>
 #include <stdarg.h>
 #if defined(__SANITIZE_ADDRESS__)
@@ -289,6 +297,8 @@ KtCtx *kt_ctx_new_child(const KtCtx *parent) {
     memcpy(c->rng,parent->rng,sizeof c->rng);
     c->slab->max_bytes=parent->slab->max_bytes;
     c->storage_reuse_off=parent->storage_reuse_off;
+    c->stack_want_margin=parent->stack_want_margin;
+    c->stack_min_margin=parent->stack_min_margin;
     /* v1.2: an isolate sees the same arguments and environment. */
     if (kt_ctx_set_args(c,parent->host_argc,(const char *const *)parent->host_argv)!=0 ||
         (parent->host_env && kt_ctx_set_env(c,(const char *const *)parent->host_env,parent->host_env_len)!=0)) {
@@ -296,11 +306,12 @@ KtCtx *kt_ctx_new_child(const KtCtx *parent) {
     }
     c->host_env_isolated=parent->host_env_isolated;
     /* v1.2 Wave 6A: and runs under the caller's dynamic ker.caps scope. */
-    if (parent->caps_dyn && parent->caps_dyn_len) {
-        if (!(c->caps_dyn=malloc(parent->caps_dyn_len))) { kt_ctx_free(c); return NULL; }
-        memcpy(c->caps_dyn,parent->caps_dyn,parent->caps_dyn_len);
-        c->caps_dyn_len=parent->caps_dyn_len;
+    if (parent->caps_scope.len) {
+        if (!(c->caps_scope.at=malloc(parent->caps_scope.len))) { kt_ctx_free(c); return NULL; }
+        memcpy(c->caps_scope.at,parent->caps_scope.at,parent->caps_scope.len);
+        c->caps_scope.len=c->caps_scope.cap=parent->caps_scope.len;
     }
+    c->caps_last=parent->caps_last;
     return c;
 }
 void kt_ctx_adopt(KtCtx *c) {
@@ -328,18 +339,24 @@ void kt_ctx_free(KtCtx *c) {
         }
         free(c->globals); c->globals=NULL; c->nglobals=0;
     }
-    free(c->imm_handles);
+    free(c->host_handles);
     kt_resource_drain(c); bulk_free(c); free(c->slab); c->slab=NULL;
     if (c->ffi_free_fn) c->ffi_free_fn(c);
     if (c->device_drain_fn) c->device_drain_fn(c);
     host_strv_free(c->host_argv,(size_t)(c->host_argc>0?c->host_argc:0));
     host_strv_free(c->host_env,c->host_env_len);
-    free(c->caps_dyn);
+    free(c->caps_scope.at);
     free(c);
 }
-int32_t kt_ctx_poisoned(const KtCtx *c) { return c->poisoned; }
+int32_t kt_ctx_poisoned(const KtCtx *c) { return c ? c->poisoned : 1; }
 int32_t kt_ctx_error(const KtCtx *c,uint32_t *code,uint32_t *span,const char **message) {
-    if (c && tl_foreign_ctx==c && !owner(c)) {
+    if (!c) {
+        if (code) *code=0;
+        if (span) *span=0;
+        if (message) *message=NULL;
+        return 0;
+    }
+    if (tl_foreign_ctx==c && !owner(c)) {
         if (code) *code=KT_ERR_THREAD;
         if (span) *span=0;
         if (message) *message=KT_FOREIGN_THREAD_MSG;
@@ -415,11 +432,23 @@ static void unpoison_abandoned_stack(uintptr_t fp) {
     (void)fp;
 #endif
 }
+void kt_ctx_set_stack_margins(KtCtx *c,size_t want_margin,size_t min_margin) {
+    if (!c || !owner(c) || c->poisoned) return;
+    c->stack_want_margin=want_margin;
+    c->stack_min_margin=min_margin;
+}
 int32_t kt_ctx_run_margin(KtCtx *c,KtEntry entry,void *arg,size_t want_margin,size_t min_margin) {
     if (c && !owner(c)) { tl_foreign_ctx=c; return K_TRAP; }
     if (!c || c->active || c->poisoned || c->draining || c->status!=K_OK)
         return K_TRAP;
     tl_foreign_ctx=NULL;
+    size_t prev_want=c->stack_want_margin, prev_min=c->stack_min_margin;
+    if (!want_margin) want_margin=prev_want ? prev_want : ((size_t)1<<20);
+    if (!min_margin) min_margin=prev_min ? prev_min : ((size_t)256<<10);
+    if (c->stack_want_margin==0 && c->stack_min_margin==0) {
+        c->stack_want_margin=want_margin;
+        c->stack_min_margin=min_margin;
+    }
     KtBoundary b; b.outer=c->boundary; b.saved_prompts=c->prompts;
     if (c->stack_low==0) {
         /* Shared-library entry: guard the host thread's own stack. */
@@ -438,10 +467,12 @@ int32_t kt_ctx_run_margin(KtCtx *c,KtEntry entry,void *arg,size_t want_margin,si
     }
     c->boundary=b.outer; c->active=0;
     if (c->stack_auto) { c->stack_low=0; c->stack_auto=0; }
+    c->stack_want_margin=prev_want;
+    c->stack_min_margin=prev_min;
     return (int32_t)c->status;
 }
 int32_t kt_ctx_run(KtCtx *c,KtEntry entry,void *arg) {
-    return kt_ctx_run_margin(c,entry,arg,(size_t)1<<20,(size_t)256<<10);
+    return kt_ctx_run_margin(c,entry,arg,0,0);
 }
 void kt_ctx_abort_discard(KtCtx *c) {
     if (!c || !owner(c) || c->active || c->poisoned || c->draining || c->status!=K_ABORT) return;
@@ -482,7 +513,7 @@ _Noreturn void kt_trap(KtCtx *c,uint32_t code,uint32_t span,const char *msg) {
         free(c->globals); c->globals=NULL; c->nglobals=0;
         kt_resource_drain(c); bulk_free(c);
         /* Issued handles went with the heap: none is valid after a trap. */
-        free(c->imm_handles); c->imm_handles=NULL; c->imm_handles_len=c->imm_handles_cap=0;
+        free(c->host_handles); c->host_handles=NULL; c->host_handles_len=c->host_handles_cap=0;
         c->prompts=NULL; c->abort=(KtAbort){0};
         /* Suspended frames and continuations went with the heap: none of
          * their unwind hooks (user finally code) runs after a trap. */
@@ -694,42 +725,110 @@ int kt_ctx_owns_header(const KtCtx *c,const KtHeader *h) {
     if (!b || !b->live || b->token) return 0;
     return atomic_load_explicit(&h->rc,memory_order_relaxed)>0;
 }
-struct KtImmHandle { const KtHeader *h; size_t n; };
-static struct KtImmHandle *imm_handle_find(const KtCtx *c,const KtHeader *h) {
-    for (size_t i=0;i<c->imm_handles_len;i++) if (c->imm_handles[i].h==h) return &c->imm_handles[i];
-    return NULL;
+/* The host's open handles. A handle is the address of its object, so an
+ * object returned twice gives one address twice, and at two types when it has
+ * them: the `None` of Option[Int] and of Option[Fin[3]] is one static object.
+ * So a slot stands for an (object, type tag) pair and counts the handles
+ * issued for it. kt_handle_drop is not told a type, so an object keeps all
+ * its slots until its last handle is dropped. */
+struct KtHostHandle { const KtHeader *h; uint64_t type_tag; size_t n; };
+static size_t host_handle_hash(const KtHeader *h) {
+    uint64_t x=(uint64_t)(uintptr_t)h;
+    x^=x>>30; x*=UINT64_C(0xbf58476d1ce4e5b9);
+    x^=x>>27; x*=UINT64_C(0x94d049bb133111eb);
+    x^=x>>31;
+    return (size_t)x;
 }
-void kt_handle_issue(KtCtx *c,const KtHeader *h) {
-    if (!h || atomic_load_explicit(&h->rc,memory_order_relaxed)!=0) return;
-    struct KtImmHandle *e=imm_handle_find(c,h);
-    if (e) {
+/* The first slot of h after prev (from the start if NULL), or NULL. */
+static struct KtHostHandle *host_handle_next(const KtCtx *c,const KtHeader *h,const struct KtHostHandle *prev) {
+    if (!h || !c->host_handles_cap) return NULL;
+    size_t mask=c->host_handles_cap-1;
+    size_t i=prev?(size_t)(prev-c->host_handles)+1:host_handle_hash(h);
+    for (;;i++) {
+        struct KtHostHandle *e=&c->host_handles[i&mask];
+        if (!e->h) return NULL;
+        if (e->h==h) return e;
+    }
+}
+static void host_handle_grow(KtCtx *c) {
+    size_t cap=c->host_handles_cap?(c->host_handles_cap<<1):16;
+    if (cap<=c->host_handles_cap || cap>SIZE_MAX/sizeof(struct KtHostHandle))
+        kt_trap(c,KT_ERR_OOM,0,"handle table");
+    struct KtHostHandle *t=calloc(cap,sizeof *t);
+    if (!t) kt_trap(c,KT_ERR_OOM,0,"handle table");
+    size_t mask=cap-1;
+    for (size_t i=0;i<c->host_handles_cap;i++) {
+        struct KtHostHandle e=c->host_handles[i];
+        if (!e.h) continue;
+        size_t j=host_handle_hash(e.h)&mask;
+        while (t[j].h) j=(j+1)&mask;
+        t[j]=e;
+    }
+    free(c->host_handles);
+    c->host_handles=t; c->host_handles_cap=cap;
+}
+static void host_handle_remove(KtCtx *c,size_t hole) {
+    size_t mask=c->host_handles_cap-1;
+    size_t cur=hole;
+    for (;;) {
+        cur=(cur+1)&mask;
+        struct KtHostHandle *e=&c->host_handles[cur];
+        if (!e->h) {
+            c->host_handles[hole]=(struct KtHostHandle){0};
+            --c->host_handles_len;
+            return;
+        }
+        size_t home=host_handle_hash(e->h)&mask;
+        if (((hole-home)&mask)<((cur-home)&mask)) {
+            c->host_handles[hole]=*e;
+            hole=cur;
+        }
+    }
+}
+void kt_handle_issue_typed(KtCtx *c,const KtHeader *h,uint64_t type_tag) {
+    if (!c || !h) return;
+    struct KtHostHandle *e=NULL;
+    while ((e=host_handle_next(c,h,e))) {
+        if (e->type_tag!=type_tag) continue;
         if (e->n==SIZE_MAX) kt_trap(c,KT_ERR_OVERFLOW,0,"handle count");
         ++e->n; return;
     }
-    if (c->imm_handles_len==c->imm_handles_cap) {
-        size_t cap=c->imm_handles_cap?2*c->imm_handles_cap:8;
-        struct KtImmHandle *t=realloc(c->imm_handles,cap*sizeof *t);
-        if (!t) kt_trap(c,KT_ERR_OOM,0,"handle table");
-        c->imm_handles=t; c->imm_handles_cap=cap;
-    }
-    c->imm_handles[c->imm_handles_len++]=(struct KtImmHandle){h,1};
+    if ((c->host_handles_len+1)*2>c->host_handles_cap) host_handle_grow(c);
+    size_t mask=c->host_handles_cap-1;
+    size_t i=host_handle_hash(h)&mask;
+    while (c->host_handles[i].h) i=(i+1)&mask;
+    c->host_handles[i]=(struct KtHostHandle){h,type_tag,1};
+    ++c->host_handles_len;
 }
-int kt_handle_valid(const KtCtx *c,const KtHeader *h) {
-    if (!c || !h) return 0;
-    if (kt_ctx_owns_header(c,h)) return 1;
-    const struct KtImmHandle *e=imm_handle_find(c,h);
-    return e && e->n>0;
+void kt_handle_issue(KtCtx *c,const KtHeader *h) { kt_handle_issue_typed(c,h,0); }
+int kt_handle_valid(const KtCtx *c,const KtHeader *h) { return kt_handle_valid_typed(c,h,0); }
+int kt_handle_valid_typed(const KtCtx *c,const KtHeader *h,uint64_t type_tag) {
+    if (!c || c->poisoned) return 0;
+    const struct KtHostHandle *e=NULL;
+    while ((e=host_handle_next(c,h,e))) if (!type_tag || e->type_tag==type_tag) return 1;
+    return 0;
+}
+void kt_handle_release(KtCtx *c,KtHeader *h) {
+    struct KtHostHandle *e=NULL,*open=NULL;
+    int last=1; /* this is the only open handle to h */
+    while ((e=host_handle_next(c,h,e))) {
+        if (!e->n) continue;
+        if (open || e->n>1) last=0;
+        open=e;
+    }
+    if (!open) kt_trap(c,KT_ERR_INVALID,0,"invalid handle: not a live object of this context");
+    int needs_drop=atomic_load_explicit(&h->rc,memory_order_relaxed)!=0;
+    --open->n;
+    if (last)
+        while ((e=host_handle_next(c,h,NULL))) host_handle_remove(c,(size_t)(e-c->host_handles));
+    if (needs_drop) kt_drop(c,h);
 }
 static void handle_drop_entry(KtCtx *c,void *arg) {
-    KtHeader *h=arg;
-    if (kt_ctx_owns_header(c,h)) { kt_drop(c,h); return; }
-    struct KtImmHandle *e=imm_handle_find(c,h);
-    if (!e || !e->n) kt_trap(c,KT_ERR_INVALID,0,"invalid handle: not a live object of this context");
-    /* An immortal object is never freed; only this handle's record goes. */
-    if (!--e->n) *e=c->imm_handles[--c->imm_handles_len];
+    kt_handle_release(c,(KtHeader *)arg);
 }
 int32_t kt_handle_drop(KtCtx *c,KtOpaqueHandle *h) {
     if (!c) return K_TRAP;
+    if (!owner(c)) { tl_foreign_ctx=c; return K_TRAP; }
     if (!h) return (c->poisoned || c->status!=K_OK) ? K_TRAP : K_OK;
     return kt_ctx_run(c,handle_drop_entry,(void *)h);
 }
@@ -876,7 +975,11 @@ static void destroy(KtCtx *c,Block *work) {
     while (work) {
         Block *b=work; work=b->link;
         KtHeader *h=(KtHeader *)((unsigned char *)b+64);
-        if (h->desc_id==KT_D_CONT && cont_park_or_unlink(c,(KtCont *)h)) continue;
+        if (h->desc_id==KT_D_CONT) {
+            if (cont_park_or_unlink(c,(KtCont *)h)) continue;
+            free(((KtCont *)h)->caps);
+            ((KtCont *)h)->caps=NULL; ((KtCont *)h)->caps_len=0;
+        }
         if (h->desc_id==KT_D_CONT_FRAME) {
             KtContFrame *fr=(KtContFrame *)h; KtDropFrameFn drop_fn=fr->drop_fn;
             fr->drop_fn=NULL;
@@ -1821,20 +1924,32 @@ void kt_sorted_show(KtCtx *c,const KtSortedDict *d,KtShowEntry f,void *data) {
     while (kt_sorted_next(&it,&k,&v)) f(c,k,v,data);
 }
 
+/* Handler routing rule (identical to `find_handler` in `src/eval/machine.rs`):
+ * A perform of `label_key` starts at skip-depth 0 and walks outward through
+ * evidence frames and active prompts:
+ * - KT_EV_REINDEX maps `skip` to `map[skip]` if `skip < map_len`, else
+ *   `tail_base + (skip - map_len)`.
+ * - Positive `delta` (`Mask` / `MaskBehind`) lifts `skip >= behind` by +delta.
+ * - Each visible prompt matching `label_key` handles the op if `skip == 0`,
+ *   otherwise decrements `skip` by 1 and continues outward. */
+static inline uint64_t kt_ev_apply_frame(const KtEvFrame *f, uint64_t skip) {
+    if (f->delta == KT_EV_REINDEX) {
+        if (skip < (uint64_t)f->map_len) {
+            return (uint64_t)f->map[skip];
+        }
+        uint64_t extra = skip - (uint64_t)f->map_len;
+        uint64_t base = (uint64_t)f->tail_base;
+        return extra > UINT64_MAX - base ? UINT64_MAX : base + extra;
+    }
+    if (skip < (uint64_t)f->behind) return skip;
+    uint64_t d = (uint64_t)f->delta;
+    return skip > UINT64_MAX - d ? UINT64_MAX : skip + d;
+}
 size_t kt_evidence_skip(KtEvidence ev,uint64_t label_key) {
     uint64_t skip=0;
     for (const KtEvFrame *f=(const KtEvFrame *)ev; f; f=f->parent) {
         if (f->label_key!=label_key) continue;
-        if (f->delta>0) {
-            /* MaskBehind: only a lookup already `behind` skips deep is lifted. */
-            if (skip>=(uint64_t)f->behind) {
-                uint64_t d=(uint64_t)f->delta;
-                skip=skip>UINT64_MAX-d?UINT64_MAX:skip+d;
-            }
-        } else if (f->delta<0) {
-            uint64_t d=(uint64_t)0-(uint64_t)f->delta;
-            skip=skip>d?skip-d:0;
-        }
+        skip=kt_ev_apply_frame(f,skip);
     }
     return skip>(uint64_t)SIZE_MAX?SIZE_MAX:(size_t)skip;
 }
@@ -1852,17 +1967,7 @@ KtPrompt *kt_prompt_find_ev(const KtCtx *c,KtEvidence ev,uint64_t label_key) {
                 uint64_t g=(uint64_t)f->delta;
                 if (g<hidden_above) hidden_above=g;
             } else if (f->label_key==label_key) {
-                if (f->delta>0) {
-                    /* MaskBehind[L, k] (Fable rc3 B1): lift only an L from
-                     * the callee's tail (skip >= k), never its own k. */
-                    if (skip>=(uint64_t)f->behind) {
-                        uint64_t d=(uint64_t)f->delta;
-                        skip=skip>UINT64_MAX-d?UINT64_MAX:skip+d;
-                    }
-                } else if (f->delta<0) {
-                    uint64_t d=(uint64_t)0-(uint64_t)f->delta;
-                    skip=skip>d?skip-d:0;
-                }
+                skip=kt_ev_apply_frame(f,skip);
             }
             f=f->parent;
         }
@@ -1876,9 +1981,17 @@ KtPrompt *kt_prompt_find_ev(const KtCtx *c,KtEvidence ev,uint64_t label_key) {
     }
     return NULL;
 }
+void kt_prompt_key_block(KtCtx *c) {
+    enum { BLOCK=1<<16 };
+    static _Atomic uint64_t next;
+    uint64_t k=atomic_fetch_add_explicit(&next,BLOCK,memory_order_relaxed);
+    if (k>=UINT64_C(0x7fffffff00000000)) kt_trap(c,KT_ERR_OVERFLOW,0,"prompt keys");
+    c->prompt_key_next=k; c->prompt_key_end=k+BLOCK;
+}
+static uint64_t caps_scope_mark(const KtCtx *c);
 void kt_prompt_push(KtCtx *c,KtPrompt *p,uint64_t label,KtEvidence ev,KtValue state,const KtClause *clauses) {
     if (c->next_generation==UINT64_MAX) kt_trap(c,KT_ERR_OVERFLOW,0,"prompt generation");
-    *p=(KtPrompt){c->prompts,ev,label,c->next_generation++,state,1,clauses,NULL,NULL};
+    *p=(KtPrompt){c->prompts,ev,label,c->next_generation++,state,1,clauses,NULL,NULL,caps_scope_mark(c)};
     c->prompts=p;
 }
 KtPrompt *kt_prompt_find(const KtCtx *c,uint64_t label_key,size_t skip_depth) {
@@ -2015,6 +2128,10 @@ static void cont_unlink(KtCont *k) {
     if (k->next_active) k->next_active->prev_active=k->prev_active;
     k->prev_active=k->next_active=NULL; k->linked=0;
 }
+static uint64_t caps_scope_enter(KtCtx *c,const char *pkgs,size_t n);
+static void caps_scope_leave(KtCtx *c,uint64_t token);
+static void caps_scope_capture(KtCtx *c,KtCont *k,uint64_t mark);
+static void caps_scope_resume(KtCtx *c,const KtCont *k);
 KtCont *kt_yield_claim(KtCtx *c,KtPrompt *p,uint8_t mode,uint32_t *op,KtValue *args,uint32_t max_args) {
     if (!yield_targets(c,p)) return NULL;
     if (mode!=KT_CONT_ONESHOT && mode!=KT_CONT_MULTI) kt_trap(c,KT_ERR_INVALID,0,"continuation mode");
@@ -2023,6 +2140,7 @@ KtCont *kt_yield_claim(KtCtx *c,KtPrompt *p,uint8_t mode,uint32_t *op,KtValue *a
     ++c->slab->stats.cont_allocs;
     k->mode=mode; k->state=KT_CONT_ACTIVE; k->linked=0; k->parked=0; k->flags=0;
     k->frames=c->yield.frames;
+    caps_scope_capture(c,k,p->caps_mark);
     cont_link(k,p);
     if (op) *op=c->yield.op;
     for (uint32_t i=0;i<c->yield.nargs;i++) args[i]=c->yield.args[i];
@@ -2038,6 +2156,7 @@ KtCont *kt_yield_claim_detached(KtCtx *c,KtPrompt *p,uint8_t mode,uint32_t *op,K
     k->prompt=NULL; k->prompt_generation=0; k->prev_active=k->next_active=NULL;
     k->mode=mode; k->state=KT_CONT_ACTIVE; k->linked=0; k->parked=0; k->flags=KT_CONT_F_DETACHED;
     k->frames=c->yield.frames;
+    caps_scope_capture(c,k,p->caps_mark);
     if (op) *op=c->yield.op;
     for (uint32_t i=0;i<c->yield.nargs;i++) args[i]=c->yield.args[i];
     c->yield=(KtYield){0}; c->status=K_OK;
@@ -2069,6 +2188,7 @@ static KtValue cont_resume_detached(KtCtx *c,KtCont *k,KtEvidence ev,KtValue v) 
         }
         k->state=KT_CONT_CONSUMED; k->flags|=KT_CONT_F_RESUMED;
         chain=k->frames; k->frames=NULL;
+        caps_scope_resume(c,k);
         KtValue r=kt_cont_frame_resume(c,chain,ev,NULL,v,0);
         drop_resume_state(c);
         if (chain) kt_drop(c,&chain->hdr);
@@ -2077,6 +2197,7 @@ static KtValue cont_resume_detached(KtCtx *c,KtCont *k,KtEvidence ev,KtValue v) 
     k->flags|=KT_CONT_F_RESUMED;
     chain=k->frames;
     if (chain) kt_retain(c,&chain->hdr);
+    caps_scope_resume(c,k);
     KtValue r=kt_cont_frame_resume(c,chain,ev,NULL,v,1);
     drop_resume_state(c);
     if (chain) kt_drop(c,&chain->hdr);
@@ -2096,6 +2217,7 @@ KtValue kt_cont_resume(KtCtx *c,KtCont *k,KtEvidence ev,KtValue v) {
         cont_unlink(k);
         chain=k->frames; k->frames=NULL;
         k->state=KT_CONT_CONSUMED;
+        caps_scope_resume(c,k);
         KtValue r=kt_cont_frame_resume(c,chain,ev,NULL,v,0);
         if (chain) kt_drop(c,&chain->hdr);
         return r;
@@ -2104,6 +2226,7 @@ KtValue kt_cont_resume(KtCtx *c,KtCont *k,KtEvidence ev,KtValue v) {
     chain=k->frames;
     /* Our own reference: the replay may drop k itself. */
     if (chain) kt_retain(c,&chain->hdr);
+    caps_scope_resume(c,k);
     KtValue r=kt_cont_frame_resume(c,chain,ev,NULL,v,1);
     if (chain) kt_drop(c,&chain->hdr);
     return r;
@@ -2165,7 +2288,9 @@ static int chain_has_hooks(const KtContFrame *f) {
 /* Unwinds a borrowed chain under evidence ev with the abort-in-flight rule
  * of run_unwind_hook. A chain of emitted frames (KT_FRAME_FLAG_CANCEL) is
  * resumed in cancel mode; returns 1 when it ran to completion instead, with
- * *out (if not NULL, and no abort was in flight) owning its answer. */
+ * *out (if not NULL) owning its answer. When out != NULL, a yield raised by
+ * an inner recovery handler to an outer live prompt propagates intact (K_YIELD)
+ * after dropping any saved abort in flight. */
 static int cont_unwind_chain(KtCtx *c,KtContFrame *chain,KtEvidence ev,KtValue *out) {
     if (!chain) return 0;
     if (!(chain->flags&KT_FRAME_FLAG_CANCEL)) { kt_cont_unwind_lifo(c,chain,ev); return 0; }
@@ -2176,17 +2301,22 @@ static int cont_unwind_chain(KtCtx *c,KtContFrame *chain,KtEvidence ev,KtValue *
     KtAbort saved=c->abort;
     if (had) { c->abort=(KtAbort){0}; c->status=K_OK; }
     KtValue r=kt_cont_frame_resume(c,chain,ev,NULL,kt_unit(),2);
-    if (c->status==K_YIELD)
-        kt_trap(c,KT_ERR_INVALID,0,"a continuation being unwound performed an operation its handler had already answered");
+    if (c->status==K_YIELD) {
+        if (!out)
+            kt_trap(c,KT_ERR_INVALID,0,"a continuation being unwound performed an operation its handler had already answered");
+        kt_value_drop(c,r);
+        if (had) kt_drop(c,saved.packet);
+        return 0;
+    }
     int done=0;
     if (kt_abort_is_cancel(c)) { c->abort=(KtAbort){0}; c->status=K_OK; }
     else if (c->status==K_OK) done=1;
     if (!done) kt_value_drop(c,r);
     if (had) {
-        if (c->status==K_ABORT) kt_drop(c,saved.packet);
+        if (c->status==K_ABORT || done) kt_drop(c,saved.packet);
         else { c->abort=saved; c->status=K_ABORT; }
     }
-    if (done && (had || !out)) { kt_value_drop(c,r); done=0; }
+    if (done && !out) { kt_value_drop(c,r); done=0; }
     if (done) *out=r;
     return done;
 }
@@ -2198,20 +2328,33 @@ static void cont_unwind_now(KtCtx *c,KtCont *k) {
     cont_unlink(k);
     k->prompt=NULL; k->state=KT_CONT_UNWOUND;
     KtContFrame *chain=k->frames; k->frames=NULL;
+    /* This may run in the middle of any frame, so it pops what it adds. */
+    uint64_t here=k->caps_len?caps_scope_enter(c,NULL,0):0;
+    caps_scope_resume(c,k);
+    free(k->caps); k->caps=NULL; k->caps_len=0;
     if (parked) mem_free(c,k);
     (void)cont_unwind_chain(c,chain,NULL,NULL);
+    if (here && c->status==K_OK) caps_scope_leave(c,here);
     if (chain) kt_drop(c,&chain->hdr);
 }
 void kt_cont_unwind(KtCtx *c,KtCont *k) {
     if (k && k->linked && k->state==KT_CONT_ACTIVE) cont_unwind_now(c,k);
 }
-int kt_cont_clause_end_v(KtCtx *c,KtCont *k,KtEvidence ev,KtValue *recovered) {
-    if (!k || !(k->flags&KT_CONT_F_DETACHED) || k->state!=KT_CONT_ACTIVE || (k->flags&KT_CONT_F_RESUMED))
+int kt_cont_needs_clause_unwind(const KtHeader *h) {
+    if (!h || h->desc_id!=KT_D_CONT) return 0;
+    const KtCont *k=(const KtCont *)h;
+    if (!(k->flags&KT_CONT_F_DETACHED) || k->state!=KT_CONT_ACTIVE || (k->flags&KT_CONT_F_RESUMED))
         return 0;
-    /* A multi-shot continuation without finally blocks stays resumable. */
+    /* A multi-shot continuation without finally/unwind hooks stays resumable. */
     if (k->mode==KT_CONT_MULTI && !chain_has_hooks(k->frames)) return 0;
+    return 1;
+}
+int kt_cont_clause_end_v(KtCtx *c,KtCont *k,KtEvidence ev,KtValue *recovered) {
+    if (!k || !kt_cont_needs_clause_unwind(&k->hdr))
+        return 0;
     k->state=KT_CONT_UNWOUND;
     KtContFrame *chain=k->frames; k->frames=NULL;
+    caps_scope_resume(c,k);
     int done=cont_unwind_chain(c,chain,ev,recovered);
     if (chain) kt_drop(c,&chain->hdr);
     return done;
@@ -2240,7 +2383,7 @@ void kt_prompt_suspend(KtCtx *c,KtPrompt *p,KtPromptSaved *out) {
         kt_trap(c,KT_ERR_INVALID,0,"prompt suspended without a yield passing through it");
     if (p->active_conts)
         kt_trap(c,KT_ERR_INVALID,0,"suspended handler owns resumable continuations");
-    *out=(KtPromptSaved){p->outer_evidence,p->label_key,p->state_slot,p->clauses,p->tape,p->occupied};
+    *out=(KtPromptSaved){p->outer_evidence,p->label_key,p->state_slot,p->clauses,p->tape,p->occupied,p->caps_mark};
     p->tape=NULL; p->occupied=0; p->state_slot=kt_unit();
     c->prompts=p->parent;
 }
@@ -2249,7 +2392,7 @@ void kt_prompt_suspend_target(KtCtx *c,KtPrompt *p,KtPromptSaved *out) {
     if (!yield_targets(c,p)) kt_trap(c,KT_ERR_INVALID,0,"claimed prompt is not the yield's target");
     if (p->active_conts)
         kt_trap(c,KT_ERR_INVALID,0,"suspended handler owns resumable continuations");
-    *out=(KtPromptSaved){p->outer_evidence,p->label_key,p->state_slot,p->clauses,p->tape,p->occupied};
+    *out=(KtPromptSaved){p->outer_evidence,p->label_key,p->state_slot,p->clauses,p->tape,p->occupied,p->caps_mark};
     p->tape=NULL; p->occupied=0; p->state_slot=kt_unit();
     c->prompts=p->parent;
 }
@@ -2273,7 +2416,7 @@ void kt_prompt_restore(KtCtx *c,KtPrompt *p,KtPromptSaved *saved,KtEvidence ev,i
         t=saved->tape; saved->tape=NULL;
     }
     kt_prompt_push(c,p,saved->label_key,ev,saved->occupied?saved->state_slot:kt_unit(),saved->clauses);
-    p->occupied=saved->occupied; p->tape=t;
+    p->occupied=saved->occupied; p->tape=t; p->caps_mark=saved->caps_mark;
     if (!is_multi) { saved->occupied=0; saved->state_slot=kt_unit(); }
 }
 void kt_prompt_saved_drop(KtCtx *c,KtPromptSaved *saved) {
@@ -2724,23 +2867,6 @@ KtValue kt_array_take_slot_val(KtCtx *c, KtStorage *unique_arr, int64_t idx) {
     KtValue v = elems[i];
     elems[i] = kt_unit();
     return v;
-}
-
-void kt_array_put_slot_val(KtCtx *c, KtStorage *unique_arr, int64_t idx, KtValue v) {
-    if (!unique_arr || unique_arr->dtype != KT_DTYPE_VAL ||
-        !kt_storage_donatable(unique_arr)) {
-        kt_value_drop(c, v);
-        kt_trap(c, KT_ERR_INVALID, 0, "put_slot requires unique unborrowed val array");
-    }
-    size_t len = (size_t)(unique_arr->bytes / sizeof(KtValue));
-    if (idx < 0 || (uint64_t)idx >= (uint64_t)len) {
-        kt_value_drop(c, v);
-        kt_trap(c, KT_ERR_BOUNDS, 0, "bounds: array index");
-    }
-    KtValue *elems = (KtValue *)unique_arr->data;
-    KtValue old = elems[(size_t)idx];
-    elems[(size_t)idx] = v;
-    kt_value_drop(c, old);
 }
 
 /* ---- 3. UTF-8 String & Bytes Runtime ----------------------------------- */
@@ -4472,16 +4598,13 @@ static int path_to_cstr(const KtStorage *path, char *small, size_t small_cap, ch
     return 1;
 }
 
-/* ---- ker.caps directory scopes (matching `caps_probe` in src/host.rs) ----
+/* ---- ker.caps directory scopes (matching `caps_probe_spec` in src/host.rs) ----
  * In package mode the compiler puts a probe in front of each file operation
- * a dependency performs: a `read_file` of
- * "\1kercaps\1" pkg "\1" mode "\1" dirs ("\2"-separated) "\1" path. The
- * answer is `path` when it resolves under a granted directory, else a denial
- * marker ("\0ker.caps: " message) that every host file operation refuses with
+ * a dependency performs: `kt_caps_probe(spec, path)`, where `spec` is
+ * pkg "\1" mode "\1" dirs ("\2"-separated). The answer is the resolved
+ * path when it lies under a granted directory, else a denial marker ("\0ker.caps: " message) that every host file operation refuses with
  * PermissionDenied. */
 
-static const char kt_caps_magic[] = "\001kercaps\001";
-#define KT_CAPS_MAGIC_LEN (sizeof kt_caps_magic - 1)
 static const char kt_caps_denied[] = "\000ker.caps: ";
 #define KT_CAPS_DENIED_LEN (sizeof kt_caps_denied - 1)
 
@@ -4930,12 +5053,83 @@ static int caps_ascii_ieq(const char *a, const char *b, size_t n) {
     return 1;
 }
 
-/* `net_hosts` pattern match (net_host_matches in src/host.rs): an exact
- * host, or `*.suffix` for any host strictly below `suffix`; ASCII case is
- * ignored. */
-static int caps_net_match(const char *p, size_t pl, const char *h, size_t hl) {
+/* Strict dotted quad (no leading zeros, as Rust's Ipv4Addr parser). */
+static int host_ipv4(const char *h, size_t n, uint8_t out[4]) {
+    size_t i = 0;
+    for (int part = 0; part < 4; part++) {
+        if (i >= n || h[i] < '0' || h[i] > '9') return 0;
+        size_t st = i;
+        unsigned v = 0;
+        while (i < n && h[i] >= '0' && h[i] <= '9' && i - st < 4) { v = v * 10 + (unsigned)(h[i] - '0'); i++; }
+        size_t len = i - st;
+        if (len > 3 || v > 255 || (len > 1 && h[st] == '0')) return 0;
+        out[part] = (uint8_t)v;
+        if (part < 3) {
+            if (i >= n || h[i] != '.') return 0;
+            i++;
+        }
+    }
+    return i == n;
+}
+
+int kt_host_ip_literal(const char *h, size_t n, int *family, uint8_t addr[16]) {
+    memset(addr, 0, 16);
+    if (n && memchr(h, '\0', n)) return 0;
+    if (host_ipv4(h, n, addr)) { *family = 4; return 1; }
+    const char *s = h;
+    size_t sl = n;
+    if (n >= 2 && h[0] == '[' && h[n - 1] == ']') { s = h + 1; sl = n - 2; }
+    if (!sl || sl > 63 || !memchr(s, ':', sl) || memchr(s, '%', sl)) return 0;
+    if (memchr(s, '.', sl)) {
+        /* an embedded dotted quad is as strict as a bare one */
+        const char *col = s + sl;
+        while (col > s && col[-1] != ':') col--;
+        uint8_t tail[4];
+        if (!host_ipv4(col, (size_t)(s + sl - col), tail)) return 0;
+    }
+    /* a group has at most four digits, whatever the platform's inet_pton takes */
+    for (size_t i = 0, digits = 0; i < sl; i++) {
+        digits = s[i] == ':' || s[i] == '.' ? 0 : digits + 1;
+        if (digits > 4) return 0;
+    }
+    char buf[64];
+    memcpy(buf, s, sl);
+    buf[sl] = '\0';
+    struct in6_addr a6;
+    if (inet_pton(AF_INET6, buf, &a6) != 1) return 0;
+    memcpy(addr, &a6, 16);
+    *family = 6;
+    return 1;
+}
+
+int kt_host_numeric_label(const char *s, size_t len) {
+    if (len == 0) return 0;
+    int digits = 1;
+    for (size_t j = 0; j < len; j++) {
+        if (s[j] < '0' || s[j] > '9') { digits = 0; break; }
+    }
+    if (digits) return 1;
+    if (len >= 3 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        for (size_t j = 2; j < len; j++) {
+            unsigned char c = (unsigned char)s[j];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+int kt_host_matches(const char *p, size_t pl, const char *h, size_t hl) {
+    int pf = 0, hf = 0;
+    uint8_t pa[16], ha[16];
+    int pip = kt_host_ip_literal(p, pl, &pf, pa), hip = kt_host_ip_literal(h, hl, &hf, ha);
+    if (pip && hip) return pf == hf && !memcmp(pa, ha, 16);
+    if (hip) return 0;
     if (pl >= 2 && p[0] == '*' && p[1] == '.') {
         size_t sl = pl - 2;
+        const char *last = h + hl;
+        while (last > h && last[-1] != '.') last--;
+        if (kt_host_numeric_label(last, (size_t)(h + hl - last))) return 0;
         return hl > sl + 1 && h[hl - sl - 1] == '.' && caps_ascii_ieq(h + hl - sl, p + 2, sl);
     }
     return pl == hl && caps_ascii_ieq(p, h, pl);
@@ -4943,7 +5137,7 @@ static int caps_net_match(const char *p, size_t pl, const char *h, size_t hl) {
 
 /* The v0.6 `net_hosts` probe (modes "connect to" / "listen on"): the
  * "dirs" field holds host patterns and the path is the host; deny by
- * default. Same answers and messages as caps_probe in src/host.rs. */
+ * default. Same answers and messages as caps_probe_spec in src/host.rs. */
 static int caps_probe_net(KtCtx *c, const char *const f[4], const size_t fl[4], KtStorage **out_content) {
     const char *host = f[3];
     size_t hl = fl[3];
@@ -4953,7 +5147,7 @@ static int caps_probe_net(KtCtx *c, const char *const f[4], const size_t fl[4], 
         while (d < end && !allowed) {
             const char *e = memchr(d, '\002', (size_t)(end - d));
             if (!e) e = end;
-            if (e > d && caps_net_match(d, (size_t)(e - d), host, hl)) allowed = 1;
+            if (e > d && kt_host_matches(d, (size_t)(e - d), host, hl)) allowed = 1;
             d = e + 1;
         }
     }
@@ -5002,43 +5196,39 @@ static int caps_probe_net(KtCtx *c, const char *const f[4], const size_t fl[4], 
     return KT_IO_OK;
 }
 
-static int caps_probe(KtCtx *c, const KtStorage *path, KtStorage **out_content) {
-    const char *s = (const char *)path->data + KT_CAPS_MAGIC_LEN;
-    size_t n = (size_t)path->bytes - KT_CAPS_MAGIC_LEN;
-    const char *f[4] = { s, s, s, s };
-    size_t fl[4] = { 0, 0, 0, 0 };
-    size_t start = 0;
-    int k = 0;
-    for (size_t i = 0; i <= n && k < 4; i++) {
-        if (k < 3 ? (i == n || s[i] == '\001') : i == n) {
-            f[k] = s + start;
-            fl[k] = i - start;
-            k++;
-            start = i + 1;
-        }
-    }
+/* Set by `ker test` for a `test` that has to run natively: it has in-memory
+ * files only, so every real file and directory is refused. */
+static int host_is_hermetic(void) { return getenv("KER_HERMETIC_TEST") != NULL; }
+
+static KtStorage *caps_probe_parts(KtCtx *c,
+                                   const char *pkg, size_t pl,
+                                   const char *mode, size_t ml,
+                                   const char *dirs, size_t dl,
+                                   const char *rel, size_t rl) {
+    const char *f[4] = { pkg, mode, dirs, rel };
+    const size_t fl[4] = { pl, ml, dl, rl };
     /* v1.2: a call chain probes once per restricted package; a path an
      * earlier package already refused stays refused, with its message. */
-    if (k == 4 && fl[3] >= KT_CAPS_DENIED_LEN && memcmp(f[3], kt_caps_denied, KT_CAPS_DENIED_LEN) == 0) {
-        KtStorage *same = str_alloc_unchecked(c, f[3], fl[3]);
-        if (out_content) *out_content = same;
-        else kt_drop(c, &same->h);
-        return KT_IO_OK;
+    if (rl >= KT_CAPS_DENIED_LEN && memcmp(rel, kt_caps_denied, KT_CAPS_DENIED_LEN) == 0) {
+        return str_alloc_unchecked(c, rel, rl);
     }
-    if (k == 4 && ((fl[1] == 10 && memcmp(f[1], "connect to", 10) == 0) || (fl[1] == 9 && memcmp(f[1], "listen on", 9) == 0)))
-        return caps_probe_net(c, f, fl, out_content);
-    const char *rel = f[3];
-    size_t rl = fl[3];
+    if ((ml == 10 && memcmp(mode, "connect to", 10) == 0) || (ml == 9 && memcmp(mode, "listen on", 9) == 0)) {
+        KtStorage *out = NULL;
+        (void)caps_probe_net(c, f, fl, &out);
+        return out ? out : str_alloc_unchecked(c, kt_caps_denied, KT_CAPS_DENIED_LEN);
+    }
+    /* In-memory files keep the names the program wrote. */
+    if (host_is_hermetic()) return str_alloc_unchecked(c, rel, rl);
     int allowed = 0;
     /* An allowed path is answered with its fully resolved form, so the
      * operation that follows opens exactly the file the check approved,
      * never a dangling symlink's target outside the scope (audit N2). */
     char *canon = NULL;
-    if (k == 4 && rl > 0 && !memchr(rel, '\0', rl)) {
+    if (rl > 0 && !memchr(rel, '\0', rl)) {
         char *rp = caps_dup(rel, rl);
         canon = rp ? caps_canonical(rp) : NULL;
         if (canon) {
-            const char *d = f[2], *end = f[2] + fl[2];
+            const char *d = dirs, *end = dirs + dl;
             while (d < end && !allowed) {
                 const char *e = memchr(d, '\002', (size_t)(end - d));
                 if (!e) e = end;
@@ -5055,23 +5245,23 @@ static int caps_probe(KtCtx *c, const KtStorage *path, KtStorage **out_content) 
     } else {
         free(canon);
         /* "dependency `P` may M only under `D1`, `D2` (not `REL`)" */
-        size_t cap = KT_CAPS_DENIED_LEN + 96 + fl[0] + fl[1] + 4 * fl[2] + 2 * rl;
+        size_t cap = KT_CAPS_DENIED_LEN + 96 + pl + ml + 4 * dl + 2 * rl;
         char *m = malloc(cap);
         if (!m) {
             out = str_alloc_unchecked(c, kt_caps_denied, KT_CAPS_DENIED_LEN);
         } else {
             size_t o = caps_put(m, 0, kt_caps_denied, KT_CAPS_DENIED_LEN);
             o = caps_put(m, o, "dependency `", 12);
-            o = caps_put(m, o, f[0], fl[0]);
+            o = caps_put(m, o, pkg, pl);
             o = caps_put(m, o, "` may ", 6);
-            o = caps_put(m, o, f[1], fl[1]);
-            if (fl[2] == 0) {
+            o = caps_put(m, o, mode, ml);
+            if (dl == 0) {
                 o = caps_put(m, o, " no directory", 13);
             } else {
                 o = caps_put(m, o, " only under `", 13);
-                for (size_t i = 0; i < fl[2]; i++) {
-                    if (f[2][i] == '\002') o = caps_put(m, o, "`, `", 4);
-                    else m[o++] = f[2][i];
+                for (size_t i = 0; i < dl; i++) {
+                    if (dirs[i] == '\002') o = caps_put(m, o, "`, `", 4);
+                    else m[o++] = dirs[i];
                 }
                 m[o++] = '`';
             }
@@ -5086,15 +5276,31 @@ static int caps_probe(KtCtx *c, const KtStorage *path, KtStorage **out_content) 
             free(m);
         }
     }
-    if (out_content) *out_content = out;
-    else kt_drop(c, &out->h);
-    return KT_IO_OK;
+    return out;
 }
 
-/* v1.2 Wave 6A (DB-1): the dynamic `ker.caps` scope (runtime_v2.h). The
- * strings match the evaluator's (caps_dyn_union / caps_dyn_view in
- * src/host.rs), so both backends refuse the same operations alike. */
-static int caps_dyn_has(const char *s, size_t sl, const char *p, size_t pl) {
+KtStorage *kt_caps_probe(KtCtx *c, const KtStorage *spec, const KtStorage *path) {
+    const char *s = (const char *)spec->data;
+    size_t n = (size_t)spec->bytes;
+    const char *f[3] = { s, s, s };
+    size_t fl[3] = { 0, 0, 0 };
+    size_t start = 0;
+    int k = 0;
+    for (size_t i = 0; i <= n && k < 3; i++) {
+        if (k < 2 ? (i == n || s[i] == '\001') : i == n) {
+            f[k] = s + start;
+            fl[k] = i - start;
+            k++;
+            start = i + 1;
+        }
+    }
+    return caps_probe_parts(c, f[0], fl[0], f[1], fl[1], f[2], fl[2], (const char *)path->data, (size_t)path->bytes);
+}
+
+/* v1.2 Wave 6A (DB-1): the dynamic `ker.caps` scope (runtime_v2.h), the same
+ * stack as src/caps_scope.rs, so both backends refuse the same operations.
+ * An entry is its packages (\1-separated) followed by a KtCapsEntry. */
+static int caps_list_has(const char *s, size_t sl, const char *p, size_t pl) {
     const char *d = s, *end = s + sl;
     while (d < end) {
         const char *e = memchr(d, '\001', (size_t)(end - d));
@@ -5103,6 +5309,132 @@ static int caps_dyn_has(const char *s, size_t sl, const char *p, size_t pl) {
         d = e + 1;
     }
     return 0;
+}
+typedef struct {
+    uint64_t token;
+    uint64_t suspends;  /* the performer's entry this one sets aside, or 0 */
+    size_t len;         /* bytes of packages before this record */
+} KtCapsEntry;
+static KtCapsEntry caps_entry(const char *at, size_t end) {
+    KtCapsEntry e;
+    memcpy(&e, at + end - sizeof e, sizeof e);
+    return e;
+}
+static size_t caps_below(const char *at, size_t end) { return end - sizeof(KtCapsEntry) - caps_entry(at, end).len; }
+static void caps_scope_add(KtCtx *c, const char *bytes, size_t n) {
+    KtCapsScope *s = &c->caps_scope;
+    if (s->cap - s->len < n) {
+        size_t cap = sum(c, sum(c, s->len, s->len), n);
+        char *at = realloc(s->at, cap);
+        if (!at) kt_trap(c, KT_ERR_OOM, 0, "out of memory entering a ker.caps scope");
+        s->at = at; s->cap = cap;
+    }
+    memcpy(s->at + s->len, bytes, n);
+    s->len += n;
+}
+static uint64_t caps_scope_enter(KtCtx *c, const char *pkgs, size_t n) {
+    KtCapsEntry e = { ++c->caps_last, 0, n };
+    if (n) caps_scope_add(c, pkgs, n);
+    caps_scope_add(c, (const char *)&e, sizeof e);
+    return e.token;
+}
+static uint64_t caps_scope_mark(const KtCtx *c) {
+    return c->caps_scope.len ? caps_entry(c->caps_scope.at, c->caps_scope.len).token : 0;
+}
+/* The end of the innermost entry `token`, or 0. */
+static size_t caps_scope_find(const KtCtx *c, uint64_t token) {
+    size_t end = c->caps_scope.len;
+    while (end && caps_entry(c->caps_scope.at, end).token != token) end = caps_below(c->caps_scope.at, end);
+    return end;
+}
+/* Pops the innermost entry `token` and everything above it, which belongs to
+ * frames that are gone (an abort skips their own leave). */
+static void caps_scope_leave(KtCtx *c, uint64_t token) {
+    size_t end = caps_scope_find(c, token);
+    if (end) c->caps_scope.len = caps_below(c->caps_scope.at, end);
+}
+/* The active packages of the entries above `from`, outermost first, each
+ * once, \1-separated and malloc-owned (NULL when none). */
+static char *caps_scope_active(KtCtx *c, size_t from, size_t *len) {
+    const char *at = c->caps_scope.at;
+    size_t entries = 0, bytes = 0, o = 0;
+    *len = 0;
+    for (size_t end = c->caps_scope.len; end > from; end = caps_below(at, end)) {
+        entries++;
+        bytes += caps_entry(at, end).len + 1;
+    }
+    if (bytes == entries) return NULL;
+    size_t *on = malloc(mul(c, entries, sizeof *on));
+    uint64_t *aside = malloc(mul(c, entries, sizeof *aside));
+    char *out = malloc(bytes);
+    if (!on || !aside || !out) kt_trap(c, KT_ERR_OOM, 0, "out of memory reading the ker.caps scope");
+    size_t non = 0, na = 0;
+    for (size_t end = c->caps_scope.len; end > from; end = caps_below(at, end)) {
+        KtCapsEntry e = caps_entry(at, end);
+        size_t i = na;
+        while (i && aside[i - 1] != e.token) i--;
+        if (i) {
+            memmove(aside + i - 1, aside + i, (na - i) * sizeof *aside);
+            na--;
+        } else if (e.len) {
+            on[non++] = end;
+        }
+        if (e.suspends) aside[na++] = e.suspends;
+    }
+    while (non) {
+        size_t end = on[--non], n = caps_entry(at, end).len;
+        const char *s = at + caps_below(at, end), *stop = s + n;
+        while (s < stop) {
+            const char *e = memchr(s, '\001', (size_t)(stop - s));
+            if (!e) e = stop;
+            size_t pl = (size_t)(e - s);
+            if (pl && !caps_list_has(out, o, s, pl)) {
+                if (o) out[o++] = '\001';
+                memcpy(out + o, s, pl);
+                o += pl;
+            }
+            s = e + 1;
+        }
+    }
+    free(on);
+    free(aside);
+    *len = o;
+    return out;
+}
+/* Takes the entries above the handler at `mark` for continuation k. The
+ * handler's clause runs for whoever performed the operation, so those
+ * packages stay in force for it, as one entry that resuming k sets aside: the
+ * performer is then back on the stack itself, or has returned. */
+static void caps_scope_capture(KtCtx *c, KtCont *k, uint64_t mark) {
+    KtCapsScope *s = &c->caps_scope;
+    k->caps = NULL; k->caps_len = 0;
+    if (!s->len) return;
+    size_t from = caps_scope_find(c, mark), n = s->len - from, pn;
+    char *performer = caps_scope_active(c, from, &pn);
+    k->caps_len = sum(c, n, sizeof(KtCapsEntry));
+    k->caps = malloc(k->caps_len);
+    if (!k->caps) kt_trap(c, KT_ERR_OOM, 0, "out of memory capturing a ker.caps scope");
+    memcpy(k->caps + sizeof(KtCapsEntry), s->at + from, n);
+    /* A handler that is not on this stack keeps every entry in force. */
+    if (from || !mark) s->len = from;
+    KtCapsEntry e = { mark, pn ? caps_scope_enter(c, performer, pn) : 0, 0 };
+    memcpy(k->caps, &e, sizeof e);
+    free(performer);
+}
+/* Puts k's entries on top. A clause that resumes in tail position is done:
+ * its handler's entry is on top again, and k goes on from there. */
+static void caps_scope_resume(KtCtx *c, const KtCont *k) {
+    KtCapsScope *s = &c->caps_scope;
+    if (!k->caps_len) return;
+    KtCapsEntry h = caps_entry(k->caps, sizeof h);
+    size_t n = s->len;
+    if (h.suspends && n && caps_entry(s->at, n).token == h.suspends) n = caps_below(s->at, n);
+    if (n && caps_entry(s->at, n).token == h.token) {
+        s->len = n;
+        caps_scope_add(c, k->caps + sizeof h, k->caps_len - sizeof h);
+    } else {
+        caps_scope_add(c, k->caps, k->caps_len);
+    }
 }
 /* The entry "pkg\1items" of package `p` in a \3-separated table. */
 static const char *caps_table_entry(const KtStorage *t, const char *p, size_t pl, size_t *el) {
@@ -5120,117 +5452,65 @@ static const char *caps_table_entry(const KtStorage *t, const char *p, size_t pl
     return NULL;
 }
 KtStorage *kt_caps_dyn_enter(KtCtx *c, const KtStorage *pkgs) {
-    const char *cur = c->caps_dyn ? c->caps_dyn : "";
-    size_t cl = c->caps_dyn_len, nl = cl;
-    const char *s = (const char *)pkgs->data, *end = s + pkgs->bytes;
-    char *next = NULL;
-    while (s < end) {
-        const char *e = memchr(s, '\001', (size_t)(end - s));
-        if (!e) e = end;
-        size_t pl = (size_t)(e - s);
-        if (pl > 0 && !caps_dyn_has(next ? next : cur, nl, s, pl)) {
-            if (!next) {
-                next = malloc(cl + (size_t)pkgs->bytes + 2);
-                if (!next) kt_trap(c, KT_ERR_OOM, 0, "out of memory entering a ker.caps scope");
-                if (cl) memcpy(next, cur, cl);
-            }
-            if (nl > 0) next[nl++] = '\001';
-            memcpy(next + nl, s, pl);
-            nl += pl;
-        }
-        s = e + 1;
-    }
-    KtStorage *prev = str_alloc_unchecked(c, cur, cl);
-    if (next) { free(c->caps_dyn); c->caps_dyn = next; c->caps_dyn_len = nl; }
-    return prev;
+    uint64_t token = caps_scope_enter(c, (const char *)pkgs->data, (size_t)pkgs->bytes);
+    return str_alloc_unchecked(c, (const char *)&token, sizeof token);
 }
-void kt_caps_dyn_leave(KtCtx *c, const KtStorage *prev) {
-    size_t n = (size_t)prev->bytes;
-    if (n == c->caps_dyn_len && (n == 0 || memcmp(c->caps_dyn, prev->data, n) == 0)) return;
-    char *s = NULL;
-    if (n > 0) {
-        /* Out of memory keeps the current (wider) scope: fail closed. */
-        if (!(s = malloc(n))) return;
-        memcpy(s, prev->data, n);
-    }
-    free(c->caps_dyn); c->caps_dyn = s; c->caps_dyn_len = n;
+void kt_caps_dyn_leave(KtCtx *c, const KtStorage *token) {
+    uint64_t t;
+    if (token->bytes != sizeof t) kt_trap(c, KT_ERR_INVALID, 0, "ker.caps scope token");
+    memcpy(&t, token->data, sizeof t);
+    caps_scope_leave(c, t);
 }
 KtStorage *kt_caps_dyn_path(KtCtx *c, const KtStorage *table, const KtStorage *mode, const KtStorage *path) {
     KtStorage *cur = str_alloc_unchecked(c, (const char *)path->data, (size_t)path->bytes);
-    const char *s = c->caps_dyn, *end = s ? s + c->caps_dyn_len : NULL;
-    while (s && s < end) {
+    size_t n;
+    char *pkgs = caps_scope_active(c, 0, &n);
+    if (!pkgs) return cur;
+    for (const char *s = pkgs, *end = pkgs + n; s < end;) {
         const char *e = memchr(s, '\001', (size_t)(end - s));
         if (!e) e = end;
         size_t pl = (size_t)(e - s), el = 0;
-        const char *ent = pl ? caps_table_entry(table, s, pl, &el) : NULL;
+        const char *ent = caps_table_entry(table, s, pl, &el);
         if (ent) {
             const char *dirs = el > pl ? ent + pl + 1 : ent + el;
             size_t dl = el > pl ? el - pl - 1 : 0;
-            size_t n = KT_CAPS_MAGIC_LEN + pl + (size_t)mode->bytes + dl + (size_t)cur->bytes + 3;
-            char *buf = malloc(n);
-            if (!buf) {
-                kt_drop(c, &cur->h);
-                return str_alloc_unchecked(c, kt_caps_denied, KT_CAPS_DENIED_LEN);
-            }
-            size_t o = caps_put(buf, 0, kt_caps_magic, KT_CAPS_MAGIC_LEN);
-            o = caps_put(buf, o, s, pl);
-            buf[o++] = '\001';
-            o = caps_put(buf, o, (const char *)mode->data, (size_t)mode->bytes);
-            buf[o++] = '\001';
-            o = caps_put(buf, o, dirs, dl);
-            buf[o++] = '\001';
-            o = caps_put(buf, o, (const char *)cur->data, (size_t)cur->bytes);
-            KtStorage *probe = str_alloc_unchecked(c, buf, o);
-            free(buf);
-            KtStorage *out = NULL;
-            (void)caps_probe(c, probe, &out);
-            kt_drop(c, &probe->h);
+            KtStorage *out = caps_probe_parts(c, s, pl, (const char *)mode->data, (size_t)mode->bytes, dirs, dl, (const char *)cur->data, (size_t)cur->bytes);
             kt_drop(c, &cur->h);
             cur = out ? out : str_alloc_unchecked(c, kt_caps_denied, KT_CAPS_DENIED_LEN);
         }
         s = e + 1;
     }
+    free(pkgs);
     return cur;
 }
 KtStorage *kt_caps_dyn_view(KtCtx *c, const KtStorage *table) {
-    size_t total = 0;
-    for (int pass = 0; pass < 2; pass++) {
-        char *buf = NULL;
-        if (pass == 1) {
-            if (total == 0) return str_alloc_unchecked(c, "", 0);
-            if (!(buf = malloc(total))) kt_trap(c, KT_ERR_OOM, 0, "out of memory reading the ker.caps scope");
+    size_t n, o = 0;
+    char *pkgs = caps_scope_active(c, 0, &n);
+    if (!pkgs) return str_alloc_unchecked(c, "", 0);
+    /* Each package once, and each names one entry of the table. */
+    char *buf = malloc(sum(c, (size_t)table->bytes, 1));
+    if (!buf) kt_trap(c, KT_ERR_OOM, 0, "out of memory reading the ker.caps scope");
+    for (const char *s = pkgs, *end = pkgs + n; s < end;) {
+        const char *e = memchr(s, '\001', (size_t)(end - s));
+        if (!e) e = end;
+        size_t el = 0;
+        const char *ent = caps_table_entry(table, s, (size_t)(e - s), &el);
+        if (ent) {
+            buf[o] = '\003';
+            memcpy(buf + o + 1, ent, el);
+            o += el + 1;
         }
-        size_t o = 0;
-        const char *s = c->caps_dyn, *end = s ? s + c->caps_dyn_len : NULL;
-        while (s && s < end) {
-            const char *e = memchr(s, '\001', (size_t)(end - s));
-            if (!e) e = end;
-            size_t pl = (size_t)(e - s), el = 0;
-            const char *ent = pl ? caps_table_entry(table, s, pl, &el) : NULL;
-            if (ent) {
-                if (buf) {
-                    buf[o] = '\003';
-                    memcpy(buf + o + 1, ent, el);
-                }
-                o += el + 1;
-            }
-            s = e + 1;
-        }
-        if (pass == 0) {
-            total = o;
-        } else {
-            KtStorage *out = str_alloc_unchecked(c, buf, o);
-            free(buf);
-            return out;
-        }
+        s = e + 1;
     }
-    return str_alloc_unchecked(c, "", 0);
+    KtStorage *out = str_alloc_unchecked(c, buf, o);
+    free(buf);
+    free(pkgs);
+    return out;
 }
 
 int kt_host_read_file(KtCtx *c, const KtStorage *path, KtStorage **out_content, KtStorage **out_err) {
     if (out_content) *out_content = NULL;
     if (out_err) *out_err = NULL;
-    if (caps_has_prefix(path, kt_caps_magic, KT_CAPS_MAGIC_LEN)) return caps_probe(c, path, out_content);
     if (caps_has_prefix(path, kt_caps_denied, KT_CAPS_DENIED_LEN)) return caps_denied_err(c, path, out_err);
     char small[512];
     char *cpath = NULL;
@@ -5238,7 +5518,7 @@ int kt_host_read_file(KtCtx *c, const KtStorage *path, KtStorage **out_content, 
         set_io_err(c, out_err, "invalid path");
         return KT_IO_INVALID_INPUT;
     }
-    int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+    int fd = host_is_hermetic() ? (errno = EACCES, -1) : open(cpath, O_RDONLY | O_CLOEXEC);
     int open_err = fd < 0 ? errno : 0;
     if (cpath != small) free(cpath);
     if (fd < 0) {
@@ -5281,7 +5561,7 @@ int kt_host_write_file(KtCtx *c, const KtStorage *path, const KtStorage *content
         set_io_err(c, out_err, "invalid path");
         return KT_IO_INVALID_INPUT;
     }
-    int fd = open(cpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    int fd = host_is_hermetic() ? (errno = EACCES, -1) : open(cpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
     int open_err = fd < 0 ? errno : 0;
     if (cpath != small) free(cpath);
     if (fd < 0) {
@@ -5476,7 +5756,8 @@ static int ps_is_shell(const KtStorage *program) {
     if (!program) return 0;
     const char *p = (const char *)program->data;
     size_t n = (size_t)program->bytes, b = n;
-    while (b > 0 && p[b - 1] != '/') b--;
+    while (b > 0 && p[b - 1] != '/' && p[b - 1] != '\\') b--;
+    if (n - b > 4 && strncasecmp(p + n - 4, ".exe", 4) == 0) n -= 4;
     for (size_t i = 0; i < sizeof shells / sizeof shells[0]; i++) {
         size_t sl = strlen(shells[i]), j = 0;
         if (n - b != sl) continue;
@@ -5549,6 +5830,11 @@ static int ps_spawn(KtCtx *c, const KtStorage *program, const KtStorage *args,
     *err = str_alloc_unchecked(c, "", 0);
     *code = NULL;
     *msg = NULL;
+    if (program->bytes == 0) {
+        *code = str_alloc_unchecked(c, "E_PROCESS_SPEC", 14);
+        *msg = str_alloc_unchecked(c, "empty program", 13);
+        return 0;
+    }
     if (ps_is_shell(program)) {
         static const char tail[] = "` interprets its arguments as code; run the program directly with an argv";
         KtPsBuf b = { NULL, 0, 0 };
@@ -5574,6 +5860,14 @@ static int ps_spawn(KtCtx *c, const KtStorage *program, const KtStorage *args,
         if (!ps_env_pair(c, env, i, &env_k[i], &env_v[i])) {
             spawn_what = "malformed environment";
             goto failed;
+        }
+        if (env_k[i]->bytes == 0 || memchr(env_k[i]->data, '=', (size_t)env_k[i]->bytes)) {
+            static const char what[] = "an environment variable name is empty or contains `=`";
+            free(env_k);
+            free(env_v);
+            *code = str_alloc_unchecked(c, "E_PROCESS_SPEC", 14);
+            *msg = str_alloc_unchecked(c, what, sizeof what - 1);
+            return 0;
         }
     }
     int nul = !program || ps_has_nul(program) || ps_has_nul(cwd);
@@ -5874,6 +6168,10 @@ int kt_dir_open(KtCtx *c, const KtStorage *path, int writable, KtDir **out_dir, 
     if (out_dir) *out_dir = NULL;
     if (out_err) *out_err = NULL;
     if (caps_has_prefix(path, kt_caps_denied, KT_CAPS_DENIED_LEN)) return caps_denied_err(c, path, out_err);
+    if (host_is_hermetic()) {
+        set_io_err(c, out_err, "hermetic host cannot open OS directories");
+        return KT_IO_PERMISSION_DENIED;
+    }
     char small[512];
     char *cpath = NULL;
     if (!path_to_cstr(path, small, sizeof small, &cpath)) {

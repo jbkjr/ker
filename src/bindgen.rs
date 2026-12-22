@@ -135,6 +135,19 @@ fn py_ident(raw: &str) -> String {
     }
 }
 
+/// Export method name on `KerContext`: avoids Python keywords, `KerContext`'s
+/// own methods/properties (`close`, `poisoned`, `device`, `take_tensor`,
+/// `tensor_from_dlpack`, `tensor_to_dlpack`, internal helpers), and any
+/// previously emitted export method name.
+fn py_ctx_method_ident(raw: &str, used: &mut std::collections::HashSet<String>) -> String {
+    let mut name = py_ident(raw);
+    while used.contains(&name) {
+        name.push('_');
+    }
+    used.insert(name.clone());
+    name
+}
+
 /// Sanitize arbitrary text for inclusion inside a single-line C `/* ... */`
 /// block comment (eliminating newlines, control chars, `*/`, and `/*`).
 fn c_comment_safe(raw: &str) -> String {
@@ -297,8 +310,8 @@ fn py_ctype(ty: &AbiTy) -> &'static str {
 /// Scalars map one-to-one (`Char` crosses as `uint32_t`). `String`/`Bytes`
 /// cross as `KtBytesView`, `ArrayF64` as `KtF64Slice`, a two-`F64` Pod as
 /// `KtAbiDual`, and every other refcounted object as an opaque handle. Linear
-/// capabilities (`Dir`), evidence, prompts, tokens, function pointers and
-/// erased values cannot cross the boundary.
+/// capabilities (`Dir`), evidence, prompts, tokens and erased values cannot
+/// cross the boundary.
 pub fn abi_ty_from_lir(lir: &crate::lir::Lir, val: crate::lir::Val) -> Result<AbiTy, String> {
     use crate::lir::{LayoutKind, Mode, Rep, RtObj};
     Ok(match val.rep {
@@ -345,7 +358,7 @@ pub fn abi_ty_from_lir(lir: &crate::lir::Lir, val: crate::lir::Val) -> Result<Ab
                 _ => AbiTy::OpaqueHandle(format!("Layout{}", k.index())),
             }
         }
-        Rep::Erased | Rep::Evidence | Rep::Prompt | Rep::Token(_) | Rep::FnPtr(_) => {
+        Rep::Erased | Rep::Evidence | Rep::Prompt | Rep::Token(_) => {
             return Err(format!("export ABI: {:?} cannot cross the C ABI", val.rep))
         }
     })
@@ -377,13 +390,23 @@ pub fn export_sigs_from_lir(lir: &crate::lir::Lir, exports: &[crate::mir::Sym]) 
         let skip = usize::from(sig.params.first() == Some(&Val::copy(Rep::Evidence)));
         let mut params = Vec::new();
         for (i, p) in sig.params[skip..].iter().enumerate() {
-            let ty = abi_ty_from_lir(lir, *p)?;
+            let mut ty = abi_ty_from_lir(lir, *p)?;
             if ty == AbiTy::Unit {
                 return Err(format!("export ABI: export `{name}` has a Unit parameter (C has no void parameters)"));
             }
+            if matches!(ty, AbiTy::OpaqueHandle(_)) {
+                if let Some(p) = lir.export_param(sym, i) {
+                    ty = AbiTy::OpaqueHandle(p.handle.kind_name.clone());
+                }
+            }
             params.push(ExportParam { name: format!("p{i}"), ty });
         }
-        let ret = abi_ty_from_lir(lir, sig.result)?;
+        let mut ret = abi_ty_from_lir(lir, sig.result)?;
+        if matches!(ret, AbiTy::OpaqueHandle(_)) {
+            if let Some(a) = lir.export_abis.get(sym) {
+                ret = AbiTy::OpaqueHandle(a.result_handle.kind_name.clone());
+            }
+        }
         out.push(ExportSig {
             c_symbol: format!("kt_export_{name}"),
             name,
@@ -639,7 +662,7 @@ pub fn emit_device_c_shim(module: &str, device_kernels: &[DeviceKernelAbi]) -> S
     let _ = writeln!(s);
     let _ = writeln!(s, "int32_t {pfx}_device_open(KtCtx *ctx, const char *name, KtDeviceSessionHandle **out_sess);");
     let _ = writeln!(s, "int32_t {pfx}_device_open(KtCtx *ctx, const char *name, KtDeviceSessionHandle **out_sess) {{");
-    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    if (!ctx) return KT_STATUS_TRAP;");
     let _ = writeln!(s, "    {pfx}_DevOpenFrame frame;");
     let _ = writeln!(s, "    frame.name = name;");
     let _ = writeln!(s, "    frame.out = NULL;");
@@ -656,6 +679,7 @@ pub fn emit_device_c_shim(module: &str, device_kernels: &[DeviceKernelAbi]) -> S
     // 2. <pfx>_device_close
     let _ = writeln!(s, "static void {pfx}_dev_close_thunk(KtCtx *c, void *arg) {{");
     let _ = writeln!(s, "    KtDeviceSession *s = (KtDeviceSession *)arg;");
+    let _ = writeln!(s, "    if (!s) return;");
     let _ = writeln!(s, "    if (kt_device_session_valid(c, s)) {{");
     let _ = writeln!(s, "        kt_device_close(c, s);");
     let _ = writeln!(s, "    }}");
@@ -663,7 +687,7 @@ pub fn emit_device_c_shim(module: &str, device_kernels: &[DeviceKernelAbi]) -> S
     let _ = writeln!(s);
     let _ = writeln!(s, "void {pfx}_device_close(KtCtx *ctx, KtDeviceSessionHandle *sess);");
     let _ = writeln!(s, "void {pfx}_device_close(KtCtx *ctx, KtDeviceSessionHandle *sess) {{");
-    let _ = writeln!(s, "    if (!ctx || !sess || kt_ctx_poisoned(ctx)) return;");
+    let _ = writeln!(s, "    if (!ctx) return;");
     let _ = writeln!(s, "    (void)kt_ctx_run(ctx, {pfx}_dev_close_thunk, (void *)sess);");
     let _ = writeln!(s, "}}");
     let _ = writeln!(s);
@@ -696,7 +720,7 @@ pub fn emit_device_c_shim(module: &str, device_kernels: &[DeviceKernelAbi]) -> S
     let _ = writeln!(s);
     let _ = writeln!(s, "int32_t {pfx}_device_info(KtCtx *ctx, KtDeviceSessionHandle *sess, KtBytesView *out_info);");
     let _ = writeln!(s, "int32_t {pfx}_device_info(KtCtx *ctx, KtDeviceSessionHandle *sess, KtBytesView *out_info) {{");
-    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    if (!ctx) return KT_STATUS_TRAP;");
     let _ = writeln!(s, "    {pfx}_DevInfoFrame frame;");
     let _ = writeln!(s, "    frame.sess = sess;");
     let _ = writeln!(s, "    frame.out.data = NULL;");
@@ -738,7 +762,7 @@ pub fn emit_device_c_shim(module: &str, device_kernels: &[DeviceKernelAbi]) -> S
     let _ = writeln!(s);
     let _ = writeln!(s, "int32_t {pfx}_device_sync(KtCtx *ctx, KtDeviceSessionHandle *sess);");
     let _ = writeln!(s, "int32_t {pfx}_device_sync(KtCtx *ctx, KtDeviceSessionHandle *sess) {{");
-    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    if (!ctx) return KT_STATUS_TRAP;");
     let _ = writeln!(s, "    {pfx}_DevSyncFrame frame;");
     let _ = writeln!(s, "    frame.sess = sess;");
     let _ = writeln!(s, "    frame.invalid = 0;");
@@ -775,7 +799,7 @@ pub fn emit_device_c_shim(module: &str, device_kernels: &[DeviceKernelAbi]) -> S
     let _ = writeln!(s);
     let _ = writeln!(s, "int32_t {pfx}_device_dlpack_device(KtCtx *ctx, KtDeviceSessionHandle *sess, int32_t *out_type, int32_t *out_id);");
     let _ = writeln!(s, "int32_t {pfx}_device_dlpack_device(KtCtx *ctx, KtDeviceSessionHandle *sess, int32_t *out_type, int32_t *out_id) {{");
-    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    if (!ctx) return KT_STATUS_TRAP;");
     let _ = writeln!(s, "    {pfx}_DevDlpackDeviceFrame frame;");
     let _ = writeln!(s, "    frame.sess = sess;");
     let _ = writeln!(s, "    frame.out_type = 0;");
@@ -829,7 +853,7 @@ pub fn emit_device_c_shim(module: &str, device_kernels: &[DeviceKernelAbi]) -> S
     let _ = writeln!(s, "}}");
     let _ = writeln!(s);
     let _ = writeln!(s, "static int32_t {pfx}_device_tensor_from_dlpack_impl(KtCtx *ctx, KtDeviceSessionHandle *sess, DLManagedTensorVersioned *dlm, int bounded, uint64_t backing_bytes, KtDeviceTensorHandle **out_dt) {{");
-    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) {{");
+    let _ = writeln!(s, "    if (!ctx) {{");
     let _ = writeln!(s, "        {pfx}_dev_consume_dlpack_unentered(dlm);");
     let _ = writeln!(s, "        return KT_STATUS_TRAP;");
     let _ = writeln!(s, "    }}");
@@ -903,7 +927,7 @@ pub fn emit_device_c_shim(module: &str, device_kernels: &[DeviceKernelAbi]) -> S
     let _ = writeln!(s);
     let _ = writeln!(s, "int32_t {pfx}_device_tensor_to_dlpack_versioned(KtCtx *ctx, KtDeviceSessionHandle *sess, KtDeviceTensorHandle *dt, int32_t copy, DLManagedTensorVersioned **out_dlm);");
     let _ = writeln!(s, "int32_t {pfx}_device_tensor_to_dlpack_versioned(KtCtx *ctx, KtDeviceSessionHandle *sess, KtDeviceTensorHandle *dt, int32_t copy, DLManagedTensorVersioned **out_dlm) {{");
-    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    if (!ctx) return KT_STATUS_TRAP;");
     let _ = writeln!(s, "    {pfx}_DevToDlpackFrame frame;");
     let _ = writeln!(s, "    frame.sess = sess;");
     let _ = writeln!(s, "    frame.dt = dt;");
@@ -958,7 +982,7 @@ pub fn emit_device_c_shim(module: &str, device_kernels: &[DeviceKernelAbi]) -> S
     let _ = writeln!(s);
     let _ = writeln!(s, "int32_t {pfx}_device_tensor_to_host(KtCtx *ctx, KtDeviceSessionHandle *sess, KtDeviceTensorHandle *dt, KtOpaqueHandle **out_cpu_tensor);");
     let _ = writeln!(s, "int32_t {pfx}_device_tensor_to_host(KtCtx *ctx, KtDeviceSessionHandle *sess, KtDeviceTensorHandle *dt, KtOpaqueHandle **out_cpu_tensor) {{");
-    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    if (!ctx) return KT_STATUS_TRAP;");
     let _ = writeln!(s, "    {pfx}_DevToHostFrame frame;");
     let _ = writeln!(s, "    frame.sess = sess;");
     let _ = writeln!(s, "    frame.dt = dt;");
@@ -976,6 +1000,7 @@ pub fn emit_device_c_shim(module: &str, device_kernels: &[DeviceKernelAbi]) -> S
     // 9. <pfx>_device_tensor_drop
     let _ = writeln!(s, "static void {pfx}_dev_tensor_drop_thunk(KtCtx *c, void *arg) {{");
     let _ = writeln!(s, "    KtDeviceTensor *t = (KtDeviceTensor *)arg;");
+    let _ = writeln!(s, "    if (!t) return;");
     let _ = writeln!(s, "    if (kt_device_tensor_valid(c, t)) {{");
     let _ = writeln!(s, "        kt_dev_tensor_drop(c, t);");
     let _ = writeln!(s, "    }}");
@@ -983,7 +1008,7 @@ pub fn emit_device_c_shim(module: &str, device_kernels: &[DeviceKernelAbi]) -> S
     let _ = writeln!(s);
     let _ = writeln!(s, "void {pfx}_device_tensor_drop(KtCtx *ctx, KtDeviceTensorHandle *dt);");
     let _ = writeln!(s, "void {pfx}_device_tensor_drop(KtCtx *ctx, KtDeviceTensorHandle *dt) {{");
-    let _ = writeln!(s, "    if (!ctx || !dt || kt_ctx_poisoned(ctx)) return;");
+    let _ = writeln!(s, "    if (!ctx) return;");
     let _ = writeln!(s, "    (void)kt_ctx_run(ctx, {pfx}_dev_tensor_drop_thunk, (void *)dt);");
     let _ = writeln!(s, "}}");
     let _ = writeln!(s);
@@ -1012,7 +1037,7 @@ pub fn emit_device_c_shim(module: &str, device_kernels: &[DeviceKernelAbi]) -> S
     let _ = writeln!(s);
     let _ = writeln!(s, "int32_t {pfx}_device_tensor_meta(KtCtx *ctx, KtDeviceSessionHandle *sess, KtDeviceTensorHandle *dt, uint16_t *out_dtype, uint32_t *out_ndim, int64_t *out_shape, uint32_t shape_cap);");
     let _ = writeln!(s, "int32_t {pfx}_device_tensor_meta(KtCtx *ctx, KtDeviceSessionHandle *sess, KtDeviceTensorHandle *dt, uint16_t *out_dtype, uint32_t *out_ndim, int64_t *out_shape, uint32_t shape_cap) {{");
-    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    if (!ctx) return KT_STATUS_TRAP;");
     let _ = writeln!(s, "    {pfx}_DevTensorMetaFrame frame;");
     let _ = writeln!(s, "    frame.sess = sess;");
     let _ = writeln!(s, "    frame.dt = dt;");
@@ -1047,7 +1072,7 @@ pub fn emit_device_c_shim(module: &str, device_kernels: &[DeviceKernelAbi]) -> S
     let _ = writeln!(s);
     let _ = writeln!(s, "int32_t {pfx}_device_stats(KtCtx *ctx, KtDeviceSessionHandle *sess, uint64_t *out_live_bytes, uint64_t *out_live_buffers, uint64_t *out_submissions, uint64_t *out_donations_hit, uint64_t *out_donations_miss);");
     let _ = writeln!(s, "int32_t {pfx}_device_stats(KtCtx *ctx, KtDeviceSessionHandle *sess, uint64_t *out_live_bytes, uint64_t *out_live_buffers, uint64_t *out_submissions, uint64_t *out_donations_hit, uint64_t *out_donations_miss) {{");
-    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    if (!ctx) return KT_STATUS_TRAP;");
     let _ = writeln!(s, "    {pfx}_DevStatsFrame frame;");
     let _ = writeln!(s, "    frame.sess = sess;");
     let _ = writeln!(s, "    memset(&frame.out, 0, sizeof frame.out);");
@@ -1152,7 +1177,7 @@ pub fn emit_device_c_shim(module: &str, device_kernels: &[DeviceKernelAbi]) -> S
     let _ = writeln!(s);
     let _ = writeln!(s, "int32_t {pfx}_device_kernel_run(KtCtx *ctx, KtDeviceSessionHandle *sess, uint32_t kernel_idx, KtDeviceTensorHandle *const *inputs, const uint8_t *donate_mask, uint32_t n_inputs, KtDeviceTensorHandle **outputs, uint32_t n_outputs);");
     let _ = writeln!(s, "int32_t {pfx}_device_kernel_run(KtCtx *ctx, KtDeviceSessionHandle *sess, uint32_t kernel_idx, KtDeviceTensorHandle *const *inputs, const uint8_t *donate_mask, uint32_t n_inputs, KtDeviceTensorHandle **outputs, uint32_t n_outputs) {{");
-    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    if (!ctx) return KT_STATUS_TRAP;");
     let _ = writeln!(s, "    {pfx}_DevKernelRunFrame frame;");
     let _ = writeln!(s, "    frame.sess = sess;");
     let _ = writeln!(s, "    frame.kernel_idx = kernel_idx;");
@@ -1290,7 +1315,7 @@ pub fn emit_dlpack_c_shim(module: &str) -> String {
     let _ = writeln!(s);
     let _ = writeln!(s, "int32_t {pfx}_tensor_from_dlpack(KtCtx *ctx, DLManagedTensor *src, KtHandle *out_handle);");
     let _ = writeln!(s, "int32_t {pfx}_tensor_from_dlpack(KtCtx *ctx, DLManagedTensor *src, KtHandle *out_handle) {{");
-    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) {{");
+    let _ = writeln!(s, "    if (!ctx) {{");
     let _ = writeln!(s, "        {pfx}_dlpack_consume_unentered(src);");
     let _ = writeln!(s, "        return KT_STATUS_TRAP;");
     let _ = writeln!(s, "    }}");
@@ -1347,7 +1372,7 @@ pub fn emit_dlpack_c_shim(module: &str) -> String {
     let _ = writeln!(s);
     let _ = writeln!(s, "int32_t {pfx}_tensor_from_dlpack_versioned(KtCtx *ctx, DLManagedTensorVersioned *src, KtHandle *out_handle);");
     let _ = writeln!(s, "int32_t {pfx}_tensor_from_dlpack_versioned(KtCtx *ctx, DLManagedTensorVersioned *src, KtHandle *out_handle) {{");
-    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) {{");
+    let _ = writeln!(s, "    if (!ctx) {{");
     let _ = writeln!(s, "        {pfx}_dlpack_consume_versioned_unentered(src);");
     let _ = writeln!(s, "        return KT_STATUS_TRAP;");
     let _ = writeln!(s, "    }}");
@@ -1389,7 +1414,7 @@ pub fn emit_dlpack_c_shim(module: &str) -> String {
     let _ = writeln!(s, "        return;");
     let _ = writeln!(s, "    }}");
     let _ = writeln!(s, "    KtHeader *hdr = (KtHeader *)(void *)f->h;");
-    let _ = writeln!(s, "    if (!hdr || !kt_ctx_owns_header(c, hdr) || hdr->desc_id != KT_D_TENSOR) {{");
+    let _ = writeln!(s, "    if (!hdr || !kt_handle_valid(c, hdr) || hdr->desc_id != KT_D_TENSOR) {{");
     let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"dlpack: invalid or non-tensor handle\" }};");
     let _ = writeln!(s, "        f->invalid = 1;");
     let _ = writeln!(s, "        return;");
@@ -1400,7 +1425,7 @@ pub fn emit_dlpack_c_shim(module: &str) -> String {
     let _ = writeln!(s, "}}");
     let _ = writeln!(s);
     let _ = writeln!(s, "static int32_t {pfx}_tensor_to_dlpack_impl(KtCtx *ctx, KtHandle h, int force_copy, DLManagedTensor **out_dlm) {{");
-    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) {{");
+    let _ = writeln!(s, "    if (!ctx) {{");
     let _ = writeln!(s, "        return KT_STATUS_TRAP;");
     let _ = writeln!(s, "    }}");
     let _ = writeln!(s, "    {pfx}_ToDlpackFrame frame;");
@@ -1448,7 +1473,7 @@ pub fn emit_dlpack_c_shim(module: &str) -> String {
     let _ = writeln!(s, "        return;");
     let _ = writeln!(s, "    }}");
     let _ = writeln!(s, "    KtHeader *hdr = (KtHeader *)(void *)f->h;");
-    let _ = writeln!(s, "    if (!hdr || !kt_ctx_owns_header(c, hdr) || hdr->desc_id != KT_D_TENSOR) {{");
+    let _ = writeln!(s, "    if (!hdr || !kt_handle_valid(c, hdr) || hdr->desc_id != KT_D_TENSOR) {{");
     let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"dlpack: invalid or non-tensor handle\" }};");
     let _ = writeln!(s, "        f->invalid = 1;");
     let _ = writeln!(s, "        return;");
@@ -1459,7 +1484,7 @@ pub fn emit_dlpack_c_shim(module: &str) -> String {
     let _ = writeln!(s);
     let _ = writeln!(s, "int32_t {pfx}_tensor_to_dlpack_versioned(KtCtx *ctx, KtHandle h, int force_copy, DLManagedTensorVersioned **out_dlm);");
     let _ = writeln!(s, "int32_t {pfx}_tensor_to_dlpack_versioned(KtCtx *ctx, KtHandle h, int force_copy, DLManagedTensorVersioned **out_dlm) {{");
-    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) {{");
+    let _ = writeln!(s, "    if (!ctx) {{");
     let _ = writeln!(s, "        return KT_STATUS_TRAP;");
     let _ = writeln!(s, "    }}");
     let _ = writeln!(s, "    {pfx}_ToDlpackVersionedFrame frame;");
@@ -1491,7 +1516,7 @@ pub fn emit_dlpack_c_shim(module: &str) -> String {
     let _ = writeln!(s, "static void {pfx}_tensor_meta_thunk(KtCtx *c, void *arg) {{");
     let _ = writeln!(s, "    {pfx}_TensorMetaFrame *f = ({pfx}_TensorMetaFrame *)arg;");
     let _ = writeln!(s, "    KtHeader *hdr = (KtHeader *)(void *)f->h;");
-    let _ = writeln!(s, "    if (!hdr || !kt_ctx_owns_header(c, hdr) || hdr->desc_id != KT_D_TENSOR) {{");
+    let _ = writeln!(s, "    if (!hdr || !kt_handle_valid(c, hdr) || hdr->desc_id != KT_D_TENSOR) {{");
     let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"dlpack: invalid or non-tensor handle\" }};");
     let _ = writeln!(s, "        f->invalid = 1;");
     let _ = writeln!(s, "        return;");
@@ -1521,7 +1546,7 @@ pub fn emit_dlpack_c_shim(module: &str) -> String {
     let _ = writeln!(s);
     let _ = writeln!(s, "int32_t {pfx}_tensor_meta(KtCtx *ctx, KtHandle h, uint16_t *out_dtype, uint32_t *out_ndim, int64_t *out_shape, uint32_t shape_cap);");
     let _ = writeln!(s, "int32_t {pfx}_tensor_meta(KtCtx *ctx, KtHandle h, uint16_t *out_dtype, uint32_t *out_ndim, int64_t *out_shape, uint32_t shape_cap) {{");
-    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) {{");
+    let _ = writeln!(s, "    if (!ctx) {{");
     let _ = writeln!(s, "        return KT_STATUS_TRAP;");
     let _ = writeln!(s, "    }}");
     let _ = writeln!(s, "    {pfx}_TensorMetaFrame frame;");
@@ -1540,15 +1565,16 @@ pub fn emit_dlpack_c_shim(module: &str) -> String {
     let _ = writeln!(s);
     let _ = writeln!(s, "static void {pfx}_tensor_drop_thunk(KtCtx *c, void *arg) {{");
     let _ = writeln!(s, "    KtHeader *hdr = (KtHeader *)arg;");
-    let _ = writeln!(s, "    if (!kt_ctx_owns_header(c, hdr) || hdr->desc_id != KT_D_TENSOR) {{");
+    let _ = writeln!(s, "    if (!hdr) return;");
+    let _ = writeln!(s, "    if (!kt_handle_valid(c, hdr) || hdr->desc_id != KT_D_TENSOR) {{");
     let _ = writeln!(s, "        kt_trap(c, KT_ERR_INVALID, 0u, \"invalid tensor handle: not a live tensor of this context\");");
     let _ = writeln!(s, "    }}");
-    let _ = writeln!(s, "    kt_drop(c, hdr);");
+    let _ = writeln!(s, "    kt_handle_release(c, hdr);");
     let _ = writeln!(s, "}}");
     let _ = writeln!(s);
     let _ = writeln!(s, "void {pfx}_tensor_drop(KtCtx *ctx, KtHandle h);");
     let _ = writeln!(s, "void {pfx}_tensor_drop(KtCtx *ctx, KtHandle h) {{");
-    let _ = writeln!(s, "    if (!ctx || !h || kt_ctx_poisoned(ctx)) {{");
+    let _ = writeln!(s, "    if (!ctx) {{");
     let _ = writeln!(s, "        return;");
     let _ = writeln!(s, "    }}");
     let _ = writeln!(s, "    (void)kt_ctx_run(ctx, {pfx}_tensor_drop_thunk, (void *)h);");
@@ -1685,8 +1711,10 @@ pub fn emit_c_header_with_device(
     let _ = writeln!(s, "void kt_ctx_abort_discard(KtCtx *ctx);");
     let _ = writeln!(s, "/* Every KtOpaqueHandle an export returns is owned by the caller: release it");
     let _ = writeln!(s, " * once with kt_handle_drop on the same context (NULL is a no-op). Passing a");
-    let _ = writeln!(s, " * NULL, dropped, foreign-context or wrong-type handle to an export or to");
-    let _ = writeln!(s, " * kt_handle_drop traps (KT_STATUS_TRAP, KT_ERR_INVALID). */");
+    let _ = writeln!(s, " * NULL, dropped or wrong-type handle to an export, or one to an object this");
+    let _ = writeln!(s, " * context has not returned, traps (KT_STATUS_TRAP, KT_ERR_INVALID); so does");
+    let _ = writeln!(s, " * dropping a handle this context does not own. A value with no fields (such as");
+    let _ = writeln!(s, " * None) is one object in every context that returns it. */");
     let _ = writeln!(s, "int32_t kt_handle_drop(KtCtx *ctx, KtOpaqueHandle *handle);");
     let _ = writeln!(s);
     if uses_dlpack {
@@ -2783,8 +2811,29 @@ pub fn emit_python_wrapper_with_device(
     let _ = writeln!(s, "            raise KerError(text)");
     let _ = writeln!(s, "        raise KerTrapError(int(code.value), int(span.value), text)");
     let _ = writeln!(s);
+    let mut used_ctx_methods: std::collections::HashSet<String> = [
+        "__init__",
+        "__enter__",
+        "__exit__",
+        "__del__",
+        "close",
+        "poisoned",
+        "device",
+        "tensor_from_dlpack",
+        "tensor_to_dlpack",
+        "take_tensor",
+        "_release",
+        "_wrap",
+        "_release_tensor",
+        "_wrap_tensor",
+        "_tensor_meta",
+        "_check_status",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     for ex in exports {
-        let fn_name = py_ident(&ex.name);
+        let fn_name = py_ctx_method_ident(&ex.name, &mut used_ctx_methods);
         let sym = c_ident(&ex.c_symbol);
         let mut sig_params = vec!["self".to_string()];
         for p in &ex.params {

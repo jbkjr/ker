@@ -27,6 +27,9 @@ pub const RUNTIME_V2_H: &str = include_str!("../runtime/runtime_v2.h");
 /// The runtime ABI v2 implementation, embedded at build time.
 pub const RUNTIME_V2_C: &str = include_str!("../runtime/runtime_v2.c");
 
+/// The rounding helpers the tensor units and the device plug-ins share.
+const RT_ROUND_H: &str = include_str!("../runtime/rt_round.h");
+
 /// The v0.6 runtime translation units archived next to `runtime_v2.c` in
 /// `libkerrt.a` (header name, header, source name, source): production
 /// collections (Wave 6-1B), the multi-core / structured-concurrency
@@ -291,6 +294,7 @@ fn entry_is_valid(entry: &Path) -> bool {
     archive_ok
         && fs::read_to_string(entry.join("KEY")).ok().as_deref().map(str::trim) == Some(key)
         && fs::read_to_string(entry.join("runtime_v2.h")).ok().as_deref() == Some(RUNTIME_V2_H)
+        && fs::read_to_string(entry.join("rt_round.h")).ok().as_deref() == Some(RT_ROUND_H)
         && RUNTIME_V6_UNITS
             .iter()
             .all(|(hn, h, _, _)| fs::read_to_string(entry.join(hn)).ok().as_deref() == Some(*h))
@@ -305,6 +309,7 @@ fn cache_key(opts: &RtBuildOpts, cc_version: &str) -> String {
     part(CACHE_FORMAT.as_bytes());
     part(RUNTIME_V2_H.as_bytes());
     part(RUNTIME_V2_C.as_bytes());
+    part(RT_ROUND_H.as_bytes());
     for (hn, h, cn, c) in RUNTIME_V6_UNITS {
         part(hn.as_bytes());
         part(h.as_bytes());
@@ -336,6 +341,7 @@ fn cc_version(cc: &[String]) -> Result<String, String> {
 fn build_into(dir: &Path, opts: &RtBuildOpts) -> Result<(), String> {
     let io = |what: &str, e: std::io::Error| format!("libkerrt: {what}: {e}");
     fs::write(dir.join("runtime_v2.h"), RUNTIME_V2_H).map_err(|e| io("writing runtime_v2.h", e))?;
+    fs::write(dir.join("rt_round.h"), RT_ROUND_H).map_err(|e| io("writing rt_round.h", e))?;
     let mut units: Vec<(&str, &str)> = vec![("runtime_v2.c", RUNTIME_V2_C)];
     for (hn, h, cn, c) in RUNTIME_V6_UNITS {
         fs::write(dir.join(hn), h).map_err(|e| io(&format!("writing {hn}"), e))?;

@@ -365,7 +365,7 @@ fn open_dir_nofollow(
 /// `/var/...` (`/private/var`), `/etc/...` (`/private/etc`), and ambient
 /// `std::env::temp_dir()`, while still rejecting every user/attacker symlink
 /// beneath those prefixes.
-fn normalize_trusted_prefix(dir: &Path) -> PathBuf {
+pub(crate) fn normalize_trusted_prefix(dir: &Path) -> PathBuf {
     if !dir.is_absolute() {
         return dir.to_path_buf();
     }

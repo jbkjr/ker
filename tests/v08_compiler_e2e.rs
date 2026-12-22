@@ -1390,3 +1390,49 @@ fn main() ! Console {
     let combined = format!("{}\n{}", text(&bad.stdout), text(&bad.stderr));
     assert!(combined.contains("E_MANIFEST_NUMERICAL"), "{combined}");
 }
+
+#[test]
+fn derive_ix_generic_enum_parity() {
+    let t = TempDir::new("derive_ix_generic");
+    let src = r#"type Axis[a] = X | Y | Z derive(Ix)
+type Boxed[a] = A | B derive(Ix)
+type Side[a, b] = L | R derive(Ix)
+
+fn pick_y(tag: a) -> Float {
+  let t: Tensor[Float, Axis[a]] = [i => match i { X => 1.0, Y => 2.0, Z => 3.0 }]
+  t[Y]
+}
+
+total fn loss(w: Tensor[F64, Axis[Int]]) -> Float {
+  sum(for i => w[i] * w[i])
+}
+
+fn main() ! Console {
+  let t: Tensor[Float, Axis[Int]] = [i => match i { X => 1.0, Y => 2.0, Z => 3.0 }]
+  let ts: Tensor[Float, Axis[String]] = [i => match i { X => 10.0, Y => 20.0, Z => 30.0 }]
+  let x0: Option[Boxed[Int]] = ix::from_int(0)
+  let x1: Option[Boxed[Int]] = ix::from_int(1)
+  let x2: Option[Boxed[Int]] = ix::from_int(2)
+  let m: Tensor[Int, (Axis[Int], Side[String, Bool])] = [i, j => ix::ordinal(i) * 10 + ix::ordinal(j)]
+  let p0: Option[(Axis[Int], Side[String, Bool])] = ix::from_int(3)
+  let p_oob: Option[(Axis[Int], Side[String, Bool])] = ix::from_int(6)
+  let y_ax: Axis[Int] = Y
+  let r_sd: Side[String, Bool] = R
+  let ord_p = ix::ordinal((y_ax, r_sd))
+  let g = ad::grad(loss)(t)
+  let pi = pick_y(1)
+  let ps = pick_y("s")
+  println("{show(t[Y])} {show(ts[Z])} {show(sum(for i => t[i]))}")
+  println("{show(x0)} {show(x1)} {show(x2)}")
+  println("{show(m[Y, R])} {show(p0)} {show(p_oob)} {ord_p}")
+  println("{show(pi)} {show(ps)}")
+  println("{show(g)}")
+}
+"#;
+    t.write("generic_ix.ker", src);
+    let (out, _) = run_parity(&t.0, "generic_ix.ker");
+    assert_eq!(
+        out,
+        "2.0 30.0 6.0\nSome(A) Some(B) None\n11 Some((Y, R)) None 3\n2.0 2.0\ntensor([2.0, 4.0, 6.0])\n"
+    );
+}

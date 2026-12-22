@@ -1,6 +1,8 @@
 //! Tier 1 core. No parser, interner, or typechecker dependency.
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use crate::core_ir::ResumeKind;
+
 macro_rules! indices {
     ($($n:ident),*) => {$(
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -84,12 +86,6 @@ impl Row {
 pub struct Label {
     pub effect: Sym,
     pub args: Vec<Arg>,
-    pub instance: Instance,
-}
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Instance {
-    Ambient,
-    Skolem(Binder),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
@@ -168,6 +164,8 @@ pub enum M {
     Ref(Sym, Vec<Arg>),
     Let(Local, E, E),
     Lambda(Vec<Local>, E),
+    /// A one-argument function value called with two arguments is the
+    /// continuation of a stateful handler: the second is the new state.
     Call(E, Vec<E>),
     Prim(BuiltinOp, Vec<E>),
     Construct(Sym, Vec<E>),
@@ -179,9 +177,14 @@ pub enum M {
     /// `Mask[L]`; with a nonzero count, `MaskBehind[L, k]` (only performs
     /// already `k` or more skips deep get the extra skip, Fable rc3 B1).
     Mask(Label, u32, E),
-    Dup(Label, E),
+    /// General per-label row coercion `d -> map[d]` (for `d < map.len()`) or
+    /// `tail_base + (d - map.len())` (otherwise).
+    Reindex(Label, Vec<u32>, u32, E),
     Handle(Handler),
-    Perform(Label, Sym, Vec<E>),
+    /// Perform an operation. With a key (an `Int`, see [`Handler::fresh`]) it
+    /// reaches the one activation that key names; otherwise the nearest
+    /// handler of the label that the evidence does not skip.
+    Perform(Label, Sym, Option<E>, Vec<E>),
     Resume(Local, E, Option<E>),
     Check(Contract),
     CallExtern(Sym, Vec<E>),
@@ -194,7 +197,9 @@ pub enum M {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handler {
     pub prompt: PromptId,
-    pub fresh: Option<Binder>,
+    /// Every activation of this handler has its own key, which `body` reads
+    /// from this local. Resuming a continuation keeps the key.
+    pub fresh: Option<Local>,
     pub label: Label,
     pub state: Option<(Local, E)>,
     pub body: E,
@@ -209,13 +214,6 @@ pub struct Clause {
     pub k: Option<Local>,
     pub shape: ResumeKind,
     pub body: E,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ResumeKind {
-    Never,
-    Tail,
-    Once,
-    Many,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Contract {
@@ -292,6 +290,8 @@ pub struct EffectOpDecl {
     pub name: Sym,
     pub params: Vec<T>,
     pub result: T,
+    /// Declared `multi`: its continuation may be resumed more than once.
+    pub multi: bool,
     /// Declared `-> Never`: the handled computation unwinds before the
     /// clause runs. Any other operation's clause runs at the perform site,
     /// even when it does not resume.
@@ -331,6 +331,12 @@ pub struct Mir {
     /// Built-in host effects: effect symbol -> per-op (in `effects[sym].ops` order)
     /// runtime fallback used natively when no Ker handler is installed.
     pub host_effects: BTreeMap<Sym, Vec<Option<crate::lir::RtOp>>>,
+    /// Effect symbols belonging to `std::Throw` (uncaught `throw` exits 1).
+    pub throw_effects: BTreeSet<Sym>,
+    /// The prelude's `list::sort` instances, whose body the C emitter
+    /// writes itself (a `kt_v6_list_sort` call) from the comparator call
+    /// the MIR body carries.
+    pub native_list_sorts: BTreeSet<Sym>,
     /// `Check` sites (by `caller` span) that report a specific trap code and
     /// message instead of the generic contract failure (typed traps,
     /// holes, contract kinds).
@@ -353,6 +359,8 @@ impl Default for Mir {
             tco_defs: BTreeSet::new(),
             globals: vec![],
             host_effects: BTreeMap::new(),
+            throw_effects: BTreeSet::new(),
+            native_list_sorts: BTreeSet::new(),
             traps: BTreeMap::new(),
         }
     }
@@ -363,7 +371,6 @@ struct Scope {
     locals: BTreeSet<Local>,
     loops: BTreeMap<LoopId, usize>,
     prompts: BTreeSet<PromptId>,
-    skolems: BTreeSet<Binder>,
     resumptions: BTreeSet<Local>,
 }
 #[derive(Default)]
@@ -421,11 +428,6 @@ impl Check<'_> {
     }
     fn label(&mut self, l: &Label, s: &Scope) {
         self.args(&l.args, s);
-        if let Instance::Skolem(b) = l.instance {
-            if !s.skolems.contains(&b) {
-                self.err(format!("out-of-scope instance {b:?}"));
-            }
-        }
     }
     fn row(&mut self, r: &Row, s: &Scope) {
         if r.labels.windows(2).any(|w| w[0] > w[1]) {
@@ -631,12 +633,15 @@ impl Check<'_> {
                 }
                 self.expr(*a, s, d);
             }
-            M::Mask(l, _, b) | M::Dup(l, b) => {
+            M::Mask(l, _, b) | M::Reindex(l, _, _, b) => {
                 self.label(l, s);
                 self.expr(*b, s, d);
             }
-            M::Perform(l, op_sym, args) => {
+            M::Perform(l, op_sym, key, args) => {
                 self.label(l, s);
+                if let Some(k) = key {
+                    self.expr(*k, s, d);
+                }
                 self.exprs(args, s, d);
                 if let Some(eff) = self.mir.effects.get(&l.effect) {
                     match eff.ops.iter().find(|op| &op.name == op_sym) {
@@ -684,20 +689,16 @@ impl Check<'_> {
                 if !ns.prompts.insert(h.prompt) {
                     self.err("duplicate active prompt");
                 }
-                if let Some(b) = h.fresh {
-                    if ns.binders.insert(b, Kind::Type).is_some() || !ns.skolems.insert(b) {
-                        self.err("duplicate scoped instance binder");
-                    }
-                    if h.label.instance != Instance::Skolem(b) {
-                        self.err("fresh handler label must use its minted instance");
-                    }
-                }
                 self.label(&h.label, &ns);
                 if let Some((l, i)) = h.state {
                     self.expr(i, s, d);
                     self.local(l, &mut ns);
                 }
-                self.expr(h.body, &ns, d);
+                let mut bs = ns.clone();
+                if let Some(key) = h.fresh {
+                    self.local(key, &mut bs);
+                }
+                self.expr(h.body, &bs, d);
                 let mut rs = ns.clone();
                 self.local(h.ret.0, &mut rs);
                 self.expr(h.ret.1, &rs, d);
@@ -918,7 +919,6 @@ fn arg_eq(mir: &Mir, a: &Arg, b: &Arg, depth: usize) -> bool {
 }
 fn label_eq(mir: &Mir, a: &Label, b: &Label, depth: usize) -> bool {
     a.effect == b.effect
-        && a.instance == b.instance
         && a.args.len() == b.args.len()
         && a.args
             .iter()

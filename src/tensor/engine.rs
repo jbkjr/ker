@@ -250,6 +250,29 @@ fn f64_to_f32_round_odd(x: f64) -> f32 {
     f32::from_bits(bits | 1)
 }
 
+/// `i64 -> f64` rounding to odd: exact for `|x| < 2^53`, otherwise keeps the
+/// top 53 bits and sets bit 0 when any shifted-out bit was 1. Followed by RNE
+/// (or another round-to-odd + RNE) to `f32`/`bf16`/`f16`, it yields the
+/// single-rounded IEEE 754 result for all 2^64 `i64` inputs.
+fn i64_to_f64_round_odd(x: i64) -> f64 {
+    let mut u = x.unsigned_abs();
+    if u < (1u64 << 53) {
+        return x as f64;
+    }
+    let mut shift = 0u32;
+    let mut rem = 0u64;
+    while u >= (1u64 << 53) {
+        rem |= u & 1;
+        u >>= 1;
+        shift += 1;
+    }
+    if rem != 0 {
+        u |= 1;
+    }
+    let d = (u as f64) * ((1u64 << shift) as f64);
+    if x < 0 { -d } else { d }
+}
+
 /// Correctly rounded `f64 -> bf16` (no double-rounding error).
 pub fn f64_to_bf16(x: f64) -> u16 {
     f32_to_bf16(f64_to_f32_round_odd(x))
@@ -408,6 +431,17 @@ pub fn broadcast_shapes(a: &[usize], b: &[usize]) -> TResult<Vec<usize>> {
     }
     numel(&out)?;
     Ok(out)
+}
+
+/// The operands of a surface elementwise operation (the operators, `lt`,
+/// `gt`, `select`) have one shape, as their types say. Only an operation
+/// that asks for it stretches a tensor (`BroadcastTo`, `Scale`, `Full`);
+/// the methods of [`TensorVal`] below broadcast, for [`super::DiffGraph`].
+pub fn one_shape(op: &str, shapes: &[&[usize]]) -> TResult<()> {
+    match shapes.windows(2).find(|w| w[0] != w[1]) {
+        None => Ok(()),
+        Some(w) => shape_err(format!("`{}` needs tensors of one shape, got {:?} and {:?}", op, w[0], w[1])),
+    }
 }
 
 /// Whether `from` broadcasts to `to` under NumPy rules.
@@ -1209,7 +1243,11 @@ impl TensorVal {
         let data = match (&self.data, dtype) {
             (Data::B(v), d) if d.is_float() => Data::F(v.iter().map(|&b| b as u8 as f64).collect()),
             (Data::B(v), _) if dtype.is_int() => Data::I(v.iter().map(|&b| b as i64).collect()),
-            (Data::I(v), d) if d.is_float() => Data::F(v.iter().map(|&x| x as f64).collect()),
+            (Data::I(v), d) if d.is_float() => Data::F(
+                v.iter()
+                    .map(|&x| if d == DType::F64 { x as f64 } else { i64_to_f64_round_odd(x) })
+                    .collect(),
+            ),
             (Data::I(v), DType::Bool) => Data::B(v.iter().map(|&x| x != 0).collect()),
             (Data::I(v), _) => {
                 let (lo, hi) = dtype.int_range();

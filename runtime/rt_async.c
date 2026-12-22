@@ -367,6 +367,32 @@ uint32_t kt_xfer_pack(KtCtx *src, KtValue v, KtXfer **out) {
     return 0;
 }
 
+/* Transferability check without copying payload data: walks the same graph
+ * and rejects the same non-Send descriptors and cycles as kt_xfer_pack.
+ * pk (with no KtXfer) keeps its map across the results of one par_map: a
+ * node marked done (0) was checked for an earlier result, which keeps it
+ * alive, so it is not walked again. On an error the caller traps. */
+static uint32_t xfer_check(Packer *pk, KtValue v) {
+    if (v.tag != KT_REF || !is_heap(v.u.p)) return 0;
+    uint32_t err = 0;
+    if ((!pk->map.cap && !map_grow(&pk->map)) || push_child(pk, v.u.p) <= 0) err = KT_ERR_OOM;
+    while (!err && pk->sp) {
+        XStack *top = &pk->stack[pk->sp - 1];
+        const KtHeader *h = top->h;
+        if (!top->expanded) {
+            int found; (void)map_get(&pk->map, h, &found);
+            if (found) { --pk->sp; continue; }
+            top->expanded = 1;
+            if (!map_put(&pk->map, h, IN_PROGRESS)) { err = KT_ERR_OOM; break; }
+            err = pack_children(pk, h);
+            continue;
+        }
+        --pk->sp;
+        if (!map_put(&pk->map, h, 0)) err = KT_ERR_OOM;
+    }
+    return err;
+}
+
 static KtHeader *dec_child(const KtXfer *x, uint64_t w) {
     if (!w) return NULL;
     if (w & 1u) return x->built[w >> 1];
@@ -868,6 +894,7 @@ typedef struct {
     size_t nchunks, csize;
     ParRes *res;
     void *tmp;                      /* collection scratch */
+    Packer check;                   /* sequential runs: Send check of the results */
     _Atomic size_t stop;            /* exclusive upper bound on work still needed */
     uint32_t trap_code, trap_span;  /* trap record protected by pool->mu */
     char trap_msg[160];
@@ -1025,7 +1052,16 @@ static unsigned pool_env_threads(void) {
     return (unsigned)v;
 }
 
-KtPool *kt_pool_new(unsigned n) {
+static size_t align_worker_stack(size_t stack) {
+    if (stack < ((size_t)256 << 10)) stack = (size_t)256 << 10;
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t align = (ps > 0 && (size_t)ps > 65536u) ? (size_t)ps : 65536u;
+    size_t rem = stack % align;
+    if (rem && stack <= SIZE_MAX - (align - rem)) stack += align - rem;
+    return stack;
+}
+
+KtPool *kt_pool_new_stack(unsigned n, size_t stack_bytes) {
     if (!n) {
         n = pool_env_threads();
         if (!n) { long k = sysconf(_SC_NPROCESSORS_ONLN); n = k > 0 ? (unsigned)k : 1u; }
@@ -1041,7 +1077,8 @@ KtPool *kt_pool_new(unsigned n) {
     pthread_cond_init(&p->work_cv, NULL); pthread_cond_init(&p->done_cv, NULL);
     pthread_attr_t at;
     pthread_attr_init(&at);
-    pthread_attr_setstacksize(&at, WORKER_STACK);
+    size_t stack = align_worker_stack(stack_bytes ? stack_bytes : WORKER_STACK);
+    pthread_attr_setstacksize(&at, stack);
     unsigned started = 0;
     for (unsigned i = 0; i < n; i++) {
         KtWorker *w = &p->w[i];
@@ -1061,6 +1098,9 @@ KtPool *kt_pool_new(unsigned n) {
         return NULL;
     }
     return p;
+}
+KtPool *kt_pool_new(unsigned n) {
+    return kt_pool_new_stack(n, WORKER_STACK);
 }
 void kt_pool_free(KtPool *p) {
     if (!p) return;
@@ -1087,6 +1127,7 @@ static void job_release(void *arg) {
     if (!j) return;
     job_unborrow(j); /* a sequential callback may have trapped on borrowed input */
     if (j->res) for (size_t i = 0; i < j->n; i++) kt_xfer_free(j->res[i].x);
+    free(j->check.map.keys); free(j->check.map.vals); free(j->check.stack);
     free(j->res); free(j->tmp); free(j);
 }
 /* Builds the output storage from n owned results in vals (refs are
@@ -1112,7 +1153,7 @@ static void *alloc_tmp(size_t n) {
     if (n > SIZE_MAX / (sizeof(KtValue) + 8)) return NULL;
     return calloc(n ? n : 1, sizeof(KtValue) + 8);
 }
-static KtStorage *par_map_seq(KtCtx *c, KtStorage *input, KtParMapFn fn, KtHeader *env, void *aux, uint16_t out_dtype) {
+static KtStorage *par_map_seq(KtCtx *c, KtStorage *input, KtParMapFn fn, KtHeader *env, void *aux, uint16_t out_dtype, int check_send) {
     size_t n = in_len(input);
     KtResource *res = kt_resource_reserve(c);
     ParJob *j = calloc(1, sizeof *j);
@@ -1120,12 +1161,20 @@ static KtStorage *par_map_seq(KtCtx *c, KtStorage *input, KtParMapFn fn, KtHeade
     if (!j || !j->tmp) { job_release(j); kt_resource_disarm(c, res); kt_trap(c, KT_ERR_OOM, 0, "par_map: scratch allocation"); }
     kt_resource_arm(c, res, job_release, j);
     j->input = input;
+    j->check.src = c;
     if (is_heap(&input->h)) kt_storage_borrow(input);
     KtValue *vals = j->tmp;
     for (size_t i = 0; i < n; i++) {
         KtValue r = fn(c, in_elem(input, i), env, aux);
         if (c->status != K_OK) kt_trap(c, KT_ERR_INVALID, 0, "par_map: body ended with an effect in flight");
         check_result(c, out_dtype, r);
+        if (check_send && r.tag == KT_REF && is_heap(r.u.p)) {
+            uint32_t e = xfer_check(&j->check, r);
+            if (e) {
+                kt_value_drop(c, r);
+                kt_trap(c, e, 0, "par_map: a result cannot cross threads");
+            }
+        }
         vals[i] = r;
     }
     job_unborrow(j);
@@ -1136,16 +1185,18 @@ static KtStorage *par_map_seq(KtCtx *c, KtStorage *input, KtParMapFn fn, KtHeade
 }
 
 KtStorage *kt_par_map(KtCtx *c, KtPool *pool, KtStorage *input, KtParMapFn fn,
-                      KtHeader *env, void *aux, uint16_t out_dtype) {
+                      KtHeader *env, void *aux, uint16_t out_dtype, int check_send) {
     if (!input || !fn || (input->dtype != KT_DTYPE_I64 && input->dtype != KT_DTYPE_F64 && input->dtype != KT_DTYPE_VAL) ||
         (out_dtype != KT_DTYPE_I64 && out_dtype != KT_DTYPE_F64 && out_dtype != KT_DTYPE_VAL) || !storage_ok(input))
         kt_trap(c, KT_ERR_INVALID, 0, "par_map: arguments");
     size_t n = in_len(input);
-    if (!pool || tl_worker || n == 0) return par_map_seq(c, input, fn, env, aux, out_dtype);
+    if (n == 0) return par_map_seq(c, input, fn, env, aux, out_dtype, check_send);
     /* Publish the inputs (and the globals workers borrow) as shared before
-     * any worker can see them. */
+     * any worker can see them, and check Send even on sequential fallbacks
+     * (!pool or nested worker) so the result never depends on the schedule. */
     if (!kt_header_mark_shared(c, &input->h) || (env && !kt_header_mark_shared(c, env)))
-        kt_trap(c, KT_ERR_THREAD, 0, "par_map: a continuation cannot cross threads");
+        kt_trap(c, KT_ERR_THREAD, 0, "par_map: a continuation cannot cross threads (nor can a device tensor or foreign handle)");
+    if (!pool || tl_worker) return par_map_seq(c, input, fn, env, aux, out_dtype, check_send);
     int lend = globals_publish(c);
     /* One job at a time per pool. When the pool is busy, this map runs
      * sequentially on c (Fable H1): it may be an isolate that a worker of
@@ -1154,7 +1205,7 @@ KtStorage *kt_par_map(KtCtx *c, KtPool *pool, KtStorage *input, KtParMapFn fn,
     KtResource *res = kt_resource_reserve(c); /* may trap: before taking the lock */
     if (pthread_mutex_trylock(&pool->submit) != 0) {
         kt_resource_disarm(c, res);
-        return par_map_seq(c, input, fn, env, aux, out_dtype);
+        return par_map_seq(c, input, fn, env, aux, out_dtype, check_send);
     }
     ParJob *j = calloc(1, sizeof *j);
     if (j) j->res = calloc(n, sizeof *j->res);
@@ -1277,8 +1328,17 @@ int32_t kt_isolate_run(KtCtx *parent, KtIsolateFn fn, KtValue input, void *aux,
     j.lend = globals_publish(parent); /* before the thread exists */
     uint32_t e = kt_xfer_pack(parent, input, &j.in);
     if (e) { kt_resource_disarm(parent, res); return iso_fail(out, e, "isolate: the input cannot cross the isolate boundary"); }
-    size_t stack = opts && opts->stack_bytes ? opts->stack_bytes : WORKER_STACK;
-    if (stack < ((size_t)256 << 10)) stack = (size_t)256 << 10;
+    size_t stack;
+    if (opts && opts->stack_bytes) {
+        stack = align_worker_stack(opts->stack_bytes);
+    } else {
+        size_t need = parent->stack_want_margin > parent->stack_min_margin
+            ? parent->stack_want_margin : parent->stack_min_margin;
+        size_t extra = need <= SIZE_MAX / 2u ? need * 2u : SIZE_MAX;
+        stack = WORKER_STACK;
+        if (extra > 0 && stack <= SIZE_MAX - extra) stack += extra;
+        stack = align_worker_stack(stack);
+    }
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setstacksize(&at, stack);

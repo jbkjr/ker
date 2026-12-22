@@ -32,7 +32,7 @@
 //!
 //! Builtins follow DESIGN.md §6.3 exactly (`Show` is Rust's `{:?}` for
 //! `Float`; `Compare` is structural with IEEE NaN at the leaves; `Dict` and
-//! `SortedDict` keys use the NumPy total order (`key_cmp`); checked `Int` arithmetic). Runtime errors carry
+//! `SortedDict` keys use the NumPy total order (`key_cmp_checked`); checked `Int` arithmetic). Runtime errors carry
 //! a [`TrapCategory`] (§6.4) shared with the native back end:
 //!
 //! | category | codes |
@@ -45,8 +45,8 @@
 //! | `unhandled-effect` | `E_UNHANDLED_EFFECT` |
 //! | `io` | `E_IO` (a failed `Stdin` read; file-system failures are `Err(IoError)` values, never traps) |
 //! | `key` | `E_KEY_NOT_FOUND` (`d[k]` of a missing `Dict`/`SortedDict` key) |
-//! | `continuation` | `E_ONESHOT_VIOLATED`, `E_PROMPT_EXITED`, `E_CONT_THREAD` (a continuation reaching `par_map`'s pool threads) |
-//! | `internal` | `E_TRAP` (IR `Trap`), `E_TRAP_INTERNAL`, `E_NO_MAIN`, `E_PROP_GEN` |
+//! | `continuation` | `E_ONESHOT_VIOLATED`, `E_PROMPT_EXITED`, `E_CONT_THREAD` (a continuation or device tensor reaching `par_map`'s pool threads) |
+//! | `internal` | `E_TRAP` (IR `Trap`), `E_TRAP_INTERNAL`, `E_NO_MAIN`, `E_PROP_GEN`, `E_PROP_REJECTED` (a law's discarded sample; never a failure) |
 //!
 //! Builtin traps carry the source and span of the enclosing IR function (the
 //! IR records no finer location for primitives); contract traps carry the
@@ -134,6 +134,24 @@ pub fn init_globals_only(program: &Program) -> Result<(), EvalError> {
         let mut host = CaptureHost::new();
         let mut m = Machine::new(program, &moves, &mut host);
         m.init_globals()
+    })
+}
+
+/// Run a documentation example on a capture host, with its globals
+/// initialized as `ker test` initializes them
+/// ([`Machine::init_globals_for_tests`]): its `main` if it has one, else
+/// the top-level constants it declares itself (those lowered from
+/// `opts.source_prefixes`), each of which it reads.
+pub fn run_doc_example(program: &Program, opts: &TestOptions) -> Result<(), EvalError> {
+    on_big_stack(move || {
+        let moves = Moves::build(program);
+        let mut host = CaptureHost::new();
+        let mut m = Machine::new(program, &moves, &mut host);
+        m.init_globals_for_tests()?;
+        match program.entry {
+            Some(entry) => m.call(entry, Vec::new()).map(drop),
+            None => program.globals.iter().filter(|g| program.functions.get(g.init.index()).is_some_and(|f| opts.covers_source(program, f.source))).try_for_each(|g| m.read_global(g.id)),
+        }
     })
 }
 

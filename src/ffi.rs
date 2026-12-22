@@ -13,8 +13,8 @@
 //! cross, how each is passed), the per-check [`ForeignPolicy`] (which
 //! packages may declare externs, their native digests and the `trust.ker`
 //! records), the binding of `trusted pure` records to wrappers before type
-//! checking ([`prepare`]), the checks that need inferred types
-//! ([`check_program`]: `@exact`, thread safety, `ffi::close`), and the C
+//! checking ([`prepare`]), the check that needs inferred types
+//! ([`check_program`]: `@exact`), and the C
 //! text the native back end emits: one `static` thunk per extern
 //! ([`thunk_c`]) and the header prototype check unit ([`header_check_unit`]).
 //!
@@ -38,11 +38,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::ast::{AttrKind, Expr, ExprKind, ItemKind};
+use crate::ast::ItemKind;
+use crate::core_ir::{BuiltinOp, Program, Runs};
 use crate::diag::Diagnostic;
 use crate::ids::*;
 use crate::pkg::caps::TrustRecord;
-use crate::resolve::{DefKind, Res, Resolved, ValueRef};
+use crate::resolve::{DefKind, Resolved};
 use crate::span::SourceMap;
 
 /// A scalar that crosses the C ABI by value.
@@ -284,7 +285,9 @@ pub fn is_extern(r: &Resolved, d: DefId) -> bool {
     r.def(d).kind == DefKind::Fn && r.fn_decl(d).is_some_and(|f| f.ext.is_some())
 }
 
-/// Every extern `roots` reach (through calls and trait dispatch).
+/// Every extern `roots` answer for: what they reach through calls and
+/// trait dispatch, every parameter default of a function reached included.
+/// What a run executes is [`runs_extern`]'s.
 pub fn reachable_externs(r: &Resolved, roots: &[DefId]) -> BTreeSet<DefId> {
     let g = r.graph_with_dispatch();
     let mut seen: BTreeSet<DefId> = BTreeSet::new();
@@ -302,52 +305,73 @@ pub fn reachable_externs(r: &Resolved, roots: &[DefId]) -> BTreeSet<DefId> {
     out
 }
 
-/// `main` (or, with no `main`, nothing) reaches an extern: such a program
-/// runs only natively (`E_EVAL_FOREIGN` on the evaluator).
-pub fn main_reaches_extern(r: &Resolved) -> Option<DefId> {
-    let m = r.entry_module();
-    let main = r.defs.iter().find(|d| d.kind == DefKind::Fn && d.module == m && d.name == "main")?;
-    reachable_externs(r, &[main.id]).into_iter().next()
+/// The extern that code running `runs` calls first, if any: such code runs
+/// only natively (the evaluator traps on [`BuiltinOp::FfiCall`]).
+pub fn runs_extern<'p>(p: &'p Program, runs: &Runs<'_>) -> Option<&'p ExternSig> {
+    if p.ffi.externs.is_empty() {
+        return None;
+    }
+    let (_, _, i) = runs.find_builtin(|op, _| match op {
+        BuiltinOp::FfiCall(i) => Some(i),
+        _ => None,
+    })?;
+    p.ffi.externs.get(i as usize)
 }
 
 /// The `E_EVAL_FOREIGN` message for a program whose `main` reaches `ext`.
-pub fn eval_foreign_message(r: &Resolved, ext: DefId) -> String {
-    let sym = r.fn_decl(ext).and_then(|f| f.c_symbol()).unwrap_or("?").to_string();
+pub fn eval_foreign_message(ext: &ExternSig) -> String {
     format!(
         "E_EVAL_FOREIGN: `main` reaches the foreign function `{}` (C symbol `{}`), which the reference evaluator cannot call; run it natively (`ker run` without --eval, --record or --replay)",
-        r.def(ext).qualified,
-        sym
+        ext.name, ext.c_symbol
     )
 }
 
 // ---------------------------------------------------------------------------
 // Before type checking
 
-/// Placement and symbol rules, and `trust.ker` binding (stores the result in
-/// `r.foreign`). Returns the diagnostics.
+/// Placement and C symbol spelling rules, and `trust.ker` binding (stores the
+/// result in `r.foreign`). Returns the diagnostics. How the packages of a
+/// program share C symbols is [`check_symbols`], over the whole graph.
 pub fn prepare(r: &mut Resolved, policy: &ForeignPolicy, sources: &SourceMap) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
-    // (package, C symbol) → first declaring def
-    let mut symbols: BTreeMap<(String, String), DefId> = BTreeMap::new();
+    // The first declaration of each C symbol in each package: its item and
+    // whether it is a drop function.
+    let mut declared: std::collections::BTreeMap<(Option<String>, String), (String, bool)> = std::collections::BTreeMap::new();
     let defs: Vec<DefId> = r.defs.iter().map(|d| d.id).collect();
     for d in defs {
         let di = r.def(d).clone();
-        let (block, sym, sym_span, what) = match (&di.kind, &r.item(d).kind) {
+        let (block, sym, sym_span, what, item) = match (&di.kind, &r.item(d).kind) {
             (DefKind::Fn, ItemKind::Fn(f)) if f.ext.is_some() => {
                 let x = f.ext.as_ref().unwrap();
                 let span = x.alias.as_ref().map(|(_, s)| *s).unwrap_or(f.name_span);
-                (x.block.clone(), f.c_symbol().unwrap_or("").to_string(), span, "extern function")
+                (x.block.clone(), f.c_symbol().unwrap_or("").to_string(), span, "extern function", f.name.clone())
             }
             (DefKind::Type, ItemKind::Type(t)) if t.ext.is_some() => {
                 let x = t.ext.as_ref().unwrap();
                 if !t.params.is_empty() {
                     diags.push(Diagnostic::error("E_EXTERN_TYPE", di.source, t.name_span, format!("The foreign type `{}` cannot take type parameters: a C handle has one representation.", t.name)));
                 }
-                (x.block.clone(), x.drop.clone(), x.drop_span, "drop function")
+                (x.block.clone(), x.drop.clone(), x.drop_span, "drop function", t.name.clone())
             }
             _ => continue,
         };
         let pkg = module_package(r, policy, di.module);
+        let is_drop = what == "drop function";
+        match declared.get(&(pkg.clone(), sym.clone())) {
+            None => {
+                declared.insert((pkg.clone(), sym.clone()), (item, is_drop));
+            }
+            Some((_, true)) if is_drop => {}
+            Some((first, first_drop)) => {
+                let msg = match (first_drop, is_drop) {
+                    (false, false) => format!("The C symbol `{}` is already declared by `{}` in this package; declare each C function once.", sym, first),
+                    (true, _) => format!("The C symbol `{}` is the drop function of foreign type `{}`, so `{}` cannot also declare it as a callable `extern \"C\" fn`.", sym, first, item),
+                    (false, true) => format!("The C symbol `{}` is declared as the callable `extern \"C\" fn` `{}`, so it cannot also be the drop function of foreign type `{}`.", sym, first, item),
+                };
+                let d = Diagnostic::error("E_EXTERN_DUPLICATE", di.source, sym_span, msg);
+                diags.push(if *first_drop || is_drop { d.with_hint("Use `ffi::close(h)` to close a handle early.") } else { d });
+            }
+        }
         if block.abi != "C" {
             diags.push(Diagnostic::error("E_EXTERN_ABI", di.source, block.abi_span, format!("Only `extern \"C\"` is supported, not `extern \"{}\"`.", block.abi)));
         }
@@ -369,29 +393,84 @@ pub fn prepare(r: &mut Resolved, policy: &ForeignPolicy, sources: &SourceMap) ->
         if let Err(e) = crate::c_emit_v2::validate_c_symbol(what, &sym) {
             diags.push(Diagnostic::error("E_EXTERN_SYMBOL", di.source, sym_span, format!("`{}` cannot be a C symbol: {}.", sym, e)).with_hint("Wrap the C function in a package shim with its own prefix (e.g. `mylib_sqrt`) and declare that."));
         }
-        if di.kind == DefKind::Fn {
-            if let Some(p) = &pkg {
-                if let Some(prev) = symbols.get(&(p.clone(), sym.clone())) {
-                    let prev_name = r.def(*prev).qualified.clone();
-                    diags.push(Diagnostic::error("E_EXTERN_DUPLICATE", di.source, sym_span, format!("The C symbol `{}` is already declared by `{}` in package `{}`; declare each C function once.", sym, prev_name, p)));
-                } else {
-                    symbols.insert((p.clone(), sym.clone()), d);
-                }
-            }
-        }
     }
     let mut fr = ForeignResolved { policy: policy.clone(), ..Default::default() };
+    let mut seen_wrappers: std::collections::BTreeMap<DefId, usize> = std::collections::BTreeMap::new();
     for (pkg, rec) in &policy.trust {
+        if let Some(w) = wrapper_def(r, policy, pkg, &rec.wrapper) {
+            *seen_wrappers.entry(w).or_insert(0) += 1;
+        }
+    }
+    for (pkg, rec) in &policy.trust {
+        let Some(w) = wrapper_def(r, policy, pkg, &rec.wrapper) else { continue };
+        if seen_wrappers.get(&w).copied().unwrap_or(0) > 1 {
+            continue;
+        }
         if let Some(cert) = bind_record(r, policy, sources, pkg, rec) {
             fr.certified.entry(cert.extern_def).and_modify(|t| *t &= cert.thread_safe).or_insert(cert.thread_safe);
-            let w = wrapper_def(r, policy, pkg, &rec.wrapper);
-            if let Some(w) = w {
-                fr.trusted.insert(w, cert);
-            }
+            fr.trusted.insert(w, cert);
         }
     }
     r.foreign = fr;
     diags
+}
+
+/// What a C symbol is to Ker: callable, with its C prototype, or the drop
+/// function of foreign handle types.
+pub enum SymbolRole<'a> {
+    Fn(&'a str),
+    Drop,
+}
+
+/// One declaration of a C symbol: by `item` (an extern or a handle type) of
+/// `package`.
+pub struct SymbolDecl<'a> {
+    pub package: &'a str,
+    pub item: &'a str,
+    pub symbol: &'a str,
+    pub role: SymbolRole<'a>,
+}
+
+/// The packages of a program share one C symbol namespace. A symbol is
+/// callable or a drop function, never both (`E_EXTERN_DUPLICATE`); packages
+/// that each declare it agree on its prototype (`E_EXTERN_SIG_MISMATCH`).
+/// Any number of handle types, in any packages, may share one drop
+/// function. Conflicts within one package are [`prepare`]'s, which reports
+/// them at their source. Returns the first conflict between packages, as an
+/// error code and message.
+pub fn check_symbols(decls: &[SymbolDecl]) -> Result<(), (&'static str, String)> {
+    let mut by_symbol: BTreeMap<&str, Vec<&SymbolDecl>> = BTreeMap::new();
+    for x in decls {
+        let prior = by_symbol.entry(x.symbol).or_default();
+        for p in prior.iter().filter(|p| p.package != x.package) {
+            let (fp, f, dp, d) = match (&p.role, &x.role) {
+                (SymbolRole::Drop, SymbolRole::Drop) => continue,
+                (SymbolRole::Fn(a), SymbolRole::Fn(b)) => {
+                    if a != b {
+                        return Err((
+                            "E_EXTERN_SIG_MISMATCH",
+                            format!(
+                                "The C symbol `{}` is declared with incompatible prototypes across packages: `{}` in package `{}` declares `{}`, while `{}` in package `{}` declares `{}`.",
+                                x.symbol, p.item, p.package, a, x.item, x.package, b
+                            ),
+                        ));
+                    }
+                    continue;
+                }
+                (SymbolRole::Fn(_), SymbolRole::Drop) => (p.package, p.item, x.package, x.item),
+                (SymbolRole::Drop, SymbolRole::Fn(_)) => (x.package, x.item, p.package, p.item),
+            };
+            return Err((
+                "E_EXTERN_DUPLICATE",
+                format!(
+                    "The C symbol `{}` is the drop function of foreign type `{}` in package `{}` and cannot also be declared as a callable `extern \"C\" fn` (`{}` in package `{}`); use `ffi::close(h)` to close a handle early.",
+                    x.symbol, d, dp, f, fp
+                ),
+            ));
+        }
+        prior.push(x);
+    }
+    Ok(())
 }
 
 /// The wrapper a record names: `pkg::path::name` exactly, or a bare name
@@ -477,22 +556,12 @@ pub fn wrapper_helpers(r: &Resolved, policy: &ForeignPolicy, d: DefId) -> Vec<(S
     out.into_iter().collect()
 }
 
-/// Wave 6A (F3): whether a wrapper's declared parameters or result can
-/// carry a function: a callback whose effects the certificate must never
-/// absorb, or the certified extern handed out as a value (escaping the one
-/// reviewed call).
-pub fn wrapper_takes_function(r: &Resolved, d: DefId) -> bool {
-    fn has_fn(t: &crate::ast::TypeExpr) -> bool {
-        use crate::ast::TypeExpr as T;
-        match t {
-            T::Fn { .. } => true,
-            T::Named { args, .. } => args.iter().any(has_fn),
-            T::Tuple(xs, _) => xs.iter().any(has_fn),
-            T::Record { fields, .. } => fields.iter().any(|(_, t)| has_fn(t)),
-            _ => false,
-        }
-    }
-    r.fn_decl(d).is_some_and(|f| f.params.iter().any(|p| p.ty.as_ref().is_none_or(has_fn)) || f.ret.as_ref().is_some_and(has_fn))
+/// Whether a certified wrapper's checked scheme quantifies over any value or
+/// record-row type parameter, or carries trait or associated-type constraints.
+pub fn wrapper_scheme_is_generic(sc: &crate::types::Scheme) -> bool {
+    !sc.bounds.is_empty()
+        || !sc.preds.is_empty()
+        || sc.kinds.iter().any(|k| *k != crate::types::Kind::EffectRow)
 }
 
 /// The externs a wrapper calls directly, and every extern it reaches.
@@ -502,13 +571,14 @@ pub fn wrapper_externs(r: &Resolved, d: DefId) -> (BTreeSet<DefId>, BTreeSet<Def
     (direct, all)
 }
 
+/// Bind a `trust.ker` record to its wrapper before type checking. The
+/// certificate is provisional: [`crate::pkg::kiface::verify_trust`], which
+/// every package check runs, refuses a wrapper whose checked type is generic,
+/// carries a function or a foreign handle, or performs a `ctl` or `multi`
+/// effect, and the package then fails to check.
 fn bind_record(r: &Resolved, policy: &ForeignPolicy, sources: &SourceMap, pkg: &str, rec: &TrustRecord) -> Option<TrustCert> {
     let w = wrapper_def(r, policy, pkg, &rec.wrapper)?;
     if wrapper_source_digest(r, policy, sources, w) != rec.source_digest {
-        return None;
-    }
-    // Wave 6A (F3): a callback parameter is never certified.
-    if wrapper_takes_function(r, w) {
         return None;
     }
     let (direct, all) = wrapper_externs(r, w);
@@ -521,6 +591,9 @@ fn bind_record(r: &Resolved, policy: &ForeignPolicy, sources: &SourceMap, pkg: &
         return None;
     }
     let ext_pkg = module_package(r, policy, r.def(ext).module)?;
+    if ext_pkg != pkg {
+        return None;
+    }
     if policy.native.get(&ext_pkg) != Some(&rec.foreign_lib_digest) {
         return None;
     }
@@ -535,163 +608,130 @@ fn bind_record(r: &Resolved, policy: &ForeignPolicy, sources: &SourceMap, pkg: &
 // ---------------------------------------------------------------------------
 // After type checking
 
-/// Whether `t` (zonked) mentions a foreign type.
-pub fn mentions_foreign(r: &Resolved, t: &crate::types::Ty) -> bool {
-    let mut found = false;
-    t.walk(&mut |x| {
-        if let crate::types::Ty::Con(crate::types::TyCon::Adt(id), _) = x {
-            found |= r.ty(*id).foreign.is_some();
-        }
-    });
-    found
-}
+/// Walk every type reachable from a certified wrapper's signature (`params`,
+/// `ret`, effect-row label type arguments, every effect's op parameter/return
+/// types, and all ADT/struct constructor fields with cycle guards).
+fn walk_wrapper_sig_types(
+    r: &Resolved,
+    typed: &crate::infer::Typed,
+    sig: &crate::types::Ty,
+    pred: &dyn Fn(&crate::types::Ty) -> bool,
+) -> bool {
+    use std::collections::HashSet;
+    use crate::types::{Ty, TyCon};
 
-/// `@exact` and thread-safety rules, and `ffi::close` on handles only.
-pub fn check_program(r: &Resolved, typed: &crate::infer::Typed) -> Vec<Diagnostic> {
-    let mut diags = Vec::new();
-    let any_extern = r.defs.iter().any(|d| is_extern(r, d.id));
-    let uses_close = r.builtins.iter().any(|b| b.module == Some("ffi") && b.name == "close") && r.res.values().any(|v| matches!(v, Res::Value(ValueRef::Builtin(b)) if r.builtins[b.index()].module == Some("ffi")));
-    if !any_extern && !uses_close {
-        return diags;
-    }
-    for di in &r.defs {
-        if di.is_std || di.kind != DefKind::Fn {
-            continue;
-        }
-        let Some(f) = r.fn_decl(di.id) else { continue };
-        if f.ext.is_some() {
-            continue;
-        }
-        if any_extern {
-            if let Some(a) = f.attrs.iter().find(|a| a.kind == AttrKind::Exact) {
-                if let Some(x) = reachable_externs(r, &[di.id]).into_iter().next() {
-                    diags.push(Diagnostic::error(
-                        "E_EXACT_FOREIGN",
-                        di.source,
-                        a.span,
-                        format!("`@exact` code cannot call foreign code, but `{}` reaches the extern `{}`: its results are not bit-reproducible by construction, even when trust.ker certifies it as pure.", di.name, r.def(x).qualified),
-                    ));
-                }
-            }
-        }
-        // Calls of par_map / isolate::run / task::spawn whose function
-        // argument reaches an extern that is not certified `thread_safe`,
-        // and `ffi::close` of something that is not a handle.
-        let mut calls: Vec<(crate::span::Span, Expr)> = Vec::new();
-        let mut closes: Vec<Expr> = Vec::new();
-        crate::pkg::kiface::visit_item_exprs(&r.item(di.id).kind, &mut |e| {
-            if let ExprKind::Call(callee, args) = &e.kind {
-                match callee_name(r, callee).as_deref() {
-                    Some("par_map" | "isolate::run" | "task::spawn" | "task::spawn_finally") if any_extern => {
-                        for a in args {
-                            calls.push((e.span, a.clone()));
-                        }
-                    }
-                    Some("ffi::close") => closes.extend(args.first().cloned()),
-                    _ => {}
-                }
-            }
-        });
-        for (span, arg) in calls {
-            let mut roots = Vec::new();
-            let mut opaque = false;
-            visit_expr(&arg, &mut |x| {
-                if let ExprKind::Var(_) = &x.kind {
-                    match r.res.get(&x.id) {
-                        Some(Res::Value(ValueRef::Def(d))) => roots.push(*d),
-                        // A local that cannot hold a function (a lambda's
-                        // `Int` parameter, say) calls nothing.
-                        Some(Res::Local(_)) => {
-                            if !typed.expr_types.get(&x.id).is_some_and(|t| first_order(&typed.subst.zonk(t))) {
-                                opaque = true;
+    let mut work: Vec<Ty> = Vec::new();
+    let mut seen_adts: HashSet<TypeId> = HashSet::new();
+    let mut seen_effs: HashSet<EffectId> = HashSet::new();
+
+    let push_row = |row: &Ty, seen_effs: &mut HashSet<EffectId>, work: &mut Vec<Ty>| {
+        let (labels, _) = typed.subst.zonk(row).row_parts();
+        for (label, args) in labels {
+            work.extend(args.iter().cloned());
+            let base = label.split('@').next().unwrap_or(&label);
+            for eff in &r.effects {
+                if eff.label == base && seen_effs.insert(eff.id) {
+                    for op_id in &eff.ops {
+                        if let Some(osc) = typed.op_schemes.get(op_id.index()) {
+                            let oty = if !args.is_empty() && args.len() == osc.kinds.len() {
+                                osc.ty.instantiate(&args)
+                            } else {
+                                osc.ty.clone()
+                            };
+                            if let Ty::Fn(ops_ps, ops_ret, ops_row) = typed.subst.zonk(&oty) {
+                                work.extend(ops_ps);
+                                work.push(*ops_ret);
+                                work.push(*ops_row);
                             }
                         }
-                        _ => {}
                     }
                 }
-            });
-            // A closure held in a local: whatever the enclosing function reaches.
-            if opaque {
-                roots.push(di.id);
-            }
-            if let Some(x) = reachable_externs(r, &roots).into_iter().find(|x| r.foreign.certified.get(x).copied() != Some(true)) {
-                diags.push(Diagnostic::error(
-                    "E_FOREIGN_NOT_THREAD_SAFE",
-                    di.source,
-                    span,
-                    format!("This runs a function on another thread, but it reaches the extern `{}`, which trust.ker does not certify `thread_safe = true` (pure is not thread-safe).", r.def(x).qualified),
-                ));
             }
         }
-        for a in closes {
-            if let Some(t) = typed.expr_types.get(&a.id) {
-                let z = typed.subst.zonk(t);
-                let ok = matches!(&z, crate::types::Ty::Con(crate::types::TyCon::Adt(id), _) if r.ty(*id).foreign.is_some()) || matches!(z, crate::types::Ty::Error);
-                if !ok {
-                    diags.push(Diagnostic::error("E_EXTERN_TYPE", di.source, a.span, "`ffi::close` takes a foreign handle (a `type T drop f` declared in `extern \"C\"`).".to_string()));
+    };
+
+    match typed.subst.zonk(sig) {
+        Ty::Fn(ps, ret, row) => {
+            work.extend(ps);
+            work.push(*ret);
+            push_row(&row, &mut seen_effs, &mut work);
+        }
+        other => work.push(other),
+    }
+
+    while let Some(raw) = work.pop() {
+        let t = typed.subst.zonk(&raw);
+        if pred(&t) {
+            return true;
+        }
+        match t {
+            Ty::Fn(ps, ret, row) => {
+                work.extend(ps);
+                work.push(*ret);
+                push_row(&row, &mut seen_effs, &mut work);
+            }
+            Ty::Con(TyCon::Adt(tid), args) => {
+                work.extend(args.iter().cloned());
+                if seen_adts.insert(tid) {
+                    for cid in &r.ty(tid).ctors {
+                        if let Some(csc) = typed.ctor_schemes.get(cid.index()) {
+                            let cty = if !args.is_empty() && args.len() == csc.kinds.len() {
+                                csc.ty.instantiate(&args)
+                            } else {
+                                csc.ty.clone()
+                            };
+                            if let Ty::Fn(fields, _, _) = typed.subst.zonk(&cty) {
+                                work.extend(fields);
+                            }
+                        }
+                    }
                 }
             }
-        }
-    }
-    diags
-}
-
-/// Whether a value of type `t` cannot hold a function: scalars, text,
-/// bytes, and arrays and tuples of those. Anything else (functions, ADTs,
-/// records, type variables) may carry a closure.
-fn first_order(t: &crate::types::Ty) -> bool {
-    use crate::types::{Ty, TyCon as C};
-    match t {
-        Ty::Con(C::Int | C::Float | C::I8 | C::I16 | C::I32 | C::F32 | C::U8 | C::U16 | C::U32 | C::U64 | C::Char | C::Bytes | C::Never | C::Bool | C::String | C::Unit, _) => true,
-        Ty::Con(C::Array, args) => args.iter().all(first_order),
-        Ty::Tuple(xs) => xs.iter().all(first_order),
-        // Already reported.
-        Ty::Error => true,
-        _ => false,
-    }
-}
-
-fn callee_name(r: &Resolved, callee: &Expr) -> Option<String> {
-    match r.res.get(&callee.id)? {
-        Res::Value(ValueRef::Def(d)) => {
-            let di = r.def(*d);
-            if di.is_std {
-                Some(di.name.clone())
-            } else {
-                None
+            Ty::Con(_, args) | Ty::Tuple(args) => work.extend(args),
+            Ty::Record(row) => {
+                let (fields, _) = row.row_parts();
+                for (_, fts) in fields {
+                    work.extend(fts);
+                }
             }
+            Ty::RowExt(..) => push_row(&t, &mut seen_effs, &mut work),
+            _ => {}
         }
-        Res::Value(ValueRef::Builtin(b)) => {
-            let bi = &r.builtins[b.index()];
-            Some(match bi.module {
-                Some(m) => format!("{}::{}", m, bi.name),
-                None => bi.name.to_string(),
-            })
-        }
-        _ => None,
     }
+    false
 }
 
-fn visit_expr(e: &Expr, g: &mut dyn FnMut(&Expr)) {
-    let f = crate::ast::FnDecl {
-        vis: crate::ast::Visibility::Private,
-        attrs: vec![],
-        is_total: false,
-        total_kw: None,
-        expr_body: true,
-        id: e.id,
-        name: String::new(),
-        name_span: e.span,
-        params: vec![],
-        ret: None,
-        row: None,
-        bounds: vec![],
-        contracts: vec![],
-        body: crate::ast::Block { stmts: vec![], tail: Some(Box::new(e.clone())), span: e.span },
-        span: e.span,
-        ext: None,
-    };
-    crate::pkg::kiface::visit_item_exprs(&ItemKind::Fn(f), g);
+/// Whether any type reachable from a certified wrapper's checked scheme (its
+/// signature and its associated-type predicates) satisfies `pred`.
+fn wrapper_scheme_any(r: &Resolved, typed: &crate::infer::Typed, sc: &crate::types::Scheme, pred: impl Fn(&crate::types::Ty) -> bool) -> bool {
+    walk_wrapper_sig_types(r, typed, &sc.ty, &pred)
+        || sc.preds.iter().any(|p| match p {
+            crate::types::Pred::AssocEq(_, subj, _, rhs) => walk_wrapper_sig_types(r, typed, subj, &pred) || walk_wrapper_sig_types(r, typed, rhs, &pred),
+            _ => false,
+        })
+}
+
+/// Whether a certified wrapper's checked scheme can carry a function: a
+/// callback whose effects the certificate must never absorb, or the extern
+/// handed out as a value.
+pub fn wrapper_scheme_has_function(r: &Resolved, typed: &crate::infer::Typed, sc: &crate::types::Scheme) -> bool {
+    wrapper_scheme_any(r, typed, sc, |t| matches!(t, crate::types::Ty::Fn(..)))
+}
+
+/// Whether a certified wrapper's checked scheme mentions a foreign handle type.
+pub fn wrapper_scheme_mentions_foreign(r: &Resolved, typed: &crate::infer::Typed, sc: &crate::types::Scheme) -> bool {
+    wrapper_scheme_any(r, typed, sc, |t| matches!(t, crate::types::Ty::Con(crate::types::TyCon::Adt(id), _) if r.ty(*id).foreign.is_some()))
+}
+
+/// Whether a certified wrapper's checked scheme effect row contains an effect
+/// with a `ctl` or `multi` operation.
+pub fn wrapper_scheme_has_ctl_effect(r: &Resolved, typed: &crate::infer::Typed, sc: &crate::types::Scheme) -> bool {
+    let crate::types::Ty::Fn(_, _, row) = typed.subst.zonk(&sc.ty) else { return false };
+    row.row_parts().0.iter().any(|(l, _)| {
+        r.effect_of_label(l).is_some_and(|eid| {
+            r.effect(eid).ops.iter().any(|oid| matches!(r.op(*oid).kind, crate::ast::OpMod::Ctl | crate::ast::OpMod::Multi))
+        })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -707,11 +747,21 @@ pub fn header_check_unit(headers: &[String], externs: &[(String, String)]) -> St
         s.push_str(&format!("#include \"{}\"\n", h.replace('\\', "\\\\").replace('"', "\\\"")));
     }
     s.push('\n');
+    // Ker calls the linker symbol itself, so check that and not a macro of the
+    // same name (`#define old_api new_api`).
+    for (sym, _) in externs {
+        s.push_str(&format!("#undef {sym}\n"));
+    }
     for (i, (sym, _)) in externs.iter().enumerate() {
         s.push_str(&format!("extern char kt_hdrchk_declared_{}[sizeof(&{}) > 0 ? 1 : -1];\n", i, sym));
     }
     for (_, proto) in externs {
         s.push_str(&format!("extern {};\n", proto));
+    }
+    // Emit one pointer reference per declared symbol so the C compiler's
+    // assembly reveals any `__asm__` linker-name redirection in the headers.
+    for (i, (sym, _)) in externs.iter().enumerate() {
+        s.push_str(&format!("void (* const kt_hdrchk_ref_{i})(void) = (void (*)(void))&{sym};\n"));
     }
     s
 }

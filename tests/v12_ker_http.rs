@@ -598,7 +598,7 @@ fn hermetic_ker_http_unit_tests_fmt_and_check() {
     ker(Path::new(REPO_ROOT), &["fmt", "--check", src_dir.to_str().unwrap()]).ok();
     ker(Path::new(REPO_ROOT), &["check", "--target-dir", target_s, pkg.to_str().unwrap()]).ok();
     let r = ker(Path::new(REPO_ROOT), &["test", "--contracts=verify-proved", "--target-dir", target_s, pkg.to_str().unwrap()]);
-    r.ok().mentions("0 failed").mentions("0 itest").mentions("14 passed");
+    r.ok().mentions("0 failed").mentions("0 itest").mentions("17 passed");
     assert!(!r.all().contains("E_PROVER_SOUNDNESS_BUG"), "{}", r.dump());
 }
 

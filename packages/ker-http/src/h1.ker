@@ -10,6 +10,8 @@
 ///   before `:`.
 /// - Enforces hard limits before allocation: 64 KiB header block, 100 header
 ///   fields, and configurable `max_body` (default 16 MiB).
+use ker_http::url::{is_valid_host_header}
+
 pub struct Header { name: String, value: String }
 
 pub struct Request {
@@ -535,10 +537,40 @@ total fn parse_header_lines(
   }
 }
 
+total fn validate_request_host(
+  headers: Array[Header],
+  is_http10: Bool,
+) -> Result[Unit, HttpError] {
+  var host_count = 0
+  var err: Option[HttpError] = None
+  for h in headers {
+    if ascii_lower(h.name) == "host" {
+      host_count += 1
+      if host_count > 1 {
+        err = Some(SmugglingError("duplicate Host header"))
+        break
+      }
+      if not is_valid_host_header(h.value) {
+        err = Some(ProtocolError("invalid Host header `{h.value}`"))
+        break
+      }
+    }
+  }
+  match err {
+    Some(e) => Err(e),
+    None => if not is_http10 and host_count == 0 {
+      Err(ProtocolError("HTTP/1.1 request missing Host header"))
+    } else {
+      Ok(())
+    },
+  }
+}
+
 total fn analyze_framing(
   headers: Array[Header],
   max_body: Int,
   is_response: Bool,
+  is_http10: Bool,
   status: Int,
   req_method: String,
 ) -> Result[BodyFraming, HttpError] {
@@ -550,6 +582,10 @@ total fn analyze_framing(
   for h in headers {
     let low = ascii_lower(h.name)
     if low == "transfer-encoding" {
+      if is_http10 {
+        err = Some(SmugglingError("Transfer-Encoding is forbidden in HTTP/1.0"))
+        break
+      }
       if has_te {
         err = Some(SmugglingError("duplicate Transfer-Encoding header"))
         break
@@ -648,11 +684,12 @@ pub total fn parse_response_head(
             Some(r) => r,
             None => "",
           }
+          let is_http10 = byte_at(raw, 7) == 48
           let hdr_start = first_crlf + 2
           let hdr_body_end = hdr_end - 2
           match parse_header_lines(raw, hdr_start, hdr_body_end) {
             Err(e) => Err(e),
-            Ok(headers) => match analyze_framing(headers, max_body, true, status, req_method) {
+            Ok(headers) => match analyze_framing(headers, max_body, true, is_http10, status, req_method) {
               Err(e) => Err(e),
               Ok(framing) => Ok(ResponseHead { status, reason, headers, framing }),
             },
@@ -715,13 +752,17 @@ pub total fn parse_request_head(
             Some(s) => s,
             None => "",
           }
+          let is_http10 = arr_to_string(v_bytes) == Some("HTTP/1.0")
           let hdr_start = first_crlf + 2
           let hdr_body_end = hdr_end - 2
           match parse_header_lines(raw, hdr_start, hdr_body_end) {
             Err(e) => Err(e),
-            Ok(headers) => match analyze_framing(headers, max_body, false, 0, method) {
+            Ok(headers) => match validate_request_host(headers, is_http10) {
               Err(e) => Err(e),
-              Ok(framing) => Ok(RequestHead { method, target, headers, framing }),
+              Ok(_) => match analyze_framing(headers, max_body, false, is_http10, 0, method) {
+                Err(e) => Err(e),
+                Ok(framing) => Ok(RequestHead { method, target, headers, framing }),
+              },
             },
           }
         }
@@ -1064,7 +1105,10 @@ pub total fn parse_request(wire: Bytes, max_body: Int) -> Result[ServerRequest, 
   }
 }
 
-/// Serialize an HTTP/1.1 response with exact `Content-Length` and `Connection: close`.
+/// Serialize an HTTP/1.1 response with `Connection: close` and (outside `1xx`, `204`
+/// and `304`) exact `Content-Length`. Rejects non-empty bodies on `1xx`, `204`, and `304`.
+/// A `304` carries no `Content-Length`: its value would have to be the length of the
+/// `200` representation (RFC 9110 §8.6).
 pub total fn serialize_response(
   status: Int,
   reason: String,
@@ -1072,8 +1116,11 @@ pub total fn serialize_response(
   body: Bytes,
 ) -> Result[Bytes, HttpError] {
   let r_bytes = bytes::to_array(bytes::from_string(reason))
+  let no_body = (status >= 100 and status < 200) or status == 204 or status == 304
   if status < 100 or status > 599 {
     Err(InvalidRequest("invalid HTTP status code {status}"))
+  } else if no_body and len(body) > 0 {
+    Err(InvalidRequest("HTTP {status} response cannot contain a body"))
   } else if not is_valid_header_val_bytes(r_bytes) {
     Err(InvalidRequest("invalid control character in reason phrase"))
   } else if len(headers) > max_header_count() {
@@ -1097,7 +1144,11 @@ pub total fn serialize_response(
       Some(e) => Err(e),
       None => {
         var out: Array[Int] = []
-        out = push_str_bytes(out, "HTTP/1.1 {status} {reason}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n")
+        if no_body {
+          out = push_str_bytes(out, "HTTP/1.1 {status} {reason}\r\nConnection: close\r\n")
+        } else {
+          out = push_str_bytes(out, "HTTP/1.1 {status} {reason}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n")
+        }
         for h in headers {
           out = push_str_bytes(out, "{h.name}: {h.value}\r\n")
         }
@@ -1110,6 +1161,7 @@ pub total fn serialize_response(
 }
 
 /// Serialize an HTTP/1.1 response using `Transfer-Encoding: chunked`.
+/// Rejects `1xx`, `204`, and `304` responses, which cannot carry a chunked body.
 pub total fn serialize_chunked_response(
   status: Int,
   reason: String,
@@ -1119,6 +1171,8 @@ pub total fn serialize_chunked_response(
   let r_bytes = bytes::to_array(bytes::from_string(reason))
   if status < 100 or status > 599 {
     Err(InvalidRequest("invalid HTTP status code {status}"))
+  } else if (status >= 100 and status < 200) or status == 204 or status == 304 {
+    Err(InvalidRequest("HTTP {status} response cannot use chunked transfer encoding"))
   } else if not is_valid_header_val_bytes(r_bytes) {
     Err(InvalidRequest("invalid control character in reason phrase"))
   } else if len(headers) > max_header_count() {
@@ -1392,5 +1446,104 @@ test "h1 no-body responses (HEAD, 304, 204) allow Content-Length > max_body and 
   match parse_response(sw, "GET", 1024) {
     Err(ProtocolError(_)) => assert true,
     _ => assert false,
+  }
+}
+
+test "h1 validates request Host header and rejects HTTP/1.0 Transfer-Encoding" {
+  // Missing Host in HTTP/1.1 is rejected; missing Host in HTTP/1.0 is allowed.
+  match parse_request(bytes::from_string("GET / HTTP/1.1\r\n\r\n"), 1024) {
+    Err(ProtocolError(_)) => assert true,
+    _ => assert false,
+  }
+  match parse_request(bytes::from_string("GET / HTTP/1.0\r\n\r\n"), 1024) {
+    Ok(r) => assert r.method == "GET" and len(r.headers) == 0,
+    Err(_) => assert false,
+  }
+  // Duplicate Host is rejected on both HTTP/1.1 and HTTP/1.0.
+  match parse_request(bytes::from_string("GET / HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n"), 1024) {
+    Err(SmugglingError(_)) => assert true,
+    _ => assert false,
+  }
+  match parse_request(bytes::from_string("GET / HTTP/1.0\r\nHost: a.example\r\nHost: b.example\r\n\r\n"), 1024) {
+    Err(SmugglingError(_)) => assert true,
+    _ => assert false,
+  }
+  // Invalid Host values (spaces/path, userinfo, bad port, non-ASCII, malformed or
+  // misplaced percent-encoding) are rejected.
+  for bad in ["evil host/path", "user@a.example", "a.example/path", "a.example:99999", "café.example", "a%2", "a%zz.example", "[::%31]", "a.example:8%30"] {
+    match parse_request(bytes::from_string("GET / HTTP/1.1\r\nHost: {bad}\r\n\r\n"), 1024) {
+      Err(ProtocolError(_)) => assert true,
+      _ => assert false,
+    }
+  }
+  // Valid Host values (domain, IPv4:port, IPv6:port, percent-encoded name, and the
+  // empty value sent for a target without an authority) are accepted.
+  for good in ["a.example", "127.0.0.1:8080", "[::1]:8080", "%61.example", "a%2D.example", ""] {
+    match parse_request(bytes::from_string("GET / HTTP/1.1\r\nHost: {good}\r\n\r\n"), 1024) {
+      Ok(r) => assert header_get(r.headers, "host") == Some(good),
+      Err(_) => assert false,
+    }
+  }
+  // HTTP/1.0 Transfer-Encoding is rejected on both requests and responses.
+  let h10_req = bytes::from_string("POST / HTTP/1.0\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n")
+  match parse_request(h10_req, 1024) {
+    Err(SmugglingError(_)) => assert true,
+    _ => assert false,
+  }
+  let h10_resp = bytes::from_string("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n")
+  match parse_response(h10_resp, "GET", 1024) {
+    Err(SmugglingError(_)) => assert true,
+    _ => assert false,
+  }
+}
+
+test "h1 response serializers enforce RFC 9110/9112 framing on 1xx, 204, and 304" {
+  // Non-empty bodies are rejected on 1xx, 204, and 304.
+  for status in [100, 103, 204, 304] {
+    match serialize_response(status, "No Body", [], bytes::from_string("secret")) {
+      Err(InvalidRequest(_)) => assert true,
+      _ => assert false,
+    }
+  }
+  // 1xx and 204 omit Content-Length; 204 round-trips cleanly.
+  match serialize_response(204, "No Content", [], bytes::from_string("")) {
+    Ok(w) => {
+      assert bytes::to_string(w) == Some("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+      match parse_response(w, "GET", 1024) {
+        Ok(r) => assert r.status == 204 and len(r.body) == 0,
+        Err(_) => assert false,
+      }
+    }
+    Err(_) => assert false,
+  }
+  match serialize_response(100, "Continue", [], bytes::from_string("")) {
+    Ok(w) => assert bytes::to_string(w) == Some("HTTP/1.1 100 Continue\r\nConnection: close\r\n\r\n"),
+    Err(_) => assert false,
+  }
+  match serialize_response(103, "Early Hints", [Header { name: "Link", value: "</a.css>; rel=preload" }], bytes::from_string("")) {
+    Ok(w) => assert bytes::to_string(w) == Some("HTTP/1.1 103 Early Hints\r\nConnection: close\r\nLink: </a.css>; rel=preload\r\n\r\n"),
+    Err(_) => assert false,
+  }
+  // 304 omits Content-Length too, and round-trips cleanly.
+  match serialize_response(304, "Not Modified", [], bytes::from_string("")) {
+    Ok(w) => {
+      assert bytes::to_string(w) == Some("HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n")
+      match parse_response(w, "GET", 1024) {
+        Ok(r) => assert r.status == 304 and len(r.body) == 0,
+        Err(_) => assert false,
+      }
+    }
+    Err(_) => assert false,
+  }
+  // Chunked transfer encoding is rejected on 1xx, 204, and 304 (even with empty chunks).
+  for status in [100, 103, 204, 304] {
+    match serialize_chunked_response(status, "No Chunk", [], []) {
+      Err(InvalidRequest(_)) => assert true,
+      _ => assert false,
+    }
+    match serialize_chunked_response(status, "No Chunk", [], [bytes::from_string("abc")]) {
+      Err(InvalidRequest(_)) => assert true,
+      _ => assert false,
+    }
   }
 }

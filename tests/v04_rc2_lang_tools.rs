@@ -223,6 +223,74 @@ fn record_exists_for_lawless_effects() {
     }
 }
 
+/// `E::record` exists however the program names it, a trait's default
+/// method included.
+#[test]
+fn record_exists_when_named_in_a_trait_default() {
+    let t = Temp::new("r1d");
+    let p = t.file(
+        "r1d.ker",
+        "effect Ping { ping(n: Int) -> Int }\ntrait Rec[a] {\n  fn go(x: a) -> Int ! Console {\n    let (r, t) = handle { Ping::record(fn() { ping(1) }) } { ping(n) => resume(n + 1) }\n    println(show(t))\n    r\n  }\n}\nimpl Rec[Int] {}\nfn main() ! Console { println(\"{go(3)}\") }\n",
+    );
+    for args in [vec!["run"], vec!["run", "--native"]] {
+        let mut a = args.clone();
+        a.push(p.to_str().unwrap());
+        let r = ker(&t, &a);
+        assert_eq!(r.code, 0, "{args:?}: {}", r.all());
+        assert!(r.out.ends_with("\n2\n") && r.out.contains("Ping::Reply::Ping(2)"), "{args:?}: {}", r.all());
+    }
+}
+
+/// `E::record` needs every operation of `E` to resume exactly once. That is
+/// decided from each operation's resolved kind: a user type named `Never` is
+/// an ordinary result, an alias of `Never` aborts. Recording an effect that
+/// has an abortive or `multi` operation is refused where `E::record` is
+/// named; an effect nobody records costs nothing.
+#[test]
+fn record_needs_every_operation_to_resume_once() {
+    let t = Temp::new("r1k");
+    let shadow = t.file(
+        "shadow.ker",
+        "type Never = Oops\neffect E { get() -> Never }\nfn work() -> Int ! E { let Oops = get(); 7 }\nfn main() ! Console {\n  let (a, tr) = handle { E::record(fn() { work() }) } { get() => resume(Oops) }\n  println(\"{a} {E::replay(tr, fn() { work() })}\")\n}\n",
+    );
+    for args in [vec!["run"], vec!["run", "--native"]] {
+        let mut a = args.clone();
+        a.push(shadow.to_str().unwrap());
+        let r = ker(&t, &a);
+        assert_eq!((r.code, r.out.as_str()), (0, "7 7\n"), "{args:?}: {}", r.all());
+    }
+    let refused = [
+        ("alias Bot = Never\neffect E { fail() -> Bot; get() -> Int }\n", "fail() => 0, get() => resume(5)", "`fail` never resumes"),
+        ("effect E { get() -> Int; multi flip() -> Bool }\n", "get() => resume(5), flip() => resume(true)", "`flip` is `multi`"),
+    ];
+    for (decl, clauses, why) in refused {
+        for helper in ["E::record(fn() { work() })", "E::replay([], fn() { work() })"] {
+            let src = format!("{decl}fn work() -> Int ! E {{ get() }}\nfn main() ! Console {{\n  let r = handle {{ {helper} }} {{ {clauses} }}\n  println(\"{{show(r)}}\")\n}}\n");
+            let c = ker::driver::check_str("rec.ker", &src);
+            let errs: Vec<_> = c.errors().collect();
+            assert_eq!(errs.len(), 1, "{}", c.render());
+            let name = &helper[..helper.find('(').unwrap()];
+            let at = src.find(name).unwrap();
+            assert_eq!((errs[0].code.as_str(), errs[0].span.start), ("E_NOT_RECORDABLE", at), "{}", c.render());
+            assert!(errs[0].message.contains(&format!("`{name}` needs every operation of `E` to resume exactly once")) && errs[0].message.contains(why), "{}", errs[0].message);
+        }
+    }
+    // A capability effect is handled only by a named handler.
+    for helper in ["E::record(fn() { 1 })", "E::replay([], fn() { 1 })"] {
+        let src = format!("cap effect E {{ get() -> Int }}\nfn main() ! Console {{\n  let r = {helper}\n  println(\"{{show(r)}}\")\n}}\n");
+        let c = ker::driver::check_str("rec.ker", &src);
+        let errs: Vec<_> = c.errors().collect();
+        let name = &helper[..helper.find('(').unwrap()];
+        assert_eq!((errs[0].code.as_str(), errs[0].span.start), ("E_NOT_RECORDABLE", src.find(name).unwrap()), "{}", c.render());
+        assert!(errs[0].message.contains("capability effect") && !errs.iter().any(|d| d.code == "E_UNBOUND"), "{}", c.render());
+    }
+    // Without a use, the same effects check, laws or not.
+    for decl in ["alias Bot = Never\neffect E { fail() -> Bot; get() -> Int\n  law same() { get() == get() } }\n", "effect E { get() -> Int; multi flip() -> Bool }\n"] {
+        let c = ker::driver::check_str("rec.ker", &format!("{decl}fn main() {{ () }}\n"));
+        assert!(c.ok(), "{}", c.render());
+    }
+}
+
 const REPLAY: &str = "effect State[s] {\n  get() -> s\n  put(v: s) -> Unit\n}\nfn run_state(init: Int, body: () -> a ! {State[Int] | e}) -> (a, Int) ! e {\n  handle body() state s = init {\n    get() => resume(s),\n    put(v) => {\n      s = v\n      resume(())\n    },\n    return(x) => (x, s),\n  }\n}\n";
 
 fn replay_program(replayed: &str) -> String {
@@ -600,7 +668,6 @@ fn code_action_on_a_large_file_is_bounded() {
             filled.replace_range(h.span.start..h.span.end, &c.expr);
             let checked = ker::driver::check_str("p.ker", &filled);
             assert!(checked.ok(), "`{}` for ?{}: {}", c.expr, h.name, checked.render());
-            break;
         }
     }
 }

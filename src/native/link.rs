@@ -1052,9 +1052,16 @@ fn parse_depfile(text: &str) -> Vec<PathBuf> {
     deps
 }
 
-/// Validate compiler-discovered dependencies against `pkg_root` and hash
-/// every discovered file for warm cache verification.
-fn validate_and_hash_deps(src: &Path, deps: &[PathBuf], pkg_root: Option<&Path>, allowed_pc_inc: &[PathBuf]) -> Result<Vec<(PathBuf, String)>, NativeError> {
+/// Validate compiler-discovered dependencies against `pkg_root` (and, when
+/// building a package, its hashed native/lock file set) and hash every
+/// discovered file for warm cache verification.
+fn validate_and_hash_deps(
+    src: &Path,
+    deps: &[PathBuf],
+    pkg_root: Option<&Path>,
+    allowed_pc_inc: &[PathBuf],
+    hashed_pkg_files: Option<&BTreeSet<PathBuf>>,
+) -> Result<Vec<(PathBuf, String)>, NativeError> {
     let mut out: BTreeMap<PathBuf, String> = BTreeMap::new();
     for dep in deps {
         let canon = dep.canonicalize().map_err(|e| {
@@ -1065,6 +1072,14 @@ fn validate_and_hash_deps(src: &Path, deps: &[PathBuf], pkg_root: Option<&Path>,
                 "E_NATIVE_PATH_ESCAPE",
                 format!("`{}` includes `{}` which resolves outside the package root", src.display(), canon.display()),
             ));
+        }
+        if let (Some(root), Some(hashed)) = (pkg_root, hashed_pkg_files) {
+            if canon.starts_with(root) && !hashed.contains(&canon) {
+                return Err(NativeError::new(
+                    "E_NATIVE_PATH_ESCAPE",
+                    format!("`{}` includes `{}` which is not covered by the package's native/lock digest", src.display(), canon.display()),
+                ));
+            }
         }
         // Preserve the compiler's location so validation resolves external
         // symlinks again on the next build.
@@ -1083,7 +1098,7 @@ fn deps_text(deps: &[(PathBuf, String)]) -> String {
 
 /// Objects and prototype checks share the compiler-discovered dependency
 /// format and revalidate both contents and location before reuse.
-fn cached_deps_valid(text: &str, pkg_root: Option<&Path>, allowed_pc_inc: &[PathBuf]) -> bool {
+fn cached_deps_valid(text: &str, pkg_root: Option<&Path>, allowed_pc_inc: &[PathBuf], hashed_pkg_files: Option<&BTreeSet<PathBuf>>) -> bool {
     let mut count = 0usize;
     for line in text.lines() {
         if line.is_empty() {
@@ -1094,6 +1109,11 @@ fn cached_deps_valid(text: &str, pkg_root: Option<&Path>, allowed_pc_inc: &[Path
         if !is_allowed_dep_path(&canon, pkg_root, allowed_pc_inc) {
             return false;
         }
+        if let (Some(root), Some(hashed)) = (pkg_root, hashed_pkg_files) {
+            if canon.starts_with(root) && !hashed.contains(&canon) {
+                return false;
+            }
+        }
         let Ok(bytes) = std::fs::read(&canon) else { return false };
         if crate::sha256::sha256_hex(&bytes) != want_sha {
             return false;
@@ -1103,9 +1123,114 @@ fn cached_deps_valid(text: &str, pkg_root: Option<&Path>, allowed_pc_inc: &[Path
     count > 0
 }
 
-/// Compile one C file to `obj` through a private temporary name and an
-/// atomic rename, passing `-MMD -MF` to inspect compiler-discovered headers
-/// and refusing any non-system include that resolves outside `pkg_root`.
+/// Refuse known assembler directives that read files at build time, define
+/// assembler macros (the check goes by directive names, so it needs text
+/// without them) or pass options to the linker, in the compiler's assembly
+/// output before an object is made (`E_NATIVE_FORBIDDEN_ASM`). How the object
+/// relates to that output: [`compile_c_file`].
+///
+/// This is a safeguard, not a guarantee: it recognizes a fixed list of
+/// directive spellings and does not confine the compiler, assembler or
+/// linker. `[native]` C code stays trusted code behind `NativeFFI`.
+///
+/// Statement separators, comments and character literals differ between
+/// targets, so a directive counts wherever it stands. Only the operands of a
+/// line that starts with a string directive, which is how the compiler writes
+/// string data and source paths, are skipped.
+fn check_asm_directives(src: &Path, asm: &str) -> Result<(), NativeError> {
+    const FILES: &str = "the assembler may not read files, because the package's digest covers only its C sources and headers. Put the data in a C array, in a source or header of the package";
+    const MACROS: &str = "Ker checks assembly by the names of its directives, which it can do only in text without assembler macros. Write the macro in C (`#define` or an inline function), or write out what it expands to";
+    const LINKER: &str = "libraries and linker options are declared in the [native] table of ker.toml, where a reviewer sees them";
+    const FORBIDDEN: &[(&str, &str)] = &[
+        (".incbin", FILES),
+        (".include", FILES),
+        (".macro", MACROS),
+        (".altmacro", MACROS),
+        (".irp", MACROS),
+        (".irpc", MACROS),
+        (".mri", MACROS),
+        (".linker_option", LINKER),
+        (".deplibs", LINKER),
+        (".drectve", LINKER),
+    ];
+    let forbidden = |what: &str, why: &str| NativeError::new("E_NATIVE_FORBIDDEN_ASM", format!("`{}` emits {what}, which a [native] C source may not: {why}.", src.display()));
+    let is_name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$');
+    for line in asm.split('\n') {
+        let line = after_string_data(line);
+        // ELF objects can name libraries through a section type alone, which
+        // may also be written as a number.
+        let numeric_type = line.contains("section") && line.as_bytes().windows(2).any(|w| matches!(w[0], b'@' | b'%') && w[1].is_ascii_digit());
+        if numeric_type || line.contains("llvm_dependent_libraries") || line.contains("llvm_linker_options") {
+            return Err(forbidden("a section that names libraries or options for the linker", LINKER));
+        }
+        let line = line.as_bytes();
+        for (i, _) in line.iter().enumerate().filter(|(_, b)| **b == b'.') {
+            if i > 0 && is_name(line[i - 1]) {
+                continue;
+            }
+            let len = line[i..].iter().take_while(|b| is_name(**b)).count();
+            if let Some((name, why)) = FORBIDDEN.iter().find(|(name, _)| line[i..i + len].eq_ignore_ascii_case(name.as_bytes())) {
+                return Err(forbidden(&format!("the assembler directive `{name}`"), why));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What follows the string operands of a line like `.asciz "...", "..."` or
+/// `.file 1 "..." "..."`; any other line unchanged.
+fn after_string_data(line: &str) -> &str {
+    let t = line.trim_start();
+    let Some(mut rest) = [".asciz", ".ascii", ".string", ".file"].iter().find_map(|d| t.strip_prefix(d)).filter(|r| r.starts_with([' ', '\t'])) else { return line };
+    if t.starts_with(".file") {
+        rest = rest.trim_start().trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    loop {
+        let Some(body) = rest.trim_start_matches([' ', '\t', ',']).strip_prefix('"') else { return rest };
+        let mut escaped = false;
+        let end = body.find(|c| {
+            let close = c == '"' && !escaped;
+            escaped = c == '\\' && !escaped;
+            close
+        });
+        let Some(end) = end else { return "" };
+        rest = &body[end + 1..];
+    }
+}
+
+/// Compile one C file to `obj` through private temporary files and an atomic
+/// rename. Refuses any non-system include outside `pkg_root`/hashed inputs
+/// (from the compiler's `-MMD -MF` list), and, as a safeguard, the assembler
+/// directives [`check_asm_directives`] knows.
+///
+/// The object must hold the assembly that was scanned. GCC compiles by
+/// writing that text and running the assembler on it, so the two steps are
+/// done here with the scan between them, and the object is made from the
+/// scanned text itself. (GCC before 13 loses `#pragma GCC target` in a
+/// separate preprocessing step.)
+///
+/// Clang writes its object directly, and its text does not always assemble
+/// back: it does not say which CPU features a function with its own
+/// (`__attribute__((target(...)))`) uses, and prints a few instructions
+/// without their operands. So one run of Clang reads the C and writes
+/// LLVM IR, and two more turn that IR into the scanned text and into the
+/// object. The guarantee rests on this:
+///
+/// - the source is read once, by the run whose include list is checked. The
+///   other two get no C, no preprocessor and no include paths;
+/// - those two read the same IR under the same code-generation flags, and
+///   differ only in the output asked for. That Clang then generates the same
+///   assembly, and prints inline assembly as its own assembler reads it, is a
+///   property of Clang that nothing here enforces. The evidence for it is
+///   that for Ker's own runtime (Apple Clang 21, arm64) assembling the text
+///   gives the object, byte for byte.
+///
+/// The IR is already optimized and, in a sanitizer build, instrumented, so
+/// the later runs skip those passes: repeating them costs time, changes the
+/// code and instruments it twice. Text IR rather than bitcode, because to
+/// write bitcode Clang assembles file-scope inline assembly, which has not
+/// been scanned yet; `-emit-llvm-uselists` keeps the one thing text leaves
+/// out by default, the order of uses, which the generated code depends on.
 #[allow(clippy::too_many_arguments)]
 fn compile_c_file(
     tc: &Toolchain,
@@ -1115,6 +1240,7 @@ fn compile_c_file(
     defines: &[String],
     pkg_root: Option<&Path>,
     allowed_pc_inc: &[PathBuf],
+    hashed_pkg_files: Option<&BTreeSet<PathBuf>>,
     obj: &Path,
 ) -> Result<(u128, Vec<(PathBuf, String)>), NativeError> {
     let dir = obj.parent().unwrap_or(Path::new("."));
@@ -1123,58 +1249,67 @@ fn compile_c_file(
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let nonce = format!("{}-{}-{}", std::process::id(), COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed), nanos);
     let stem = obj.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "c".into());
-    let tmp_obj = dir.join(format!(".{}-{}.o", stem, nonce));
-    let tmp_dep = dir.join(format!(".{}-{}.d", stem, nonce));
-    let mut flags: Vec<OsString> = ["-std=c11", "-x", "c"].iter().map(Into::into).collect();
-    flags.push(format!("-O{}", opts.opt_level).into());
+    let temporary = |ext: &str| TemporarySource(dir.join(format!(".{stem}-{nonce}.{ext}")));
+    let (tmp_ir, tmp_asm, tmp_obj, tmp_dep) = (temporary("ll"), temporary("s"), temporary("o"), temporary("d"));
+
+    let cc = tc.argv.join(" ");
+    let run = |flags: &[OsString], input: &Path, output: &Path| -> Result<(), NativeError> {
+        let result = Command::new(&tc.argv[0]).args(&tc.argv[1..]).args(flags).arg(input).arg("-o").arg(output).output();
+        let result = result.map_err(|e| NativeError::new(if e.kind() == std::io::ErrorKind::NotFound { "E_CC_NOT_FOUND" } else { "E_CC_FAILED" }, format!("{cc}: {e}")))?;
+        if !result.status.success() {
+            return Err(NativeError::new("E_NATIVE_C_COMPILE", format!("{cc} {}: {}\n{}", src.display(), result.status, String::from_utf8_lossy(&result.stderr))));
+        }
+        Ok(())
+    };
+    let args = |list: &[&str]| -> Vec<OsString> { list.iter().map(Into::into).collect() };
+
+    let mut codegen = args(&["-std=c11"]);
+    codegen.push(format!("-O{}", opts.opt_level).into());
     if opts.sanitize {
-        flags.extend(["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g", "-fno-sanitize-recover=all"].iter().map(Into::into));
+        codegen.extend(args(&["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g", "-fno-sanitize-recover=all"]));
     }
-    flags.extend(opts.extra_cflags.iter().map(Into::into));
+    codegen.extend(opts.extra_cflags.iter().map(Into::into));
+    // Link-time optimization would leave no assembly to scan.
+    codegen.push("-fno-lto".into());
+    let mut from_source = [codegen.clone(), args(&["-x", "c"])].concat();
     for d in include_dirs {
-        flags.push("-I".into());
-        flags.push(d.clone().into());
+        from_source.push("-I".into());
+        from_source.push(d.clone().into());
     }
     for d in defines {
-        flags.push(format!("-D{d}").into());
+        from_source.push(format!("-D{d}").into());
     }
-    flags.push("-MMD".into());
-    flags.push("-MF".into());
-    flags.push(tmp_dep.clone().into());
-    flags.push("-c".into());
-    flags.push(src.into());
-    flags.push("-o".into());
-    flags.push(tmp_obj.clone().into());
-    let start = std::time::Instant::now();
-    let cc = tc.argv.join(" ");
-    let result = Command::new(&tc.argv[0]).args(&tc.argv[1..]).args(&flags).output().map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_obj);
-        let _ = std::fs::remove_file(&tmp_dep);
-        NativeError::new(if e.kind() == std::io::ErrorKind::NotFound { "E_CC_NOT_FOUND" } else { "E_CC_FAILED" }, format!("{cc}: {e}"))
-    })?;
-    if !result.status.success() {
-        let _ = std::fs::remove_file(&tmp_obj);
-        let _ = std::fs::remove_file(&tmp_dep);
-        return Err(NativeError::new("E_NATIVE_C_COMPILE", format!("{cc} {}: {}\n{}", src.display(), result.status, String::from_utf8_lossy(&result.stderr))));
-    }
-    let dep_text = std::fs::read_to_string(&tmp_dep).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_obj);
-        let _ = std::fs::remove_file(&tmp_dep);
-        io(e)
-    })?;
-    let _ = std::fs::remove_file(&tmp_dep);
-    let discovered = parse_depfile(&dep_text);
-    let dep_hashes = match validate_and_hash_deps(src, &discovered, pkg_root, allowed_pc_inc) {
-        Ok(ds) => ds,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_obj);
-            return Err(e);
-        }
+    from_source.extend(args(&["-MMD", "-MF"]));
+    from_source.push(tmp_dep.0.clone().into());
+    let check_includes = || {
+        let discovered = parse_depfile(&std::fs::read_to_string(&tmp_dep.0).map_err(io)?);
+        validate_and_hash_deps(src, &discovered, pkg_root, allowed_pc_inc, hashed_pkg_files)
     };
-    if let Err(e) = std::fs::rename(&tmp_obj, obj) {
-        let _ = std::fs::remove_file(&tmp_obj);
-        return Err(io(e));
-    }
+    let scan = || check_asm_directives(src, &std::fs::read_to_string(&tmp_asm.0).map_err(io)?);
+    // No comments in the text: with `-g` they repeat source paths on `.loc`
+    // lines.
+    let to_text = args(&["-fno-verbose-asm", "-S"]);
+
+    let start = std::time::Instant::now();
+    let dep_hashes = if tc.gcc {
+        run(&[from_source, to_text].concat(), src, &tmp_asm.0)?;
+        let dep_hashes = check_includes()?;
+        scan()?;
+        run(&args(&["-x", "assembler", "-c"]), &tmp_asm.0, &tmp_obj.0)?;
+        dep_hashes
+    } else {
+        run(&[from_source, args(&["-emit-llvm", "-Xclang", "-emit-llvm-uselists", "-S"])].concat(), src, &tmp_ir.0)?;
+        let dep_hashes = check_includes()?;
+        // Flags that only matter for C (`-std`) are unused from here on.
+        let from_ir = [codegen, args(&["-Qunused-arguments", "-Xclang", "-disable-llvm-passes", "-x", "ir"])].concat();
+        // The integrated assembler would already have acted on the directives
+        // of inline assembly; without it they stand in the text as written.
+        run(&[from_ir.clone(), args(&["-fno-integrated-as"]), to_text].concat(), &tmp_ir.0, &tmp_asm.0)?;
+        scan()?;
+        run(&[from_ir, args(&["-c"])].concat(), &tmp_ir.0, &tmp_obj.0)?;
+        dep_hashes
+    };
+    std::fs::rename(&tmp_obj.0, obj).map_err(io)?;
     Ok((start.elapsed().as_millis(), dep_hashes))
 }
 
@@ -1197,6 +1332,15 @@ fn allowed_include_dirs(input: &NativeCompileInput) -> Vec<PathBuf> {
 /// `#include` dependency in its `.deps` sidecar is unchanged and stays inside
 /// the package boundary.
 pub fn compile_native_sources(input: &NativeCompileInput, opts: &NativeOptions, out_dir: &Path) -> Result<Vec<CObject>, NativeError> {
+    compile_native_sources_with_hashed(input, None, opts, out_dir)
+}
+
+pub(crate) fn compile_native_sources_with_hashed(
+    input: &NativeCompileInput,
+    hashed_pkg_files: Option<&BTreeSet<PathBuf>>,
+    opts: &NativeOptions,
+    out_dir: &Path,
+) -> Result<Vec<CObject>, NativeError> {
     if input.sources.is_empty() {
         return Ok(Vec::new());
     }
@@ -1217,9 +1361,9 @@ pub fn compile_native_sources(input: &NativeCompileInput, opts: &NativeOptions, 
         let have = std::fs::read(&obj).ok().map(|b| crate::sha256::sha256_hex(&b));
         let want = std::fs::read_to_string(&sidecar).ok();
         let mut deps = std::fs::read_to_string(&deps_sidecar).unwrap_or_default();
-        let reused = matches!((&have, &want), (Some(h), Some(w)) if h == w.trim()) && cached_deps_valid(&deps, pkg_root.as_deref(), &allowed_pc_inc);
+        let reused = matches!((&have, &want), (Some(h), Some(w)) if h == w.trim()) && cached_deps_valid(&deps, pkg_root.as_deref(), &allowed_pc_inc, hashed_pkg_files);
         if !reused {
-            let (_, dep_hashes) = compile_c_file(&tc, opts, &src.path, &include_dirs, &input.pkg_config.defines, pkg_root.as_deref(), &allowed_pc_inc, &obj)?;
+            let (_, dep_hashes) = compile_c_file(&tc, opts, &src.path, &include_dirs, &input.pkg_config.defines, pkg_root.as_deref(), &allowed_pc_inc, hashed_pkg_files, &obj)?;
             let digest = std::fs::read(&obj).map(|b| crate::sha256::sha256_hex(&b)).map_err(io)?;
             crate::pkg::write_atomic(&sidecar, format!("{digest}\n").as_bytes()).map_err(|e| NativeError::new("E_IO", e.message))?;
             deps = deps_text(&dep_hashes);
@@ -1241,10 +1385,17 @@ pub fn compile_native_sources(input: &NativeCompileInput, opts: &NativeOptions, 
 /// recorded (keyed by the unit, the toolchain and every input digest) so an
 /// unchanged package is not rechecked.
 pub fn check_extern_headers(input: &NativeCompileInput, headers: &[PathBuf], prototypes: &[(String, String)], opts: &NativeOptions, out_dir: &Path) -> Result<(), NativeError> {
-    checked_header_digest(input, headers, prototypes, opts, out_dir).map(|_| ())
+    checked_header_digest_with_hashed(input, None, headers, prototypes, opts, out_dir).map(|_| ())
 }
 
-pub(crate) fn checked_header_digest(input: &NativeCompileInput, headers: &[PathBuf], prototypes: &[(String, String)], opts: &NativeOptions, out_dir: &Path) -> Result<String, NativeError> {
+pub(crate) fn checked_header_digest_with_hashed(
+    input: &NativeCompileInput,
+    hashed_pkg_files: Option<&BTreeSet<PathBuf>>,
+    headers: &[PathBuf],
+    prototypes: &[(String, String)],
+    opts: &NativeOptions,
+    out_dir: &Path,
+) -> Result<String, NativeError> {
     if prototypes.is_empty() {
         return Ok(String::new());
     }
@@ -1254,7 +1405,7 @@ pub(crate) fn checked_header_digest(input: &NativeCompileInput, headers: &[PathB
     let mut include_dirs = input.include_dirs.clone();
     include_dirs.extend(input.homebrew.include_dirs.iter().cloned());
     include_dirs.extend(input.pkg_config.include_dirs.iter().cloned());
-    let mut flags: Vec<OsString> = ["-std=c11", "-x", "c", "-fsyntax-only", "-Werror", "-Wno-unused"].iter().map(Into::into).collect();
+    let mut flags: Vec<OsString> = ["-std=c11", "-x", "c", "-S", "-O0", "-Werror", "-Wno-unused"].iter().map(Into::into).collect();
     for d in &include_dirs {
         flags.push("-I".into());
         flags.push(d.clone().into());
@@ -1268,12 +1419,12 @@ pub(crate) fn checked_header_digest(input: &NativeCompileInput, headers: &[PathB
     std::fs::create_dir_all(out_dir).map_err(io)?;
     let stamp = out_dir.join(format!("hdrchk-{}.ok", &key[..16]));
     // The coordinator prepends the package root for the generated unit.
-    let pkg_root = input.include_dirs.first().map(PathBuf::as_path);
+    let pkg_root = input.include_dirs.first().map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
     let allowed = allowed_include_dirs(input);
     if let Ok(text) = std::fs::read_to_string(&stamp) {
         if let Some((saved, deps)) = text.split_once('\n') {
             let digest = crate::sha256::sha256_hex(format!("{key}\n{deps}").as_bytes());
-            if saved == digest && cached_deps_valid(deps, pkg_root, &allowed) {
+            if saved == digest && cached_deps_valid(deps, pkg_root.as_deref(), &allowed, hashed_pkg_files) {
                 return Ok(digest);
             }
         }
@@ -1283,6 +1434,8 @@ pub(crate) fn checked_header_digest(input: &NativeCompileInput, headers: &[PathB
     flags.extend(["-MMD", "-MT", "hdrchk", "-MF"].iter().map(OsString::from));
     flags.push(depfile.0.clone().into());
     flags.push(src.0.clone().into());
+    flags.push("-o".into());
+    flags.push("-".into());
     let out = Command::new(&tc.argv[0]).args(&tc.argv[1..]).args(&flags).output().map_err(|e| NativeError::new("E_NATIVE_CC", format!("{}: {e}", tc.argv[0])))?;
     if !out.status.success() {
         // Give only this generated unit a stable name. Keep the compiler's
@@ -1300,17 +1453,113 @@ pub(crate) fn checked_header_digest(input: &NativeCompileInput, headers: &[PathB
             ),
         ));
     }
+    verify_header_check_asm(&input.pkg, prototypes, &String::from_utf8_lossy(&out.stdout))?;
     // The temporary unit itself is already covered by the key.
     let mut files = parse_depfile(&std::fs::read_to_string(&depfile.0).map_err(io)?);
     let generated = src.0.canonicalize().map_err(io)?;
     files.retain(|p| !p.canonicalize().is_ok_and(|path| path == generated));
-    let deps = deps_text(&validate_and_hash_deps(&src.0, &files, pkg_root, &allowed)?);
+    let deps = deps_text(&validate_and_hash_deps(&src.0, &files, pkg_root.as_deref(), &allowed, hashed_pkg_files)?);
     if deps.is_empty() {
         return Err(NativeError::new("E_NATIVE_CC", "missing compiler dependencies for extern header check"));
     }
     let digest = crate::sha256::sha256_hex(format!("{key}\n{deps}").as_bytes());
     crate::pkg::write_atomic(&stamp, format!("{digest}\n{deps}").as_bytes()).map_err(|e| NativeError::new("E_IO", e.message))?;
     Ok(digest)
+}
+
+/// Verify that each `kt_hdrchk_ref_<i>` emitted by [`crate::ffi::header_check_unit`]
+/// resolves to the exact raw linker symbol `<prefix><sym>` rather than an `__asm__`
+/// alias (which `thunk_c`'s own `__asm__` declaration would bypass).
+fn verify_header_check_asm(pkg: &str, prototypes: &[(String, String)], asm: &str) -> Result<(), NativeError> {
+    fn strip_asm_comment(line: &str) -> &str {
+        let bytes = line.as_bytes();
+        let mut in_quotes = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => in_quotes = !in_quotes,
+                b'\\' if in_quotes => {
+                    i += 1;
+                }
+                b';' | b'#' if !in_quotes => return &line[..i],
+                b'/' if !in_quotes && bytes.get(i + 1) == Some(&b'/') => return &line[..i],
+                _ => {}
+            }
+            i += 1;
+        }
+        line
+    }
+
+    let mut refs: BTreeMap<String, String> = BTreeMap::new();
+    let mut cur_label: Option<String> = None;
+    for raw_line in asm.lines() {
+        let line = strip_asm_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(lbl) = line.strip_suffix(':') {
+            if !lbl.is_empty() && !lbl.contains(char::is_whitespace) {
+                if lbl.starts_with("kt_hdrchk_ref_") || lbl.starts_with("_kt_hdrchk_ref_") {
+                    cur_label = Some(lbl.to_string());
+                } else {
+                    cur_label = None;
+                }
+                continue;
+            }
+        }
+        if let Some(lbl) = cur_label.as_ref() {
+            for dir in [".quad", ".xword", ".long", ".8byte", ".4byte", ".dc.a"] {
+                if let Some(rest) = line.strip_prefix(dir) {
+                    if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                        let mut target = rest.trim();
+                        if target.len() >= 2 && target.starts_with('"') && target.ends_with('"') {
+                            target = &target[1..target.len() - 1];
+                        }
+                        if let Some(at) = target.find("@AUTH(") {
+                            target = &target[..at];
+                        }
+                        refs.insert(lbl.clone(), target.to_string());
+                        cur_label = None;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let prefix = if refs.contains_key("_kt_hdrchk_ref_0") {
+        "_"
+    } else if refs.contains_key("kt_hdrchk_ref_0") {
+        ""
+    } else {
+        return Err(NativeError::new(
+            "E_EXTERN_SIG_MISMATCH",
+            format!("could not verify extern \"C\" linker symbols for package `{pkg}` from compiler assembly"),
+        ));
+    };
+
+    for (i, (sym, _)) in prototypes.iter().enumerate() {
+        let ref_name = format!("{prefix}kt_hdrchk_ref_{i}");
+        let expected = format!("{prefix}{sym}");
+        match refs.get(&ref_name) {
+            Some(actual) if actual == &expected => {}
+            Some(actual) => {
+                return Err(NativeError::new(
+                    "E_EXTERN_SIG_MISMATCH",
+                    format!(
+                        "the [native] headers of package `{pkg}` redirect `{sym}` to linker symbol `{actual}` instead of `{expected}`; Ker's `extern \"C\"` calls `{expected}` directly and cannot bind an `__asm__`-renamed declaration safely"
+                    ),
+                ));
+            }
+            None => {
+                return Err(NativeError::new(
+                    "E_EXTERN_SIG_MISMATCH",
+                    format!("could not resolve linker symbol for `{sym}` in package `{pkg}` headers"),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What a binary links besides Ker code: `[native]` C objects, `-L`
@@ -1381,7 +1630,13 @@ fn toolchain(opts: &NativeOptions) -> Result<Toolchain, NativeError> {
 /// the package build keeps objects of each lowering profile in their own
 /// directory as well (`crate::pkg::kiface::LoweringProfile`).
 fn profile_key(opts: &NativeOptions, tc: &Toolchain) -> String {
-    let text = format!("{:?}|{}|{}|{}|{:?}|{}|{}", tc.argv, opts.opt_level, opts.sanitize, opts.reuse, opts.extra_cflags, tc.rt.key, crate::pkg::compiler_build_id());
+    let cpath = std::env::var_os("CPATH").unwrap_or_default();
+    let c_inc = std::env::var_os("C_INCLUDE_PATH").unwrap_or_default();
+    let lib_path = std::env::var_os("LIBRARY_PATH").unwrap_or_default();
+    let text = format!(
+        "{:?}|{}|{}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}",
+        tc.argv, opts.opt_level, opts.sanitize, opts.reuse, opts.extra_cflags, tc.rt.key, crate::pkg::compiler_build_id(), cpath, c_inc, lib_path
+    );
     crate::sha256::sha256_hex(text.as_bytes())[..16].to_string()
 }
 
@@ -1518,7 +1773,7 @@ pub(crate) fn device_runtime_inputs(dir: &Path) -> Result<(String, String), Nati
     let mut key = crate::pkg::HashBuf::new("ker.rt-device/v1");
     key.str(&source);
     for file in [
-        "rt_device.h", "ker_accel_abi.h", "runtime_v2.h", "rt_tensor.h",
+        "rt_device.h", "ker_accel_abi.h", "runtime_v2.h", "rt_tensor.h", "rt_round.h",
         "../plugins/common/khlo_parse.c", "../plugins/common/khlo_parse.h",
         "../plugins/common/khlo_eval.c", "../plugins/common/khlo_eval.h",
     ] {
@@ -1688,6 +1943,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn asm_file_directives_count_wherever_they_stand() {
+        let src = Path::new("x.c");
+        for bad in [
+            ".incbin \"a\"",
+            "_l: .INCBIN \"a\"",
+            "nop %% .incbin \"a\"",
+            "mov x0, #0 %% .include \"a\"",
+            ".byte '\"' ; .incbin \"a\"",
+            ".asciz \"a\\\"\" %% .incbin \"a\"",
+            ".ascii \"a\", \"b\" ; .macro m",
+            "/* c */ .incbin\"a\"",
+            ".irpc x, ab",
+            ".linker_option \"-lz\"",
+            ".section \".deplibs\",\"MS\",@llvm_dependent_libraries,1",
+            ".section libs,\"e\",@0x6fff4c04",
+            ".pushsection libs,\"e\",%1879002115",
+            ".file 1 \"a\" ; .incbin \"a\"",
+        ] {
+            assert!(check_asm_directives(src, bad).is_err(), "{bad}");
+        }
+        for good in [".asciz \".incbin \\\".include\\\"\"", ".string \"a\", \" .macro\"", "bl _foo.include", ".section __TEXT,__text", ".includes", ".asciz \"llvm_linker_options\"", ".section .text,\"ax\",@progbits", ".file\t1 \"/x/.macro/p\" \"a.c\""] {
+            assert!(check_asm_directives(src, good).is_ok(), "{good}");
+        }
+    }
+
+    #[test]
     fn device_cache_covers_local_headers_and_included_sources() {
         use std::fs;
         let root = std::env::temp_dir().join(format!("ker-device-inputs-{}", std::process::id()));
@@ -1695,7 +1976,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::create_dir_all(root.join("plugins/common")).unwrap();
         let files = [
-            "rt_device.c", "rt_device.h", "ker_accel_abi.h", "runtime_v2.h", "rt_tensor.h",
+            "rt_device.c", "rt_device.h", "ker_accel_abi.h", "runtime_v2.h", "rt_tensor.h", "rt_round.h",
             "../plugins/common/khlo_parse.c", "../plugins/common/khlo_parse.h",
             "../plugins/common/khlo_eval.c", "../plugins/common/khlo_eval.h",
         ];

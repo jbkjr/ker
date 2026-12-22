@@ -79,19 +79,26 @@ impl<'r> Infer<'r> {
         format!("`{}` is {}", shown, what)
     }
 
-    /// Wave 6A (F3/F4): a reference to extern `d` inside the verified
+    /// A direct call of extern `d` inside the verified
     /// `trusted pure` wrapper that certifies it performs neither `Foreign`
-    /// nor `Diverge` (the review vouches for exactly that call). Everywhere
-    /// else, and for anything else the wrapper runs, the row is unchanged.
+    /// nor `Diverge` (the review vouches for exactly that call). When the
+    /// certificate does not mark `thread_safe = true`, the call retains
+    /// `Foreign~unsync` so a closure inside the wrapper cannot smuggle it
+    /// across a thread boundary. Everywhere else, and when the extern is
+    /// taken as a first-class value, the row is unchanged.
     pub(super) fn certified_call(&self, d: DefId, ty: Ty) -> Ty {
         let Some(w) = self.def else { return ty };
-        if !self.r.foreign.trusted.get(&w).is_some_and(|c| c.extern_def == d) {
+        let Some(cert) = self.r.foreign.trusted.get(&w).filter(|c| c.extern_def == d) else {
             return ty;
-        }
+        };
         match ty {
             Ty::Fn(p, ret, row) => {
                 let (labels, tail) = self.s.zonk(&row).row_parts();
-                let kept: Vec<(String, Vec<Ty>)> = labels.into_iter().filter(|(l, _)| l != FOREIGN && l != DIVERGE).collect();
+                let mut kept: Vec<(String, Vec<Ty>)> = labels.into_iter().filter(|(l, _)| l != FOREIGN && l != DIVERGE).collect();
+                let extern_sync = cert.thread_safe && self.r.foreign.certified.get(&cert.extern_def).copied() == Some(true);
+                if !extern_sync && !kept.iter().any(|(l, _)| l == FOREIGN_UNSYNC) {
+                    kept.push((FOREIGN_UNSYNC.into(), vec![]));
+                }
                 Ty::Fn(p, ret, Box::new(Ty::row(kept, tail)))
             }
             other => other,

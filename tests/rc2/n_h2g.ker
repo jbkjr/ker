@@ -7,8 +7,8 @@ fn main() ! {Console} {
   } state ks = [] {
     return(v) => v,
     pause() => {
-      ks = [resume]
-      let k = ks[0]
+      ks = [1]
+      let k = [resume][0]
       k(30) + 0
     },
     look() => resume(len(ks) + 11),

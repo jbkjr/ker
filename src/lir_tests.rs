@@ -31,7 +31,7 @@ mod tests {
             align: 8,
             fields: vec![I, I],
             offsets: vec![16, 24],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 2),
             allocation_class: 1,
         }
     }
@@ -42,7 +42,7 @@ mod tests {
             align: 8,
             fields: vec![F, F],
             offsets: vec![0, 8],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 2),
             allocation_class: 0,
         }
     }
@@ -71,7 +71,6 @@ mod tests {
                 label: Label {
                     effect: sym("E"),
                     args: vec![],
-                    instance: Instance::Ambient,
                 },
                 scoped_instance: false,
                 clauses: vec![],
@@ -184,7 +183,6 @@ mod tests {
         let l = Label {
             effect: sym("IO"),
             args: vec![],
-            instance: Instance::Ambient,
         };
         m.exprs[0].row.labels = vec![l.clone(), l];
         m.exprs[0].row.canonicalize();
@@ -375,7 +373,7 @@ mod tests {
                         inst(&[3], Op::Field(V(2), 0)),
                         inst(&[4], Op::Field(V(2), 1)),
                         inst(&[5], Op::DropReuse(Layout(0), V(2))),
-                        inst(&[6], Op::AllocReuse(Layout(0), V(5), 0, vec![V(4), V(3)])),
+                        inst(&[6], Op::AllocReuse(Layout(0), V(5), 0, vec![(0, V(4)), (1, V(3))])),
                     ],
                     Term::Branch(V(1), edge(1, &[6]), edge(2, &[6])),
                 ),
@@ -464,6 +462,293 @@ mod tests {
         l.sigs.push(Signature::normal(vec![R, BR], U));
         l.externs.insert(sym("extern"), Sig(1));
         bad(&l, "conflicting simultaneous call aliases");
+    }
+    #[test]
+    fn owned_call_result_distinct_from_borrowed_param() {
+        let heap_box = LayoutDef {
+            kind: LayoutKind::Heap,
+            size: 24,
+            align: 8,
+            fields: vec![R],
+            offsets: vec![16],
+            tag_slots: LayoutDef::every_slot([0], 1),
+            allocation_class: 2,
+        };
+        let rbox = Val::owned(Rep::Ref(Layout(2)));
+
+        // Positive 1: a non-unique owned call result consumed while a
+        // borrowed entry parameter is live is accepted.
+        let mut l = prog(
+            Signature::normal(vec![BR], I),
+            vec![BR, R, U, I],
+            vec![block(
+                &[0],
+                vec![
+                    inst(&[1], Op::Call(Target::Extern(sym("get_r")), vec![])),
+                    inst(&[2], Op::Call(Target::Extern(sym("consume_r")), vec![V(1)])),
+                    inst(&[3], Op::Field(V(0), 0)),
+                ],
+                Term::Return(V(3)),
+            )],
+        );
+        l.sigs.push(Signature::normal(vec![], R));
+        l.sigs.push(Signature::normal(vec![R], U));
+        l.externs.insert(sym("get_r"), Sig(1));
+        l.externs.insert(sym("consume_r"), Sig(2));
+        ok(&l);
+
+        // Positive 2: projecting and duping a field of an acquired call
+        // result and consuming it while an unrelated borrowed parameter is live.
+        let mut l2 = prog(
+            Signature::normal(vec![BR], I),
+            vec![BR, rbox, BR, R, U, I],
+            vec![block(
+                &[0],
+                vec![
+                    inst(&[1], Op::Call(Target::Extern(sym("get_box")), vec![])),
+                    inst(&[2], Op::Field(V(1), 0)),
+                    inst(&[3], Op::Dup(V(2))),
+                    inst(&[], Op::Drop(V(1))),
+                    inst(&[4], Op::Call(Target::Extern(sym("consume_r")), vec![V(3)])),
+                    inst(&[5], Op::Field(V(0), 0)),
+                ],
+                Term::Return(V(5)),
+            )],
+        );
+        l2.layouts.push(heap_box);
+        l2.sigs.push(Signature::normal(vec![], rbox));
+        l2.sigs.push(Signature::normal(vec![R], U));
+        l2.externs.insert(sym("get_box"), Sig(1));
+        l2.externs.insert(sym("consume_r"), Sig(2));
+        ok(&l2);
+    }
+    #[test]
+    fn real_alias_with_live_borrow_still_rejected() {
+        // Negative 1: consuming a `Dup` of a borrowed parameter while it is live.
+        let mut l1 = prog(
+            Signature::normal(vec![BR], I),
+            vec![BR, R, U, I],
+            vec![block(
+                &[0],
+                vec![
+                    inst(&[1], Op::Dup(V(0))),
+                    inst(&[2], Op::Call(Target::Extern(sym("consume_r")), vec![V(1)])),
+                    inst(&[3], Op::Field(V(0), 0)),
+                ],
+                Term::Return(V(3)),
+            )],
+        );
+        l1.sigs.push(Signature::normal(vec![R], U));
+        l1.externs.insert(sym("consume_r"), Sig(1));
+        bad(&l1, "call consumes alias with live borrow");
+
+        // Negative 2: consuming an owned entry parameter beside a live borrowed parameter.
+        let mut l2 = prog(
+            Signature::normal(vec![R, BR], I),
+            vec![R, BR, U, I],
+            vec![block(
+                &[0, 1],
+                vec![
+                    inst(&[2], Op::Call(Target::Extern(sym("consume_r")), vec![V(0)])),
+                    inst(&[3], Op::Field(V(1), 0)),
+                ],
+                Term::Return(V(3)),
+            )],
+        );
+        l2.sigs.push(Signature::normal(vec![R], U));
+        l2.externs.insert(sym("consume_r"), Sig(1));
+        bad(&l2, "call consumes alias with live borrow");
+
+        // Negative 3: consuming an owned call result while a local borrow of it is live.
+        let mut l3 = prog(
+            Signature::normal(vec![], I),
+            vec![R, BR, U, I],
+            vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Extern(sym("get_r")), vec![])),
+                    inst(&[1], Op::Borrow(V(0))),
+                    inst(&[2], Op::Call(Target::Extern(sym("consume_r")), vec![V(0)])),
+                    inst(&[3], Op::Field(V(1), 0)),
+                ],
+                Term::Return(V(3)),
+            )],
+        );
+        l3.sigs.push(Signature::normal(vec![], R));
+        l3.sigs.push(Signature::normal(vec![R], U));
+        l3.externs.insert(sym("get_r"), Sig(1));
+        l3.externs.insert(sym("consume_r"), Sig(2));
+        bad(&l3, "call consumes alias with live borrow");
+
+        // Negative 4: consuming a `Dup` of an owned call result while a local borrow of it is live.
+        let mut l4 = prog(
+            Signature::normal(vec![], I),
+            vec![R, BR, R, U, I],
+            vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Extern(sym("get_r")), vec![])),
+                    inst(&[1], Op::Borrow(V(0))),
+                    inst(&[2], Op::Dup(V(0))),
+                    inst(&[3], Op::Call(Target::Extern(sym("consume_r")), vec![V(2)])),
+                    inst(&[4], Op::Field(V(1), 0)),
+                    inst(&[], Op::Drop(V(0))),
+                ],
+                Term::Return(V(4)),
+            )],
+        );
+        l4.sigs.push(Signature::normal(vec![], R));
+        l4.sigs.push(Signature::normal(vec![R], U));
+        l4.externs.insert(sym("get_r"), Sig(1));
+        l4.externs.insert(sym("consume_r"), Sig(2));
+        bad(&l4, "call consumes alias with live borrow");
+
+        // Negative 5: consuming an owned call result while a local borrow of another
+        // unknown-origin owner is live (call result might alias that local owner).
+        let mut l5 = prog(
+            Signature::normal(vec![R], I),
+            vec![R, BR, R, U, I],
+            vec![block(
+                &[0],
+                vec![
+                    inst(&[1], Op::Borrow(V(0))),
+                    inst(&[2], Op::Call(Target::Extern(sym("get_r")), vec![])),
+                    inst(&[3], Op::Call(Target::Extern(sym("consume_r")), vec![V(2)])),
+                    inst(&[4], Op::Field(V(1), 0)),
+                    inst(&[], Op::Drop(V(0))),
+                ],
+                Term::Return(V(4)),
+            )],
+        );
+        l5.sigs.push(Signature::normal(vec![], R));
+        l5.sigs.push(Signature::normal(vec![R], U));
+        l5.externs.insert(sym("get_r"), Sig(1));
+        l5.externs.insert(sym("consume_r"), Sig(2));
+        bad(&l5, "call consumes alias with live borrow");
+
+        // Negative 6: passing an owned call result and a local borrow of it simultaneously.
+        let mut l6 = prog(
+            Signature::normal(vec![], U),
+            vec![R, BR, U],
+            vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Extern(sym("get_r")), vec![])),
+                    inst(&[1], Op::Borrow(V(0))),
+                    inst(&[2], Op::Call(Target::Extern(sym("use_both")), vec![V(0), V(1)])),
+                ],
+                Term::Return(V(2)),
+            )],
+        );
+        l6.sigs.push(Signature::normal(vec![], R));
+        l6.sigs.push(Signature::normal(vec![R, BR], U));
+        l6.externs.insert(sym("get_r"), Sig(1));
+        l6.externs.insert(sym("use_both"), Sig(2));
+        bad(&l6, "conflicting simultaneous call aliases");
+
+        // Negative 7: passing a non-unique owned call result to `unique_params`.
+        let mut l7 = prog(
+            Signature::normal(vec![BR], I),
+            vec![BR, R, U, I],
+            vec![block(
+                &[0],
+                vec![
+                    inst(&[1], Op::Call(Target::Extern(sym("get_r")), vec![])),
+                    inst(&[2], Op::Call(Target::Extern(sym("need_uniq")), vec![V(1)])),
+                    inst(&[3], Op::Field(V(0), 0)),
+                ],
+                Term::Return(V(3)),
+            )],
+        );
+        l7.sigs.push(Signature::normal(vec![], R));
+        let mut uq = Signature::normal(vec![R], U);
+        uq.unique_params.insert(0);
+        l7.sigs.push(uq);
+        l7.externs.insert(sym("get_r"), Sig(1));
+        l7.externs.insert(sym("need_uniq"), Sig(2));
+        bad(&l7, "call requires unique owner");
+
+        let heap_box = LayoutDef {
+            kind: LayoutKind::Heap,
+            size: 24,
+            align: 8,
+            fields: vec![R],
+            offsets: vec![16],
+            tag_slots: LayoutDef::every_slot([0], 1),
+            allocation_class: 2,
+        };
+        let rbox = Val::owned(Rep::Ref(Layout(2)));
+        let brbox = Val::borrowed(Rep::Ref(Layout(2)));
+
+        // Negative 8: consuming a `Dup` of a field projected from a borrowed parameter.
+        let mut l8 = prog(
+            Signature::normal(vec![brbox], I),
+            vec![brbox, BR, R, U, I],
+            vec![block(
+                &[0],
+                vec![
+                    inst(&[1], Op::Field(V(0), 0)),
+                    inst(&[2], Op::Dup(V(1))),
+                    inst(&[3], Op::Call(Target::Extern(sym("consume_r")), vec![V(2)])),
+                    inst(&[4], Op::Field(V(1), 0)),
+                ],
+                Term::Return(V(4)),
+            )],
+        );
+        l8.layouts.push(heap_box.clone());
+        l8.sigs.push(Signature::normal(vec![R], U));
+        l8.externs.insert(sym("consume_r"), Sig(1));
+        bad(&l8, "call consumes alias with live borrow");
+
+        // Negative 9: smuggling a `Dup` of a borrowed parameter into a locally
+        // allocated cell, projecting it back out, and consuming it while the
+        // borrowed parameter is still live (`child_unknown` must taint the cell).
+        let mut l9 = prog(
+            Signature::normal(vec![BR], I),
+            vec![BR, R, rbox, BR, R, U, I],
+            vec![block(
+                &[0],
+                vec![
+                    inst(&[1], Op::Dup(V(0))),
+                    inst(&[2], Op::Pack(Layout(2), vec![V(1)])),
+                    inst(&[3], Op::Field(V(2), 0)),
+                    inst(&[4], Op::Dup(V(3))),
+                    inst(&[], Op::Drop(V(2))),
+                    inst(&[5], Op::Call(Target::Extern(sym("consume_r")), vec![V(4)])),
+                    inst(&[6], Op::Field(V(0), 0)),
+                ],
+                Term::Return(V(6)),
+            )],
+        );
+        l9.layouts.push(heap_box.clone());
+        l9.sigs.push(Signature::normal(vec![R], U));
+        l9.externs.insert(sym("consume_r"), Sig(1));
+        bad(&l9, "call consumes alias with live borrow");
+
+        // Negative 10: consuming a `Dup` of a projected field of an acquired
+        // call result while that local projected field borrow is still live.
+        let mut l10 = prog(
+            Signature::normal(vec![], I),
+            vec![rbox, BR, R, U, I],
+            vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Extern(sym("get_box")), vec![])),
+                    inst(&[1], Op::Field(V(0), 0)),
+                    inst(&[2], Op::Dup(V(1))),
+                    inst(&[3], Op::Call(Target::Extern(sym("consume_r")), vec![V(2)])),
+                    inst(&[4], Op::Field(V(1), 0)),
+                    inst(&[], Op::Drop(V(0))),
+                ],
+                Term::Return(V(4)),
+            )],
+        );
+        l10.layouts.push(heap_box);
+        l10.sigs.push(Signature::normal(vec![], rbox));
+        l10.sigs.push(Signature::normal(vec![R], U));
+        l10.externs.insert(sym("get_box"), Sig(1));
+        l10.externs.insert(sym("consume_r"), Sig(2));
+        bad(&l10, "call consumes alias with live borrow");
     }
     #[test]
     fn dual_inline() {
@@ -785,34 +1070,6 @@ mod tests {
     }
 
     #[test]
-    fn indirect_typed_call() {
-        let mut l = prog(
-            Signature::normal(vec![I], I),
-            vec![I, Val::copy(Rep::FnPtr(Sig(0))), I],
-            vec![block(
-                &[0],
-                vec![
-                    inst(&[1], Op::FnRef(sym("other"))),
-                    inst(&[2], Op::Call(Target::Indirect(V(1), Sig(0)), vec![V(0)])),
-                ],
-                Term::Return(V(2)),
-            )],
-        );
-        l.funcs.insert(
-            sym("other"),
-            Fun {
-                sig: Sig(0),
-                entry: B(0),
-                vals: vec![I],
-                blocks: vec![block(&[0], vec![], Term::Return(V(0)))],
-            },
-        );
-        ok(&l);
-        l.sigs.push(Signature::normal(vec![I], I));
-        fun(&mut l).blocks[0].insts[1].1 = Op::Call(Target::Indirect(V(1), Sig(1)), vec![V(0)]);
-        bad(&l, "unknown/unverified target");
-    }
-    #[test]
     fn fbip_callee_summary() {
         let mut l = prog(
             Signature::normal(vec![I], I),
@@ -902,7 +1159,7 @@ mod tests {
             ),
             inst(
                 &[],
-                Op::ArmFinally(V(2), Target::Direct(sym("cleanup")), vec![V(0)]),
+                Op::ArmFinally(V(2), sym("cleanup"), vec![V(0)]),
             ),
         ];
         // Normal path (block 1): run finalizer, pop prompt, return.
@@ -1099,26 +1356,25 @@ mod tests {
         let label = Label {
             effect: sym("E"),
             args: vec![],
-            instance: Instance::Ambient,
         };
-        // Normative Dup-outside-Mask (`dup { mask }`) and standalone `dup` are ALLOWED!
+        // A contraction outside a mask, and one on its own, are allowed.
         let l = prog(
             Signature::normal(vec![EV], U),
             vec![EV, EV, EV, EV, EV, U],
             vec![block(
                 &[0],
                 vec![
-                    inst(&[1], Op::DupEvidence(V(0), label.clone())),
+                    inst(&[1], Op::Reindex(V(0), label.clone(), vec![0], 0)),
                     inst(&[2], Op::Mask(V(1), label.clone())),
                     inst(&[3], Op::Mask(V(0), label.clone())),
-                    inst(&[4], Op::DupEvidence(V(3), label.clone())),
+                    inst(&[4], Op::Reindex(V(3), label.clone(), vec![0], 0)),
                     unit(5),
                 ],
                 Term::Return(V(5)),
             )],
         );
         ok(&l);
-        // Joining mismatched Mask/Dup evidence depths across CFG branches is still rejected.
+        // Joining mismatched Mask/Reindex evidence across CFG branches is still rejected.
         let l_bad_join = prog(
             Signature::normal(vec![EV, C], U),
             vec![EV, C, EV, EV, U],
@@ -1126,7 +1382,7 @@ mod tests {
                 block(&[0, 1], vec![], Term::Branch(V(1), edge(1, &[]), edge(2, &[]))),
                 block(
                     &[],
-                    vec![inst(&[2], Op::DupEvidence(V(0), label))],
+                    vec![inst(&[2], Op::Reindex(V(0), label, vec![0], 0))],
                     Term::Jump(edge(3, &[2])),
                 ),
                 block(&[], vec![], Term::Jump(edge(3, &[0]))),
@@ -1155,12 +1411,14 @@ mod tests {
                         name: put_sym.clone(),
                         params: vec![t_var],
                         result: T(0),
+                        multi: false,
                         abort: false,
                     },
                     EffectOpDecl {
                         name: get_sym.clone(),
                         params: vec![],
                         result: t_var,
+                        multi: false,
                         abort: false,
                     },
                 ],
@@ -1169,7 +1427,6 @@ mod tests {
         let lbl = Label {
             effect: eff_sym,
             args: vec![Arg::Type(t_i64)],
-            instance: Instance::Ambient,
         };
         // expr 1: lit 42 : Int
         m.exprs.push(Expr {
@@ -1186,7 +1443,7 @@ mod tests {
                 tail: None,
             },
             span: S,
-            op: M::Perform(lbl.clone(), get_sym, vec![]),
+            op: M::Perform(lbl.clone(), get_sym, None, vec![]),
         });
         // expr 3: Perform State[Int].put(42) : ()
         m.exprs.push(Expr {
@@ -1196,7 +1453,7 @@ mod tests {
                 tail: None,
             },
             span: S,
-            op: M::Perform(lbl.clone(), put_sym.clone(), vec![E(1)]),
+            op: M::Perform(lbl.clone(), put_sym.clone(), None, vec![E(1)]),
         });
         // expr 0: let _ = put(42); let _ = get(); () (references t_f64 via dummy lit so seen_t matches)
         m.exprs.push(Expr {
@@ -1375,7 +1632,6 @@ mod tests {
         let label = Label {
             effect: sym("E"),
             args: vec![],
-            instance: Instance::Ambient,
         };
         // 1. Returning Evidence rejected
         let l_ret = prog(
@@ -1397,7 +1653,7 @@ mod tests {
             align: 8,
             fields: vec![EV],
             offsets: vec![0],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 1),
             allocation_class: 0,
         });
         bad(&l_pod, "invalid layout 2");
@@ -1407,7 +1663,7 @@ mod tests {
         l_hst.handlers[0].state = Some(EV);
         bad(&l_hst, "invalid handler state");
 
-        // 4. TailCall passing a local Mask/DupEvidence frame rejected
+        // 4. TailCall passing a local Mask/Reindex frame rejected
         let mut l_tail = prog(
             Signature::normal(vec![EV], U),
             vec![EV, EV],
@@ -1438,7 +1694,7 @@ mod tests {
                     &[2],
                     vec![
                         inst(&[3], Op::Mask(V(2), label.clone())),
-                        inst(&[4], Op::DupEvidence(V(3), label.clone())),
+                        inst(&[4], Op::Reindex(V(3), label.clone(), vec![0], 0)),
                     ],
                     Term::Branch(V(1), edge(1, &[4]), edge(2, &[])),
                 ),
@@ -1447,7 +1703,7 @@ mod tests {
         );
         bad(&l_cyc, "cyclic or overwritten live local evidence frame");
 
-        // 6. @fbip(0) Mask/DupEvidence passes (stack-allocated KtEvFrame, 0 heap allocs)
+        // 6. @fbip(0) Mask/Reindex passes (stack-allocated KtEvFrame, 0 heap allocs)
         let mut s_fbip = Signature::normal(vec![EV], U);
         s_fbip.fbip = true;
         let l_fbip_ok = prog(
@@ -1457,7 +1713,7 @@ mod tests {
                 &[0],
                 vec![
                     inst(&[1], Op::Mask(V(0), label.clone())),
-                    inst(&[2], Op::DupEvidence(V(1), label)),
+                    inst(&[2], Op::Reindex(V(1), label, vec![0], 0)),
                     unit(3),
                 ],
                 Term::Return(V(3)),
@@ -1471,19 +1727,8 @@ mod tests {
         let skolem_lbl = Label {
             effect: sym("ScopedE"),
             args: vec![],
-            instance: Instance::Skolem(Binder(0)),
         };
-        // Skolem handler with scoped_instance = false must fail.
-        let mut l_bad_h = drop_prog();
-        l_bad_h.handlers.push(HandlerDesc {
-            label: skolem_lbl.clone(),
-            scoped_instance: false,
-            clauses: vec![],
-            state: None,
-        });
-        bad(&l_bad_h, "scoped_instance = true");
-
-        // Mask on Skolem label WITHOUT active scoped prompt must fail.
+        // Mask on a scoped label WITHOUT active scoped prompt must fail.
         let mut l_no_prompt = prog(
             Signature::normal(vec![EV], U),
             vec![EV, EV, U],
@@ -1501,7 +1746,7 @@ mod tests {
         });
         bad(&l_no_prompt, "lacks active scoped prompt");
 
-        // Mask + DupEvidence on Skolem label WHILE its scoped prompt is active succeeds!
+        // Mask + Reindex on a scoped label WHILE its scoped prompt is active succeeds!
         let mut l_ok = prog(
             Signature::normal(vec![], U),
             vec![P, EV, EV, EV, U],
@@ -1520,7 +1765,7 @@ mod tests {
                         },
                     ),
                     inst(&[2], Op::Mask(V(1), skolem_lbl.clone())),
-                    inst(&[3], Op::DupEvidence(V(2), skolem_lbl.clone())),
+                    inst(&[3], Op::Reindex(V(2), skolem_lbl.clone(), vec![0], 0)),
                     inst(&[], Op::PopPrompt(V(0))),
                     unit(4),
                 ],
@@ -1625,19 +1870,18 @@ mod tests {
         let e = verify_lir_for_emission(&l_uniq).unwrap_err();
         assert!(e.iter().any(|s| s.contains("unique_params")), "{e:?}");
 
-        // 6. Invalid: clause taking non-marshalable FnPtr parameter
-        let fn_v = Val::copy(Rep::FnPtr(Sig(0)));
-        let l_fnptr = mk_handler_lir(
+        // 6. Invalid: clause taking a non-marshalable (evidence) argument
+        let l_ev_arg = mk_handler_lir(
             None,
-            Signature::normal(vec![EV, fn_v], U),
+            Signature::normal(vec![EV, I, EV], U),
             Fun {
                 sig: Sig(1),
                 entry: B(0),
-                vals: vec![EV, fn_v, U],
-                blocks: vec![block(&[0, 1], vec![unit(2)], Term::Return(V(2)))],
+                vals: vec![EV, I, EV, U],
+                blocks: vec![block(&[0, 1, 2], vec![unit(3)], Term::Return(V(3)))],
             },
         );
-        let e = verify_lir_for_emission(&l_fnptr).unwrap_err();
+        let e = verify_lir_for_emission(&l_ev_arg).unwrap_err();
         assert!(e.iter().any(|s| s.contains("not KtValue-marshalable")), "{e:?}");
     }
 
@@ -1706,7 +1950,7 @@ mod tests {
             align: 8,
             fields: vec![I],
             offsets: vec![0],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 1),
             allocation_class: 0,
         });
         l_pod.handlers[0].state = Some(pod_v);
@@ -1748,7 +1992,7 @@ mod tests {
     fn f9_pod_dual_singleton_tag_enforced() {
         // Dual with >1 tags rejected
         let mut l_dual = drop_prog();
-        l_dual.layouts[1].tags = BTreeSet::from([0, 1]);
+        l_dual.layouts[1].tag_slots = LayoutDef::every_slot([0, 1], l_dual.layouts[1].fields.len());
         bad(&l_dual, "invalid layout 1");
 
         // Pod with >1 tags rejected
@@ -1759,13 +2003,13 @@ mod tests {
             align: 8,
             fields: vec![I],
             offsets: vec![0],
-            tags: BTreeSet::from([0, 1]),
+            tag_slots: LayoutDef::every_slot([0, 1], 1),
             allocation_class: 0,
         });
         bad(&l_pod, "invalid layout 2");
 
         // Pod with single non-zero tag accepted
-        l_pod.layouts[2].tags = BTreeSet::from([7]);
+        l_pod.layouts[2].tag_slots = LayoutDef::every_slot([7], l_pod.layouts[2].fields.len());
         ok(&l_pod);
     }
 
@@ -1779,7 +2023,7 @@ mod tests {
             align: 8,
             fields: vec![],
             offsets: vec![],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 0),
             allocation_class: 0,
         });
         bad(&l_ovf8, "invalid layout 2");
@@ -1792,7 +2036,7 @@ mod tests {
             align: 32,
             fields: vec![],
             offsets: vec![],
-            tags: BTreeSet::from([0]),
+            tag_slots: LayoutDef::every_slot([0], 0),
             allocation_class: 0,
         });
         bad(&l_ovf32, "invalid layout 2");
