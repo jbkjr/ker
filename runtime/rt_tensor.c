@@ -1,7 +1,5 @@
 #if defined(__clang__)
 # pragma STDC FP_CONTRACT OFF
-#elif defined(__GNUC__)
-# pragma GCC optimize ("fp-contract=off")
 #endif
 #if defined(__APPLE__)
 # ifndef _DARWIN_C_SOURCE

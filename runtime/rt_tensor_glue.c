@@ -5,8 +5,6 @@
  * oracle's order and rounding rules. */
 #if defined(__clang__)
 # pragma STDC FP_CONTRACT OFF
-#elif defined(__GNUC__)
-# pragma GCC optimize ("fp-contract=off")
 #endif
 #include "rt_tensor_glue.h"
 #include "rt_round.h"

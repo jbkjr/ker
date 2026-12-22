@@ -1,8 +1,8 @@
-/* No fused multiply-add: `array::dot` rounds each step, like the evaluator. */
+/* No fused multiply-add: `array::dot` rounds each step, like the evaluator.
+ * Clang fuses within an expression unless told not to. GCC does not under
+ * `-std=c11`, which every build of the runtime passes. */
 #if defined(__clang__)
 # pragma STDC FP_CONTRACT OFF
-#elif defined(__GNUC__)
-# pragma GCC optimize ("fp-contract=off")
 #endif
 #if defined(__APPLE__)
 # ifndef _DARWIN_C_SOURCE
