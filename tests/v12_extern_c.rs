@@ -2493,6 +2493,14 @@ fn native_test_cache_keys_include_preload_and_framework_env_vars() {
         ("DYLD_FALLBACK_FRAMEWORK_PATH", "/nonexistent/fbfw"),
     ] {
         let r = run_env(&[(var, val)]);
+        // Where the loader inserts the library into the compiler as well
+        // (macOS with System Integrity Protection off, as on hosted
+        // runners), a compiler built for another architecture cannot load
+        // it and the build fails. The cache has been missed by then.
+        if var == preload && r.code != 0 && r.out.contains("E_CC_FAILED") && r.out.contains("could not be loaded") {
+            r.mentions("0 hit(s), 1 ran");
+            continue;
+        }
         r.ok().mentions("0 hit(s), 1 ran");
     }
 }
