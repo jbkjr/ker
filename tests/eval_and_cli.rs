@@ -1140,6 +1140,48 @@ fn c10_native_runs_leave_nothing_in_the_temp_dir() {
     }
 }
 
+/// A caller that gives up on a run often stops only the process it started,
+/// with a signal that process cannot catch. The program must end with it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_native_program_ends_with_the_ker_run_that_started_it() {
+    use std::io::{BufRead, BufReader, Read};
+    let dir = TempDir::new("run-ends");
+    let tmp = dir.0.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    // Announces itself, then waits for input that never comes. It runs for
+    // as long as this test holds its stdin open: it cannot end early, and it
+    // cannot be left behind when the test ends.
+    dir.write("waits.ker", "fn main() -> Unit ! {Console} {\n  eprintln(\"ready\")\n  let _ = read_line()\n  ()\n}\n");
+    let mut ker = Command::new(env!("CARGO_BIN_EXE_ker"))
+        .args(["run", "--native-only", "waits.ker"])
+        .current_dir(&dir.0)
+        .env("TMPDIR", &tmp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // `Child::wait` would close stdin, and the program would then end
+    // without being stopped.
+    let stdin = ker.stdin.take().unwrap();
+    let mut line = String::new();
+    BufReader::new(ker.stderr.take().unwrap()).read_line(&mut line).unwrap();
+    assert_eq!(line, "ready\n");
+    ker.kill().unwrap();
+    ker.wait().unwrap();
+    // The program inherited stdout, and the pipe ends only when nothing
+    // holds it any more.
+    let mut stdout = ker.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = stdout.read_to_end(&mut Vec::new());
+        let _ = tx.send(());
+    });
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(30)).is_ok(), "the program outlived `ker run`");
+    drop(stdin);
+}
+
 #[test]
 fn a5_a11_runtime_contract_check_and_record_dispatch() {
     let e = trap("fn ignore(k: () -> Int) -> Int { 9 }\nfn f() -> Int\n  ensures result == 1\n{\n  with ignore;\n  1\n}\nfn main() -> Int { f() }\n");

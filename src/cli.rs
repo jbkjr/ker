@@ -1356,7 +1356,7 @@ fn cmd_run(c: &Checked, p: &Program, opts: &Opts, err: &mut dyn Write) -> i32 {
             for w in &report.warnings {
                 let _ = writeln!(err, "warning: {}", w);
             }
-            let status = std::process::Command::new(&report.binary_path).args(&opts.passthrough).status();
+            let status = crate::run_child::status(&report.binary_path, &opts.passthrough);
             drop(dir);
             match status {
                 Ok(s) => exit_code(s),
