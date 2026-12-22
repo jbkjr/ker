@@ -1244,8 +1244,22 @@ KtTensor *kt_tg_conv2d(KtCtx *c, KtTensor *xt, KtTensor *wt, KtStorage *cfgs) {
         for (int64_t o = 0; o < co; o++)
             for (int64_t i = 0; i < ho; i++)
                 for (int64_t j = 0; j < wo; j++) {
+                    if (!x.isint) {
+                        /* The float loop holds nothing of the integer one, which keeps it fast. */
+                        double acc = 0.0;
+                        for (int64_t cc = 0; cc < ci; cc++)
+                            for (int64_t p = 0; p < kh; p++)
+                                for (int64_t q = 0; q < kw; q++) {
+                                    int64_t hh, ww;
+                                    double xv = 0.0;
+                                    if (conv_src(i, p, cf.sh, cf.ph, h, &hh) && conv_src(j, q, cf.sw, cf.pw, wd, &ww))
+                                        xv = x.f[((b * ci + cc) * h + hh) * wd + ww];
+                                    acc += xv * w.f[((o * ci + cc) * kh + p) * kw + q];
+                                }
+                        y.f[k++] = dt_round(x.dt, acc);
+                        continue;
+                    }
                     int64_t iacc = 0;
-                    double facc = 0.0;
                     for (int64_t cc = 0; cc < ci; cc++)
                         for (int64_t p = 0; p < kh; p++)
                             for (int64_t q = 0; q < kw; q++) {
@@ -1253,10 +1267,6 @@ KtTensor *kt_tg_conv2d(KtCtx *c, KtTensor *xt, KtTensor *wt, KtStorage *cfgs) {
                                 int in = conv_src(i, p, cf.sh, cf.ph, h, &hh) && conv_src(j, q, cf.sw, cf.pw, wd, &ww);
                                 size_t xi = in ? (size_t)(((b * ci + cc) * h + hh) * wd + ww) : 0;
                                 size_t wi = (size_t)(((o * ci + cc) * kh + p) * kw + q);
-                                if (!x.isint) {
-                                    facc += (in ? x.f[xi] : 0.0) * w.f[wi];
-                                    continue;
-                                }
                                 /* Stepwise, so an intermediate overflow traps as the evaluator does. */
                                 int64_t prod = 0, sum = 0;
                                 if (__builtin_mul_overflow(in ? x.i[xi] : 0, w.i[wi], &prod) ||
@@ -1270,8 +1280,7 @@ KtTensor *kt_tg_conv2d(KtCtx *c, KtTensor *xt, KtTensor *wt, KtStorage *cfgs) {
                                 }
                                 iacc = sum;
                             }
-                    if (x.isint) y.i[k++] = iacc;
-                    else y.f[k++] = dt_round(x.dt, facc);
+                    y.i[k++] = iacc;
                 }
     d_free(&x);
     d_free(&w);
