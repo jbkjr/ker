@@ -738,8 +738,11 @@ fn reserved_shape_syntax() {
 fn reserved_slice_syntax() {
     for src in ["fn f(xs) { xs[1:2] }", "fn f(xs) { xs[:2] }", "fn f(xs) { xs[1:] }", "fn f(m, i) { m[i, 1:2] }"] {
         let d = assert_error(src, "E_RESERVED_SLICE_SYNTAX");
-        assert!(d.message.contains("array::slice"), "{}", d.message);
+        assert!(d.message.contains("`range(a, b).map(fn(i) { xs[i] })`"), "{}", d.message);
     }
+    // What the message says to write instead checks.
+    let c = driver::check_str("t.ker", "fn part(xs: Array[t], a: Int, b: Int) -> Array[t] { range(a, b).map(fn(i) { xs[i] }) }");
+    assert!(c.ok(), "{}", c.render());
     // No `f[T](x)` type application: `f[Int](x)` is an index then a call.
     let e = tail_of("f[Int](x)");
     assert!(matches!(&e.kind, ExprKind::Call(callee, _) if matches!(callee.kind, ExprKind::Index(..))));
