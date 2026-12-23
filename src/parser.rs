@@ -2228,7 +2228,7 @@ impl<'a> Parser<'a> {
             p.error_code(
                 "E_RESERVED_SLICE_SYNTAX",
                 span,
-                "Slice syntax `e[a:b]` is reserved for `std::tensor` (Ker v0.8). Use `array::slice(xs, a, b)` for arrays.",
+                "Slice syntax `e[a:b]` is reserved for `std::tensor` (Ker v0.8). For part of an array, write `range(a, b).map(fn(i) { xs[i] })`.",
             )
         };
         if self.at(&Tok::Colon) {
