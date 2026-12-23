@@ -275,7 +275,13 @@ patterns must be irrefutable (`E_REFUTABLE_PATTERN`).
 
 ### 4.6 Totality
 
-A function without `Div` in its row must terminate:
+The word `total` on a function or a trait method promises that it
+terminates, and so does a function type marked `total` or with its effects
+written out without `Div` (`() -> Int ! {}`; a row variable in them may still
+stand for `Div`). The effects written on a plain `fn` declaration promise
+nothing: a `pub fn` not declared `total` may run forever whatever it writes,
+and a private top-level one is judged by its body. Code that must terminate
+keeps to these rules, and a plain `fn` that breaks one has `Div`:
 
 * **D1** recursion must shrink a value. Functions that call each other,
   directly, through functions they are handed to, or through the trait
@@ -327,8 +333,12 @@ A function without `Div` in its row must terminate:
   fixed limits on the size of the arguments it follows and the number of
   declarations it visits, and giving up counts as self-referential.
 
-A violation is `E_DIVERGENCE` with a machine-applicable repair adding
-`! {Div}`. `Div` propagates through callers like any effect.
+A violation in a function declared `total` is `E_NOT_TOTAL`, with a repair
+(applicability `authority-change`) that drops the word when the function is a
+top-level one; a `decreases` measure that is not proved there is
+`E_TOTAL_OBLIGATION`. In an impl of a `total` trait method, and where a
+`total fn` calls a function that may not terminate, it is `E_DIVERGENCE`,
+with a hint and no repair. `Div` propagates through callers like any effect.
 
 ### 4.7 Contracts
 
