@@ -1665,8 +1665,8 @@ fn a_native_test_ends_with_the_ker_test_that_started_it() {
     use std::sync::mpsc::{channel, RecvTimeoutError};
     use std::time::Duration;
     let t = Temp::new("test-ends");
-    // Holds a FIFO open for writing until the alarm ends it: it cannot be
-    // left behind.
+    // Holds a FIFO open for half a minute and ends by itself: it cannot be
+    // left behind. Opening it for reading as well does not wait for a reader.
     write_native_pkg(
         &t,
         "demo",
@@ -1677,9 +1677,9 @@ fn a_native_test_ends_with_the_ker_test_that_started_it() {
 #include <stdlib.h>
 #include <unistd.h>
 int64_t hold(void) {
-    alarm(30);
-    if (open(getenv("HOLD_FIFO"), O_WRONLY) < 0) return 0;
-    for (;;) pause();
+    if (open(getenv("HOLD_FIFO"), O_RDWR) < 0) return 0;
+    sleep(30);
+    return 1;
 }
 "#,
     );
@@ -1716,7 +1716,7 @@ int64_t hold(void) {
     }
     ker.kill().unwrap();
     ker.wait().unwrap();
-    // Well before the alarm, which would end the program as well.
+    // Well before the program ends by itself.
     assert!(rx.recv_timeout(Duration::from_secs(15)).is_ok(), "the test program outlived `ker test`");
 }
 
