@@ -165,16 +165,20 @@ mod supervised {
     }
 
     /// Reads both pipes to their ends at the same time, so that a program
-    /// that fills one of them is not blocked.
-    fn read_both(out: OwnedFd, err: OwnedFd) -> io::Result<(Vec<u8>, Vec<u8>)> {
-        fn read(end: OwnedFd) -> io::Result<Vec<u8>> {
+    /// that fills one of them is not blocked. Calls `stop` as soon as either
+    /// cannot be read, and returns when both have reached their ends.
+    fn read_both(out: OwnedFd, err: OwnedFd, stop: impl Fn() + Sync) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let read = |end: OwnedFd| -> io::Result<Vec<u8>> {
             let mut bytes = Vec::new();
-            File::from(end).read_to_end(&mut bytes)?;
+            File::from(end).read_to_end(&mut bytes).inspect_err(|_| stop())?;
             Ok(bytes)
-        }
-        let err = std::thread::Builder::new().spawn(move || read(err))?;
-        let out = read(out)?;
-        Ok((out, err.join().expect("reading a pipe does not panic")?))
+        };
+        std::thread::scope(|scope| {
+            let err = std::thread::Builder::new().spawn_scoped(scope, || read(err)).inspect_err(|_| stop())?;
+            let out = read(out);
+            let err = err.join().expect("reading a pipe does not panic");
+            Ok((out?, err?))
+        })
     }
 
     fn errno() -> c_int {
@@ -249,13 +253,14 @@ mod supervised {
         drop(life_from);
         drop(report);
         drop(streams);
-        let captured = capture.map_or(Ok(Default::default()), |(out, err)| read_both(out, err));
+        let life = Mutex::new(Some(life));
+        let close_lifeline = || drop(life.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take());
         // A program whose output cannot be read is stopped, not waited for.
-        let life = captured.is_ok().then_some(life);
+        let captured = capture.map_or(Ok(Default::default()), |(out, err)| read_both(out, err, &close_lifeline));
         let mut bytes = [0u8; std::mem::size_of::<Report>()];
         let read = File::from(report_from).read_exact(&mut bytes);
         // The holder ends now if it has not already, and the supervisor waits for nothing else.
-        drop(life);
+        close_lifeline();
         // SAFETY: `supervisor` is this process's child, not yet collected.
         unsafe { collect(supervisor) };
         let (stdout, stderr) = captured?;
