@@ -337,8 +337,9 @@ A violation in a function declared `total` is `E_NOT_TOTAL`, with a repair
 (applicability `authority-change`) that drops the word when the function is a
 top-level one; a `decreases` measure that is not proved there is
 `E_TOTAL_OBLIGATION`. In an impl of a `total` trait method, and where a
-`total fn` calls a function that may not terminate, it is `E_DIVERGENCE`,
-with a hint and no repair. `Div` propagates through callers like any effect.
+`total fn` calls a function that may not terminate and lacks no other
+effect for the call, it is `E_DIVERGENCE`, with a hint and no repair. `Div`
+propagates through callers like any effect.
 
 ### 4.7 Contracts
 
