@@ -37,7 +37,10 @@ impl BuiltCommandExt for Command {
     }
 }
 
-fn retry_busy<T>(mut start: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+/// `start`, tried again for as long as it fails with
+/// [`io::ErrorKind::ExecutableFileBusy`], up to a few seconds. Any other
+/// result is returned as it is, at once.
+pub fn retry_busy<T>(mut start: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let deadline = Instant::now() + BUSY_RETRY_BUDGET;
     loop {
         match start() {

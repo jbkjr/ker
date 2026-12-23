@@ -1468,19 +1468,35 @@ fn main() ! Console {{
     }
 }
 
+/// A start that the system refuses as busy is tried again; any other result,
+/// good or bad, is returned from the first try.
 #[test]
-fn built_command_retries_while_executable_is_open_for_writing() {
+fn only_a_busy_start_is_tried_again() {
+    use std::io::{Error, ErrorKind};
+    let mut tries = 0;
+    let third = common::retry_busy(|| {
+        tries += 1;
+        if tries < 3 { Err(Error::from(ErrorKind::ExecutableFileBusy)) } else { Ok(tries) }
+    });
+    assert_eq!(third.unwrap(), 3);
+    let mut tries = 0;
+    let missing: std::io::Result<()> = common::retry_busy(|| {
+        tries += 1;
+        Err(Error::from(ErrorKind::NotFound))
+    });
+    assert_eq!((missing.unwrap_err().kind(), tries), (ErrorKind::NotFound, 1));
+}
+
+/// A program still open for writing when it is started runs once the writer
+/// lets go. Linux refuses such a start; macOS does not, and there this only
+/// shows that the program runs.
+#[test]
+fn a_program_open_for_writing_is_started_once_the_writer_lets_go() {
     let p = source("fn main() -> Unit ! {Console} { println(\"ready\") }");
     let (_t, bin, _) = build(&p, 0, false, &[]);
-    let writer = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&bin)
-        .expect("open built binary for writing");
-    if cfg!(target_os = "linux") {
-        let err = Command::new(&bin)
-            .output()
-            .expect_err("Linux refuses to execute a file open for writing");
-        assert_eq!(err.kind(), std::io::ErrorKind::ExecutableFileBusy);
+    let writer = std::fs::OpenOptions::new().write(true).open(&bin).expect("open the built program for writing");
+    if let Err(refused) = Command::new(&bin).output() {
+        assert_eq!(refused.kind(), std::io::ErrorKind::ExecutableFileBusy);
     }
     let releaser = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(200));
