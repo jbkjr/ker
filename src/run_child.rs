@@ -166,7 +166,7 @@ mod supervised {
 
     /// Reads both pipes to their ends at the same time, so that a program
     /// that fills one of them is not blocked. Calls `stop` as soon as either
-    /// cannot be read, and returns when both have reached their ends.
+    /// cannot be read, and returns when no read it started is still going.
     fn read_both(out: OwnedFd, err: OwnedFd, stop: impl Fn() + Sync) -> io::Result<(Vec<u8>, Vec<u8>)> {
         let read = |end: OwnedFd| -> io::Result<Vec<u8>> {
             let mut bytes = Vec::new();
