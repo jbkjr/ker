@@ -7,8 +7,12 @@
 //!   with `test` blocks must pass `ker test`; runnable examples (all except the intentional
 //!   typed-hole demo `06_typed_hole_demo.ker`) must pass `ker run`.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use common::BuiltCommandExt;
 
 use ker::driver;
 use ker::eval::{self, CaptureHost};
@@ -180,7 +184,7 @@ fn check_doc_snippets_inner(rel_path: &str, min_blocks: usize, native_parity: bo
                     )
                     .unwrap_or_else(|e| panic!("doc snippet {} failed native build: {}", label, e));
                     let out = Command::new(&report.binary_path)
-                        .output()
+                        .output_built()
                         .expect("run native doc snippet");
                     assert!(
                         out.status.success(),

@@ -1,3 +1,6 @@
+mod common;
+
+use common::BuiltCommandExt;
 use ker::{
     core_ir::Program,
     driver, lower,
@@ -72,7 +75,7 @@ fn execute(p: &Program, reuse: bool, sanitize: bool, stats: bool) -> Result<Outp
             },
         )
         .env("UBSAN_OPTIONS", "halt_on_error=1")
-        .output()
+        .output_built()
         .unwrap())
 }
 fn success(o: Output) -> String {
@@ -459,7 +462,7 @@ fn honest_benchmarks() {
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         let mut samples = Vec::new();
         for _ in 0..3 {
-            let s = command(&mut Command::new(&report.binary_path));
+            let s = success(Command::new(&report.binary_path).output_built().unwrap());
             assert!(!s.contains("STATS"));
             if name == "reverse_timing" {
                 assert_eq!(field(&s, "checksum"), asc);
@@ -729,7 +732,7 @@ fn main() ! Console {
     assert_eq!(host.stdout, "panic lower\npanic lower\n[\"ok1\", \"ok2\"]\n");
     let (_tmp, bin, _) = build(&p, 2, true, &[]);
     for workers in ["1", "2", "4"] {
-        let out = success(sanitizers(Command::new(&bin).env("KER_THREADS", workers)).output().unwrap());
+        let out = success(sanitizers(Command::new(&bin).env("KER_THREADS", workers)).output_built().unwrap());
         assert_eq!(stat(&out, "exit", "live_bytes"), 0, "{out}");
         assert!(out.starts_with(&host.stdout), "KER_THREADS={workers}: {out}");
     }
@@ -932,7 +935,7 @@ fn large_frames_trap_cleanly() {
     let p = source(&large_frame_source(300));
     for (opt, sanitize) in [(0, false), (2, false), (2, true), (0, true)] {
         let (_t, bin, _) = build(&p, opt, sanitize, &[]);
-        let o = sanitizers(&mut Command::new(bin)).output().unwrap();
+        let o = sanitizers(&mut Command::new(bin)).output_built().unwrap();
         trapped(
             &o,
             "stack overflow",
@@ -954,7 +957,7 @@ fn large_frames_trap_cleanly() {
             "expected a frame over 1 MiB: {:?}",
             r.warnings
         );
-        Command::new(r.binary_path).output().unwrap()
+        Command::new(r.binary_path).output_built().unwrap()
     });
     trapped(&o, "stack overflow", "frame over 1 MiB");
 }
@@ -974,17 +977,15 @@ fn main() -> Unit ! {Console} { println(show(sum_to(500))); println(show(sum_to(
         for opt in [0, 2] {
             let (_t, bin, _) = build(p, opt, false, &["-DKT_STACK_THREAD=0"]);
             for limit_kb in [None, Some(2048), Some(1024), Some(512)] {
-                let mut c = match limit_kb {
-                    None => Command::new(&bin),
-                    Some(kb) => {
-                        let mut c = Command::new("sh");
-                        c.arg("-c")
-                            .arg(format!("ulimit -s {kb} && exec \"$0\""))
-                            .arg(&bin);
-                        c
-                    }
+                let o = match limit_kb {
+                    None => Command::new(&bin).output_built().unwrap(),
+                    Some(kb) => Command::new("sh")
+                        .arg("-c")
+                        .arg(format!("ulimit -s {kb} && exec \"$0\""))
+                        .arg(&bin)
+                        .output()
+                        .unwrap(),
                 };
-                let o = c.output().unwrap();
                 let what = format!("{name} opt={opt} stack={limit_kb:?} KiB");
                 trapped(&o, "stack overflow", &what);
                 if name == "deep" {
@@ -1179,7 +1180,7 @@ fn long_straight_line_function() {
         let p = source(&s);
         [0, 2].map(|opt| {
             let (_t, bin, ms) = build(&p, opt, false, &[]);
-            (opt, ms, Command::new(bin).output().unwrap())
+            (opt, ms, Command::new(bin).output_built().unwrap())
         })
     });
     for (opt, ms, o) in results {
@@ -1212,7 +1213,7 @@ fn main() -> Unit ! {{Console}} {{
         let (_t, bin, ms) = build(&p, opt, false, &[]);
         let max_ms = if std::env::var_os("CI").is_some() { 30_000 } else { 5_000 };
         assert!(ms < max_ms, "opt={opt}: the C compiler took {ms} ms (limit {max_ms} ms)");
-        let out = success(Command::new(bin).output().unwrap());
+        let out = success(Command::new(bin).output_built().unwrap());
         assert!(out.starts_with(&format!("{N} {expected}\n")), "opt={opt}: {out}");
         assert_eq!(stat(&out, "exit", "live_bytes"), 0, "opt={opt}: {out}");
     }
@@ -1260,7 +1261,7 @@ fn main() -> Unit ! {{Console}} {{
     let expected = format!("156 56 55 1a22c 18\n({})\n", shown.join(", "));
     for (opt, sanitize) in [(2, true), (0, true), (0, false)] {
         let (_t, bin, _) = build(&p, opt, sanitize, &[]);
-        let out = success(sanitizers(&mut Command::new(bin)).output().unwrap());
+        let out = success(sanitizers(&mut Command::new(bin)).output_built().unwrap());
         assert!(out.starts_with(&expected), "opt={opt} sanitize={sanitize}: {out}");
         assert_eq!(stat(&out, "exit", "live_bytes"), 0, "{out}");
     }
@@ -1272,7 +1273,7 @@ fn with_input(bin: &Path, input: &[u8]) -> Output {
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .spawn()
+        .spawn_built()
         .unwrap();
     child.stdin.take().unwrap().write_all(input).unwrap();
     child.wait_with_output().unwrap()
@@ -1321,7 +1322,7 @@ fn main() -> Unit ! {Console} {
     );
     for opt in [0, 2] {
         let (_t, bin, _) = build(&p, opt, false, &[]);
-        let out = success(Command::new(bin).output().unwrap());
+        let out = success(Command::new(bin).output_built().unwrap());
         assert!(out.starts_with("true false true\n"), "opt={opt}: {out}");
     }
 }
@@ -1462,9 +1463,32 @@ fn main() ! Console {{
                 }
             }
         }
-        let out = success(Command::new(&options.output).output().unwrap());
+        let out = success(Command::new(&options.output).output_built().unwrap());
         assert_eq!(out, "iso:120\npar:120\nfin:1\n", "sanitize={sanitize}: {out}");
     }
+}
+
+#[test]
+fn built_command_retries_while_executable_is_open_for_writing() {
+    let p = source("fn main() -> Unit ! {Console} { println(\"ready\") }");
+    let (_t, bin, _) = build(&p, 0, false, &[]);
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&bin)
+        .expect("open built binary for writing");
+    if cfg!(target_os = "linux") {
+        let err = Command::new(&bin)
+            .output()
+            .expect_err("Linux refuses to execute a file open for writing");
+        assert_eq!(err.kind(), std::io::ErrorKind::ExecutableFileBusy);
+    }
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(writer);
+    });
+    let out = success(Command::new(&bin).output_built().unwrap());
+    releaser.join().unwrap();
+    assert!(out.starts_with("ready\n"), "{out}");
 }
 
 /// The C compiler the tests use: `$CC` (which may carry arguments), else `cc`.
