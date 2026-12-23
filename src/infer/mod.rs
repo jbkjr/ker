@@ -1922,6 +1922,10 @@ impl<'r> Infer<'r> {
                 sc.preds = preds.iter().map(|p| p.map(&mut |t| gen_rigid(t, &rigid_vars))).collect();
                 self.pre_schemes.insert(d, (sc.clone(), rigid_vars.clone()));
                 self.out.schemes.insert(d, sc);
+                if let (true, Some(rw)) = (f.is_total, &f.row) {
+                    let own = self.row_in(rw, m, &mut scope, Mode::Flex);
+                    self.check_total_effects(m, &own, rw.span);
+                }
                 // An impl method has its trait method's row: it may diverge
                 // only when the trait method is unmarked.
                 self.sigs.insert(d, SigInfo { params, ret, row, row_inferred: false, givens, wanted_bounds: vec![], preds, scope, div_infer: false, total: false });
@@ -2738,6 +2742,17 @@ impl<'r> Infer<'r> {
                         self.error("E_DIVERGENCE", u.span, msg).hint = Some(format!("Declare `{}` as `total fn`, or allow `Diverge` in the expected function type.", name));
                     }
                 }
+            }
+        }
+        // The effects a top-level `total fn` writes. (Those of a local
+        // function are checked once its body is inferred; those of a method
+        // and of a function type, which are always written, where they are
+        // read.)
+        for d in scc {
+            let (Some(sig), Some(rw)) = (self.sigs.get(d), self.r.fn_decl(*d).and_then(|f| f.row.as_ref())) else { continue };
+            if sig.total {
+                let own = sig.row.clone();
+                self.check_total_effects(self.r.def(*d).module, &own, rw.span);
             }
         }
         // Only now: a use above may still add `Diverge` to a tail.

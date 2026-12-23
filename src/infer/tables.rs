@@ -534,6 +534,9 @@ impl<'r> Infer<'r> {
                     Some(rw) => self.row_in(rw, t.module, &mut scope, Mode::Fixed),
                     None => Ty::RowEmpty,
                 };
+                if let (true, Some(rw)) = (m.is_total, &m.row) {
+                    self.check_total_effects(t.module, &row, rw.span);
+                }
                 // Hidden `Diverge` (PLAN_V1 §1.3): an unmarked trait method
                 // may diverge; `total fn` promises termination.
                 if !m.is_total {

@@ -1957,6 +1957,7 @@ impl<'r> Infer<'r> {
             self.assoc_deferred.push((p, f.span, self.source, self.def));
         }
         let must_finish = self.r.must_finish(f).is_some();
+        let own_effects = f.row.as_ref().filter(|_| must_finish).map(|rw| (row.clone(), rw.span));
         // TT-2B: a local `fn` with a declared row uses the scoped state of
         // the captured `var`s it touches implicitly (`LocalState` can't be
         // written).
@@ -2001,6 +2002,9 @@ impl<'r> Infer<'r> {
         let outer_preds = self.pred_givens.len();
         self.pred_givens.extend(preds.iter().map(|(p, _)| p.clone()));
         self.fn_body(f, &params, &ret, DivKey::Local(f.id));
+        if let Some((own, at)) = own_effects {
+            self.check_total_effects(self.module, &own, at);
+        }
         // The local `fn` is generalized below: check what its body left
         // pending first, as at the end of a top-level definition.
         self.check_pending_since(marks);

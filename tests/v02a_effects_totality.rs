@@ -570,6 +570,75 @@ fn while_is_not_total() {
     rejects("total fn w(n: Int) -> Int {\n  var i = 0;\n  while i < n {\n    i += 1;\n  };\n  i\n}\n", "E_NOT_TOTAL");
 }
 
+#[test]
+fn a_total_function_may_not_have_diverge_among_its_own_effects() {
+    // One place per row where the word `total` can be written: the program
+    // is refused with `Diverge` in the function's own effects, whatever its
+    // body does, and accepted without.
+    for (place, body) in [
+        ("total fn f() -> Int ROW { BODY }\n", "1"),
+        ("total fn f() -> Int ROW { BODY }\n", "while true {}; 1"),
+        ("total fn f() -> Int ROW { BODY }\n", "f()"),
+        ("pub total fn f() -> Int ROW { BODY }\n", "1"),
+        ("pub(pkg) total fn f() -> Int ROW { BODY }\n", "1"),
+        ("fn main() -> Int { total fn f() -> Int ROW { BODY }; f() }\n", "1"),
+        ("trait A[a] { total fn val(x: a) -> Int ROW }\n", ""),
+        ("trait A[a] { total fn val(x: a) -> Int ROW { BODY } }\n", "1"),
+        ("trait A[a] { fn val(x: a) -> Int }\nimpl A[Int] { total fn val(x) -> Int ROW { BODY } }\n", "x"),
+        ("trait A[a] { total fn val(x: a) -> Int }\nimpl A[Int] { total fn val(x) -> Int ROW { BODY } }\n", "x"),
+    ] {
+        let at = |row: &str, body: &str| place.replace("ROW", row).replace("BODY", body);
+        let c = rejects(&at("! {Diverge}", body), "E_NOT_TOTAL");
+        let d = c.errors().find(|d| d.message.contains("`Diverge` among its effects")).unwrap_or_else(|| panic!("{}", c.render()));
+        assert!(d.message.contains("can't stand together"), "{}", d.message);
+        let hint = d.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("Drop `Diverge`") && hint.contains("drop `total`"), "{hint}");
+        ok(&at("", if body.is_empty() || body == "x" { body } else { "1" }));
+    }
+}
+
+#[test]
+fn every_spelling_of_diverge_contradicts_total() {
+    // The effects are read as resolved: a bare label, the older name `Div`,
+    // an alias, and a row that goes on in a variable.
+    let alias = "alias Slow = {Diverge}\nalias Slower = {Slow, Console}\n";
+    for row in ["Diverge", "{Div}", "{Console, Diverge}", "Slow", "{Slower}", "{Diverge | e}"] {
+        let c = rejects(&format!("{alias}total fn f(g: () -> Int ! e) -> Int ! {row} {{ 1 }}\n"), "E_NOT_TOTAL");
+        assert_eq!(codes(&c), ["E_NOT_TOTAL"], "{}", c.render());
+        ok(&format!("{alias}fn f(g: () -> Int ! e) -> Int ! {row} {{ 1 }}\n"));
+    }
+    // A program's own effect of that name is another effect.
+    ok("effect Diverge { stop() -> Int }\ntotal fn f() -> Int ! {Diverge} { stop() }\n");
+}
+
+#[test]
+fn a_total_function_may_have_an_effect_variable_and_mention_diverge_in_a_type() {
+    // It finishes if what it is handed does.
+    ok("total fn f(g: () -> Int ! e) -> Int ! e { g() }\n");
+    ok("fn main() -> Int { total fn f(g: () -> Int ! e) -> Int ! e { g() }; f(fn() { while true {}; 1 }) }\n");
+    ok("trait A[a] { total fn val(x: a, g: () -> Int ! e) -> Int ! e }\nimpl A[Int] { total fn val(x, g) -> Int ! e { g() } }\n");
+    // Taking or returning a function that may run forever is not running it.
+    ok("total fn f(g: (Int) -> Int ! {Diverge}) -> Int { 1 }\n");
+    rejects("total fn f(g: (Int) -> Int ! {Diverge}) -> Int { g(1) }\n", "E_DIVERGENCE");
+    ok("total fn make() -> (() -> Unit ! {Diverge}) { fn() { while true {} } }\n");
+}
+
+#[test]
+fn a_function_type_may_not_be_total_and_diverge() {
+    for place in [
+        "fn f(g: TYPE) -> Int { 1 }\n",
+        "struct S { g: TYPE }\n",
+        "alias F = TYPE\nfn f(g: F, h: F) -> F { g }\n",
+        "fn f() -> Int { let g: TYPE = fn(x) { x }; g(1) }\n",
+    ] {
+        let c = rejects(&place.replace("TYPE", "total (Int) -> Int ! {Diverge}"), "E_NOT_TOTAL");
+        assert_eq!(codes(&c), ["E_NOT_TOTAL"], "{}", c.render());
+        ok(&place.replace("TYPE", "total (Int) -> Int"));
+        ok(&place.replace("TYPE", "(Int) -> Int ! {Diverge}"));
+    }
+    ok("fn f(g: total (Int) -> Int ! e) -> Int ! e { g(1) }\n");
+}
+
 // ---------------------------------------------------------------------------
 // Row aliases
 

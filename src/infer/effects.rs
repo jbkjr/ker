@@ -228,6 +228,17 @@ impl<'r> Infer<'r> {
         matches!(self.ctx.last(), Some(EffCtx::Fn { total: true, .. }))
     }
 
+    /// A `total` function's own effects never hold `Diverge`: `total` says
+    /// that it finishes, `Diverge` that it may not. `own` is what its
+    /// declaration (or a function type) in module `m` says they are, and
+    /// `at` is where.
+    pub(super) fn check_total_effects(&mut self, m: usize, own: &Ty, at: Span) {
+        if own.row_parts().0.iter().any(|(l, _)| l == DIVERGE) {
+            let msg = "`total` says that this function always finishes, but `Diverge` among its effects says that it may run forever. The two can't stand together.";
+            self.error_in(m, "E_NOT_TOTAL", at, msg).hint = Some("Drop `Diverge` from the effects if the function always finishes, or drop `total` if it may run forever.".into());
+        }
+    }
+
     pub(super) fn require_div(&mut self, message: &str, span: Span, fix: &str) {
         self.div_reason.get_or_insert_with(|| message.to_string());
         let z = self.s.zonk(&self.ambient);
