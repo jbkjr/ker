@@ -46,6 +46,7 @@ pub mod pkg;
 pub mod proptest;
 pub mod repl;
 pub mod resolve;
+mod run_child;
 pub mod sha256;
 pub mod span;
 pub mod stdlib;

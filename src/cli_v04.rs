@@ -668,7 +668,7 @@ hint: choose another output with `-o PATH`.", t.display());
         for w in &bin.warnings {
             let _ = writeln!(err, "warning: {}", w);
         }
-        let status = std::process::Command::new(&bin.binary_path).args(&opts.passthrough).status();
+        let status = crate::run_child::status(&bin.binary_path, &opts.passthrough);
         drop(run_dir);
         return match status {
             Ok(s) => super::exit_code(s),
