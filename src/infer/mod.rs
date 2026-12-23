@@ -1783,7 +1783,7 @@ impl<'r> Infer<'r> {
                 // module boundary); an unmarked private `fn` has it inferred
                 // from its body (D1 within the module); `total fn` adds
                 // none and D1 must prove termination.
-                let total = f.is_total;
+                let total = r.must_finish(f).is_some();
                 let is_default = di.name.starts_with(crate::resolve::DEFAULT_PREFIX);
                 let boundary_pub = di.is_pub || di.vis.is_pkg_visible();
                 let div_infer = !total && (!boundary_pub || is_default);

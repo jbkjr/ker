@@ -1956,6 +1956,7 @@ impl<'r> Infer<'r> {
         for p in self.proj_log.drain(proj_mark..).collect::<Vec<_>>() {
             self.assoc_deferred.push((p, f.span, self.source, self.def));
         }
+        let must_finish = self.r.must_finish(f).is_some();
         // TT-2B: a local `fn` with a declared row uses the scoped state of
         // the captured `var`s it touches implicitly (`LocalState` can't be
         // written).
@@ -1968,7 +1969,7 @@ impl<'r> Infer<'r> {
             row
         };
         // Hidden `Diverge`: an unmarked local `fn` may diverge.
-        let row = if f.is_total { row } else { Ty::RowExt(DIVERGE.into(), vec![], Box::new(row)) };
+        let row = if must_finish { row } else { Ty::RowExt(DIVERGE.into(), vec![], Box::new(row)) };
         // Hidden `Foreign~unsync`, when this pass over the group knows that
         // the body reaches it (`infer_scc`), as for a top-level `fn`.
         let assumed = self.unsync_assumed.contains(&super::UnsyncOwner::Local(f.id));
@@ -1984,7 +1985,7 @@ impl<'r> Infer<'r> {
         let saved = std::mem::replace(&mut self.ambient, row);
         let saved_div = self.div_ctx();
         self.div_infer = false;
-        self.total = f.is_total;
+        self.total = must_finish;
         self.total_kw = f.total_kw;
         let outer_collectors = std::mem::take(&mut self.collectors);
         let marks = self.pending_marks();
@@ -1994,7 +1995,7 @@ impl<'r> Infer<'r> {
             ret_wrap_parens: f.ret.as_ref().is_some_and(|t| t.needs_row_parens()),
             row: f.row.clone(),
             local: true,
-            total: f.is_total,
+            total: must_finish,
         });
         self.open_local_fns.push(f.id);
         let outer_preds = self.pred_givens.len();

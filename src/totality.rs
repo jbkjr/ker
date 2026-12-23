@@ -157,7 +157,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::*;
-use crate::resolve::{DefId, DefKind, DispatchUse, LocalId, Res, Resolved, TraitId, UseAt, ValueRef};
+use crate::resolve::{DefId, DefKind, DispatchUse, LocalId, MustFinish, Res, Resolved, TraitId, UseAt, ValueRef};
 use crate::span::{SourceId, Span};
 
 mod parametric;
@@ -1048,13 +1048,10 @@ fn group_message(names: &[&str], at: usize, why: &NonTotal) -> String {
 /// function's bound, which a measure does not cover; and in a group of
 /// several functions, where a measure is not checked.
 fn fix_for(r: &Resolved, d: DefId, group: &[DefId], why: &NonTotal) -> Option<String> {
-    let total_method = (r.def(d).kind == DefKind::ImplMethod)
-        .then(|| r.impls.iter().find_map(|i| Some((i.trait_id?, &i.methods.iter().find(|(_, m)| *m == d)?.0))))
-        .flatten()
-        .and_then(|(t, name)| {
-            let tr = r.trait_(t);
-            tr.methods.iter().find(|m| m.name == *name && m.is_total).map(|m| format!("`{}` declares `{}` total, so every impl of it must finish, and neither a `decreases` clause nor dropping `total` applies to it", tr.name, m.name))
-        });
+    let total_method = r.fn_decl(d).and_then(|f| match r.must_finish(f)? {
+        MustFinish::ByTrait(t) => Some(format!("`{}` declares `{}` total, so every impl of it must finish, and neither a `decreases` clause nor dropping `total` applies to it", r.trait_(t).name, f.name)),
+        MustFinish::Written => None,
+    });
     let method = impl_method(r, d).map_or_else(|| "the method".to_string(), |(_, m)| format!("`{m}`"));
     let what: std::borrow::Cow<str> = match why {
         NonTotal::ViaDispatch => match impl_method(r, d) {

@@ -273,7 +273,7 @@ impl<'r> Infer<'r> {
             Some(EffCtx::Fn { ret_span, ret_wrap_parens, row: declared, local, .. }) => {
                 // An impl of a method its trait declares total can't allow
                 // `Diverge`, whatever its own signature says.
-                let fixed = !local && self.def.is_some_and(|d| self.implements_total_method(d));
+                let fixed = !local && self.def.and_then(|d| self.r.must_finish(self.r.fn_decl(d)?)).is_some_and(|m| matches!(m, MustFinish::ByTrait(_)));
                 let repair = if fixed { None } else { self.row_repair(ret_span, ret_wrap_parens, declared.as_ref(), &[DIVERGE.to_string()]) };
                 ("E_DIVERGENCE", format!("{} This function is declared total (no `Diverge` in its effects).", message), repair)
             }
