@@ -225,7 +225,24 @@ impl<'r> Infer<'r> {
     /// row tail is still a flexible inference variable, as in an unannotated
     /// `total fn`).
     fn forbids_div(&self) -> bool {
-        matches!(self.ctx.last(), Some(EffCtx::Fn { total: true, .. }))
+        matches!(self.ctx.last(), Some(EffCtx::Fn { must_finish: Some(_), .. }))
+    }
+
+    /// What else the code in `ctx` can do about a call or loop that may run
+    /// forever, as the end of a hint: a function that must finish may give
+    /// up its own `total`, but not its trait's, and neither may take
+    /// `Diverge` among its effects ([`Self::check_total_effects`]).
+    fn way_out(&self, ctx: &Option<EffCtx>) -> String {
+        match ctx {
+            Some(EffCtx::Fn { must_finish: Some(MustFinish::Written), .. }) => ", or drop `total` from `total fn`".into(),
+            Some(EffCtx::Fn { name, must_finish: Some(MustFinish::ByTrait(t)), .. }) => self.held_by_trait(*t, name),
+            _ => String::new(),
+        }
+    }
+
+    /// The end of a hint for an impl of `name`, which `t` declares `total`.
+    fn held_by_trait(&self, t: TraitId, name: &str) -> String {
+        format!(". `{}` declares `{name}` total, so every impl of it must finish, and neither a `decreases` clause nor dropping `total` changes that", self.r.trait_(t).name)
     }
 
     /// A `total` function's own effects never hold `Diverge`: `total` says
@@ -235,10 +252,15 @@ impl<'r> Infer<'r> {
     pub(super) fn check_total_effects(&mut self, m: usize, own: &Ty, at: Span) {
         if own.row_parts().0.iter().any(|(l, _)| l == DIVERGE) {
             let msg = "`total` says that this function always finishes, but `Diverge` among its effects says that it may run forever. The two can't stand together.";
-            self.error_in(m, "E_NOT_TOTAL", at, msg).hint = Some("Drop `Diverge` from the effects if the function always finishes, or drop `total` if it may run forever.".into());
+            let d = self.error_in(m, "E_NOT_TOTAL", at, msg);
+            d.hint = Some("Drop `Diverge` from the effects if the function always finishes, or drop `total` if it may run forever.".into());
+            let row = (d.source, at);
+            self.refused_rows.push(row);
         }
     }
 
+    /// Ask for `Diverge` here, for the reason `message`. `fix` says what to
+    /// change in the code; [`Self::way_out`] adds what else can be done.
     pub(super) fn require_div(&mut self, message: &str, span: Span, fix: &str) {
         self.div_reason.get_or_insert_with(|| message.to_string());
         let z = self.s.zonk(&self.ambient);
@@ -269,7 +291,7 @@ impl<'r> Infer<'r> {
                 self.error("E_DIVERGENCE", span, msg).hint = Some("Make the default value terminate, or have callers pass the argument.".into());
                 return;
             }
-            Some(EffCtx::Fn { local, total: true, .. }) => {
+            Some(EffCtx::Fn { local, must_finish: Some(MustFinish::Written), .. }) => {
                 // Drop the `total` keyword (and the space after it).
                 let repair = if !local { self.total_kw } else { None }.map(|kw| RepairEdit {
                     description: "drop `total`".into(),
@@ -281,20 +303,17 @@ impl<'r> Infer<'r> {
                 });
                 ("E_NOT_TOTAL", format!("{} This function is declared `total fn`, so it must always finish.", message), repair)
             }
-            Some(EffCtx::Fn { ret_span, ret_wrap_parens, row: declared, local, .. }) => {
-                // An impl of a method its trait declares total can't allow
-                // `Diverge`, whatever its own signature says.
-                let fixed = !local && self.def.and_then(|d| self.r.must_finish(self.r.fn_decl(d)?)).is_some_and(|m| matches!(m, MustFinish::ByTrait(_)));
-                let repair = if fixed { None } else { self.row_repair(ret_span, ret_wrap_parens, declared.as_ref(), &[DIVERGE.to_string()]) };
-                ("E_DIVERGENCE", format!("{} This function is declared total (no `Diverge` in its effects).", message), repair)
-            }
+            // Total by its trait's word. (A function that need not finish
+            // has `Diverge` among its effects, written or not.)
+            Some(EffCtx::Fn { .. }) => ("E_DIVERGENCE", format!("{} This function is declared total (no `Diverge` in its effects).", message), None),
             Some(EffCtx::Contract(k)) => ("E_IMPURE_CONTRACT", format!("{} Contracts (`{}`) must be pure and total.", message, k.as_str()), None),
             Some(EffCtx::Assert) => ("E_IMPURE_CONTRACT", format!("{} Assertions must be pure and total.", message), None),
             Some(EffCtx::Let(n)) => ("E_DIVERGENCE", format!("{} The constant `{}` must be total.", message, n), None),
             _ => ("E_DIVERGENCE", message.to_string(), None),
         };
+        let hint = format!("To fix this, {fix}{}.", self.way_out(&self.ctx.last().cloned()));
         let d = self.error(code, span, msg);
-        d.hint = Some(format!("To fix this, {}.", fix));
+        d.hint = Some(hint);
         if let Some(rp) = repair {
             d.repairs.push(rp);
         }
@@ -337,7 +356,7 @@ impl<'r> Infer<'r> {
         let given = self.flow.as_ref().is_none_or(|(_, c)| c.given_itself(tid));
         let how = if given { format!("take in a `{}`, directly or through the functions and effects it uses", name) } else { format!("hand a `{}` to a function it receives", name) };
         let msg = format!("Matching on `{}` may not terminate: `{}` contains a function that can {} (a negatively recursive type).", name, name, how);
-        self.require_div_in(&msg, span, "drop `total` from `total fn` (or allow `Diverge` in the enclosing function's effects)", ambient, ctx, div);
+        self.require_div_in(&msg, span, &format!("do without taking a `{name}` apart here"), ambient, ctx, div);
     }
 
     /// Require `Div` in a saved effect context (used by deferred D2, D3 and `for` checks).
@@ -832,17 +851,21 @@ impl<'r> Infer<'r> {
             Ty::Var(_) => return false,
             _ if pl.is_empty() && matches!(pt, Ty::Var(_)) => drop(self.s.unify(&pt, &Ty::RowEmpty)),
             _ => {
+                let by_trait = self.def.and_then(|d| self.r.fn_decl(d)).and_then(|f| match self.r.must_finish(f)? {
+                    MustFinish::ByTrait(t) => Some(self.held_by_trait(t, &f.name)),
+                    MustFinish::Written => None,
+                });
                 let (msg, hint) = match pt {
                     Ty::Var(v) if self.s.is_declared_tail(v) => (
                         "This calls a function value that might not terminate, in a function value that must always finish.",
-                        "Call one that always finishes, or allow `Diverge` in the type of the function value that calls it.",
+                        "Call one that always finishes, or allow `Diverge` in the type of the function value that calls it.".into(),
                     ),
                     _ => (
                         "This finishes only if the function it gave to `isolate::run` or `par_map` does, and that function may not terminate.",
-                        "Give it a function that always finishes, or let the caller diverge.",
+                        format!("Give it a function that always finishes{}.", by_trait.as_deref().unwrap_or(", or let the caller diverge")),
                     ),
                 };
-                self.error("E_DIVERGENCE", span, msg.to_string()).hint = Some(hint.into());
+                self.error("E_DIVERGENCE", span, msg.to_string()).hint = Some(hint);
             }
         }
         true
@@ -870,14 +893,14 @@ impl<'r> Infer<'r> {
     /// Settle the pending `Carries` obligations: until a round settles none,
     /// since closing one row, or giving it `Diverge`, can settle another.
     pub(super) fn settle_carries(&mut self) {
-        let saved = self.source;
+        let saved = (self.source, self.def);
         loop {
             let (carries, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred_preds).into_iter().partition(|(p, ..)| matches!(p, Pred::Carries(..)));
             self.deferred_preds = rest;
             let before = carries.len();
             let mut open = 0;
             for (p, span, src, def) in carries {
-                self.source = src;
+                (self.source, self.def) = (src, def);
                 if matches!(&p, Pred::Carries(pr, r) if !self.carry(pr, r, span)) {
                     self.deferred_preds.push((p, span, src, def));
                     open += 1;
@@ -887,7 +910,7 @@ impl<'r> Infer<'r> {
                 break;
             }
         }
-        self.source = saved;
+        (self.source, self.def) = saved;
     }
 
     /// Whether the signature of definition `d` mentions the variable `v`.
@@ -932,6 +955,7 @@ impl<'r> Infer<'r> {
         let callee = default_value_name(what).unwrap_or_else(|| format!("`{what}`"));
         let blame = self.effect_blame.take();
         let fillers = std::mem::take(&mut self.row_fillers);
+        let method_fix = self.method_fix.take();
         if !self.device_sites.is_empty() {
             let labels = self.s.zonk(row).row_parts().0;
             let top = self.device_sites.last_mut().expect("non-empty");
@@ -963,9 +987,20 @@ impl<'r> Infer<'r> {
                 return;
             }
         }
-        let missing: Vec<String> = missing.into_iter().map(|m| if m == DIVERGE { "Diverge".to_string() } else { m }).collect();
-        let list = missing.iter().map(|m| format!("`{}`", m)).collect::<Vec<_>>().join(" and ");
+        let mut missing: Vec<String> = missing.into_iter().map(|m| if m == DIVERGE { "Diverge".to_string() } else { m }).collect();
         let ctx = self.ctx.last().cloned();
+        if missing == ["Diverge"] && !matches!(ctx, Some(EffCtx::Contract(_) | EffCtx::Assert)) {
+            self.report_may_not_finish(&ctx, what, &callee, fillers.first(), method_fix.as_deref(), span);
+            return;
+        }
+        // A function that must finish can't add `Diverge` to its signature,
+        // so a call that also needs other effects is reported twice: for
+        // those, then for not finishing. (A default value has no signature.)
+        let apart = missing.iter().any(|m| m == "Diverge") && matches!(&ctx, Some(EffCtx::Fn { name, must_finish: Some(_), .. }) if !name.starts_with(crate::resolve::DEFAULT_PREFIX));
+        if apart {
+            missing.retain(|m| m != "Diverge");
+        }
+        let list = missing.iter().map(|m| format!("`{}`", m)).collect::<Vec<_>>().join(" and ");
         let explain = |l: &str| -> &'static str {
             match l {
                 "Stdout" => "prints text",
@@ -986,29 +1021,7 @@ impl<'r> Infer<'r> {
             }
         };
         let why = explain(&missing[0]);
-        if missing.len() == 1 && missing[0] == "Diverge" && !matches!(ctx, Some(EffCtx::Contract(_) | EffCtx::Assert)) {
-            // Hidden `Diverge`: the caller must terminate.
-            let who = match &ctx {
-                Some(EffCtx::Fn { name, total, .. }) => match default_value_name(name) {
-                    Some(n) => format!("{n} must terminate"),
-                    None if *total => format!("`{name}` is declared `total fn`"),
-                    None => format!("`{name}` must terminate"),
-                },
-                Some(EffCtx::Let(n)) => format!("the constant `{}` must be total", n),
-                _ => "this code must terminate".to_string(),
-            };
-            let msg = format!("{}, but it calls {}, which might not terminate.", who, callee);
-            self.error("E_DIVERGENCE", span, msg).hint = Some(match (what.strip_prefix(crate::resolve::DEFAULT_PREFIX), fillers.first()) {
-                // A hidden default-value function has no declaration to mark.
-                (Some(_), _) => "Make that default value terminate (call only `total fn`s from it), or let the caller diverge.".to_string(),
-                // `Diverge` came in through a function the call hands it,
-                // whose effects are the callee's own.
-                (None, Some((arg, fix))) => format!("`{what}` finishes only if {arg} does, and {arg} might not terminate: {fix}, or let the caller diverge."),
-                (None, None) => format!("Declare `{what}` as `total fn`, so that it is checked to finish, or let the caller diverge."),
-            });
-            return;
-        }
-        match ctx {
+        match ctx.clone() {
             // A hidden default-value function (Fable F-L3): name the
             // default, not `$default:…`, and offer no signature edit (it has
             // no signature in the source).
@@ -1077,8 +1090,42 @@ impl<'r> Infer<'r> {
                 self.error("E_UNHANDLED_EFFECT", span, msg).hint = Some(hint);
             }
         }
+        if apart {
+            self.report_may_not_finish(&ctx, what, &callee, fillers.first(), method_fix.as_deref(), span);
+        }
     }
 
+    /// Report that `what` (shown as `callee`), called in `ctx`, might not
+    /// terminate where the caller must. `filler` is an argument of the call
+    /// that brings this about, with what would make it finish; `method_fix`
+    /// is what would make `what` finish where it is a trait's method.
+    fn report_may_not_finish(&mut self, ctx: &Option<EffCtx>, what: &str, callee: &str, filler: Option<&(String, String)>, method_fix: Option<&str>, span: Span) {
+        let who = match ctx {
+            Some(EffCtx::Fn { name, must_finish, .. }) => match default_value_name(name) {
+                Some(n) => format!("{n} must terminate"),
+                None if *must_finish == Some(MustFinish::Written) => format!("`{name}` is declared `total fn`"),
+                None => format!("`{name}` must terminate"),
+            },
+            Some(EffCtx::Let(n)) => format!("the constant `{}` must be total", n),
+            _ => "this code must terminate".to_string(),
+        };
+        let or = match ctx {
+            Some(EffCtx::Fn { must_finish: Some(MustFinish::ByTrait(_)), .. }) => self.way_out(ctx),
+            _ => ", or let the caller diverge".into(),
+        };
+        let msg = format!("{}, but it calls {}, which might not terminate.", who, callee);
+        self.error("E_DIVERGENCE", span, msg).hint = Some(match (what.strip_prefix(crate::resolve::DEFAULT_PREFIX), filler) {
+            // A hidden default-value function has no declaration to mark.
+            (Some(_), _) => format!("Make that default value terminate (call only `total fn`s from it){or}."),
+            // `Diverge` came in through a function the call hands it,
+            // whose effects are the callee's own.
+            (None, Some((arg, fix))) => format!("`{what}` finishes only if {arg} does, and {arg} might not terminate: {fix}{or}."),
+            (None, None) => match method_fix {
+                Some(fix) => format!("D{}, so that every impl of it is checked to finish{or}.", &fix[1..]),
+                None => format!("Declare `{what}` as `total fn`, so that it is checked to finish{or}."),
+            },
+        });
+    }
 
     // -----------------------------------------------------------------------
     // Scoped capabilities

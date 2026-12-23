@@ -432,7 +432,7 @@ impl Matcher<'_> {
 
 #[derive(Clone, Debug)]
 pub(super) enum EffCtx {
-    Fn { name: String, ret_span: Option<Span>, ret_wrap_parens: bool, row: Option<RowExpr>, local: bool, total: bool },
+    Fn { name: String, ret_span: Option<Span>, ret_wrap_parens: bool, row: Option<RowExpr>, local: bool, must_finish: Option<MustFinish> },
     Contract(ContractKind),
     /// The condition of an `assert` (pure and total, like contracts).
     Assert,
@@ -674,7 +674,7 @@ pub(super) struct SigInfo {
     /// Hidden `Diverge` (PLAN_V1 §1.3): may the body's divergence be
     /// inferred into the row (an unmarked private `fn`)?
     pub(super) div_infer: bool,
-    /// `total fn`: D1 must prove termination.
+    /// Written `total` ([`MustFinish::Written`]): D1 must prove termination.
     pub(super) total: bool,
 }
 
@@ -932,6 +932,9 @@ pub struct Infer<'r> {
     /// that fill in the callee's own effects (`map`'s function), each as
     /// a hint names it and what would make it finish.
     pub(super) row_fillers: Vec<(String, String)>,
+    /// Set for exactly one `use_effects_at`, where the call is of a
+    /// trait's method: what would make that method finish.
+    pub(super) method_fix: Option<String>,
     pub(super) collectors: Vec<Collector>,
     /// Labels (with arguments) of the handlers enclosing the current
     /// expression.
@@ -1009,6 +1012,10 @@ pub struct Infer<'r> {
     /// body, by its function value's number (`EffCtx::Lambda`).
     pub(super) closed_args: HashMap<NodeId, ClosedRow>,
     pub(super) closed_lambdas: HashMap<u32, ClosedRow>,
+    /// Effects written beside `total` with `Diverge` among them
+    /// (`check_total_effects`). An edit that adds to them keeps the two
+    /// together, so none is offered.
+    pub(super) refused_rows: Vec<(SourceId, Span)>,
     /// The entry of `closed_args` for the lambda being entered.
     pub(super) closed_arg: Option<ClosedRow>,
     /// Built-in predicates still waiting on a free unification variable
@@ -1122,6 +1129,9 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
     let mut out = inf.out;
     out.subst = inf.s;
     out.diagnostics = inf.diags;
+    for d in &mut out.diagnostics {
+        d.repairs.retain(|r| !inf.refused_rows.iter().any(|(s, at)| *s == d.source && (at.start, at.end) == (r.start, r.end)));
+    }
     out
 }
 
@@ -1198,6 +1208,7 @@ impl<'r> Infer<'r> {
             active_skolems: Vec::new(),
             effect_blame: None,
             row_fillers: Vec::new(),
+            method_fix: None,
             collectors: Vec::new(),
             handled: Vec::new(),
             nest: 0,
@@ -1227,6 +1238,7 @@ impl<'r> Infer<'r> {
             closed_params: HashMap::new(),
             closed_args: HashMap::new(),
             closed_lambdas: HashMap::new(),
+            refused_rows: Vec::new(),
             closed_arg: None,
             deferred_preds: Vec::new(),
             pending_preds: Vec::new(),
@@ -1922,13 +1934,22 @@ impl<'r> Infer<'r> {
                 sc.preds = preds.iter().map(|p| p.map(&mut |t| gen_rigid(t, &rigid_vars))).collect();
                 self.pre_schemes.insert(d, (sc.clone(), rigid_vars.clone()));
                 self.out.schemes.insert(d, sc);
+                // An impl method has its trait method's row: it may diverge
+                // only when the trait method is unmarked. Written `total`
+                // there, its body may not, though callers still go by the
+                // trait's row (the scheme above).
+                let total = r.must_finish(f) == Some(MustFinish::Written);
+                let row = if total {
+                    let (labels, tail) = row.row_parts();
+                    Ty::row(labels.into_iter().filter(|(l, _)| l != DIVERGE).collect(), tail)
+                } else {
+                    row
+                };
                 if let (true, Some(rw)) = (f.is_total, &f.row) {
                     let own = self.row_in(rw, m, &mut scope, Mode::Flex);
                     self.check_total_effects(m, &own, rw.span);
                 }
-                // An impl method has its trait method's row: it may diverge
-                // only when the trait method is unmarked.
-                self.sigs.insert(d, SigInfo { params, ret, row, row_inferred: false, givens, wanted_bounds: vec![], preds, scope, div_infer: false, total: false });
+                self.sigs.insert(d, SigInfo { params, ret, row, row_inferred: false, givens, wanted_bounds: vec![], preds, scope, div_infer: false, total });
             }
             DefKind::Let => {
                 let ItemKind::Let(l) = &r.item(d).kind else { return };
@@ -1995,7 +2016,7 @@ impl<'r> Infer<'r> {
                     ret_wrap_parens: f.ret.as_ref().is_some_and(|t| t.needs_row_parens()),
                     row: f.row.clone(),
                     local: false,
-                    total: sig.total,
+                    must_finish: r.must_finish(f),
                 });
                 self.fn_body(f, &sig.params, &sig.ret, DivKey::Def(d));
                 self.resolve_tail_goals();
@@ -2225,7 +2246,7 @@ impl<'r> Infer<'r> {
         }
         if let Some(reason) = self.div.get(&key) {
             let reason = reason.clone();
-            let fix = reason.fix.as_deref().unwrap_or("add a `decreases` clause with a measure that shrinks on every call, or drop `total` from `total fn`");
+            let fix = reason.fix.as_deref().unwrap_or("add a `decreases` clause with a measure that shrinks on every call");
             self.require_div(&reason.message, reason.span, fix);
         }
         for c in &f.contracts {
@@ -2726,6 +2747,7 @@ impl<'r> Infer<'r> {
                 }
             }
         }
+        // A use of a private function the group turned out to make diverge.
         if any_div {
             for u in scc_div_uses {
                 if !self.needs_div.contains(&u.target) {
@@ -2733,13 +2755,17 @@ impl<'r> Infer<'r> {
                 }
                 self.source = u.source;
                 let name = self.r.def(u.target).name.clone();
+                // A closure's type may allow `Diverge`, unless it says
+                // `total`; the effects of a function that must finish may
+                // not.
+                let or = if matches!(u.ctx, Some(EffCtx::Lambda(_))) { ", or allow `Diverge` in the expected function type (only if it isn't written `total`)" } else { "" };
                 if u.is_call {
-                    let msg = format!("`{}` might not terminate.", name);
-                    self.require_div_in(&msg, u.span, &format!("declare `{}` as `total fn`, or allow `Diverge` here", name), &u.ambient, &u.ctx, u.div);
+                    let msg = format!("`{name}` might not terminate.");
+                    self.require_div_in(&msg, u.span, &format!("declare `{name}` as `total fn`{or}"), &u.ambient, &u.ctx, u.div);
                 } else if let Some(Ty::Fn(_, _, row)) = self.out.expr_types.get(&u.expr_id).map(|t| self.s.zonk(t)) {
                     if !self.settle_hidden_label(&row, DIVERGE) {
-                        let msg = format!("`{}` might not terminate, so it can't be used at a total function type.", name);
-                        self.error("E_DIVERGENCE", u.span, msg).hint = Some(format!("Declare `{}` as `total fn`, or allow `Diverge` in the expected function type.", name));
+                        let msg = format!("`{name}` might not terminate, so it can't be used at a total function type.");
+                        self.error("E_DIVERGENCE", u.span, msg).hint = Some(format!("Declare `{name}` as `total fn`{or}."));
                     }
                 }
             }
@@ -2951,7 +2977,7 @@ impl<'r> Infer<'r> {
                     name, name
                 ),
             };
-            self.require_div_in(&msg, h.span, "allow `Div` in the enclosing function's effects", &h.ambient, &h.ctx, h.div);
+            self.require_div_in(&msg, h.span, &format!("do without handling `{name}` here"), &h.ambient, &h.ctx, h.div);
         }
         let out_ctor: Vec<Scheme> = self.out.ctor_schemes.clone();
         let fields_fn = move |c: CtorId, args: &[Ty]| -> Vec<Ty> {

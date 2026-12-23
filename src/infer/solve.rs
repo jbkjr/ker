@@ -626,7 +626,7 @@ impl<'r> Infer<'r> {
                 self.total = op.is_total;
                 self.div_infer = false;
                 self.ambient = *row;
-                self.ctx.push(EffCtx::Fn { name: op.name.clone(), ret_span: None, ret_wrap_parens: false, row: op.row.clone(), local: false, total: op.is_total });
+                self.ctx.push(EffCtx::Fn { name: op.name.clone(), ret_span: None, ret_wrap_parens: false, row: op.row.clone(), local: false, must_finish: op.is_total.then_some(MustFinish::Written) });
                 let ids = r.default_params.get(&(t.id, mi as u32)).cloned().unwrap_or_default();
                 for ((id, (n, _)), pt) in ids.iter().zip(&op.params).zip(&params) {
                     self.bind(*id, n, pt.clone());

@@ -464,7 +464,7 @@ impl<'r> Infer<'r> {
                 self.require_div(
                     "A `while` loop might run forever.",
                     e.span,
-                    "replace the `while` loop with a `for` over a finite collection or `range(...)`, or with a recursive `total fn` that has a `decreases` measure (or drop `total` from `total fn`)",
+                    "replace the `while` loop with a `for` over a finite collection or `range(...)`, or with a recursive `total fn` that has a `decreases` measure",
                 );
                 self.expr(cond, Some(&Ty::bool()));
                 self.block(body, None);
@@ -1545,6 +1545,14 @@ impl<'r> Infer<'r> {
         }
     }
 
+    /// What makes method `i` of trait `t` finish: its trait's word, which
+    /// holds every impl.
+    fn total_in_trait(&self, t: TraitId, i: u32) -> String {
+        let tr = self.r.trait_(t);
+        let m = &tr.methods[i as usize].name;
+        format!("declare `{m}` `total` in the trait `{}` (`total fn {m}`)", tr.name)
+    }
+
     /// A function argument `a` that may not finish, as a hint names it, and
     /// what would make it finish.
     fn may_not_finish(&self, a: &Expr) -> (String, String) {
@@ -1558,7 +1566,7 @@ impl<'r> Infer<'r> {
         let n = p.qual.iter().map(|q| format!("{q}::")).collect::<String>() + &p.name;
         match r.res.get(&a.id) {
             Some(Res::Value(ValueRef::Def(d))) if matches!(r.def(*d).kind, DefKind::Fn) => (format!("`{n}`"), format!("declare `{n}` as `total fn`")),
-            Some(Res::Value(ValueRef::Method(tr, _))) => (format!("`{n}`"), format!("declare `{}` `total` in the trait `{}` (`total fn {}`)", p.name, r.trait_(*tr).name, p.name)),
+            Some(Res::Value(ValueRef::Method(tr, i))) => (format!("`{n}`"), self.total_in_trait(*tr, *i)),
             Some(Res::Local(_)) => (format!("`{n}`"), format!("give `{n}` a function type that must finish (`total (…) -> …`)")),
             _ => (format!("`{n}`"), "give it one that always finishes".into()),
         }
@@ -1657,6 +1665,10 @@ impl<'r> Infer<'r> {
             _ => None,
         });
         self.row_fillers = filled.iter().filter(|(k, _)| fills.contains(k) && self.s.zonk(&params[*k]).row_parts_fn_has(DIVERGE)).map(|(_, a)| self.may_not_finish(a)).collect();
+        self.method_fix = match (self.r.res.get(&callee.id), self.out.dot_calls.get(&e.id)) {
+            (Some(Res::Value(ValueRef::Method(t, i))), _) | (_, Some(DotCall::Method(t, i))) => Some(self.total_in_trait(*t, *i)),
+            _ => None,
+        };
         self.use_call_effects(&row, e.span, &name, Some(e.id), flex, cont);
         self.mark_call(callee.id, e.span);
         if matches!(self.s.shallow(&ret), Ty::Con(TyCon::Never, _)) {
@@ -1717,7 +1729,7 @@ impl<'r> Infer<'r> {
             self.require_div(
                 "This closure calls a one-shot `resume`, so calling it a second time stops the program; a closure that may do so has `Diverge` among its effects, and the function type expected here does not allow `Diverge`.",
                 body.span,
-                "add `Diverge`, or a row variable such as `| e`, to the effects of that function type; or call `resume` outside the closure, or make the operation `multi`",
+                "add `Diverge`, or a row variable such as `| e`, to the effects of that function type (`Diverge` only if it isn't written `total`); or call `resume` outside the closure, or make the operation `multi`",
             );
         }
         self.ctx.pop();
@@ -1956,8 +1968,8 @@ impl<'r> Infer<'r> {
         for p in self.proj_log.drain(proj_mark..).collect::<Vec<_>>() {
             self.assoc_deferred.push((p, f.span, self.source, self.def));
         }
-        let must_finish = self.r.must_finish(f).is_some();
-        let own_effects = f.row.as_ref().filter(|_| must_finish).map(|rw| (row.clone(), rw.span));
+        let must_finish = self.r.must_finish(f);
+        let own_effects = f.row.as_ref().filter(|_| must_finish.is_some()).map(|rw| (row.clone(), rw.span));
         // TT-2B: a local `fn` with a declared row uses the scoped state of
         // the captured `var`s it touches implicitly (`LocalState` can't be
         // written).
@@ -1970,7 +1982,7 @@ impl<'r> Infer<'r> {
             row
         };
         // Hidden `Diverge`: an unmarked local `fn` may diverge.
-        let row = if must_finish { row } else { Ty::RowExt(DIVERGE.into(), vec![], Box::new(row)) };
+        let row = if must_finish.is_some() { row } else { Ty::RowExt(DIVERGE.into(), vec![], Box::new(row)) };
         // Hidden `Foreign~unsync`, when this pass over the group knows that
         // the body reaches it (`infer_scc`), as for a top-level `fn`.
         let assumed = self.unsync_assumed.contains(&super::UnsyncOwner::Local(f.id));
@@ -1986,7 +1998,7 @@ impl<'r> Infer<'r> {
         let saved = std::mem::replace(&mut self.ambient, row);
         let saved_div = self.div_ctx();
         self.div_infer = false;
-        self.total = must_finish;
+        self.total = must_finish.is_some();
         self.total_kw = f.total_kw;
         let outer_collectors = std::mem::take(&mut self.collectors);
         let marks = self.pending_marks();
@@ -1996,7 +2008,7 @@ impl<'r> Infer<'r> {
             ret_wrap_parens: f.ret.as_ref().is_some_and(|t| t.needs_row_parens()),
             row: f.row.clone(),
             local: true,
-            total: must_finish,
+            must_finish,
         });
         self.open_local_fns.push(f.id);
         let outer_preds = self.pred_givens.len();
