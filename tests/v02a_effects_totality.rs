@@ -570,6 +570,269 @@ fn while_is_not_total() {
     rejects("total fn w(n: Int) -> Int {\n  var i = 0;\n  while i < n {\n    i += 1;\n  };\n  i\n}\n", "E_NOT_TOTAL");
 }
 
+#[test]
+fn a_total_function_may_not_have_diverge_among_its_own_effects() {
+    // One place per row where the word `total` can be written: the program
+    // is refused with `Diverge` in the function's own effects, whatever its
+    // body does, and accepted without.
+    for (place, body) in [
+        ("total fn f() -> Int ROW { BODY }\n", "1"),
+        ("total fn f() -> Int ROW { BODY }\n", "while true {}; 1"),
+        ("total fn f() -> Int ROW { BODY }\n", "f()"),
+        ("pub total fn f() -> Int ROW { BODY }\n", "1"),
+        ("pub(pkg) total fn f() -> Int ROW { BODY }\n", "1"),
+        ("fn main() -> Int { total fn f() -> Int ROW { BODY }; f() }\n", "1"),
+        ("trait A[a] { total fn val(x: a) -> Int ROW }\n", ""),
+        ("trait A[a] { total fn val(x: a) -> Int ROW { BODY } }\n", "1"),
+        ("trait A[a] { fn val(x: a) -> Int }\nimpl A[Int] { total fn val(x) -> Int ROW { BODY } }\n", "x"),
+        ("trait A[a] { total fn val(x: a) -> Int }\nimpl A[Int] { total fn val(x) -> Int ROW { BODY } }\n", "x"),
+    ] {
+        let at = |row: &str, body: &str| place.replace("ROW", row).replace("BODY", body);
+        let c = rejects(&at("! {Diverge}", body), "E_NOT_TOTAL");
+        let d = c.errors().find(|d| d.message.contains("`Diverge` among its effects")).unwrap_or_else(|| panic!("{}", c.render()));
+        assert!(d.message.contains("can't stand together"), "{}", d.message);
+        let hint = d.hint.as_deref().unwrap_or_default();
+        assert!(hint.contains("Drop `Diverge`") && hint.contains("drop `total`"), "{hint}");
+        ok(&at("", if body.is_empty() || body == "x" { body } else { "1" }));
+    }
+}
+
+#[test]
+fn every_spelling_of_diverge_contradicts_total() {
+    // The effects are read as resolved: a bare label, the older name `Div`,
+    // an alias, a row that goes on in a variable, and the label with an
+    // instance.
+    let alias = "alias Slow = {Diverge}\nalias Slower = {Slow, Console}\n";
+    for row in ["Diverge", "{Div}", "{Console, Diverge}", "Slow", "{Slower}", "{Diverge | e}", "{Diverge@s}", "{Div@s}"] {
+        let c = rejects(&format!("{alias}total fn f(g: () -> Int ! e) -> Int ! {row} {{ 1 }}\n"), "E_NOT_TOTAL");
+        assert_eq!(codes(&c), ["E_NOT_TOTAL"], "{}", c.render());
+        ok(&format!("{alias}fn f(g: () -> Int ! e) -> Int ! {row} {{ 1 }}\n"));
+    }
+    // A program's own effect of that name is another effect.
+    ok("effect Diverge { stop() -> Int }\ntotal fn f() -> Int ! {Diverge} { stop() }\n");
+}
+
+#[test]
+fn a_total_function_may_have_an_effect_variable_and_mention_diverge_in_a_type() {
+    // It finishes if what it is handed does.
+    ok("total fn f(g: () -> Int ! e) -> Int ! e { g() }\n");
+    ok("fn main() -> Int { total fn f(g: () -> Int ! e) -> Int ! e { g() }; f(fn() { while true {}; 1 }) }\n");
+    ok("trait A[a] { total fn val(x: a, g: () -> Int ! e) -> Int ! e }\nimpl A[Int] { total fn val(x, g) -> Int ! e { g() } }\n");
+    // Taking or returning a function that may run forever is not running it.
+    ok("total fn f(g: (Int) -> Int ! {Diverge}) -> Int { 1 }\n");
+    rejects("total fn f(g: (Int) -> Int ! {Diverge}) -> Int { g(1) }\n", "E_DIVERGENCE");
+    ok("total fn make() -> (() -> Unit ! {Diverge}) { fn() { while true {} } }\n");
+}
+
+#[test]
+fn a_function_type_may_not_be_total_and_diverge() {
+    for place in [
+        "fn f(g: TYPE) -> Int { 1 }\n",
+        "struct S { g: TYPE }\n",
+        "alias F = TYPE\nfn f(g: F, h: F) -> F { g }\n",
+        "fn f() -> Int { let g: TYPE = fn(x) { x }; g(1) }\n",
+    ] {
+        let c = rejects(&place.replace("TYPE", "total (Int) -> Int ! {Diverge}"), "E_NOT_TOTAL");
+        assert_eq!(codes(&c), ["E_NOT_TOTAL"], "{}", c.render());
+        ok(&place.replace("TYPE", "total (Int) -> Int"));
+        ok(&place.replace("TYPE", "(Int) -> Int ! {Diverge}"));
+    }
+    ok("fn f(g: total (Int) -> Int ! e) -> Int ! e { g(1) }\n");
+}
+
+const PLAIN_VAL: &str = "type L = N | C(Int, L)\ntype R = R(Int, Array[R])\ntrait A[a] { fn val(x: a) -> Int }\n";
+
+#[test]
+fn a_total_impl_of_a_plain_trait_method_must_finish() {
+    // The body of an impl that writes `total` is checked as a `total fn`'s,
+    // with its messages; without the word it may run forever.
+    for (body, code, says) in [
+        ("while true {}; x", "E_NOT_TOTAL", "A `while` loop might run forever"),
+        ("spin()", "E_DIVERGENCE", "`val` is declared `total fn`, but it calls `spin`"),
+        ("fn go(n: Int) -> Int { spin() }; go(x)", "E_DIVERGENCE", "`val` is declared `total fn`, but it calls `go`"),
+    ] {
+        let at = |total: &str| format!("{PLAIN_VAL}fn spin() -> Int {{ while true {{}}; 1 }}\nimpl A[Int] {{ {total}fn val(x) {{ {body} }} }}\n");
+        let c = rejects(&at("total "), code);
+        assert!(c.render().contains(says), "{}", c.render());
+        ok(&at(""));
+    }
+    // Bodies that finish.
+    for (ty, body) in [("Int", "x"), ("L", "match x { N => 0, C(n, _) => n }"), ("L", "fn spin() { while true {} }; 1")] {
+        ok(&format!("{PLAIN_VAL}impl A[{ty}] {{ total fn val(x) {{ {body} }} }}\n"));
+    }
+    // The other effects the trait's method has stay available.
+    ok("trait A[a] { fn val(x: a) -> Int ! {Console} }\nimpl A[Int] { total fn val(x) { println(\"c\"); x } }\n");
+    // A trait that says the method may run forever leaves it plain too.
+    let slow = |body: &str| format!("trait A[a] {{ fn val(x: a) -> Int ! {{Diverge}} }}\nimpl A[Int] {{ total fn val(x) {{ {body} }} }}\n");
+    ok(&slow("x"));
+    rejects(&slow("while true {}; x"), "E_NOT_TOTAL");
+}
+
+#[test]
+fn a_total_impl_of_a_plain_trait_method_is_told_what_it_can_do() {
+    // It wrote `total`, so it may drop it.
+    let looping = format!("{PLAIN_VAL}impl A[Int] {{ total fn val(x) {{ while true {{}}; x }} }}\n");
+    let c = rejects(&looping, "E_NOT_TOTAL");
+    let d = c.errors().next().unwrap();
+    assert!(d.hint.as_deref().is_some_and(|h| h.ends_with(", or drop `total` from `total fn`.")), "{}", c.render());
+    let r = &d.repairs[0];
+    assert_eq!((&looping[r.start..r.end], r.replacement.as_str()), ("total ", ""));
+    // Where the trait declares the method `total`, it may not.
+    let c = rejects("trait A[a] { total fn val(x: a) -> Int }\nimpl A[Int] { total fn val(x) { val(x + 1) } }\n", "E_DIVERGENCE");
+    let d = c.errors().next().unwrap();
+    assert!(d.hint.as_deref().is_some_and(|h| h.contains("`A` declares `val` total") && !h.contains("or drop `total`")) && d.repairs.is_empty(), "{}", c.render());
+}
+
+#[test]
+fn a_call_of_a_plain_trait_method_goes_by_the_traits_declaration() {
+    let in_trait = "`val` `total` in the trait `A` (`total fn val`)";
+    // `total` on the impl promises nothing to a caller, not even one whose
+    // types select that impl.
+    let callers = |total: &str| format!("{PLAIN_VAL}impl A[Int] {{ {total}fn val(x) {{ x }} }}\n");
+    for total in ["", "total "] {
+        let known = rejects(&format!("{}total fn g(n: Int) -> Int {{ val(n) }}\n", callers(total)), "E_DIVERGENCE");
+        assert!(known.render().contains("`g` is declared `total fn`, but it calls `val`, which might not terminate") && known.render().contains(in_trait), "{}", known.render());
+        rejects(&format!("{}total fn g(n: a) -> Int where A[a] {{ val(n) }}\n", callers(total)), "E_DIVERGENCE");
+        ok(&format!("{}fn g(n: Int) -> Int {{ val(n) }}\n", callers(total)));
+        // Nor to another impl that writes `total`.
+        for body in ["val(1)", "1.val()", "sum(map([1], val))"] {
+            let c = rejects(&format!("{}impl A[L] {{ total fn val(x) {{ {body} }} }}\n", callers(total)), "E_DIVERGENCE");
+            assert!(c.render().contains(in_trait), "{}", c.render());
+        }
+    }
+    // Nor to the impl's own body, where the method is the trait's as well,
+    // on a part of the argument or not; nor to a `where` bound of the impl.
+    for (ty, body) in [
+        ("Int", "val(x + 1)"),
+        ("L", "match x { N => 0, C(n, t) => n + val(t) }"),
+        ("L", "match x { N => 0, C(n, t) => n + t.val() }"),
+        ("L", "total fn go(l: L) -> Int { val(l) }; match x { N => 0, C(n, t) => n + go(t) }"),
+        ("R", "match x { R(n, ks) => n + sum(map(ks, val)) }"),
+    ] {
+        let c = rejects(&format!("{PLAIN_VAL}impl A[{ty}] {{ total fn val(x) {{ {body} }} }}\n"), "E_DIVERGENCE");
+        assert!(c.render().contains(in_trait), "{}", c.render());
+    }
+    rejects(&format!("{PLAIN_VAL}impl A[R] {{ total fn val(x) {{ match x {{ R(n, ks) => n + sum(map(ks, fn(k) {{ val(k) }})) }} }} }}\n"), "E_DIVERGENCE");
+    rejects(&format!("{PLAIN_VAL}type P[t] = P(t)\nimpl A[P[t]] where A[t] {{ total fn val(x) {{ match x {{ P(h) => val(h) }} }} }}\n"), "E_DIVERGENCE");
+    // What the advice says works: the trait's word, under which the
+    // recursion is judged like any other; and so does a function of the
+    // impl's own that holds the recursion.
+    ok("type L = N | C(Int, L)\ntrait A[a] { total fn val(x: a) -> Int }\nimpl A[L] { total fn val(x) { match x { N => 0, C(n, t) => n + val(t) } } }\n");
+    rejects("trait A[a] { total fn val(x: a) -> Int }\nimpl A[Int] { total fn val(x) { val(x + 1) } }\n", "E_DIVERGENCE");
+    ok(&format!("{PLAIN_VAL}total fn len(l: L) -> Int {{ match l {{ N => 0, C(n, t) => n + len(t) }} }}\nimpl A[L] {{ total fn val(x) {{ len(x) }} }}\n"));
+}
+
+#[test]
+fn a_call_that_may_not_finish_is_reported_apart_from_its_other_effects() {
+    // A function that must finish can declare the effects of `emit`, but
+    // not that it may run forever: that is a second mistake, with its own
+    // advice.
+    let emit = "pub fn emit() -> Int ! {Stdout} { print(\"hi\"); 1 }\n";
+    let drop = "Declare `emit` as `total fn`, so that it is checked to finish, or let the caller diverge.";
+    let held = "Declare `emit` as `total fn`, so that it is checked to finish. `A` declares `val` total, so every impl of it must finish, and neither a `decreases` clause nor dropping `total` changes that.";
+    for (caller, finishing) in [
+        ("total fn g() -> Int ! {} { emit() }\n", drop),
+        ("total fn g() -> Int { emit() }\n", drop),
+        ("total fn g() -> Int ! {Stdin} { emit() }\n", drop),
+        ("fn m() -> Int { total fn g() -> Int { emit() }; 1 }\n", drop),
+        ("trait A[a] { fn val(x: a) -> Int }\nimpl A[Int] { total fn val(x) -> Int { emit() } }\n", drop),
+        ("trait A[a] { total fn val(x: a) -> Int { emit() } }\n", drop),
+        ("trait A[a] { total fn val(x: a) -> Int }\nimpl A[Int] { fn val(x) -> Int { emit() } }\n", held),
+        ("trait A[a] { total fn val(x: a) -> Int }\nimpl A[Int] { total fn val(x) -> Int { emit() } }\n", held),
+    ] {
+        let src = format!("{emit}{caller}");
+        let c = check(&src);
+        let mut found = codes(&c);
+        found.sort();
+        assert_eq!(found, ["E_DIVERGENCE", "E_UNHANDLED_EFFECT"], "{}", c.render());
+        let of = |code: &str| c.errors().find(|d| d.code == code).unwrap();
+        let effects = of("E_UNHANDLED_EFFECT");
+        assert!(effects.message.contains("it calls `emit`, which needs `Stdout` (it prints text)"), "{}", effects.message);
+        assert!(effects.hint.as_deref().is_some_and(|h| h.contains("or add `Stdout` to its signature (`! {Stdout}`)")), "{:?}", effects.hint);
+        let finish = of("E_DIVERGENCE");
+        assert!(finish.message.contains("but it calls `emit`, which might not terminate"), "{}", finish.message);
+        assert_eq!((finish.hint.as_deref(), finish.repairs.len()), (Some(finishing), 0));
+        assert!(c.errors().all(|d| d.repairs.iter().all(|r| !r.replacement.contains("Diverge"))), "{}", c.render());
+        // The edit offered for a function with a signature of its own leaves
+        // only the call that may not finish, and with that mended the
+        // program is accepted.
+        if let ([r], "total fn g") = (&effects.repairs[..], &caller[..10]) {
+            let applied = format!("{}{}{}", &src[..r.start], r.replacement, &src[r.end..]);
+            assert_eq!(codes(&check(&applied)), ["E_DIVERGENCE"], "{applied}");
+            ok(&applied.replace("pub fn emit", "pub total fn emit"));
+        } else {
+            assert!(!caller.starts_with("total fn g"), "no repair: {}", c.render());
+        }
+    }
+    // Where `total` and `Diverge` are written together, no edit adds to
+    // those effects and keeps the two; without `total` it does.
+    for place in [
+        "TOTAL fn g() -> Int ! {Diverge} { emit() }\n",
+        "trait A[a] { fn val(x: a) -> Int }\nimpl A[Int] { TOTAL fn val(x) -> Int ! {Diverge} { emit() } }\n",
+        "alias Slow = {Diverge}\ntrait A[a] { total fn val(x: a) -> Int }\nimpl A[Int] { TOTAL fn val(x) -> Int ! {Slow} { emit() } }\n",
+    ] {
+        let edits = |word: &str| check(&format!("{emit}{}", place.replace("TOTAL ", word))).errors().filter(|d| d.code == "E_UNHANDLED_EFFECT").map(|d| d.repairs.len()).collect::<Vec<_>>();
+        assert_eq!((edits("total "), edits("")), (vec![0], vec![1]), "{place}");
+    }
+    // A plain function may run forever without saying so.
+    let c = check(&format!("{emit}fn g() -> Int ! {{}} {{ emit() }}\n"));
+    assert_eq!(codes(&c), ["E_UNHANDLED_EFFECT"], "{}", c.render());
+}
+
+#[test]
+fn advice_to_a_function_that_must_finish_never_adds_diverge() {
+    // Each program has a function that must finish, by its own word (`drop`)
+    // or by its trait's (`held`), and something in it that may not.
+    let defs = "type Bad = Bad((Bad) -> Int)\neffect R { r_get() -> (() -> Int ! {R}) }\neffect St[b] { get_st() -> b, put_st(v: b) -> Unit }\ntype H = H(() -> Int ! {St[H]})\n\
+fn spin() -> Int { while true {}; 1 }\nfn each(x: Int) -> Int { while true {}; x }\nfn opt(x: Int = spin()) -> Int { x }\nfn wrap(f) { isolate::run(f) }\n";
+    let drop = ", or drop `total` from `total fn`.";
+    let caller = ", or let the caller diverge.";
+    let held = ". `A` declares `val` total, so every impl of it must finish, and neither a `decreases` clause nor dropping `total` changes that.";
+    for (ty, body, own, advice) in [
+        ("Int", "while true {}; 1", drop, "To fix this, replace the `while` loop with a `for` over a finite collection or `range(...)`, or with a recursive `total fn` that has a `decreases` measure"),
+        ("Bad", "match x { Bad(f) => 1 }", drop, "To fix this, do without taking a `Bad` apart here"),
+        ("Int", "handle 1 { r_get() => resume(fn() { 0 }) }", drop, "To fix this, do without handling `R` here"),
+        ("H", "handle 1 { get_st() => resume(x), put_st(_) => resume(()) }", drop, "To fix this, do without handling `St` here"),
+        ("Int", "spin()", caller, "Declare `spin` as `total fn`, so that it is checked to finish"),
+        ("Int", "sum(map([x], each))", caller, "`map` finishes only if `each` does, and `each` might not terminate: declare `each` as `total fn`"),
+        ("Int", "opt()", caller, "Make that default value terminate (call only `total fn`s from it)"),
+        ("Int", "let w = wrap; let r = w(spin); 1", caller, "Give it a function that always finishes"),
+    ] {
+        for (src, end) in [
+            (format!("{defs}total fn g(x: {ty}) -> Int {{ {body} }}\n"), own),
+            (format!("{defs}fn m() -> Int {{ total fn g(x: {ty}) -> Int {{ {body} }}; 1 }}\n"), own),
+            (format!("{defs}trait A[a] {{ total fn val(x: a) -> Int }}\nimpl A[{ty}] {{ fn val(x) {{ {body} }} }}\n"), held),
+            (format!("{defs}trait A[a] {{ total fn val(x: a) -> Int }}\nimpl A[{ty}] {{ total fn val(x) {{ {body} }} }}\n"), held),
+        ] {
+            let c = check(&src);
+            assert!(!c.ok(), "{src}");
+            for d in c.errors() {
+                assert_eq!(d.hint, Some(format!("{advice}{end}")), "{src}\n{}", c.render());
+                assert!(d.repairs.iter().all(|r| r.description == "drop `total`" && end == drop), "{}", c.render());
+            }
+        }
+    }
+    // A trait's method is made to finish in its trait. Only a closure's
+    // type may allow `Diverge` instead, and only one not written `total`.
+    for body in ["val(\"a\")", "sum(map([\"a\"], val))", "app(fn() { val(\"a\") })"] {
+        let src = |total: &str| format!("fn app(f: total () -> Int) -> Int {{ 1 }}\ntrait A[a] {{ {total}fn val(x: a) -> Int }}\nimpl A[String] {{ fn val(x) {{ 1 }} }}\nimpl A[Int] {{ total fn val(x) {{ {body} }} }}\n");
+        let c = check(&src(""));
+        assert!(c.errors().any(|d| d.hint.as_deref().is_some_and(|h| h.contains("`val` `total` in the trait `A` (`total fn val`)"))), "{}", c.render());
+        assert!(c.errors().all(|d| d.repairs.iter().all(|r| !r.replacement.contains("Diverge"))), "{}", c.render());
+        ok(&src("total "));
+    }
+    let c = rejects("fn app(f: total () -> Int) -> Int { 1 }\nfn a(n: Int) -> Int { app(fn() { b(n) }) }\nfn b(n: Int) -> Int { while true {}; a(n) }\n", "E_DIVERGENCE");
+    assert!(c.render().contains("declare `b` as `total fn`, or allow `Diverge` in the expected function type (only if it isn't written `total`)"), "{}", c.render());
+    // Functions that call each other around a cycle.
+    let c = rejects("total fn a(n: Int) -> Int { b(n) }\ntotal fn b(n: Int) -> Int { a(n) }\n", "E_NOT_TOTAL");
+    let hint = "To fix this, pass parts of the parameters (what a pattern binds, a field, an element) so that some argument is smaller each time around the cycle (a `decreases` measure covers only a function that calls itself), or drop `total` from `total fn`.";
+    assert!(c.errors().all(|d| d.hint.as_deref() == Some(hint)), "{}", c.render());
+    // A closure that resumes, given to a function type written `total`,
+    // which can't be mended by adding `Diverge` to it.
+    let c = rejects("effect E { ctl op() -> Int }\nfn run(f: total () -> Bool) -> Int { 0 }\nfn m() -> Int { handle { op() + 1 } { op() => { let _ = run(fn() { resume(5) == 6 }); resume(6) } } }\n", "E_DIVERGENCE");
+    assert!(c.render().contains("to the effects of that function type (`Diverge` only if it isn't written `total`)"), "{}", c.render());
+}
+
 // ---------------------------------------------------------------------------
 // Row aliases
 

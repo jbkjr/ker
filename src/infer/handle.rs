@@ -652,7 +652,7 @@ impl<'r> Infer<'r> {
             // to the data-type rule at the code that takes the value apart.
             if self.out.self_ref_effects.contains(&eff) {
                 let msg = format!("Handling `{}` may not terminate: its operations can hand a function performing `{}` to the code that performs it, so a handler can loop forever.", r.effect(eff).name, r.effect(eff).name);
-                self.require_div(&msg, e.span, "allow `Div` in the enclosing function's effects");
+                self.require_div(&msg, e.span, &format!("do without handling `{}` here", r.effect(eff).name));
             } else if !eff_args.is_empty() {
                 self.pending_handles.push(super::PendingHandle {
                     eff,

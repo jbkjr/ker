@@ -329,15 +329,18 @@ impl<'r> Infer<'r> {
                 // with no row, `(a) -> b`, may diverge (`! {Diverge}`); a
                 // written row (`! e`, `! {FS}`) is preserved exactly and
                 // `total (a) -> b` is `! {}`.
-                let row_written = row.is_some();
-                let row = match row {
+                let written = row.as_ref();
+                let row = match written {
                     Some(rw) => self.row_in_budget(rw, m, scope, mode, depth + 1, 0, budget),
                     None => Ty::RowEmpty,
                 };
                 if budget.stopped {
                     return Ty::Error;
                 }
-                let row = if *is_total || row_written { row } else { Ty::RowExt(DIVERGE.into(), vec![], Box::new(row)) };
+                if let (true, Some(rw)) = (*is_total, written) {
+                    self.check_total_effects(m, &row, rw.span);
+                }
+                let row = if *is_total || written.is_some() { row } else { Ty::RowExt(DIVERGE.into(), vec![], Box::new(row)) };
                 Ty::Fn(p, Box::new(r), Box::new(row))
             }
             TypeExpr::Record { fields, rest, span } => {

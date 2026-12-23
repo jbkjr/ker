@@ -666,6 +666,16 @@ pub struct LawRecord {
     pub observe: String,
 }
 
+/// Whose word makes a function `total` ([`Resolved::must_finish`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MustFinish {
+    /// Its own: it is written `total`, which it may drop.
+    Written,
+    /// Its trait's, which declares the method it implements `total`: every
+    /// impl is held to that, whatever it writes itself.
+    ByTrait(TraitId),
+}
+
 /// Output of name resolution.
 #[derive(Debug, Default)]
 pub struct Resolved {
@@ -677,6 +687,9 @@ pub struct Resolved {
     pub ops: Vec<OpInfo>,
     pub traits: Vec<TraitInfo>,
     pub impls: Vec<ImplInfo>,
+    /// Impl methods (by their declaration's id) whose trait declares the
+    /// method `total`; read through [`Resolved::must_finish`].
+    pub(super) total_by_trait: HashMap<NodeId, TraitId>,
     pub aliases: Vec<AliasInfo>,
     pub row_aliases: Vec<RowAliasInfo>,
     pub builtins: Vec<BuiltinFn>,
@@ -892,6 +905,19 @@ impl Resolved {
             (ItemKind::Fn(f), None) => Some(f),
             (ItemKind::Impl(i), Some(m)) => i.methods.get(m),
             _ => None,
+        }
+    }
+
+    /// Whether `f` (top-level, local or an impl's method) must finish on
+    /// every input and may not stop with an error, and on whose word;
+    /// `None` for a function that may run forever. This is the one place
+    /// that decides it: inference, the finishing check and the `total`
+    /// obligations all ask here. (A trait's own method has no word but the
+    /// one it is written with, `OpSig::is_total`.)
+    pub fn must_finish(&self, f: &FnDecl) -> Option<MustFinish> {
+        match self.total_by_trait.get(&f.id) {
+            Some(t) => Some(MustFinish::ByTrait(*t)),
+            None => f.is_total.then_some(MustFinish::Written),
         }
     }
 

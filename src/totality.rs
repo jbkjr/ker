@@ -180,8 +180,8 @@ pub struct DivReason {
     pub source: SourceId,
     pub span: Span,
     pub message: String,
-    /// How to fix it, when the usual advice (a `decreases` clause, or
-    /// dropping `total`) does not apply.
+    /// How to fix it, when the usual advice (a `decreases` clause) does not
+    /// apply.
     pub fix: Option<String>,
 }
 
@@ -1042,28 +1042,23 @@ fn group_message(names: &[&str], at: usize, why: &NonTotal) -> String {
     }
 }
 
-/// How to fix a refusal where the usual advice (a `decreases` clause, or
-/// dropping `total`) does not apply: in an impl of a method its trait
-/// declares `total`, which can do neither; for a use through another
-/// function's bound, which a measure does not cover; and in a group of
-/// several functions, where a measure is not checked.
+/// How to fix a refusal where the usual advice (a `decreases` clause) does
+/// not apply: for a use through another function's bound, which a measure
+/// does not cover; in a group of several functions, where a measure is not
+/// checked; and in an impl's method, whose recursion goes through its trait,
+/// where one is not checked either. (Whether dropping `total` is a way out
+/// too is for the report to say.)
 fn fix_for(r: &Resolved, d: DefId, group: &[DefId], why: &NonTotal) -> Option<String> {
-    let total_method = (r.def(d).kind == DefKind::ImplMethod)
-        .then(|| r.impls.iter().find_map(|i| Some((i.trait_id?, &i.methods.iter().find(|(_, m)| *m == d)?.0))))
-        .flatten()
-        .and_then(|(t, name)| {
-            let tr = r.trait_(t);
-            tr.methods.iter().find(|m| m.name == *name && m.is_total).map(|m| format!("`{}` declares `{}` total, so every impl of it must finish, and neither a `decreases` clause nor dropping `total` applies to it", tr.name, m.name))
-        });
+    let in_impl = r.def(d).kind == DefKind::ImplMethod;
     let method = impl_method(r, d).map_or_else(|| "the method".to_string(), |(_, m)| format!("`{m}`"));
-    let what: std::borrow::Cow<str> = match why {
+    Some(match why {
         NonTotal::ViaDispatch => match impl_method(r, d) {
-            Some(_) => format!("call {method} on the parts here yourself (or the operator or `show` that runs it) rather than passing them to another function that reaches it through its trait").into(),
+            Some(_) => format!("call {method} on the parts here yourself (or the operator or `show` that runs it) rather than passing them to another function that reaches it through its trait"),
             None => "call it directly on the parts here rather than through a trait method that calls it back".into(),
         },
         NonTotal::FirstClass => "call it on parts of its arguments rather than using it as a value".into(),
         NonTotal::Kept { to, via: Some(bound), .. } => {
-            format!("call {method} on the parts here yourself rather than passing them to {to}, or make {to} call the method of its `{bound}` bound only directly on its own parameters, or pass the bound on only to functions that do").into()
+            format!("call {method} on the parts here yourself rather than passing them to {to}, or make {to} call the method of its `{bound}` bound only directly on its own parameters, or pass the bound on only to functions that do")
         }
         NonTotal::Kept { .. } => "call it on parts of its arguments yourself, or hand it only to functions that just call it on what they are given (such as `map` or `fold`)".into(),
         // Orders matter only to functions of more than one parameter.
@@ -1074,18 +1069,13 @@ fn fix_for(r: &Resolved, d: DefId, group: &[DefId], why: &NonTotal) -> Option<St
         NonTotal::UncheckedCall(_) => "call it by its name alone in its own code, where its `decreases` measure is checked".into(),
         NonTotal::UncheckedDispatch => "move the recursion into a function that calls itself by its name, where its `decreases` measure is checked".into(),
         NonTotal::UncheckedHandOver { .. } => "call it directly, where its `decreases` measure is checked, rather than handing it to another function to call".into(),
-        NonTotal::Handed { .. } if total_method.is_some() => "call it, or let the function you hand it to call it, on parts of its arguments (what a pattern binds, a field, an element) rather than on values built from them".into(),
+        NonTotal::Handed { .. } if in_impl => "call it, or let the function you hand it to call it, on parts of its arguments (what a pattern binds, a field, an element) rather than on values built from them".into(),
         // A measure is checked only where a function calls itself by name.
-        NonTotal::Handed { to, via: None, .. } => format!("call it directly in its own code, with a `decreases` measure that shrinks on every call, instead of handing it, or a function that calls it, to {to}").into(),
+        NonTotal::Handed { to, via: None, .. } => format!("call it directly in its own code, with a `decreases` measure that shrinks on every call, instead of handing it, or a function that calls it, to {to}"),
         NonTotal::Handed { .. } => return None,
-        NonTotal::NotStructural | NonTotal::Cycle(_) if total_method.is_some() => "call it on parts of its arguments (what a pattern binds, a field, an element) rather than on values built from them".into(),
-        NonTotal::NotStructural | NonTotal::Cycle(_) if group.len() > 1 => "pass parts of the parameters (what a pattern binds, a field, an element) so that some argument is smaller each time around the cycle, or drop `total` from `total fn`; a `decreases` measure covers only a function that calls itself".into(),
+        NonTotal::NotStructural | NonTotal::Cycle(_) if in_impl => "call it on parts of its arguments (what a pattern binds, a field, an element) rather than on values built from them".into(),
+        NonTotal::NotStructural | NonTotal::Cycle(_) if group.len() > 1 => "pass parts of the parameters (what a pattern binds, a field, an element) so that some argument is smaller each time around the cycle (a `decreases` measure covers only a function that calls itself)".into(),
         NonTotal::NotStructural | NonTotal::Cycle(_) => return None,
-    };
-    Some(match (total_method, why) {
-        (Some(m), _) => format!("{what}: {m}"),
-        (None, NonTotal::ViaDispatch | NonTotal::FirstClass | NonTotal::TooLarge | NonTotal::TooManyRuns | NonTotal::Kept { .. } | NonTotal::Handed { .. } | NonTotal::UncheckedLocal | NonTotal::UncheckedCall(_) | NonTotal::UncheckedDispatch) => format!("{what}, or drop `total` from `total fn`"),
-        (None, _) => what.to_string(),
     })
 }
 
