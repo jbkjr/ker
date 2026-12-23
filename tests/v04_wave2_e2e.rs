@@ -8,10 +8,14 @@
 //!    `itest` never cached) → `build` → `run`, `doc`, `lsp`, `check --perf`,
 //!    `repl`, and JSON protocol v2.
 
+mod common;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use common::BuiltCommandExt;
 
 use ker::native::NativeOptions;
 use ker::pkg::kiface::{BuildCoordinator, BuildOutcome};
@@ -91,7 +95,7 @@ fn ker_stdin(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> (i32, String, S
 }
 
 fn run_binary(path: &Path) -> (i32, String, String) {
-    let out = Command::new(path).output().expect("run native binary");
+    let out = Command::new(path).output_built().expect("run native binary");
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
 }
 

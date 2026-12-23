@@ -3,6 +3,9 @@
 //! promises. Every gate runs the real `ker` binary or the public native API;
 //! programs run under AddressSanitizer/UBSan unless a gate measures speed.
 
+mod common;
+
+use common::BuiltCommandExt;
 use ker::{
     driver, lower,
     native::{self, NativeOptions},
@@ -215,7 +218,7 @@ fn run_small_stack(t: &Temp, name: &str, src: &str, asan: bool) -> Output {
         ..Default::default()
     };
     let r = native::build_binary(&checked(src), &opts).unwrap();
-    sanitized(&mut Command::new(r.binary_path)).output().unwrap()
+    sanitized(&mut Command::new(r.binary_path)).output_built().unwrap()
 }
 
 // ---------------------------------------------------------------------------

@@ -11,9 +11,13 @@
 //! and that `[native]` paths escaping the package, symlinked sources and
 //! flag-shaped libraries are all refused.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use common::BuiltCommandExt;
 
 use ker::native::NativeOptions;
 use ker::pkg::kiface::{native_audit, BuildCoordinator, Kiface, NativeWorkspaceBuild};
@@ -113,7 +117,7 @@ fn objects_under(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn run(bin: &Path) -> String {
-    let o = Command::new(bin).output().unwrap();
+    let o = Command::new(bin).output_built().unwrap();
     assert!(o.status.success(), "{} failed: {}", bin.display(), String::from_utf8_lossy(&o.stderr));
     String::from_utf8(o.stdout).unwrap()
 }
