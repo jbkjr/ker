@@ -600,9 +600,10 @@ fn a_total_function_may_not_have_diverge_among_its_own_effects() {
 #[test]
 fn every_spelling_of_diverge_contradicts_total() {
     // The effects are read as resolved: a bare label, the older name `Div`,
-    // an alias, and a row that goes on in a variable.
+    // an alias, a row that goes on in a variable, and the label with an
+    // instance.
     let alias = "alias Slow = {Diverge}\nalias Slower = {Slow, Console}\n";
-    for row in ["Diverge", "{Div}", "{Console, Diverge}", "Slow", "{Slower}", "{Diverge | e}"] {
+    for row in ["Diverge", "{Div}", "{Console, Diverge}", "Slow", "{Slower}", "{Diverge | e}", "{Diverge@s}", "{Div@s}"] {
         let c = rejects(&format!("{alias}total fn f(g: () -> Int ! e) -> Int ! {row} {{ 1 }}\n"), "E_NOT_TOTAL");
         assert_eq!(codes(&c), ["E_NOT_TOTAL"], "{}", c.render());
         ok(&format!("{alias}fn f(g: () -> Int ! e) -> Int ! {row} {{ 1 }}\n"));

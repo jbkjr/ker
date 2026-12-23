@@ -248,9 +248,9 @@ impl<'r> Infer<'r> {
     /// A `total` function's own effects never hold `Diverge`: `total` says
     /// that it finishes, `Diverge` that it may not. `own` is what its
     /// declaration (or a function type) in module `m` says they are, and
-    /// `at` is where.
+    /// `at` is where. `Diverge@s` is `Diverge` here too.
     pub(super) fn check_total_effects(&mut self, m: usize, own: &Ty, at: Span) {
-        if own.row_parts().0.iter().any(|(l, _)| l == DIVERGE) {
+        if own.row_parts().0.iter().any(|(l, _)| label_base(l).0 == DIVERGE) {
             let msg = "`total` says that this function always finishes, but `Diverge` among its effects says that it may run forever. The two can't stand together.";
             let d = self.error_in(m, "E_NOT_TOTAL", at, msg);
             d.hint = Some("Drop `Diverge` from the effects if the function always finishes, or drop `total` if it may run forever.".into());
@@ -858,7 +858,7 @@ impl<'r> Infer<'r> {
                 let (msg, hint) = match pt {
                     Ty::Var(v) if self.s.is_declared_tail(v) => (
                         "This calls a function value that might not terminate, in a function value that must always finish.",
-                        "Call one that always finishes, or allow `Diverge` in the type of the function value that calls it.".into(),
+                        "Call one that always finishes, or allow `Diverge` in the type of the function value that calls it (only if it isn't written `total`).".into(),
                     ),
                     _ => (
                         "This finishes only if the function it gave to `isolate::run` or `par_map` does, and that function may not terminate.",

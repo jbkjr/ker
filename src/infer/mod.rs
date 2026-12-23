@@ -674,7 +674,7 @@ pub(super) struct SigInfo {
     /// Hidden `Diverge` (PLAN_V1 §1.3): may the body's divergence be
     /// inferred into the row (an unmarked private `fn`)?
     pub(super) div_infer: bool,
-    /// Written `total` ([`MustFinish::Written`]): D1 must prove termination.
+    /// It must finish by its own word ([`MustFinish::Written`]).
     pub(super) total: bool,
 }
 
