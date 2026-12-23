@@ -70,7 +70,7 @@ Ker has one small core. Every surface construct desugars locally into it.
 **K1 — pure functional core.** Functions and closures, `let`, algebraic
 data types, `match`, records, tuples, arrays, strings, Int (64-bit,
 checked) and Float (IEEE binary64). A function whose signature has no
-`!` is *pure and total*.
+`!` is *pure*; whether it must also terminate is section 4.6.
 
 **K2 — effects.** User-declared algebraic effects with *deep* handlers,
 optional handler state, and resumptions that may be called zero, one or
@@ -235,8 +235,9 @@ local `fn` definitions.
 
 ### 4.3 Effects and handlers
 
-* A signature `-> T` with no `!` means *no effects and total*. `! {E1, E2}`
-  lists effects; `! e` or `! {E | e}` is effect-polymorphic.
+* A signature `-> T` with no `!` means *no effects* (for termination see
+  4.6). `! {E1, E2}` lists effects; `! e` or `! {E | e}` is
+  effect-polymorphic.
 * `handle body [state s = init] { [return(x) => …,] op(args) => …, … [finally => …] }`
   installs a deep handler around `body`. In a clause, `resume(v)`
   (`resume()` is `resume(())`) continues the computation; the continuation
@@ -279,9 +280,10 @@ The word `total` on a function or a trait method promises that it
 terminates, and so does a function type marked `total` or with its effects
 written out without `Div` (`() -> Int ! {}`; a row variable in them may still
 stand for `Div`). The effects written on a plain `fn` declaration promise
-nothing: a `pub fn` not declared `total` may run forever whatever it writes,
-and a private top-level one is judged by its body. Code that must terminate
-keeps to these rules, and a plain `fn` that breaks one has `Div`:
+nothing about termination: a `pub fn`, a `pub(pkg) fn` or a local `fn` not
+declared `total` may run forever whatever it writes, and a private top-level
+one is judged by its body. Code that must terminate keeps to these rules,
+and a plain `fn` that breaks one has `Div`:
 
 * **D1** recursion must shrink a value. Functions that call each other,
   directly, through functions they are handed to, or through the trait
@@ -333,12 +335,10 @@ keeps to these rules, and a plain `fn` that breaks one has `Div`:
   fixed limits on the size of the arguments it follows and the number of
   declarations it visits, and giving up counts as self-referential.
 
-A violation in a function declared `total` is `E_NOT_TOTAL`, with a repair
-(applicability `authority-change`) that drops the word when the function is a
-top-level one; a `decreases` measure that is not proved there is
-`E_TOTAL_OBLIGATION`. In an impl of a `total` trait method, and where a
-`total fn` calls a function that may not terminate and lacks no other
-effect for the call, it is `E_DIVERGENCE`, with a hint and no repair. `Div`
+A violation is `E_NOT_TOTAL`, `E_TOTAL_OBLIGATION` (a `decreases` measure
+that is not proved), `E_DIVERGENCE` or, in a contract or an `assert`,
+`E_IMPURE_CONTRACT`, depending on where the code that must terminate stands;
+a top-level `total fn` is offered a repair that drops the word. `Div`
 propagates through callers like any effect.
 
 ### 4.7 Contracts
