@@ -1,9 +1,10 @@
-//! Runs the program `ker run` built, and stops it if Ker itself is stopped.
+//! Runs a program Ker built, for `ker run` or for a native test of `ker
+//! test`, and stops it if Ker itself is stopped.
 //!
-//! Ker waits for the program and reports its exit status. A caller that
-//! gives up on the run (a time limit, a process manager) often stops only
-//! the process it started, and may use a signal Ker cannot catch. The
-//! program must not run on with nobody waiting for it.
+//! Ker waits for the program and reports how it ended. A caller that gives
+//! up on Ker (a time limit, a process manager) often stops only the process
+//! it started, and may use a signal Ker cannot catch. The program must not
+//! run on with nobody waiting for it.
 //!
 //! On Linux and macOS three processes take part beside the program:
 //!
@@ -16,18 +17,24 @@
 //!   it kills the program: Ker is gone, or the holder was killed and nothing
 //!   would notice Ker going.
 //!
+//! The program has Ker's own standard streams, or Ker captures its output
+//! through two pipes. The helpers let go of the ends of those pipes, so Ker
+//! reads to the end of what the program, and whatever the program started,
+//! had to write.
+//!
 //! The supervisor signals only its own children, and only before it has
 //! collected them, so a process id it uses cannot have passed to another
-//! process. A signal to the whole process group still reaches the program
-//! itself, and what the program does with it is the program's business. If
-//! the supervisor is killed, by itself or with Ker (a signal to every process
-//! named `ker` does that), the program runs on. If Ker ends while a helper is
-//! stopped by itself, the program runs on until that helper is continued.
+//! process. It does not stop what the program itself started. A signal to
+//! the whole process group still reaches the program itself, and what the
+//! program does with it is the program's business. If the supervisor is
+//! killed, by itself or with Ker (a signal to every process named `ker` does
+//! that), the program runs on. If Ker ends while a helper is stopped by
+//! itself, the program runs on until that helper is continued.
 
 use std::ffi::OsString;
 use std::io;
 use std::path::Path;
-use std::process::ExitStatus;
+use std::process::{ExitStatus, Output};
 
 /// Runs the file at `program` with `args` on this process's standard
 /// streams, waits for it and returns its exit status. Runs in one process
@@ -39,8 +46,30 @@ pub fn status(program: &Path, args: &[OsString]) -> io::Result<ExitStatus> {
     return std::process::Command::new(program).args(args).status();
 }
 
+/// Runs the file at `program` with `args` and an empty standard input, and
+/// returns its exit status and everything written to its standard output and
+/// error. Its environment is this process's with the changes in `env`: a
+/// variable is set to a value, or removed. Runs in one process take turns.
+pub fn output(program: &Path, args: &[OsString], env: &[(&str, Option<&str>)]) -> io::Result<Output> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return supervised::output(program, args, env);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let mut command = std::process::Command::new(program);
+        command.args(args);
+        for (name, value) in env {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        command.output()
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod supervised {
+    use std::collections::BTreeMap;
     use std::ffi::{c_void, CString, OsStr, OsString};
     use std::fs::File;
     use std::io::{self, Read};
@@ -49,7 +78,7 @@ mod supervised {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::ExitStatusExt;
     use std::path::Path;
-    use std::process::ExitStatus;
+    use std::process::{ExitStatus, Output};
     use std::sync::Mutex;
 
     /// Held for the length of a run: the helpers of two runs at once would
@@ -69,6 +98,8 @@ mod supervised {
         fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
         fn fork() -> c_int;
         fn execv(path: *const c_char, argv: *const *const c_char) -> c_int;
+        fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
+        fn dup2(from: c_int, to: c_int) -> c_int;
         fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
         fn close(fd: c_int) -> c_int;
@@ -104,56 +135,155 @@ mod supervised {
         Ok(pair)
     }
 
-    fn c_string(s: &OsStr) -> io::Result<CString> {
-        CString::new(s.as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "an argument holds a NUL byte"))
+    /// `s`, which is `what` in the error, as the system calls take it.
+    fn c_string(what: &str, s: &OsStr) -> io::Result<CString> {
+        CString::new(s.as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("{what} holds a NUL byte")))
+    }
+
+    /// The null-terminated array `execve` takes. It is valid for as long as
+    /// `strings` is.
+    fn pointers<'a>(strings: impl IntoIterator<Item = &'a CString>) -> Vec<*const c_char> {
+        strings.into_iter().map(|s| s.as_ptr()).chain([std::ptr::null()]).collect()
+    }
+
+    /// Ker's environment with `changes` made, as `NAME=value` strings.
+    fn environment(changes: &[(&str, Option<&str>)]) -> io::Result<Vec<CString>> {
+        let mut vars: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        for (name, value) in changes {
+            match value {
+                Some(value) => vars.insert(name.into(), value.into()),
+                None => vars.remove(OsStr::new(name)),
+            };
+        }
+        vars.into_iter()
+            .map(|(mut entry, value)| {
+                entry.push("=");
+                entry.push(value);
+                c_string("an environment variable", &entry)
+            })
+            .collect()
+    }
+
+    /// Reads both pipes to their ends at the same time, so that a program
+    /// that fills one of them is not blocked.
+    fn read_both(out: OwnedFd, err: OwnedFd) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        fn read(end: OwnedFd) -> io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            File::from(end).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }
+        let err = std::thread::Builder::new().spawn(move || read(err))?;
+        let out = read(out)?;
+        Ok((out, err.join().expect("reading a pipe does not panic")?))
     }
 
     fn errno() -> c_int {
         io::Error::last_os_error().raw_os_error().unwrap_or(0)
     }
 
+    /// What the program gets from Ker besides its arguments.
+    struct Given<'a> {
+        /// `/dev/null` as standard input, and a pipe to Ker each as standard
+        /// output and error. Otherwise Ker's own three streams.
+        captured: bool,
+        /// How its environment differs from Ker's.
+        env: &'a [(&'a str, Option<&'a str>)],
+    }
+
     pub fn status(program: &Path, args: &[OsString]) -> io::Result<ExitStatus> {
+        run(program, args, Given { captured: false, env: &[] }).map(|o| o.status)
+    }
+
+    pub fn output(program: &Path, args: &[OsString], env: &[(&str, Option<&str>)]) -> io::Result<Output> {
+        run(program, args, Given { captured: true, env })
+    }
+
+    /// Runs the program. The output is empty if it is not captured.
+    fn run(program: &Path, args: &[OsString], given: Given) -> io::Result<Output> {
         let _turn = ONE_RUN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // Whatever the forked processes need is made here: they cannot
         // allocate (see `supervise`).
-        let path = c_string(program.as_os_str())?;
-        let args = args.iter().map(|a| c_string(a)).collect::<io::Result<Vec<CString>>>()?;
-        let mut argv: Vec<*const c_char> = Vec::with_capacity(args.len() + 2);
-        argv.push(path.as_ptr());
-        argv.extend(args.iter().map(|a| a.as_ptr()));
-        argv.push(std::ptr::null());
+        let path = c_string("an argument", program.as_os_str())?;
+        let args = args.iter().map(|a| c_string("an argument", a)).collect::<io::Result<Vec<CString>>>()?;
+        let argv = pointers(std::iter::once(&path).chain(&args));
+        let env = if given.env.is_empty() { None } else { Some(environment(given.env)?) };
+        let envp = env.as_ref().map(pointers);
         let (life_from, life) = pipe_pair()?;
         let (report_from, report) = pipe_pair()?;
+        let mut streams: Vec<OwnedFd> = Vec::new();
+        let mut capture = None;
+        if given.captured {
+            let null = File::open("/dev/null")?;
+            let (out_from, out) = pipe_pair()?;
+            let (err_from, err) = pipe_pair()?;
+            streams.extend([null.into(), out, err]);
+            capture = Some((out_from, err_from));
+        }
+        let stream_fds: Vec<c_int> = streams.iter().map(|s| s.as_raw_fd()).collect();
+        let capture_fds: Vec<c_int> = capture.iter().flat_map(|(out, err)| [out.as_raw_fd(), err.as_raw_fd()]).collect();
+        let start = Start {
+            path: path.as_ptr(),
+            argv: argv.as_ptr(),
+            envp: envp.as_ref().map_or(std::ptr::null(), |e| e.as_ptr()),
+            streams: &stream_fds,
+            capture: &capture_fds,
+            life_from: life_from.as_raw_fd(),
+            life: life.as_raw_fd(),
+            report_from: report_from.as_raw_fd(),
+            report: report.as_raw_fd(),
+        };
 
-        // SAFETY: the child calls `supervise`, which does not return; `path`
-        // and `argv` are valid in its copy of this process's memory.
+        // SAFETY: the child calls `supervise`, which does not return; what
+        // `start` refers to is valid in its copy of this process's memory.
         let supervisor = unsafe {
             let pid = fork();
             if pid == 0 {
-                supervise(path.as_ptr(), argv.as_ptr(), life_from.as_raw_fd(), life.as_raw_fd(), report_from.as_raw_fd(), report.as_raw_fd());
+                supervise(&start);
             }
             pid
         };
         if supervisor < 0 {
             return Err(io::Error::last_os_error());
         }
-        // Ker keeps the lifeline's write end and the report's read end.
+        // Ker keeps the lifeline's write end and the read ends of the others.
         drop(life_from);
         drop(report);
+        drop(streams);
+        let captured = capture.map_or(Ok(Default::default()), |(out, err)| read_both(out, err));
+        // A program whose output cannot be read is stopped, not waited for.
+        let life = captured.is_ok().then_some(life);
         let mut bytes = [0u8; std::mem::size_of::<Report>()];
         let read = File::from(report_from).read_exact(&mut bytes);
         // The holder ends now if it has not already, and the supervisor waits for nothing else.
         drop(life);
         // SAFETY: `supervisor` is this process's child, not yet collected.
         unsafe { collect(supervisor) };
+        let (stdout, stderr) = captured?;
         read.map_err(|_| io::Error::new(io::ErrorKind::Other, "the process that runs the program ended without a report"))?;
         let (kind, value) = bytes.split_at(std::mem::size_of::<c_int>());
         let value = c_int::from_ne_bytes(value.try_into().expect("a report is two ints"));
         if kind == ENDED.to_ne_bytes() {
-            Ok(ExitStatus::from_raw(value))
+            Ok(Output { status: ExitStatus::from_raw(value), stdout, stderr })
         } else {
             Err(io::Error::from_raw_os_error(value))
         }
+    }
+
+    /// What the forked processes work with, all of it made before the fork.
+    struct Start<'a> {
+        path: *const c_char,
+        argv: *const *const c_char,
+        /// Null for Ker's own environment.
+        envp: *const *const c_char,
+        /// What becomes the program's standard input, output and error, in
+        /// that order; empty for Ker's own.
+        streams: &'a [c_int],
+        /// The read ends of the program's output, which only Ker uses.
+        capture: &'a [c_int],
+        life_from: c_int,
+        life: c_int,
+        report_from: c_int,
+        report: c_int,
     }
 
     /// The supervisor's whole life. Ker has more than one thread, so the
@@ -164,13 +294,15 @@ mod supervised {
     ///
     /// # Safety
     ///
-    /// The caller is a process just forked from Ker. `path` and `argv` are
-    /// what `execv` takes, and the four descriptors are the open ends of the
-    /// lifeline and of the report pipe.
-    unsafe fn supervise(path: *const c_char, argv: *const *const c_char, life_from: c_int, life: c_int, report_from: c_int, report: c_int) -> ! {
-        // Only Ker may hold the lifeline's write end.
+    /// The caller is a process just forked from Ker. `path`, `argv` and
+    /// `envp` are what `execve` takes, except that `envp` may be null, and
+    /// the descriptors are open.
+    unsafe fn supervise(start: &Start) -> ! {
+        let &Start { path, argv, envp, streams, capture, life_from, life, report_from, report } = start;
+        // Only Ker may hold the lifeline's write end and the read ends.
         close(life);
         close(report_from);
+        close_all(capture);
         // A process that ignores SIGCHLD cannot wait for one child while
         // another runs, and Ker ignores it if its caller did.
         let inherited = signal(SIGCHLD, SIG_DFL);
@@ -179,6 +311,7 @@ mod supervised {
         let holder = fork();
         if holder == 0 {
             close(report);
+            close_all(streams);
             let mut byte = 0u8;
             // Returns when the lifeline's write end has closed.
             while read(life_from, (&mut byte as *mut u8).cast(), 1) < 0 && errno() == EINTR {}
@@ -192,19 +325,36 @@ mod supervised {
 
         let program = fork();
         if program == 0 {
+            // No descriptor in `streams` is itself 0, 1 or 2: the Rust
+            // runtime opens those when Ker starts, if its caller did not.
+            for (to, &from) in (0..).zip(streams) {
+                while dup2(from, to) < 0 {
+                    if errno() != EINTR {
+                        send(report, NOT_STARTED, errno());
+                        _exit(127);
+                    }
+                }
+            }
             // As `std::process::Command` starts a child: SIGPIPE, which a
             // Rust program ignores, is back to its default, and nothing else
             // about signals differs from what Ker was started with.
             signal(SIGCHLD, inherited);
             signal(SIGPIPE, SIG_DFL);
-            execv(path, argv);
+            if envp.is_null() {
+                execv(path, argv);
+            } else {
+                execve(path, argv, envp);
+            }
             // Ker reads one report: this one, sent before the supervisor
             // sees this process end.
             send(report, NOT_STARTED, errno());
             _exit(127);
         }
+        let error = errno();
+        // Ker reads the program's output to its end before the report.
+        close_all(streams);
         if program < 0 {
-            finish(report, NOT_STARTED, errno(), holder);
+            finish(report, NOT_STARTED, error, holder);
         }
 
         let mut status: c_int = 0;
@@ -240,6 +390,17 @@ mod supervised {
         _exit(0);
     }
 
+    /// Closes every descriptor in `fds`.
+    ///
+    /// # Safety
+    ///
+    /// The descriptors are open, and this process does not use them again.
+    unsafe fn close_all(fds: &[c_int]) {
+        for &fd in fds {
+            close(fd);
+        }
+    }
+
     /// Waits for `pid` to end.
     ///
     /// # Safety
@@ -265,7 +426,7 @@ mod supervised {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::status;
+    use super::{output, status};
     use std::ffi::OsString;
     use std::path::Path;
     use std::process::Command;
@@ -281,5 +442,27 @@ mod tests {
         }
         let missing = Path::new("/nonexistent/program");
         assert_eq!(status(missing, &[]).unwrap_err().raw_os_error(), Command::new(missing).status().unwrap_err().raw_os_error());
+    }
+
+    /// A program's output is captured as `Command::output` does it. `cargo
+    /// test` sets the variable that is removed. The last script writes more
+    /// than a pipe holds to one stream and then to the other.
+    #[test]
+    fn output_is_what_command_reports() {
+        let sh = Path::new("/bin/sh");
+        for script in [
+            "echo out; echo err >&2; exit 7",
+            "kill -TERM $$",
+            "cat; echo end of input",
+            "echo \"${KER_RUN_CHILD-unset} ${CARGO_MANIFEST_DIR-unset}\"",
+            "head -c 204800 /dev/zero; head -c 204800 /dev/zero >&2",
+        ] {
+            let args = [OsString::from("-c"), OsString::from(script)];
+            let ours = output(sh, &args, &[("KER_RUN_CHILD", Some("a b")), ("CARGO_MANIFEST_DIR", None)]).unwrap();
+            let theirs = Command::new(sh).args(&args).env("KER_RUN_CHILD", "a b").env_remove("CARGO_MANIFEST_DIR").output().unwrap();
+            assert_eq!(ours, theirs, "{script}");
+        }
+        let missing = Path::new("/nonexistent/program");
+        assert_eq!(output(missing, &[], &[]).unwrap_err().raw_os_error(), Command::new(missing).output().unwrap_err().raw_os_error());
     }
 }

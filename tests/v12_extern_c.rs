@@ -1656,6 +1656,74 @@ fn native_tests_never_drop_their_sibling_tests() {
     r2.mentions("1 passed").mentions("1 failed");
 }
 
+/// A caller's time limit often kills only the process it started. The native
+/// test program it leaves behind must end too.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_native_test_ends_with_the_ker_test_that_started_it() {
+    use std::io::Read as _;
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    use std::time::Duration;
+    let t = Temp::new("test-ends");
+    // Holds a FIFO open for writing until it is told to stop, or until the
+    // alarm ends it: it cannot be left behind.
+    write_native_pkg(
+        &t,
+        "demo",
+        "extern \"C\" {\n  fn hold() -> Int ! Foreign\n}\nitest \"holds\" {\n  let v = hold()\n  assert(v == 1)\n}\n",
+        "#include <stdint.h>\nint64_t hold(void);\n",
+        r#"#include "x.h"
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
+int64_t hold(void) {
+    alarm(30);
+    if (open(getenv("HOLD_FIFO"), O_WRONLY) < 0) return 0;
+    while (access(getenv("HOLD_STOP"), F_OK) != 0) sleep(1);
+    return 1;
+}
+"#,
+    );
+    let (fifo, stop) = (t.path("fifo"), t.path("stop"));
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    fs::create_dir(t.path("tmp")).unwrap();
+    // An `itest` is never cached, so this run starts the program.
+    let mut ker = Command::new(KER)
+        .args(["test", "."])
+        .current_dir(t.path("demo"))
+        .env("KER_MEM_LIMIT_MB", "1024")
+        .env("TMPDIR", t.path("tmp"))
+        .env("HOLD_FIFO", &fifo)
+        .env("HOLD_STOP", &stop)
+        .env_remove("KER_TARGET_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // One message when the program has opened the FIFO, and one when nothing
+    // holds it any more.
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut fifo = fs::File::open(fifo).unwrap();
+        let _ = tx.send(());
+        let _ = fifo.read_to_end(&mut Vec::new());
+        let _ = tx.send(());
+    });
+    while let Err(e) = rx.recv_timeout(Duration::from_millis(100)) {
+        assert_eq!(e, RecvTimeoutError::Timeout);
+        if ker.try_wait().unwrap().is_some() {
+            panic!("`ker test` ended before its test ran: {:?}", ker.wait_with_output().unwrap());
+        }
+    }
+    ker.kill().unwrap();
+    ker.wait().unwrap();
+    // Well before the alarm, which would end the program as well.
+    let ended = rx.recv_timeout(Duration::from_secs(15));
+    fs::write(&stop, "").unwrap();
+    assert!(ended.is_ok(), "the test program outlived `ker test`");
+}
+
 #[test]
 fn a_foreign_parameter_default_runs_only_where_a_call_omits_the_argument() {
     // The function answers for its default (the wrapper's certificate covers
