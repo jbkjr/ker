@@ -18,11 +18,11 @@
 //!
 //! The supervisor signals only its own children, and only before it has
 //! collected them, so a process id it uses cannot have passed to another
-//! process. A signal sent to the whole process group reaches all three and
-//! the program, as it reached Ker and the program before: what the program
-//! does with it is the program's business. If the supervisor is killed, by
-//! itself or with Ker (a signal to every process named `ker` does that), the
-//! program runs on.
+//! process. A signal to the whole process group still reaches the program
+//! itself, and what the program does with it is the program's business. If
+//! the supervisor is killed, by itself or with Ker (a signal to every process
+//! named `ker` does that), the program runs on. If Ker ends while a helper is
+//! stopped by itself, the program runs on until that helper is continued.
 
 use std::ffi::OsString;
 use std::io;
@@ -78,7 +78,7 @@ mod supervised {
         fn _exit(code: c_int) -> !;
     }
 
-    /// What the supervisor sends Ker: a kind and a value.
+    /// What Ker is sent about the run: a kind and a value.
     type Report = [c_int; 2];
     /// The program ended; the value is its wait status.
     const ENDED: c_int = 0;
@@ -142,7 +142,7 @@ mod supervised {
         drop(report);
         let mut bytes = [0u8; std::mem::size_of::<Report>()];
         let read = File::from(report_from).read_exact(&mut bytes);
-        // The holder ends now, and the supervisor after it.
+        // The holder ends now if it has not already, and the supervisor waits for nothing else.
         drop(life);
         // SAFETY: `supervisor` is this process's child, not yet collected.
         unsafe { collect(supervisor) };
@@ -250,7 +250,8 @@ mod supervised {
     }
 
     /// Sends the one report this process has to give and lets go of the
-    /// pipe: Ker's read ends when no writer is left, report or not.
+    /// pipe: Ker's read ends when no writer is left, report or not. A write
+    /// that finds no reader fails and does no more: Ker ignores SIGPIPE.
     ///
     /// # Safety
     ///
