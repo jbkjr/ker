@@ -436,6 +436,13 @@ static void generic_test(KtCtx *c) {
 static void *wrong_thread(void *arg) {
     KtCtx *c=arg; assert(kt_ctx_run(c,healthy,NULL)==K_TRAP); return NULL;
 }
+/* Refused while the owner keeps entering and leaving c: the refusal must
+ * not read c's state (a data race under -fsanitize=thread). */
+static void *wrong_thread_loop(void *arg) {
+    KtCtx *c=arg;
+    for (int i=0;i<2000;i++) assert(kt_ctx_run(c,healthy,NULL)==K_TRAP);
+    return NULL;
+}
 static void reentrant(KtCtx *c,void *arg) {
     (void)arg; assert(kt_ctx_run(c,healthy,NULL)==K_TRAP);
 }
@@ -489,6 +496,11 @@ static void deterministic_test(void) {
 static void reject_entry_test(KtCtx *c) {
     pthread_t t; assert(!pthread_create(&t,NULL,wrong_thread,c));
     assert(!pthread_join(t,NULL));
+    kt_ctx_set_stack_margins(c,(size_t)2<<20,(size_t)512<<10);
+    assert(!pthread_create(&t,NULL,wrong_thread_loop,c));
+    for (int i=0;i<2000;i++) assert(kt_ctx_run(c,healthy,NULL)==K_OK);
+    assert(!pthread_join(t,NULL));
+    kt_ctx_set_stack_margins(c,0,0);
     assert(kt_ctx_run(c,reentrant,NULL)==K_OK && !kt_ctx_poisoned(c));
     exhaustive_faults(fail_tree); exhaustive_faults(fail_dict);
     puts("PASS wrong-thread/reentrant boundary rejection and exhaustive map allocation-failure cleanup");
@@ -670,16 +682,17 @@ static void review_fixes_test(KtCtx *healthy_ctx) {
         assert(kt_ctx_error(c,&code,NULL,&msg) && code==KT_ERR_OOM && msg && !strcmp(msg,"context memory limit"));
         no_leaks(c); kt_ctx_free(c);
     }
-    /* 8. Sol F3: KtEvFrame Mask/Dup skip-depth lookup */
+    /* 8. KtEvFrame Mask/Reindex skip-depth lookup */
     {
         KtPrompt p1,p2;
         kt_prompt_push(healthy_ctx,&p1,0xAA,NULL,kt_unit(),NULL);
         kt_prompt_push(healthy_ctx,&p2,0xAA,NULL,kt_unit(),NULL);
-        /* Normative innermost-out merge-walk: dup sits OUTSIDE mask (`dup { mask { perform } }`). */
-        KtEvFrame mask1={NULL,0xAA,+1,0,0};
-        KtEvFrame dup_outer={NULL,0xAA,-1,0,0};
-        KtEvFrame mask_inner={&dup_outer,0xAA,+1,0,0};
-        KtEvFrame other={&mask1,0xBB,+1,0,0};
+        /* Normative innermost-out merge-walk: a contraction sits OUTSIDE mask. */
+        KtEvFrame mask1={.parent=NULL,.label_key=0xAA,.delta=+1,.below_gen=0,.behind=0};
+        static const uint32_t contract[]={0};
+        KtEvFrame con_outer={.parent=NULL,.label_key=0xAA,.delta=KT_EV_REINDEX,.map_len=1,.map=contract};
+        KtEvFrame mask_inner={.parent=&con_outer,.label_key=0xAA,.delta=+1,.below_gen=0,.behind=0};
+        KtEvFrame other={.parent=&mask1,.label_key=0xBB,.delta=+1,.below_gen=0,.behind=0};
         assert(kt_prompt_find_ev(healthy_ctx,NULL,0xAA)==&p2);
         assert(kt_prompt_find_ev(healthy_ctx,&mask1,0xAA)==&p1);
         assert(kt_prompt_find_ev(healthy_ctx,&other,0xAA)==&p1);
@@ -697,7 +710,7 @@ static void review_fixes_test(KtCtx *healthy_ctx) {
         no_leaks(healthy_ctx);
     }
     /* 9. Fable rc3 B1: MaskBehind[L, k] lifts only a lookup already >= k
-     * skips deep (an L from the callee's tail), composes with Dup and
+     * skips deep (an L from the callee's tail), composes with Reindex and
      * Barrier frames, and behind = 0 is a plain Mask. */
     {
         KtPrompt p1,p2,p3,p4; /* p4 innermost */
@@ -719,40 +732,41 @@ static void review_fixes_test(KtCtx *healthy_ctx) {
         assert(kt_prompt_find_ev(healthy_ctx,ev_mb1,0xAA)==&p4);
         assert(kt_evidence_skip(ev_mb1,0xAA)==0);
         /* ...a tail L (one inner mask: skip 1) is: 1 -> 2. */
-        KtEvFrame t_mb1={NULL,0xAA,+1,0,1};
-        KtEvFrame t_m0={&t_mb1,0xAA,+1,0,0};
+        KtEvFrame t_mb1={.parent=NULL,.label_key=0xAA,.delta=+1,.below_gen=0,.behind=1};
+        KtEvFrame t_m0={.parent=&t_mb1,.label_key=0xAA,.delta=+1,.below_gen=0,.behind=0};
         assert(kt_prompt_find_ev(healthy_ctx,&t_m0,0xAA)==&p2);
         assert(kt_evidence_skip(&t_m0,0xAA)==2);
         /* behind = 2: skip 0 and 1 pass unchanged, skip 2 -> 3. */
-        KtEvFrame t_mb2={NULL,0xAA,+1,0,2};
-        KtEvFrame t2_m0a={&t_mb2,0xAA,+1,0,0};
-        KtEvFrame t2_m0b={&t2_m0a,0xAA,+1,0,0};
+        KtEvFrame t_mb2={.parent=NULL,.label_key=0xAA,.delta=+1,.below_gen=0,.behind=2};
+        KtEvFrame t2_m0a={.parent=&t_mb2,.label_key=0xAA,.delta=+1,.below_gen=0,.behind=0};
+        KtEvFrame t2_m0b={.parent=&t2_m0a,.label_key=0xAA,.delta=+1,.below_gen=0,.behind=0};
         assert(kt_prompt_find_ev(healthy_ctx,&t_mb2,0xAA)==&p4);
         assert(kt_prompt_find_ev(healthy_ctx,&t2_m0a,0xAA)==&p3);
         assert(kt_prompt_find_ev(healthy_ctx,&t2_m0b,0xAA)==&p1);
         /* Two nested MaskBehind[L, 1]: skip 0 -> 0 -> 0, skip 1 -> 2 -> 3. */
-        KtEvFrame n_outer={NULL,0xAA,+1,0,1};
-        KtEvFrame n_inner={&n_outer,0xAA,+1,0,1};
-        KtEvFrame n_m0={&n_inner,0xAA,+1,0,0};
+        KtEvFrame n_outer={.parent=NULL,.label_key=0xAA,.delta=+1,.below_gen=0,.behind=1};
+        KtEvFrame n_inner={.parent=&n_outer,.label_key=0xAA,.delta=+1,.below_gen=0,.behind=1};
+        KtEvFrame n_m0={.parent=&n_inner,.label_key=0xAA,.delta=+1,.below_gen=0,.behind=0};
         assert(kt_prompt_find_ev(healthy_ctx,&n_inner,0xAA)==&p4);
         assert(kt_prompt_find_ev(healthy_ctx,&n_m0,0xAA)==&p1);
-        /* Dup composes unchanged: 1 -dup-> 0 -mb1-> 0; 2 -dup-> 1 -mb1-> 2. */
-        KtEvFrame d_mb1={NULL,0xAA,+1,0,1};
-        KtEvFrame d_dup={&d_mb1,0xAA,-1,0,0};
-        KtEvFrame d_m0a={&d_dup,0xAA,+1,0,0};
-        KtEvFrame d_m0b={&d_m0a,0xAA,+1,0,0};
+        /* A contraction composes: 1 -> 0 -mb1-> 0; 2 -> 1 -mb1-> 2. */
+        static const uint32_t contract[]={0};
+        KtEvFrame d_mb1={.parent=NULL,.label_key=0xAA,.delta=+1,.below_gen=0,.behind=1};
+        KtEvFrame d_con={.parent=&d_mb1,.label_key=0xAA,.delta=KT_EV_REINDEX,.map_len=1,.map=contract};
+        KtEvFrame d_m0a={.parent=&d_con,.label_key=0xAA,.delta=+1,.below_gen=0,.behind=0};
+        KtEvFrame d_m0b={.parent=&d_m0a,.label_key=0xAA,.delta=+1,.below_gen=0,.behind=0};
         assert(kt_prompt_find_ev(healthy_ctx,&d_m0a,0xAA)==&p4);
         assert(kt_prompt_find_ev(healthy_ctx,&d_m0b,0xAA)==&p2);
         /* Another label's frames are ignored. */
-        KtEvFrame o_mb0={NULL,0xBB,+1,0,0};
-        KtEvFrame o_m0={&o_mb0,0xAA,+1,0,0};
+        KtEvFrame o_mb0={.parent=NULL,.label_key=0xBB,.delta=+1,.below_gen=0,.behind=0};
+        KtEvFrame o_m0={.parent=&o_mb0,.label_key=0xAA,.delta=+1,.below_gen=0,.behind=0};
         assert(kt_prompt_find_ev(healthy_ctx,&o_m0,0xAA)==&p3);
         /* Barrier (a clause of p3's handler: hides p4) under MaskBehind[L, 1]. */
         KtEvFrame bar;
         KtEvidence ev_bar=kt_ev_push_barrier(healthy_ctx,&bar,NULL,&p3);
         assert(bar.behind==0);
-        KtEvFrame bb_mb1={(const KtEvFrame *)ev_bar,0xAA,+1,0,1};
-        KtEvFrame bb_m0={&bb_mb1,0xAA,+1,0,0};
+        KtEvFrame bb_mb1={.parent=(const KtEvFrame *)ev_bar,.label_key=0xAA,.delta=+1,.below_gen=0,.behind=1};
+        KtEvFrame bb_m0={.parent=&bb_mb1,.label_key=0xAA,.delta=+1,.below_gen=0,.behind=0};
         assert(kt_prompt_find_ev(healthy_ctx,&bb_mb1,0xAA)==&p3); /* own L: nearest visible */
         assert(kt_prompt_find_ev(healthy_ctx,&bb_m0,0xAA)==&p1);  /* tail L: 1 -> 2, p4 hidden */
         kt_prompt_pop(healthy_ctx,&p4);
@@ -1035,20 +1049,20 @@ static void array_test(KtCtx *c) {
     KtValue slot = kt_array_take_slot_val(c, grid, 1);
     assert(kt_unique(slot.u.p));
     KtStorage *mod_row = kt_array_set_f64(c, (KtStorage *)slot.u.p, 0, 33.0);
-    kt_array_put_slot_val(c, grid, 1, kt_ref(&mod_row->h));
+    grid = kt_array_set_val(c, grid, 1, kt_ref(&mod_row->h));
     assert(allocations(c) == before); /* ZERO allocations for grid[1][0] = 33.0! */
     /* Shared grid snapshot: COW clones outer + row 1 only, snapshot preserved */
     KtStorage *gsnap = grid; kt_retain(c, &gsnap->h);
     grid = kt_array_ensure_unique_val(c, grid);
     slot = kt_array_take_slot_val(c, grid, 1);
     mod_row = kt_array_set_f64(c, (KtStorage *)slot.u.p, 1, 44.0);
-    kt_array_put_slot_val(c, grid, 1, kt_ref(&mod_row->h));
+    grid = kt_array_set_val(c, grid, 1, kt_ref(&mod_row->h));
     /* Next update to grid[1][0] is unique again -> 0 allocations! */
     before = allocations(c);
     grid = kt_array_ensure_unique_val(c, grid);
     slot = kt_array_take_slot_val(c, grid, 1);
     mod_row = kt_array_set_f64(c, (KtStorage *)slot.u.p, 0, 55.0);
-    kt_array_put_slot_val(c, grid, 1, kt_ref(&mod_row->h));
+    grid = kt_array_set_val(c, grid, 1, kt_ref(&mod_row->h));
     assert(allocations(c) == before);
     /* Verify grid vs gsnap */
     KtValue gv = kt_array_get_val(c, grid, 1), sv = kt_array_get_val(c, gsnap, 1);
@@ -1629,6 +1643,7 @@ static void rc2_audit_test(void) {
         KtHeader *h=NULL,*g=NULL;
         assert(kt_ctx_run(a,rc2_entry_cons,&h)==K_OK);
         assert(kt_ctx_run(b,rc2_entry_cons,&g)==K_OK);
+        kt_handle_issue(a,h); kt_handle_issue(b,g);
         assert(kt_ctx_owns_header(a,h) && kt_ctx_owns_header(b,g));
         assert(!kt_ctx_owns_header(a,g) && !kt_ctx_owns_header(b,h));
         assert(!kt_ctx_owns_header(a,NULL) && !kt_ctx_owns_header(a,(const KtHeader *)(const void *)((const char *)h+64)));
@@ -1647,13 +1662,14 @@ static void rc2_audit_test(void) {
         for (int i=0;i<100000;i++) {
             KtHeader *x=NULL;
             assert(kt_ctx_run(c,rc2_entry_cons,&x)==K_OK);
+            kt_handle_issue(c,x);
             assert(kt_handle_drop(c,(KtOpaqueHandle *)(void *)x)==K_OK);
         }
         assert(kt_stats(c).live_bytes==0);
         kt_ctx_free(c);
     }
-    /* rc3: an issued immortal (rc 0) handle drops once per issue, then traps;
-     * a context that never issued it rejects it */
+    /* The host-handle table tracks both immortal (rc 0) and heap (rc > 0)
+     * handles with exact issue counts, canonical type tags, and O(1) lookup */
     {
         static KtCons imm={.h={.desc_id=KT_D_CONS}};
         KtCtx *a=kt_ctx_new(),*b=kt_ctx_new(); assert(a && b);
@@ -1666,7 +1682,7 @@ static void rc2_audit_test(void) {
         assert(!kt_ctx_poisoned(a));
         assert(kt_handle_drop(a,(KtOpaqueHandle *)(void *)&imm.h)==K_TRAP && kt_ctx_poisoned(a)); /* double drop */
         kt_ctx_free(a); kt_ctx_free(b);
-        /* a heap object is checked by ownership, not the table; a trap clears the table */
+        /* a trap clears all issued handles (heap and immortal) */
         KtCtx *c=kt_ctx_new(); assert(c);
         KtHeader *x=NULL;
         assert(kt_ctx_run(c,rc2_entry_cons,&x)==K_OK);
@@ -1677,7 +1693,74 @@ static void rc2_audit_test(void) {
         assert(!kt_handle_valid(c,&imm.h));
         assert(kt_stats(c).live_bytes==0);
         kt_ctx_free(c);
-        puts("PASS rc3: immortal handle issue/drop/double-drop/cross-context");
+        /* A shared rc > 1 heap object drops only once per issue; a 2nd drop traps without UAF */
+        c=kt_ctx_new(); assert(c);
+        KtHeader *shared=NULL;
+        assert(kt_ctx_run(c,rc2_entry_cons,&shared)==K_OK);
+        kt_retain(c,shared); /* rc == 2, simulating a global holding a ref */
+        kt_handle_issue_typed(c,shared,UINT64_C(0x1111));
+        assert(kt_handle_valid(c,shared));
+        assert(kt_handle_valid_typed(c,shared,UINT64_C(0x1111)));
+        assert(!kt_handle_valid_typed(c,shared,UINT64_C(0x2222)));
+        assert(kt_handle_drop(c,(KtOpaqueHandle *)(void *)shared)==K_OK);
+        assert(!kt_handle_valid(c,shared) && kt_ctx_owns_header(c,shared));
+        assert(kt_handle_drop(c,(KtOpaqueHandle *)(void *)shared)==K_TRAP && kt_ctx_poisoned(c));
+        kt_ctx_free(c);
+        /* One object issued with two tags matches both, and no third, until
+         * its last handle is dropped, in either drop order */
+        c=kt_ctx_new(); assert(c);
+        for (int heap=0;heap<2;heap++) {
+            KtHeader *two=&imm.h;
+            if (heap) { assert(kt_ctx_run(c,rc2_entry_cons,&two)==K_OK); kt_retain(c,two); }
+            kt_handle_issue_typed(c,two,UINT64_C(0x1111));
+            assert(!kt_handle_valid_typed(c,two,UINT64_C(0x2222)));
+            kt_handle_issue_typed(c,two,UINT64_C(0x2222));
+            assert(kt_handle_valid_typed(c,two,UINT64_C(0x1111)) && kt_handle_valid_typed(c,two,UINT64_C(0x2222)));
+            assert(!kt_handle_valid_typed(c,two,UINT64_C(0x3333)) && kt_handle_valid(c,two));
+            assert(kt_handle_drop(c,(KtOpaqueHandle *)(void *)two)==K_OK);
+            assert(kt_handle_valid_typed(c,two,UINT64_C(0x1111)) && kt_handle_valid_typed(c,two,UINT64_C(0x2222)));
+            assert(kt_handle_drop(c,(KtOpaqueHandle *)(void *)two)==K_OK);
+            assert(!kt_handle_valid(c,two) && !kt_handle_valid_typed(c,two,UINT64_C(0x1111)));
+            assert(!kt_ctx_poisoned(c) && kt_stats(c).live_bytes==0);
+        }
+        kt_handle_issue_typed(c,&imm.h,UINT64_C(0x3333)); /* no tag is left from before */
+        assert(!kt_handle_valid_typed(c,&imm.h,UINT64_C(0x1111)) && kt_handle_valid_typed(c,&imm.h,UINT64_C(0x3333)));
+        assert(kt_handle_drop(c,(KtOpaqueHandle *)(void *)&imm.h)==K_OK);
+        assert(kt_handle_drop(c,(KtOpaqueHandle *)(void *)&imm.h)==K_TRAP); /* one drop too many */
+        kt_ctx_free(c);
+        /* Scale: 20k simultaneously live typed handles with interleaved drops */
+        c=kt_ctx_new(); assert(c);
+        const size_t N=20000;
+        KtHeader **hs=malloc(N*sizeof *hs); assert(hs);
+        for (size_t i=0;i<N;i++) {
+            assert(kt_ctx_run(c,rc2_entry_cons,&hs[i])==K_OK);
+            kt_handle_issue_typed(c,hs[i],UINT64_C(0x1000)+(uint64_t)(i&3));
+        }
+        for (size_t i=0;i<N;i++) {
+            uint64_t tag=UINT64_C(0x1000)+(uint64_t)(i&3);
+            assert(kt_handle_valid_typed(c,hs[i],tag));
+            assert(!kt_handle_valid_typed(c,hs[i],tag^1));
+        }
+        for (size_t i=0;i<N;i+=2) {
+            assert(kt_handle_drop(c,(KtOpaqueHandle *)(void *)hs[i])==K_OK);
+        }
+        for (size_t i=0;i<N;i++) {
+            uint64_t tag=UINT64_C(0x1000)+(uint64_t)(i&3);
+            if (i&1) assert(kt_handle_valid_typed(c,hs[i],tag));
+            else assert(!kt_handle_valid(c,hs[i]));
+        }
+        for (size_t i=1;i<N;i+=2) {
+            assert(kt_handle_drop(c,(KtOpaqueHandle *)(void *)hs[i])==K_OK);
+        }
+        free(hs);
+        assert(kt_stats(c).live_bytes==0);
+        kt_ctx_free(c);
+        /* NULL ctx guards fail closed without dereferencing */
+        assert(kt_ctx_poisoned(NULL)==1);
+        uint32_t ecode=7, espan=8; const char *emsg="x";
+        assert(kt_ctx_error(NULL,&ecode,&espan,&emsg)==0 && ecode==0 && espan==0 && emsg==NULL);
+        assert(kt_ctx_error(NULL,NULL,NULL,NULL)==0);
+        puts("PASS host handle table (immortal, shared rc>1, typed tags, two tags, 20k live, NULL ctx)");
     }
     /* stack bounds of this thread contain the current frame */
     {
@@ -2394,16 +2477,18 @@ static void v03_wave1_tests(void) {
     v3_wave2a_test();
 }
 
-/* ker.caps scope probes (v0.4-rc2 A4/F-B3): `kt_host_read_file` answers a
- * probe with the path when it lies under a granted directory, else with a
- * denial marker that every host file operation refuses. */
+/* ker.caps scope probes: `kt_caps_probe` answers a probe with the resolved
+ * path when it lies under a granted directory, else with a denial marker;
+ * `kt_host_read_file` never dispatches in-band magic probe prefixes. */
 static KtStorage *caps_probe_of(KtCtx *c, const char *dirs, const char *path) {
     char buf[1024];
-    int n = snprintf(buf, sizeof buf, "\001kercaps\001dep\001read\001%s\001%s", dirs, path);
+    int n = snprintf(buf, sizeof buf, "dep\001read\001%s", dirs);
     assert(n > 0 && (size_t)n < sizeof buf);
-    KtStorage *arg = kt_str_new(c, buf, (size_t)n), *out = NULL, *err = NULL;
-    assert(kt_host_read_file(c, arg, &out, &err) == KT_IO_OK);
-    assert(out && !err);
+    KtStorage *spec = kt_str_new(c, buf, (size_t)n);
+    KtStorage *arg = kt_str_new(c, path, strlen(path));
+    KtStorage *out = kt_caps_probe(c, spec, arg);
+    assert(out);
+    kt_drop(c, &spec->h);
     kt_drop(c, &arg->h);
     return out;
 }
@@ -2575,11 +2660,12 @@ static void v12_host_args_env_test(void) {
     puts("PASS v1.2 Args/Env: context copies outside the slab (child copy, trap, free), env_var results, env_vars check, process snapshot");
 }
 
-/* v1.2 Wave 6A (DB-1): the dynamic ker.caps scope. Entering adds packages
- * (in order, once each) and returns the previous set; leaving restores it;
- * a child context starts in its parent's scope; view lists the active
- * packages a table restricts; path probes once per such package, and the
- * first refusal stands. Everything is outside the slab (no leak on free). */
+/* v1.2 Wave 6A (DB-1): the dynamic ker.caps scope. Entering pushes an
+ * entry of packages (in order, once each) and returns a token that names it;
+ * leaving pops that entry and what is above it; a child context starts in
+ * its parent's scope; view lists the active packages a table restricts; path
+ * probes once per such package, and the first refusal stands. Everything is
+ * outside the slab (no leak on free). */
 static int v12_has(const KtStorage *s, const char *needle) {
     size_t n = strlen(needle);
     for (size_t i = 0; i + n <= (size_t)s->bytes; i++)
@@ -2609,11 +2695,11 @@ static void v12_caps_dyn_test(void) {
     r=kt_caps_dyn_view(c,t); assert_str_eq_c(r,""); kt_drop(c,&r->h);
 
     KtStorage *b=kt_str_new(c,"pb",2), *abz=kt_str_new(c,"pa\001pb\001pz",8);
-    KtStorage *prev0=kt_caps_dyn_enter(c,b); assert_str_eq_c(prev0,"");
+    KtStorage *prev0=kt_caps_dyn_enter(c,b);
     r=kt_caps_dyn_path(c,t,mode,pb_path); assert_str_eq_c(r,real_fb); kt_drop(c,&r->h);
     r=kt_caps_dyn_view(c,t); assert_str_eq_c(r,view_b); kt_drop(c,&r->h);
     /* pb is already active; pa joins after it; pz restricts nothing here. */
-    KtStorage *prev1=kt_caps_dyn_enter(c,abz); assert_str_eq_c(prev1,"pb");
+    KtStorage *prev1=kt_caps_dyn_enter(c,abz);
     r=kt_caps_dyn_view(c,t); assert_str_eq_c(r,view_ba); kt_drop(c,&r->h);
     r=kt_caps_dyn_path(c,t,mode,pa_path); assert_str_eq_c(r,real_fa); kt_drop(c,&r->h);
     r=kt_caps_dyn_path(c,t,mode,pb_path);
@@ -2626,7 +2712,7 @@ static void v12_caps_dyn_test(void) {
     KtStorage *kt=kt_str_new(k,table,(size_t)tn);
     r=kt_caps_dyn_view(k,kt); assert_str_eq_c(r,view_ba); kt_drop(k,&r->h); kt_drop(k,&kt->h);
     kt_ctx_free(k);
-    /* Leaving restores each enclosing scope in turn. */
+    /* Leaving pops each entry in turn. */
     kt_caps_dyn_leave(c,prev1); kt_drop(c,&prev1->h);
     r=kt_caps_dyn_view(c,t); assert_str_eq_c(r,view_b); kt_drop(c,&r->h);
     r=kt_caps_dyn_path(c,t,mode,pb_path); assert_str_eq_c(r,real_fb); kt_drop(c,&r->h);
@@ -2642,6 +2728,24 @@ static void v12_caps_dyn_test(void) {
     free(ra); free(rb);
     assert(unlink(fa)==0 && unlink(fb)==0 && rmdir(adir)==0 && rmdir(bdir)==0 && rmdir(base)==0);
     puts("PASS v1.2 Wave 6A dynamic ker.caps scope: enter/leave union and restore, per-package probes (first refusal stands), view, child copy");
+}
+
+/* `net_hosts` patterns: the cases host_matches in src/pkg/caps.rs also runs. */
+static void host_match_test(void) {
+    static const struct { const char *pattern, *host; int matches; } cases[] = {
+#define HOST_CASE(pattern, host, matches) { pattern, host, matches },
+#include "test_host_cases.h"
+#undef HOST_CASE
+    };
+    size_t n = sizeof cases / sizeof *cases;
+    for (size_t i = 0; i < n; i++) {
+        const char *p = cases[i].pattern, *h = cases[i].host;
+        if (kt_host_matches(p, strlen(p), h, strlen(h)) != cases[i].matches) {
+            fprintf(stderr, "pattern `%s`, host `%s`: expected %d\n", p, h, cases[i].matches);
+            abort();
+        }
+    }
+    printf("PASS %zu host pattern cases\n", n);
 }
 
 int main(void) {
@@ -2664,6 +2768,7 @@ int main(void) {
     caps_probe_test(c);
     v12_host_args_env_test();
     v12_caps_dyn_test();
+    host_match_test();
     kt_ctx_free(c);
     puts("ALL RUNTIME V2 TESTS PASSED");
     return 0;

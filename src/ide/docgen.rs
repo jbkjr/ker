@@ -611,18 +611,17 @@ fn doctest_timeout() -> std::time::Duration {
 }
 
 /// Run one compiled example's tests, `main` or top-level constants.
-fn run_snippet(program: &crate::core_ir::Program, sources: &crate::span::SourceMap) -> Result<(), String> {
-    if !program.tests.is_empty() || !program.props.is_empty() {
-        let report = crate::eval::run_tests(program, &Default::default());
+fn run_snippet(program: &crate::core_ir::Program, sources: &crate::span::SourceMap, opts: &crate::eval::TestOptions) -> Result<(), String> {
+    let has_tests = program.tests.iter().any(|t| opts.covers_source(program, t.source))
+        || program.props.iter().any(|p| opts.covers_source(program, p.source));
+    if has_tests {
+        let report = crate::eval::run_tests(program, opts);
         if !report.ok() {
             return Err(report.render(&program.sources, Some(sources)));
         }
     }
-    if program.entry.is_some() {
-        crate::eval::run_main_with(program, &mut crate::host::CaptureHost::new()).map_err(|e| e.to_string())?;
-    } else if program.tests.is_empty() && program.props.is_empty() {
-        // A declaration-only example still evaluates its top-level constants.
-        crate::eval::init_globals_only(program).map_err(|e| e.to_string())?;
+    if program.entry.is_some() || !has_tests {
+        crate::eval::run_doc_example(program, opts).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -634,13 +633,14 @@ pub fn run_doctests_with_loader(m: &DocModule, loader: &ModuleLoader<'_>) -> Vec
 }
 
 pub fn run_doctests_with(m: &DocModule, loader: &ModuleLoader<'_>) -> Vec<DocTestResult> {
-    run_doctests_with_foreign(m, loader, &Default::default())
+    run_doctests_with_foreign(m, loader, &Default::default(), None)
 }
 
 pub(crate) fn run_doctests_with_foreign(
     m: &DocModule,
     loader: &ModuleLoader<'_>,
     foreign: &crate::ffi::ForeignPolicy,
+    scope: Option<&crate::pkg::scope::ScopePolicy>,
 ) -> Vec<DocTestResult> {
     // A Markdown page's examples are re-read with this module's fence
     // parser, so `.md` files get the same fence rules (`~~~`, longer
@@ -669,7 +669,7 @@ pub(crate) fn run_doctests_with_foreign(
             let mut next = 0;
             let parsed =
                 crate::parser::parse_module(&test.source, crate::span::SourceId(0), &mut next);
-            let wrapper = format!("test \"doctest\" {{\n{}\n}}", test.source);
+            let wrapper = format!("test \"doctest\" {{ let _ = {{\n{}\n}} }}", test.source);
             // Statement snippets can begin with let, which parses as a top-level
             // constant until an expression or assert is encountered. Retry a test
             // body only when the snippet is not a complete valid module.
@@ -700,10 +700,7 @@ pub(crate) fn run_doctests_with_foreign(
                 },
                 foreign,
             );
-            // `ker check` also reports `@tco` calls the backend cannot turn
-            // into jumps, so a `compile_fail` example relying on that fails
-            // to compile here too (Astra rc2 #10).
-            driver::check_tco_backend(&mut checked);
+            driver::check_backend(&mut checked);
             if test.mode == DocTestMode::CompileFail {
                 return if checked.ok() {
                     result(DocTestStatus::Fail, "expected compilation failure".into())
@@ -714,13 +711,18 @@ pub(crate) fn run_doctests_with_foreign(
             if !checked.ok() {
                 return result(DocTestStatus::Fail, checked.render());
             }
+            // In a package, an example runs confined to the `ker.caps` grants.
+            let lowered = match scope {
+                Some(policy) => crate::pkg::scope::lower_confined(&checked, policy, false, false, &[]),
+                None => crate::lower::lower_program(&checked),
+            };
             if test.mode == DocTestMode::NoRun {
-                return match crate::lower::lower_program(&checked) {
+                return match lowered {
                     Ok(_) => result(DocTestStatus::Pass, "compiled (no_run)".into()),
                     Err(ds) => result(DocTestStatus::Fail, ds.iter().map(|d| d.render(&checked.sources)).collect::<Vec<_>>().join("\n")),
                 };
             }
-            let program = match crate::lower::lower_program(&checked) {
+            let program = match lowered {
                 Ok(p) => p,
                 Err(ds) => {
                     return result(
@@ -735,10 +737,16 @@ pub(crate) fn run_doctests_with_foreign(
             // Run on a detached worker so a snippet that never finishes
             // fails this one doctest after the timeout instead of hanging
             // the whole `ker doc --test` run (Fable F-H1).
+            let topts = crate::eval::TestOptions {
+                file: Some(name.clone()),
+                replay: crate::eval::Replay::None,
+                source_prefixes: vec![name],
+                ..Default::default()
+            };
             let sources = checked.sources.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             let worker = std::thread::Builder::new().name("ker-doctest".into()).spawn(move || {
-                let _ = tx.send(run_snippet(&program, &sources));
+                let _ = tx.send(run_snippet(&program, &sources, &topts));
             });
             if let Err(e) = worker {
                 return result(DocTestStatus::Fail, format!("cannot start the doctest worker: {}", e));

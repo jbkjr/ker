@@ -314,7 +314,7 @@ static void xfer_collections_body(KtCtx *a) {
     CHECK(kt_isolate_run(a, iso_collections, kt_ref(&arr->h), NULL, NULL, &r) == KT_ISO_OK && r.value.u.i == 499);
     int64_t xs[16] = { 0 };
     KtStorage *in = kt_array_new_i64(a, xs, 16);
-    KtStorage *out = kt_par_map(a, g_pool4, in, pm_collections, &arr->h, NULL, KT_DTYPE_I64);
+    KtStorage *out = kt_par_map(a, g_pool4, in, pm_collections, &arr->h, NULL, KT_DTYPE_I64, 1);
     for (int i = 0; i < 16; i++) CHECK(((int64_t *)out->data)[i] == 300);
     kt_drop(a, &in->h);
     kt_drop(a, &out->h);
@@ -366,7 +366,7 @@ static KtValue nested_sum(KtCtx *w, KtValue elem, KtHeader *env, void *aux) {
     KtPool *pool = aux; (void)env;
     int64_t xs[3] = { elem.u.i, elem.u.i + 1, elem.u.i + 2 };
     KtStorage *in = kt_array_new_i64(w, xs, 3);
-    KtStorage *out = kt_par_map(w, pool, in, inner_double, NULL, NULL, KT_DTYPE_I64);
+    KtStorage *out = kt_par_map(w, pool, in, inner_double, NULL, NULL, KT_DTYPE_I64, 1);
     int64_t s = kt_array_sum_i64(w, out);
     kt_drop(w, &in->h); kt_drop(w, &out->h);
     return kt_int(s);
@@ -375,7 +375,7 @@ static KtValue nested_sum(KtCtx *w, KtValue elem, KtHeader *env, void *aux) {
  * maps on the same pool while the outer map holds its submit lock: the
  * inner map must fall back to running sequentially, not deadlock. */
 static KtValue iso_inner_map(KtCtx *ch, KtValue in, void *aux) {
-    KtStorage *out = kt_par_map(ch, aux, (KtStorage *)in.u.p, inner_double, NULL, NULL, KT_DTYPE_I64);
+    KtStorage *out = kt_par_map(ch, aux, (KtStorage *)in.u.p, inner_double, NULL, NULL, KT_DTYPE_I64, 1);
     int64_t s = kt_array_sum_i64(ch, out);
     kt_drop(ch, &out->h);
     kt_value_drop(ch, in);
@@ -406,12 +406,12 @@ static void par_map_body(KtCtx *c) {
     Box *env = box(c, 11);
     CHECK(kt_storage_donatable(in));
     MapAux aux = { in, 0, -1 };
-    KtStorage *out8 = kt_par_map(c, g_pool8, in, square_plus, &env->h, &aux, KT_DTYPE_I64);
+    KtStorage *out8 = kt_par_map(c, g_pool8, in, square_plus, &env->h, &aux, KT_DTYPE_I64, 1);
     KtPoolStats st = kt_pool_last_stats(g_pool8);
     CHECK(atomic_load(&aux.violations) == 0);
     CHECK(st.items == N && st.chunks == 64 && st.workers_used >= 1);
-    KtStorage *out4 = kt_par_map(c, g_pool4, in, square_plus, &env->h, &aux, KT_DTYPE_I64);
-    KtStorage *seq = kt_par_map(c, NULL, in, square_plus, &env->h, NULL, KT_DTYPE_I64);
+    KtStorage *out4 = kt_par_map(c, g_pool4, in, square_plus, &env->h, &aux, KT_DTYPE_I64, 1);
+    KtStorage *seq = kt_par_map(c, NULL, in, square_plus, &env->h, NULL, KT_DTYPE_I64, 1);
     CHECK(kt_array_len(out8) == N && kt_array_len(out4) == N && kt_array_len(seq) == N);
     const int64_t *o8 = out8->data, *o4 = out4->data, *os = seq->data, *iv = in->data;
     for (int i = 0; i < N; i++) {
@@ -426,7 +426,7 @@ static void par_map_body(KtCtx *c) {
     KtStorage *boxes = kt_array_new_val(c, bv, N);
     for (int i = 0; i < N; i++) kt_drop(c, bv[i].u.p);
     free(bv);
-    KtStorage *strs = kt_par_map(c, g_pool8, boxes, box_to_string, NULL, NULL, KT_DTYPE_VAL);
+    KtStorage *strs = kt_par_map(c, g_pool8, boxes, box_to_string, NULL, NULL, KT_DTYPE_VAL, 1);
     CHECK(kt_array_len(strs) == N && kt_header_is_shared(((KtValue *)boxes->data)[N - 1].u.p));
     for (int i = 0; i < N; i += 997) {
         char buf[32]; snprintf(buf, sizeof buf, "item-%d", i);
@@ -438,16 +438,16 @@ static void par_map_body(KtCtx *c) {
     for (int i = 0; i < 64; i++) sk[i] = i;
     KtStorage *skin = kt_array_new_i64(c, sk, 64);
     MapAux saux = { skin, 0, 8 };
-    KtStorage *skout = kt_par_map(c, g_pool8, skin, square_plus, &env->h, &saux, KT_DTYPE_I64);
+    KtStorage *skout = kt_par_map(c, g_pool8, skin, square_plus, &env->h, &saux, KT_DTYPE_I64, 1);
     st = kt_pool_last_stats(g_pool8);
     CHECK(st.chunks == 64 && st.steals > 0 && atomic_load(&saux.violations) == 0);
     for (int i = 0; i < 64; i++) CHECK(((int64_t *)skout->data)[i] == (int64_t)i * i + 11);
     /* A par_map inside a worker runs sequentially on that worker. */
     KtStorage *small = kt_array_new_i64(c, sk, 64);
-    KtStorage *nested = kt_par_map(c, g_pool4, small, nested_sum, NULL, g_pool4, KT_DTYPE_I64);
+    KtStorage *nested = kt_par_map(c, g_pool4, small, nested_sum, NULL, g_pool4, KT_DTYPE_I64, 1);
     for (int i = 0; i < 64; i++) CHECK(((int64_t *)nested->data)[i] == 6 * i + 6);
     /* par_map -> isolate -> par_map on one pool (H1: no deadlock). */
-    KtStorage *viaiso = kt_par_map(c, g_pool4, small, par_isolate_par, NULL, g_pool4, KT_DTYPE_I64);
+    KtStorage *viaiso = kt_par_map(c, g_pool4, small, par_isolate_par, NULL, g_pool4, KT_DTYPE_I64, 1);
     for (int i = 0; i < 64; i++) CHECK(((int64_t *)viaiso->data)[i] == 8 * i + 12);
     KtHeader *drops[] = { &out8->h, &out4->h, &seq->h, &strs->h, &boxes->h, &skout->h, &skin->h,
                           &small->h, &nested->h, &viaiso->h, &in->h, &env->h };
@@ -460,7 +460,7 @@ static void par_map_trap_body(KtCtx *c) {
     for (int i = 0; i < 100000; i++) xs[i] = i;
     KtStorage *in = kt_array_new_i64(c, xs, 100000);
     free(xs);
-    (void)kt_par_map(c, g_pool8, in, div_at, NULL, NULL, KT_DTYPE_I64);
+    (void)kt_par_map(c, g_pool8, in, div_at, NULL, NULL, KT_DTYPE_I64, 1);
     CHECK(!"unreachable: the worker's trap is re-raised in the parent");
 }
 /* A nested map runs sequentially. Its input belongs to a surviving context,
@@ -474,11 +474,11 @@ static KtValue inner_trap(KtCtx *w, KtValue elem, KtHeader *env, void *aux) {
 typedef struct { KtStorage *input; KtPool *pool; } TrapMap;
 static KtValue outer_trap(KtCtx *w, KtValue elem, KtHeader *env, void *aux) {
     if (elem.u.i != 0) kt_trap(w, KT_ERR_BOUNDS, 99, "later");
-    return kt_ref(&kt_par_map(w, aux, (KtStorage *)env, inner_trap, NULL, NULL, KT_DTYPE_I64)->h);
+    return kt_ref(&kt_par_map(w, aux, (KtStorage *)env, inner_trap, NULL, NULL, KT_DTYPE_I64, 1)->h);
 }
 static void ordered_trap_entry(KtCtx *c, void *arg) {
     TrapMap *m = arg;
-    (void)kt_par_map(c, m->pool, m->input, outer_trap, &m->input->h, m->pool, KT_DTYPE_VAL);
+    (void)kt_par_map(c, m->pool, m->input, outer_trap, &m->input->h, m->pool, KT_DTYPE_VAL, 1);
 }
 static void ordered_trap_tests(KtCtx *owner) {
     int64_t xs[] = { 0, 1, 2 };
@@ -523,7 +523,7 @@ static void globals_body(KtCtx *c) {
     for (int i = 0; i < 1000; i++) xs[i] = i;
     KtStorage *in = kt_array_new_i64(c, xs, 1000);
     for (int round = 0; round < 4; round++) {
-        KtStorage *out = kt_par_map(c, g_pool8, in, read_globals, NULL, NULL, KT_DTYPE_I64);
+        KtStorage *out = kt_par_map(c, g_pool8, in, read_globals, NULL, NULL, KT_DTYPE_I64, 1);
         for (int i = 0; i < 1000; i++) CHECK(((int64_t *)out->data)[i] == i + 12);
         kt_drop(c, &out->h);
     }
@@ -1433,7 +1433,7 @@ static void tensor_async_body(KtCtx *c) {
     for (size_t i = 0; i < 7u; i++) kt_value_drop(c, elems[i]);
     KtPool *pool = kt_pool_new(4u);
     CHECK(pool != NULL);
-    KtStorage *out_arr = kt_par_map(c, pool, in_arr, par_tensor_work, NULL, NULL, KT_DTYPE_VAL);
+    KtStorage *out_arr = kt_par_map(c, pool, in_arr, par_tensor_work, NULL, NULL, KT_DTYPE_VAL, 1);
     kt_pool_free(pool);
     CHECK(out_arr != NULL && kt_array_len(out_arr) == 7u);
     for (size_t i = 0; i < 7u; i++) {

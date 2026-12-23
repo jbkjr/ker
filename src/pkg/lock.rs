@@ -160,7 +160,7 @@ impl LockSource {
             return Some(LockSource::Registry(r.to_string()));
         }
         let g = s.strip_prefix("git+")?;
-        let (url, frag) = g.rsplit_once('#')?;
+        let (url, frag) = g.split_once('#')?;
         let reference = if let Some(r) = frag.strip_prefix("rev=") {
             GitRef::Rev(r.to_string())
         } else {
@@ -715,6 +715,23 @@ impl DepGraph {
         // A lock written with the root's `[dev-dependencies]` also pins
         // them; a build that leaves them out does not make it stale.
         let dev: BTreeSet<&str> = self.packages.get(&self.root).map(|r| r.manifest.dev_dependencies.keys().map(String::as_str).collect()).unwrap_or_default();
+        for p in self.packages.values() {
+            let Some(l) = lock.packages.get(&p.name) else { continue };
+            let locked: BTreeSet<&str> = l.dependencies.iter().map(String::as_str).collect();
+            let resolved: BTreeSet<&str> = p.deps.iter().map(String::as_str).collect();
+            let deps_match = l.dependencies.len() == locked.len()
+                && if p.source == LockSource::Root {
+                    resolved.is_subset(&locked) && locked.iter().all(|d| resolved.contains(d) || dev.contains(d))
+                } else {
+                    locked == resolved
+                };
+            if !deps_match {
+                return Err(PkgError::new(
+                    "E_LOCK_STALE",
+                    format!("package `{}` dependencies in ker.lock ({:?}) do not match resolved dependencies ({:?})", p.name, l.dependencies, p.deps),
+                ));
+            }
+        }
         let dev_closure: BTreeSet<String> = lock_closure(lock, dev.iter().copied());
         for name in lock.packages.keys() {
             if !self.packages.contains_key(name) && !dev_closure.contains(name) {

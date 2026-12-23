@@ -7,7 +7,8 @@
 use std::rc::Rc;
 
 use crate::core_ir::{Atom, TensorOp};
-use crate::tensor::ad::{BinaryOp, UnaryOp};
+use crate::tensor::ad::{BinaryOp, DiffOp, UnaryOp};
+use crate::tensor::engine::one_shape;
 use crate::tensor::{ConvCfg, DType, DotDims, Scalar, SumMode, TensorError, TensorVal};
 
 use super::machine::{Machine, R};
@@ -131,6 +132,12 @@ impl<'p, 'h> Machine<'p, 'h> {
     }
 
     fn note_tensor_alloc(&self) {}
+
+    /// Stop unless elementwise operands have one shape.
+    fn one_shape(&self, op: &str, ts: &[&TensorVal]) -> R<()> {
+        let shapes: Vec<&[usize]> = ts.iter().map(|t| t.shape()).collect();
+        one_shape(op, &shapes).map_err(|e| self.tensor_err(e))
+    }
 
     fn item(&self, t: &TensorVal) -> R<Value<'p>> {
         match t.item() {
@@ -278,6 +285,7 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             Select => {
                 let (c, a, b) = (self.tval(&v[0])?, self.tval(&v[1])?, self.tval(&v[2])?);
+                self.one_shape("select", &[&c, &a, &b])?;
                 self.t(TensorVal::select(&c, &a, &b))?
             }
             Unary(u) => {
@@ -296,6 +304,7 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             Binary(b) => {
                 let (x, y) = (self.tval(&v[0])?, self.tval(&v[1])?);
+                self.one_shape(DiffOp::Binary(b).name(), &[&x, &y])?;
                 self.t(match b {
                     BinaryOp::Add => x.add(&y),
                     BinaryOp::Sub => x.sub(&y),
@@ -308,6 +317,7 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             Compare(d) => {
                 let (x, y) = (self.tval(&v[0])?, self.tval(&v[1])?);
+                self.one_shape("compare", &[&x, &y])?;
                 self.t(x.compare(&y, d))?
             }
             Scale => {
@@ -329,6 +339,9 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             Softmax => {
                 let t = self.tval(&v[0])?;
+                if t.rank() == 0 {
+                    return Err(self.tensor_err(TensorError::Shape("softmax needs rank >= 1".into())));
+                }
                 let ax = self.usize1(&v[1])?;
                 self.t(t.softmax(ax))?
             }

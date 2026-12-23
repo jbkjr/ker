@@ -804,3 +804,206 @@ fn raw_stdout_without_trailing_newline_matches_both_backends() {
     assert_eq!(text(&n.stdout), "tail");
     assert_clean("tail", &text(&n.stderr));
 }
+
+#[test]
+fn adts_with_mixed_arity_and_field_types_reuse_cells() {
+    let t = Temp::new("mixed_layout");
+
+    // 1. Tree = Leaf(Int) | Branch(Tree, Tree): unified layout has 3 slots [Ref, Ref, I64],
+    //    so neither Leaf (1 field) nor Branch (2 fields) fills all slots.
+    //    Must pass @fbip(0) with 0 allocs and 100% reuse, plus cross-variant reuse
+    //    (Branch -> Leaf with String fields to catch any unzeroed stale strong pointers under ASan).
+    let src = r#"type Tree = Leaf(Int) | Branch(Tree, Tree)
+type Expr = Zero | Neg(Expr) | Add(Expr, Expr)
+type MixedTree = OneT(Tree) | PairT(Tree, Tree)
+type MixedStr = OneS(String) | PairS(String, String)
+
+@fbip(0)
+fn inc_tree(t: Tree) -> Tree {
+  match t {
+    Leaf(x) => Leaf(x + 1),
+    Branch(l, r) => Branch(inc_tree(l), inc_tree(r)),
+  }
+}
+
+@fbip(0)
+fn neg_chain(e: Expr) -> Expr {
+  match e {
+    Zero => Zero,
+    Neg(inner) => Neg(neg_chain(inner)),
+    Add(l, r) => Add(neg_chain(l), neg_chain(r)),
+  }
+}
+
+@fbip(0)
+fn flip_mixed_tree(m: MixedTree, spare: Tree) -> MixedTree {
+  match m {
+    PairT(a, _b) => OneT(a),
+    OneT(a) => PairT(a, spare),
+  }
+}
+
+fn flip_mixed_str(m: MixedStr) -> MixedStr {
+  match m {
+    PairS(a, _b) => OneS(a),
+    OneS(a) => PairS(a, "tag"),
+  }
+}
+
+fn sum_tree(t: Tree) -> Int {
+  match t {
+    Leaf(x) => x,
+    Branch(l, r) => sum_tree(l) + sum_tree(r),
+  }
+}
+
+fn depth_expr(e: Expr) -> Int {
+  match e {
+    Zero => 0,
+    Neg(x) => 1 + depth_expr(x),
+    Add(l, r) => 1 + depth_expr(l) + depth_expr(r),
+  }
+}
+
+fn main() ! {Console, RuntimeStats} {
+  let tr = Branch(Branch(Leaf(1), Leaf(2)), Branch(Leaf(3), Leaf(4)))
+  let lbl_t = "tree"
+  bench_reset_stats()
+  let tr2 = inc_tree(tr)
+  bench_report_stats(lbl_t)
+
+  let ex = Neg(Neg(Neg(Add(Neg(Zero), Zero))))
+  let lbl_e = "expr"
+  bench_reset_stats()
+  let ex2 = neg_chain(ex)
+  bench_report_stats(lbl_e)
+
+  let mt1 = PairT(Leaf(10), Leaf(20))
+  let mt2 = OneT(Leaf(30))
+  let sp1 = Leaf(99)
+  let sp2 = Leaf(40)
+  let lbl_mt = "mixed_tree"
+  bench_reset_stats()
+  let mt1_out = flip_mixed_tree(mt1, sp1)
+  let mt2_out = flip_mixed_tree(mt2, sp2)
+  bench_report_stats(lbl_mt)
+
+  let ms1 = PairS("hello" ++ "!", "world" ++ "!")
+  let ms2 = OneS("hi" ++ "!")
+  let lbl_ms = "mixed_str"
+  bench_reset_stats()
+  let ms1_out = flip_mixed_str(ms1)
+  let ms2_out = flip_mixed_str(ms2)
+  bench_report_stats(lbl_ms)
+
+  println("{sum_tree(tr2)} {depth_expr(ex2)} {show(mt1_out)} {show(mt2_out)} {show(ms1_out)} {show(ms2_out)}")
+}
+"#;
+    let f = t.file("mixed_layout.ker", src);
+    let r = ok(&f, &[]);
+    assert_eq!(
+        r.out,
+        "14 5 OneT(Leaf(10)) PairT(Leaf(30), Leaf(40)) OneS(\"hello!\") PairS(\"hi!\", \"tag\")\n"
+    );
+    let st_t = stats(&r.native, "tree");
+    assert_eq!((st_t["adt_allocs"], st_t["adt_reuses"]), (0, 7), "tree: {st_t:?}");
+    let st_e = stats(&r.native, "expr");
+    assert_eq!((st_e["adt_allocs"], st_e["adt_reuses"]), (0, 5), "expr: {st_e:?}");
+    let st_mt = stats(&r.native, "mixed_tree");
+    assert_eq!((st_mt["adt_allocs"], st_mt["adt_reuses"]), (0, 2), "mixed_tree: {st_mt:?}");
+    let st_ms = stats(&r.native, "mixed_str");
+    assert_eq!((st_ms["adt_allocs"], st_ms["adt_reuses"]), (0, 2), "mixed_str: {st_ms:?}");
+    let r2 = ok(&f, &["--no-reuse"]);
+    assert_eq!(r2.out, r.out);
+}
+
+#[test]
+fn a_nested_match_on_an_adt_with_immortal_tags_passes_fbip0() {
+    let t = Temp::new("immortal_tags");
+
+    let src = r#"use std::list::{List, Cons, Nil}
+
+type BTree = Empty | Node(BTree, Int, BTree)
+
+@fbip(0)
+fn rot2(xs: List[Int]) -> List[Int] {
+  match xs {
+    Cons(a, Cons(b, rest)) => Cons(b, Cons(a, rot2(rest))),
+    other => other,
+  }
+}
+
+@fbip(0)
+fn rot3(xs: List[Int]) -> List[Int] {
+  match xs {
+    Cons(a, Cons(b, Cons(c, rest))) => Cons(c, Cons(b, Cons(a, rot3(rest)))),
+    other => other,
+  }
+}
+
+@fbip(0)
+fn rot_right(tr: BTree) -> BTree {
+  match tr {
+    Node(Node(a, x, b), y, c) => Node(a, x, Node(b, y, c)),
+    other => other,
+  }
+}
+
+fn main() ! {Console, RuntimeStats} {
+  let xs2 = Cons(1, Cons(2, Cons(3, Cons(4, Nil))))
+  let l2 = "rot2"
+  bench_reset_stats()
+  let r2 = rot2(xs2)
+  bench_report_stats(l2)
+
+  let xs3 = Cons(1, Cons(2, Cons(3, Cons(4, Cons(5, Cons(6, Nil))))))
+  let l3 = "rot3"
+  bench_reset_stats()
+  let r3 = rot3(xs3)
+  bench_report_stats(l3)
+
+  let bt = Node(Node(Empty, 1, Empty), 2, Empty)
+  let lb = "btree"
+  bench_reset_stats()
+  let rb = rot_right(bt)
+  bench_report_stats(lb)
+
+  println("{show(r2)} | {show(r3)} | {show(rb)}")
+}
+"#;
+    let f = t.file("immortal_tags.ker", src);
+    let r = ok(&f, &[]);
+    assert_eq!(
+        r.out,
+        "Cons(2, Cons(1, Cons(4, Cons(3, Nil)))) | \
+         Cons(3, Cons(2, Cons(1, Cons(6, Cons(5, Cons(4, Nil)))))) | \
+         Node(Empty, 1, Node(Empty, 2, Empty))\n"
+    );
+    let s2 = stats(&r.native, "rot2");
+    assert_eq!((s2["adt_allocs"], s2["adt_reuses"]), (0, 4), "rot2: {s2:?}");
+    let s3 = stats(&r.native, "rot3");
+    assert_eq!((s3["adt_allocs"], s3["adt_reuses"]), (0, 6), "rot3: {s3:?}");
+    let sb = stats(&r.native, "btree");
+    assert_eq!((sb["adt_allocs"], sb["adt_reuses"]), (0, 2), "btree: {sb:?}");
+    let r_no = ok(&f, &["--no-reuse"]);
+    assert_eq!(r_no.out, r.out);
+
+    // Soundness control: passing a shared list to @fbip(0) rot2 must still fail.
+    let shared_src = r#"use std::list::{List, Cons, Nil}
+
+@fbip(0)
+fn rot2(xs: List[Int]) -> List[Int] {
+  match xs {
+    Cons(a, Cons(b, rest)) => Cons(b, Cons(a, rot2(rest))),
+    other => other,
+  }
+}
+
+fn main() ! Console {
+  let xs = Cons(1, Cons(2, Nil))
+  let ys = rot2(xs)
+  println("{show(xs)} {show(ys)}")
+}
+"#;
+    fbip_error(&t.file("immortal_tags_shared.ker", shared_src), "main", "unique");
+}

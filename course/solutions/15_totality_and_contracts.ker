@@ -85,8 +85,10 @@ fn percent(part: Int, whole: Int) -> Int
   floor_div(100 * part, whole)
 }
 
-/// Run `f` in an isolate and name the trap it hit, if any.
-fn trap_of(f: () -> Int) -> String {
+/// Run `f` in an isolate and name the trap it hit, if any. An isolate
+/// contains a trap but not a loop, so `f` must finish (`total`) for
+/// `trap_of` to finish.
+fn trap_of(f: total () -> Int) -> String {
   match isolate::run(f) {
     Ok(v) => "ok {v}",
     Err(t) => t.category,

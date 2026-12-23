@@ -129,10 +129,10 @@ pub struct HashEngine<'c> {
 }
 
 fn vis_tag(d: &DefInfo) -> &'static str {
-    if d.is_pub {
-        "pub"
-    } else {
-        "priv"
+    match d.vis {
+        crate::ast::Visibility::Pub => "pub",
+        crate::ast::Visibility::PubPkg => "pub(pkg)",
+        crate::ast::Visibility::Private => if d.is_pub { "pub" } else { "priv" },
     }
 }
 
@@ -205,7 +205,7 @@ impl<'c> HashEngine<'c> {
         match typed.schemes.get(&d) {
             Some(sc) => scheme_text(r, &typed.subst, sc),
             None => match typed.def_types.get(&d) {
-                Some(t) => TyPrinter::new(r, &typed.subst).ty(t),
+                Some(t) => TyPrinter::new(r, &typed.subst).with_hidden_labels().ty(t),
                 None => String::new(),
             },
         }
@@ -307,7 +307,7 @@ impl<'c> HashEngine<'c> {
                     let ei = r.effect(e);
                     h.str(&ei.label).u64(ei.params.len() as u64).bool(ei.is_cap);
                     for o in &ei.ops {
-                        h.str(&op_sig_text(&r.op(*o).sig));
+                        h.str(&op_sig_text(r.op(*o).kind, &r.op(*o).sig));
                     }
                 }
             }
@@ -322,13 +322,15 @@ impl<'c> HashEngine<'c> {
                         h.str(a);
                     }
                     for m in &ti.methods {
-                        h.str(&op_sig_text(m)).bool(m.is_total).bool(m.default_body.is_some());
+                        h.str(&op_sig_text(OpMod::Plain, m)).bool(m.is_total).bool(m.default_body.is_some());
                     }
                 }
             }
             DefKind::Alias => {
                 if let ItemKind::Alias(a) = &item.kind {
                     h.str(&a.params.join(",")).str(&crate::fmt::type_to_string(&a.ty));
+                } else if let ItemKind::Row(ra) = &item.kind {
+                    h.str("row").str(&ra.params.join(",")).str(&crate::fmt::row_to_string(&ra.row));
                 }
             }
             DefKind::Impl => {
@@ -398,7 +400,7 @@ impl<'c> HashEngine<'c> {
 
 fn scheme_text(r: &Resolved, subst: &crate::types::Subst, sc: &Scheme) -> String {
     let names: Vec<String> = (0..sc.kinds.len()).map(|i| format!("t{}", i)).collect();
-    let mut pr = TyPrinter::new(r, subst).with_gen_names(names);
+    let mut pr = TyPrinter::new(r, subst).with_gen_names(names).with_hidden_labels();
     let mut s = match &sc.ty {
         Ty::Fn(params, ret, row) => {
             let ps: Vec<String> = params.iter().map(|t| pr.ty(t)).collect();
@@ -407,7 +409,10 @@ fn scheme_text(r: &Resolved, subst: &crate::types::Subst, sc: &Scheme) -> String
         t => pr.ty(t),
     };
     let mut bounds: Vec<String> = sc.bounds.iter().map(|(t, b)| format!("{}[{}]", r.trait_(*t).name, pr.ty(b))).collect();
-    bounds.extend(sc.preds.iter().map(|p| format!("{}[{}]", p.name(), pr.ty(p.subject()))));
+    bounds.extend(sc.preds.iter().map(|p| match p {
+        crate::types::Pred::Carries(a, b) => format!("Carries[{}, {}]", pr.ty(a), pr.ty(b)),
+        p => format!("{}[{}]", p.name(), pr.ty(p.subject())),
+    }));
     bounds.sort();
     if !bounds.is_empty() {
         s.push_str(" where ");
@@ -416,10 +421,11 @@ fn scheme_text(r: &Resolved, subst: &crate::types::Subst, sc: &Scheme) -> String
     s
 }
 
-/// `ctl name(T, U) -> R ! row` for an operation or trait method.
-pub fn op_sig_text(sig: &OpSig) -> String {
+/// `ctl name(T, U) -> R ! row` for an operation of kind `kind`, or for a
+/// trait method, which is called like a function and so is `plain`.
+pub fn op_sig_text(kind: OpMod, sig: &OpSig) -> String {
     let ps: Vec<String> = sig.params.iter().map(|(_, t)| crate::fmt::type_to_string(t)).collect();
-    let mut s = format!("{} {}({}) -> {}", sig.op_mod().kind_name(), sig.name, ps.join(", "), crate::fmt::type_to_string(&sig.ret));
+    let mut s = format!("{} {}({}) -> {}", kind.kind_name(), sig.name, ps.join(", "), crate::fmt::type_to_string(&sig.ret));
     if let Some(row) = &sig.row {
         let mut labels: Vec<String> = row.labels.iter().map(|l| l.name.to_text()).collect();
         labels.sort();

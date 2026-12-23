@@ -21,11 +21,14 @@
 //!      - Out-of-bounds `gather` (`-1`, `dim`, `4294967297`) trapping exit 3
 //!   3. Zero-bloat non-`Device` binary linkage gate (`nm` / `nm -u`).
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+
+use ker::json::Json;
 
 const KER: &str = env!("CARGO_BIN_EXE_ker");
 
@@ -1530,9 +1533,141 @@ SOFTMAX=(true, true, true)
     assert_eq!(out, expected, "unexpected Metal rc2 numerics output:\n{out}");
 }
 
+/// Clock-free O(1)-lowering gate: emit StableHLO for `K=16` and `K=4096` and
+/// verify that neither op counts nor MLIR module size grow with `K` for
+/// `scatter_add` (F32 & F16), `gather`, or `ad::grad` through `gather`.
+fn assert_scatter_and_gather_stablehlo_o1() {
+    #[derive(Debug)]
+    struct KernelStats {
+        op_counts: BTreeMap<String, i64>,
+        gathers: i64,
+        guarded_gathers: i64,
+        scatters: i64,
+        guarded_scatters: i64,
+        mlir_len: usize,
+    }
+
+    let emit = |k: usize| -> BTreeMap<String, KernelStats> {
+        let t = Temp::new(&format!("stablehlo-o1-k{k}"));
+        let src = format!(
+            r#"@kernel
+total fn scat(
+  base: Tensor[F32, (Fin[64], Fin[4])],
+  ix: Tensor[Int, Fin[{k}]],
+  upd: Tensor[F32, (Fin[{k}], Fin[4])],
+) -> Tensor[F32, (Fin[64], Fin[4])] {{
+  tensor::scatter_add(base, ix, upd)
+}}
+
+@kernel
+total fn scat_f16(
+  base: Tensor[F16, (Fin[64], Fin[4])],
+  ix: Tensor[Int, Fin[{k}]],
+  upd: Tensor[F16, (Fin[{k}], Fin[4])],
+) -> Tensor[F16, (Fin[64], Fin[4])] {{
+  tensor::scatter_add(base, ix, upd)
+}}
+
+@kernel
+total fn gather_fwd(
+  emb: Tensor[F32, (Fin[64], Fin[4])],
+  ix: Tensor[Int, Fin[{k}]],
+) -> Tensor[F32, (Fin[{k}], Fin[4])] {{
+  tensor::gather(emb, ix)
+}}
+
+@kernel
+total fn gather_grad(
+  emb: Tensor[F32, (Fin[64], Fin[4])],
+  ix: Tensor[Int, Fin[{k}]],
+) -> Tensor[F32, (Fin[64], Fin[4])] {{
+  ad::grad(fn(e) {{ tensor::reduce_sum(tensor::gather(e, ix)) }})(emb)
+}}
+
+fn main() -> Unit {{ () }}
+"#
+        );
+        t.file("o1.ker", &src);
+        let out = ker_cmd(&["build", "--emit-stablehlo", "--json", "o1.ker"], &t.0);
+        let (stdout, stderr) = text(&out);
+        assert!(
+            out.status.success(),
+            "emit-stablehlo failed for K={k}:\n{stdout}\n{stderr}"
+        );
+        let doc = Json::parse(&stdout)
+            .unwrap_or_else(|e| panic!("invalid --emit-stablehlo JSON for K={k}: {e}\n{stdout}"));
+        let kernels = doc
+            .get("kernels")
+            .and_then(Json::as_array)
+            .expect("kernels array in --emit-stablehlo JSON");
+        let mut by_name = BTreeMap::new();
+        for item in kernels {
+            assert_eq!(item.get("validated").and_then(Json::as_bool), Some(true));
+            let name = item.get("name").and_then(Json::as_str).unwrap().to_string();
+            let mut op_counts = BTreeMap::new();
+            if let Some(Json::Object(fields)) = item.get("op_counts") {
+                for (op, cnt) in fields {
+                    op_counts.insert(op.clone(), cnt.as_i64().unwrap());
+                }
+            }
+            let mlir = item.get("mlir").and_then(Json::as_str).unwrap();
+            by_name.insert(
+                name,
+                KernelStats {
+                    op_counts,
+                    gathers: item.get("gathers").and_then(Json::as_i64).unwrap(),
+                    guarded_gathers: item.get("guarded_gathers").and_then(Json::as_i64).unwrap(),
+                    scatters: item.get("scatters").and_then(Json::as_i64).unwrap(),
+                    guarded_scatters: item.get("guarded_scatters").and_then(Json::as_i64).unwrap(),
+                    mlir_len: mlir.len(),
+                },
+            );
+        }
+        by_name
+    };
+
+    let small = emit(16);
+    let large = emit(4096);
+    for (name, exp_gathers, exp_scatters) in [
+        ("scat", 0_i64, 1_i64),
+        ("scat_f16", 0_i64, 1_i64),
+        ("gather_fwd", 1_i64, 0_i64),
+        // The forward gather stays: it traps on an index out of bounds.
+        ("gather_grad", 1_i64, 1_i64),
+    ] {
+        let s = &small[name];
+        let l = &large[name];
+        assert_eq!(
+            (l.gathers, l.guarded_gathers, l.scatters, l.guarded_scatters),
+            (exp_gathers, exp_gathers, exp_scatters, exp_scatters),
+            "{name} at K=4096 must emit O(1) guarded gather/scatter ops: {l:?}"
+        );
+        assert_eq!(
+            l.op_counts, s.op_counts,
+            "{name} StableHLO op_counts grew between K=16 and K=4096 (unrolled?):\nK=16:   {:?}\nK=4096: {:?}",
+            s.op_counts, l.op_counts
+        );
+        // Changing `16` -> `4096` adds 2 bytes per dimension mention (~30 bytes total).
+        assert!(
+            l.mlir_len <= s.mlir_len + 64,
+            "{name} StableHLO MLIR size grew with K (K=16: {} bytes, K=4096: {} bytes)",
+            s.mlir_len,
+            l.mlir_len
+        );
+    }
+}
+
+#[test]
+fn scatter_add_and_gather_grad_stablehlo_is_o1_in_k() {
+    assert_scatter_and_gather_stablehlo_o1();
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn metal_native_scatter_add_k4096_gather_grad_and_oob_traps() {
+    // 1. Clock-free compiler/AD/StableHLO gate: ops and MLIR size do not grow with K.
+    assert_scatter_and_gather_stablehlo_o1();
+
     let t = Temp::new("metal-scatter-k4096");
     stage_metal_caps(&t);
 
@@ -1566,7 +1701,15 @@ total fn gather4096_loss(emb: Tensor[F32, (Fin[64], Fin[4])]) -> F32 {{
   tensor::reduce_sum(tensor::gather(emb, ix))
 }}
 
-fn run() -> Unit ! {{Console, DeviceOpen, Throw[DeviceError]}} {{
+@kernel
+total fn gather4096_grad(
+  emb: Tensor[F32, (Fin[64], Fin[4])],
+  ix: Tensor[Int, Fin[4096]],
+) -> Tensor[F32, (Fin[64], Fin[4])] {{
+  ad::grad(fn(e) {{ tensor::reduce_sum(tensor::gather(e, ix)) }})(emb)
+}}
+
+fn run() -> Unit ! {{Console, Clock, DeviceOpen, Throw[DeviceError]}} {{
   let ix: Tensor[Int, Fin[4096]] = tensor::from_array([{ids_lit}])
   let base: Tensor[F32, (Fin[64], Fin[4])] = tensor::ones()
   let upd: Tensor[F32, (Fin[4096], Fin[4])] = tensor::ones()
@@ -1575,28 +1718,43 @@ fn run() -> Unit ! {{Console, DeviceOpen, Throw[DeviceError]}} {{
   let emb: Tensor[F32, (Fin[64], Fin[4])] = tensor::zeros()
 
   with gpu <- device::open("metal")
+  // Time only Metal MPSGraph lowering (`device::compile`) after `device::open`
+  // so ASan/loader startup, dlopen, open-time GPU canaries, and shared-VM
+  // Metal shader JIT contention are excluded while catching K=4096 MPSGraph unrolling.
+  let t_comp0 = now_ms()
   let ks = device::compile(gpu, scat4096)
   let ks16 = device::compile(gpu, scat4096_f16)
   let kg = device::compile(gpu, ad::grad(gather4096_loss))
+  let kg_rt = device::compile(gpu, gather4096_grad)
+  let t_comp1 = now_ms()
+  let compile_ms = t_comp1 - t_comp0
+  println("COMPILE_MS={{show(compile_ms)}}")
+  if compile_ms < 2000 {{
+    let out32 = device::to_host(gpu, ks(device::to_device(gpu, base), device::to_device(gpu, ix), device::to_device(gpu, upd)))
+    let out16 = device::to_host(gpu, ks16(device::to_device(gpu, base16), device::to_device(gpu, ix), device::to_device(gpu, upd16)))
+    let grad = device::to_host(gpu, kg(device::to_device(gpu, emb)))
+    let grad_rt = device::to_host(gpu, kg_rt(device::to_device(gpu, emb), device::to_device(gpu, ix)))
+    device::sync(gpu)
 
-  let out32 = device::to_host(gpu, ks(device::to_device(gpu, base), device::to_device(gpu, ix), device::to_device(gpu, upd)))
-  let out16 = device::to_host(gpu, ks16(device::to_device(gpu, base16), device::to_device(gpu, ix), device::to_device(gpu, upd16)))
-  let grad = device::to_host(gpu, kg(device::to_device(gpu, emb)))
-  device::sync(gpu)
-
-  // Every cell of out32/out16 is 1 + 64 = 65; 256 cells -> sum = 16640.
-  // Every cell of gather grad is 64; 256 cells -> sum = 16384.
-  let s32 = tensor::reduce_sum(tensor::cast_f64(out32))
-  let s16 = tensor::reduce_sum(tensor::cast_f64(out16))
-  let sg = tensor::reduce_sum(tensor::cast_f64(grad))
-  let a32 = tensor::to_array(tensor::cast_f64(out32))
-  let ag = tensor::to_array(tensor::cast_f64(grad))
-  println("SCAT32={{show(s32)}}:r0={{show(a32[0])}}:rlast={{show(a32[255])}}")
-  println("SCAT16={{show(s16)}}")
-  println("GATHER_GRAD={{show(sg)}}:r0={{show(ag[0])}}:rlast={{show(ag[255])}}")
+    // Every cell of out32/out16 is 1 + 64 = 65; 256 cells -> sum = 16640.
+    // Every cell of gather grad is 64; 256 cells -> sum = 16384.
+    let s32 = tensor::reduce_sum(tensor::cast_f64(out32))
+    let s16 = tensor::reduce_sum(tensor::cast_f64(out16))
+    let sg = tensor::reduce_sum(tensor::cast_f64(grad))
+    let sgr = tensor::reduce_sum(tensor::cast_f64(grad_rt))
+    let a32 = tensor::to_array(tensor::cast_f64(out32))
+    let ag = tensor::to_array(tensor::cast_f64(grad))
+    let agr = tensor::to_array(tensor::cast_f64(grad_rt))
+    println("SCAT32={{show(s32)}}:r0={{show(a32[0])}}:rlast={{show(a32[255])}}")
+    println("SCAT16={{show(s16)}}")
+    println("GATHER_GRAD={{show(sg)}}:r0={{show(ag[0])}}:rlast={{show(ag[255])}}")
+    println("GATHER_GRAD_RT={{show(sgr)}}:r0={{show(agr[0])}}:rlast={{show(agr[255])}}")
+  }} else {{
+    ()
+  }}
 }}
 
-fn main() -> Unit ! {{Console, DeviceOpen}} {{
+fn main() -> Unit ! {{Console, Clock, DeviceOpen}} {{
   handle {{
     run()
   }} {{
@@ -1607,13 +1765,11 @@ fn main() -> Unit ! {{Console, DeviceOpen}} {{
     );
     t.file("scat4096.ker", &src);
 
-    // Build once and time runtime execution (< 2.0 s) on live Metal GPU.
     let bin = t.path("scat4096_bin");
     let build = ker_cmd(&["build", "--asan", "-o", bin.to_str().unwrap(), "scat4096.ker"], &t.0);
     let (bout, berr) = text(&build);
     assert!(build.status.success(), "build scat4096 failed:\n{bout}\n{berr}");
 
-    let t0 = std::time::Instant::now();
     let run = Command::new(&bin)
         .current_dir(&t.0)
         .env("KER_MEM_LIMIT_MB", "1024")
@@ -1621,18 +1777,24 @@ fn main() -> Unit ! {{Console, DeviceOpen}} {{
         .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
         .output()
         .expect("run scat4096_bin");
-    let elapsed = t0.elapsed();
     let (rout, rerr) = text(&run);
     assert_no_sanitizer("metal-scatter-k4096", &rerr);
     assert!(run.status.success(), "scat4096_bin failed:\n{rout}\n{rerr}");
+
+    let mut lines = rout.lines();
+    let compile_line = lines.next().unwrap_or("");
+    let compile_ms: i64 = compile_line
+        .strip_prefix("COMPILE_MS=")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("missing COMPILE_MS line in output:\n{rout}"));
     assert!(
-        elapsed.as_secs_f64() < 2.0,
-        "Metal native scatter_add + gather grad at K=4096 took {:.3}s (>= 2.0s)!\n{rout}",
-        elapsed.as_secs_f64()
+        compile_ms < 2000,
+        "Metal MPSGraph lowering for K=4096 scatter_add + gather_grad took {compile_ms}ms (>= 2000ms; unrolled in ker_metal.m?):\n{rout}"
     );
+    let body = lines.collect::<Vec<_>>().join("\n");
     assert_eq!(
-        rout,
-        "SCAT32=16640.0:r0=65.0:rlast=65.0\nSCAT16=16640.0\nGATHER_GRAD=16384.0:r0=64.0:rlast=64.0\n",
+        body,
+        "SCAT32=16640.0:r0=65.0:rlast=65.0\nSCAT16=16640.0\nGATHER_GRAD=16384.0:r0=64.0:rlast=64.0\nGATHER_GRAD_RT=16384.0:r0=64.0:rlast=64.0",
         "unexpected K=4096 scatter/gather_grad output:\n{rout}"
     );
 
@@ -1820,3 +1982,61 @@ FB2_PARITY=(true, true, true, true)
 ";
     assert_eq!(out, expected, "unexpected FB-3 / H3 / FB-2 output:\n{out}");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_kernels_fill_more_than_64_duplicate_outputs() {
+    let t = Temp::new("metal-dup65");
+    stage_metal_caps(&t);
+    let src = r#"alias T = Tensor[F32, Fin[2]]
+alias T8 = (T, T, T, T, T, T, T, T)
+alias T64 = (T8, T8, T8, T8, T8, T8, T8, T8)
+
+@kernel
+total fn fill_secret(x: T) -> T { x + x }
+
+@kernel
+total fn dup65(x: T) -> (T64, T) {
+  let y = x + x
+  let a = (y, y, y, y, y, y, y, y)
+  ((a, a, a, a, a, a, a, a), y)
+}
+
+fn main() -> Unit ! {Console, DeviceOpen, Throw[DeviceError]} {
+  with gpu <- device::open("metal")
+  let kf = device::compile(gpu, fill_secret)
+  let k65 = device::compile(gpu, dup65)
+  let x: T = tensor::cast_f32(tensor::from_array([3.0, 5.0]))
+  let dx = device::to_device(gpu, x)
+
+  // 1. Fresh buffers: >64 duplicated outputs must all receive y = x + x.
+  let (((a0, a1, _, _, _, _, _, _), _, _, _, _, _, _, _), a64) = k65(dx)
+  println("A0=" ++ show(tensor::cast_f64(device::to_host(gpu, a0))))
+  println("A1=" ++ show(tensor::cast_f64(device::to_host(gpu, a1))))
+  println("A64=" ++ show(tensor::cast_f64(device::to_host(gpu, a64))))
+
+  // 2. Stale pooled donated buffer: recycled buffers must never leak into o0..o63.
+  let secret: T = tensor::cast_f32(tensor::from_array([999.0, 777.0]))
+  let ds = device::to_device(gpu, secret)
+  let _ = kf(device::donate(ds))
+  device::sync(gpu)
+  let (((o0, o1, _, _, _, _, _, _), _, _, _, _, _, _, _), o64) = k65(dx)
+  println("O0=" ++ show(tensor::cast_f64(device::to_host(gpu, o0))))
+  println("O1=" ++ show(tensor::cast_f64(device::to_host(gpu, o1))))
+  println("O64=" ++ show(tensor::cast_f64(device::to_host(gpu, o64))))
+}
+"#;
+    t.file("dup65.ker", src);
+    let (ev_out, nat_out, _stats) = run_eval_and_native_asan("metal-dup65", &t.0, "dup65.ker");
+    let want = "\
+A0=tensor([6.0, 10.0])
+A1=tensor([6.0, 10.0])
+A64=tensor([6.0, 10.0])
+O0=tensor([6.0, 10.0])
+O1=tensor([6.0, 10.0])
+O64=tensor([6.0, 10.0])
+";
+    assert_eq!(ev_out, want);
+    assert_eq!(nat_out, ev_out, "Metal >64 duplicate outputs diverged:\n{nat_out}");
+}
+

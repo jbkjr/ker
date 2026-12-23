@@ -40,7 +40,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::host::{EvalStats, HostEnv, HostIoError, IoKind, CAPS_DENIED_PREFIX, CAPS_PROBE_MAGIC};
+use crate::host::{EvalStats, HostEnv, HostIoError, IoKind, CAPS_DENIED_PREFIX};
 use crate::json::Json;
 use crate::stdlib::json_codec;
 
@@ -52,6 +52,10 @@ pub const TRACE_FORMAT_V1: &str = "ker-trace/v1";
 /// Tag bit distinguishing live (masked) directory handles from virtual
 /// trace-recorded directory handles so `dir_close` never confuses them.
 const MASKED_DIR_BIT: u64 = 1u64 << 62;
+
+/// A `read_file` of a path with this prefix stands for a `ker.caps` scope
+/// probe, which no trace may hold.
+const CAPS_PROBE_MAGIC: &str = "\u{1}kercaps\u{1}";
 
 /// The host effects a trace covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -376,8 +380,14 @@ impl Trace {
                     {
                         return Err(TraceError::new("E_REPLAY_MASKED", Some(*seq), "the trace holds a `ker.caps` scope probe, which is never recorded or replayed"));
                     }
-                    if *effect == EffectKind::Env && args.first().and_then(Json::as_str).is_some_and(|s| s.starts_with(CAPS_DENIED_PREFIX)) {
-                        return Err(TraceError::new("E_REPLAY_MASKED", Some(*seq), "the trace answers an `env_var` lookup `ker.caps` denied, which is never recorded or replayed"));
+                    if matches!(*effect, EffectKind::Env | EffectKind::ReadFS | EffectKind::WriteFS | EffectKind::Net)
+                        && args.first().and_then(Json::as_str).is_some_and(|s| s.starts_with(CAPS_DENIED_PREFIX))
+                    {
+                        return Err(TraceError::new(
+                            "E_REPLAY_MASKED",
+                            Some(*seq),
+                            format!("the trace answers a `{effect}` call `ker.caps` denied, which is never recorded or replayed"),
+                        ));
                     }
                     if open.is_some() || *seq != want {
                         return Err(TraceError::new("E_TRACE_SYNTAX", Some(*seq), format!("expected call #{want}")));
@@ -586,6 +596,20 @@ pub struct RecordingHost<H: HostEnv> {
     dir_to_inner: BTreeMap<u64, u64>,
 }
 
+/// The arguments of a recorded `Process.spawn`: the spec, then, for a spawn
+/// by a restricted dependency, the environment variables its child may
+/// inherit (the request's `inherit`), so a replay under another grant is a
+/// mismatch.
+fn spawn_args(req: &Json) -> Vec<Json> {
+    match req {
+        Json::Object(fields) => {
+            let spec = Json::Object(fields.iter().filter(|(k, _)| k != "inherit").cloned().collect());
+            std::iter::once(spec).chain(req.get("inherit").cloned()).collect()
+        }
+        _ => vec![req.clone()],
+    }
+}
+
 fn binary_read_call(handle: u64, path: &str, range: Option<(i64, i64)>) -> (&'static str, Vec<Json>) {
     let mut args = vec![Json::Int(handle as i64), Json::Str(path.into())];
     let op = if let Some((offset, len)) = range {
@@ -682,10 +706,6 @@ impl<H: HostEnv> HostEnv for RecordingHost<H> {
     }
 
     fn read_file(&mut self, path: &str) -> Result<String, HostIoError> {
-        // FB5 / Neon H4: never record `ker.caps` scope probes; always run live.
-        if path.starts_with(CAPS_PROBE_MAGIC) {
-            return self.inner.read_file(path);
-        }
         let inner = &mut self.inner;
         let mut out = Err(HostIoError { kind: IoKind::Other, message: String::new() });
         self.recorder.call(EffectKind::ReadFS, "read_file", vec![Json::Str(path.into())], || {
@@ -853,9 +873,10 @@ impl<H: HostEnv> HostEnv for RecordingHost<H> {
     }
 
     fn process(&mut self, req: &Json) -> Result<Json, HostIoError> {
+        let args = spawn_args(req);
         let inner = &mut self.inner;
         let mut out = Ok(Json::Null);
-        self.recorder.call(EffectKind::Process, "spawn", vec![req.clone()], || {
+        self.recorder.call(EffectKind::Process, "spawn", args, || {
             out = inner.process(req);
             io_result(&out, |j| j.clone())
         });
@@ -873,11 +894,6 @@ impl<H: HostEnv> HostEnv for RecordingHost<H> {
     }
 
     fn env_var(&mut self, name: &str) -> Result<Option<String>, HostIoError> {
-        // A lookup `ker.caps` denied is policy, not a host answer: it is
-        // never recorded (and never reaches the environment).
-        if name.starts_with(CAPS_DENIED_PREFIX) {
-            return crate::host::env_precheck(name).map(|()| None);
-        }
         let inner = &mut self.inner;
         let mut out = Ok(None);
         self.recorder.call(EffectKind::Env, "env_var", vec![Json::Str(name.into())], || {
@@ -887,16 +903,16 @@ impl<H: HostEnv> HostEnv for RecordingHost<H> {
         out
     }
 
+    fn check_path_scope(&mut self, spec: &str, path: &str) -> String {
+        self.inner.check_path_scope(spec, path)
+    }
+
     fn check_env_scope(&mut self, spec: &str, name: &str) -> String {
         self.inner.check_env_scope(spec, name)
     }
 
     fn check_dial_scope(&mut self, spec: &str, host: &str) -> String {
         self.inner.check_dial_scope(spec, host)
-    }
-
-    fn check_spawn_scope(&mut self, spec: &str) {
-        self.inner.check_spawn_scope(spec)
     }
 }
 
@@ -1018,11 +1034,6 @@ impl<H: HostEnv> HostEnv for ReplayHost<H> {
     }
 
     fn read_file(&mut self, path: &str) -> Result<String, HostIoError> {
-        // FB5 / Neon H4: never replay `ker.caps` scope probes from the trace;
-        // always evaluate them live against the policy host.
-        if path.starts_with(CAPS_PROBE_MAGIC) {
-            return self.live.read_file(path);
-        }
         if self.replayer.is_masked(EffectKind::ReadFS) {
             return self.live.read_file(path);
         }
@@ -1158,8 +1169,9 @@ impl<H: HostEnv> HostEnv for ReplayHost<H> {
         if self.replayer.is_masked(EffectKind::Process) {
             return self.live.process(req);
         }
+        let args = spawn_args(req);
         let failed = || HostIoError { kind: IoKind::Other, message: "replay mismatch".into() };
-        self.answer(EffectKind::Process, "spawn", vec![req.clone()]).as_ref().and_then(result_from).unwrap_or_else(|| Err(failed()))
+        self.answer(EffectKind::Process, "spawn", args).as_ref().and_then(result_from).unwrap_or_else(|| Err(failed()))
     }
 
     // A masked `Args` / `Env` fails closed (`E_REPLAY_MASKED` from the
@@ -1172,11 +1184,6 @@ impl<H: HostEnv> HostEnv for ReplayHost<H> {
     }
 
     fn env_var(&mut self, name: &str) -> Result<Option<String>, HostIoError> {
-        // The live grant check ran first; a denied lookup is answered by the
-        // policy, never by the trace (which then diverges: fail closed).
-        if name.starts_with(CAPS_DENIED_PREFIX) {
-            return crate::host::env_precheck(name).map(|()| None);
-        }
         let failed = || HostIoError { kind: IoKind::Other, message: "replay mismatch".into() };
         match self.answer(EffectKind::Env, "env_var", vec![Json::Str(name.into())]).as_ref().and_then(result_from) {
             Some(Ok(Json::Null)) => Ok(None),
@@ -1186,16 +1193,16 @@ impl<H: HostEnv> HostEnv for ReplayHost<H> {
         }
     }
 
+    fn check_path_scope(&mut self, spec: &str, path: &str) -> String {
+        self.live.check_path_scope(spec, path)
+    }
+
     fn check_env_scope(&mut self, spec: &str, name: &str) -> String {
         self.live.check_env_scope(spec, name)
     }
 
     fn check_dial_scope(&mut self, spec: &str, host: &str) -> String {
         self.live.check_dial_scope(spec, host)
-    }
-
-    fn check_spawn_scope(&mut self, spec: &str) {
-        self.live.check_spawn_scope(spec)
     }
 
     fn fatal_error(&self) -> Option<(&'static str, String)> {

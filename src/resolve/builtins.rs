@@ -46,6 +46,7 @@ pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
     ("push", None, "(Array[a], a) -> Array[a]", &[], "Copy with one element appended (in place when unique)."),
     ("codepoint_str", Some("prim"), "(Int) -> String", &[], "Internal: the one-character string of a Unicode scalar value, or \"\" (behind `str::from_codepoint`)."),
     ("panic", Some("prim"), "(String) -> Unit", &[], "Internal: trap with category `panic` (behind `panic`)."),
+    ("bounds_trap", Some("prim"), "(String) -> Unit", &[], "Internal: trap with category `bounds`."),
     // ---- v1.2: `Bytes` ------------------------------------------------------
     ("bytes_from_array", Some("prim"), "(Array[Int]) -> Bytes", &[], "Internal: the bytes of an array of byte values (behind `bytes::from_array`, which checks the range)."),
     ("bytes_get", Some("prim"), "(Bytes, Int) -> Int", &[], "Internal: a byte value, or -1 if out of bounds."),
@@ -54,7 +55,7 @@ pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
     ("bytes_from_str", Some("prim"), "(String) -> Bytes", &[], "Internal: the UTF-8 bytes of a string (behind `bytes::from_string`)."),
     ("bytes_is_utf8", Some("prim"), "(Bytes) -> Bool", &[], "Internal: whether the bytes are valid UTF-8 (behind `bytes::to_string`)."),
     ("bytes_to_str", Some("prim"), "(Bytes) -> String", &[], "Internal: valid UTF-8 bytes as text (behind `bytes::to_string`)."),
-    ("isolate_run", Some("prim"), "(() -> a) -> Result[a, (String, String)]", &[], "Internal: run the thunk under a trap boundary; a trap becomes `Err((category, message))` (behind `isolate::run`)."),
+    ("isolate_run", Some("prim"), "(() -> a ! e) -> Result[a, (String, String)] ! e", &[], "Internal: run the thunk under a trap boundary; a trap becomes `Err((category, message))` (behind `isolate::run`)."),
     ("task_scope", Some("prim"), "() -> Int", &[], "Internal: fresh identity for one task group."),
     ("shared_new", Some("prim"), "(a) -> Bytes ! {Sync}", &[], "Internal: a new RCU cell holding the value; its handle (behind `shared::new`)."),
     ("shared_read", Some("prim"), "(Bytes) -> a ! {Sync}", &[], "Internal: the current value of an RCU cell (behind `shared::read`)."),
@@ -160,6 +161,42 @@ pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
     ("close", Some("ffi"), "(a) -> Unit ! {Foreign}", &[], "ffi::close(h): run the foreign handle's C drop function now; a second close and the handle's later drop do nothing, and any other use of it traps."),
 ];
 
+/// The built-ins and built-in instances the recursion check trusts to
+/// return only what they are given: every value of a type variable one
+/// hands back (in its result) is a value of that variable in one of its
+/// arguments. The recursion check relies on it twice: a function using one
+/// can still only hand back what it is given, and a value a use makes holds
+/// what its arguments hold (`map(ls ++ rs, show)` calls `show` on elements
+/// of `ls` and `rs`), so an entry is a claim about the
+/// implementation on both back ends, which its type cannot show: any other
+/// use of a built-in, a trait method or an operation counts as code that may
+/// hand back a value it was not given whenever its type at the use lets it
+/// (a type variable in its result, its effects, or a parameter otherwise
+/// than as plain data), including anything added later, until someone
+/// checks it and lists it here. A listed entry is trusted for its result
+/// only: a use of it is still tested at its parameters and effects, since
+/// an entry that runs an impl (`debug_trace` runs `Show`) hands that impl
+/// whatever its arguments hold. A listed entry must also be honest by its
+/// type: no effects, no function-typed parameter, and each variable it
+/// hands back held as plain data in a parameter (tested).
+pub const TRUSTED: &[Trusted] = &[
+    Trusted::Builtin("push", None),
+    Trusted::Builtin("set", Some("prim")),
+    Trusted::Builtin("debug_trace", None),
+    Trusted::Builtin("stop_gradient", Some("ad")),
+    Trusted::Instance("Concat", "Array"),
+];
+
+/// An entry of [`TRUSTED`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trusted {
+    /// A built-in, by name and module.
+    Builtin(&'static str, Option<&'static str>),
+    /// The built-in instance of a `std` trait, by name, at a built-in type
+    /// constructor, by name (`++` on arrays).
+    Instance(&'static str, &'static str),
+}
+
 /// v1.1: the `std::device` operations the checker types itself.
 pub fn is_device_op(module: Option<&str>, name: &str) -> bool {
     module == Some("device") && matches!(name, "open" | "compile" | "to_device" | "to_host" | "sync" | "info")
@@ -181,7 +218,9 @@ pub const STD_PRIVATE_SUB: &str = "prim";
 /// owner of a nominal type may replace the derived `Eq`, `Ord`, `Show`,
 /// `Display` or `Arbitrary` with its own. These methods are not values in
 /// scope (`eq`, `cmp`, `show` stay the prelude's generic functions); `==`,
-/// `<`, `show(...)` and friends dispatch to them.
+/// `<`, `show(...)` and friends dispatch to them. Each is `total`, and
+/// `arbitrary` is always passed a `size` of at least 0, which its impls may
+/// assume.
 fn core_trait_methods(name: &str) -> Vec<OpSig> {
     let (m, params, ret, row): (&str, &[(&str, &str)], &str, Option<&str>) = match name {
         "Eq" => ("eq", &[("x", "a"), ("y", "a")], "Bool", None),
@@ -308,6 +347,7 @@ pub(super) fn register_prelude(r: &mut Resolved) -> ModScope {
     for (name, pred, kind) in [
         ("OneShot", BuiltinPred::OneShot, Kind::EffectRow),
         ("ThreadSafe", BuiltinPred::ThreadSafe, Kind::EffectRow),
+        ("Pure", BuiltinPred::Pure, Kind::EffectRow),
         ("Send", BuiltinPred::Send, Kind::Type),
         ("Data", BuiltinPred::Data, Kind::Type),
     ] {

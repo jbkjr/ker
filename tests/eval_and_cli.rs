@@ -82,8 +82,8 @@ fn floats(tuple: &str) -> Vec<f64> {
 }
 
 fn run_tests_src(src: &str, seed: u64) -> TestReport {
-    let (c, p) = compile(src);
-    let opts = TestOptions { seed, prop_param_names: eval::prop_param_names(&c), file: Some("snippet.ker".into()), ..TestOptions::default() };
+    let (_, p) = compile(src);
+    let opts = TestOptions { seed, file: Some("snippet.ker".into()), ..TestOptions::default() };
     eval::run_tests(&p, &opts)
 }
 
@@ -489,7 +489,8 @@ fn false_props_shrink_to_minimal_counterexamples() {
         assert!(!o.passed);
         let cx = o.counterexample.as_ref().unwrap_or_else(|| panic!("{}: no counterexample", name));
         assert_eq!(cx.seed, 42);
-        assert!(cx.replay_cmd.contains("--seed 42") && cx.replay_cmd.contains(&format!("--filter '{}'", name)), "{}", cx.replay_cmd);
+        let replay = cx.replay_cmd.as_deref().unwrap_or_default();
+        assert!(replay.contains("--seed 42") && replay.contains(&format!("--filter '{}'", name)), "{}", replay);
         cx.shrunk_counterexample.clone()
     };
     assert_eq!(shrunk("all small"), ["10"]);
@@ -777,6 +778,31 @@ fn repl_evaluates_expressions_with_their_types() {
 }
 
 #[test]
+fn repl_impl_replaces_the_impl_with_the_same_head() {
+    // An `impl` replaces an earlier one for the same trait and the same
+    // type, however its type variables are named and whether the type is
+    // written through an alias, as redefining a `fn` replaces it.
+    let out = repl_session(&[
+        "struct Box[a] { v: a }",
+        "impl Show[Box[a]] where Show[a] { fn show(self: Box[a]) -> String = \"A:\" ++ show(self.v) }",
+        "impl Show[Box[b]] where Show[b] { fn show(self: Box[b]) -> String = \"B:\" ++ show(self.v) }",
+        "show(Box { v: 1 })",
+        "struct Wrap { x: Int }",
+        "alias W = Wrap",
+        "impl Show[Wrap] { fn show(self: Wrap) -> String = \"A\" }",
+        "impl Show[W] { fn show(self: W) -> String = \"B\" }",
+        "show(Wrap { x: 1 })",
+        "impl Show[Box[Int]] { fn show(self: Box[Int]) -> String = \"C\" }",
+    ]);
+    assert!(out.contains("defined impl Show[Wrap]\n") && !out.contains("impl impl"), "{out}");
+    assert!(out.contains("\"B:1\" : String"), "a renamed impl must replace the old one:\n{out}");
+    assert!(out.contains("\"B\" : String"), "an impl through an alias must replace the old one:\n{out}");
+    // A head that only overlaps (an instance of the generic one) is not the
+    // same impl: it is still refused, and it is the only refusal.
+    assert_eq!(out.matches("Two impls of `Show` overlap").count(), 1, "only the overlapping impl may be refused:\n{out}");
+}
+
+#[test]
 fn repl_accumulates_and_replaces_declarations() {
     let out = repl_session(&[
         "let x = 40 + 2",
@@ -830,6 +856,49 @@ fn repl_errors_point_at_what_the_user_typed() {
     assert!(out.contains("1 | int::quot(1, 0)"), "{}", out);
     assert!(out.contains("no need for `fn main`"), "{}", out);
     assert!(!out.contains("<repl>"), "synthesized locations leaked:\n{}", out);
+    // A session `var` is rewritten for the compiler; its errors still quote
+    // the user's line.
+    let out = repl_session(&["var n = 1", "n = n + \"a\"", "n += \"b\"", "var m: String = 3", "var n = n + \"c\""]);
+    for (line, col) in [("n = n + \"a\"", 9), ("n += \"b\"", 6), ("var m: String = 3", 17), ("var n = n + \"c\"", 13)] {
+        assert!(out.contains(&format!("1 | {line}\n")) && out.contains(&format!("<input>:1:{col}\n")), "{line}:\n{out}");
+    }
+    assert!(!out.contains("let n") && !out.contains("__ker_repl"), "rewritten source leaked:\n{out}");
+}
+
+#[test]
+fn repl_parse_errors_in_a_var_line_or_an_assignment_point_at_the_fault() {
+    let out = repl_session(&["var x = )", "var w = 1 1", "var ok = 1", "ok = )", "ok += 1 1", "ok[0] = (1 1)", "ok"]);
+    let faults: Vec<(&str, &str)> = out.split("-- PARSE ---").skip(1).map(|d| (d.lines().next().unwrap().rsplit(' ').next().unwrap(), d.lines().nth(2).unwrap())).collect();
+    assert_eq!(
+        faults,
+        [
+            ("<input>:1:9", "I was expecting an expression, but found `)`."),
+            ("<input>:1:11", "I was expecting a newline or `;` after this `var`, but found the number `1`."),
+            ("<input>:1:6", "I was expecting an expression, but found `)`."),
+            ("<input>:1:9", "I was expecting a newline or `;` after this assignment, but found the number `1`."),
+            ("<input>:1:12", "I was expecting `)` to close the parentheses, but found the number `1`."),
+        ],
+        "{out}"
+    );
+    assert!(out.ends_with("1 : Int\n"), "{out}");
+    // A `var` or an assignment that stops short waits for its value.
+    assert!(Repl::needs_more("var x =") && Repl::needs_more("ok += "));
+    let out = repl_session(&["var x =", "  1", "x =", "  x + 1", "var y =", "", "x"]);
+    assert!(out.contains("x : Int = 2\n") && out.contains("I was expecting an expression, but found the end of the file.") && out.ends_with("2 : Int\n"), "{out}");
+}
+
+#[test]
+fn audit_and_iface_list_every_let_of_a_file_and_no_repl_snapshot() {
+    let dir = TempDir::new("audit-lets");
+    dir.write("lets.ker", "let __ker_repl_snap_0 = fn() { read_file(\"a\") }\nlet plain = fn() { read_file(\"a\") }\nfn main() { println(\"x\") }\n");
+    for cmd in ["audit", "iface"] {
+        let o = ker_in(&dir.0, &[cmd, "lets.ker"]);
+        assert!(stdout(&o).contains("plain") && stdout(&o).contains("__ker_repl_snap_0"), "{cmd}: {}", stdout(&o));
+    }
+    // A session keeps the values its constants read before an update; they
+    // are not the user's definitions.
+    let out = repl_session(&["var n = 1", "let m = n", "n = n + 1", "(m, n)", ":audit", ":iface", ":list", "let k: Int = ?h"]);
+    assert!(out.contains("(1, 2) : (Int, Int)\n") && !out.contains("snap"), "{out}");
 }
 
 #[test]
@@ -887,6 +956,205 @@ fn repl_load_adds_a_files_declarations_and_skips_main() {
     assert!(out.contains("defined fn transfer(from: String, to: String, amount: Int) -> Unit ! {Fail, Store}"), "{}", out);
     assert!(out.contains("Err(\"overdraft: alice\") : Result[Dict[String, Int], String]"), "{}", out);
     assert!(out.contains("1 passed, 0 failed"), "{}", out);
+}
+
+#[test]
+fn repl_session_vars_types_assignments_and_isolation() {
+    // Type annotations checked, `;` in blocks/strings accepted, `n = n + 1` works.
+    let out = repl_session(&[
+        "var bad: Int = \"oops\"",
+        "bad",
+        "var y = { let a = 1; a + 2 }",
+        "var s = \"a;b\"",
+        "var n = 1",
+        "n = n + 1",
+        "(y, s, n)",
+    ]);
+    assert!(out.contains("TYPE MISMATCH"), "type annotation must be checked:\n{out}");
+    assert!(out.contains("named `bad`"), "failed var must not be defined:\n{out}");
+    assert!(out.contains("y : Int = 3\n"), "{out}");
+    assert!(out.contains("s : String = \"a;b\"\n"), "{out}");
+    assert!(out.contains("n : Int = 2\n"), "{out}");
+    assert!(out.contains("(3, \"a;b\", 2) : (Int, String, Int)\n"), "{out}");
+
+    // No `v` capture, no retroactive `let` mutation, and an immutable `let`.
+    let out = repl_session(&[
+        "var v = 10",
+        "var a = 1",
+        "let b = a",
+        "a += v",
+        "(a, b)",
+        "let c = 10",
+        "c = 20",
+        "c",
+    ]);
+    assert!(out.contains("a : Int = 11\n"), "x += v must not capture v:\n{out}");
+    assert!(out.contains("(11, 1) : (Int, Int)\n"), "mutating var a must not mutate let b:\n{out}");
+    assert!(!out.contains("c : Int = 20"), "immutable let must reject assignment:\n{out}");
+    assert!(out.ends_with("10 : Int\n"), "c must remain 10:\n{out}");
+
+    // A `var` may take over a `let` of the same name and read its value;
+    // constants computed from the `let` keep the value they saw.
+    let out = repl_session(&["let x = 100", "let y = x", "var x = x + 1", "(x, y)"]);
+    assert!(out.contains("x : Int = 101\n") && out.ends_with("(101, 100) : (Int, Int)\n"), "{out}");
+
+    // A value read in a string, or by a `var` updated since, stays too.
+    let out = repl_session(&["var x = 1", "let s = \"x={x}\"", "var y = x", "y += 1", "x = 9", "(s, y, x)"]);
+    assert!(out.ends_with("(\"x=1\", 2, 9) : (String, Int, Int)\n"), "{out}");
+
+    // An update whose value traps defines nothing.
+    let out = repl_session(&["var z = 1", "z = int::quot(z, 0)", "z"]);
+    assert!(out.contains("E_TRAP_DIV_ZERO") && out.contains("nothing was defined") && out.ends_with("1 : Int\n"), "{out}");
+
+    // A doc comment with `=`, and `///` and a tab before `var`.
+    let out = repl_session(&[
+        "/// p = q\nvar d = 5",
+        "d += 1",
+        ":doc d",
+        "var\tm = 7",
+        "m",
+    ]);
+    assert!(out.contains("d : Int = 6\n"), "{out}");
+    assert!(out.contains("p = q"), ":doc d must preserve doc comment:\n{out}");
+    assert!(out.contains("m : Int = 7\n"), "{out}");
+    assert!(out.ends_with("7 : Int\n"), "{out}");
+
+    // >128 compound updates must stay flat (no MAX_PARSE_DEPTH blowup).
+    let mut lines: Vec<String> = vec!["var k = 0".into()];
+    for _ in 0..140 {
+        lines.push("k += 1".into());
+    }
+    lines.push("k".into());
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let out = repl_session(&refs);
+    assert!(out.ends_with("140 : Int\n"), "140 updates should succeed:\n{}", &out[out.len().saturating_sub(300)..]);
+}
+
+#[test]
+fn repl_preserves_distinct_uses_and_intra_file_duplicates() {
+    // Multiple `use` statements from the same module must
+    // not clobber each other (both interactively and via `:load`).
+    let dir = TempDir::new("repl-distinct-uses");
+    let use_file = dir.write(
+        "uses.ker",
+        "use std::list::{List, Cons}\nuse std::list::{Nil}\npub fn one_elem() -> List[Int] = Cons(1, Nil)\n",
+    );
+    let out = repl_session(&[&format!(":load {}", use_file.display()), "one_elem()"]);
+    assert!(!out.contains("error(s)"), "multi-use :load must succeed:\n{out}");
+    assert!(out.contains("Cons(1, Nil) : List[Int]\n"), "{out}");
+
+    let out = repl_session(&["use std::list::{List, Cons}", "use std::list::{Nil}", "Cons(1, Nil)"]);
+    assert!(out.contains("Cons(1, Nil) : List[Int]\n"), "interactive multi-use must succeed:\n{out}");
+
+    // `:load` refuses a file that defines a name twice.
+    let dup_fn = dir.write("dup_fn.ker", "fn f() -> Int = 1\nfn f() -> Int = 2\n");
+    let out = repl_session(&[&format!(":load {}", dup_fn.display()), "f()"]);
+    assert!(out.contains("nothing was defined"), "duplicate fn in file must fail :load:\n{out}");
+    assert!(out.contains("named `f`"), "f must not be defined after failed :load:\n{out}");
+
+    let dup_test = dir.write("dup_test.ker", "test \"t\" { assert(false) }\ntest \"t\" { assert(true) }\n");
+    let out = repl_session(&[&format!(":load {}", dup_test.display()), ":test"]);
+    assert!(out.contains("-- DUPLICATE"), "duplicate test in file must fail :load:\n{out}");
+    assert!(out.contains("no tests defined yet"), "{out}");
+}
+
+#[test]
+fn repl_rolls_back_shadowing_definition_that_breaks_existing_constant() {
+    // A brand-new `fn abs` shadowing a prelude function used
+    // by `let k = abs(-5)` must be rolled back.
+    let out = repl_session(&["let k = abs(-5)", "fn abs(x: Int) -> Int = 1 % 0", "1 + 1", "k"]);
+    assert!(out.contains("E_TRAP_DIV_ZERO"), "{out}");
+    assert!(out.contains("nothing was defined"), "{out}");
+    assert!(out.ends_with("2 : Int\n5 : Int\n"), "session must remain usable after rollback:\n{out}");
+}
+
+#[test]
+fn repl_test_enforces_vacuous_guarded_laws_and_runs_itest_on_real_host() {
+    // `:test`, like `ker test`, fails a vacuous guarded law and runs an
+    // `itest` on the real host.
+    let dir = TempDir::new("repl-test-laws");
+    let marker = dir.write("marker.txt", "hello");
+    let src = format!(
+        "trait V[a] {{\n  fn p(x: a) -> Int\n  law l(x: a) requires (x != x) {{ p(x) == p(x) }}\n}}\n\
+         impl V[Int] {{ fn p(x: Int) -> Int = x }}\n\
+         itest \"live\" {{\n  match read_file(\"{}\") {{\n    Ok(s) => assert(s == \"hello\"),\n    Err(_) => assert(false),\n  }}\n}}\n",
+        marker.display()
+    );
+    let file = dir.write("laws.ker", &src);
+    let out = repl_session(&[&format!(":load {}", file.display()), ":test"]);
+    assert!(out.contains("ok    test \"live\""), "itest must run on real host:\n{out}");
+    assert!(out.contains("FAIL  law V[Int]::l"), "vacuous guarded law must fail:\n{out}");
+    assert!(out.contains("E_PROP_VACUOUS"), "{out}");
+}
+
+#[test]
+fn iface_prints_built_in_bounds_and_divergence_carried_from_a_parameter() {
+    let dir = TempDir::new("iface-bounds");
+    let file = dir.write(
+        "bounds.ker",
+        "fn safe(h) { match isolate::run(h) { Ok(v) => v, Err(_) => 0 } }\n\
+         fn plain(n: Int) -> Int { safe(fn() { n + 1 }) }\n\
+         fn two(a, b) { safe(a) + safe(b) }\n\
+         fn apply(f, x) { f(x) }\n\
+         fn same(x, y) { x == y }\n\
+         fn send_it(xs, f) { par_map(xs, f) }\n\
+         fn pure_user(f: () -> Int ! e) -> Int ! e where Pure[e] { f() }\n\
+         pub fn sendit(xs: Array[a], f: (a) -> b) -> Array[b] ! {Diverge} where Send[a], Send[b] { par_map(xs, f) }\n\
+         fn main() ! {Console, Diverge} { println(show(plain(1))) }\n",
+    );
+    let o = ker_in(&dir.0, &["iface", file.to_str().unwrap()]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let txt = stdout(&o);
+    for want in [
+        "\nfn safe(h: () -> Int ! e) -> Int ! e1 where Pure[e], Send[() -> Int ! e]\n  // may diverge if the function given as `h` may\n\n",
+        "\nfn two(a: () -> Int ! e, b: () -> Int ! e1) -> Int ! e2 where Pure[e], Send[() -> Int ! e], Pure[e1], Send[() -> Int ! e1]\n  // may diverge if the function given as `a` or `b` may\n\n",
+        "\nfn send_it(xs: Array[a], f: (a) -> b ! e) -> Array[b] ! e1 where Pure[e], Send[a], Send[b], Send[(a) -> b ! e]\n  // may diverge if the function given as `f` may\n\n",
+        // Trait bounds come first; a written bound is printed as written.
+        "\nfn same(x: a, y: a) -> Bool where Eq[a]\n\n",
+        "\nfn pure_user(f: () -> Int ! e) -> Int ! e where Pure[e]\n\n",
+        "\npub fn sendit(xs: Array[a], f: (a) -> b ! {Diverge}) -> Array[b] ! {Diverge} where Send[a], Send[b]\n\n",
+        // No built-in bound, no `where`.
+        "\nfn plain(n: Int) -> Int\n\n",
+        "\nfn apply(f: (a) -> b ! e, x: a) -> b ! e\n\n",
+    ] {
+        assert!(txt.contains(want), "missing {want:?} in:\n{txt}");
+    }
+}
+
+#[test]
+fn iface_includes_structs_and_row_aliases_and_hides_synthetic_defaults() {
+    // `ker iface` (text & `--json`)
+    // includes `struct` and `row` aliases and omits `$default:` helpers.
+    let dir = TempDir::new("iface-structs");
+    let file = dir.write(
+        "iface.ker",
+        "pub alias R = {Stdout}\npub struct S { x: Int = 1 }\npub fn f(s: S, d: Int = 2) -> Int = s.x + d\n",
+    );
+    let o_text = ker_in(&dir.0, &["iface", file.to_str().unwrap()]);
+    assert_eq!(code(&o_text), 0, "{}", stderr(&o_text));
+    let txt = stdout(&o_text);
+    assert!(txt.contains("pub alias R = {Stdout}"), "missing row alias in iface text:\n{txt}");
+    assert!(txt.contains("pub struct S { x: Int = 1 }"), "missing struct in iface text:\n{txt}");
+    assert!(!txt.contains("$default:"), "synthetic default leaked into iface text:\n{txt}");
+
+    let o_json = ker_in(&dir.0, &["iface", "--json", file.to_str().unwrap()]);
+    assert_eq!(code(&o_json), 0, "{}", stderr(&o_json));
+    let j = json_of(&o_json);
+    let names: Vec<(String, String)> = jarr(&j, "items")
+        .iter()
+        .map(|it| (jstr(it, "name"), jstr(it, "kind")))
+        .collect();
+    assert!(names.iter().any(|(n, k)| n == "R" && k == "alias"), "missing row alias in iface --json: {names:?}");
+    assert!(names.iter().any(|(n, k)| n == "S" && k == "type"), "missing struct in iface --json: {names:?}");
+    assert!(names.iter().any(|(n, k)| n == "f" && k == "fn"), "missing fn in iface --json: {names:?}");
+    assert!(names.iter().all(|(n, _)| !n.starts_with('$')), "synthetic default leaked into iface --json: {names:?}");
+
+    // LSP documentSymbol: `$default:` helpers must not appear.
+    let mut db = ker::ide::kerd::KerdDb::new();
+    let uri = format!("file://{}", file.display());
+    db.set_file(uri.clone(), std::fs::read_to_string(&file).unwrap());
+    let syms = db.symbols(&uri);
+    assert!(syms.iter().all(|s| !s.name.starts_with('$')), "synthetic default leaked into LSP symbols: {syms:?}");
 }
 
 #[test]
@@ -1232,4 +1500,227 @@ fn build_shared_writes_library_header_and_python() {
     assert!(!dir.0.join("prog.h").exists());
     let o = ker_in(&dir.0, &["build", "--emit-header"]);
     assert_eq!(code(&o), 2, "{}", stderr(&o));
+}
+
+#[test]
+fn test_body_must_be_unit_and_suggests_assert() {
+    // A bare non-Unit tail expression in `test` must be rejected
+    // at check time with a hint suggesting `assert`.
+    let c = driver::check_str("bool_tail.ker", "test \"forgot_assert\" { 1 == 2 }\n");
+    assert!(!c.ok(), "expected non-Unit test body to be rejected");
+    let rendered = c.render();
+    assert!(rendered.contains("assert"), "expected hint suggesting `assert`:\n{rendered}");
+
+    let c2 = driver::check_str("int_tail.ker", "test \"forgot_assert_int\" { 1 + 2 }\n");
+    assert!(!c2.ok(), "expected Int test body to be rejected");
+    let rendered2 = c2.render();
+    assert!(rendered2.contains("assert"), "expected hint suggesting `assert`:\n{rendered2}");
+
+    // Unit-producing test bodies still check cleanly.
+    let ok = driver::check_str(
+        "unit_body.ker",
+        "test \"empty\" {}\ntest \"assert\" { assert(1 == 1) }\ntest \"discard\" { let _ = 1 == 2 }\ntest \"unit\" { () }\n",
+    );
+    assert!(ok.ok(), "valid Unit test bodies should check:\n{}", ok.render());
+}
+
+#[test]
+fn return_exits_early_in_test_itest_and_prop() {
+    // `return` inside `test`, `itest`, and property `test` must typecheck
+    // against Unit/Bool and exit immediately rather than falling through as `()`.
+    let src = r#"
+struct Box { x: Int }
+fn fail() -> Result[Box, String] { Err("boom") }
+
+test "return in match arm exits before field access" {
+  let b = match fail() {
+    Ok(v) => v,
+    Err(_) => return,
+  }
+  assert b.x == 42
+}
+
+test "bare return exits before assert false" {
+  return
+  assert false
+}
+
+itest "itest bare return exits early" {
+  return
+  assert false
+}
+
+test "prop return true exits before false" (x: Int) {
+  return true
+  false
+}
+"#;
+    let report = run_tests_src(src, 42);
+    assert!(report.ok(), "expected all early-return tests to pass:\n{}", report.render(&[], None));
+    assert_eq!(report.passed(), 4);
+
+    // Returning the wrong type inside a test or property must fail typecheck.
+    let bad_test = driver::check_str("bad_ret_test.ker", "test \"bad\" { return \"not unit\" }\n");
+    assert!(!bad_test.ok(), "returning String from a test must fail check");
+    let bad_prop = driver::check_str("bad_ret_prop.ker", "test \"bad\" (x: Int) { return \"not bool\"; false }\n");
+    assert!(!bad_prop.ok(), "returning String from a prop must fail check");
+}
+
+#[test]
+fn shrinker_does_not_grow_recursive_adt_or_widen_nullary_ctor() {
+    // Shrinking must not grow `Result[Node, Int]` / `Wrap[R]` into
+    // a 2000-level tower or turn a nullary ctor (`Small`) into a 3-ary ctor (`Big(0, 0, 0)`).
+    let src = r#"
+type Node = Mk(Result[Node, Int])
+type Wrap[a] = Wrap(a) | Empty
+type R = MkR(Wrap[R])
+type E = Big(Int, Int, Int) | Small
+
+test "res_rec" (r: Result[Node, Int]) { false }
+test "wrap_rec" (w: Wrap[R]) { false }
+test "nullary_vs_3ary" (e: E) { false }
+"#;
+    let report = run_tests_src(src, 42);
+    assert_eq!(report.outcomes.len(), 3);
+    for o in &report.outcomes {
+        assert!(!o.passed, "expected {} to fail", o.name);
+        let cx = o.counterexample.as_ref().expect("counterexample");
+        let shrunk = &cx.shrunk_counterexample[0];
+        assert!(cx.shrink_steps < 50, "{} ran {} shrink steps (shrunk = {})", o.name, cx.shrink_steps, shrunk);
+        match o.name.as_str() {
+            "res_rec" => assert_eq!(shrunk, "Err(0)", "res_rec should shrink to Err(0), got {shrunk}"),
+            "wrap_rec" => assert_eq!(shrunk, "Empty", "wrap_rec should shrink to Empty, got {shrunk}"),
+            "nullary_vs_3ary" => assert_eq!(shrunk, "Small", "nullary_vs_3ary should shrink to Small, got {shrunk}"),
+            other => panic!("unexpected test {other}"),
+        }
+    }
+}
+
+#[test]
+fn replay_command_preserves_release_and_verify_proved_flags() {
+    // Printed `replay:` commands must preserve `--release` and
+    // `--contracts=verify-proved` in both single-file and package modes.
+    let dir = TempDir::new("replay-flags");
+    let file = dir.write(
+        "replay.ker",
+        r#"fn spec_pos(x: Int) -> Int spec requires x > 0 { x }
+
+test "fails_only_release" (n: Int) {
+  match isolate::run(fn() { spec_pos(-1) }) {
+    Ok(_) => false,
+    Err(_) => true,
+  }
+}
+
+test "fails_always" (n: Int) { false }
+"#,
+    );
+    let o = ker_in(&dir.0, &["test", "--seed", "42", "--release", "--exact", "--filter", "fails_only_release", "replay.ker"]);
+    assert_eq!(code(&o), 1, "expected release failure:\n{}{}", stdout(&o), stderr(&o));
+    let out = stdout(&o);
+    let replay_line = out.lines().find(|l| l.contains("replay:")).unwrap_or_else(|| panic!("no replay line:\n{out}"));
+    assert!(replay_line.contains("--release"), "replay command omitted --release:\n{replay_line}");
+
+    let o2 = ker_in(&dir.0, &["test", "--seed", "42", "--contracts=verify-proved", "--exact", "--filter", "fails_always", file.to_str().unwrap()]);
+    assert_eq!(code(&o2), 1, "expected failure:\n{}{}", stdout(&o2), stderr(&o2));
+    let out2 = stdout(&o2);
+    let replay2 = out2.lines().find(|l| l.contains("replay:")).unwrap_or_else(|| panic!("no replay line:\n{out2}"));
+    assert!(replay2.contains("--contracts=verify-proved"), "replay command omitted --contracts=verify-proved:\n{replay2}");
+
+    // Package mode too.
+    let pkg = dir.0.join("pkg");
+    std::fs::create_dir_all(pkg.join("src")).unwrap();
+    std::fs::write(pkg.join("ker.toml"), "[package]\nname = \"replaypkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n").unwrap();
+    std::fs::write(
+        pkg.join("src/lib.ker"),
+        "fn spec_pos(x: Int) -> Int spec requires x > 0 { x }\ntest \"fails_only_release\" (n: Int) {\n  match isolate::run(fn() { spec_pos(-1) }) { Ok(_) => false, Err(_) => true }\n}\n",
+    )
+    .unwrap();
+    let po = ker_in(&dir.0, &["test", "--no-cache", "--seed", "42", "--release", "pkg"]);
+    assert_eq!(code(&po), 1, "expected pkg release failure:\n{}{}", stdout(&po), stderr(&po));
+    let pout = stdout(&po);
+    let preplay = pout.lines().find(|l| l.contains("replay:")).unwrap_or_else(|| panic!("no pkg replay line:\n{pout}"));
+    assert!(preplay.contains("--release"), "package replay omitted --release:\n{preplay}");
+}
+
+#[test]
+fn proptest_generates_and_shrinks_fixed_scalars_f32_char_and_bytes() {
+    // Proptest must generate and shrink I8..U64, F32, Char, Bytes
+    // without E_PROP_GEN or starving Option[Bytes]/Array[F32] to None/[].
+    let src = r#"
+test "i8_eq" (x: I8) { x == x }
+test "i16_eq" (x: I16) { x == x }
+test "i32_eq" (x: I32) { x == x }
+test "u8_eq" (x: U8) { x == x }
+test "u16_eq" (x: U16) { x == x }
+test "u32_eq" (x: U32) { x == x }
+test "u64_eq" (x: U64) { x == x }
+test "f32_eq" (x: F32) { x == x }
+test "char_eq" (x: Char) { x == x }
+test "bytes_eq" (x: Bytes) { x == x }
+
+test "opt_bytes_not_starved" (x: Option[Bytes]) {
+  match x { None => true, Some(_) => false }
+}
+
+test "arr_f32_not_starved" (xs: Array[F32]) {
+  len(xs) == 0
+}
+
+test "u8_shrinks_to_bound" (x: U8) { x < 200 }
+test "i8_shrinks_to_bound" (x: I8) { x > -100 }
+test "u64_shrinks_to_bound" (x: U64) { x < 10 }
+test "char_shows_as_character" (c: Char) { false }
+"#;
+    let report = run_tests_src(src, 42);
+    for (name, shrunk) in [("u8_shrinks_to_bound", "200"), ("i8_shrinks_to_bound", "-100"), ("u64_shrinks_to_bound", "10"), ("char_shows_as_character", "'a'")] {
+        let o = report.outcomes.iter().find(|o| o.name == name).unwrap();
+        let cx = o.counterexample.as_ref().unwrap_or_else(|| panic!("{name} must fail with a counterexample: {o:?}"));
+        assert_eq!(cx.shrunk_counterexample, [shrunk], "{name}");
+    }
+    for o in &report.outcomes {
+        match o.name.as_str() {
+            "u8_shrinks_to_bound" | "i8_shrinks_to_bound" | "u64_shrinks_to_bound" | "char_shows_as_character" => {}
+            "opt_bytes_not_starved" | "arr_f32_not_starved" => {
+                assert!(!o.passed, "{} must fail (wrapper must not starve to None/[])", o.name);
+                assert!(o.error.is_none(), "{} must fail with a counterexample, not trap: {:?}", o.name, o.error);
+            }
+            _ => {
+                assert!(o.passed, "{} should pass, got {:?}", o.name, o.error);
+            }
+        }
+    }
+}
+
+/// A property's inputs are generated from its parameters' types, so a
+/// parameter whose type still has a type variable is refused rather than
+/// sampled at `()`; so is a law parameter left generic by its binding.
+#[test]
+fn property_parameters_need_concrete_types() {
+    for src in [
+        "test \"all_eq\" (x: a, y: a) { x == y }\n",
+        "test \"all_eq\" (x, y) { x == y }\n",
+        "test \"rev\" (xs: Array[a]) { array::reverse(array::reverse(xs)) == xs }\n",
+        "effect E[s] {\n  get() -> s\n  law same(x: b) { x == x }\n}\nfn run(body: () -> r ! {E[Int] | e}) -> r ! e { handle body() { get() => resume(0) } }\ntest laws E[Int] for run\n",
+    ] {
+        let c = driver::check_str("poly.ker", src);
+        let codes: Vec<&str> = c.user_diagnostics().filter(|d| d.is_error()).map(|d| d.code.as_str()).collect();
+        assert!(codes.contains(&"E_PROP_POLY"), "{src}: {}", c.render());
+    }
+    let c = driver::check_str("poly.ker", "test \"all_eq\" (x: a, y: a) { x == y }\n");
+    let d = c.user_diagnostics().find(|d| d.code == "E_PROP_POLY").unwrap();
+    assert!(d.hint.as_deref().unwrap_or("").contains("`x: Int`"), "{}", c.render());
+}
+
+#[test]
+fn repl_needs_more_handles_raw_strings_and_interpolations() {
+    // Raw strings ending in `\` and interpolated strings
+    // with quoted unbalanced brackets must not leave `needs_more` waiting.
+    assert!(!Repl::needs_more(r##"r#"\"#"##));
+    assert!(!Repl::needs_more(r##"r"\""##));
+    assert!(!Repl::needs_more(r##""{ "(" ++ "x" }""##));
+    assert!(Repl::needs_more(r##"r#"unterminated"##));
+    assert!(Repl::needs_more(r##""{ (1 +"##));
+    let out = repl_session(&[r##"r#"\"#"##, "1 + 2", r##""{ "(" ++ "x" }""##, "3 + 4"]);
+    assert_eq!(out, "\"\\\\\" : String\n3 : Int\n\"(x\" : String\n7 : Int\n");
 }

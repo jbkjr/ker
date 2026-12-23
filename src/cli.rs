@@ -58,7 +58,7 @@ packages:\n\
                                dependencies compile once to .kiface + native objects under\n\
                                target/ (--target-dir DIR or KER_TARGET_DIR to move it);\n\
                                `ker build --json` reports the build; `ker test` caches passing\n\
-                               tests by a 12-field hermetic key (--no-cache to rerun; `itest`s\n\
+                               tests by a hermetic key (--no-cache to rerun; `itest`s\n\
                                always run). `ker test --asan` instruments selected native tests\n\
                                reaching C with ASan and UBSan. Properties reaching C are unsupported.\n\
 \n\
@@ -84,10 +84,11 @@ commands:\n\
                                stdin, files, clock, randomness, network, processes) to a\n\
                                digest-sealed NDJSON trace, or rerun from a trace with no host\n\
                                access; masked effects stay live and are never recorded\n\
-  test [--seed N] [--samples N] [--filter TEXT [--exact]] [--contracts=default|verify-proved] [--release] [--json] FILE\n\
+  test [--seed N] [--samples N] [--filter TEXT [--exact]] [--in SOURCE] [--contracts=default|verify-proved] [--release] [--json] FILE\n\
                                run every `test`, unit and property (seeded, shrinking, replayable);\n\
                                refuses programs with unfilled `?hole`s;\n\
-                               --exact matches the whole name instead of a substring\n\
+                               --exact matches the whole name instead of a substring;\n\
+                               --in runs only the tests of one source file, as the report names it\n\
   build [-o PATH] [--opt <0-3>] [--no-reuse] [--asan] [--keep-c] [--stats] [--release] [--contracts=default|verify-proved] FILE\n\
                                compile to a native executable (refuses programs with holes);\n\
                                --shared builds a shared library of the file's non-generic functions;\n\
@@ -264,7 +265,7 @@ fn run_with(args: &[String], passthrough: Option<Vec<std::ffi::OsString>>, out: 
         "doc" => (&["--test", "--json"], &["--out", "--format", "--git-cache", "--target-dir"]),
         "run" => (&["--eval", "--native", "--native-only", "--allow-eval-fallback", "--no-reuse", "--stats", "--asan"], &["--opt", "--contracts", "--git-cache", "--target-dir", "--record", "--replay", "--trace-mask"]),
         "build" => (&["--no-reuse", "--asan", "--keep-c", "--stats", "--native-only", "--release", "--shared", "--json", "--emit-stablehlo"], &["--out", "--opt", "--contracts", "--emit-header", "--emit-python", "--git-cache", "--target-dir"]),
-        "test" => (&["--json", "--exact", "--no-cache", "--release", "--asan"], &["--seed", "--samples", "--filter", "--contracts", "--git-cache", "--target-dir"]),
+        "test" => (&["--json", "--exact", "--no-cache", "--release", "--asan"], &["--seed", "--samples", "--filter", "--in", "--contracts", "--git-cache", "--target-dir"]),
         "help" | "--help" | "-h" => {
             let _ = write!(out, "{}", USAGE);
             return 0;
@@ -500,7 +501,7 @@ fn run_with(args: &[String], passthrough: Option<Vec<std::ffi::OsString>>, out: 
         }),
         "query" => {
             let (Some(q), path) = (opts.file(0), opts.file(1)) else { return usage(err) };
-            with_checked(path, err, |c, err| run_query(c, q, json, out, err))
+            with_checked(path, err, |c, err| run_query(c, q, None, json, out, err))
         }
         "iface" => with_checked(opts.file(0), err, |c, _err| {
             if json {
@@ -560,10 +561,7 @@ fn run_with(args: &[String], passthrough: Option<Vec<std::ffi::OsString>>, out: 
 /// `--perf` advisories. Exit 0 unless the program has errors: advisories
 /// never fail a check.
 fn report_check(c: &mut Checked, opts: &Opts, out: &mut dyn Write) -> i32 {
-    // The back end's `@tco` check too (rc2), so `ker check` reports
-    // what `ker build` would.
-    driver::check_tco_backend(c);
-    driver::check_ad_backend(c);
+    driver::check_backend(c);
     let perf = if opts.has("--perf") && c.ok() { Some(crate::perf::perf_diagnostics(c)) } else { None };
     if opts.has("--json") {
         let mut doc = c.report_json().with("tool_version", crate::pkg::TOOL_VERSION);
@@ -594,7 +592,7 @@ fn wants_native(opts: &Opts) -> bool {
     ["--native", "--native-only", "--no-reuse", "--asan"].iter().any(|f| opts.has(f)) || opts.value("--opt").is_some()
 }
 
-fn run_query(c: &Checked, q: &str, json: bool, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+fn run_query(c: &Checked, q: &str, package: Option<&str>, json: bool, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     // Review C5: an ill-typed file has no trustworthy types to search.
     if !c.ok() {
         if json {
@@ -605,7 +603,7 @@ fn run_query(c: &Checked, q: &str, json: bool, out: &mut dyn Write, err: &mut dy
         }
         return 1;
     }
-    match tools::query(c, q) {
+    match tools::query(c, q, package) {
         Ok(res) => {
             if json {
                 let _ = writeln!(out, "{}", res.to_json().to_pretty());
@@ -626,7 +624,10 @@ fn iface_json(c: &Checked) -> Json {
     use crate::resolve::DefKind;
     let items: Vec<Json> = sorted_user_defs(c)
         .into_iter()
-        .filter(|d| matches!(d.kind, DefKind::Fn | DefKind::Let | DefKind::Type | DefKind::Alias | DefKind::Effect | DefKind::Trait))
+        .filter(|d| {
+            matches!(d.kind, DefKind::Fn | DefKind::Let | DefKind::Type | DefKind::Alias | DefKind::Effect | DefKind::Trait)
+                && !crate::resolve::is_synthetic_name(&d.name)
+        })
         .map(|d| {
             let sig = if matches!(d.kind, DefKind::Fn) { tools::signature(c, d.id) } else { d.name.clone() };
             Json::obj().with("name", d.name.as_str()).with("kind", d.kind.as_str()).with("pub", d.is_pub).with("signature", sig)
@@ -652,6 +653,11 @@ fn usage(err: &mut dyn Write) -> i32 {
 /// the same schema as a test report (no tests ran) plus the diagnostics.
 fn test_compile_failure_json(c: &Checked, phase: &str, diags: &[crate::diag::Diagnostic]) -> Json {
     let errors = diags.iter().filter(|d| d.is_error()).count();
+    test_failure_json(c, phase, errors, diags.iter().map(|d| d.to_json(&c.sources)).collect())
+}
+
+/// The document of a `ker test` that ran nothing.
+fn test_failure_json(c: &Checked, phase: &str, errors: usize, diags: Vec<Json>) -> Json {
     header("ker test", c)
         .with("ok", false)
         .with("phase", phase)
@@ -660,7 +666,7 @@ fn test_compile_failure_json(c: &Checked, phase: &str, diags: &[crate::diag::Dia
         .with("setup_error", Json::Null)
         .with("tests", Json::Array(Vec::new()))
         .with("error_count", errors)
-        .with("diagnostics", Json::Array(diags.iter().map(|d| d.to_json(&c.sources)).collect()))
+        .with("diagnostics", Json::Array(diags))
 }
 
 /// `--seed` and `--samples` of `ker test`, validated.
@@ -905,14 +911,15 @@ fn cmd_fmt(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 /// The definition nodes of `ker graph --json`.
 fn graph_json(c: &Checked) -> Json {
     let r = &c.resolved;
+    let g = r.graph_with_dispatch();
     let d = hash::digest_program(r);
     let nodes: Vec<Json> = sorted_user_defs(c)
         .iter()
         .map(|x| {
-            let mut deps: Vec<String> = r.graph.deps(x.id).iter().map(|&dep| if r.def(dep).is_std { r.def(dep).qualified.clone() } else { r.def(dep).name.clone() }).collect();
+            let mut deps: Vec<String> = g.deps(x.id).iter().map(|&dep| if r.def(dep).is_std { r.def(dep).qualified.clone() } else { r.def(dep).name.clone() }).collect();
             deps.sort();
             deps.dedup();
-            Json::obj().with("name", x.name.as_str()).with("kind", x.kind.as_str()).with("def_digest", d.def_digest(x.id)).with("dep_digest", d.dep_digest(x.id)).with("recursive", r.graph.is_recursive(x.id)).with("deps", deps)
+            Json::obj().with("name", x.name.as_str()).with("kind", x.kind.as_str()).with("def_digest", d.def_digest(x.id)).with("dep_digest", d.dep_digest(x.id)).with("recursive", g.is_recursive(x.id)).with("deps", deps)
         })
         .collect();
     Json::Array(nodes)
@@ -920,11 +927,12 @@ fn graph_json(c: &Checked) -> Json {
 
 fn graph(c: &Checked, json: bool) -> String {
     let r = &c.resolved;
+    let g = r.graph_with_dispatch();
     let d = hash::digest_program(r);
     let module = hash::module_hash(r, r.entry_module(), &d);
     let defs = sorted_user_defs(c);
     let dep_names = |x: &crate::resolve::DefInfo| -> Vec<String> {
-        let mut v: Vec<String> = r.graph.deps(x.id).iter().map(|&dep| if r.def(dep).is_std { r.def(dep).qualified.clone() } else { r.def(dep).name.clone() }).collect();
+        let mut v: Vec<String> = g.deps(x.id).iter().map(|&dep| if r.def(dep).is_std { r.def(dep).qualified.clone() } else { r.def(dep).name.clone() }).collect();
         v.sort();
         v.dedup();
         v
@@ -938,7 +946,7 @@ fn graph(c: &Checked, json: bool) -> String {
                     .with("kind", x.kind.as_str())
                     .with("def_digest", d.def_digest(x.id))
                     .with("dep_digest", d.dep_digest(x.id))
-                    .with("recursive", r.graph.is_recursive(x.id))
+                    .with("recursive", g.is_recursive(x.id))
                     .with("deps", dep_names(x))
             })
             .collect();
@@ -948,7 +956,7 @@ fn graph(c: &Checked, json: bool) -> String {
         let mut s = format!("module {}\n", module);
         for x in defs {
             let deps = dep_names(x);
-            let rec = if r.graph.is_recursive(x.id) { " (recursive)" } else { "" };
+            let rec = if g.is_recursive(x.id) { " (recursive)" } else { "" };
             s.push_str(&format!("{} {}{}  def {}  deps {}\n", x.kind.as_str(), x.name, rec, &d.def_digest(x.id)[..16], &d.dep_digest(x.id)[..16]));
             if !deps.is_empty() {
                 s.push_str(&format!("    -> {}\n", deps.join(", ")));
@@ -1383,7 +1391,7 @@ pub fn ir_holes(p: &Program) -> Vec<(String, u32, Span)> {
     fn push_rhs<'a>(rhs: &'a IrRhs, work: &mut Vec<&'a IrExpr>) {
         match rhs {
             IrRhs::Expr(inner) | IrRhs::Loop { body: inner, .. } => work.push(inner),
-            IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => push_rhs(body, work),
+            IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => push_rhs(body, work),
             _ => {}
         }
     }
@@ -1429,7 +1437,7 @@ fn shared_exports(c: &Checked, p: &Program) -> Result<Program, Vec<String>> {
     let mut public: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut errors = Vec::new();
     for d in &r.defs {
-        if d.is_std || d.kind != DefKind::Fn || d.module != entry || !d.is_pub || d.name == "main" {
+        if d.is_std || d.kind != DefKind::Fn || d.module != entry || !d.is_pub || d.name == "main" || crate::resolve::is_synthetic_name(&d.name) {
             continue;
         }
         public.insert(d.name.as_str());
@@ -1719,15 +1727,31 @@ fn cmd_test(c: &Checked, p: &Program, opts: &Opts, out: &mut dyn Write, err: &mu
         samples,
         filter: opts.value("--filter").map(|s| s.to_string()),
         exact: opts.has("--exact"),
+        in_source: opts.value("--in").map(|s| s.to_string()),
         file: opts.file(0).map(|s| s.to_string()),
-        prop_param_names: eval::prop_param_names(c),
-        // v0.4-rc2: `itest`s run on the real host; a `requires` guard that
-        // accepts no sample fails its law.
-        live_ids: eval::itest_ids(c, p),
-        guarded_laws: eval::guarded_laws(c),
+        live_itests: true,
+        release: c.opts.release,
+        contracts_verify_proved: c.opts.contracts_verify_proved,
         ..TestOptions::default()
     };
+    if let Some(code) = test_source_gate(c, p, &topts, opts.has("--json"), out, err) {
+        return code;
+    }
     cmd_test_run(c, p, &topts, opts, out)
+}
+
+/// `ker test --in` must name a source of the program
+/// (`E_TEST_UNKNOWN_SOURCE`), in file and package mode alike:
+/// `Some(exit code)` when it does not.
+fn test_source_gate(c: &Checked, p: &Program, topts: &TestOptions, json: bool, out: &mut dyn Write, err: &mut dyn Write) -> Option<i32> {
+    let msg = topts.unknown_in_source(&p.sources)?;
+    let code = "E_TEST_UNKNOWN_SOURCE";
+    if json {
+        let doc = test_failure_json(c, "select", 1, vec![Json::obj().with("code", code).with("severity", "error").with("message", msg.as_str())]);
+        let _ = writeln!(out, "{}", doc.with("code", code).with("error", msg.as_str()).to_pretty());
+    }
+    let _ = writeln!(err, "error[{code}]: {}", crate::diag::escape_controls(&msg));
+    Some(1)
 }
 
 /// `ker test` refuses a program with typed holes (`E_HOLE_IN_TEST`), in

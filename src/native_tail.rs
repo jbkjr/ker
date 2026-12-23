@@ -113,6 +113,7 @@ impl<'a> TailPlan<'a> {
             Term::Perform { label, op_idx, .. } => {
                 tco::clause_yields(&self.lir.handlers, &label.effect, *op_idx as usize, &self.yielding)
             }
+            Term::ContClauseEnd { .. } => true,
             _ => false,
         }
     }
@@ -208,8 +209,8 @@ fn check_hole(
             }
         }
         Op::AllocReuse(l, token, _, fields) if *l == cons.layout => {
-            for (i, &v) in fields.iter().enumerate() {
-                field(i as u32, v)?;
+            for &(i, v) in fields {
+                field(i, v)?;
             }
             if !releases.insert(Release::Token(*token)) {
                 return Err("reuse token already released");
@@ -631,7 +632,7 @@ mod tests {
                 align: 8,
                 fields: vec![R, R],
                 offsets: vec![16, 24],
-                tags: BTreeSet::from([0, 1]),
+                tag_slots: BTreeMap::from([(0, vec![]), (1, vec![0, 1])]),
                 allocation_class: 1,
             }],
             tco: BTreeSet::from([sym.clone()]),
@@ -714,7 +715,7 @@ mod tests {
         let f = lir.funcs.get_mut(&sym).unwrap();
         f.vals.push(Val::owned(Rep::Token(Layout(0))));
         f.blocks[0].insts.push((vec![V(8)], Op::DropReuse(Layout(0), V(4)), S));
-        f.blocks[1].insts = vec![(vec![V(6)], Op::AllocReuse(Layout(0), V(8), 1, vec![V(3), V(5)]), S)];
+        f.blocks[1].insts = vec![(vec![V(6)], Op::AllocReuse(Layout(0), V(8), 1, vec![(0, V(3)), (1, V(5))]), S)];
         f.blocks[2].insts[1].1 = Op::FreeToken(V(8));
         verify_lir_for_emission(&lir).unwrap();
         let plan = TailPlan::build(&lir).unwrap();

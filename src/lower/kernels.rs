@@ -74,7 +74,7 @@ pub fn emit_kernels_in(c: &Checked, scope: Option<&BTreeSet<usize>>) -> Result<V
     // it as `E_KERNEL_SIGNATURE`; refuse it here too).
     let generic: Vec<Diagnostic> = defs
         .iter()
-        .filter(|d| c.typed.schemes.get(d).is_some_and(|sc| sc.kinds.iter().any(|k| !k.is_row())))
+        .filter(|d| c.typed.schemes.get(d).is_some_and(|sc| sc.kinds.iter().any(|k| *k != crate::types::Kind::EffectRow)))
         .map(|d| {
             let info = r.def(*d);
             Diagnostic::error("E_KERNEL_SIGNATURE", info.source, info.span, format!("`@kernel` `{}` cannot export to StableHLO: it is generic (a type or shape parameter), so it has no single signature.", info.name))

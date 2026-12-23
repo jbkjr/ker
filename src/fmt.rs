@@ -89,14 +89,10 @@ pub fn format_module(m: &Module, comments: &[Comment], src: &str) -> String {
         }
         p.newline();
         p.item(item);
-        // Outside a block, a newline doesn't stop `@` from becoming matmul.
-        if matches!(item.kind, ItemKind::Let(_)) {
-            let starts_with_attr = match m.items.get(i + 1).map(|it| &it.kind) {
-                Some(ItemKind::Fn(f)) => !f.attrs.is_empty(),
-                Some(ItemKind::Impl(imp)) => !imp.unlawful.is_empty(),
-                _ => false,
-            };
-            if starts_with_attr {
+        // Outside a block, a newline doesn't stop a bare `return` from
+        // consuming the next item.
+        if let ItemKind::Let(l) = &item.kind {
+            if m.items.get(i + 1).is_some() && ends_in_bare_return(&l.value) {
                 p.w(";");
             }
         }
@@ -196,10 +192,33 @@ fn exposes_struct_lit(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::StructLit { .. } => true,
         ExprKind::Binary(_, l, r) => exposes_struct_lit(l) || exposes_struct_lit(r),
-        ExprKind::Unary(_, x) | ExprKind::Try(x) | ExprKind::Field(x, ..) | ExprKind::Index(x, _) | ExprKind::Call(x, _) | ExprKind::Assert(x) => exposes_struct_lit(x),
+        ExprKind::Unary(_, x)
+        | ExprKind::Try(x)
+        | ExprKind::Field(x, ..)
+        | ExprKind::Index(x, _)
+        | ExprKind::Call(x, _)
+        | ExprKind::Assert(x)
+        | ExprKind::Comprehension { body: x, generator: true, .. } => exposes_struct_lit(x),
         ExprKind::Return(Some(x)) => exposes_struct_lit(x),
         _ => false,
     }
+}
+
+/// A trailing bare `return` greedily parses a following expression token
+/// (such as `{` after a head, `:` in a dict/ascription, or a following
+/// contract/item when newlines do not end expressions).
+fn ends_in_bare_return(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Return(None) => true,
+        ExprKind::Return(Some(x))
+        | ExprKind::Assert(x)
+        | ExprKind::Comprehension { body: x, generator: true, .. } => ends_in_bare_return(x),
+        _ => false,
+    }
+}
+
+fn head_needs_parens(e: &Expr) -> bool {
+    exposes_struct_lit(e) || ends_in_bare_return(e)
 }
 
 /// A trailing constructor can consume the following function body as a struct literal.
@@ -295,7 +314,9 @@ impl<'a> Printer<'a> {
         }
     }
 
-    /// True if the source between `from` and `to` contains an empty line.
+    /// True if the whitespace run immediately before `to` (within `from..to`)
+    /// contains an empty line. Scanning backwards stops at any intervening
+    /// declaration header so a blank line before an item cannot leak inside it.
     fn blank_between(&self, from: usize, to: usize) -> bool {
         let bytes = self.src.as_bytes();
         let to = to.min(bytes.len());
@@ -303,7 +324,7 @@ impl<'a> Printer<'a> {
             return false;
         }
         let mut newlines = 0;
-        for &b in &bytes[from..to] {
+        for &b in bytes[from..to].iter().rev() {
             match b {
                 b'\n' => {
                     newlines += 1;
@@ -312,7 +333,7 @@ impl<'a> Printer<'a> {
                     }
                 }
                 b' ' | b'\t' | b'\r' => {}
-                _ => newlines = 0,
+                _ => break,
             }
         }
         false
@@ -436,7 +457,16 @@ impl<'a> Printer<'a> {
                     .collect();
                 let derive = derive_text(&t.derives);
                 let one_line = format!(" = {}{}", variants.join(" | "), derive);
-                let comment_free = !self.has_comment_in(item.span.start, item.span.end);
+                let body_end = if !t.derives.is_empty() {
+                    if t.invariants.is_empty() {
+                        item.span.end
+                    } else {
+                        t.derives.last().unwrap().span.end
+                    }
+                } else {
+                    t.variants.last().map(|v| v.span.end).unwrap_or(item.span.end)
+                };
+                let comment_free = !self.has_comment_in(item.span.start, body_end);
                 if self.out.lines().last().map(|l| l.len()).unwrap_or(0) + one_line.len() <= INLINE_LINE_MAX && comment_free {
                     self.w(&one_line);
                     self.invariants(&t.invariants);
@@ -444,12 +474,13 @@ impl<'a> Printer<'a> {
                     self.w(" =");
                     self.indent += 2;
                     for (v, text) in t.variants.iter().zip(&variants) {
-                        self.comments_before(v.span.start);
+                        self.comments_before(v.span.end);
                         self.newline();
                         self.w("| ");
                         self.w(text);
                         self.trailing_comment(v.span.end);
                     }
+                    self.comments_before(body_end);
                     if !t.derives.is_empty() {
                         self.newline();
                         self.w(derive.trim_start());
@@ -468,14 +499,16 @@ impl<'a> Printer<'a> {
                 self.type_params(&st.params);
                 let fields: Vec<String> = st.fields.iter().map(field_def_to_string).collect();
                 let one_line = if fields.is_empty() { " {}".to_string() } else { format!(" {{ {} }}", fields.join(", ")) };
-                let body_end = st.fields.last().map(|f| f.span.end).unwrap_or(st.name_span.end);
+                let body_end = st.body_span.end;
+                let comment_free = !self.has_comment_in(item.span.start, body_end);
                 // A field whose default spans lines (a block) always puts the
                 // struct one field per line, printed by the printer itself so
                 // the block is indented and keeps its comments in place
                 // (Fable F-M7: `fmt` must be idempotent).
                 let multiline_field = fields.iter().any(|t| t.contains('\n'));
-                if fields.is_empty()
-                    || (!multiline_field && self.out.lines().last().map(|l| l.len()).unwrap_or(0) + one_line.len() <= INLINE_LINE_MAX && !self.has_comment_in(item.span.start, body_end + 1))
+                if comment_free
+                    && (fields.is_empty()
+                        || (!multiline_field && self.out.lines().last().map(|l| l.len()).unwrap_or(0) + one_line.len() <= INLINE_LINE_MAX))
                 {
                     self.w(&one_line);
                 } else {
@@ -488,7 +521,7 @@ impl<'a> Printer<'a> {
                         self.w(",");
                         self.trailing_comment(self.past_sep(f.span.end));
                     }
-                    self.comments_before(body_end + 1);
+                    self.comments_before(body_end);
                     self.indent -= 2;
                     self.newline();
                     self.w("}");
@@ -692,7 +725,7 @@ impl<'a> Printer<'a> {
             } else {
                 self.w("invariant ");
             }
-            self.expr(&inv.expr, 0);
+            self.expr_parenthesized_if(ends_in_bare_return(&inv.expr), &inv.expr);
             self.trailing_comment(inv.span.end);
         }
         self.indent -= 2;
@@ -721,7 +754,7 @@ impl<'a> Printer<'a> {
             self.w(")");
             if let Some(r) = &l.requires {
                 self.w(" requires ");
-                self.expr(r, 0);
+                self.head(r);
             }
             self.w(" ");
             self.block_auto(&l.body);
@@ -806,7 +839,7 @@ impl<'a> Printer<'a> {
         }
         self.w(")");
         self.w(" -> ");
-        self.ty(&op.ret);
+        self.ret_ty(&op.ret, op.row.is_some());
         if let Some(r) = &op.row {
             self.w(" ! ");
             self.row(r);
@@ -912,20 +945,26 @@ impl<'a> Printer<'a> {
         self.w(&rest.out);
     }
 
+    /// Print a return type, parenthesizing a function type when an outer
+    /// effect row follows so `! row` does not bind to the inner arrow.
+    fn ret_ty(&mut self, t: &TypeExpr, has_row: bool) {
+        let wrap = matches!(t, TypeExpr::Fn { .. }) && has_row;
+        if wrap {
+            self.w("(");
+        }
+        self.ty(t);
+        if wrap {
+            self.w(")");
+        }
+    }
+
     /// ` -> Ret ! row`; `-> Unit` is implied (and omitted) when a row follows.
     fn fn_ret_row(&mut self, f: &FnDecl) {
         let Some(r) = &f.ret else { return };
         let row = f.row.as_ref();
         if !(row.is_some() && is_unit_name(r)) {
             self.w(" -> ");
-            let needs_parens = matches!(r, TypeExpr::Fn { .. }) && row.is_some();
-            if needs_parens {
-                self.w("(");
-            }
-            self.ty(r);
-            if needs_parens {
-                self.w(")");
-            }
+            self.ret_ty(r, row.is_some());
         }
         if let Some(row) = row {
             self.w(" ! ");
@@ -976,7 +1015,7 @@ impl<'a> Printer<'a> {
                 if let Some(r) = &f.ret {
                     if !is_unit_name(r) {
                         self.w(" -> ");
-                        self.ty(r);
+                        self.ret_ty(r, f.row.is_some());
                     }
                 }
                 if let Some((sym, _)) = f.ext.as_ref().and_then(|x| x.alias.as_ref()) {
@@ -1010,14 +1049,8 @@ impl<'a> Printer<'a> {
                 self.newline();
                 self.w(c.kind.as_str());
                 self.w(" ");
-                let wrap = i + 1 == f.contracts.len() && ends_in_ctor(&c.expr);
-                if wrap {
-                    self.w("(");
-                }
-                self.expr(&c.expr, 0);
-                if wrap {
-                    self.w(")");
-                }
+                let wrap = (i + 1 == f.contracts.len() && ends_in_ctor(&c.expr)) || ends_in_bare_return(&c.expr);
+                self.expr_parenthesized_if(wrap, &c.expr);
                 self.trailing_comment(c.span.end);
             }
             self.indent -= 2;
@@ -1068,14 +1101,7 @@ impl<'a> Printer<'a> {
                     self.ty(a);
                 }
                 self.w(") -> ");
-                let wrap = matches!(**ret, TypeExpr::Fn { .. }) && row.is_some();
-                if wrap {
-                    self.w("(");
-                }
-                self.ty(ret);
-                if wrap {
-                    self.w(")");
-                }
+                self.ret_ty(ret, row.is_some());
                 if let Some(r) = row {
                     self.w(" ! ");
                     self.row(r);
@@ -1279,7 +1305,8 @@ impl<'a> Printer<'a> {
             | ExprKind::Assert(_)
             | ExprKind::For { .. }
             | ExprKind::While { .. }
-            | ExprKind::Return(Some(_)) => 0,
+            | ExprKind::Return(_)
+            | ExprKind::Comprehension { generator: true, .. } => 0,
             _ => 10,
         }
     }
@@ -1310,12 +1337,29 @@ impl<'a> Printer<'a> {
     /// An `if`/`while`/`for`/`match`/`handle` head, parenthesized when a
     /// struct literal would otherwise be read as the body.
     fn head(&mut self, e: &Expr) {
-        if exposes_struct_lit(e) {
+        self.expr_parenthesized_if(head_needs_parens(e), e);
+    }
+
+    /// `e`, in parentheses when `wrap`: when the token after it would
+    /// otherwise be read as part of it.
+    fn expr_parenthesized_if(&mut self, wrap: bool, e: &Expr) {
+        if wrap {
             self.w("(");
-            self.expr(e, 0);
+        }
+        self.expr(e, 0);
+        if wrap {
             self.w(")");
+        }
+    }
+
+    /// What a call or a pipe calls. `(c.f)(x)` and `x |> (c.f)` call the
+    /// function stored in field `f`, while `c.f(x)` and `x |> c.f` call a
+    /// method: a field that is not a method's name keeps its parentheses.
+    fn callee(&mut self, f: &Expr, ctx: u8) {
+        if matches!(f.kind, ExprKind::Field(..)) && f.as_method().is_none() {
+            self.expr_parenthesized_if(true, f);
         } else {
-            self.expr(e, 0);
+            self.expr(f, ctx);
         }
     }
 
@@ -1450,7 +1494,7 @@ impl<'a> Printer<'a> {
                     if i > 0 {
                         self.w(", ");
                     }
-                    self.expr(k, 0);
+                    self.expr_parenthesized_if(ends_in_bare_return(k), k);
                     self.w(": ");
                     self.expr(v, 0);
                 }
@@ -1464,23 +1508,27 @@ impl<'a> Printer<'a> {
                 self.w(h);
             }
             ExprKind::Call(f, args) => {
-                // `(c.f)(x)` calls the function stored in field `f`, while
-                // `c.f(x)` is a method call; the parenthesized field's span
-                // covers its parentheses (Fable rc2 polish).
                 match &f.kind {
-                    ExprKind::Field(_, _, name) if f.span.end > name.end => {
+                    ExprKind::Var(p) if p.qual.is_empty() && p.name == "resume" => {
                         self.w("(");
                         self.expr(f, 0);
                         self.w(")");
                     }
-                    _ => self.expr(f, 9),
+                    _ => self.callee(f, 9),
                 }
                 self.w("(");
                 self.expr_list(args);
                 self.w(")");
             }
             ExprKind::Field(b, name, _) => {
-                self.expr(b, 9);
+                let numeric = name.as_bytes().first().is_some_and(u8::is_ascii_digit);
+                if numeric && matches!(b.kind, ExprKind::Int(_) | ExprKind::BigInt(_)) {
+                    self.w("(");
+                    self.expr(b, 0);
+                    self.w(")");
+                } else {
+                    self.expr(b, 9);
+                }
                 self.w(".");
                 self.w(name);
             }
@@ -1493,7 +1541,7 @@ impl<'a> Printer<'a> {
                     UnOp::Neg => "-",
                     UnOp::Not => "not ",
                 });
-                let inner_ctx = if matches!(x.kind, ExprKind::Unary(..)) { 9 } else { 8 };
+                let inner_ctx = if matches!(x.kind, ExprKind::Unary(..) | ExprKind::Int(i64::MIN)) { 9 } else { 8 };
                 self.expr(x, inner_ctx);
             }
             ExprKind::Binary(op, l, r) => {
@@ -1511,7 +1559,11 @@ impl<'a> Printer<'a> {
                 self.w(" ");
                 self.w(op.as_str());
                 self.w(" ");
-                self.expr(r, rp);
+                if *op == BinOp::Pipe {
+                    self.callee(r, rp);
+                } else {
+                    self.expr(r, rp);
+                }
             }
             ExprKind::Lambda(params, body) => {
                 self.w("fn(");
@@ -1637,7 +1689,7 @@ impl<'a> Printer<'a> {
             }
             ExprKind::Ascribe(x, t) => {
                 self.w("(");
-                self.expr(x, 0);
+                self.expr_parenthesized_if(ends_in_bare_return(x), x);
                 self.w(" : ");
                 self.ty(t);
                 self.w(")");
@@ -1664,7 +1716,7 @@ impl<'a> Printer<'a> {
     fn if_inline(&self, e: &Expr) -> Option<String> {
         let ExprKind::If(c, t, els) = &e.kind else { return None };
         let mut cs = self.inline_expr(c);
-        if exposes_struct_lit(c) {
+        if head_needs_parens(c) {
             cs = format!("({})", cs);
         }
         if cs.contains('\n') {

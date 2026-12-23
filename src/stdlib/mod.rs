@@ -76,7 +76,7 @@ pub fn test_module(m: &StdModule, seed: u64, samples: u32) -> Result<crate::prop
         return Err(c.render());
     }
     let p = crate::lower::lower_program(&c).map_err(|d| d.iter().map(|d| d.render(&c.sources)).collect::<Vec<_>>().join("\n"))?;
-    let opts = crate::proptest::TestOptions { seed, samples, file: Some(m.file.to_string()), prop_param_names: crate::eval::prop_param_names(&c), ..crate::proptest::TestOptions::default() };
+    let opts = crate::proptest::TestOptions { seed, samples, file: Some(m.file.to_string()), ..crate::proptest::TestOptions::default() };
     Ok(crate::proptest::run_tests(&p, &opts))
 }
 

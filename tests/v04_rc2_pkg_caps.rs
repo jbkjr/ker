@@ -530,6 +530,74 @@ fn same_named_tests_in_two_modules_are_distinct_and_itests_always_run_live() {
     assert!(stdout(&o).contains("1 itest (never cached)"), "{}", stdout(&o));
 }
 
+/// The report names the module of a test whose name another module shares,
+/// and its replay command selects exactly that test with `--in`.
+#[test]
+fn same_named_tests_in_two_modules_are_reported_and_replayed_by_module() {
+    let t = TempDir::new("ident-replay");
+    t.write("app/ker.toml", &manifest("app", &[]));
+    t.write("app/src/lib.ker", "pub total fn one() -> Int = 1\n\ntest \"alone\" { assert(true) }\n");
+    t.write("app/src/a.ker", "test \"same\" { assert(true) }\ntest \"p\" (x: Int) { x < 50 }\n");
+    t.write("app/src/b.ker", "test \"same\" { assert(true) }\ntest \"p\" (x: Int) { x > -50 }\n");
+    let app = t.join("app");
+    let o = ker(&app, &["test", "--no-cache"]);
+    let s = stdout(&o);
+    for line in ["ok    test \"same\" in pkg:app/src/a.ker\n", "ok    test \"same\" in pkg:app/src/b.ker\n", "ok    test \"alone\"\n"] {
+        assert!(s.contains(line), "missing {line:?}:\n{s}");
+    }
+    let replay = s.lines().find(|l| l.contains("replay:") && l.contains("pkg:app/src/b.ker")).unwrap_or_else(|| panic!("{s}"));
+    let args: Vec<&str> = replay.split("replay: ker ").nth(1).unwrap().split_whitespace().collect();
+    assert_eq!(args, ["test", "--seed", "42", "--in", "pkg:app/src/b.ker", "--exact", "--filter", "p", "."]);
+    let again = ker(&app, &[&args[..args.len() - 1], &["--no-cache"]].concat());
+    let s = stdout(&again);
+    assert!(s.contains("1 ran") && s.contains("FAIL  test \"p\" in pkg:app/src/b.ker"), "{s}");
+    // A source named otherwise selects nothing, and says so.
+    let o = ker(&app, &["test", "--in", "b.ker", "."]);
+    assert_eq!(code(&o), 1, "{}", stdout(&o));
+    assert!(stderr(&o).contains("E_TEST_UNKNOWN_SOURCE") && stderr(&o).contains("did you mean `pkg:app/src/b.ker`"), "{}", stderr(&o));
+}
+
+/// The passing law's cached result answers for that law only, never for the
+/// failing one of another module's trait or effect of the same name.
+#[test]
+fn a_failing_law_fails_on_every_run_beside_a_passing_law_of_the_same_short_name() {
+    let t = TempDir::new("law-names");
+    t.write("dep/ker.toml", &manifest("dep", &[]));
+    t.write("dep/src/lib.ker", "pub trait M[a] {\n  fn m1(x: a) -> a\n  law c(x: a) { m1(x) == x }\n}\npub effect S {\n  d_op(x: Int) -> Int\n  law c(x: Int) { d_op(x) == x }\n}\n");
+    t.write("app/ker.toml", &manifest("app", &[("dep", "../dep")]));
+    let decls = "use dep\ntrait M[a] {\n  fn m2(x: a) -> a\n  law c(x: a) { m2(x) == x }\n}\neffect S {\n  a_op(x: Int) -> Int\n  law c(x: Int) { a_op(x) == x }\n}\nfn main() {}\n";
+    // Which of the two laws fails: the dependency's, then the app's own.
+    for (theirs, ours) in [(1, 0), (0, 1)] {
+        t.write("app/src/main.ker", &format!("{decls}impl dep::M[Int] {{ fn m1(x: Int) -> Int = x + {theirs} }}\nimpl M[Int] {{ fn m2(x: Int) -> Int = x + {ours} }}\nfn h(body: () -> a ! {{dep::S | e}}) -> a ! e {{ handle body() {{ dep::d_op(x) => resume(x + {theirs}) }} }}\nfn g(body: () -> a ! {{S | e}}) -> a ! e {{ handle body() {{ a_op(x) => resume(x + {ours}) }} }}\ntest laws dep::S for h\ntest laws S for g\n"));
+        for cached in [0, 2] {
+            let o = ker(&t.join("app"), &["test"]);
+            let s = stdout(&o);
+            assert_eq!(code(&o), 1, "{s}{}", stderr(&o));
+            assert!(s.contains(&format!("result: 2 passed ({cached} cached), 2 failed")), "{s}");
+            let failing = if theirs == 1 { ["dep::M[Int]::c (", "dep::S::c for h ("] } else { ["M[Int]::c (", "S::c for g ("] };
+            assert!(failing.iter().all(|n| s.contains(&format!("FAIL  law {n}"))), "{s}");
+        }
+    }
+    // The name selects that one law again.
+    let o = ker(&t.join("app"), &["test", "--no-cache", "--exact", "--filter", "law dep::M[Int]::c"]);
+    assert!(code(&o) == 0 && stdout(&o).contains("ok    law dep::M[Int]::c (") && stdout(&o).contains("result: 1 passed (0 cached), 0 failed"), "{}", stdout(&o));
+}
+
+#[test]
+fn an_in_that_names_no_source_is_one_json_document_for_a_file_and_a_package() {
+    let t = TempDir::new("in-nowhere");
+    t.write("app/ker.toml", &manifest("app", &[]));
+    t.write("app/src/lib.ker", "test \"t\" { assert(true) }\n");
+    for target in [".", "src/lib.ker"] {
+        let o = ker(&t.join("app"), &["test", "--json", "--in", "nowhere", target]);
+        let doc = Json::parse(&stdout(&o)).unwrap_or_else(|e| panic!("{target}: {e}\n{}", stdout(&o)));
+        let get = |k: &str| doc.get(k).and_then(Json::as_str).map(str::to_string);
+        assert_eq!(code(&o), 1, "{target}: {}", stdout(&o));
+        assert_eq!((get("phase").as_deref(), get("code").as_deref()), (Some("select"), Some("E_TEST_UNKNOWN_SOURCE")), "{target}: {}", stdout(&o));
+        assert!(stderr(&o).starts_with("error[E_TEST_UNKNOWN_SOURCE]: `--in nowhere` names no source of this program"), "{target}: {}", stderr(&o));
+    }
+}
+
 #[test]
 fn test_cache_keys_follow_impl_bodies_and_the_contracts_mode() {
     let t = TempDir::new("cachekey");
@@ -626,12 +694,12 @@ fn package_mode_honours_strict_contracts_and_the_hole_gate() {
 #[test]
 fn a_law_whose_requires_accepts_no_sample_fails() {
     let t = TempDir::new("vacuous");
-    t.write("v.ker", "trait T[a] {\n  fn m(x: a) -> a\n  law l(x: a) requires x == x + 1 { false }\n}\n\nimpl T[Int] { fn m(x: Int) -> Int = x }\n");
+    t.write("v.ker", "trait T[a] {\n  fn m(x: a) -> a\n  law l(x: a) requires m(x) != x { false }\n}\n\nimpl T[Int] { fn m(x: Int) -> Int = x }\n");
     let o = ker(&t.0, &["test", "--json", "v.ker"]);
     assert_eq!(code(&o), 1, "{}", stdout(&o));
     assert!(stdout(&o).contains("E_PROP_VACUOUS"), "{}", stdout(&o));
     // A guard that accepts some samples counts only those.
-    t.write("ok.ker", "trait T[a] {\n  fn m(x: a) -> a\n  law pos(x: a) requires x > m(x) - 1 { m(x) == x }\n}\n\nimpl T[Int] { fn m(x: Int) -> Int = x }\n");
+    t.write("ok.ker", "trait T[a] {\n  fn m(x: a) -> a\n  fn n(x: a) -> Int\n  law pos(x: a) requires n(x) > 0 { m(x) == x }\n}\n\nimpl T[Int] { fn m(x: Int) -> Int = x\n  fn n(x: Int) -> Int = x }\n");
     let o = ker(&t.0, &["test", "ok.ker"]);
     assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
 }
@@ -692,4 +760,35 @@ fn doc_test_resolves_package_modules_and_compile_fail_needs_a_real_error() {
     let o = ker(&t.0, &["doc", "--test", "--json", "docs/broken.md"]);
     assert_eq!(code(&o), 1, "{}", stdout(&o));
     assert!(stdout(&o).contains("E_DOCTEST_UNTERMINATED"), "{}", stdout(&o));
+}
+
+#[test]
+fn doc_test_checks_vacuous_laws_and_isolates_package_and_dep_tests() {
+    // `ker doc --test` must fail vacuous guarded laws with
+    // `E_PROP_VACUOUS`, and must run only the doctest snippet's own tests
+    // (not the root package's `itest`s or a dependency's tests).
+    let t = TempDir::new("doctest-isolation");
+    t.write(
+        "vacuous.md",
+        "# Vacuous\n\n```ker\ntrait Vac[a] {\n  fn f(x: a) -> a\n  law never(x: a) requires false { f(x) == x }\n}\nimpl Vac[Int] { fn f(x: Int) -> Int = x }\n```\n",
+    );
+    let o = ker(&t.0, &["doc", "--test", "--json", "vacuous.md"]);
+    assert_eq!(code(&o), 1, "vacuous guarded law in doctest must fail:\n{}{}", stdout(&o), stderr(&o));
+    assert!(stdout(&o).contains("E_PROP_VACUOUS"), "expected E_PROP_VACUOUS:\n{}", stdout(&o));
+
+    t.write("dep/ker.toml", &manifest("dep", &[]));
+    t.write(
+        "dep/src/lib.ker",
+        "pub total fn inc(x: Int) -> Int = x + 1\ntest \"dep_failing_test\" { assert(false) }\n",
+    );
+    t.write("app/ker.toml", &manifest("app", &[("dep", "../dep")]));
+    t.write(
+        "app/src/lib.ker",
+        "use dep::{inc}\n\n/// Increments twice.\n///\n/// ```ker\n/// use app::{inc2}\n/// test \"doc_ok\" { assert(inc2(1) == 3) }\n/// ```\n///\n/// ```ker\n/// use app::{inc2}\n/// fn main() ! Console { println(show(inc2(2))) }\n/// ```\npub total fn inc2(x: Int) -> Int = inc(inc(x))\n\nitest \"live_clock\" {\n  let t = now_ms()\n  assert(t > 1000000000000)\n}\n",
+    );
+    let o2 = ker(&t.join("app"), &["doc", "--test", "--json", "."]);
+    assert_eq!(code(&o2), 0, "package doctest must not run app itests or dep tests:\n{}{}", stdout(&o2), stderr(&o2));
+    let j = json_of(&o2);
+    assert_eq!(j.get("passed").and_then(|v| v.as_i64()), Some(2), "{}", j.to_pretty());
+    assert_eq!(j.get("failed").and_then(|v| v.as_i64()), Some(0), "{}", j.to_pretty());
 }

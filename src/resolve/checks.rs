@@ -13,27 +13,23 @@ use crate::types::Kind;
 use super::model::*;
 
 /// The diagnostic for syntax that parses (and formats) but that the checker
-/// and evaluator do not support yet.
+/// and evaluator do not support.
 pub fn unsupported_feature(source: SourceId, span: Span, what: &str) -> Diagnostic {
-    Diagnostic::error("E_UNSUPPORTED", source, span, format!("{} is recognized by the parser but not yet supported by the checker (it lands later in Ker v0.2a).", what))
+    Diagnostic::error("E_UNSUPPORTED", source, span, format!("{} is not supported.", what)).with_hint("Remove it.")
 }
 
-/// The diagnostic for an attribute reserved for a later milestone.
-/// `@fbip` / `@fbip(0)` (fully in place) are checked by the native back end
-/// (v0.2b) and `@tco` by `crate::tco::check_program` (v0.3); a nonzero
-/// allocation budget and `@kernel` are still reserved.
+/// The diagnostic for a reserved attribute: `@fbip` / `@fbip(0)` (fully in
+/// place) are checked by the native back end, `@tco` by `crate::tco` and
+/// `@kernel` / `@exact` by `crate::tensor_attrs`; a nonzero allocation
+/// budget is reserved.
 pub(super) fn reserved_attr(source: SourceId, a: &Attr) -> Option<Diagnostic> {
-    let milestone = match a.kind {
-        AttrKind::Fbip(None | Some(0)) => return None,
-        AttrKind::Fbip(Some(_)) => "v0.2b",
-        AttrKind::Tco | AttrKind::Kernel | AttrKind::Exact => return None,
-    };
-    Some(Diagnostic::error(
-        "E_RESERVED_ATTRIBUTE",
-        source,
-        a.span,
-        format!("The attribute `{}` is reserved: its checker is supported in milestone {} (it is not available in Ker v0.2a).", a.to_text(), milestone),
-    ))
+    match a.kind {
+        AttrKind::Fbip(Some(n)) if n > 0 => Some(
+            Diagnostic::error("E_RESERVED_ATTRIBUTE", source, a.span, format!("The attribute `{}` is reserved: an allocation budget other than 0 is not checked.", a.to_text()))
+                .with_hint("Use `@fbip` (no fresh allocations), or remove the attribute."),
+        ),
+        _ => None,
+    }
 }
 
 /// Report the declaration-level features of an item that are not yet
@@ -76,45 +72,195 @@ pub(super) fn item_feature_gate(kind: &ItemKind, source: SourceId, diags: &mut V
     diags.extend(reserved);
 }
 
-/// Kind of each declared parameter: the kind of its first use (a record
-/// rest is a record row, an effect-row rest an effect row), else `Type`.
-pub fn param_kinds_from(params: &[String], uses: &[(String, Kind, Span)]) -> Vec<Kind> {
-    params.iter().map(|p| uses.iter().find(|(n, _, _)| n == p).map(|(_, k, _)| *k).unwrap_or(Kind::Type)).collect()
+/// A declaration whose parameters have kinds: a type, an alias, an effect
+/// or a row alias.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Decl {
+    Type(TypeId),
+    Alias(AliasId),
+    Effect(EffectId),
+    Row(RowAliasId),
 }
 
-/// Every type-variable occurrence in a type, with the kind its position
-/// demands (`a` in `Tree[a]` is a type; `e` in `! {IO | e}` or `{x: Int | r}`
-/// is a row) and the span to blame.
-pub fn type_var_uses(t: &TypeExpr, out: &mut Vec<(String, Kind, Span)>) {
-    match t {
-        TypeExpr::Var(v, span) => out.push((v.clone(), Kind::Type, *span)),
-        TypeExpr::Named { args, .. } | TypeExpr::Tuple(args, _) => args.iter().for_each(|a| type_var_uses(a, out)),
+/// Where a type variable occurs: at a position of a known kind (`a` in
+/// `(a) -> a`, `e` in `! {IO | e}`), or passed on whole as argument `i` of
+/// a declaration (`e` in `Task[e]`), where it has that parameter's kind.
+#[derive(Clone, Copy)]
+enum At {
+    Kind(Kind),
+    Arg(Decl, usize),
+}
+
+fn decl_param_kinds(r: &Resolved, d: Decl) -> &[Kind] {
+    match d {
+        Decl::Type(t) => &r.ty(t).param_kinds,
+        Decl::Alias(a) => &r.aliases[a.index()].param_kinds,
+        Decl::Effect(e) => &r.effect(e).param_kinds,
+        Decl::Row(a) => &r.row_alias(a).param_kinds,
+    }
+}
+
+/// Every type-variable occurrence in `te` read in module `m`.
+fn var_sites(r: &Resolved, te: &TypeExpr, m: usize, out: &mut Vec<(String, At, Span)>) {
+    match te {
+        TypeExpr::Var(v, span) => out.push((v.clone(), At::Kind(Kind::Type), *span)),
+        TypeExpr::Named { path, args, .. } => {
+            let d = r.lookup_type(m, path).map(|t| match t {
+                TypeRef::Type(t) => Decl::Type(t),
+                TypeRef::Alias(a) => Decl::Alias(a),
+            });
+            arg_sites(r, d, args, m, out)
+        }
+        TypeExpr::Tuple(items, _) => items.iter().for_each(|a| var_sites(r, a, m, out)),
         TypeExpr::Fn { params, ret, row, .. } => {
-            params.iter().for_each(|a| type_var_uses(a, out));
-            type_var_uses(ret, out);
+            params.iter().for_each(|a| var_sites(r, a, m, out));
+            var_sites(r, ret, m, out);
             if let Some(rw) = row {
-                row_var_uses(rw, out);
+                row_sites(r, rw, m, out);
             }
         }
         TypeExpr::Record { fields, rest, span } => {
-            fields.iter().for_each(|(_, a)| type_var_uses(a, out));
+            fields.iter().for_each(|(_, a)| var_sites(r, a, m, out));
             if let Some(v) = rest {
-                out.push((v.clone(), Kind::RecordRow, *span));
+                out.push((v.clone(), At::Kind(Kind::RecordRow), *span));
             }
         }
         TypeExpr::Infer(_) | TypeExpr::Nat(..) => {}
     }
 }
 
-pub fn row_var_uses(rw: &RowExpr, out: &mut Vec<(String, Kind, Span)>) {
+/// [`var_sites`] for an effect row.
+fn row_sites(r: &Resolved, rw: &RowExpr, m: usize, out: &mut Vec<(String, At, Span)>) {
     for l in &rw.labels {
-        l.args.iter().for_each(|a| type_var_uses(a, out));
+        let d = match (r.lookup_row_alias(m, &l.name), r.lookup_effect(m, &l.name)) {
+            (Some(a), _) => Some(Decl::Row(a)),
+            (None, Some(e)) => Some(Decl::Effect(e)),
+            (None, None) => None,
+        };
+        arg_sites(r, d, &l.args, m, out);
         if let Some(i) = &l.instance {
-            type_var_uses(i, out);
+            var_sites(r, i, m, out);
         }
     }
     if let Some(v) = &rw.rest {
-        out.push((v.clone(), Kind::EffectRow, rw.span));
+        out.push((v.clone(), At::Kind(Kind::EffectRow), rw.span));
+    }
+}
+
+fn arg_sites(r: &Resolved, d: Option<Decl>, args: &[TypeExpr], m: usize, out: &mut Vec<(String, At, Span)>) {
+    for (i, a) in args.iter().enumerate() {
+        match (d, a) {
+            (Some(d), TypeExpr::Var(v, span)) => out.push((v.clone(), At::Arg(d, i), *span)),
+            _ => var_sites(r, a, m, out),
+        }
+    }
+}
+
+/// The kind a site gives its variable once every parameter has its kind:
+/// a variable passed to a row parameter is a row, any other a type.
+fn settled(r: &Resolved, sites: Vec<(String, At, Span)>, out: &mut Vec<(String, Kind, Span)>) {
+    out.extend(sites.into_iter().map(|(v, at, span)| {
+        let k = match at {
+            At::Kind(k) => k,
+            At::Arg(d, i) => decl_param_kinds(r, d).get(i).copied().filter(|k| k.is_row()).unwrap_or(Kind::Type),
+        };
+        (v, k, span)
+    }));
+}
+
+/// Every type-variable occurrence in `te` read in module `m`, with the kind
+/// its position demands and the span to blame: `a` in `Tree[a]` is a type,
+/// `e` in `! {IO | e}` or `{x: Int | r}` a row, and a variable passed to a
+/// row parameter of a type, alias or effect (`Work[e]`, `! {Gen[e]}`) or
+/// of a row alias a row.
+pub fn kinded_var_uses(r: &Resolved, te: &TypeExpr, m: usize, out: &mut Vec<(String, Kind, Span)>) {
+    let mut sites = Vec::new();
+    var_sites(r, te, m, &mut sites);
+    settled(r, sites, out);
+}
+
+/// [`kinded_var_uses`] for an effect row.
+pub fn kinded_row_uses(r: &Resolved, rw: &RowExpr, m: usize, out: &mut Vec<(String, Kind, Span)>) {
+    let mut sites = Vec::new();
+    row_sites(r, rw, m, &mut sites);
+    settled(r, sites, out);
+}
+
+/// Infer the kinds of the parameters of types, aliases, effects and row
+/// aliases from their bodies, over all declarations at once. A parameter
+/// takes the kind of a use at a position of known kind, or of a use passed
+/// to a parameter whose kind is already known (`e` in `type W[e] =
+/// W(Task[e])` is a row when `Task`'s parameter is). A use passed to a
+/// parameter not known yet constrains nothing, so recursive and mutually
+/// recursive declarations (`type L[e] = Cons(L[e], () -> Int ! e)`) find
+/// their kinds whatever the order of their fields. A parameter left
+/// unconstrained is a type. Each parameter is set at most once, so this
+/// stops; a parameter used at two kinds is reported by
+/// [`check_declared_type_vars`] with the kinds found here.
+pub(super) fn infer_param_kinds(r: &mut Resolved) {
+    let mut decls: Vec<(Decl, Vec<String>, Vec<(String, At, Span)>)> = Vec::new();
+    for ti in r.types.iter().filter(|t| t.def.is_some()) {
+        let mut sites = Vec::new();
+        for c in &ti.ctors {
+            r.ctors[c.index()].fields.iter().for_each(|f| var_sites(r, f, ti.module, &mut sites));
+        }
+        decls.push((Decl::Type(ti.id), ti.params.clone(), sites));
+    }
+    for al in &r.aliases {
+        let mut sites = Vec::new();
+        var_sites(r, &al.ty, al.module, &mut sites);
+        decls.push((Decl::Alias(al.id), al.params.clone(), sites));
+    }
+    for ei in r.effects.iter().filter(|e| e.def.is_some()) {
+        let mut sites = Vec::new();
+        for o in &ei.ops {
+            let sig = &r.ops[o.index()].sig;
+            sig.params.iter().for_each(|(_, t)| var_sites(r, t, ei.module, &mut sites));
+            var_sites(r, &sig.ret, ei.module, &mut sites);
+            if let Some(rw) = &sig.row {
+                row_sites(r, rw, ei.module, &mut sites);
+            }
+        }
+        decls.push((Decl::Effect(ei.id), ei.params.clone(), sites));
+    }
+    for ra in &r.row_aliases {
+        let mut sites = Vec::new();
+        row_sites(r, &ra.row, ra.module, &mut sites);
+        decls.push((Decl::Row(ra.id), ra.params.clone(), sites));
+    }
+    let mut known: HashMap<Decl, Vec<Option<Kind>>> = decls.iter().map(|(d, ps, _)| (*d, vec![None; ps.len()])).collect();
+    loop {
+        let mut changed = false;
+        for (d, params, sites) in &decls {
+            for (j, p) in params.iter().enumerate() {
+                if known[d][j].is_some() {
+                    continue;
+                }
+                let found = sites.iter().filter(|(v, _, _)| v == p).find_map(|(_, at, _)| match *at {
+                    At::Kind(k) => Some(k),
+                    At::Arg(e, i) => match known.get(&e) {
+                        Some(ks) => ks.get(i).copied().flatten(),
+                        None => Some(decl_param_kinds(r, e).get(i).copied().unwrap_or(Kind::Type)),
+                    },
+                });
+                if found.is_some() {
+                    known.get_mut(d).expect("declared")[j] = found;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (d, ks) in known {
+        let ks: Vec<Kind> = ks.into_iter().map(|k| k.unwrap_or(Kind::Type)).collect();
+        match d {
+            Decl::Type(t) => r.types[t.index()].param_kinds = ks,
+            Decl::Alias(a) => r.aliases[a.index()].param_kinds = ks,
+            Decl::Effect(e) => r.effects[e.index()].param_kinds = ks,
+            Decl::Row(a) => r.row_aliases[a.index()].param_kinds = ks,
+        }
     }
 }
 
@@ -157,13 +303,13 @@ pub(super) fn check_declared_type_vars(r: &Resolved, diags: &mut Vec<Diagnostic>
             }
         }
     };
-    for m in &r.modules {
+    for (mi, m) in r.modules.iter().enumerate() {
         let source = m.source;
         for item in &m.ast.items {
             match &item.kind {
                 ItemKind::Type(t) => {
                     let mut uses = Vec::new();
-                    t.variants.iter().flat_map(|v| v.fields.types()).for_each(|f| type_var_uses(f, &mut uses));
+                    t.variants.iter().flat_map(|v| v.fields.types()).for_each(|f| kinded_var_uses(r, f, mi, &mut uses));
                     let what = format!("`type {}`", t.name);
                     let fix = format!("Declare it as a parameter: `type {}[{}] = ...`.", t.name, t.params.iter().map(|p| p.as_str()).chain(std::iter::once("{}")).collect::<Vec<_>>().join(", "));
                     undeclared(diags, source, &uses, &t.params, &what, &fix);
@@ -173,7 +319,7 @@ pub(super) fn check_declared_type_vars(r: &Resolved, diags: &mut Vec<Diagnostic>
                     // A struct's fields, like a `type`'s constructor fields,
                     // may only use the declared parameters.
                     let mut uses = Vec::new();
-                    st.fields.iter().for_each(|f| type_var_uses(&f.ty, &mut uses));
+                    st.fields.iter().for_each(|f| kinded_var_uses(r, &f.ty, mi, &mut uses));
                     let what = format!("`struct {}`", st.name);
                     let fix = format!("Declare it as a parameter: `struct {}[{}] {{ ... }}`.", st.name, st.params.iter().map(|p| p.as_str()).chain(std::iter::once("{}")).collect::<Vec<_>>().join(", "));
                     undeclared(diags, source, &uses, &st.params, &what, &fix);
@@ -181,7 +327,7 @@ pub(super) fn check_declared_type_vars(r: &Resolved, diags: &mut Vec<Diagnostic>
                 }
                 ItemKind::Alias(a) => {
                     let mut uses = Vec::new();
-                    type_var_uses(&a.ty, &mut uses);
+                    kinded_var_uses(r, &a.ty, mi, &mut uses);
                     let what = format!("`alias {}`", a.name);
                     let fix = format!("Declare it as a parameter: `alias {}[{}] = ...`.", a.name, a.params.iter().map(|p| p.as_str()).chain(std::iter::once("{}")).collect::<Vec<_>>().join(", "));
                     undeclared(diags, source, &uses, &a.params, &what, &fix);
@@ -189,32 +335,58 @@ pub(super) fn check_declared_type_vars(r: &Resolved, diags: &mut Vec<Diagnostic>
                 }
                 ItemKind::Impl(i) => {
                     let mut head = Vec::new();
-                    type_var_uses(&i.ty, &mut head);
+                    kinded_var_uses(r, &i.ty, mi, &mut head);
                     let allowed: Vec<String> = head.iter().map(|(n, _, _)| n.clone()).collect();
                     let mut uses = head.clone();
                     let mut bound_uses = Vec::new();
                     for b in &i.bounds {
-                        type_var_uses(&b.ty, &mut bound_uses);
+                        // `OneShot[e]` takes its variable at the trait's kind.
+                        match (&b.ty, r.lookup_trait(mi, &b.trait_name).and_then(|t| r.trait_(t).param_kinds.first())) {
+                            (TypeExpr::Var(v, span), Some(k)) if head.iter().any(|(n, hk, _)| n == v && hk == k) => bound_uses.push((v.clone(), *k, *span)),
+                            _ => kinded_var_uses(r, &b.ty, mi, &mut bound_uses),
+                        }
+                        for (_, te, _) in &b.assoc_eqs {
+                            kinded_var_uses(r, te, mi, &mut bound_uses);
+                        }
                     }
                     undeclared(diags, source, &bound_uses, &allowed, "the impl head", "Bounds may only constrain variables of the impl head; `{}` does not appear in it.");
                     uses.extend(bound_uses);
+                    let mut assoc_uses = Vec::new();
+                    for (_, te, _) in &i.assoc_types {
+                        kinded_var_uses(r, te, mi, &mut assoc_uses);
+                    }
+                    undeclared(diags, source, &assoc_uses, &allowed, "the impl head", "Associated types in an impl may only mention variables of the impl head; `{}` does not appear in it.");
+                    uses.extend(assoc_uses);
+                    kind_clashes(&uses, source, diags);
+                }
+                ItemKind::Row(ra) => {
+                    let mut uses = Vec::new();
+                    kinded_row_uses(r, &ra.row, mi, &mut uses);
+                    let what = format!("`alias {}`", ra.name);
+                    let fix = format!("Declare it as a parameter: `alias {}[{}] = ...`.", ra.name, ra.params.iter().map(|p| p.as_str()).chain(std::iter::once("{}")).collect::<Vec<_>>().join(", "));
+                    undeclared(diags, source, &uses, &ra.params, &what, &fix);
                     kind_clashes(&uses, source, diags);
                 }
                 ItemKind::Effect(e) => {
+                    // The effect's parameters are shared by its operations;
+                    // any other variable belongs to one operation.
+                    let mut shared_uses = Vec::new();
                     for op in &e.ops {
                         let mut uses = Vec::new();
-                        op.params.iter().for_each(|(_, t)| type_var_uses(t, &mut uses));
-                        type_var_uses(&op.ret, &mut uses);
+                        op.params.iter().for_each(|(_, t)| kinded_var_uses(r, t, mi, &mut uses));
+                        kinded_var_uses(r, &op.ret, mi, &mut uses);
                         if let Some(rw) = &op.row {
-                            row_var_uses(rw, &mut uses);
+                            kinded_row_uses(r, rw, mi, &mut uses);
                         }
-                        kind_clashes(&uses, source, diags);
+                        let (shared, own): (Vec<_>, Vec<_>) = uses.into_iter().partition(|(n, _, _)| e.params.contains(n));
+                        shared_uses.extend(shared);
+                        kind_clashes(&own, source, diags);
                         // `fail(msg: String) -> a`: a result variable bound
                         // by nothing is the pre-v0.2a spelling of an
                         // operation that never returns.
                         if let TypeExpr::Var(v, span) = &op.ret {
                             let mut param_uses = Vec::new();
-                            op.params.iter().for_each(|(_, t)| type_var_uses(t, &mut param_uses));
+                            op.params.iter().for_each(|(_, t)| kinded_var_uses(r, t, mi, &mut param_uses));
                             if !e.params.contains(v) && !param_uses.iter().any(|(n, _, _)| n == v) {
                                 diags.push(
                                     Diagnostic::error(
@@ -228,14 +400,15 @@ pub(super) fn check_declared_type_vars(r: &Resolved, diags: &mut Vec<Diagnostic>
                             }
                         }
                     }
+                    kind_clashes(&shared_uses, source, diags);
                 }
                 ItemKind::Trait(t) => {
                     for meth in &t.methods {
                         let mut uses = vec![(t.param.clone(), Kind::Type, t.name_span)];
-                        meth.params.iter().for_each(|(_, ty)| type_var_uses(ty, &mut uses));
-                        type_var_uses(&meth.ret, &mut uses);
+                        meth.params.iter().for_each(|(_, ty)| kinded_var_uses(r, ty, mi, &mut uses));
+                        kinded_var_uses(r, &meth.ret, mi, &mut uses);
                         if let Some(rw) = &meth.row {
-                            row_var_uses(rw, &mut uses);
+                            kinded_row_uses(r, rw, mi, &mut uses);
                         }
                         kind_clashes(&uses, source, diags);
                     }
@@ -392,7 +565,7 @@ pub fn row_alias_instance(source: SourceId, span: Span, name: &str) -> Diagnosti
 /// type checking, once [`Resolved::set_dispatch`] has recorded the edges.
 pub fn check_cyclic_constants(r: &Resolved, diags: &mut Vec<Diagnostic>) {
     let g = r.graph_with_dispatch();
-    let succ = |d: DefId| -> Vec<DefId> { g.deps(d).to_vec() };
+    let succ = |d: DefId| -> Vec<DefId> { g.calls(d).to_vec() };
     for d in &r.defs {
         if d.kind != DefKind::Let {
             continue;

@@ -11,6 +11,10 @@ pub struct Parsed {
     pub module: Module,
     pub comments: Vec<Comment>,
     pub diagnostics: Vec<Diagnostic>,
+    /// The distinct qualifiers of two or more segments that the file's
+    /// paths spell (`std::json` in `std::json::parse`): each may name a
+    /// submodule, which the driver loads.
+    pub qualified: Vec<Vec<String>>,
 }
 
 /// Parse a whole file. `next_id` is the global node-id counter, shared by
@@ -19,7 +23,7 @@ pub fn parse_module(src: &str, source: SourceId, next_id: &mut u32) -> Parsed {
     let lexed = lex(src, source);
     let mut p = Parser::new(&lexed.tokens, source, lexed.diagnostics.clone(), next_id, src);
     let module = p.module();
-    Parsed { module, comments: lexed.comments, diagnostics: p.diags }
+    Parsed { module, comments: lexed.comments, diagnostics: p.diags, qualified: p.qualified }
 }
 
 /// Parse a standalone type (used by `query` and builtin signatures).
@@ -94,12 +98,17 @@ struct Parser<'a> {
     /// (A1). False inside `( )`, `[ ]`, record braces, match arms and
     /// handler clauses, where newlines are insignificant.
     nl: bool,
+    /// The first token of the top-level item being parsed, if any (see
+    /// [`Parser::attr_starts_item`]).
+    item_from: Option<usize>,
     /// v0.8: parsing the argument of `Fin[...]`, where an integer literal is
     /// an index-set size.
     in_fin: bool,
     /// v1.2: the items after the first of an `extern "C" { ... }` block,
     /// which `module` appends after the item it was handed.
     pending_items: Vec<Item>,
+    /// See [`Parsed::qualified`].
+    qualified: Vec<Vec<String>>,
 }
 
 fn is_item_start(t: &Tok, next: &Tok) -> bool {
@@ -133,7 +142,15 @@ fn starts_expr(t: &Tok) -> bool {
 
 impl<'a> Parser<'a> {
     fn new(toks: &'a [Token], source: SourceId, diags: Vec<Diagnostic>, next_id: &'a mut u32, src: &'a str) -> Parser<'a> {
-        Parser { toks, pos: 0, source, diags, next_id, src, depth: 0, no_struct: false, placeholders: Vec::new(), nl: false, in_fin: false, pending_items: Vec::new() }
+        Parser { toks, pos: 0, source, diags, next_id, src, depth: 0, no_struct: false, placeholders: Vec::new(), nl: false, item_from: None, in_fin: false, pending_items: Vec::new(), qualified: Vec::new() }
+    }
+
+    /// A path, recording its qualifier when it may name a submodule.
+    fn path(&mut self, qual: Vec<String>, name: String, span: Span) -> Path {
+        if qual.len() >= 2 && !self.qualified.contains(&qual) {
+            self.qualified.push(qual.clone());
+        }
+        Path { qual, name, span }
     }
 
     fn id(&mut self) -> NodeId {
@@ -180,6 +197,31 @@ impl<'a> Parser<'a> {
     /// Does a newline end the current statement before the next token?
     fn stmt_break(&self) -> bool {
         self.nl && self.nl_before()
+    }
+
+    /// Does the next token begin the next top-level item? Outside a block a
+    /// newline does not end an expression, so a `let` initializer or an
+    /// `invariant` would read a following `@tco fn` as a matrix product. An
+    /// `@` that starts a line at the item's own bracket depth, written
+    /// against an item attribute's name, begins an item instead.
+    fn attr_starts_item(&self) -> bool {
+        let Some(from) = self.item_from else { return false };
+        if !self.at(&Tok::At) || !self.nl_before() {
+            return false;
+        }
+        let adjacent = self.toks.get(self.pos + 1).is_some_and(|t| t.span.start == self.toks[self.pos].span.end);
+        // A function attribute, `@unlawful` before an impl, or `@total`,
+        // which the item parser refuses with its own message.
+        let item_attr = matches!(self.peek_at(1), Tok::Lower(w) if attr_named(w).is_some() || w == "unlawful" || w == "total");
+        if !adjacent || !item_attr {
+            return false;
+        }
+        let depth = self.toks[from..self.pos].iter().fold(0i32, |d, t| match t.tok {
+            Tok::LParen | Tok::LBracket | Tok::LBrace => d + 1,
+            Tok::RParen | Tok::RBracket | Tok::RBrace => d - 1,
+            _ => d,
+        });
+        depth == 0
     }
 
     /// Run `f` with newline sensitivity set to `on`.
@@ -507,7 +549,10 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         while !self.at(&Tok::Eof) {
             let before = self.diags.len();
-            match self.item() {
+            self.item_from = Some(self.pos);
+            let item = self.item();
+            self.item_from = None;
+            match item {
                 Ok(it) => {
                     items.push(it);
                     items.append(&mut self.pending_items);
@@ -677,7 +722,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 // `test laws State[Int] for run_state`: check an effect's
                 // laws against a handler function (v0.4 L1).
-                if self.at_word("laws") && matches!(self.peek_at(1), Tok::Upper(_)) {
+                if self.at_word("laws") && (matches!(self.peek_at(1), Tok::Upper(_)) || (matches!(self.peek_at(1), Tok::Lower(_)) && *self.peek_at(2) == Tok::ColonColon)) {
                     let bstart = self.bump().span.start;
                     let effect = self.upper_path("for the effect whose laws to check")?;
                     let args = if self.eat(&Tok::LBracket) { self.type_args("to close the effect's type arguments")? } else { Vec::new() };
@@ -689,7 +734,7 @@ impl<'a> Parser<'a> {
                         qual.push(hname);
                         hname = self.expect_lower("for the handler function")?.0;
                     }
-                    let handler = Path { qual, name: hname, span: Span::new(hstart, self.prev_end()) };
+                    let handler = self.path(qual, hname, Span::new(hstart, self.prev_end()));
                     // v0.4-rc4b: `without state` / `by obs` choose what
                     // besides each side's result is compared.
                     let observe = if self.at_word("without") && self.peek_word_at(1, "state") {
@@ -705,7 +750,7 @@ impl<'a> Parser<'a> {
                             oqual.push(oname);
                             oname = self.expect_lower("for the observation function")?.0;
                         }
-                        LawObserve::By(Path { qual: oqual, name: oname, span: Span::new(ostart, self.prev_end()) })
+                        LawObserve::By(self.path(oqual, oname, Span::new(ostart, self.prev_end())))
                     } else {
                         LawObserve::State
                     };
@@ -778,7 +823,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Zero or more `@fbip`, `@fbip(n)`, `@tco`, `@kernel`.
+    /// Zero or more `@fbip`, `@fbip(n)`, `@tco`, `@kernel`, `@exact`.
     fn attrs(&mut self) -> PResult<Vec<Attr>> {
         let mut out: Vec<Attr> = Vec::new();
         while self.at(&Tok::At) {
@@ -796,9 +841,6 @@ impl<'a> Parser<'a> {
                     let span = Span::new(start, nspan.end);
                     return self.error(span, "Write `total fn` instead of `@total fn` (`pub total fn f(...)`; totality is a modifier, not an attribute).");
                 }
-                "tco" => AttrKind::Tco,
-                "kernel" => AttrKind::Kernel,
-                "exact" => AttrKind::Exact,
                 "fbip" => {
                     if self.eat(&Tok::LParen) {
                         let n = match self.peek().clone() {
@@ -817,9 +859,10 @@ impl<'a> Parser<'a> {
                         AttrKind::Fbip(None)
                     }
                 }
-                _ => {
-                    return self.error(nspan, format!("`@{}` is not an attribute Ker knows. The attributes are `@fbip`, `@fbip(n)`, `@tco`, `@kernel` and `@exact` (totality is `total fn`).", name));
-                }
+                _ => match attr_named(&name) {
+                    Some(kind) => kind,
+                    None => return self.error(nspan, format!("`@{}` is not an attribute Ker knows. The attributes are `@fbip`, `@fbip(n)`, `@tco`, `@kernel` and `@exact` (totality is `total fn`).", name)),
+                },
             };
             let span = Span::new(start, self.prev_end());
             if out.iter().any(|a| std::mem::discriminant(&a.kind) == std::mem::discriminant(&kind)) {
@@ -915,8 +958,8 @@ impl<'a> Parser<'a> {
                         }
                         _ => None,
                     };
-                    let vstart = self.span().start;
-                    self.eat(&Tok::Minus);
+                    let neg = self.eat(&Tok::Minus);
+                    let lstart = self.span().start;
                     match self.peek() {
                         Tok::Str(_) | Tok::Int(_) | Tok::BigInt(_) | Tok::Float(_) | Tok::Bool(_) | Tok::Lower(_) | Tok::Upper(_) => {
                             self.bump();
@@ -927,7 +970,8 @@ impl<'a> Parser<'a> {
                             return self.error(span, msg);
                         }
                     }
-                    let value = self.src[vstart..self.prev_end()].to_string();
+                    let lit = &self.src[lstart..self.prev_end()];
+                    let value = if neg { format!("-{}", lit) } else { lit.to_string() };
                     args.push(MetaArg { key, value, span: Span::new(astart, self.prev_end()) });
                     if !self.eat(&Tok::Comma) {
                         break;
@@ -987,6 +1031,7 @@ impl<'a> Parser<'a> {
                 }
                 let expr = self.expr()?;
                 let span = Span::new(start, expr.span.end);
+                self.eat(&Tok::Semi);
                 invariants.push(Invariant { is_spec, expr, span });
             } else {
                 break;
@@ -1059,9 +1104,11 @@ impl<'a> Parser<'a> {
     fn struct_decl(&mut self, vis: Visibility, opaque: bool) -> PResult<StructDecl> {
         let (name, name_span) = self.expect_upper("for the struct name")?;
         let params = self.type_params()?;
+        let body_start = self.span().start;
         let fields = self.field_defs("to start the struct's fields", true)?;
+        let body_span = Span::new(body_start, self.prev_end());
         let (derives, invariants) = self.derives_and_invariants()?;
-        Ok(StructDecl { vis, opaque, name, name_span, params, fields, derives, invariants })
+        Ok(StructDecl { vis, opaque, name, name_span, params, fields, body_span, derives, invariants })
     }
 
     /// An effect operation or trait method signature. `start` is where its
@@ -1091,10 +1138,6 @@ impl<'a> Parser<'a> {
         }
         self.expect(&Tok::Arrow, "before the result type")?;
         let ret = self.ty()?;
-        if let (Some(m), true) = (modifier, ret.is_never_name()) {
-            let span = ret.span();
-            return self.error(span, format!("An operation returning `Never` already aborts (it unwinds to its handler and never resumes); drop `{}`.", m.as_str()));
-        }
         let row = if self.eat(&Tok::Bang) { Some(self.row()?) } else { None };
         Ok(OpSig { name, params, ret, row, span: Span::new(start, self.prev_end()), modifier, attrs, is_total, default_body: None, defaults })
     }
@@ -1277,7 +1320,7 @@ impl<'a> Parser<'a> {
                         self.bump();
                         qual.push(s);
                     } else {
-                        return Ok(Path { qual, name: s, span: Span::new(start, self.prev_end()) });
+                        return Ok(self.path(qual, s, Span::new(start, self.prev_end())));
                     }
                 }
                 other => {
@@ -1512,6 +1555,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&Tok::RParen, "to close the parameters")?;
+        let params_end = self.prev_end();
         let mut ret = None;
         let mut row = None;
         let mut alias = None;
@@ -1552,6 +1596,7 @@ impl<'a> Parser<'a> {
             name,
             name_span,
             params,
+            params_end,
             ret,
             row,
             bounds: Vec::new(),
@@ -1577,6 +1622,7 @@ impl<'a> Parser<'a> {
                 return Err(());
             }
         };
+        let params_end = self.prev_end();
         let flags: Vec<(bool, Span, String)> = params.iter().map(|p| (p.default.is_some(), p.span, p.name.clone())).collect();
         self.check_default_order(&flags);
         let mut ret = None;
@@ -1631,7 +1677,7 @@ impl<'a> Parser<'a> {
             self.block()?
         };
         let id = self.id();
-        Ok(FnDecl { vis, attrs, is_total, total_kw, expr_body, id, name, name_span, params, ret, row, bounds, contracts, body, span: Span::new(start, self.prev_end()), ext: None })
+        Ok(FnDecl { vis, attrs, is_total, total_kw, expr_body, id, name, name_span, params, params_end, ret, row, bounds, contracts, body, span: Span::new(start, self.prev_end()), ext: None })
     }
 
     // -----------------------------------------------------------------------
@@ -1643,7 +1689,7 @@ impl<'a> Parser<'a> {
         let start = self.span().start;
         let t = self.ty_atom()?;
         if self.eat(&Tok::Arrow) {
-            let ret = self.ty_no_arrow_row()?;
+            let ret = self.nested(|p| p.ty_no_arrow_row())?;
             return Ok(TypeExpr::Fn { params: vec![t], ret: Box::new(ret), row: None, span: Span::new(start, self.prev_end()), is_total: false });
         }
         Ok(t)
@@ -1709,7 +1755,7 @@ impl<'a> Parser<'a> {
                 // Before an arrow these were parameters, so (T,) -> U
                 // stays unary. A singleton tuple parameter is ((T,)) -> U.
                 if items.len() == 1 && !trailing {
-                    Ok(items.pop().unwrap())
+                    Ok(items.pop().unwrap().with_span(Span::new(start, self.prev_end())))
                 } else {
                     Ok(TypeExpr::Tuple(items, Span::new(start, self.prev_end())))
                 }
@@ -1798,11 +1844,11 @@ impl<'a> Parser<'a> {
     fn row(&mut self) -> PResult<RowExpr> {
         let start = self.span().start;
         match self.peek().clone() {
-            Tok::Lower(s) => {
+            Tok::Lower(s) if self.peek_at(1) != &Tok::ColonColon => {
                 self.bump();
                 Ok(RowExpr { labels: Vec::new(), rest: Some(s), span: Span::new(start, self.prev_end()) })
             }
-            Tok::Upper(_) => {
+            Tok::Upper(_) | Tok::Lower(_) => {
                 let label = self.row_label()?;
                 Ok(RowExpr { labels: vec![label], rest: None, span: Span::new(start, self.prev_end()) })
             }
@@ -1921,7 +1967,7 @@ impl<'a> Parser<'a> {
                     return self.error(span, "Attributes like `@fbip` go on functions (`@fbip fn f(...)`).");
                 }
                 self.bump();
-                let f = self.fn_decl(Visibility::Private, attrs, is_total, sstart)?;
+                let f = self.nested(|p| p.fn_decl(Visibility::Private, attrs, is_total, sstart))?;
                 stmts.push(Stmt::Fn(Box::new(f)));
                 self.eat(&Tok::Semi);
                 continue;
@@ -1930,7 +1976,7 @@ impl<'a> Parser<'a> {
             if local_total || (self.at_kw(Kw::Fn) && matches!(self.peek_at(1), Tok::Lower(_))) {
                 let is_total = self.eat_total_fn();
                 self.bump();
-                let f = self.fn_decl(Visibility::Private, Vec::new(), is_total, sstart)?;
+                let f = self.nested(|p| p.fn_decl(Visibility::Private, Vec::new(), is_total, sstart))?;
                 stmts.push(Stmt::Fn(Box::new(f)));
                 self.eat(&Tok::Semi);
                 continue;
@@ -2042,6 +2088,9 @@ impl<'a> Parser<'a> {
             // continuation operator (`|>`, `and`, `or`, `++`) starts a new
             // statement (so a leading `-` is a negation, not a subtraction).
             if self.stmt_break() && !matches!(self.peek(), Tok::PipeGt | Tok::Kw(Kw::And | Kw::Or) | Tok::PlusPlus) {
+                break;
+            }
+            if self.attr_starts_item() {
                 break;
             }
             if self.at(&Tok::LArrow) && matches!(self.peek_at(1), Tok::Int(_) | Tok::BigInt(_) | Tok::Float(_)) {
@@ -2262,11 +2311,11 @@ impl<'a> Parser<'a> {
         let (expr_span, spec) = match crate::fmt_spec::split_interp_format_spec(self.src, span) {
             Some((es, ss)) => {
                 let spec_str = &self.src[ss.start..ss.end];
-                if !crate::fmt_spec::is_valid_format_spec(spec_str) {
+                if let Err(reason) = crate::fmt_spec::parse_format_spec(spec_str) {
                     return self.error_code(
                         "E_FORMAT_SPEC",
                         ss,
-                        format!("`{}` is not a valid format specifier (examples: `.4f`, `04d`, `>10`, `.2e`, `.1%`, `,`).", spec_str),
+                        format!("`{spec_str}` is not a valid format specifier: {reason} (examples: `.4f`, `04d`, `>10`, `.2e`, `.1%`, `,`)."),
                     );
                 }
                 (es, Some(spec_str.to_string()))
@@ -2286,7 +2335,7 @@ impl<'a> Parser<'a> {
             return self.error(c.span, "Comments are not allowed inside a string interpolation `{...}`.");
         }
         self.check_depth(1)?;
-        let (result, diags, placeholders) = {
+        let (result, diags, placeholders, qualified) = {
             let mut sub = Parser::new(&lexed.tokens, self.source, Vec::new(), &mut *self.next_id, self.src);
             sub.depth = self.depth + 1;
             let r = sub.expr();
@@ -2299,10 +2348,15 @@ impl<'a> Parser<'a> {
                 }
                 Err(()) => Err(()),
             };
-            (r, std::mem::take(&mut sub.diags), std::mem::take(&mut sub.placeholders))
+            (r, std::mem::take(&mut sub.diags), std::mem::take(&mut sub.placeholders), std::mem::take(&mut sub.qualified))
         };
         self.diags.extend(diags);
         self.placeholders.extend(placeholders);
+        for q in qualified {
+            if !self.qualified.contains(&q) {
+                self.qualified.push(q);
+            }
+        }
         let expr = result?;
         if spec.is_none()
             && matches!(
@@ -2603,7 +2657,7 @@ impl<'a> Parser<'a> {
                         qual.push(name);
                         continue;
                     }
-                    let path = Path { qual, name, span: Span::new(start, self.prev_end()) };
+                    let path = self.path(qual, name, Span::new(start, self.prev_end()));
                     if is_upper && self.at(&Tok::LBrace) && !self.stmt_break() {
                         if !self.no_struct {
                             return self.struct_lit(path, start);
@@ -2765,7 +2819,7 @@ impl<'a> Parser<'a> {
                 }
                 Tok::Lower(s) => {
                     self.bump();
-                    return Ok(Path { qual, name: s, span: Span::new(start, self.prev_end()) });
+                    return Ok(self.path(qual, s, Span::new(start, self.prev_end())));
                 }
                 other => {
                     let span = self.span();
@@ -2848,7 +2902,10 @@ impl<'a> Parser<'a> {
     fn pat_inner(&mut self) -> PResult<Pat> {
         let start = self.span().start;
         let mut pat = self.pat_atom()?;
+        let mut chain = 0;
         while self.at_kw(Kw::As) {
+            chain += 1;
+            self.check_depth(chain)?;
             self.bump();
             let (name, nspan) = self.expect_lower("for the name after `as` (as in `Cons(x, rest) as whole`)")?;
             let id = self.id();
@@ -2861,7 +2918,7 @@ impl<'a> Parser<'a> {
         let start = self.span().start;
         let tok = self.peek().clone();
         let kind = match tok {
-            Tok::Lower(s) => {
+            Tok::Lower(s) if self.peek_at(1) != &Tok::ColonColon => {
                 let name_span = self.bump().span;
                 if s == "_" {
                     PatKind::Wild
@@ -2949,7 +3006,7 @@ impl<'a> Parser<'a> {
                 self.expect(&Tok::RBrace, "to close the record pattern")?;
                 PatKind::Record(fields, rest)
             }
-            Tok::Upper(_) => {
+            Tok::Upper(_) | Tok::Lower(_) => {
                 let path = self.upper_path("for a constructor")?;
                 if self.eat(&Tok::LBrace) {
                     // `Config { host, port: p, .. }`: a named-field pattern.
@@ -2983,6 +3040,17 @@ impl<'a> Parser<'a> {
 /// An integer literal that does not fit in `Int`.
 pub fn big_int_message(digits: &str) -> String {
     format!("The number `{}` does not fit in a 64-bit integer (Int ranges from -9223372036854775808 to 9223372036854775807).", digits)
+}
+
+/// The function attribute a bare `@name` writes, if any.
+fn attr_named(name: &str) -> Option<AttrKind> {
+    match name {
+        "tco" => Some(AttrKind::Tco),
+        "kernel" => Some(AttrKind::Kernel),
+        "exact" => Some(AttrKind::Exact),
+        "fbip" => Some(AttrKind::Fbip(None)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

@@ -189,6 +189,22 @@ fn user_eq_impls_decide_state_equality() {
     let r = test_file(&t, "eqbad.ker", &format!("{STATE_EFFECT}impl Eq[Versioned] {{\n  fn eq(x: Versioned, y: Versioned) -> Bool = true\n}}\n{VSTATE}{SLOPPY}test laws State for vstate\ntest laws State for sloppy\n"));
     passes(&r, "law State::put_put for vstate");
     fails(&r, "law State::put_put for sloppy");
+    // The state's own `Eq` applies at the type the run gives it: in a
+    // handler generic over its state with no `Eq` bound, and in what a
+    // closure in the state captured. Nothing else in the program changes
+    // that (the unused function compares an array of them).
+    let generic = "fn run_with(init: t, update: (t, Int) -> t ! {}, body: () -> a ! {State | e}) -> a ! e {\n  handle body() state s = init {\n    get() => resume(0),\n    put(x) => {\n      s = update(s, x)\n      resume(())\n    },\n  }\n}\nfn vstate(body: () -> a ! {State | e}) -> a ! e = run_with(Versioned { v: 0, ver: 0 }, fn(s, x) { Versioned { v: x, ver: s.ver + 1 } }, body)\n";
+    let held = "fn hold(s: Versioned) -> () -> Versioned { fn() { s } }\nfn vstate(body: () -> a ! {State | e}) -> a ! e {\n  handle body() state s = hold(Versioned { v: 0, ver: 0 }) {\n    get() => resume(s().v),\n    put(x) => {\n      s = hold(Versioned { v: x, ver: s().ver + 1 })\n      resume(())\n    },\n  }\n}\n";
+    let eq = "impl Eq[Versioned] {\n  fn eq(x: Versioned, y: Versioned) -> Bool = x.v == y.v\n}\n";
+    let unused = "fn unused(xs: Array[Versioned]) -> Bool { xs == xs }\n";
+    for (name, handler) in [("generic", generic), ("held", held)] {
+        for extra in ["", unused] {
+            let r = test_file(&t, &format!("{name}.ker"), &format!("{STATE_EFFECT}{eq}{handler}{extra}test laws State for vstate\n"));
+            passes(&r, "law State::put_put for vstate");
+            let r = test_file(&t, &format!("{name}_raw.ker"), &format!("{STATE_EFFECT}{handler}{extra}test laws State for vstate\n"));
+            fails(&r, "law State::put_put for vstate");
+        }
+    }
 }
 
 #[test]
@@ -331,7 +347,7 @@ fn cross_module_law_bodies_qualify_type_annotations() {
     );
     let r = test_file(&t, "main.ker", "use aa\nstruct Box { w: String }\nstruct Token { s: String }\nimpl aa::Rule[Int] { fn pick(x: Int) -> Int = x }\n");
     assert_eq!(r.code, 0, "{}", r.all());
-    passes(&r, "law Rule[Int]::annot");
+    passes(&r, "law aa::Rule[Int]::annot");
 }
 
 #[test]
@@ -920,6 +936,18 @@ fn fences_inside_list_items_run_and_comments_hide_them() {
     let p = t.file("comment.md", &cases[20].0);
     let r = ker(&t, &["doc", "--test", p.to_str().unwrap()]);
     assert_eq!(r.code, 0, "{}", r.all());
+}
+
+/// A failing property in a doctest prints its counterexample but no
+/// `ker test` replay command: the example lives in a page, not in a file
+/// `ker test` could run.
+#[test]
+fn a_doctest_property_prints_no_ker_test_replay() {
+    let t = Temp::new("doc-replay");
+    let p = t.file("page.md", "# T\n\n```ker\ntest \"named\" (count: Int) { count < 0 }\n```\n");
+    let r = ker(&t, &["doc", "--test", p.to_str().unwrap()]);
+    assert_eq!(r.code, 1, "{}", r.all());
+    assert!(r.all().contains("counterexample:") && !r.all().contains("replay:"), "{}", r.all());
 }
 
 // ---------------------------------------------------------------------------

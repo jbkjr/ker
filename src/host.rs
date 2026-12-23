@@ -119,11 +119,6 @@ impl HostIoError {
     /// `PathEscape`.
     pub fn from_os_fs(e: &crate::os_fs::OsFsError, path: &str) -> HostIoError {
         use crate::os_fs::OsFsErrorKind as K;
-        // A directory a `ker.caps` scope denied (`fs::open_read_dir` on the
-        // denial marker): `PermissionDenied`, as in the native runtime.
-        if let Some(denied) = caps_denied(path) {
-            return denied;
-        }
         let kind = match e.kind {
             K::InvalidPath if path.starts_with('/') || path.split('/').any(|c| c == "..") => IoKind::PathEscape,
             K::SymlinkEscape | K::MountCrossing => IoKind::PathEscape,
@@ -169,10 +164,6 @@ impl DirTable {
     }
 
     pub fn open_read_dir(&mut self, path: &str) -> Result<u64, HostIoError> {
-        if let Some(mut denied) = caps_denied(path) {
-            denied.message = format!("cannot open directory: {}", denied.message);
-            return Err(denied);
-        }
         let d = crate::os_fs::ReadDir::open(std::path::Path::new(path)).map_err(|e| Self::open_err(&e, path))?;
         let id = self.next;
         self.next += 1;
@@ -181,10 +172,6 @@ impl DirTable {
     }
 
     pub fn open_write_dir(&mut self, path: &str) -> Result<u64, HostIoError> {
-        if let Some(mut denied) = caps_denied(path) {
-            denied.message = format!("cannot open directory: {}", denied.message);
-            return Err(denied);
-        }
         let d = crate::os_fs::WriteDir::open(std::path::Path::new(path)).map_err(|e| Self::open_err(&e, path))?;
         let id = self.next;
         self.next += 1;
@@ -227,71 +214,61 @@ impl DirTable {
 // `ker.caps` directory scopes at run time (A4/F-B3)
 //
 // In package mode, [`crate::pkg::scope::instrument`] puts a *probe* in front
-// of every file-system operation a dependency's code performs: a host
-// `ReadFS.read_file` of `CAPS_PROBE_MAGIC pkg \1 mode \1 dirs \1 path` (dirs
-// separated by `\2`) on an effect nothing handles. The host answers with the
-// path to use: the original one when it lies under a granted directory, or
-// a denial marker (`CAPS_DENIED_PREFIX message`) that every host file
-// operation (here and in the native runtime) refuses with
-// `PermissionDenied`. The same check runs in `runtime/runtime_v2.c`.
+// of every file-system operation a dependency's code performs: the operation
+// `CapsScope.scope_probe(spec, path)` of a host effect no program can name or
+// handle, where `spec` is `pkg \1 mode \1 dirs` (dirs separated by `\2`).
+// The host answers ([`HostEnv::check_path_scope`]) with the path to use: the
+// resolved one when it lies under a granted directory, or a denial marker
+// (`CAPS_DENIED_PREFIX message`). The evaluator refuses an
+// operation on a marker with `PermissionDenied` before it calls any
+// `HostEnv`, so hosts never see one; the native runtime refuses it in
+// `runtime/runtime_v2.c`, where the same check runs.
 
-/// Prefix of a scope probe's argument.
-pub const CAPS_PROBE_MAGIC: &str = "\u{1}kercaps\u{1}";
 /// Prefix of the path a denied probe answers with (a NUL, so it can never
 /// name a real file).
 pub const CAPS_DENIED_PREFIX: &str = "\u{0}ker.caps: ";
 
-/// Whether `host` matches a `net_hosts` pattern (`*.suffix` matches any
-/// proper subdomain; anything else must be equal, ignoring ASCII case).
+/// Whether `host` matches a `net_hosts` pattern (IP-aware: `[::1]` equals
+/// `::1`, and `*.suffix` matches only DNS subdomains, never IP literals).
 pub fn net_host_matches(pattern: &str, host: &str) -> bool {
-    let (pattern, host) = (pattern.to_ascii_lowercase(), host.to_ascii_lowercase());
-    match pattern.strip_prefix("*.") {
-        Some(suffix) => host.len() > suffix.len() + 1 && host.ends_with(&format!(".{}", suffix)),
-        None => host == pattern,
-    }
+    crate::pkg::caps::host_matches(pattern, host)
 }
 
-/// Answer a scope probe: `Some(path to use)` when `arg` is one, `None` for
-/// an ordinary path. An allowed path is answered with its fully resolved
+/// Answer a scope probe for `spec` (`pkg \1 mode \1 dirs`, dirs separated
+/// by `\2`) and `path`. An allowed path is answered with its fully resolved
 /// form (every symlink followed, [`caps_resolve`]), so the operation that
 /// follows opens exactly the file the check approved, never a dangling
 /// symlink's target outside the scope (audit N2). A denial is also reported
 /// on standard error.
-pub fn caps_probe(arg: &str) -> Option<String> {
-    let rest = arg.strip_prefix(CAPS_PROBE_MAGIC)?;
-    let mut parts = rest.splitn(4, '\u{1}');
-    let (pkg, mode, dirs, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+pub fn caps_probe_spec(spec: &str, path: &str) -> String {
+    let mut parts = spec.splitn(3, '\u{1}');
+    let (pkg, mode, dirs) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let dirs: Vec<&str> = dirs.split('\u{2}').filter(|d| !d.is_empty()).collect();
     // v1.2: a call chain probes once per restricted package; a path an
     // earlier package already refused stays refused, with its message.
     if path.starts_with(CAPS_DENIED_PREFIX) {
-        return Some(path.to_string());
+        return path.to_string();
     }
     if mode == "connect to" || mode == "listen on" {
         // v0.6 `net_hosts`: the "dirs" are host patterns (`api.example.com`,
         // `*.cdn.example.com`, `127.0.0.1`); deny by default.
         if !path.is_empty() && !path.contains(['\0', '\u{1}', '\u{2}']) && dirs.iter().any(|p| net_host_matches(p, path)) {
-            return Some(path.to_string());
+            return path.to_string();
         }
         let shown = if dirs.is_empty() { "no host".to_string() } else { format!("only {}", dirs.iter().map(|d| format!("`{}`", d)).collect::<Vec<_>>().join(", ")) };
         let msg = format!("dependency `{}` may {} {} (not `{}`)", pkg, mode, shown, path.replace('\0', "\\0"));
         eprintln!("ker.caps: denied: {}", msg);
-        return Some(format!("{}{}", CAPS_DENIED_PREFIX, msg));
+        return format!("{}{}", CAPS_DENIED_PREFIX, msg);
     }
     if let Some(resolved) = caps_allowed_target(&dirs, path) {
         if let Some(s) = resolved.to_str() {
-            return Some(s.to_string());
+            return s.to_string();
         }
     }
     let shown = if dirs.is_empty() { "no directory".to_string() } else { format!("only under {}", dirs.iter().map(|d| format!("`{}`", d)).collect::<Vec<_>>().join(", ")) };
     let msg = format!("dependency `{}` may {} {} (not `{}`)", pkg, mode, shown, path.replace('\0', "\\0"));
     eprintln!("ker.caps: denied: {}", msg);
-    Some(format!("{}{}", CAPS_DENIED_PREFIX, msg))
-}
-
-/// The error a host file operation on a denial marker returns.
-pub fn caps_denied(path: &str) -> Option<HostIoError> {
-    path.strip_prefix(CAPS_DENIED_PREFIX).map(|m| HostIoError { kind: IoKind::PermissionDenied, message: format!("ker.caps: {}", m) })
+    format!("{}{}", CAPS_DENIED_PREFIX, msg)
 }
 
 /// Whether `path` (relative to the working directory) resolves to one of
@@ -454,8 +431,9 @@ pub trait HostEnv: Send {
         Err(HostIoError { kind: IoKind::PermissionDenied, message: format!("E_NET_UNAVAILABLE: this host provides no network (`{}`)", op) })
     }
     /// v0.6 `std::process` `Process.spawn`: `req` holds the validated spec
-    /// (`program`, `args`, `env`, `clear_env`, `cwd`, `stdin`) and
-    /// `timeout_ms`; the reply is `{status, stdout, stderr}`, or an error
+    /// (`program`, `args`, `env`, `clear_env`, `cwd`, `stdin`),
+    /// `timeout_ms` and, for a restricted package, `inherit` (see
+    /// [`run_process`]); the reply is `{status, stdout, stderr}`, or an error
     /// whose message starts with its `E_PROCESS_*` code. A host without
     /// process support refuses.
     fn process(&mut self, req: &crate::json::Json) -> Result<crate::json::Json, HostIoError> {
@@ -471,12 +449,17 @@ pub trait HostEnv: Send {
     /// v1.2 `Env.env_var`: `Ok(None)` for an unset variable, `Ok(Some(v))`
     /// for a set one (possibly empty), `E_ENV_NAME` (`InvalidInput`) for an
     /// empty name or one with `=` or NUL, `E_ENV_NOT_UTF8` (`InvalidInput`,
-    /// never `None`) for a value that is not UTF-8, and `E_ENV_DENIED`
-    /// (`PermissionDenied`) for a name a `ker.caps` scope check replaced by
-    /// its denial marker. A hermetic host has no variables.
+    /// never `None`) for a value that is not UTF-8. A hermetic host has no
+    /// variables.
     fn env_var(&mut self, name: &str) -> Result<Option<String>, HostIoError> {
         env_precheck(name)?;
         Ok(None)
+    }
+    /// `ker.caps` path/host scope probe (`CapsScope.scope_probe` /
+    /// `CapsScope.scope_path`): returns the resolved path (or allowed host),
+    /// or a denial marker. Pure policy, never recorded or replayed.
+    fn check_path_scope(&mut self, spec: &str, path: &str) -> String {
+        caps_probe_spec(spec, path)
     }
     /// v1.2 `ker.caps` `env_vars` check a restricted dependency's
     /// `env_var(name)` runs first (see [`crate::pkg::scope`]): the name to
@@ -493,12 +476,6 @@ pub trait HostEnv: Send {
     fn check_dial_scope(&mut self, spec: &str, host: &str) -> String {
         caps_scope_dial(spec, host).0
     }
-    /// v1.2: a restricted dependency is about to spawn a process; its child
-    /// inherits only the environment variables every package on the call
-    /// chain may read (see [`caps_scope_spawn`]). Never recorded.
-    fn check_spawn_scope(&mut self, spec: &str) {
-        let _ = spec;
-    }
     /// Non-recoverable host failure (e.g. strict L5 replay divergence) that
     /// must abort evaluation immediately rather than letting the program keep
     /// running on placeholder values.
@@ -510,13 +487,9 @@ pub trait HostEnv: Send {
 // ---------------------------------------------------------------------------
 // v1.2 `Env`, `ker.caps` scope checks and `net_dial`
 
-/// The checks every `env_var` lookup makes before reading anything: a
-/// `ker.caps` denial marker is `E_ENV_DENIED` (whether or not the variable
-/// exists), and an empty name or one with `=` or NUL is `E_ENV_NAME`.
+/// The check every `env_var` lookup makes before reading anything: an
+/// empty name or one with `=` or NUL is `E_ENV_NAME`.
 pub fn env_precheck(name: &str) -> Result<(), HostIoError> {
-    if let Some(m) = name.strip_prefix(CAPS_DENIED_PREFIX) {
-        return Err(HostIoError { kind: IoKind::PermissionDenied, message: m.to_string() });
-    }
     if name.is_empty() || name.contains(['=', '\0']) {
         return Err(HostIoError { kind: IoKind::InvalidInput, message: "E_ENV_NAME: an environment variable name must be non-empty and contain no `=` or NUL".into() });
     }
@@ -551,35 +524,18 @@ pub fn caps_scope_chain(spec: &str) -> Vec<(&str, Vec<&str>)> {
         .collect()
 }
 
-/// v1.2 Wave 6A (DB-1): the dynamic `ker.caps` scope `cur` (the restricted
-/// packages whose code is active on the stack, `\u{1}`-separated, in the
-/// order they joined) with the packages of `spec` (same encoding) added.
-/// The native runtime's `kt_caps_dyn_enter` computes the same string.
-pub fn caps_dyn_union(cur: &str, spec: &str) -> String {
-    let mut out = cur.to_string();
-    for p in spec.split('\u{1}').filter(|p| !p.is_empty()) {
-        if !out.split('\u{1}').any(|q| q == p) {
-            if !out.is_empty() {
-                out.push('\u{1}');
-            }
-            out.push_str(p);
-        }
-    }
-    out
-}
-
 /// The grant entry (`pkg \1 items`) of `pkg` in a scope table (entries
 /// separated by `\3`, as a chain spec), if it restricts `pkg`.
 pub fn caps_table_entry<'a>(table: &'a str, pkg: &str) -> Option<&'a str> {
     table.split('\u{3}').find(|e| e.split_once('\u{1}').map_or(*e, |(p, _)| p) == pkg && !e.is_empty())
 }
 
-/// The chain-spec entries (`\3pkg\1items` each) of the dynamic scope `cur`
-/// that `table` restricts, appended to an instrumented site's static spec
+/// The chain-spec entries (`\3pkg\1items` each) of the `active` packages that
+/// `table` restricts, appended to an instrumented site's static spec
 /// (`scope_env`, `scope_dial`, `scope_spawn`).
-pub fn caps_dyn_view(cur: &str, table: &str) -> String {
+pub fn caps_scope_view(active: &[&str], table: &str) -> String {
     let mut out = String::new();
-    for p in cur.split('\u{1}').filter(|p| !p.is_empty()) {
+    for p in active {
         if let Some(e) = caps_table_entry(table, p) {
             out.push('\u{3}');
             out.push_str(e);
@@ -637,12 +593,15 @@ pub fn caps_scope_dial(spec: &str, host: &str) -> (String, Option<DialTicket>) {
 }
 
 /// The environment variables a restricted dependency's child process
-/// inherits: those every package on the chain may read (none when one of
-/// them has no `Env` grant).
-pub fn caps_scope_spawn(spec: &str) -> Vec<String> {
+/// inherits, sorted: those every package on the chain may read (none when
+/// one of them has no `Env` grant). `None` when no package on the chain is
+/// restricted.
+pub fn caps_scope_spawn(spec: &str) -> Option<Vec<String>> {
     let chain = caps_scope_chain(spec);
-    let Some(((_, first), rest)) = chain.split_first() else { return Vec::new() };
-    first.iter().filter(|n| rest.iter().all(|(_, ns)| ns.contains(n))).map(|s| s.to_string()).collect()
+    let ((_, first), rest) = chain.split_first()?;
+    let mut names: Vec<String> = first.iter().filter(|n| rest.iter().all(|(_, ns)| ns.contains(n))).map(|s| s.to_string()).collect();
+    names.sort();
+    Some(names)
 }
 
 /// A `net_dial` host: an IP literal, or a DNS name to resolve once.
@@ -655,8 +614,9 @@ pub enum DialHost {
 /// Strict `net_dial` host validation (shared with `runtime/rt_net.c`): an
 /// IPv4 dotted quad, an IPv6 literal (bare or bracketed), or a lowercase
 /// LDH name (at most 253 bytes; labels of 1..63 `[a-z0-9-]` bytes that
-/// neither start nor end with `-`; a last label that is not all digits, so
-/// `0x7f.1` and `2130706433` are not names a resolver may read as numbers).
+/// neither start nor end with `-`; a last label that is neither all digits
+/// nor a `0x...` hex literal, so `0x7f.1`, `127.0x1` and `2130706433` are
+/// not names a resolver may read as numbers).
 pub fn dial_host(host: &str) -> Result<DialHost, HostIoError> {
     let invalid = || HostIoError { kind: IoKind::InvalidInput, message: format!("E_NET_INVALID: `{}` is not an IP literal or a lowercase DNS name", host.replace('\0', "\\0")) };
     if let Some(inner) = host.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
@@ -678,7 +638,7 @@ pub fn dial_host(host: &str) -> Result<DialHost, HostIoError> {
             return Err(invalid());
         }
     }
-    if labels.last().is_some_and(|l| l.bytes().all(|c| c.is_ascii_digit())) {
+    if labels.last().is_some_and(|l| crate::pkg::caps::is_numeric_host_label(l)) {
         return Err(invalid());
     }
     Ok(DialHost::Name(host.to_string()))
@@ -785,9 +745,6 @@ pub fn net_dial_addrs_with_resolver<F>(
 where
     F: FnMut(&str, u16) -> Result<Vec<std::net::SocketAddr>, HostIoError>,
 {
-    if let Some(m) = host.strip_prefix(CAPS_DENIED_PREFIX) {
-        return Err(HostIoError { kind: IoKind::PermissionDenied, message: format!("E_NET_DENIED: ker.caps: {}", m) });
-    }
     let port = u16::try_from(port).ok().filter(|p| *p != 0).ok_or_else(|| HostIoError { kind: IoKind::InvalidInput, message: format!("E_NET_INVALID: port {} is out of range", port) })?;
     let kind = dial_host(host)?;
     let denied = |why: String| HostIoError { kind: IoKind::PermissionDenied, message: format!("E_NET_DENIED: {}", why) };
@@ -822,8 +779,7 @@ where
 }
 
 /// The approved socket addresses of a `net_dial` (the invariants shared
-/// with `runtime/rt_net.c`): a denial marker is refused; the host is
-/// validated ([`dial_host`]); the chain's `net_hosts` are checked before
+/// with `runtime/rt_net.c`): the host is validated ([`dial_host`]); the chain's `net_hosts` are checked before
 /// any DNS query; the name is resolved once; every resolved address is
 /// classified ([`ip_is_public`]) and, when `public_only`, a non-public one
 /// refuses the whole dial before any connection, while for a restricted
@@ -856,8 +812,7 @@ pub type TestResolverFn = Box<dyn FnMut(&str, u16) -> Result<Vec<std::net::Socke
 
 /// The real network behind `StdHost` (v0.6 `Net`): blocking TCP sockets
 /// by unguessable 63-bit random handle. Hosts are IP literals or `localhost`
-/// (no name resolution, like the native reactor); a `ker.caps` denial marker
-/// ([`CAPS_DENIED_PREFIX`]) is refused before any socket is made.
+/// (no name resolution, like the native reactor).
 #[derive(Default)]
 pub struct NetTable {
     listeners: BTreeMap<i64, std::net::TcpListener>,
@@ -866,14 +821,10 @@ pub struct NetTable {
     test_resolve_log: Option<Arc<Mutex<Vec<String>>>>,
 }
 
-/// The socket address of `host:port`: `E_NET_DENIED` for a host a
-/// `ker.caps` scope probe refused, `E_NET_INVALID` for one that is not an
+/// The socket address of `host:port`: `E_NET_INVALID` for a host that is not an
 /// IP literal (including bracketed IPv6 like `[::1]`) or `localhost` or a
 /// port out of range.
 pub fn net_addr(host: &str, port: i64) -> Result<std::net::SocketAddr, HostIoError> {
-    if let Some(m) = host.strip_prefix(CAPS_DENIED_PREFIX) {
-        return Err(HostIoError { kind: IoKind::PermissionDenied, message: format!("E_NET_DENIED: ker.caps: {}", m) });
-    }
     let port = u16::try_from(port).map_err(|_| HostIoError { kind: IoKind::InvalidInput, message: format!("E_NET_INVALID: port {} is out of range", port) })?;
     let invalid = || HostIoError { kind: IoKind::InvalidInput, message: format!("E_NET_INVALID: `{}` is not an IP literal or `localhost`", host) };
     let ip: std::net::IpAddr = if host.eq_ignore_ascii_case("localhost") {
@@ -1035,16 +986,41 @@ impl NetTable {
 
 /// Programs refused by `std::process` (and enforced at the host boundary as
 /// well so raw `Process.spawn` cannot bypass `std::process::validate`).
-const PROCESS_SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "cmd", "cmd.exe", "powershell", "pwsh", "env"];
+const PROCESS_SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "csh", "tcsh", "cmd", "powershell", "pwsh", "env"];
 
-/// Whether `program`'s basename (case-insensitive) names a shell.
+/// Whether `program`'s basename (case-insensitive, without `.exe`) names a
+/// shell.
 pub fn is_forbidden_shell(program: &str) -> bool {
     let base = program.rsplit(['/', '\\']).next().unwrap_or(program).to_ascii_lowercase();
-    PROCESS_SHELLS.contains(&base.as_str())
+    PROCESS_SHELLS.contains(&base.strip_suffix(".exe").unwrap_or(&base))
+}
+
+/// Starts `cmd`'s child in a process group of its own, so that
+/// [`kill_process_group`] also stops the grandchildren that may hold its
+/// pipes open.
+pub(crate) fn own_process_group(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn setpgid(pid: i32, pgid: i32) -> i32;
+        }
+        // SAFETY: `setpgid` is async-signal-safe (POSIX.1-2008).
+        unsafe {
+            cmd.pre_exec(|| {
+                if setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
 }
 
 #[cfg(unix)]
-fn kill_process_group(pid: u32) {
+pub(crate) fn kill_process_group(pid: u32) {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
@@ -1061,14 +1037,11 @@ fn kill_process_group(pid: u32) {
 }
 
 /// Run a `std::process` spec on the real host (argv only: no shell).
+///
+/// A restricted dependency's request also lists `inherit` (v1.2): unless the
+/// spec clears the environment anyway, the child inherits only those
+/// variables (an empty list: none), then gets the spec's explicit `env`.
 pub fn run_process(req: &crate::json::Json) -> Result<crate::json::Json, HostIoError> {
-    run_process_scoped(req, None)
-}
-
-/// [`run_process`] for a restricted dependency (v1.2): unless the spec
-/// clears the environment anyway, the child inherits only the variables in
-/// `inherit` (`Some(&[])`: none), then gets the spec's explicit `env`.
-pub fn run_process_scoped(req: &crate::json::Json, inherit: Option<&[String]>) -> Result<crate::json::Json, HostIoError> {
     use crate::json::Json;
     use std::io::Write;
     use std::sync::mpsc;
@@ -1100,9 +1073,9 @@ pub fn run_process_scoped(req: &crate::json::Json, inherit: Option<&[String]>) -
     }
     if req.get("clear_env").and_then(Json::as_bool).unwrap_or(false) {
         cmd.env_clear();
-    } else if let Some(names) = inherit {
+    } else if let Some(names) = req.get("inherit").and_then(Json::as_array) {
         cmd.env_clear();
-        for n in names {
+        for n in names.iter().filter_map(Json::as_str) {
             if let Some(v) = std::env::var_os(n) {
                 cmd.env(n, v);
             }
@@ -1118,24 +1091,7 @@ pub fn run_process_scoped(req: &crate::json::Json, inherit: Option<&[String]>) -
     }
     cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        extern "C" {
-            fn setpgid(pid: i32, pgid: i32) -> i32;
-        }
-        // SAFETY: `setpgid` is async-signal-safe (POSIX.1-2008). Putting the
-        // child in its own process group guarantees that a timeout kills
-        // grandchildren holding stdout/stderr open too.
-        unsafe {
-            cmd.pre_exec(|| {
-                if setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
+    own_process_group(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| fail("E_PROCESS_SPAWN", format!("cannot start `{}`: {}", program, e)))?;
     let pid = child.id();
@@ -1298,8 +1254,6 @@ pub struct StdHost {
     args: Vec<String>,
     /// v1.2: the scope check guarding the next `net_dial`.
     dial_ticket: Option<DialTicket>,
-    /// v1.2: the variables the next `Process.spawn` may inherit.
-    spawn_inherit: Option<Vec<String>>,
 }
 
 impl StdHost {
@@ -1312,7 +1266,6 @@ impl StdHost {
             dirs: DirTable::default(),
             args: Vec::new(),
             dial_ticket: None,
-            spawn_inherit: None,
         }
     }
 
@@ -1396,19 +1349,10 @@ impl HostEnv for StdHost {
     }
 
     fn read_file(&mut self, path: &str) -> Result<String, HostIoError> {
-        if let Some(p) = caps_probe(path) {
-            return Ok(p);
-        }
-        if let Some(e) = caps_denied(path) {
-            return Err(e);
-        }
         std::fs::read_to_string(path).map_err(|e| HostIoError::from_io(&e, format!("cannot read: {}", e)))
     }
 
     fn write_file(&mut self, path: &str, content: &str) -> Result<(), HostIoError> {
-        if let Some(e) = caps_denied(path) {
-            return Err(e);
-        }
         std::fs::write(path, content).map_err(|e| HostIoError::from_io(&e, format!("cannot write: {}", e)))
     }
 
@@ -1469,8 +1413,7 @@ impl HostEnv for StdHost {
     }
 
     fn process(&mut self, req: &crate::json::Json) -> Result<crate::json::Json, HostIoError> {
-        let inherit = self.spawn_inherit.take();
-        run_process_scoped(req, inherit.as_deref())
+        run_process(req)
     }
 
     fn args(&mut self) -> Vec<String> {
@@ -1485,14 +1428,6 @@ impl HostEnv for StdHost {
         let (h, ticket) = caps_scope_dial(spec, host);
         self.dial_ticket = ticket;
         h
-    }
-
-    fn check_spawn_scope(&mut self, spec: &str) {
-        if caps_scope_chain(spec).is_empty() {
-            self.spawn_inherit = None;
-        } else {
-            self.spawn_inherit = Some(caps_scope_spawn(spec));
-        }
     }
 }
 
@@ -1528,6 +1463,10 @@ pub struct CaptureHost {
     /// v1.2 `Env`: the hermetic environment.
     pub env: BTreeMap<String, String>,
     dirs: Arc<Mutex<DirTable>>,
+    /// Whether `open_read_dir` / `open_write_dir` may touch real OS
+    /// directories. False by default so hermetic tests and doctests never
+    /// escape onto the host file system.
+    allow_real_dirs: bool,
 }
 
 impl CaptureHost {
@@ -1543,7 +1482,16 @@ impl CaptureHost {
             args: Vec::new(),
             env: BTreeMap::new(),
             dirs: Arc::new(Mutex::new(DirTable::default())),
+            allow_real_dirs: false,
         }
+    }
+
+    /// A `CaptureHost` that permits `open_read_dir` / `open_write_dir`
+    /// against real OS directories (for oracle tests of OS confinement).
+    pub fn with_real_dirs() -> CaptureHost {
+        let mut h = CaptureHost::new();
+        h.allow_real_dirs = true;
+        h
     }
 
     pub fn with_stdin(lines: &[&str]) -> CaptureHost {
@@ -1582,11 +1530,6 @@ impl HostEnv for CaptureHost {
     }
 
     fn read_file(&mut self, path: &str) -> Result<String, HostIoError> {
-        // Hermetic: a scope probe passes (there is no real file system to
-        // protect).
-        if let Some(rest) = path.strip_prefix(CAPS_PROBE_MAGIC) {
-            return Ok(rest.splitn(4, '\u{1}').nth(3).unwrap_or("").to_string());
-        }
         self.files.get(path).cloned().ok_or_else(|| HostIoError { kind: IoKind::NotFound, message: "no such file".into() })
     }
 
@@ -1595,11 +1538,28 @@ impl HostEnv for CaptureHost {
         Ok(())
     }
 
+    /// A hermetic run has only in-memory files, named as the program wrote
+    /// them: resolving a scope against the real file system would refuse or
+    /// rename them, and there is no real file to protect.
+    fn check_path_scope(&mut self, spec: &str, path: &str) -> String {
+        if self.allow_real_dirs {
+            caps_probe_spec(spec, path)
+        } else {
+            path.to_string()
+        }
+    }
+
     fn open_read_dir(&mut self, path: &str) -> Result<u64, HostIoError> {
+        if !self.allow_real_dirs {
+            return Err(HostIoError { kind: IoKind::PermissionDenied, message: "hermetic host cannot open OS directories".into() });
+        }
         self.dirs.lock().unwrap().open_read_dir(path)
     }
 
     fn open_write_dir(&mut self, path: &str) -> Result<u64, HostIoError> {
+        if !self.allow_real_dirs {
+            return Err(HostIoError { kind: IoKind::PermissionDenied, message: "hermetic host cannot open OS directories".into() });
+        }
         self.dirs.lock().unwrap().open_write_dir(path)
     }
 

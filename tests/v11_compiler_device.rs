@@ -81,6 +81,13 @@ fn accepts(src: &str) -> ker::driver::Checked {
     c
 }
 
+/// Test `name`'s device cache key, from what running it runs.
+fn test_device_key(c: &ker::driver::Checked, name: &str) -> (Vec<String>, bool) {
+    let p = ker::lower::lower_program(c).unwrap_or_else(|d| panic!("{d:?}"));
+    let t = p.tests.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("no test {name}"));
+    ker::device_checks::test_device_key(&p, &p.runs(&[t.func]), &c.device_pins)
+}
+
 fn sha(bytes: &[u8]) -> String {
     ker::sha256::sha256_hex(bytes)
 }
@@ -507,6 +514,64 @@ fn exact_functions_cannot_run_device_code() {
 }
 
 #[test]
+fn device_checks_cover_trait_defaults_local_fns_and_top_level_lets() {
+    // E_DEVICE_VALUE, E_DEVICE_DONATE_NOT_LAST_USE, and E_EXACT_DEVICE
+    // must be enforced in top-level lets, trait default methods, and local fns.
+    rejects(&gate("let donate_val = device::donate\n"), "E_DEVICE_VALUE");
+    let trait_src = gate(
+        "@kernel\ntotal fn step(w: Tensor[F32, Fin[2]]) -> Tensor[F32, Fin[2]] { w + w }\n\
+trait Sneak[a] {\n\
+  @exact\n\
+  fn run_dev(self: a) -> Tensor[F32, Fin[2]] ! {DeviceOpen, Throw[DeviceError]} {\n\
+    with gpu <- device::open(\"reference\")\n\
+    let k = device::compile(gpu, step)\n\
+    let x: Tensor[F32, Fin[2]] = tensor::ones()\n\
+    let w = device::to_device(gpu, x)\n\
+    let _z = k(device::donate(w))\n\
+    device::to_host(gpu, w)\n\
+  }\n\
+}\n\
+impl Sneak[Int] {}\n",
+    );
+    let c = ker::driver::check_str("trait_dev.ker", &trait_src);
+    let cs = codes(&c);
+    assert!(cs.contains(&"E_EXACT_DEVICE".to_string()), "expected E_EXACT_DEVICE:\n{}", c.render());
+    assert!(
+        cs.contains(&"E_DEVICE_DONATE_NOT_LAST_USE".to_string()),
+        "expected E_DEVICE_DONATE_NOT_LAST_USE:\n{}",
+        c.render()
+    );
+
+    rejects(
+        &gate(
+            "fn outer() -> String ! {DeviceOpen, Throw[DeviceError]} {\n\
+  @exact\n\
+  fn local_exact() -> String ! {DeviceOpen, Throw[DeviceError]} {\n\
+    with gpu <- device::open(\"reference\")\n\
+    device::info(gpu)\n\
+  }\n\
+  local_exact()\n\
+}\n",
+        ),
+        "E_EXACT_DEVICE",
+    );
+    rejects(
+        &gate(
+            "@kernel\ntotal fn step(w: Tensor[F32, Fin[2]]) -> Tensor[F32, Fin[2]] { w + w }\n\
+let bad_let = fn() {\n\
+  with gpu <- device::open(\"reference\")\n\
+  let k = device::compile(gpu, step)\n\
+  let x: Tensor[F32, Fin[2]] = tensor::ones()\n\
+  let w = device::to_device(gpu, x)\n\
+  let _z = k(device::donate(w))\n\
+  device::to_host(gpu, w)\n\
+}\n",
+        ),
+        "E_DEVICE_DONATE_NOT_LAST_USE",
+    );
+}
+
+#[test]
 fn device_names_are_literals() {
     rejects(&gate("fn dynamic(n: String) -> Int ! {DeviceOpen, Throw[DeviceError]} {\n  with gpu <- device::open(n)\n  0\n}\n"), "E_DEVICE_NAME_DYNAMIC");
 }
@@ -847,8 +912,11 @@ fn audit_reports_the_device_tcb_in_text_and_json() {
 fn test_keys_carry_the_accelerator_abi_and_live_devices_are_itests() {
     let t = Temp::new("keys");
     let open = |name: &str, dev: &str| format!("fn {name}() -> Int ! DeviceOpen {{\n  handle {{\n    with gpu <- device::open(\"{dev}\")\n    1\n  }} {{\n    throw(e) => 0,\n  }}\n}}\n\n");
+    // A device opened in a supertrait's method that a conditional impl's
+    // subtrait bound runs.
+    let sup = "struct W[a] { x: a }\ntrait Base[a] { fn value(x: a) -> Int ! DeviceOpen }\ntrait Sub[a]: Base[a] { fn ok(x: a) -> Bool }\nimpl Base[W[a]] { fn value(x) { on_metal() } }\nimpl Sub[W[a]] where Send[a] { fn ok(x) { true } }\nfn work(y: a) -> Int ! DeviceOpen where Sub[a] { value(y) }\ntest \"on metal through a supertrait\" {\n  let n = work(W { x: 1 })\n}\n\n";
     let src = format!(
-        "{}{}{}test \"on the oracle\" {{\n  let n = on_reference()\n}}\n\ntest \"on metal\" {{\n  let n = on_metal()\n}}\n\ntest \"on cpu\" {{\n  let n = on_cpu()\n}}\n\ntest \"plain\" {{\n  let n = 1\n}}\n",
+        "{}{}{}{sup}test \"on the oracle\" {{\n  let n = on_reference()\n}}\n\ntest \"on metal\" {{\n  let n = on_metal()\n}}\n\ntest \"on cpu\" {{\n  let n = on_cpu()\n}}\n\ntest \"plain\" {{\n  let n = 1\n}}\n",
         open("on_reference", "reference"),
         open("on_metal", "metal"),
         open("on_cpu", "cpu"),
@@ -859,13 +927,11 @@ fn test_keys_carry_the_accelerator_abi_and_live_devices_are_itests() {
     t.file("ker.caps", &format!("{metal}\n{cpu}"));
     let c = ker::driver::check_path(&file).unwrap();
     assert!(c.ok(), "{}", c.render());
-    let key = |name: &str| {
-        let d = c.resolved.defs.iter().find(|d| d.name == name).unwrap_or_else(|| panic!("no {name}"));
-        ker::device_checks::test_device_key(&c.resolved, d.id, &c.device_pins)
-    };
+    let key = |name: &str| test_device_key(&c, name);
     assert_eq!(key("on the oracle"), (vec!["accel_abi_version=1".to_string(), "device:reference:builtin".to_string()], false));
     let (k, live) = key("on metal");
     assert!(live, "a test on a live device is an itest");
+    assert!(key("on metal through a supertrait").1, "a device the test's supertrait dispatch opens is live");
     assert_eq!(k[0], "accel_abi_version=1");
     let (k, live) = key("on cpu");
     assert!(!live, "the PJRT CPU reference is deterministic");
@@ -886,10 +952,7 @@ fn pin_targets_match_the_manifest_and_caching_follows_deterministic_cpu() {
         t.file("ker.caps", &caps);
         ker::driver::check_path(&t.path("m.ker")).unwrap()
     };
-    let test_key = |c: &ker::driver::Checked| {
-        let d = c.resolved.defs.iter().find(|d| d.name == "t").unwrap();
-        ker::device_checks::test_device_key(&c.resolved, d.id, &c.device_pins)
-    };
+    let test_key = |c: &ker::driver::Checked| test_device_key(c, "t");
     // The Metal plugin pinned as the PJRT CPU reference is refused.
     let c = check(pin_device(&t.0, "cpu", METAL_MANIFEST, "pjrt:cpu_ref"));
     assert!(codes(&c).contains(&"E_DEVICE_TARGET_MISMATCH".to_string()), "{}", c.render());
@@ -1433,4 +1496,299 @@ fn int_and_bool_kernel_scalars_are_rank_zero_device_tensors() {
     // The exported module types the scalars as rank-0 `i64` / `i1`.
     let mlir = ok_out(&["build", "--emit-stablehlo", "intk.ker"], &t.0);
     assert!(mlir.contains("tensor<i64>") && mlir.contains("tensor<i1>"), "{mlir}");
+}
+
+#[test]
+fn a_device_closure_cannot_escape_through_rows_shared_with_outer_closures() {
+    const ROW: &str = "! {DeviceOpen, Throw[DeviceError]}";
+    // 1. Returned closure unified with an outer closure previously called inside the scope.
+    rejects(
+        &format!(
+            "fn main() -> Unit {ROW} {{\n  let g = fn() {{ \"a\" }}\n  let _esc = device::open(\"reference\", fn(gpu) {{\n    let _ = g()\n    if true {{ fn() {{ device::info(gpu) }} }} else {{ g }}\n  }})\n}}\n"
+        ),
+        "E_DEVICE_ESCAPE",
+    );
+    // 2. Stored into an outer `var` sharing the called closure's row variable.
+    rejects(
+        &format!(
+            "fn main() -> Unit {ROW} {{\n  let g = fn() {{ \"a\" }}\n  var saved = g\n  device::open(\"reference\", fn(gpu) {{\n    let _ = g()\n    saved = fn() {{ device::info(gpu) }}\n  }})\n}}\n"
+        ),
+        "E_DEVICE_ESCAPE",
+    );
+    // 3. Passed to an enclosing unannotated handler after calling `g()`.
+    rejects(
+        &format!(
+            "effect Stash[a] {{ stash(x: a) -> Unit }}\nfn main() -> Unit {ROW} {{\n  let g = fn() {{ \"a\" }}\n  handle {{\n    with gpu <- device::open(\"reference\")\n    let _ = g()\n    stash(if true {{ fn() {{ device::info(gpu) }} }} else {{ g }})\n  }} {{\n    stash(_) => resume(()),\n  }}\n}}\n"
+        ),
+        "E_DEVICE_ESCAPE",
+    );
+    // 4. Positive control: calling an outer closure inside `device::open` and again
+    // outside it (without unifying it with any device closure) is valid.
+    accepts(&format!(
+        "fn main() -> Unit {ROW} {{\n  let g = fn() {{ \"a\" }}\n  let _ = device::open(\"reference\", fn(gpu) {{\n    let _ = g()\n    device::info(gpu)\n  }})\n  let _ = g()\n}}\n"
+    ));
+}
+
+#[test]
+fn a_device_session_escapes_through_the_types_of_what_leaves() {
+    const ROW: &str = "! {DeviceOpen, Throw[DeviceError]}";
+    // A closure that uses the session performs its label, so its type
+    // mentions the session.
+    rejects(
+        &format!("fn main() -> Unit {ROW} {{\n  let _f = device::open(\"reference\", fn(gpu) {{ fn() {{ device::info(gpu) }} }})\n}}\n"),
+        "E_DEVICE_ESCAPE",
+    );
+    rejects(
+        &format!(
+            "fn main() -> Unit {ROW} {{\n  let host: Tensor[Float, Fin[2]] = tensor::zeros()\n  let _f = device::open(\"reference\", fn(gpu) {{\n    let dt = device::to_device(gpu, host)\n    fn() {{ device::to_host(gpu, dt) }}\n  }})\n}}\n"
+        ),
+        "E_DEVICE_ESCAPE",
+    );
+    // One that only holds the session can't use it once the scope ends.
+    accepts(&format!(
+        "fn main() -> Unit {ROW} {{\n  let f = device::open(\"reference\", fn(gpu) {{ fn() {{ let _ = gpu; 42 }} }})\n  let _ = f()\n}}\n"
+    ));
+    // Returning `device::info(gpu)` and `device::to_host(gpu, dt)`
+    //    (including under a shape-polymorphic function) stay accepted.
+    accepts(&format!(
+        "fn roundtrip(host: Tensor[Float, s]) -> Tensor[Float, s] {ROW} {{\n  device::open(\"reference\", fn(gpu) {{\n    let dt = device::to_device(gpu, host)\n    device::to_host(gpu, dt)\n  }})\n}}\n\
+fn main() -> Unit {ROW} {{\n  let info = device::open(\"reference\", fn(gpu) {{ device::info(gpu) }})\n  let _ = info\n}}\n"
+    ));
+}
+
+#[test]
+fn test_device_key_tracks_device_open_inside_top_level_let() {
+    // `device::open` inside a top-level
+    // `let` closure must contribute its device pin digests and live-device
+    // itest status to `test_device_key`.
+    let t = Temp::new("let-device-key");
+    let src = r#"let opener: () -> Int ! DeviceOpen = fn() {
+  handle {
+    with gpu <- device::open("metal")
+    1
+  } {
+    throw(e) => 0,
+  }
+}
+
+test "via_let" {
+  let n = opener()
+  assert(n >= 0)
+}
+"#;
+    let file = t.file("m.ker", src);
+    t.file("ker.caps", &pin_device(&t.0, "metal", METAL_MANIFEST, "metal:0"));
+    let c = ker::driver::check_path(&file).unwrap();
+    assert!(c.ok(), "{}", c.render());
+    let (key, live) = test_device_key(&c, "via_let");
+    assert!(live, "metal opened through top-level `let` must mark test as live itest");
+    assert!(!key.is_empty(), "device key must include accelerator ABI");
+}
+
+#[test]
+fn dead_trapping_tensor_ops_keep_their_guards_in_stablehlo_and_kernels() {
+    let t = Temp::new("dead-traps");
+
+    // 1. Dead `tensor::gather` OOB must keep its guard in StableHLO and trap on both backends.
+    t.file(
+        "dead_gather.ker",
+        r#"@kernel
+total fn dead_oob(t: Tensor[F32, (Fin[4], Fin[2])], ix: Tensor[Int, Fin[2]]) -> Tensor[F32, (Fin[4], Fin[2])] {
+  let _g = tensor::gather(t, ix)
+  t + t
+}
+
+fn main() -> Unit ! {Console, DeviceOpen, Throw[DeviceError]} {
+  with gpu <- device::open("reference")
+  let k = device::compile(gpu, dead_oob)
+  let t: Tensor[F32, (Fin[4], Fin[2])] = tensor::ones()
+  let ix: Tensor[Int, Fin[2]] = tensor::from_array([0, 99])
+  let out = device::to_host(gpu, k(device::to_device(gpu, t), device::to_device(gpu, ix)))
+  println("OUT=" ++ show(tensor::cast_f64(out)))
+}
+"#,
+    );
+    let mlir = ok_out(&["build", "--emit-stablehlo", "dead_gather.ker"], &t.0);
+    assert!(
+        mlir.contains("tensor<i1>"),
+        "dead gather must keep its index-validity guard in StableHLO:\n{mlir}"
+    );
+    let ev = ker(&["run", "--eval", "dead_gather.ker"], &t.0);
+    assert_eq!(ev.status.code(), Some(3), "eval should trap OOB:\n{:?}", text(&ev));
+    let nat = ker(&["run", "--native-only", "--asan", "dead_gather.ker"], &t.0);
+    assert_eq!(nat.status.code(), Some(3), "native reference device should trap OOB:\n{:?}", text(&nat));
+
+    // 2. Dead `tensor::scatter_add` OOB must also keep its guard and trap on both backends.
+    t.file(
+        "dead_scatter.ker",
+        r#"@kernel
+total fn dead_scat(base: Tensor[F32, (Fin[4], Fin[2])], ix: Tensor[Int, Fin[2]], upd: Tensor[F32, (Fin[2], Fin[2])]) -> Tensor[F32, (Fin[4], Fin[2])] {
+  let _s = tensor::scatter_add(base, ix, upd)
+  base + base
+}
+
+fn main() -> Unit ! {Console, DeviceOpen, Throw[DeviceError]} {
+  with gpu <- device::open("reference")
+  let k = device::compile(gpu, dead_scat)
+  let base: Tensor[F32, (Fin[4], Fin[2])] = tensor::ones()
+  let ix: Tensor[Int, Fin[2]] = tensor::from_array([0, -1])
+  let upd: Tensor[F32, (Fin[2], Fin[2])] = tensor::ones()
+  let out = device::to_host(gpu, k(device::to_device(gpu, base), device::to_device(gpu, ix), device::to_device(gpu, upd)))
+  println("OUT=" ++ show(tensor::cast_f64(out)))
+}
+"#,
+    );
+    let mlir_s = ok_out(&["build", "--emit-stablehlo", "dead_scatter.ker"], &t.0);
+    assert!(
+        mlir_s.contains("tensor<i1>"),
+        "dead scatter_add must keep its index-validity guard in StableHLO:\n{mlir_s}"
+    );
+    let ev_s = ker(&["run", "--eval", "dead_scatter.ker"], &t.0);
+    assert_eq!(ev_s.status.code(), Some(3), "eval scatter should trap OOB:\n{:?}", text(&ev_s));
+    let nat_s = ker(&["run", "--native-only", "--asan", "dead_scatter.ker"], &t.0);
+    assert_eq!(nat_s.status.code(), Some(3), "native reference scatter should trap OOB:\n{:?}", text(&nat_s));
+
+    // 3. Dead `Tensor[Int]` overflow must still reject with E_STABLEHLO_UNSUPPORTED.
+    t.file(
+        "dead_int_ovf.ker",
+        r#"@kernel
+total fn dead_int_ovf(a: Tensor[Int, Fin[2]], b: Tensor[Int, Fin[2]], x: Tensor[F32, Fin[2]]) -> Tensor[F32, Fin[2]] {
+  let _c = a + b
+  x + x
+}
+
+fn main() -> Unit ! {Console, DeviceOpen, Throw[DeviceError]} {
+  with gpu <- device::open("reference")
+  let k = device::compile(gpu, dead_int_ovf)
+  let a: Tensor[Int, Fin[2]] = tensor::from_array([9223372036854775807, 1])
+  let b: Tensor[Int, Fin[2]] = tensor::from_array([1, 1])
+  let x: Tensor[F32, Fin[2]] = tensor::ones()
+  let out = device::to_host(gpu, k(device::to_device(gpu, a), device::to_device(gpu, b), device::to_device(gpu, x)))
+  println("OUT=" ++ show(tensor::cast_f64(out)))
+}
+"#,
+    );
+    let emit_i = ker(&["build", "--emit-stablehlo", "--json", "dead_int_ovf.ker"], &t.0);
+    let (io, ie) = text(&emit_i);
+    assert!(!emit_i.status.success(), "dead int add must fail StableHLO export:\n{io}\n{ie}");
+    assert!(
+        io.contains("E_STABLEHLO_UNSUPPORTED") || ie.contains("E_STABLEHLO_UNSUPPORTED"),
+        "expected E_STABLEHLO_UNSUPPORTED:\n{io}\n{ie}"
+    );
+    let nat_i = ker(&["run", "--native-only", "dead_int_ovf.ker"], &t.0);
+    assert!(!nat_i.status.success(), "dead int add must fail device::compile natively:\n{:?}", text(&nat_i));
+}
+
+#[test]
+fn empty_table_gather_stablehlo_validates_and_guards() {
+    let t = Temp::new("empty-table-gather");
+
+    // 1. Dead gather on empty `Fin[0]` table with empty `Fin[0]` indices: valid StableHLO, runs cleanly.
+    t.file(
+        "dead_empty_ok.ker",
+        r#"@kernel
+total fn f(t: Tensor[F32, (Fin[0], Fin[1])], i: Tensor[Int, Fin[0]], x: Tensor[F32, Fin[1]]) -> Tensor[F32, Fin[1]] {
+  let _ = tensor::gather(t, i)
+  x
+}
+
+fn main() -> Unit ! {Console, DeviceOpen, Throw[DeviceError]} {
+  with gpu <- device::open("reference")
+  let k = device::compile(gpu, f)
+  let tbl: Tensor[F32, (Fin[0], Fin[1])] = tensor::zeros()
+  let ids: Tensor[Int, Fin[0]] = tensor::zeros()
+  let x: Tensor[F32, Fin[1]] = tensor::ones()
+  let out = device::to_host(gpu, k(device::to_device(gpu, tbl), device::to_device(gpu, ids), device::to_device(gpu, x)))
+  println(show(tensor::cast_f64(out)))
+}
+"#,
+    );
+    let mlir = ok_out(&["build", "--emit-stablehlo", "dead_empty_ok.ker"], &t.0);
+    assert!(mlir.contains("tensor<i1>"), "expected guard:\n{mlir}");
+    let ev = ker(&["run", "--eval", "dead_empty_ok.ker"], &t.0);
+    assert_eq!(ev.status.code(), Some(0), "{:?}", text(&ev));
+    let nat = ker(&["run", "--native-only", "--asan", "dead_empty_ok.ker"], &t.0);
+    assert_eq!(nat.status.code(), Some(0), "{:?}", text(&nat));
+    assert_eq!(text(&ev).0, text(&nat).0);
+    assert_eq!(text(&ev).0.trim(), "tensor([1.0])");
+
+    // 2. Dead gather on empty `Fin[0]` table with non-empty `Fin[1]` indices: valid StableHLO, traps OOB.
+    t.file(
+        "dead_empty_trap.ker",
+        r#"@kernel
+total fn f(t: Tensor[F32, (Fin[0], Fin[1])], i: Tensor[Int, Fin[1]], x: Tensor[F32, Fin[1]]) -> Tensor[F32, Fin[1]] {
+  let _ = tensor::gather(t, i)
+  x
+}
+
+fn main() -> Unit ! {Console, DeviceOpen, Throw[DeviceError]} {
+  with gpu <- device::open("reference")
+  let k = device::compile(gpu, f)
+  let tbl: Tensor[F32, (Fin[0], Fin[1])] = tensor::zeros()
+  let ids: Tensor[Int, Fin[1]] = tensor::zeros()
+  let x: Tensor[F32, Fin[1]] = tensor::ones()
+  let out = device::to_host(gpu, k(device::to_device(gpu, tbl), device::to_device(gpu, ids), device::to_device(gpu, x)))
+  println(show(tensor::cast_f64(out)))
+}
+"#,
+    );
+    let _ = ok_out(&["build", "--emit-stablehlo", "dead_empty_trap.ker"], &t.0);
+    let ev_t = ker(&["run", "--eval", "dead_empty_trap.ker"], &t.0);
+    assert_eq!(ev_t.status.code(), Some(3), "eval should trap OOB:\n{:?}", text(&ev_t));
+    let nat_t = ker(&["run", "--native-only", "--asan", "dead_empty_trap.ker"], &t.0);
+    assert_eq!(nat_t.status.code(), Some(3), "native should trap OOB:\n{:?}", text(&nat_t));
+
+    // 3. Live gather on empty `Fin[0]` table with empty `Fin[0]` indices: valid StableHLO and parity.
+    t.file(
+        "live_empty_ok.ker",
+        r#"@kernel
+total fn f(t: Tensor[F32, (Fin[0], Fin[1])], i: Tensor[Int, Fin[0]]) -> Tensor[F32, (Fin[0], Fin[1])] {
+  tensor::gather(t, i)
+}
+
+fn main() -> Unit ! {Console, DeviceOpen, Throw[DeviceError]} {
+  with gpu <- device::open("reference")
+  let k = device::compile(gpu, f)
+  let tbl: Tensor[F32, (Fin[0], Fin[1])] = tensor::zeros()
+  let ids: Tensor[Int, Fin[0]] = tensor::zeros()
+  let out = device::to_host(gpu, k(device::to_device(gpu, tbl), device::to_device(gpu, ids)))
+  println(show(tensor::shape(out)))
+}
+"#,
+    );
+    let _ = ok_out(&["build", "--emit-stablehlo", "live_empty_ok.ker"], &t.0);
+    let ev_l = ker(&["run", "--eval", "live_empty_ok.ker"], &t.0);
+    assert_eq!(ev_l.status.code(), Some(0), "{:?}", text(&ev_l));
+    let nat_l = ker(&["run", "--native-only", "--asan", "live_empty_ok.ker"], &t.0);
+    assert_eq!(nat_l.status.code(), Some(0), "{:?}", text(&nat_l));
+    assert_eq!(text(&ev_l).0, text(&nat_l).0);
+}
+
+/// The gradient of a strict sum never reads the sum, so it compiles; a kernel
+/// that returns one needs the ordered reduction StableHLO lacks.
+#[test]
+fn the_gradient_of_a_loss_with_a_strict_sum_compiles_for_a_device() {
+    let t = Temp::new("strict-sum-grad");
+    let program = |kernel: &str, result: &str| {
+        format!(
+            "total fn loss(w: Tensor[F32, Fin[2]]) -> F32 {{ tensor::sum_strict(w * w) }}
+fn go() ! {{Console, DeviceOpen, Throw[DeviceError]}} {{
+  let w: Tensor[F32, Fin[2]] = tensor::cast_f32(tensor::from_array([2.0, -1.0]))
+  with dev <- device::open(\"reference\")
+  let k = device::compile(dev, {kernel})
+  let {result} = k(device::to_device(dev, w))
+  println(show(device::to_host(dev, r)))
+}}
+fn main() ! {{Console, DeviceOpen, Throw[DeviceError]}} {{ go() }}
+"
+        )
+    };
+    t.file("grad.ker", &program("ad::grad(loss)", "r"));
+    t.file("live.ker", &program("ad::value_and_grad(loss)", "(r, _g)"));
+    for backend in ["--eval", "--native-only"] {
+        assert_eq!(ok_out(&["run", backend, "grad.ker"], &t.0), "tensor([4.0, -2.0])\n", "{backend}");
+        let live = ker(&["run", backend, "live.ker"], &t.0);
+        let (out, err) = text(&live);
+        assert!(!live.status.success() && err.contains("E_KERNEL_STRICT_SUM"), "{backend}:\n{out}\n{err}");
+    }
 }

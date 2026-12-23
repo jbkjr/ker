@@ -2,6 +2,7 @@
 # pragma STDC FP_CONTRACT OFF
 #endif
 #include "khlo_eval.h"
+#include "../../runtime/rt_round.h"
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -96,7 +97,9 @@ static void store_i64(uint8_t *p, uint32_t dt, uint64_t idx, int64_t v) {
     case KA_DTYPE_I64: memcpy(p + idx * 8u, &v, 8u); break;
     case KA_DTYPE_I32: { int32_t x = (int32_t)v; memcpy(p + idx * 4u, &x, 4u); break; }
     case KA_DTYPE_BOOL: p[idx] = (v != 0) ? 1u : 0u; break;
-    default: store_f64(p, dt, idx, (double)v); break;
+    /* One rounding, to the stored dtype. */
+    case KA_DTYPE_F64: store_f64(p, dt, idx, (double)v); break;
+    default: store_f64(p, dt, idx, ker_i64_to_f64_round_odd(v)); break;
     }
 }
 
@@ -396,16 +399,8 @@ static int32_t eval_op(const KhloModule *mod, const KhloOp *op,
         const KhloType *at = &mod->values[op->inputs[0]];
         const uint8_t *a = slots[op->inputs[0]].data;
         for (uint64_t i = 0; i < rnumel; i++) {
-            if (khlo_dtype_is_int(at->dtype) && khlo_dtype_is_int(rt->dtype)) {
+            if (khlo_dtype_is_int(at->dtype) || at->dtype == KA_DTYPE_BOOL || khlo_dtype_is_int(rt->dtype)) {
                 store_i64(out, rt->dtype, i, load_i64(a, at->dtype, i));
-            } else if (at->dtype == KA_DTYPE_BOOL && khlo_dtype_is_int(rt->dtype)) {
-                store_i64(out, rt->dtype, i, a[i] ? 1 : 0);
-            } else if (rt->dtype == KA_DTYPE_BOOL) {
-                if (khlo_dtype_is_int(at->dtype)) out[i] = (load_i64(a, at->dtype, i) != 0) ? 1u : 0u;
-                else if (at->dtype == KA_DTYPE_BOOL) out[i] = a[i] ? 1u : 0u;
-                else out[i] = (load_f64(a, at->dtype, i) != 0.0) ? 1u : 0u;
-            } else if (khlo_dtype_is_int(rt->dtype)) {
-                store_i64(out, rt->dtype, i, (int64_t)load_f64(a, at->dtype, i));
             } else {
                 store_f64(out, rt->dtype, i, load_f64(a, at->dtype, i));
             }

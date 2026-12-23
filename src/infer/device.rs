@@ -16,7 +16,7 @@ use crate::resolve::*;
 use crate::span::Span;
 use crate::types::*;
 
-use super::{EffCtx, Infer, Inst, PendingIrrefutable, Target};
+use super::{Infer, Inst, Target};
 
 /// How `device::compile` names its kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,22 +100,18 @@ impl<'r> Infer<'r> {
         }
     }
 
-    /// `E_DEVICE_ESCAPE` when the scope lets its session out: through its
-    /// result, or by storing a handle, device tensor or device closure
-    /// anywhere that outlives it (an outer `var`, an outer closure's
-    /// parameter, an enclosing handler's operation). `n0` / `trail_mark`
-    /// mark the type variables that existed before the scope was checked.
-    /// Calling an outer closure inside the scope is no escape (FB-1): the
-    /// call subsumes its open row into the scope's ambient row (so the row
-    /// mentions `Device@d`), but those labels are the caller's, not the
-    /// closure's, and don't count (`callsite_rows`).
-    fn device_escape(&mut self, ret: &Ty, sk: &Ty, span: Span, n0: u32, trail_mark: usize) {
-        let sks = std::slice::from_ref(sk);
-        if self.mentions_skolems(ret, sks, true) {
+    /// `E_DEVICE_ESCAPE`, once `scoped` found that the session's type leaves
+    /// the scope: through its result, or by storing a handle, device tensor
+    /// or device closure anywhere that outlives it (an outer `var`, an outer
+    /// closure's parameter, an enclosing handler's operation). Calling an
+    /// outer closure inside the scope never copies `Device@d` into its older
+    /// row variable (`active_skolems` in `weaken`).
+    fn device_escape(&mut self, ret: &Ty, sk: &Ty, span: Span) {
+        if self.mentions_skolems(ret, std::slice::from_ref(sk)) {
             let msg = format!("A device session, a tensor on it, or a function running on it can't leave the `device::open` scope that opened it, but this scope returns `{}`.", self.show(&self.s.zonk(ret)));
             self.error("E_DEVICE_ESCAPE", span, msg).hint = Some("Copy results back with `device::to_host(gpu, t)` and return host tensors.".into());
-        } else if self.skolems_escape(sks, ret, n0, trail_mark, true) {
-            let msg = "A device session, a tensor on it, or a function running on it can't leave the `device::open` scope that opened it, but this scope stores one where it outlives the scope (in an outer `var`, or as an argument to an outer closure or effect handler).";
+        } else {
+            let msg = "A device session, a tensor on it, or a function running on it can't leave the `device::open` scope that opened it, but this scope stores one where it outlives the scope (in an outer `var`, in a returned closure, or as an argument to an outer closure or effect handler).";
             self.error("E_DEVICE_ESCAPE", span, msg.to_string()).hint = Some("Keep device values inside the scope; copy results back with `device::to_host(gpu, t)` and store host tensors.".into());
         }
     }
@@ -125,24 +121,24 @@ impl<'r> Infer<'r> {
         let Some(dev) = self.device_effect() else { return Ty::Error };
         self.device_name_literal(args[0]);
         self.expr(args[0], Some(&Ty::string()));
-        let sk = self.s.fresh_rigid("dev", Kind::Type);
+        let sk = self.scope_var("dev");
         let cap = Ty::Con(TyCon::Cap(dev), vec![sk.clone()]);
         let ret = self.expected_or_fresh(expected);
         let row = self.s.fresh_erow();
         let cb = Ty::Fn(vec![cap], Box::new(ret.clone()), Box::new(self.device_row(dev, &sk, false, row.clone())));
-        let n0 = self.s.var_count();
-        let (was_trail, trail_mark) = self.s.trail_start();
         self.device_sites.push(Default::default());
-        self.expr(args[1], Some(&cb));
-        self.device_escape(&ret, &sk, e.span, n0, trail_mark);
-        self.s.trail_end(was_trail);
+        if self.scoped(std::slice::from_ref(&sk), &ret, |me| {
+            me.expr(args[1], Some(&cb));
+        }) {
+            self.device_escape(&ret, &sk, e.span);
+        }
         self.check_pred(&Pred::OneShot(row.clone()), e.span, self.source);
         let outer = self.device_open_row(row);
         let fty = Ty::Fn(vec![Ty::string(), cb], Box::new(ret.clone()), Box::new(outer.clone()));
-        self.out.insts.insert(callee.id, Inst { target: Target::Value(ValueRef::Builtin(b)), ty: fty.clone() });
+        self.out.insts.insert(callee.id, Inst { target: Target::Value(ValueRef::Builtin(b)), ty: fty.clone(), args: vec![] });
         self.out.expr_types.insert(callee.id, fty);
         self.end_device_sites();
-        self.use_effects_at(&outer, e.span, "device::open", Some(e.id), true);
+        self.use_call_effects(&outer, e.span, "device::open", Some(e.id), true, None);
         ret
     }
 
@@ -169,37 +165,23 @@ impl<'r> Infer<'r> {
         let Some(dev) = self.device_effect() else { return Ty::Error };
         self.device_name_literal(name);
         self.expr(name, Some(&Ty::string()));
-        let sk = self.s.fresh_rigid("dev", Kind::Type);
+        let sk = self.scope_var("dev");
         let cap = Ty::Con(TyCon::Cap(dev), vec![sk.clone()]);
         let ret = self.expected_or_fresh(expected);
         let row = self.s.fresh_erow();
         let lam_row = self.device_row(dev, &sk, false, row.clone());
-        let n0 = self.s.var_count();
-        let (was_trail, trail_mark) = self.s.trail_start();
-        let saved = std::mem::replace(&mut self.ambient, lam_row.clone());
         self.device_sites.push(Default::default());
-        self.ctx.push(EffCtx::Lambda);
-        let mark = self.scope.len();
-        if let Some(p) = pat {
-            self.pat(p, &cap);
-            if !p.is_irrefutable_syntax() {
-                self.irrefutable.push(PendingIrrefutable { pat: p, ty: cap.clone(), ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, div: self.div_ctx(), what: "`with` binding" });
-            }
+        if self.scoped(std::slice::from_ref(&sk), &ret, |me| me.with_rest(pat, &cap, &lam_row, b, rest, &ret)) {
+            self.device_escape(&ret, &sk, expr.span);
         }
-        self.block_from(b, rest, Some(&ret));
-        self.scope.truncate(mark);
-        self.ctx.pop();
-        self.ambient = saved;
-        self.device_escape(&ret, &sk, expr.span, n0, trail_mark);
-        self.s.trail_end(was_trail);
         self.check_pred(&Pred::OneShot(row.clone()), expr.span, self.source);
         let cb = Ty::Fn(vec![cap], Box::new(ret.clone()), Box::new(lam_row));
         let outer = self.device_open_row(row);
         let fty = Ty::Fn(vec![Ty::string(), cb.clone()], Box::new(ret.clone()), Box::new(outer.clone()));
-        self.out.insts.insert(callee.id, Inst { target: Target::Value(ValueRef::Builtin(bi)), ty: fty.clone() });
+        self.out.insts.insert(callee.id, Inst { target: Target::Value(ValueRef::Builtin(bi)), ty: fty.clone(), args: vec![] });
         self.out.expr_types.insert(callee.id, fty);
         self.end_device_sites();
-        self.use_effects_at(&outer, expr.span, "device::open", Some(expr.id), true);
+        self.use_call_effects(&outer, expr.span, "device::open", Some(expr.id), true, None);
         self.out.with_info.insert(expr.id, (cb, ret.clone()));
         self.out.expr_types.insert(expr.id, ret.clone());
         ret
@@ -271,7 +253,7 @@ impl<'r> Infer<'r> {
             }
         };
         let fty = Ty::Fn(params, Box::new(ret.clone()), Box::new(row.clone()));
-        self.out.insts.insert(callee.id, Inst { target: Target::Value(ValueRef::Builtin(b)), ty: fty.clone() });
+        self.out.insts.insert(callee.id, Inst { target: Target::Value(ValueRef::Builtin(b)), ty: fty.clone(), args: vec![] });
         self.out.expr_types.insert(callee.id, fty);
         self.use_effects_at(&row, e.span, &format!("device::{name}"), Some(e.id), true);
         ret
@@ -299,7 +281,7 @@ impl<'r> Infer<'r> {
             (ExprKind::Var(_), Some(Res::Value(ValueRef::Def(d)))) if r.def(*d).kind == DefKind::Fn => Some(*d),
             _ => None,
         };
-        let generic = |d: DefId, me: &Self| me.out.schemes.get(&d).is_some_and(|sc| sc.kinds.iter().any(|k| !k.is_row()));
+        let generic = |d: DefId, me: &Self| me.out.schemes.get(&d).is_some_and(|sc| sc.kinds.iter().any(|k| *k != Kind::EffectRow));
         let found = match &k.kind {
             ExprKind::Var(_) => def_of(k).filter(|d| r.fn_decl(*d).is_some_and(|f| f.attrs.iter().any(|a| a.kind == AttrKind::Kernel))).map(|def| DeviceKernelRef { def, mode: DeviceKernelMode::Kernel }),
             ExprKind::Call(f, a) if a.len() == 1 => match r.res.get(&f.id) {
@@ -331,11 +313,5 @@ impl<'r> Infer<'r> {
                 None
             }
         }
-    }
-
-    /// A first-class use of a `device::` operation (`let f = device::open`).
-    pub(super) fn device_value(&mut self, e: &'r Expr, name: &str) {
-        let msg = format!("`device::{name}` is checked specially (its session handle and scoped effect have no surface type), so it can't be used as a value (stored, passed or called indirectly, or called with the wrong number of arguments).");
-        self.error("E_DEVICE_VALUE", e.span, msg).hint = Some(format!("Call it directly: `device::{name}(...)`."));
     }
 }

@@ -7,8 +7,10 @@
 //!
 //! Invariants (checked by [`verify`]):
 //!
-//! * **Monomorphic.** No type variables remain. [`IrType::Param`] appears
-//!   only inside [`TypeDef`]/[`EffectDef`] declarations; [`IrType::Erased`]
+//! * **Monomorphic.** No type variables remain. [`IrType::Param`],
+//!   [`IrType::ParamValue`] and [`IrType::TensorOf`] appear only inside
+//!   [`TypeDef`]/[`EffectDef`] declarations, and [`IrType::IndexSet`] and
+//!   [`IrType::Dtype`] only as a data type's or effect's argument; [`IrType::Erased`]
 //!   marks a value whose type is statically unknown (for example the result
 //!   of a polymorphic operation inside its handler clause). Erased values are
 //!   never inspected, only passed along.
@@ -46,8 +48,8 @@
 //!   out of a loop wrapping the whole function body.
 //! * **Exact effect identity**: [`IrRhs::Perform`] and [`Handler`] carry the
 //!   effect's type arguments, so `Throw[Int]` and `Throw[String]` handlers
-//!   never catch each other's operations; [`IrRhs::Mask`] / [`IrRhs::Dup`]
-//!   implement skip-depth-1 evidence lifting; scoped handlers (`cap effect`,
+//!   never catch each other's operations; [`IrRhs::Mask`] and
+//!   [`IrRhs::Reindex`] carry row-coercion evidence (see `with_evidence`); scoped handlers (`cap effect`,
 //!   `handle ... as h`) mint a fresh prompt that `Perform { target }` names.
 //! * **`finally`** clauses on handlers, `multi` metadata on operations,
 //!   sized scalars, struct field names and positional constructor fields.
@@ -95,6 +97,9 @@ pub enum IrType {
     /// Immutable UTF-8 string.
     String,
     Unit,
+    /// The uninhabited bottom type (diverging calls, phantom type arguments
+    /// like `Option[Never]`).
+    Never,
     /// Fixed-width scalars (v0.2a): checked arithmetic at their own width.
     I8,
     I16,
@@ -116,6 +121,10 @@ pub enum IrType {
     Tuple(Vec<IrType>),
     /// Fields sorted by label.
     Record(Vec<(String, IrType)>),
+    /// Declaration-only open record (`{x: Int | 'i}`) inside a `TypeDef` or
+    /// `EffectDef` with a `Kind::RecordRow` parameter; substituted into a
+    /// closed `Record` at every concrete instantiation.
+    OpenRecord(Vec<(String, IrType)>, u32),
     /// A data type applied to arguments.
     Adt(TypeIdx, Vec<IrType>),
     /// A closure: parameters and result (effects erased).
@@ -123,19 +132,37 @@ pub enum IrType {
     /// A captured continuation: resume arguments (the operation's result,
     /// plus the new state for stateful handlers) and the handler's result.
     Cont(Vec<IrType>, Box<IrType>),
-    /// Type parameter `i` of the enclosing [`TypeDef`] or [`EffectDef`].
+    /// Type parameter `i` of the enclosing [`TypeDef`] or [`EffectDef`],
+    /// replaced by its argument as given.
     Param(u32),
+    /// Declaration-only: a value of tensor parameter `i`'s type (see
+    /// [`IrType::IndexSet`]), replaced by its argument's
+    /// [`arg_value`](IrType::arg_value).
+    ParamValue(u32),
     /// Statically unknown type (uniform representation; never inspected).
     Erased,
     /// v0.8 pure value tensor: its dtype and static dims (row-major; `-1`
     /// for an axis whose index set is only known at run time). The index
     /// sets themselves are erased: an index value is an `Int` ordinal.
     Tensor(crate::tensor::DType, Vec<i64>),
+    /// Declaration-only `Tensor[t, s]` whose dtype or shape mentions a
+    /// parameter, both in argument form; [`IrType::tensor_of`] makes it a
+    /// `Tensor` once they are concrete.
+    TensorOf(Box<IrType>, Box<IrType>),
+    /// An index set as the argument of a tensor parameter, the parameter
+    /// of a data type or effect that some field or operation uses as a
+    /// tensor's shape (`Boxed[s] { v: Tensor[Float, s] }`): its size, as
+    /// in `Tensor` dims, and the type of its index values. A shape is one
+    /// of these, `Unit` or a `Tuple` of them.
+    IndexSet(i64, Box<IrType>),
+    /// A scalar type as the argument of a tensor parameter used as a dtype
+    /// (`F16` and `BF16` values are carried as `F32`).
+    Dtype(crate::tensor::DType),
 }
 
 impl IrType {
     pub fn is_scalar(&self) -> bool {
-        matches!(self, IrType::Int | IrType::Float | IrType::Bool | IrType::Unit | IrType::I8 | IrType::I16 | IrType::I32 | IrType::U8 | IrType::U16 | IrType::U32 | IrType::U64 | IrType::F32 | IrType::Char)
+        matches!(self, IrType::Int | IrType::Float | IrType::Bool | IrType::Unit | IrType::Never | IrType::I8 | IrType::I16 | IrType::I32 | IrType::U8 | IrType::U16 | IrType::U32 | IrType::U64 | IrType::F32 | IrType::Char)
     }
 
     /// The fixed-width scalar kind of this type, if it has one (`Int` is
@@ -160,8 +187,9 @@ impl IrType {
     /// concrete instantiation)?
     pub fn has_param(&self) -> bool {
         match self {
-            IrType::Param(_) => true,
+            IrType::Param(_) | IrType::ParamValue(_) | IrType::OpenRecord(_, _) => true,
             IrType::Array(t) => t.has_param(),
+            IrType::TensorOf(d, s) => d.has_param() || s.has_param(),
             IrType::Tuple(ts) | IrType::Adt(_, ts) => ts.iter().any(IrType::has_param),
             IrType::Record(fs) => fs.iter().any(|(_, t)| t.has_param()),
             IrType::Fn(ps, r) | IrType::Cont(ps, r) => ps.iter().any(IrType::has_param) || r.has_param(),
@@ -169,17 +197,102 @@ impl IrType {
         }
     }
 
-    /// Replace `Param(i)` with `args[i]`.
+    /// Is this a concrete type, all of it known when the program runs? Not
+    /// if it holds anywhere an `Erased` (a type lowering could not give) or
+    /// one of the forms only a declaration's types have: `Param`,
+    /// `ParamValue`, `OpenRecord` (a record over a row parameter) and
+    /// `TensorOf` (a tensor over a parameter).
+    pub fn is_known(&self) -> bool {
+        match self {
+            IrType::Erased | IrType::Param(_) | IrType::ParamValue(_) | IrType::OpenRecord(_, _) | IrType::TensorOf(_, _) => false,
+            IrType::Array(t) | IrType::IndexSet(_, t) => t.is_known(),
+            IrType::Tuple(ts) | IrType::Adt(_, ts) => ts.iter().all(IrType::is_known),
+            IrType::Record(fs) => fs.iter().all(|(_, t)| t.is_known()),
+            IrType::Fn(ps, r) | IrType::Cont(ps, r) => ps.iter().all(IrType::is_known) && r.is_known(),
+            _ => true,
+        }
+    }
+
+    /// Replace `Param(i)` with `args[i]`. A declared field or operation
+    /// type substituted with an instantiation's arguments is the type it
+    /// has at that instantiation.
     pub fn subst(&self, args: &[IrType]) -> IrType {
         match self {
             IrType::Param(i) => args.get(*i as usize).cloned().unwrap_or(IrType::Erased),
+            IrType::ParamValue(i) => args.get(*i as usize).map(IrType::arg_value).unwrap_or(IrType::Erased),
+            IrType::TensorOf(d, s) => IrType::tensor_of(d.subst(args), s.subst(args)),
             IrType::Array(t) => IrType::Array(Box::new(t.subst(args))),
             IrType::Tuple(ts) => IrType::Tuple(ts.iter().map(|t| t.subst(args)).collect()),
             IrType::Record(fs) => IrType::Record(fs.iter().map(|(n, t)| (n.clone(), t.subst(args))).collect()),
+            IrType::OpenRecord(fs, i) => {
+                let mut merged: Vec<(String, IrType)> = fs.iter().map(|(n, t)| (n.clone(), t.subst(args))).collect();
+                match args.get(*i as usize) {
+                    Some(IrType::Record(extra)) => {
+                        merged.extend(extra.iter().cloned());
+                        merged.sort_by(|a, b| a.0.cmp(&b.0));
+                        IrType::Record(merged)
+                    }
+                    Some(IrType::OpenRecord(extra, j)) => {
+                        merged.extend(extra.iter().cloned());
+                        merged.sort_by(|a, b| a.0.cmp(&b.0));
+                        IrType::OpenRecord(merged, *j)
+                    }
+                    Some(IrType::Param(j)) => IrType::OpenRecord(merged, *j),
+                    _ => IrType::Erased,
+                }
+            }
             IrType::Adt(id, ts) => IrType::Adt(*id, ts.iter().map(|t| t.subst(args)).collect()),
             IrType::Fn(ps, r) => IrType::Fn(ps.iter().map(|t| t.subst(args)).collect(), Box::new(r.subst(args))),
             IrType::Cont(ps, r) => IrType::Cont(ps.iter().map(|t| t.subst(args)).collect(), Box::new(r.subst(args))),
             other => other.clone(),
+        }
+    }
+
+    /// `Tensor[dt, shape]` from arguments in tensor-parameter form: a
+    /// `TensorOf` while either mentions a parameter. An unknown dtype is
+    /// `F64` and an axis that is not an index set is `-1`.
+    pub fn tensor_of(dt: IrType, shape: IrType) -> IrType {
+        if dt.has_param() || shape.has_param() {
+            return IrType::TensorOf(Box::new(dt), Box::new(shape));
+        }
+        let dtype = match dt {
+            IrType::Dtype(d) => d,
+            _ => crate::tensor::DType::F64,
+        };
+        let axis = |a: &IrType| match a {
+            IrType::IndexSet(n, _) => *n,
+            _ => -1,
+        };
+        let dims = match &shape {
+            IrType::Unit => vec![],
+            IrType::Tuple(axes) => axes.iter().map(axis).collect(),
+            one => vec![axis(one)],
+        };
+        IrType::Tensor(dtype, dims)
+    }
+
+    /// The type of a value whose type is this argument of a tensor
+    /// parameter: an index set's index values, a dtype's scalars.
+    pub fn arg_value(&self) -> IrType {
+        match self {
+            IrType::IndexSet(_, v) => (**v).clone(),
+            IrType::Dtype(d) => IrType::elem(*d),
+            IrType::Tuple(ts) => IrType::Tuple(ts.iter().map(IrType::arg_value).collect()),
+            IrType::Param(i) => IrType::ParamValue(*i),
+            other => other.clone(),
+        }
+    }
+
+    /// The type of a tensor element of dtype `d` (`BF16` and `F16`
+    /// elements are `F32` values).
+    pub fn elem(d: crate::tensor::DType) -> IrType {
+        use crate::tensor::DType as D;
+        match d {
+            D::F64 => IrType::Float,
+            D::F32 | D::BF16 | D::F16 => IrType::F32,
+            D::I64 => IrType::Int,
+            D::I32 => IrType::I32,
+            D::Bool => IrType::Bool,
         }
     }
 }
@@ -272,6 +385,26 @@ impl NumOp {
     }
 }
 
+/// The surface facts about a shared-library export that Core IR types
+/// erase.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportSurface {
+    pub params: Vec<ExportSurfaceParam>,
+    /// The result's canonical handle spec `(kind_name, type_tag)`.
+    pub result_handle: (String, u64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportSurfaceParam {
+    /// The canonical handle spec `(kind_name, type_tag)` of its type.
+    pub handle: (String, u64),
+    /// Scalar `F16` or `BF16` (erased to `IrType::F32`): the wrapper
+    /// quantizes the incoming `float` to that precision.
+    pub half: Option<crate::tensor::DType>,
+    /// `Fin[n]` (erased to `IrType::Int`): the wrapper range-checks it.
+    pub fin: Option<u64>,
+}
+
 /// An effect's runtime identity: the effect plus its type arguments
 /// (`Throw[Int]` and `Throw[String]` are different labels).
 #[derive(Clone, Debug, PartialEq)]
@@ -281,11 +414,19 @@ pub struct EffectKey {
 }
 
 impl EffectKey {
-    /// Do two label instances name the same runtime effect? `Erased`
-    /// arguments (statically unknown) match anything.
+    /// Do two label instances name the same runtime effect? Only when the
+    /// effect and its arguments are equal ([`same_label`]), so an `Erased`
+    /// argument is a label of its own, never a wildcard.
     pub fn matches(&self, effect: EffectIdx, args: &[IrType]) -> bool {
-        self.effect == effect && type_args_match(&self.args, args)
+        same_label(self.effect, &self.args, effect, args)
     }
+}
+
+/// The one rule for when two effect labels are the same at run time: the
+/// evaluator routes performs by it, and native lowering declares one MIR
+/// effect per label by it.
+pub fn same_label(e1: EffectIdx, a1: &[IrType], e2: EffectIdx, a2: &[IrType]) -> bool {
+    e1 == e2 && a1 == a2
 }
 
 /// Type-argument lists equal up to `Erased`.
@@ -301,6 +442,7 @@ fn types_match(a: &IrType, b: &IrType) -> bool {
             (!matches!((a, b), (IrType::Adt(i, _), IrType::Adt(j, _)) if i != j)) && x.iter().zip(y).all(|(p, q)| types_match(p, q))
         }
         (IrType::Record(x), IrType::Record(y)) => x.len() == y.len() && x.iter().zip(y).all(|((n1, t1), (n2, t2))| n1 == n2 && types_match(t1, t2)),
+        (IrType::OpenRecord(x, i), IrType::OpenRecord(y, j)) => i == j && x.len() == y.len() && x.iter().zip(y).all(|((n1, t1), (n2, t2))| n1 == n2 && types_match(t1, t2)),
         (IrType::Fn(p1, r1), IrType::Fn(p2, r2)) | (IrType::Cont(p1, r1), IrType::Cont(p2, r2)) => type_args_match(p1, p2) && types_match(r1, r2),
         _ => a == b,
     }
@@ -324,14 +466,16 @@ pub struct Program {
     pub source_digest: String,
     /// Source file names, indexed by the `source` fields below.
     pub sources: Vec<String>,
-    /// Hand-written `Eq` / `Ord` / `Show` impls of (non-generic) data
-    /// types that a structural comparison or `show` reaches inside a
+    /// Hand-written `Eq` / `Ord` / `Show` impls, at each instantiation of a
+    /// data type that a structural comparison or `show` reaches inside a
     /// container: the evaluator calls them there instead of the derived
-    /// behavior.
+    /// behavior. At most one per data type, trait and arguments.
     pub core_impls: Vec<CoreImpl>,
     /// Functions a shared library exports (`ker build --shared`): the
     /// entry module's non-generic functions. Empty otherwise.
     pub exports: Vec<FnId>,
+    /// What each export's C wrapper needs from its surface signature.
+    pub export_surfaces: std::collections::BTreeMap<FnId, ExportSurface>,
     /// v1.1: the program's `std::device` use (pins and baked kernels).
     pub device: crate::device::DeviceUnit,
     /// v1.2: `main` performs `Args`, so the program's arguments must be
@@ -340,6 +484,8 @@ pub struct Program {
     /// v1.2 Wave 3: the `extern "C"` functions the program calls (indexed by
     /// [`BuiltinOp::FfiCall`]) and its foreign handle types (by `TypeIdx`).
     pub ffi: crate::ffi::FfiUnit,
+    /// The standard `Throw[e]` effect; its operation 0 is `throw`.
+    pub throw_effect: Option<EffectIdx>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -350,12 +496,17 @@ pub enum CoreTrait {
 }
 
 /// A hand-written core-trait impl: `func` is `eq(x, y) -> Bool`,
-/// `cmp(x, y) -> Ordering` or `show(x) -> String` at type `ty`.
+/// `cmp(x, y) -> Ordering` or `show(x) -> String` at the data type `ty`
+/// instantiated at `args`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CoreImpl {
     pub ty: TypeIdx,
+    pub args: Vec<IrType>,
     pub trait_: CoreTrait,
     pub func: FnId,
+    /// The impl has type parameters (`impl Eq[Box[t]] where Eq[t]`): an
+    /// effect law's comparison never uses it.
+    pub generic: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -366,6 +517,12 @@ pub struct TypeDef {
     pub params: Vec<String>,
     /// Constructors; a constructor's tag is its index here.
     pub ctors: Vec<CtorDef>,
+    /// Declared in the standard library prelude / `std` modules.
+    pub is_std: bool,
+    /// Why its instantiations can't all be specialized, if so: "`Nest[a]`
+    /// contains `Nest[Array[a]]` (a nested data type)", or that it can hold
+    /// too many of them.
+    pub nested: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -393,6 +550,8 @@ pub struct EffectDef {
     pub host: bool,
     /// A `cap effect`: only performed through a scoped handle.
     pub cap: bool,
+    /// Declared in the standard library prelude / `std` modules.
+    pub is_std: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -470,18 +629,59 @@ pub struct Function {
     pub tco: bool,
 }
 
-/// The [`Function::fbip`] value for a declaration's attributes.
-/// The [`Function::tco`] value for a declaration's attributes.
-pub fn tco_of(attrs: &[crate::ast::Attr]) -> bool {
-    attrs.iter().any(|a| matches!(a.kind, crate::ast::AttrKind::Tco))
+/// The attributes that change how a function is compiled: its
+/// [`Function::fbip`] and [`Function::tco`] values. (`@exact` and `@kernel`
+/// are promises about what it runs: `Resolved::promise`.)
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FnAttrs {
+    /// `@fbip` (`Some(None)`) or `@fbip(n)` (`Some(Some(n))`, `n > 0`).
+    pub fbip: Option<Option<u32>>,
+    pub tco: bool,
 }
 
-pub fn fbip_of(attrs: &[crate::ast::Attr]) -> Option<Option<u32>> {
-    attrs.iter().find_map(|a| match a.kind {
-        crate::ast::AttrKind::Fbip(None) | crate::ast::AttrKind::Fbip(Some(0)) => Some(None),
-        crate::ast::AttrKind::Fbip(Some(n)) => Some(Some(n)),
-        _ => None,
-    })
+impl FnAttrs {
+    pub fn of(attrs: &[crate::ast::Attr]) -> Self {
+        use crate::ast::AttrKind;
+        let mut out = FnAttrs::default();
+        for a in attrs {
+            match a.kind {
+                AttrKind::Fbip(None | Some(0)) => out.fbip = out.fbip.or(Some(None)),
+                AttrKind::Fbip(Some(n)) => out.fbip = out.fbip.or(Some(Some(n))),
+                AttrKind::Tco => out.tco = true,
+                AttrKind::Exact | AttrKind::Kernel => {}
+            }
+        }
+        out
+    }
+
+    /// The attributes of definition `d`, declared as `f`: an impl method
+    /// also carries those of the trait method it implements, so an
+    /// attribute on a trait method binds every impl of it.
+    pub fn of_def(r: &crate::resolve::Resolved, d: crate::resolve::DefId, f: &crate::ast::FnDecl) -> Self {
+        let own = FnAttrs::of(&f.attrs);
+        let def = r.def(d);
+        if def.kind != crate::resolve::DefKind::ImplMethod {
+            return own;
+        }
+        let decl = def
+            .impl_id
+            .and_then(|iid| r.impls[iid.index()].trait_id)
+            .and_then(|tr| r.trait_(tr).methods.iter().find(|m| m.name == f.name));
+        match decl {
+            Some(m) => own.join(FnAttrs::of(&m.attrs)),
+            None => own,
+        }
+    }
+
+    /// Both sets of promises: the stricter `@fbip` bound wins.
+    fn join(self, o: FnAttrs) -> Self {
+        let fbip = match (self.fbip, o.fbip) {
+            (Some(None), _) | (_, Some(None)) => Some(None),
+            (Some(Some(a)), Some(Some(b))) => Some(Some(a.min(b))),
+            (a, b) => a.or(b),
+        };
+        FnAttrs { fbip, tco: self.tco || o.tco }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -500,6 +700,8 @@ pub struct TestDef {
     pub func: FnId,
     pub source: u32,
     pub span: Span,
+    /// An `itest`: it runs on the real host and is never cached.
+    pub itest: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -509,6 +711,12 @@ pub struct PropDef {
     /// its observations `(lhs, rhs, lhs_trace, rhs_trace)` instead).
     pub func: FnId,
     pub params: Vec<IrType>,
+    /// The parameters' names as written, for counterexamples.
+    pub param_names: Vec<String>,
+    /// The `from_array` instance that builds each `std` collection type
+    /// (`Set`, `Dict`, `SortedDict`) among the inputs, so a generated one is
+    /// exactly what the library returns for a generated array.
+    pub collections: Vec<(IrType, FnId)>,
     pub source: u32,
     pub span: Span,
     /// Set when the property checks a trait or effect `law` (v0.4 L1).
@@ -630,9 +838,52 @@ pub enum IrRhs {
     /// that already carry at least `k` pending skips here (an `L` from the
     /// callee's tail, behind its own `k` occurrences) get the extra skip.
     Mask { label: EffectKey, behind: u32, body: Box<IrRhs> },
-    /// Run `body` (a call) cancelling one pending `Mask` skip of `label`
-    /// (row contraction at the call site, `Dup[L]`).
-    Dup { label: EffectKey, body: Box<IrRhs> },
+    /// General per-label row coercion: maps a perform of `label` at callee
+    /// skip-depth `d` to `map[d]` if `d < map.len()`, or
+    /// `tail_base + (d - map.len())` otherwise. Covers masking, contraction,
+    /// and parametric row reordering with one rule.
+    Reindex { label: EffectKey, map: Vec<u32>, tail_base: u32, body: Box<IrRhs> },
+}
+
+impl IrRhs {
+    /// Visit the atoms this right-hand side reads directly (not those of a
+    /// nested expression or loop body), through any evidence around it.
+    pub fn atoms_mut(&mut self, f: &mut dyn FnMut(&mut Atom)) {
+        match self {
+            IrRhs::Atom(a) | IrRhs::FieldGet { base: a, .. } | IrRhs::ContractCheck { cond: a, .. } | IrRhs::Assign { value: a, .. } | IrRhs::Break { value: a, .. } => f(a),
+            IrRhs::Construct { args, .. } | IrRhs::Tuple(args) | IrRhs::ArrayLit(args) | IrRhs::CallDirect { args, .. } | IrRhs::Builtin { args, .. } | IrRhs::MakeClosure { captures: args, .. } => args.iter_mut().for_each(f),
+            IrRhs::Record(fs) => fs.iter_mut().for_each(|(_, a)| f(a)),
+            IrRhs::RecordUpdate { base, fields } => {
+                f(base);
+                fields.iter_mut().for_each(|(_, a)| f(a));
+            }
+            IrRhs::CallIndirect { callee, args } => {
+                f(callee);
+                args.iter_mut().for_each(f);
+            }
+            IrRhs::Perform { args, target, .. } => {
+                args.iter_mut().for_each(&mut *f);
+                if let Some(t) = target {
+                    f(t);
+                }
+            }
+            IrRhs::Handle(h) => {
+                if let Some((_, a)) = &mut h.state {
+                    f(a);
+                }
+                let h = &mut **h;
+                for c in std::iter::once(&mut h.body).chain(h.ret.iter_mut()).chain(h.clauses.iter_mut().map(|c| &mut c.handler)).chain(h.finally.iter_mut()) {
+                    c.captures.iter_mut().for_each(&mut *f);
+                }
+            }
+            IrRhs::Resume { k, args } => {
+                f(k);
+                args.iter_mut().for_each(f);
+            }
+            IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => body.atoms_mut(f),
+            IrRhs::Expr(_) | IrRhs::Loop { .. } | IrRhs::Continue { .. } => {}
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -669,17 +920,18 @@ pub struct Closure {
     pub captures: Vec<Atom>,
 }
 
-/// How an operation clause uses its continuation (syntactic, conservative).
-/// Lets back ends pick cheaper strategies for common handler shapes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How an operation clause uses its continuation (see
+/// [`Program::resume_kind`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ResumeKind {
     /// Never resumes (an exception-like abort).
     Never,
     /// Resumes exactly once, as the clause's final action.
     Tail,
-    /// Resumes at most once on every path, not necessarily in tail position.
+    /// Resumes at most once, at any point (a second resume traps).
     Once,
-    /// May resume more than once (multi-shot) or store the continuation.
+    /// A `multi` operation's clause that may resume more than once or keeps
+    /// the continuation.
     Many,
 }
 
@@ -731,7 +983,6 @@ pub struct OpClause {
     /// every operation of the effect.
     pub op: u32,
     pub handler: Closure,
-    pub resume: ResumeKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -871,6 +1122,8 @@ pub enum BuiltinOp {
     BytesToStr,
     /// `prim::panic(msg)`: a trap of category `panic` (v0.6).
     Panic,
+    /// `prim::bounds_trap(msg)`: a trap of category `bounds`.
+    BoundsTrap,
     /// `prim::isolate_run(f)`: `f()` under a trap boundary, a trap becoming
     /// `Err((category, message))` (v0.6, behind `isolate::run`).
     IsolateRun,
@@ -1022,12 +1275,13 @@ pub enum TensorOp {
     ScatterAdd,
     /// `(base, idx, updates, axis)`: `updates` added into `base`.
     ScatterAddInto,
-    /// `(cond: Tensor[Bool], a, b)`: broadcasting; never computes `0 * inf`.
+    /// `(cond: Tensor[Bool], a, b)`, all of one shape (traps otherwise);
+    /// never computes `0 * inf`.
     Select,
     Unary(crate::tensor::ad::UnaryOp),
-    /// `(a, b)`: elementwise with broadcasting.
+    /// `(a, b)` of one shape (traps otherwise): elementwise.
     Binary(crate::tensor::ad::BinaryOp),
-    /// `(a, b) -> Tensor[Bool]`: elementwise with broadcasting.
+    /// `(a, b) -> Tensor[Bool]`: elementwise, as `Binary`.
     Compare(crate::tensor::CmpDir),
     /// `(s: Float, t)`.
     Scale,
@@ -1078,12 +1332,6 @@ impl TensorOp {
             DotGeneral => 6,
         }
     }
-
-    /// Reassociating contractions and reductions (`@exact` rejects them;
-    /// `ker audit` lists them).
-    pub fn is_fast(self) -> bool {
-        matches!(self, TensorOp::MatMul | TensorOp::Bmm | TensorOp::Dot | TensorOp::DotGeneral | TensorOp::Conv2d | TensorOp::Conv2dBackInput | TensorOp::Conv2dBackWeight | TensorOp::ReduceSum | TensorOp::SumAxes(false))
-    }
 }
 
 impl BuiltinOp {
@@ -1113,7 +1361,7 @@ impl BuiltinOp {
             Num(op, _) => op.arity(),
             IntNeg | FloatNeg | Sqrt | Exp | Log | ToFloat | ToInt | Show | ArrayLen | Sum => 1,
             StrByteLen | StrCharLen | StrChars | OpenReadDir | OpenWriteDir | StrTrim | StrFromCodepoint | ParseInt | ParseFloat => 1,
-            Panic | IsolateRun | SharedNew | SharedRead => 1,
+            Panic | BoundsTrap | IsolateRun | SharedNew | SharedRead => 1,
             BytesFromArray | BytesToArray | BytesFromStr | BytesIsUtf8 | BytesToStr => 1,
             TaskScope | DeviceTakeHandle | DeviceTakeErr | DeviceTakeTensor | DeviceTakeOutputs | DeviceTakeDev => 0,
             DeviceOpen | DeviceClose | DeviceSync | DeviceInfo => 1,
@@ -1139,6 +1387,28 @@ impl Program {
         &self.functions[f.index()]
     }
 
+    /// What both back ends say when operation `op` of `effect` is performed
+    /// through a handle whose handler is not running where it is performed
+    /// (`E_PROMPT_EXITED`): that handler has returned, or the code runs
+    /// outside it, in an operation's clause (which runs outside the handlers
+    /// it suspended) or a `par_map` worker. Leaving a `with` block
+    /// (`return`, `break`, `continue`) is such an operation.
+    /// Short enough for the native runtime to carry out of a worker whole
+    /// (159 bytes for the usual names).
+    pub fn prompt_exited_message(&self, effect: EffectIdx, op: u32) -> String {
+        let e = &self.effects[effect.index()];
+        let name = e.ops.get(op as usize).map_or("?", |o| o.name.as_str());
+        match name.strip_prefix("escape_") {
+            Some(leave) if e.name.contains('#') => format!(
+                "This `{leave}` can't leave its `with` block from here: the block has finished, or this runs in an operation's clause or a `par_map` worker, outside the block."
+            ),
+            _ => format!(
+                "`{}.{}` went through a handle whose handler isn't running here: it has returned, or this runs in an operation's clause or a `par_map` worker, outside it.",
+                e.name, name
+            ),
+        }
+    }
+
     pub fn find_function(&self, name: &str) -> Option<&Function> {
         self.functions.iter().find(|f| f.name == name)
     }
@@ -1158,7 +1428,7 @@ impl Program {
 
     /// The standard `Option`, `Result`, `List` types (always present).
     pub fn std_type(&self, name: &str) -> Option<TypeIdx> {
-        self.types.iter().find(|t| t.name == name).map(|t| t.id)
+        self.types.iter().find(|t| t.is_std && t.name == name).map(|t| t.id)
     }
 }
 
@@ -1239,6 +1509,520 @@ impl Function {
         }
         out
     }
+}
+
+// ---------------------------------------------------------------------------
+// What runs
+
+impl Program {
+    /// What running `roots` may execute, both back ends alike: the functions
+    /// they call and the closures they make, then what the program runs
+    /// without a call in their bodies: the initializer of each global they
+    /// read, and each hand-written `Eq` / `Ord` / `Show` impl
+    /// ([`Program::core_impls`]) that a structural operation reaches inside
+    /// the types it is applied to. A closure value that comes in through a
+    /// root's parameters is not included: whoever made it runs it.
+    pub fn runs(&self, roots: &[FnId]) -> Runs<'_> {
+        let mut r = Runs { prog: self, seen: vec![false; self.functions.len()], order: Vec::new(), data: Vec::new() };
+        roots.iter().for_each(|f| r.call(*f));
+        r.drain();
+        r
+    }
+
+    /// What running the program runs: `main` after every global's
+    /// initializer (all of them run before it starts).
+    pub fn run_roots(&self) -> Vec<FnId> {
+        self.globals.iter().map(|g| g.init).chain(self.entry).collect()
+    }
+
+    /// What checking property `p` runs: its body and the `from_array` of
+    /// each generated collection (also when shrinking). A counterexample is
+    /// printed without user code. What an effect law's comparison runs is
+    /// not included: it depends on the values the run compares.
+    pub fn prop_runs(&self, p: &PropDef) -> Runs<'_> {
+        let mut roots = vec![p.func];
+        roots.extend(p.collections.iter().map(|(_, f)| *f));
+        self.runs(&roots)
+    }
+}
+
+/// The functions some code may run ([`Program::runs`]), in the order the
+/// walk met them.
+pub struct Runs<'p> {
+    prog: &'p Program,
+    seen: Vec<bool>,
+    order: Vec<FnId>,
+    /// The data type instantiations whose core impls were added: `None`
+    /// arguments for a nested data type (any instantiation).
+    data: Vec<(TypeIdx, Option<Vec<IrType>>, CoreTrait)>,
+}
+
+impl Runs<'_> {
+    pub fn functions(&self) -> &[FnId] {
+        &self.order
+    }
+
+    /// The first builtin of a kind `pick` accepts that the code runs, with
+    /// the function it is in and the local it binds.
+    pub fn find_builtin<T>(&self, mut pick: impl FnMut(BuiltinOp, &[IrType]) -> Option<T>) -> Option<(FnId, LocalId, T)> {
+        self.order.iter().find_map(|f| {
+            let mut hit = None;
+            each_let(&self.prog.functions[f.index()].body, &mut |var, _, r| {
+                if let (None, IrRhs::Builtin { op, arg_types, .. }) = (&hit, r) {
+                    hit = pick(*op, arg_types).map(|h| (*f, var, h));
+                }
+            });
+            hit
+        })
+    }
+
+    fn call(&mut self, f: FnId) {
+        if self.seen.get(f.index()) == Some(&false) {
+            self.seen[f.index()] = true;
+            self.order.push(f);
+        }
+    }
+
+    fn drain(&mut self) {
+        let mut k = 0;
+        while let Some(&f) = self.order.get(k) {
+            let prog = self.prog;
+            let mut found: Vec<FnId> = Vec::new();
+            let mut sites: Vec<(CoreTrait, &IrType)> = Vec::new();
+            each_rhs(&prog.functions[f.index()].body, &mut |r| {
+                each_fn_ref(r, &mut |g| found.push(g));
+                match r {
+                    IrRhs::Builtin { op, arg_types, .. } => {
+                        let (hook, at) = match op {
+                            BuiltinOp::Compare(CmpOp::Eq | CmpOp::Ne) => (CoreTrait::Eq, 0),
+                            BuiltinOp::Compare(_) | BuiltinOp::TotalCmp => (CoreTrait::Ord, 0),
+                            BuiltinOp::Show | BuiltinOp::FormatSpec => (CoreTrait::Show, 0),
+                            BuiltinOp::DebugTrace => (CoreTrait::Show, 1),
+                            _ => return,
+                        };
+                        sites.extend(arg_types.get(at).map(|t| (hook, t)));
+                    }
+                    _ => {}
+                }
+            });
+            each_atom(&prog.functions[f.index()].body, &mut |a| {
+                if let Atom::Global(g) = a {
+                    found.extend(prog.globals.get(g.index()).map(|g| g.init));
+                }
+            });
+            found.into_iter().for_each(|g| self.call(g));
+            for (hook, t) in sites {
+                self.structural(hook, t);
+            }
+            k += 1;
+        }
+    }
+
+    /// A structural operation on values of type `t` that calls the core
+    /// impls of `hook` (`==` its `Eq`, the order its `Ord`, `show` its
+    /// `Show`): those it may call inside them, the way the evaluator finds
+    /// them (by data type and Core IR arguments). Where one answers, the
+    /// runtime calls it and never looks at the fields.
+    fn structural(&mut self, hook: CoreTrait, t: &IrType) {
+        let prog = self.prog;
+        if prog.core_impls.is_empty() {
+            return;
+        }
+        let mut work: Vec<IrType> = vec![t.clone()];
+        while let Some(t) = work.pop() {
+            match t {
+                IrType::Adt(ty, args) => {
+                    let Some(td) = prog.types.get(ty.index()) else { continue };
+                    let key = td.nested.is_none().then(|| args.clone());
+                    if self.data.iter().any(|(t, a, k)| *t == ty && *k == hook && (a.is_none() || *a == key)) {
+                        continue;
+                    }
+                    self.data.push((ty, key.clone(), hook));
+                    let mut answers = false;
+                    for c in prog.core_impls.iter().filter(|c| c.ty == ty && c.trait_ == hook && key.as_ref().is_none_or(|a| type_args_match(&c.args, a))) {
+                        self.call(c.func);
+                        answers |= key.is_some();
+                    }
+                    if answers {
+                        continue;
+                    }
+                    let fields = td.ctors.iter().flat_map(|c| &c.fields);
+                    if key.is_some() {
+                        // What the runtime visits: the fields at these arguments.
+                        work.extend(fields.map(|f| f.subst(&args)));
+                    } else {
+                        // A nested data type's fields wrap its arguments at
+                        // instantiations nobody knows: walk the arguments too.
+                        work.extend(fields.cloned());
+                        work.extend(args);
+                    }
+                }
+                IrType::Array(e) => work.push(*e),
+                IrType::Tuple(ts) => work.extend(ts),
+                IrType::Record(fs) | IrType::OpenRecord(fs, _) => work.extend(fs.into_iter().map(|(_, t)| t)),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Every function a right-hand side refers to: the callee of a direct
+/// call, a closure's code, a handler's body and clauses.
+pub fn each_fn_ref(r: &IrRhs, f: &mut dyn FnMut(FnId)) {
+    match r {
+        IrRhs::MakeClosure { func, .. } | IrRhs::CallDirect { func, .. } => f(*func),
+        IrRhs::Handle(h) => {
+            f(h.body.func);
+            h.ret.iter().chain(&h.finally).chain(h.clauses.iter().map(|c| &c.handler)).for_each(|c| f(c.func));
+        }
+        _ => {}
+    }
+}
+
+/// Visit every atom an rhs reads directly (not nested expressions).
+pub fn rhs_atoms(r: &IrRhs, f: &mut dyn FnMut(&Atom)) {
+    match r {
+        IrRhs::Atom(a) | IrRhs::FieldGet { base: a, .. } | IrRhs::ContractCheck { cond: a, .. } | IrRhs::Assign { value: a, .. } | IrRhs::Break { value: a, .. } => f(a),
+        IrRhs::Construct { args, .. } | IrRhs::Tuple(args) | IrRhs::ArrayLit(args) | IrRhs::CallDirect { args, .. } | IrRhs::Builtin { args, .. } | IrRhs::MakeClosure { captures: args, .. } => args.iter().for_each(f),
+        IrRhs::Record(fs) => fs.iter().for_each(|(_, a)| f(a)),
+        IrRhs::RecordUpdate { base, fields } => {
+            f(base);
+            fields.iter().for_each(|(_, a)| f(a));
+        }
+        IrRhs::CallIndirect { callee, args } => {
+            f(callee);
+            args.iter().for_each(f);
+        }
+        IrRhs::Perform { args, target, .. } => {
+            args.iter().for_each(&mut *f);
+            if let Some(t) = target {
+                f(t);
+            }
+        }
+        IrRhs::Handle(h) => {
+            if let Some((_, a)) = &h.state {
+                f(a);
+            }
+            for c in std::iter::once(&h.body).chain(h.ret.iter()).chain(h.clauses.iter().map(|c| &c.handler)).chain(h.finally.iter()) {
+                c.captures.iter().for_each(&mut *f);
+            }
+        }
+        IrRhs::Resume { k, args } => {
+            f(k);
+            args.iter().for_each(f);
+        }
+        IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => rhs_atoms(body, f),
+        IrRhs::Expr(_) | IrRhs::Loop { .. } | IrRhs::Continue { .. } => {}
+    }
+}
+
+/// Visit every atom of an expression.
+pub fn each_atom(e: &IrExpr, f: &mut dyn FnMut(&Atom)) {
+    each_rhs(e, &mut |r| rhs_atoms(r, f));
+    let mut work = vec![e];
+    while let Some(cur) = work.pop() {
+        match cur {
+            IrExpr::Let { rhs, body, .. } => {
+                if let IrRhs::Expr(inner) | IrRhs::Loop { body: inner, .. } = rhs {
+                    work.push(inner);
+                }
+                work.push(body);
+            }
+            IrExpr::Switch { scrut, arms, default, .. } => {
+                f(scrut);
+                work.extend(arms.iter().map(|a| &a.body));
+                work.extend(default.as_deref());
+            }
+            IrExpr::Atom(x) => f(x),
+            IrExpr::Trap { .. } | IrExpr::Hole { .. } => {}
+        }
+    }
+}
+
+/// Every right-hand side in an expression, those nested in another and
+/// under evidence included.
+pub fn each_rhs<'a>(e: &'a IrExpr, f: &mut dyn FnMut(&'a IrRhs)) {
+    each_let(e, &mut |_, _, r| f(r));
+}
+
+/// [`each_rhs`], with the local each right-hand side binds and its type.
+pub fn each_let<'a>(e: &'a IrExpr, f: &mut dyn FnMut(LocalId, &'a IrType, &'a IrRhs)) {
+    let mut work: Vec<&IrExpr> = vec![e];
+    while let Some(mut cur) = work.pop() {
+        loop {
+            match cur {
+                IrExpr::Let { var, ty, rhs, body } => {
+                    let mut r = rhs;
+                    loop {
+                        f(*var, ty, r);
+                        match r {
+                            IrRhs::Expr(inner) | IrRhs::Loop { body: inner, .. } => {
+                                work.push(inner);
+                                break;
+                            }
+                            IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => r = body,
+                            _ => break,
+                        }
+                    }
+                    cur = body;
+                }
+                IrExpr::Switch { arms, default, .. } => {
+                    work.extend(arms.iter().map(|a| &a.body));
+                    work.extend(default.as_deref());
+                    break;
+                }
+                IrExpr::Atom(_) | IrExpr::Trap { .. } | IrExpr::Hole { .. } => break,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Function values from outside
+
+/// Where a function value can come into code from outside it: a parameter
+/// or capture (by index) of one of the functions it starts from, or a
+/// `Shared` cell, which any thread may have filled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inlet {
+    Param(FnId, usize),
+    Capture(FnId, usize),
+    Shared,
+}
+
+impl Program {
+    /// The type of `field` of a value of type `base`, if `base` has it.
+    pub fn field_type(&self, base: &IrType, field: &Field) -> Option<IrType> {
+        match (field, base) {
+            (Field::Index(i), IrType::Tuple(ts)) => ts.get(*i as usize).cloned(),
+            (Field::Label(n), IrType::Record(fs)) => fs.iter().find(|f| f.0 == *n).map(|f| f.1.clone()),
+            (Field::Ctor(i), IrType::Adt(t, args)) => self.types.get(t.index())?.ctors.first()?.fields.get(*i as usize).map(|f| f.subst(args)),
+            _ => None,
+        }
+    }
+
+    /// The function and continuation types a value of type `t` may hold,
+    /// inside data too; `[None]` when it may hold any (an erased type, or a
+    /// nested data type, which has no fixed set of field types).
+    ///
+    /// A scoped handler's handle holds what its operations answer with: a
+    /// captured `var` that holds a function is reached through one.
+    pub fn fn_types(&self, t: &IrType) -> Vec<Option<IrType>> {
+        let (mut out, mut seen, mut caps, mut work) = (Vec::new(), Vec::new(), Vec::new(), vec![t.clone()]);
+        while let Some(t) = work.pop() {
+            match t {
+                IrType::Fn(..) | IrType::Cont(..) if !out.contains(&Some(t.clone())) => out.push(Some(t)),
+                IrType::Erased | IrType::Param(_) | IrType::ParamValue(_) => return vec![None],
+                IrType::Cap(e) if !caps.contains(&e) => {
+                    work.extend(self.effects.get(e.index()).into_iter().flat_map(|e| &e.ops).map(|o| o.ret.clone()));
+                    caps.push(e);
+                }
+                IrType::Array(e) => work.push(*e),
+                IrType::Tuple(ts) => work.extend(ts),
+                IrType::Record(fs) | IrType::OpenRecord(fs, _) => work.extend(fs.into_iter().map(|(_, t)| t)),
+                IrType::Adt(ty, args) => match self.types.get(ty.index()) {
+                    Some(td) if td.nested.is_some() => return vec![None],
+                    Some(td) if !seen.contains(&(ty, args.clone())) => {
+                        work.extend(td.ctors.iter().flat_map(|c| &c.fields).map(|f| f.subst(&args)));
+                        seen.push((ty, args));
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+impl Runs<'_> {
+    /// The calls through a function value (`CallIndirect`, `Resume`, and
+    /// `isolate::run` of its closure) in what runs from `entries` that may
+    /// run a function from outside them: the function and local of each
+    /// call, and the inlet whose function types ([`Program::fn_types`])
+    /// include the callee's (the callee's own inlet first).
+    ///
+    /// Every call in Core is to a known function, a builtin, or a function
+    /// value, and a function value met while the code runs was made by code
+    /// it runs (a global's initializer included) or came in, which it can do
+    /// only through an [`Inlet`]. Nothing else hands it one: a caller's
+    /// handler resumes it only with the answer to an operation it performs,
+    /// a handler inside it and the tasks it spawns are code it runs, and C
+    /// cannot make a Ker function.
+    pub fn outside_calls(&self, entries: &[FnId]) -> Vec<(FnId, LocalId, Inlet)> {
+        let p = self.prog;
+        let mut inlets: Vec<(Inlet, Option<(FnId, LocalId)>, Vec<Option<IrType>>)> = Vec::new();
+        for &g in entries {
+            let f = &p.functions[g.index()];
+            inlets.extend(f.captures.iter().enumerate().map(|(i, (l, t))| (Inlet::Capture(g, i), Some((g, *l)), p.fn_types(t))));
+            inlets.extend(f.params.iter().enumerate().map(|(i, (l, t))| (Inlet::Param(g, i), Some((g, *l)), p.fn_types(t))));
+        }
+        // Each call with its callee local, if any, and the callee's type.
+        let mut calls = Vec::new();
+        for &g in &self.order {
+            let f = &p.functions[g.index()];
+            let mut here = Vec::new();
+            each_let(&f.body, &mut |var, ty, rhs| match rhs {
+                IrRhs::CallIndirect { callee, .. } | IrRhs::Resume { k: callee, .. } => here.push((var, callee)),
+                IrRhs::Builtin { op: BuiltinOp::IsolateRun, args, .. } => here.extend(args.first().map(|a| (var, a))),
+                IrRhs::Builtin { op: BuiltinOp::SharedRead | BuiltinOp::SharedSwap, .. } => inlets.push((Inlet::Shared, None, p.fn_types(ty))),
+                _ => {}
+            });
+            let types = if here.is_empty() { Vec::new() } else { f.local_types() };
+            calls.extend(here.into_iter().map(|(var, callee)| match callee {
+                Atom::Local(l) => (g, var, Some(*l), types.get(l.index()).cloned().flatten()),
+                Atom::Global(x) => (g, var, None, p.globals.get(x.index()).map(|x| x.ty.clone())),
+                _ => (g, var, None, None),
+            }));
+        }
+        inlets.retain(|w| !w.2.is_empty());
+        let made = self.made_here(entries);
+        let mut out = Vec::new();
+        for (g, var, local, ty) in calls {
+            if local.is_some_and(|l| made(g, l)) {
+                continue;
+            }
+            let ty = ty.unwrap_or(IrType::Erased);
+            let own = inlets.iter().find(|w| local.is_some_and(|l| w.1 == Some((g, l))));
+            let any = || inlets.iter().find(|w| ty == IrType::Erased || w.2.iter().any(|t| t.as_ref().is_none_or(|t| *t == ty)));
+            out.extend(own.or_else(any).map(|w| (g, var, w.0)));
+        }
+        out
+    }
+
+    /// Whether local `l` of function `g` in what runs from `entries` can
+    /// hold only a closure that code it runs made (`MakeClosure`: a lambda,
+    /// a named function, a local `fn`), whose function is then code it runs
+    /// too ([`Program::runs`] follows every closure a function makes).
+    ///
+    /// A local's sources are followed through copies, the branches of a
+    /// join (a nested expression's results, a loop's `break`s, a `var`'s
+    /// assignments), the captures of the closures made of a function, the
+    /// parameters of a function no closure is made of and called only
+    /// directly from what runs, and the results of a direct call. Anything
+    /// else is unknown: data read out, an indirect call's or a handler's
+    /// result, a global, an entry's parameters and captures, a function the
+    /// runtime calls (a core impl). It answers yes when every source a
+    /// local can be traced to is a closure made there: a least fixed point
+    /// from those closures, so a cycle with none in it is unknown.
+    fn made_here(&self, entries: &[FnId]) -> impl Fn(FnId, LocalId) -> bool + '_ {
+        enum From {
+            Made,
+            Unknown,
+            Node(usize),
+        }
+        let p = self.prog;
+        // One node per local of each function, then one for what it returns.
+        let mut base: Vec<Option<usize>> = vec![None; p.functions.len()];
+        let mut n = 0;
+        for &g in &self.order {
+            base[g.index()] = Some(n);
+            n += p.functions[g.index()].num_locals as usize + 1;
+        }
+        let local = |g: FnId, l: LocalId| base[g.index()].filter(|_| l.0 < p.functions[g.index()].num_locals).map(|b| b + l.index());
+        let ret = |g: FnId| base[g.index()].map(|b| b + p.functions[g.index()].num_locals as usize);
+        let mut defs: Vec<Vec<From>> = (0..n).map(|_| Vec::new()).collect();
+        let mut def = |to: Option<usize>, from: From| {
+            if let Some(i) = to {
+                defs[i].push(from);
+            }
+        };
+        let slots = |h: FnId| {
+            let f = &p.functions[h.index()];
+            f.captures.iter().chain(&f.params).map(|(l, _)| *l).collect::<Vec<_>>()
+        };
+        for &g in &self.order {
+            let f = &p.functions[g.index()];
+            let atom = |a: &Atom| match a {
+                Atom::Local(l) => local(g, *l).map_or(From::Unknown, From::Node),
+                _ => From::Unknown,
+            };
+            if entries.contains(&g) || p.core_impls.iter().any(|c| c.func == g) {
+                slots(g).into_iter().for_each(|l| def(local(g, l), From::Unknown));
+            }
+            // A closure's captures are its own; its parameters, whoever
+            // calls it.
+            let closure = |h: FnId, caps: &[Atom], def: &mut dyn FnMut(Option<usize>, From)| {
+                for (i, l) in slots(h).into_iter().enumerate() {
+                    def(local(h, l), caps.get(i).filter(|_| i < p.functions[h.index()].captures.len()).map_or(From::Unknown, atom));
+                }
+            };
+            let mut breaks: Vec<(u32, &Atom)> = Vec::new();
+            each_rhs(&f.body, &mut |r| {
+                if let IrRhs::Break { id, value } = r {
+                    breaks.push((*id, value));
+                }
+            });
+            each_let(&f.body, &mut |var, _, rhs| match rhs {
+                IrRhs::Atom(a) => def(local(g, var), atom(a)),
+                IrRhs::MakeClosure { func, captures } => {
+                    def(local(g, var), From::Made);
+                    closure(*func, captures, &mut def);
+                }
+                IrRhs::CallDirect { func, args } => {
+                    def(local(g, var), ret(*func).map_or(From::Unknown, From::Node));
+                    slots(*func).into_iter().zip(args).for_each(|(l, a)| def(local(*func, l), atom(a)));
+                }
+                IrRhs::Handle(h) => {
+                    def(local(g, var), From::Unknown);
+                    for c in std::iter::once(&h.body).chain(&h.ret).chain(h.clauses.iter().map(|c| &c.handler)).chain(&h.finally) {
+                        closure(c.func, &c.captures, &mut def);
+                    }
+                }
+                IrRhs::Expr(e) => results(e).into_iter().for_each(|a| def(local(g, var), atom(a))),
+                IrRhs::Loop { id, .. } => breaks.iter().filter(|b| b.0 == *id).for_each(|b| def(local(g, var), atom(b.1))),
+                IrRhs::Assign { var: v, value } => {
+                    def(local(g, *v), atom(value));
+                    def(local(g, var), From::Unknown);
+                }
+                // Its body binds the same local.
+                IrRhs::Mask { .. } | IrRhs::Reindex { .. } => {}
+                _ => def(local(g, var), From::Unknown),
+            });
+            results(&f.body).into_iter().for_each(|a| def(ret(g), atom(a)));
+        }
+        // What each node can be traced to: bit 1 a closure made there, bit
+        // 2 anything else (a node with no source too).
+        let mut reach = vec![0u8; n];
+        let mut users: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (i, ds) in defs.iter().enumerate() {
+            reach[i] = if ds.is_empty() { 2 } else { 0 };
+            for d in ds {
+                match d {
+                    From::Made => reach[i] |= 1,
+                    From::Unknown => reach[i] |= 2,
+                    From::Node(m) => users[*m].push(i),
+                }
+            }
+        }
+        let mut work: Vec<usize> = (0..n).filter(|&i| reach[i] != 0).collect();
+        while let Some(i) = work.pop() {
+            for &u in &users[i] {
+                if reach[u] | reach[i] != reach[u] {
+                    reach[u] |= reach[i];
+                    work.push(u);
+                }
+            }
+        }
+        move |g: FnId, l: LocalId| base[g.index()].is_some_and(|b| l.0 < p.functions[g.index()].num_locals && reach[b + l.index()] == 1)
+    }
+}
+
+/// The atoms an expression can evaluate to: those in tail position.
+fn results(e: &IrExpr) -> Vec<&Atom> {
+    let (mut out, mut work) = (Vec::new(), vec![e]);
+    while let Some(e) = work.pop() {
+        match e {
+            IrExpr::Let { body, .. } => work.push(body),
+            IrExpr::Switch { arms, default, .. } => {
+                work.extend(arms.iter().map(|a| &a.body));
+                work.extend(default.as_deref());
+            }
+            IrExpr::Atom(a) => out.push(a),
+            IrExpr::Trap { .. } | IrExpr::Hole { .. } => {}
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1541,9 +2325,9 @@ impl Verifier<'_> {
                     self.err(format!("continue of loop {} outside it", id));
                 }
             }
-            IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => {
+            IrRhs::Mask { body, .. } | IrRhs::Reindex { body, .. } => {
                 if matches!(**body, IrRhs::Expr(_) | IrRhs::Loop { .. } | IrRhs::Assign { .. } | IrRhs::Break { .. } | IrRhs::Continue { .. }) {
-                    self.err("mask/dup must wrap a call".into());
+                    self.err("mask/reindex must wrap a call".into());
                 }
                 self.rhs(body);
             }
@@ -1571,6 +2355,7 @@ impl fmt::Display for IrType {
             IrType::Bool => write!(f, "Bool"),
             IrType::String => write!(f, "String"),
             IrType::Unit => write!(f, "Unit"),
+            IrType::Never => write!(f, "Never"),
             IrType::I8 => write!(f, "I8"),
             IrType::I16 => write!(f, "I16"),
             IrType::I32 => write!(f, "I32"),
@@ -1602,6 +2387,19 @@ impl fmt::Display for IrType {
                 }
                 write!(f, "}}")
             }
+            IrType::OpenRecord(fs, tail) => {
+                write!(f, "{{")?;
+                for (i, (n, t)) in fs.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}: {}", n, t)?;
+                }
+                if !fs.is_empty() {
+                    write!(f, " ")?;
+                }
+                write!(f, "| '{}}}", tail)
+            }
             IrType::Adt(id, ts) => {
                 write!(f, "T{}", id.0)?;
                 if !ts.is_empty() {
@@ -1622,7 +2420,12 @@ impl fmt::Display for IrType {
                 write!(f, ") -> {}", r)
             }
             IrType::Param(i) => write!(f, "'{}", i),
+            IrType::ParamValue(i) => write!(f, "value['{}]", i),
             IrType::Erased => write!(f, "?"),
+            IrType::TensorOf(d, s) => write!(f, "Tensor[{}, {}]", d, s),
+            IrType::IndexSet(n, v) if *n < 0 => write!(f, "Ix[?, {}]", v),
+            IrType::IndexSet(n, v) => write!(f, "Ix[{}, {}]", n, v),
+            IrType::Dtype(d) => write!(f, "{}", d.name()),
         }
     }
 }
@@ -1696,7 +2499,7 @@ impl Program {
                 }
                 for c in &h.clauses {
                     let oname = self.effects.get(h.effect.index()).and_then(|e| e.ops.get(c.op as usize)).map(|o| o.name.clone()).unwrap_or_default();
-                    write!(out, "\n{}  {} [{}] => {}", "  ".repeat(ind), oname, c.resume.as_str(), self.closure_str(&c.handler)).unwrap();
+                    write!(out, "\n{}  {} [{}] => {}", "  ".repeat(ind), oname, self.resume_kind(h, c).as_str(), self.closure_str(&c.handler)).unwrap();
                 }
             }
             IrRhs::Resume { k, args } => write!(out, "resume {}({})", k, atoms(args)).unwrap(),
@@ -1714,11 +2517,12 @@ impl Program {
             IrRhs::Assign { var, value } => write!(out, "assign %{} := {}", var.0, value).unwrap(),
             IrRhs::Break { id, value } => write!(out, "break#{} {}", id, value).unwrap(),
             IrRhs::Continue { id } => write!(out, "continue#{}", id).unwrap(),
-            IrRhs::Mask { label, body, .. } | IrRhs::Dup { label, body } => {
+            IrRhs::Mask { label, body, .. } | IrRhs::Reindex { label, body, .. } => {
                 let kw = match r {
                     IrRhs::Mask { behind: 0, .. } => "mask".to_string(),
                     IrRhs::Mask { behind, .. } => format!("mask_behind{}", behind),
-                    _ => "dup".to_string(),
+                    IrRhs::Reindex { map, tail_base, .. } => format!("reindex({:?}+{})", map, tail_base),
+                    _ => unreachable!("matched Mask or Reindex above"),
                 };
                 let ename = self.effects.get(label.effect.index()).map(|e| e.name.clone()).unwrap_or_default();
                 write!(out, "{} {}[{}] ", kw, ename, label.args.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ")).unwrap();

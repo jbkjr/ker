@@ -1093,11 +1093,14 @@ theorem floorDiv_lt_self {n k : Int} (hn : 0 < n) (hk : 2 ≤ k) : 0 ≤ floorDi
   rw [ite_eq_right (by omega)]
   omega
 
-/-! ## Difference logic (`Env::diff_ub`): transitivity with checked addition
+/-! ## Difference logic (`DiffGraph::shortest_from`): transitivity with checked addition
 
 Edges are `u - v <= w` over atom values, with `i128` weights; a relaxation
 step adds weights with `checked_add` and skips a sum that leaves `i128`
-(a saturated sum would be a different, tighter number). -/
+(a saturated sum would be a different, tighter number). This proves that
+every distance the solver stores bounds `src - v`. It does not model the
+queue, termination, negative-cycle detection, which facts the environment
+holds, or how they are invalidated and renamed. -/
 
 def MIN128 : Int := -170141183460469231731687303715884105728
 def MAX128 : Int := 170141183460469231731687303715884105727
@@ -1128,7 +1131,7 @@ def lastAtom : Int → List (Int × Int) → Int
   | cur, [] => cur
   | _, (v, _) :: rest => lastAtom v rest
 
-/-- `diff_ub`'s answer is the weight of a real path, so it bounds `src - dst`. -/
+/-- A stored distance is the weight of a real path, so it bounds `src - dst`. -/
 theorem relaxPath_sound (src : Int) : ∀ (path : List (Int × Int)) (cur d r : Int),
     src - cur ≤ d → EdgesHold cur path → relaxPath d path = some r → src - lastAtom cur path ≤ r := by
   intro path
@@ -1150,7 +1153,7 @@ theorem relaxPath_sound (src : Int) : ∀ (path : List (Int × Int)) (cur d r : 
       simp only [Option.bind] at h
       exact ih v d' r (diff_trans hd hcv hc) hrest h
 
-/-- `add_edge` / `diff_ub` store `-1` for a `0` bound against an atom known
+/-- `add_edge` / `diff_ub` / `diff_graph` store `-1` for a `0` bound against an atom known
 to be non-zero (`Zero - v <= 0` and `v != 0`, or `u - Zero <= 0` and `u != 0`). -/
 theorem neq_zero_tighten_lo {v : Int} (h : 0 - v ≤ 0) (hne : v ≠ 0) : 0 - v ≤ -1 := by
   omega

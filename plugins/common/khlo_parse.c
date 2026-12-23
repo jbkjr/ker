@@ -1,4 +1,5 @@
 #include "khlo_parse.h"
+#include "../../runtime/rt_round.h"
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
@@ -123,21 +124,12 @@ float khlo_f16_to_f32(uint16_t h) {
     return u32_to_f32(sign | ((exp + 112u) << 23) | (man << 13));
 }
 
-static float f64_to_f32_round_odd(double x) {
-    if (!isfinite(x)) return (float)x;
-    float t = (float)x;
-    if ((double)t == x) return t;
-    uint32_t bits = f32_to_u32(t);
-    if (fabs((double)t) > fabs(x)) bits -= 1u;
-    return u32_to_f32(bits | 1u);
-}
-
 uint16_t khlo_f64_to_bf16(double x) {
-    return khlo_f32_to_bf16(f64_to_f32_round_odd(x));
+    return khlo_f32_to_bf16(ker_f64_to_f32_round_odd(x));
 }
 
 uint16_t khlo_f64_to_f16(double x) {
-    return khlo_f32_to_f16(f64_to_f32_round_odd(x));
+    return khlo_f32_to_f16(ker_f64_to_f32_round_odd(x));
 }
 
 /* =========================================================================

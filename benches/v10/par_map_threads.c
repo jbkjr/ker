@@ -63,11 +63,11 @@ int main(int argc, char **argv) {
         KtPool *pool = kt_pool_new(threads);
         if (!pool) { fprintf(stderr, "kt_pool_new(%u) failed\n", threads); return 2; }
         // Warmup
-        KtStorage *warm = kt_par_map(ctx, pool, in, work_fn, NULL, &aux, KT_DTYPE_I64);
+        KtStorage *warm = kt_par_map(ctx, pool, in, work_fn, NULL, &aux, KT_DTYPE_I64, 0);
         kt_drop(ctx, &warm->h);
 
         double t0 = now_ms();
-        KtStorage *out = kt_par_map(ctx, pool, in, work_fn, NULL, &aux, KT_DTYPE_I64);
+        KtStorage *out = kt_par_map(ctx, pool, in, work_fn, NULL, &aux, KT_DTYPE_I64, 0);
         double t1 = now_ms();
 
         const int64_t *data = (const int64_t *)out->data;

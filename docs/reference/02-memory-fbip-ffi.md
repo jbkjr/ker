@@ -77,7 +77,7 @@ fn main() ! Console {
 }
 ```
 
-`ker check` accepts the annotation, but the native build performs the allocation verification. Checked integer addition may still overflow; zero allocation does not imply trap-free execution. Positive budgets (`@fbip(n)` for `n > 0`) and `@kernel` remain reserved for later milestones.
+`ker check` accepts the annotation, but the native build performs the allocation verification. Checked integer addition may still overflow; zero allocation does not imply trap-free execution. Positive budgets (`@fbip(n)` for `n > 0`) remain reserved (`E_RESERVED_ATTRIBUTE`). `@fbip` and `@tco` (section 1.3) may mark any function: a top-level one, a local `fn`, an impl method or a trait method's default body.
 
 The guarantee is stated *at entry*: it holds for a call whose consumed parameters are uniquely owned when the call starts, which the verifier establishes at each native call site. Reuse itself is still checked at run time, so a value that turns out to be shared is copied rather than overwritten. One case reaches an annotated function with shared input although every call site passes a unique value: a computation resumed from a `multi` continuation. Resuming shares everything the continuation captured with the continuation itself (so it can be resumed again), so an `@fbip(0)` function running in a resumed copy finds its input shared and falls back to allocating a copy, on every resume. The result is correct and memory safe, but the zero-allocation guarantee does not extend across a `multi` resume.
 
@@ -122,6 +122,8 @@ fn main() ! Console {
   println(show(hop(100000)))
 }
 ```
+
+A call in the scope of a `var` that a closure, handler or `with` captures is not a tail call, even as the last thing in its block: the variable is held by a handler that ends with the block. Compute the value the call needs in a helper function or an inner block, so that the `var`'s scope ends before the call.
 
 A large cycle, or one whose members perform effect operations, is not merged into one loop (that would copy every member into every other); its members pass each step to the trampoline instead, which also runs in constant stack space. A step carries up to 64 arguments, including structs and tuples passed by value.
 
@@ -459,8 +461,9 @@ Typed scalar values cross directly. Two-float pairs use `KtAbiDual` (Python `Dua
 
 Every export validates its arguments before running Ker code, and a rejected argument is a trap (`KT_STATUS_TRAP`, error code `KT_ERR_INVALID`) that poisons only that context:
 
-- a handle must be a live object of the same context and of the parameter's type: NULL, a freed or already-dropped handle, one from another context, or one of another type is rejected;
+- a handle must name an object that this context has returned at the parameter's type and that the host still holds a handle to from this context. NULL and any other handle are rejected, and so is a handle already dropped, as long as its memory has not been reused. A handle is the address of its object, and an object may have several types (the `None` of `Option[Int]` and of `Option[Fin[3]]` is one object): while the host holds any handle to it, the object is accepted at every type it was returned at. A value with no fields of its own (`None`, `Nil`, a function that captures nothing) is one object in every context, so its handle from one context is also valid in another that has returned it. Such an object never changes and holds nothing that belongs to a context. Every other object belongs to one context, and its handle is rejected in the others. A dropped handle must never be used again: the context may reuse its address for a new object, which the check then accepts;
 - a `Char` must be a Unicode scalar value (not a surrogate, at most `0x10FFFF`);
+- a `Fin[n]` must be in the range `0` to `n - 1`;
 - a `KtBytesView` or `KtF64Slice` with a NULL `data` pointer must have length 0.
 
 A `Bool` argument is normalised: any nonzero byte is `true`. A host owns each handle an export returns and must release it once with `kt_handle_drop`; the handle stays valid until then (or until the context traps or is freed). Dropping 100,000 handles in a loop leaves the context's `live_bytes` where it started.
@@ -487,7 +490,7 @@ pub extern "C" {
 
 Each `fn` names its C symbol (the Ker name, or the string after `=`) and carries the operation-less `Foreign` effect. A block or an item may be `pub`.
 
-**Where externs may appear.** Only in a package whose `ker.toml` has a non-empty `[native]` table (`E_EXTERN_NO_NATIVE`), so every package that reaches C needs `NativeFFI`, and its callers need `Foreign`, granted in `ker.caps` and pinned to its digest. The ABI string must be `"C"` (`E_EXTERN_ABI`). A symbol may not be `main`, a `kt_` runtime name, or a C11/POSIX reserved name such as `malloc`, `free`, `getenv`, `system` or `sqrt` (`E_EXTERN_SYMBOL`): wrap a libc function in a package shim with its own prefix. A symbol is declared once per package (`E_EXTERN_DUPLICATE`). A single file has no `[native]` table, so it cannot declare externs:
+**Where externs may appear.** Only in a package whose `ker.toml` has a non-empty `[native]` table (`E_EXTERN_NO_NATIVE`), so every package that reaches C needs `NativeFFI`, and its callers need `Foreign`, granted in `ker.caps` and pinned to its digest. The ABI string must be `"C"` (`E_EXTERN_ABI`). A symbol may not be `main`, a `kt_` runtime name, or a C11/POSIX reserved name such as `malloc`, `free`, `getenv`, `system` or `sqrt` (`E_EXTERN_SYMBOL`): wrap a libc function in a package shim with its own prefix. A symbol is declared once per package (`E_EXTERN_DUPLICATE`), and a handle's drop function (`type T drop f`) may not also be declared as a callable `fn`, in this package or another (`E_EXTERN_DUPLICATE`; close a handle early with `ffi::close(h)`). A single file has no `[native]` table, so it cannot declare externs:
 
 ```ker,compile_fail
 extern "C" {
@@ -499,7 +502,7 @@ fn main() ! {Console, Foreign} {
 }
 ```
 
-**The header is the authority.** A package with externs must list its C headers in `[native] headers` (`E_EXTERN_NO_HEADER`). At build time Ker compiles a check unit that includes those headers and redeclares every extern's exact C prototype, so a mismatch between the Ker declaration and the C header (a wrong width, a missing parameter) fails the build with `E_EXTERN_SIG_MISMATCH` instead of corrupting the stack at run time.
+**The header is the authority.** A package with externs must list its C headers in `[native] headers` (`E_EXTERN_NO_HEADER`). At build time Ker compiles a check unit that includes those headers and redeclares every extern's exact C prototype, so a mismatch between the Ker declaration and the C header (a wrong width, a missing parameter) fails the build with `E_EXTERN_SIG_MISMATCH` instead of corrupting the stack at run time. Two packages that declare one C symbol with different prototypes fail the same way.
 
 **Marshaling.**
 
@@ -517,13 +520,13 @@ Callbacks, variadic functions, raw pointers, C structs, `String` results and a s
 
 **Foreign handles.** A pointer C returns for `type T drop f` never becomes a Ker value. The runtime stores it in a per-context handle table and gives Ker an unguessable 63-bit ID tagged with its type; `T` is opaque, distinct from every other handle type, and neither `Send`, `Eq` nor data. The pointer is passed back to C only for a live ID of the right type from the same context; a stale, closed, wrong-type or foreign-context ID traps before any C runs. `f(ptr)` runs exactly once: at the handle's last use (Perceus drop), at `ffi::close(h)` (idempotent), when a trap drains the context, or when the context is freed. A C function returning `NULL` for a non-`Option` handle traps.
 
-**Effects, totality and trust.** `Foreign` stays in the row of every caller, and `ker audit` reports it (with each symbol, the package's native digest and its trust status) and never erases it. Every extern also carries `Diverge`: a `total fn` may not call an uncertified extern (`E_DIVERGENCE`), and `@exact` code may not reach foreign code at all (`E_EXACT_FOREIGN`). A `trust.ker` entry (Chapter 3, section 1.3) in the wrapper's own package certifies it as `trusted pure`: that wrapper's row drops `Foreign` and `Diverge`, so pure and `total` code may call it, while the audit still lists it. Only the wrapper's own call is certified: the extern called anywhere else, or taken as a value, keeps both effects, and a wrapper that takes or returns a function cannot be certified (`E_TRUST_FOREIGN`). Wrappers that touch foreign handles cannot be certified (`E_TRUST_FOREIGN_HANDLE`), and a certified wrapper reaches another thread (`par_map`, `isolate`, `task::spawn`, by any route: an alias, a closure, a parameter or a field) only with `thread_safe = true` (`E_FOREIGN_NOT_THREAD_SAFE`): pure is not the same as thread-safe.
+**Effects, totality and trust.** `Foreign` stays in the row of every caller, and `ker audit` reports it (with each symbol, the package's native digest and its trust status) and never erases it. Every extern also carries `Diverge`: a `total fn` may not call an uncertified extern (`E_DIVERGENCE`), and `@exact` code may not run foreign code at all (`E_EXACT_FOREIGN`, checked like its fast contractions: Chapter 5). An explicit `ffi::close` in `@exact` code counts, since it runs the handle's drop function; a handle dropped at the end of its scope is memory management, which `@exact` allows. A `trust.ker` entry (Chapter 3, section 1.3) in the wrapper's own package certifies it as `trusted pure`: that wrapper's row drops `Foreign` and `Diverge`, so pure and `total` code may call it, while the audit still lists it, with every definition that may run it: its callers, a trait default that reaches it through another default, and a generic function whose bound may select an impl that reaches it. Only the wrapper's own call is certified: the extern called anywhere else, or taken as a value, keeps both effects, and a wrapper that takes or returns a function cannot be certified (`E_TRUST_FOREIGN`). Wrappers that touch foreign handles cannot be certified (`E_TRUST_FOREIGN_HANDLE`), and a certified wrapper reaches another thread (`par_map`, `isolate`, `task::spawn`, by any route: an alias, a closure, a parameter or a field) only with `thread_safe = true` (`E_FOREIGN_NOT_THREAD_SAFE`): pure is not the same as thread-safe.
 
-**Running.** Foreign code runs natively only. Plain `ker run` compiles and runs natively when `main` can reach an extern; `--eval`, `--record`, `--replay` and the REPL refuse it before running anything (`E_EVAL_FOREIGN`, exit 2). A hermetic unit test reaches C only through certified wrappers. An `itest` may call externs directly and is never cached.
+**Running.** Foreign code runs natively only. Whether code calls C is read from the lowered program, which both back ends run: every call in it is to one known function, so it says exactly what runs. Plain `ker run` compiles and runs natively when `main` or a top-level `let` runs an extern (a parameter default runs only where a call omits the argument, a generic function only through the impls its call's types select: `get(31)` runs `Val[Int]`, even when `Val[Bool]` calls C, and a supertrait method or an iterator only where the selected impls run it); `--eval`, `--record`, `--replay` and the REPL refuse it before running anything (`E_EVAL_FOREIGN`, exit 2). A hermetic unit test reaches C only through certified wrappers. An `itest` may call externs directly and is never cached. In `ker test` and `ker doc --test`, a top-level constant whose initializer calls an extern is not built on the evaluator, so the tests and examples that never read it still run there. `ker test` runs a test that reaches an extern natively; a documentation example runs only on the evaluator, so one that reads such a constant fails with `E_EVAL_FOREIGN` (an example with neither `main` nor tests reads the constants it declares).
 
 `ker test --asan --no-cache PACKAGE_DIR` rebuilds or reuses instrumented native objects and reruns the selected tests. ASan and UBSan apply to native tests that reach C. Other tests still run on the evaluator. Without `--no-cache`, native passes are cached separately for sanitized and ordinary builds. A selection with no native tests produces `E_NO_NATIVE_TESTS` under `--asan`.
 
-The evaluator handles property sampling, shrinking and replay. A selected property whose call graph reaches C, even through a certified wrapper, produces `E_NATIVE_PROPERTY_UNSUPPORTED` before any tests run. Use a unit test for that call or select other tests with `--filter`.
+The evaluator handles property sampling, shrinking and replay. A selected property that runs C, even through a certified wrapper, produces `E_NATIVE_PROPERTY_UNSUPPORTED` before any tests run. Checking a property runs more than its body: building each generated `Set`, `Dict` or `SortedDict` compares its elements with their `Ord` impl (also while shrinking), and an effect law compares its observations and its handlers' states with their `Eq` impls; a property counts as running C when any of these does. Use a unit test for that call or select other tests with `--filter`.
 
 ---
 
@@ -562,6 +565,6 @@ ker audit --json first.ker
 | `unproved_domain_obligations` | Domain sites not proved, including every such site in a plain function. |
 | `proved_ensures` / `total_ensures` | Number of proved postconditions vs. all postconditions (including spec postconditions, which are never assumed by the prover and are erased in release builds). |
 | `termination` | `proved`, `guarded` (runtime decreases check), or `may-diverge`. |
-| `may_trap` / `may_overflow` | Conservative summaries of potential traps and checked integer arithmetic overflow. |
+| `may_trap` / `may_overflow` | Conservative summaries of potential traps and checked integer arithmetic overflow in the code a row runs, through every function, impl method, trait default body and local `fn` it may call; a definition that `may_overflow` also `may_trap`. |
 
 Totality and allocation guarantees are distinct: a `total fn` establishes termination and domain safety, while `@fbip(0)` checks the native allocation budget. A proved domain check does not rule out representation limits such as integer overflow or out-of-memory traps.

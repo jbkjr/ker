@@ -517,7 +517,7 @@ fn item7_native_hashes_subdir_headers_and_inc_and_guards_outside_includes() {
     let mut co = BuildCoordinator::new(&t.path("app/target"));
     let nopts = NativeOptions { output: t.path("app-bin"), opt_level: 1, ..NativeOptions::default() };
     let berr = co.build_native(&t.path("app"), &nopts).unwrap_err();
-    assert!(berr.message.contains("E_NATIVE_PATH_ESCAPE"), "build error: {berr:?}");
+    assert_eq!(berr.code, "E_NATIVE_PATH_ESCAPE", "build error: {berr:?}");
 }
 
 // ---------------------------------------------------------------------------

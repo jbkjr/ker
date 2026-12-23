@@ -459,11 +459,293 @@ fn default_methods_associated_types_and_projections() {
 }
 
 #[test]
+fn unknown_qualified_type_paths_are_errors_and_forward_projections_resolve() {
+    // Unresolved lowercase-qualified type paths must never degrade to a silent Ty::Error wildcard.
+    rejects("fn cast(x: a) -> b {\n  let y: z::W = x;\n  y\n}\n", "E_UNKNOWN_TYPE");
+    rejects("fn f(x: z::W) -> Int { 1 }\n", "E_UNKNOWN_TYPE");
+    rejects("fn f(x: z::Item) -> Int { 1 }\n", "E_UNKNOWN_TYPE");
+    rejects("type Bad = Bad(z::W)\n", "E_UNKNOWN_TYPE");
+    rejects("alias Bad = z::W\n", "E_UNKNOWN_TYPE");
+    // A value's name is not a type: the hint names its type with a type
+    // variable, which checks.
+    let bag = "trait Bag[c] {\n  type Elt\n  fn take(x: c) -> Elt\n}\n";
+    let c = rejects(&format!("{bag}fn inferred_use(x) -> x::Elt {{\n  take(x)\n}}\n"), "E_UNKNOWN_TYPE");
+    assert!(diag(&c, "E_UNKNOWN_TYPE").hint.as_deref().is_some_and(|h| h.contains("(`x: t`) and write `t::Elt`, with `where Bag[t]`")), "{}", c.render());
+    ok(&format!("{bag}fn inferred_use(x: t) -> t::Elt where Bag[t] {{\n  take(x)\n}}\n"));
+    // Other silent Ty::Error sites in declarations: undeclared var in impl assoc type,
+    // unknown/undeclared types in row aliases.
+    rejects(
+        "trait Coll[a] { type Item\n fn head(c: a) -> Item }\ntype Bag = Bag(Int)\nimpl Coll[Bag] { type Item = z\n fn head(c) { 1 } }\n",
+        "E_UNKNOWN_TYPE",
+    );
+    rejects("alias Bad = { Throw[DoesNotExist] }\nfn f() -> Int ! {Bad} { throw(1) }\n", "E_UNKNOWN_TYPE");
+    rejects("alias Bad = { Throw[z] }\nfn f() -> Int ! {Bad} { throw(1) }\n", "E_UNKNOWN_TYPE");
+    // Unresolved lowercase-qualified type inside a row alias (used and unused).
+    rejects("alias Bad = { Throw[z::W] }\nfn f() -> Int ! {Bad} { throw(1) }\n", "E_UNKNOWN_TYPE");
+    rejects("alias UnusedBad = { Throw[z::W] }\n", "E_UNKNOWN_TYPE");
+
+    // Legitimate forward projection where `c::Item` appears before `c: c` in a signature
+    // (including when `Coll::Item` shares the name `Item` with prelude `Iterator::Item`).
+    let coll = "trait Coll[a] {\n  type Item\n  fn head(c: a) -> Item\n}\ntype Bag = Bag(Int)\nimpl Coll[Bag] {\n  type Item = Int\n  fn head(c) { match c { Bag(n) => n } }\n}\n";
+    let fwd = format!(
+        "{coll}fn fwd(x: c::Item, c: c) -> c::Item where Coll[c] {{\n  let _ = head(c);\n  x\n}}\nfn fwd_head(x: c::Item, c: c) -> c::Item where Coll[c] {{\n  let _ = x;\n  head(c)\n}}\n"
+    );
+    let mut good = ok(&format!("{fwd}fn g() -> Int {{ fwd(10, Bag(42)) + fwd_head(1, Bag(2)) }}\n"));
+    assert!(good.typed.first_error_type(&good.resolved).is_none());
+    good.typed.expr_types.insert(ker::ast::NodeId(999_999), ker::types::Ty::Error);
+    assert!(good.typed.first_error_type(&good.resolved).is_some());
+    assert_eq!(
+        output(&format!("{fwd}fn main() -> Unit ! {{Console}} {{ println(show((fwd(10, Bag(42)), fwd_head(1, Bag(2))))) }}\n")),
+        "(10, 2)\n"
+    );
+    rejects(&format!("{fwd}fn bad() -> Int {{ fwd(\"NOT_AN_INT\", Bag(42)) }}\n"), "E_TYPE_MISMATCH");
+}
+
+#[test]
 fn associated_type_equality_bounds() {
     let sum = "fn total(c: c) -> Int where Iterable[c, Item = Int] {\n  var t = 0;\n  for x in c { t += x; }\n  t\n}\n";
     ok(&format!("{}fn a() -> Int {{ total([1, 2, 3]) }}\nfn b(l: List[Int]) -> Int {{ total(l) }}\n", "use std::list::{List}\n".to_string() + sum));
     rejects(&format!("{}fn a() -> Int {{ total([\"x\"]) }}\n", sum), "E_TYPE_MISMATCH");
     rejects("fn f(c: c) -> Int where Iterable[c, Nope = Int] { 0 }\n", "E_UNKNOWN_ASSOC_TYPE");
+}
+
+#[test]
+fn generalization_keeps_predicates_of_unannotated_and_partly_annotated_fns() {
+    // An unannotated wrapper around `par_map` must keep `Send` predicates.
+    let par_cont = "effect Yield { ctl yield(x: Int) -> Int }\n\
+fn run_par(xs, f) { par_map(xs, f) }\n\
+fn main() -> Unit ! {Console} {\n\
+  let res = handle { yield(1) } {\n\
+    yield(x) => {\n\
+      let k = resume;\n\
+      let _ = run_par([k], fn(c) { 7 });\n\
+      resume(x)\n\
+    },\n\
+  };\n\
+  println(show(res))\n\
+}\n";
+    rejects(par_cont, "E_NOT_SEND");
+
+    // Captured continuation through unannotated wrapper.
+    let par_capture = "effect Yield { ctl yield(x: Int) -> Int }\n\
+fn run_par(xs, f) { par_map(xs, f) }\n\
+fn main() -> Unit ! {Console} {\n\
+  let res = handle { yield(1) } {\n\
+    yield(x) => {\n\
+      let k = resume;\n\
+      let _ = run_par([1], fn(_) { k(1) });\n\
+      resume(x)\n\
+    },\n\
+  };\n\
+  println(show(res))\n\
+}\n";
+    rejects(par_capture, "E_NOT_SEND");
+
+    // Local unannotated wrapper must also preserve `Send`.
+    let local_par_cont = "effect Yield { ctl yield(x: Int) -> Int }\n\
+fn main() -> Unit ! {Console} {\n\
+  fn run_par(xs, f) { par_map(xs, f) }\n\
+  let res = handle { yield(1) } {\n\
+    yield(x) => {\n\
+      let k = resume;\n\
+      let _ = run_par([k], fn(c) { 7 });\n\
+      resume(x)\n\
+    },\n\
+  };\n\
+  println(show(res))\n\
+}\n";
+    rejects(local_par_cont, "E_NOT_SEND");
+
+    // A `Send` the impl a default selects asks for is the scheme's too.
+    let late_send = "effect Ask { multi ask() -> Int }\ntrait Go[a] { fn go(x: a) -> Int }\nstruct Col[k, v] { key: k, vals: Array[v] }\n\
+impl Go[Col[k, Int]] where Send[k] { fn go(c) { len(par_map([1, 2], fn(i: Int) { c.key })) } }\nimpl Go[Col[k, Float]] where Send[k] { fn go(c) { 0 } }\n\
+fn describe(key, vals) {\n  var total = None\n  for v in vals { total = match total { None => Some(v), Some(t) => Some(t + v) } }\n  go(Col { key: key, vals: vals })\n}\nfn empty(key) { describe(key, []) }\n";
+    rejects(&format!("{late_send}fn main() ! Console {{ println(show(handle ask() {{ ask() => {{ let k = resume\n empty(k) }} }})) }}\n"), "E_NOT_SEND");
+    assert_eq!(output(&format!("{late_send}fn main() ! Console {{ println(show(empty(3))) }}\n")), "2\n");
+
+    // Valid unannotated `par_map` wrapper still works.
+    assert_eq!(
+        output("fn run_par(xs, f) { par_map(xs, f) }\nfn main() -> Unit ! {Console} { println(show(run_par([1, 2], fn(x) { x * 2 }))) }\n"),
+        "[2, 4]\n"
+    );
+
+    // Unannotated `Data` wrapper and rigid `Data` check.
+    let data_base = "fn needs_data(x: a) -> Int where Data[a] { 1 }\nfn wrap_data(x) { needs_data(x) }\n";
+    rejects(&format!("{data_base}fn bad() -> Int {{ wrap_data(fn() {{ 42 }}) }}\n"), "E_NOT_DATA");
+    ok(&format!("{data_base}fn good() -> Int {{ wrap_data(42) }}\n"));
+    rejects("fn needs_data(x: a) -> Int where Data[a] { 1 }\nfn bad(x: a) -> Int { needs_data(x) }\n", "E_NOT_DATA");
+    ok("fn needs_data(x: a) -> Int where Data[a] { 1 }\nfn good(x: a) -> Int where Data[a] { needs_data(x) }\n");
+
+    // Partially annotated `where Send[a]` / `OneShot[e]` / `ThreadSafe[e]`.
+    let partial_send = "effect LocalEff { ask() -> Int }\nfn needs_send(x: a) -> Int where Send[a] { 1 }\nfn wrap_send(x: a) where Send[a] { needs_send(x) }\n";
+    rejects(&format!("{partial_send}fn bad() -> Int {{ wrap_send(fn() {{ ask() }}) }}\n"), "E_NOT_SEND");
+    ok(&format!("{partial_send}fn good() -> Int {{ wrap_send(fn() {{ 42 }}) }}\n"));
+
+    let partial_oneshot = "effect Flip { multi flip() -> Bool }\neffect Ask { ask() -> Int }\nfn wrap_os(f: () -> Int ! e) where OneShot[e] { f() }\n";
+    rejects(&format!("{partial_oneshot}fn bad() -> Int ! {{Flip}} {{ wrap_os(fn() {{ let _ = flip(); 1 }}) }}\n"), "E_NOT_ONESHOT");
+    ok(&format!("{partial_oneshot}fn good() -> Int ! {{Ask}} {{ wrap_os(fn() {{ ask() }}) }}\n"));
+
+    let partial_ts = "effect LocalEff { ask() -> Int }\nfn wrap_ts(f: () -> Int ! e) where ThreadSafe[e] { f() }\n";
+    rejects(&format!("{partial_ts}fn bad() -> Int ! {{LocalEff}} {{ wrap_ts(fn() {{ ask() }}) }}\n"), "E_NOT_THREADSAFE");
+    ok(&format!("{partial_ts}fn good() -> Int ! {{Console}} {{ wrap_ts(fn() {{ println(\"ok\"); 1 }}) }}\n"));
+
+    // Partially annotated function with `where Coll[a, Item = String]`.
+    let coll = "trait Coll[a] {\n  type Item\n  fn head(c: a) -> Item\n}\ntype Bag = Bag(Int)\nimpl Coll[Bag] {\n  type Item = Int\n  fn head(c) { match c { Bag(n) => n } }\n}\ntype StrBag = StrBag(String)\nimpl Coll[StrBag] {\n  type Item = String\n  fn head(c) { match c { StrBag(s) => s } }\n}\nfn expect_str(c: a) where Coll[a, Item = String] {\n  let s: String = head(c);\n  len(s)\n}\n";
+    rejects(&format!("{coll}fn bad() -> Int {{ expect_str(Bag(42)) }}\n"), "E_TYPE_MISMATCH");
+    assert_eq!(
+        output(&format!("{coll}fn main() -> Unit ! {{Console}} {{ println(show(expect_str(StrBag(\"hi\")))) }}\n")),
+        "2\n"
+    );
+
+    // Unannotated function returning an associated type must keep `AssocEq`.
+    let unann_assoc = "trait Coll[a] {\n  type Item\n  fn head(c: a) -> Item\n}\ntype Bag = Bag(Int)\nimpl Coll[Bag] {\n  type Item = Int\n  fn head(c) { match c { Bag(n) => n } }\n}\nfn get_head(c) { head(c) }\n";
+    rejects(&format!("{unann_assoc}fn bad() -> String {{ get_head(Bag(42)) }}\n"), "E_TYPE_MISMATCH");
+    assert_eq!(
+        output(&format!("{unann_assoc}fn main() -> Unit ! {{Console}} {{ println(show(get_head(Bag(42)) + 1)) }}\n")),
+        "43\n"
+    );
+}
+
+#[test]
+fn impl_matching_ignores_row_order_in_repeated_parameters() {
+    // Reordered record rows in a repeated impl type parameter `(a, a)`.
+    let rec_src = "trait SamePair[a] { fn sp(x: a) -> Int }\n\
+impl SamePair[(a, a)] { fn sp(x) { 42 } }\n\
+fn main() -> Unit ! {Console} {\n\
+  let r1 = { x: 1, y: 2 };\n\
+  let r2 = { y: 3, x: 4 };\n\
+  let n: Int = sp((r1, r2));\n\
+  println(show(n + 1))\n\
+}\n";
+    assert_eq!(output(rec_src), "43\n");
+
+    // Reordered effect rows in a repeated impl type parameter `(a, a)`.
+    let eff_src = "effect E1 { e1() -> Int }\n\
+effect E2 { e2() -> Int }\n\
+trait SamePair[a] { fn sp(x: a) -> Int }\n\
+impl SamePair[(a, a)] { fn sp(x) { 42 } }\n\
+fn main() -> Unit ! {Console} {\n\
+  let f1: () -> Int ! {E1, E2} = fn() { e1() + e2() };\n\
+  let f2: () -> Int ! {E2, E1} = fn() { e2() + e1() };\n\
+  let n: Int = sp((f1, f2));\n\
+  println(show(n + 1))\n\
+}\n";
+    assert_eq!(output(eff_src), "43\n");
+
+    // Nested reordered record rows inside an array.
+    let nested_src = "trait SamePair[a] { fn sp(x: a) -> Int }\n\
+impl SamePair[(a, a)] { fn sp(x) { 42 } }\n\
+fn main() -> Unit ! {Console} {\n\
+  let a1 = [{ x: 1, y: 2 }];\n\
+  let a2 = [{ y: 3, x: 4 }];\n\
+  let n: Int = sp((a1, a2));\n\
+  println(show(n + 1))\n\
+}\n";
+    assert_eq!(output(nested_src), "43\n");
+}
+
+#[test]
+fn impls_that_differ_only_in_effects_overlap() {
+    let src = "effect E1 { e1() -> Int }\n\
+effect E2 { e2() -> Int }\n\
+trait Tag[a] { fn tag(x: a) -> Int }\n\
+impl Tag[() -> Int ! {E1}] {\n\
+  fn tag(f) { handle f() { e1() => resume(100), } }\n\
+}\n\
+impl Tag[() -> Int ! {E2}] {\n\
+  fn tag(f) { handle f() { e2() => resume(200), } }\n\
+}\n\
+fn run_tag(x: a) -> Int where Tag[a] { tag(x) }\n\
+fn main() -> Unit ! {Console} {\n\
+  let f1: () -> Int ! {E1} = fn() { e1() };\n\
+  let f2: () -> Int ! {E2} = fn() { e2() };\n\
+  println(show((tag(f2), run_tag(f1), run_tag(f2))))\n\
+}\n";
+    let c = check(src);
+    assert!(codes(&c).contains(&"E_COHERENCE".to_string()), "{}", c.render());
+    // Also when the effects sit inside a type argument.
+    let boxed = "struct Box[a] { v: a }\n\
+impl Eq[Box[() -> Int ! {}]] { fn eq(x: Box[() -> Int ! {}], y: Box[() -> Int ! {}]) -> Bool { (x.v)() == (y.v)() } }\n\
+impl Eq[Box[() -> Int ! Console]] { fn eq(x: Box[() -> Int ! Console], y: Box[() -> Int ! Console]) -> Bool { false } }\n";
+    let r = rejects(boxed, "E_COHERENCE").render();
+    assert!(r.contains("overlap") && r.contains("differ only in effects"), "{r}");
+}
+
+#[test]
+fn an_impl_is_chosen_from_a_type_only_when_one_head_fits() {
+    let impls = ["impl T[Box[Int]] { fn t(self) = \"int\" }\n", "impl T[Box[String]] { fn t(self) = \"str\" }\n"];
+    let head = "trait T[a] { fn t(self: a) -> String }\ntype Box[a] = B(Array[a])\n";
+    for (x, y) in [(0, 1), (1, 0)] {
+        let defs = format!("{}{}{}", head, impls[x], impls[y]);
+        // Nothing says which impl: ambiguous in either order, never the
+        // first one declared.
+        let c = rejects(&format!("{}fn main() ! Console {{ let b = B([]); println(b.t()) }}\n", defs), "E_AMBIGUOUS_IMPL");
+        assert!(c.render().contains("for example `: Box["), "{}", c.render());
+        // A later annotation or use settles it.
+        assert_eq!(output(&format!("{}fn main() ! Console {{\n  let b = B([])\n  println(b.t())\n  let c: Box[String] = b\n  ()\n}}\n", defs)), "str\n");
+        // An unannotated function keeps the choice open for its callers.
+        assert_eq!(output(&format!("{}fn f(xs) {{ B(xs).t() }}\nfn main() ! Console {{ println(f([\"x\"])); println(f([1])) }}\n", defs)), "str\nint\n");
+    }
+    // One head that fits is taken, so later code may rely on it.
+    let one = format!("{}{}fn main() ! Console {{ let b = B([]); println(b.t()) }}\n", head, impls[1]);
+    assert_eq!(output(&one), "str\n");
+    // The impl a default selects is chosen before the scheme is built, so
+    // its bounds on the function's own types are the scheme's, checked at
+    // each use: on a type parameter, or on the rest of a record.
+    let late = "trait Name[a] { fn name(x: a) -> String }\nimpl Name[Int] { fn name(x) { \"int\" } }\ntrait Table[a] { fn table(x: a) -> String }\nstruct Col[k, v] { key: k, vals: Array[v] }\n\
+impl Table[Col[k, Int]] where Name[k] { fn table(c) { name(c.key) ++ \" ints\" } }\nimpl Table[Col[k, Float]] where Name[k] { fn table(c) { name(c.key) ++ \" floats\" } }\n\
+fn describe(key, vals) {\n  var total = None\n  for v in vals { total = match total { None => Some(v), Some(t) => Some(t + v) } }\n  table(Col { key: key, vals: vals })\n}\nfn empty(key) { describe(key, []) }\n";
+    assert_eq!(output(&format!("{late}fn main() ! Console {{ println(describe(1, [1.5])); println(empty(2)) }}\n")), "int floats\nint ints\n");
+    let c = rejects(&format!("{late}fn main() ! Console {{ println(empty(2)); println(empty(\"k\")) }}\n"), "E_NO_IMPL");
+    assert!(diag(&c, "E_NO_IMPL").message.contains("`empty` needs `Name[String]`"), "{}", c.render());
+    let record = late.replace("Name[k]", "Show[k]").replace("name(c.key)", "show(c.key)").replace("fn empty(key) {", "fn empty(key) { let n = key.x + 1;");
+    assert_eq!(output(&format!("{record}fn main() ! Console {{ println(empty({{ x: 1, y: \"a\" }})) }}\n")), "{x: 1, y: \"a\"} ints\n");
+    rejects(&format!("{record}fn main() ! Console {{ println(empty({{ x: 2, f: fn(i: Int) {{ i }} }})) }}\n"), "E_NO_IMPL");
+}
+
+#[test]
+fn a_type_nothing_fixes_in_a_recursive_group_is_settled_as_outside_it() {
+    // `f` fixes nothing about the elements of the `[]` it passes to `g` in
+    // their recursive group: that type is `f`'s unknown, and `g`'s `Add`
+    // bound defaults it to `Int`, as it would outside a group.
+    let g = "fn g(n, x) { if n <= 0 { if len(x) > 0 { show(len([x[0] + x[0]])) } else { \"e\" } } else { f(n - 1) } }\n";
+    assert_eq!(output(&format!("fn f(n) {{ if n <= 0 {{ \"\" }} else {{ g(n - 1, []) }} }}\n{g}fn main() ! Console {{ println(f(3)); println(g(0, [1.5])) }}\n")), "e\n1\n");
+    // A caller that fixes the type is checked at it.
+    assert_eq!(output(&format!("fn f(n) {{ if n <= 0 {{ \"\" }} else {{ g(n - 1, [2]) }} }}\n{g}fn main() ! Console {{ println(f(3)) }}\n")), "1\n");
+    // What `f` asks of its unknown is not `g`'s bound: `g` takes elements
+    // that can't be shown.
+    let shown = "fn f(n) { if n <= 0 { \"\" } else { let b = []; show(b) ++ g(n - 1, b) } }\nfn g(n, y) { if n <= 0 { show(len(y)) } else { f(n - 1) } }\n";
+    assert_eq!(output(&format!("{shown}fn main() ! Console {{ println(f(2)); println(g(0, [fn(x: Int) {{ x }}])) }}\n")), "[]\n1\n");
+    // A goal on unknowns that several impls fit is ambiguous: `f`'s own,
+    // or one its call asks for `g`.
+    let defs = "trait T[a] { fn t(self: a) -> String }\ntype PP[a, b] = PP(a, b)\nimpl T[PP[Int, Array[b]]] { fn t(self) { \"int\" } }\nimpl T[PP[String, Array[b]]] { fn t(self) { \"string\" } }\n";
+    for f in [
+        "fn f(n, x) { if n <= 0 { \"done\" } else { let b = []; let r = PP(x, b).t(); r ++ g(n - 1, x, b) } }\nfn g(n, x, y) { if n <= 0 { show(len(y)) } else { f(n - 1, x) } }\n",
+        "fn f(n, x) { if n <= 0 { \"done\" } else { g(n - 1, x, []) } }\nfn g(n, x, y) { if n <= 0 { PP(x, y).t() } else { f(n - 1, x) } }\n",
+    ] {
+        let c = rejects(&format!("{defs}{f}fn main() ! Console {{ println(f(1, 1)); println(f(1, true)) }}\n"), "E_AMBIGUOUS_IMPL");
+        assert!(diag(&c, "E_AMBIGUOUS_IMPL").message.contains("I can't tell which impl of `T` applies to `PP[a, Array["), "{}", c.render());
+    }
+    // What a default in the group selects is owed by the group's callers.
+    let late = "trait T[a] { fn t(self: a) -> String }\ntype PP[a, b] = PP(a, b)\nimpl T[PP[a, Array[Int]]] where Show[a] { fn t(self) { match self { PP(a, _) => show(a) } } }\nimpl T[PP[a, Array[String]]] { fn t(self) { \"s\" } }\n\
+fn f(n, x) { if n <= 0 { \"done\" } else { g(n - 1, x, []) } }\nfn g(n, x, y) { if n <= 0 { let k = if len(y) > 0 { len([y[0] + y[0]]) } else { 0 }; PP(x, y).t() ++ show(k) } else { f(n - 1, x) } }\n";
+    assert_eq!(output(&format!("{late}fn main() ! Console {{ println(f(1, 1)); println(g(0, true, [2])) }}\n")), "10\ntrue1\n");
+    let c = rejects(&format!("{late}fn main() ! Console {{ println(f(1, fn(x: Int) {{ x }})) }}\n"), "E_NO_IMPL");
+    assert!(diag(&c, "E_NO_IMPL").message.contains("can't be shown as text"), "{}", c.render());
+    // A caller's unknown takes its default from everything asked of it,
+    // its own goals and its callee's bounds, in any order: here `Int`.
+    let owed = "fn f(n) { if n <= 0 { \"\" } else { let b = []; show(b) ++ g(n - 1, b) } }\nfn g(n, x) { if n <= 0 { if len(x) > 0 { show(len([x[0] + x[0]])) } else { \"e\" } } else { f(n - 1) } }\n";
+    assert_eq!(output(&format!("{owed}fn main() ! Console {{ println(f(1)); println(f(3)) }}\n")), "[]e\n[][]e\n");
+    // An unknown takes its default from everything asked of it, in any
+    // order: `Add` gives `Int` beside `Show`, `Div` gives `Float` beside `Add`.
+    // `name` fixes no type itself; it prints the one chosen.
+    let named = "trait Name[a] { fn name(xs: Array[a]) -> String }\nimpl Name[Int] { fn name(xs) { \"Int\" } }\nimpl Name[Float] { fn name(xs) { \"Float\" } }\n";
+    for (body, chosen) in [("println(show(b)); if len(b) > 0 { println(show(b[0] + b[0])) }", "Int"), ("if len(b) > 0 { println(show(b[0] / b[0] + b[0])) }; println(show(b))", "Float")] {
+        assert_eq!(output(&format!("{named}fn main() ! Console {{ let b = []; {body}; println(name(b)) }}\n")), format!("[]\n{chosen}\n"));
+    }
+    let arrays = "trait T[a] { fn t(self: a) -> String }\ntype PP[a, b] = PP(a, b)\nimpl T[PP[Array[Int], Array[Int]]] { fn t(self) { \"int\" } }\nimpl T[PP[Array[String], Array[String]]] { fn t(self) { \"string\" } }\n";
+    let both = "fn f(n) { if n <= 0 { \"done\" } else { let a = []; let b = []; let r = PP(a, b).t(); g(n - 1, a) ++ h(n - 1, b) ++ r } }\nfn g(n, x) { if n <= 0 { show(len(x)) } else { f(n - 1) } }\nfn h(n, x) { if n <= 0 { show(len(x)) } else { f(n - 1) } }\n";
+    rejects(&format!("{arrays}{both}fn main() ! Console {{ println(f(3)) }}\n"), "E_AMBIGUOUS_IMPL");
 }
 
 #[test]
@@ -473,6 +755,316 @@ fn supertraits_need_their_impls_and_are_given() {
     // `where Greeter[a]` also gives `Named[a]`.
     ok(&format!("{}impl Named[P] {{ fn name(p) {{ \"p\" }} }}\nimpl Greeter[P] {{ fn greet(p) {{ \"hi \" ++ name(p) }} }}\nfn f(x: a) -> String where Greeter[a] {{ name(x) ++ greet(x) }}\n", base));
     rejects("trait T[a] : Nope[a] { fn t(self: a) -> Int }\n", "E_UNKNOWN_TRAIT");
+}
+
+#[test]
+fn supertrait_impls_must_hold_for_every_instantiation() {
+    let defs = "type Box[a] = Box(a)\n\
+trait Super[a] { fn s(x: a) -> Int }\n\
+trait Sub[a] : Super[a] { fn sub(x: a) -> Int }\n";
+
+    // 1. Narrower supertrait impl (`Super[Box[Int]]`) does not justify `Sub[Box[a]]`.
+    rejects(
+        &format!("{defs}impl Super[Box[Int]] {{ fn s(x) {{ 10 }} }}\nimpl Sub[Box[a]] {{ fn sub(x) {{ 20 }} }}\n"),
+        "E_MISSING_SUPERTRAIT_IMPL",
+    );
+
+    // 2. Conditionally bounded supertrait impl (`Super[Box[a]] where Super[a]`)
+    //    does not justify unbounded `Sub[Box[a]]`.
+    rejects(
+        &format!("{defs}impl Super[Box[a]] where Super[a] {{ fn s(x) {{ 10 }} }}\nimpl Sub[Box[a]] {{ fn sub(x) {{ 20 }} }}\n"),
+        "E_MISSING_SUPERTRAIT_IMPL",
+    );
+    // ...but bounded `Sub[Box[a]] where Super[a]` (or `where Sub[a]`) is valid.
+    ok(&format!("{defs}impl Super[Box[a]] where Super[a] {{ fn s(x) {{ 10 }} }}\nimpl Sub[Box[a]] where Super[a] {{ fn sub(x) {{ 20 }} }}\n"));
+    ok(&format!("{defs}impl Super[Box[a]] where Super[a] {{ fn s(x) {{ 10 }} }}\nimpl Sub[Box[a]] where Sub[a] {{ fn sub(x) {{ 20 }} }}\n"));
+
+    // 3. Structural supertrait (`Eq`) must actually hold for the impl head type.
+    rejects(
+        "type FnBox = FnBox(() -> Int)\ntrait MyOrd[a] : Eq[a] { fn my_ord(x: a) -> Int }\nimpl MyOrd[FnBox] { fn my_ord(x) { 0 } }\n",
+        "E_MISSING_SUPERTRAIT_IMPL",
+    );
+    // With an explicit `impl Eq[FnBox]`, `impl MyOrd[FnBox]` is allowed.
+    ok("type FnBox = FnBox(() -> Int)\ntrait MyOrd[a] : Eq[a] { fn my_ord(x: a) -> Int }\nimpl Eq[FnBox] { fn eq(x, y) { true } }\nimpl MyOrd[FnBox] { fn my_ord(x) { 0 } }\n");
+
+    // 4. Generic type with structural supertrait needs `where Eq[a]`.
+    rejects(
+        "type Box[a] = Box(a)\ntrait MyOrd[a] : Eq[a] { fn my_ord(x: a) -> Int }\nimpl MyOrd[Box[a]] { fn my_ord(x) { 0 } }\n",
+        "E_MISSING_SUPERTRAIT_IMPL",
+    );
+    ok("type Box[a] = Box(a)\ntrait MyOrd[a] : Eq[a] { fn my_ord(x: a) -> Int }\nimpl MyOrd[Box[a]] where Eq[a] { fn my_ord(x) { 0 } }\n");
+
+    // 5. External opaque type without `Eq` cannot satisfy `Eq` supertrait.
+    let c = modules(
+        "use secret\ntrait MyOrd[a] : Eq[a] { fn my_ord(x: a) -> Int }\nimpl MyOrd[secret::Secret] { fn my_ord(x) { 0 } }\n",
+        &[("secret.ker", "pub opaque struct Secret { pin: Int }\n")],
+    );
+    assert!(codes(&c).contains(&"E_MISSING_SUPERTRAIT_IMPL".to_string()), "{}", c.render());
+
+    // 6. Repeated type parameter in supertrait (`(a, a)`) does not cover `(a, b)`.
+    rejects(
+        "trait Super[a] { fn s(x: a) -> Int }\ntrait Sub[a] : Super[a] { fn sub(x: a) -> Int }\nimpl Super[(a, a)] { fn s(x) { 1 } }\nimpl Sub[(a, b)] { fn sub(x) { 2 } }\n",
+        "E_MISSING_SUPERTRAIT_IMPL",
+    );
+    ok("trait Super[a] { fn s(x: a) -> Int }\ntrait Sub[a] : Super[a] { fn sub(x: a) -> Int }\nimpl Super[(a, b)] { fn s(x) { 1 } }\nimpl Sub[(a, a)] { fn sub(x) { 2 } }\n");
+}
+
+#[test]
+fn an_open_record_tail_needs_a_bound_for_structural_traits() {
+    // Annotated open record tails may contain functions or opaque values, so
+    // they need a bound on the rest of the record, and the error says which.
+    for (name, body, tr) in [
+        ("eq_rec", "a == b", "Eq"),
+        ("lt_rec", "a < b", "Ord"),
+        ("cmp_rec", "cmp(a, b) == Less", "Ord"),
+        ("show_rec", "show(a) == \"\"", "Show"),
+        ("disp_rec", "\"{a}\" == \"\"", "Display"),
+    ] {
+        let src = format!("fn {name}(a: {{ x: Int | r }}, b: {{ x: Int | r }}) -> Bool {{ {body} }}\n");
+        let c = rejects(&src, "E_MISSING_BOUND");
+        let d = diag(&c, "E_MISSING_BOUND");
+        assert_eq!(d.hint.as_deref(), Some(format!("Add `where {tr}[r]` to the function signature.").as_str()), "{}", c.render());
+        // With the bound it checks, and the caller must supply comparable fields.
+        let bounded = format!("fn {name}(a: {{ x: Int | r }}, b: {{ x: Int | r }}) -> Bool where {tr}[r] {{ {body} }}\n");
+        ok(&bounded);
+        let call = format!("{bounded}fn main() -> Bool {{ let v = {{ x: 1, f: fn() {{ 1 }} }}; {name}(v, v) }}\n");
+        rejects(&call, "E_NO_IMPL");
+    }
+    assert_eq!(
+        output("fn same(a: { x: Int | r }, b: { x: Int | r }) -> Bool where Eq[r] { a == b }\nfn main() ! Console { println(show((same({ x: 1, y: \"a\" }, { x: 1, y: \"a\" }), same({ x: 1, y: \"a\" }, { x: 1, y: \"b\" })))) }\n"),
+        "(true, false)\n"
+    );
+    // `Send` and `Data` on the rest of a record work the same way.
+    let needs = "fn needs_send(x: a) -> Int where Send[a] { 1 }\nfn needs_data(x: a) -> Int where Data[a] { 2 }\n";
+    rejects(&format!("{needs}fn f(a: {{ x: Int | r }}) -> Int {{ needs_send(a) }}\n"), "E_NOT_SEND");
+    ok(&format!("{needs}fn f(a: {{ x: Int | r }}) -> Int where Send[r] {{ needs_send(a) }}\n"));
+    ok(&format!("{needs}fn f(a: {{ x: Int | r }}) -> Int where Data[r] {{ needs_data(a) }}\n"));
+    // Other traits still take types, and no trait above takes an effect row.
+    rejects("trait Named[a] { fn name(x: a) -> String }\nfn f(a: { x: Int | r }) -> Int where Named[r] { 1 }\n", "E_KIND_MISMATCH");
+    rejects("fn f(g: () -> Int ! e) -> Int where Eq[e] { 1 }\n", "E_KIND_MISMATCH");
+
+    // Unannotated open record helper propagates the structural obligation to its callers.
+    ok("fn eq_x(a, b) { let _ = a.x; a == b }\nfn main() -> Bool { eq_x({ x: 1, y: \"hi\" }, { x: 1, y: \"hi\" }) and eq_x({ x: 2 }, { x: 2 }) }\n");
+    rejects(
+        "fn eq_x(a, b) { let _ = a.x; a == b }\nfn main() -> Bool { let r = { x: 1, f: fn() { 1 } }; eq_x(r, r) }\n",
+        "E_NO_IMPL",
+    );
+    rejects(
+        "fn show_x(a) { let _ = a.x; show(a) }\nfn main() -> String { show_x({ x: 1, f: fn() { 1 } }) }\n",
+        "E_NO_IMPL",
+    );
+    // Closed records without functions remain valid.
+    ok("fn eq_closed(a: { x: Int, y: String }, b: { x: Int, y: String }) -> Bool { a == b }\n");
+}
+
+#[test]
+fn send_and_data_look_inside_adt_fields() {
+    let base = "effect L { ask() -> Int }\n\
+struct W { f: () -> Int ! {L} }\n\
+struct Outer { w: W }\n\
+struct PureFnBox { f: () -> Int }\n\
+type RecBad = End | More(RecBad, () -> Int ! {L})\n\
+type Tree = Leaf(Int) | Node(Tree, Tree)\n\
+fn needs_send(x: a) -> Int where Send[a] { 1 }\n\
+fn needs_data(x: a) -> Int where Data[a] { 2 }\n";
+
+    // Struct wrapping a non-thread-safe closure fails both Send and Data.
+    rejects(&format!("{base}fn f(w: W) -> Int {{ needs_send(w) }}\n"), "E_NOT_SEND");
+    rejects(&format!("{base}fn f(w: W) -> Int {{ needs_data(w) }}\n"), "E_NOT_DATA");
+    rejects(&format!("{base}fn f(w: W) -> Array[Int] {{ par_map([w, w], fn(x: W) {{ 0 }}) }}\n"), "E_NOT_SEND");
+    // Multi-level nesting and recursive ADT with bad field.
+    rejects(&format!("{base}fn f(o: Outer) -> Int {{ needs_send(o) }}\n"), "E_NOT_SEND");
+    rejects(&format!("{base}fn f(o: Outer) -> Int {{ needs_data(o) }}\n"), "E_NOT_DATA");
+    rejects(&format!("{base}fn f(r: RecBad) -> Int {{ needs_send(r) }}\n"), "E_NOT_SEND");
+    rejects(&format!("{base}fn f(r: RecBad) -> Int {{ needs_data(r) }}\n"), "E_NOT_DATA");
+    // Pure closure in a struct is Send, but not Data.
+    ok(&format!("{base}fn f(b: PureFnBox) -> Int {{ needs_send(b) }}\n"));
+    rejects(&format!("{base}fn f(b: PureFnBox) -> Int {{ needs_data(b) }}\n"), "E_NOT_DATA");
+    // Plain recursive ADT is both Send and Data.
+    ok(&format!("{base}fn f(t: Tree) -> Int {{ needs_send(t) + needs_data(t) }}\n"));
+    // Foreign handle wrapped in a struct is neither Send nor Data.
+    let ffi = "extern \"C\" {\n  type Handle drop my_free\n}\n\
+struct WrapH { h: Handle }\n\
+fn needs_send(x: a) -> Int where Send[a] { 1 }\n\
+fn needs_data(x: a) -> Int where Data[a] { 2 }\n";
+    rejects(&format!("{ffi}fn f(w: WrapH) -> Int {{ needs_send(w) }}\n"), "E_NOT_SEND");
+    rejects(&format!("{ffi}fn f(w: WrapH) -> Int {{ needs_data(w) }}\n"), "E_NOT_DATA");
+}
+
+#[test]
+fn trait_verdicts_do_not_depend_on_the_size_of_type_arguments() {
+    let big = format!("({})", vec!["Int"; 70].join(", "));
+    let big_val = format!("({})", vec!["1"; 70].join(", "));
+    // `Send` still sees the closure when the other argument is large.
+    let send = "effect LocalEff { ask() -> Int }\ntype Task[e, a] = T(() -> Int ! e, a)\nfn needs_send(x: a) -> Int where Send[a] { 1 }\n";
+    rejects(&format!("{send}fn main() -> Int {{ needs_send(T(fn() {{ ask() }}, 1)) }}\n"), "E_NOT_SEND");
+    rejects(&format!("{send}fn main() -> Int {{ needs_send(T(fn() {{ ask() }}, {big_val})) }}\n"), "E_NOT_SEND");
+    // A hand-written impl inside a regular type is used at any argument size.
+    let eq = "type Tagged[a] = T(a)\nimpl Eq[Tagged[Int]] { fn eq(x: Tagged[Int], y: Tagged[Int]) -> Bool { true } }\ntype Pair[a] = P(a, Tagged[Int])\n";
+    ok(&format!("{eq}fn f(x: Pair[Int]) -> Bool {{ x == x }}\n"));
+    ok(&format!("{eq}fn f(x: Pair[{big}]) -> Bool {{ x == x }}\n"));
+}
+
+#[test]
+fn nested_types_are_judged_by_what_their_recursion_wraps() {
+    // Each fact below shows only in an argument the recursion passes, not
+    // in the arguments the value's type is written with.
+    let needs_send = "fn needs_send(x: a) -> Int where Send[a] { 1 }\n";
+    rejects(&format!("effect Local {{ ask() -> Int }}\ntype N[a] = L(a) | M(N[() -> Int ! {{Local}}])\n{needs_send}fn f(x: N[Int]) -> Int {{ needs_send(x) }}\n"), "E_NOT_SEND");
+    ok(&format!("type N[a] = L(a) | M(N[() -> Int])\n{needs_send}fn f(x: N[Int]) -> Int {{ needs_send(x) }}\n"));
+    rejects("type N[a] = L(a) | M(N[() -> Int])\nfn same(x: N[Int]) -> Bool { x == x }\n", "E_NOT_COMPARABLE");
+    // An impl covering every `Box` still needs its argument comparable.
+    rejects(
+        "type Box[a] = Box(a)\nimpl Eq[Box[a]] where Eq[a] { fn eq(x: Box[a], y: Box[a]) -> Bool { true } }\ntype N[a] = L(a) | M(N[Box[() -> Int]])\nfn same(x: N[Int]) -> Bool { x == x }\n",
+        "E_NOT_COMPARABLE",
+    );
+    ok("type Box[a] = Box(a)\nimpl Eq[Box[a]] where Eq[a] { fn eq(x: Box[a], y: Box[a]) -> Bool { true } }\ntype N[a] = L(a) | M(N[Box[Array[a]]])\nfn same(x: N[Int]) -> Bool { x == x }\n");
+    // `Pair[a, Int]` as written matches no impl, but a value of `N[Int]`
+    // holds a `Pair[Int, Int]`, which has one: running the comparison is
+    // refused rather than done structurally.
+    runtime_gated(
+        "type Pair[x, y] = P(x, y)\nimpl Eq[Pair[Int, Int]] { fn eq(a: Pair[Int, Int], b: Pair[Int, Int]) -> Bool { true } }\ntype N[a] = L(Pair[a, Int]) | M(N[Array[a]])\n\
+fn main() ! Console { let x: N[Int] = L(P(1, 1)); let y: N[Int] = L(P(2, 1)); println(show(x == y)) }\n",
+    );
+}
+
+#[test]
+fn structural_traits_refuse_opaque_and_foreign_values_nested_in_types() {
+    // 1. Wrapping stdlib opaque `Task` (direct, 2-level, container field, recursive).
+    let task_defs = "struct Wrap { t: Task }\nstruct Outer { w: Wrap }\nstruct WrapArr { ts: Array[Task] }\nstruct WrapDict { d: Dict[String, Task] }\ntype Rec = Nil | Cons(Task, Rec)\n";
+    rejects(&format!("{task_defs}fn f(a: Wrap, b: Wrap) -> Bool {{ a == b }}\n"), "E_NOT_COMPARABLE");
+    rejects(&format!("{task_defs}fn f(a: Wrap, b: Wrap) -> Bool {{ a < b }}\n"), "E_NOT_COMPARABLE");
+    rejects(&format!("{task_defs}fn f(a: Wrap) -> String {{ show(a) }}\n"), "E_NO_IMPL");
+    rejects(&format!("{task_defs}fn f(a: Wrap) -> String {{ \"{{a}}\" }}\n"), "E_NO_IMPL");
+    rejects(&format!("{task_defs}fn f(a: Outer, b: Outer) -> Bool {{ a == b }}\n"), "E_NOT_COMPARABLE");
+    rejects(&format!("{task_defs}fn f(a: WrapArr) -> String {{ show(a) }}\n"), "E_NO_IMPL");
+    rejects(&format!("{task_defs}fn f(a: WrapDict, b: WrapDict) -> Bool {{ a == b }}\n"), "E_NOT_COMPARABLE");
+    rejects(&format!("{task_defs}fn f(a: Rec, b: Rec) -> Bool {{ a == b }}\n"), "E_NOT_COMPARABLE");
+
+    // 2. Cross-module opaque structs with and without derives/impls.
+    let lib = "\
+pub opaque struct Bare { tok: String }
+pub opaque struct EqOnly { tok: String } derive(Eq)
+pub opaque struct ImplEqShow { tok: String }
+impl Eq[ImplEqShow] { fn eq(a, b) { true } }
+impl Show[ImplEqShow] { fn show(a) { \"<shown>\" } }
+pub opaque struct DispOnly { tok: String }
+impl Display[DispOnly] { fn display(a) { \"<disp>\" } }
+pub opaque struct Inner { x: Int }
+pub opaque struct DerivedOuter { i: Inner } derive(Eq, Show)
+pub struct PlainOuter { i: Inner }
+";
+    let c = modules("use lib\nstruct W { s: lib::Bare }\nfn f(a: W, b: W) -> Bool { a == b }\n", &[("lib.ker", lib)]);
+    assert!(codes(&c).contains(&"E_NOT_COMPARABLE".to_string()), "{}", c.render());
+    let c = modules("use lib\nstruct W { s: lib::Bare }\nfn f(a: W) -> String { show(a) }\n", &[("lib.ker", lib)]);
+    assert!(codes(&c).contains(&"E_NO_IMPL".to_string()), "{}", c.render());
+
+    // `EqOnly` has `derive(Eq)` so wrapping it allows `==`, but not `<` or `show`.
+    let c = modules("use lib\nstruct W { s: lib::EqOnly }\nfn f(a: W, b: W) -> Bool { a == b }\n", &[("lib.ker", lib)]);
+    assert!(c.ok(), "{}", c.render());
+    let c = modules("use lib\nstruct W { s: lib::EqOnly }\nfn f(a: W, b: W) -> Bool { a < b }\n", &[("lib.ker", lib)]);
+    assert!(codes(&c).contains(&"E_NOT_COMPARABLE".to_string()), "{}", c.render());
+    let c = modules("use lib\nstruct W { s: lib::EqOnly }\nfn f(a: W) -> String { show(a) }\n", &[("lib.ker", lib)]);
+    assert!(codes(&c).contains(&"E_NO_IMPL".to_string()), "{}", c.render());
+
+    // `ImplEqShow` has hand-written `Eq` and `Show`: wrapping allows `==`, `show`, `"{w}"`, not `<`.
+    let c = modules("use lib\nstruct W { s: lib::ImplEqShow }\nfn f(a: W, b: W) -> (Bool, String, String) { (a == b, show(a), \"{a}\") }\n", &[("lib.ker", lib)]);
+    assert!(c.ok(), "{}", c.render());
+    let c = modules("use lib\nstruct W { s: lib::ImplEqShow }\nfn f(a: W, b: W) -> Bool { a < b }\n", &[("lib.ker", lib)]);
+    assert!(codes(&c).contains(&"E_NOT_COMPARABLE".to_string()), "{}", c.render());
+
+    // `DispOnly` has only `Display` (no `Show`): wrapping must not allow `"{w}"` to leak via structural `Show`.
+    let c = modules("use lib\nstruct W { s: lib::DispOnly }\nfn f(a: W) -> String { \"{a}\" }\n", &[("lib.ker", lib)]);
+    assert!(codes(&c).contains(&"E_NO_IMPL".to_string()), "{}", c.render());
+    // Interpolating a container shows its parts with `Show`, and asks what
+    // that `Show` asks, not what the part's `Display` does.
+    let named = "struct Box[t] { v: t }\ntrait Named[a] { total fn name(self: a) -> String }\nimpl Show[Box[t]] where Named[t] { total fn show(b) { name(b.v) } }\nimpl Display[Box[t]] { total fn display(b) { \"Box\" } }\n";
+    rejects(&format!("{named}fn f() -> String {{ \"{{[Box {{ v: true }}]}}\" }}\n"), "E_NO_IMPL");
+    ok(&format!("{named}fn f() -> String {{ \"{{Box {{ v: true }}}}\" }}\n"));
+    // A part at a type parameter asks the caller for `Display`, whose
+    // dictionary gives the `Show` it shows parts with.
+    ok("fn f(x: a) -> String where Display[a] { \"{[x]} {(x, 1)}\" }\n");
+
+    // Same-module `DerivedOuter` explicitly derives `Eq, Show` over `lib::Inner`: allowed externally.
+    let c = modules("use lib\nfn f(a: lib::DerivedOuter, b: lib::DerivedOuter) -> (Bool, String) { (a == b, show(a)) }\n", &[("lib.ker", lib)]);
+    assert!(c.ok(), "{}", c.render());
+    // Non-opaque `PlainOuter` did NOT derive `Eq` over `lib::Inner`: blocked externally.
+    let c = modules("use lib\nfn f(a: lib::PlainOuter, b: lib::PlainOuter) -> Bool { a == b }\n", &[("lib.ker", lib)]);
+    assert!(codes(&c).contains(&"E_NOT_COMPARABLE".to_string()), "{}", c.render());
+
+    // 3. Foreign handle wrapped in a struct cannot be compared or shown.
+    let ffi = "extern \"C\" {\n  type Handle drop my_free\n}\nstruct WrapH { h: Handle }\n";
+    rejects(&format!("{ffi}fn f(a: WrapH, b: WrapH) -> Bool {{ a == b }}\n"), "E_NOT_COMPARABLE");
+    rejects(&format!("{ffi}fn f(a: WrapH) -> String {{ show(a) }}\n"), "E_NO_IMPL");
+    rejects(&format!("{ffi}fn f(a: WrapH) -> String {{ \"{{a}}\" }}\n"), "E_NO_IMPL");
+
+    // 4. Explicit `impl Eq` on a function-holding field allows `Eq` on a wrapper, but not `Show`.
+    let fnbox = "type FnBox = FnBox(() -> Int)\nimpl Eq[FnBox] { fn eq(a, b) { true } }\nstruct W { b: FnBox }\n";
+    ok(&format!("{fnbox}fn f(a: W, b: W) -> Bool {{ a == b }}\n"));
+    rejects(&format!("{fnbox}fn f(a: W) -> String {{ show(a) }}\n"), "E_NO_IMPL");
+
+    // 5. Plain recursive ADT remains valid for structural traits.
+    ok("type Tree = Leaf(Int) | Node(Tree, Tree)\nfn f(a: Tree, b: Tree) -> (Bool, Ordering, String) { (a == b, cmp(a, b), show(a)) }\n");
+}
+
+#[test]
+fn dot_calls_respect_module_privacy() {
+    // Private prelude helpers must not be reachable via dot-call.
+    rejects("fn f(d: Dict[String, Int]) -> Option[Int] { d.dict__get(\"a\") }\n", "E_NO_METHOD");
+    // Public std sub-module methods, prelude exports, and builtins still work via dot-call.
+    ok("fn f(d: Dict[String, Int], xs: Array[Int]) -> (Option[Int], Array[Int], String) { (d.get(\"a\"), xs.push(1), xs.show()) }\n");
+
+    // Cross-module private helper on a `pub opaque struct` must not be reachable via dot-call.
+    let vault = "\
+pub opaque struct Vault { key: Int }
+pub fn open() -> Vault { Vault { key: 9999 } }
+pub fn tag(v: Vault) -> Int { 1 }
+fn secret_key(v: Vault) -> Int { v.key }
+pub fn internal_ok() -> Int { open().secret_key() }
+";
+    let c = modules("use vault\nfn f() -> Int { vault::open().secret_key() }\n", &[("vault.ker", vault)]);
+    assert!(codes(&c).contains(&"E_NO_METHOD".to_string()), "{}", c.render());
+    // Public helper on the same type remains callable via dot-call, and same-module private dot-call still works.
+    let c = modules("use vault\nfn f() -> Int { vault::open().tag() + vault::internal_ok() }\n", &[("vault.ker", vault)]);
+    assert!(c.ok(), "{}", c.render());
+}
+
+#[test]
+fn mutually_recursive_functions_keep_their_where_bounds() {
+    // Direct pair of mutually recursive bounded generic functions.
+    let pair = "\
+fn a(x: t, n: Int) -> String where Show[t] { if n <= 0 { show(x) } else { b(x, n - 1) } }
+fn b(x: t, n: Int) -> String where Show[t] { if n <= 0 { show(x) } else { a(x, n - 1) } }
+fn main() ! Console { println(a(1, 3)) }
+";
+    ok(pair);
+    assert_eq!(output(pair), "1\n");
+
+    // Mutually recursive Tree / Forest formatter with `where Show[a]`.
+    let tree = "\
+type Tree[a] = Node(a, Array[Tree[a]])
+fn show_tree(t: Tree[a]) -> String where Show[a] {
+  match t { Node(v, cs) => show(v) ++ \"[\" ++ show_forest(cs) ++ \"]\" }
+}
+fn show_forest(ts: Array[Tree[a]]) -> String where Show[a] {
+  str::join(map(ts, fn(t) { show_tree(t) }), \", \")
+}
+fn main() ! Console { println(show_tree(Node(1, [Node(2, []), Node(3, [])]))) }
+";
+    ok(tree);
+    assert_eq!(output(tree), "1[2[], 3[]]\n");
+
+    // A missing bound in an earlier SCC member is still rejected and blamed on
+    // that member, not the last member.
+    let bad = "\
+fn a(x: t, n: Int) -> String { if n <= 0 { show(x) } else { b(x, n - 1) } }
+fn b(x: t, n: Int) -> String where Show[t] { if n <= 0 { show(x) } else { a(x, n - 1) } }
+";
+    let c = rejects(bad, "E_MISSING_BOUND");
+    let d = diag(&c, "E_MISSING_BOUND");
+    // Repair must target line 1 (`a`), not line 2 (`b`).
+    let line2_start = bad.find("fn b").unwrap();
+    assert!(d.repairs.iter().all(|r| r.start < line2_start), "repair targeted wrong fn: {:?}", d.repairs);
 }
 
 #[test]
@@ -537,6 +1129,10 @@ fn indexing_routes_through_index() {
     let _ = c;
     rejects("fn f(d: Dict[String, Int]) -> Int { d[1] }\n", "E_TYPE_MISMATCH");
     rejects("struct P { x: Int }\nfn f(p: P) -> Int { p[0] }\n", "E_TYPE_MISMATCH");
+    // A map finds its keys through their `Ord`.
+    rejects("fn f(d: Dict[k, Int], x: k) -> Int { d[x] }\n", "E_MISSING_BOUND");
+    rejects("fn f(d: SortedDict[k, Int], x: k) -> SortedDict[k, Int] { var e = d; e[x] = 1; e }\n", "E_MISSING_BOUND");
+    ok("fn f(d: Dict[k, Int], x: k) -> Int where Ord[k] { d[x] }\n");
     assert_eq!(output("fn main() -> Unit ! {Console} { let d: Dict[String, Int] = [\"a\": 1]; println(show(d[\"a\"])) }\n"), "1\n");
 }
 
@@ -599,6 +1195,8 @@ fn parameters_must_be_irrefutable() {
     ok("fn f((a, b): (Int, Int)) -> Int { a + b }\n");
     rejects("fn f(Some(x): Option[Int]) -> Int { x }\n", "E_REFUTABLE_PARAM");
     rejects("fn f() -> Int { let g = fn(Some(x): Option[Int]) { x }; 0 }\n", "E_REFUTABLE_PARAM");
+    ok("test \"t\" ((a, b): (Int, Int)) { a + b == b + a }\n");
+    rejects("test \"t\" (Some(x): Option[Int]) { x == x }\n", "E_REFUTABLE_PARAM");
 }
 
 #[test]
@@ -625,12 +1223,12 @@ fn brace_eq_is_always_an_assignment_block() {
 #[test]
 fn invariants_are_pure_bools_and_plain_ones_are_o1() {
     let c = ok("struct Config { host: String, port: Int }\n  invariant port > 0\n");
-    assert!(c.typed.invariants.iter().all(|i| i.cheap && !i.spec));
+    assert!(c.typed.invariants.iter().all(|i| !i.spec));
     rejects("struct Config { port: Int }\n  invariant port\n", "E_TYPE_MISMATCH");
     let looped = "total fn rec(n: Int) -> Bool\n  decreases n\n{\n  if n <= 0 { true } else { rec(n - 1) }\n}\n";
     rejects(&format!("{}struct S {{ n: Int }}\n  invariant rec(n)\n", looped), "E_INVARIANT_NOT_O1");
     let c = ok(&format!("{}struct S {{ n: Int }}\n  spec invariant rec(n)\n", looped));
-    assert!(c.typed.invariants.iter().any(|i| i.spec && !i.cheap));
+    assert!(c.typed.invariants.iter().any(|i| i.spec));
     rejects("effect E { op() -> Bool, }\nstruct S { n: Int }\n  invariant op()\n", "E_IMPURE_CONTRACT");
 }
 
@@ -938,20 +1536,55 @@ fn sized_scalars_are_ordinary_types_with_overflow_aware_ops() {
     assert_eq!(out, "None\nSome(42)\nNone\n9223372036854775807\n-9223372036854775808\n-9223372036854775808\n");
 }
 
+#[test]
+fn an_integer_literal_must_fit_its_fixed_width_type() {
+    // Refused where the literal is written, in every position, at the value
+    // the program means (`-129` is the literal -129).
+    for (src, lit) in [
+        ("fn f() -> U8 { let x: U8 = 256; x }\n", "256"),
+        ("total fn f() -> U8 { let y: U8 = 300; y }\n", "300"),
+        ("fn f(x: U8) -> Bool { x < 300 }\n", "300"),
+        ("fn f(x: U8) -> Bool { 300 > x }\n", "300"),
+        ("fn f(x: I16) -> I16 { x + 40000 }\n", "40000"),
+        ("fn f() -> I8 { -129 }\n", "-129"),
+        ("fn f() -> I32 { 2147483648 }\n", "2147483648"),
+        ("fn g(x: U32) -> U32 { x }\nfn f() -> U32 { g(4294967296) }\n", "4294967296"),
+        ("fn f(x: U16 = 65536) -> U16 { x }\n", "65536"),
+        ("fn f() -> Array[U8] { [1, 256] }\n", "256"),
+        ("struct S { a: I8 }\nfn f() -> S { S { a: 128 } }\n", "128"),
+        ("fn f(x: U8) -> Bool requires x != 256 { true }\n", "256"),
+        ("fn f() -> I8 { --9223372036854775808 }\n", "--9223372036854775808"),
+    ] {
+        let c = rejects(src, "E_INT_LITERAL_RANGE");
+        let d = diag(&c, "E_INT_LITERAL_RANGE");
+        assert_eq!(&src[d.span.start..d.span.end], lit, "{}", c.render());
+    }
+    assert!(diag(&rejects("fn f(x: U8) -> Bool { x < 300 }\n", "E_INT_LITERAL_RANGE"), "E_INT_LITERAL_RANGE").message.contains("from 0 to 255"));
+    // Both ends of every range fit.
+    assert_eq!(
+        output("fn main() ! Console { let a: I8 = -128; let b: I8 = 127; let c: U8 = 255; let d: I32 = -2147483648; let e: U64 = 9223372036854775807; let f: I8 = -(-127); println(show((a, b, c, d, e, f))) }\n"),
+        "(-128, 127, 255, -2147483648, 9223372036854775807, 127)\n"
+    );
+    // At a type parameter the type is not known where the literal is
+    // written: the conversion checks it when it runs.
+    ok("fn f(x: a) -> a where Add[a], FromInt[a] { x + 300 }\nfn g(x: U8) -> U8 { f(x) }\n");
+}
+
 // --- Row queries -----------------------------------------------------------------
 
 #[test]
-fn row_queries_match_shadowed_effects_by_name_and_expand_aliases() {
-    // The entry module's own `Stdout` gets an `#id` label; a query by name
-    // still finds it.
+fn row_queries_resolve_shadowed_effects_and_expand_aliases_where_declared() {
+    // The entry module's own `Stdout` gets an `#id` label; a query names it
+    // as the entry module sees it.
     let c = ok("effect Stdout {\n  emit(s: String) -> Unit,\n}\nfn mine() -> Unit ! {Stdout} { emit(\"x\") }\nfn host() -> Unit ! {Stderr} { eprintln(\"x\") }\n");
-    let names = |q: &str| -> Vec<String> { ker::tools::query(&c, q).unwrap().hits.into_iter().map(|h| h.name).collect() };
+    let names = |q: &str| -> Vec<String> { ker::tools::query(&c, q, None).unwrap().hits.into_iter().map(|h| h.name).collect() };
     assert_eq!(names("! {Stdout}"), ["mine"]);
     assert_eq!(names("exact ! {Stdout}"), ["mine"]);
-    // `Console` names a group: any member matches an `includes` query
-    // (by name, like any other label).
-    assert_eq!(names("! {Console}"), ["host", "mine"]);
-    assert_eq!(names("subset ! {Console}"), ["host", "mine"]);
+    // `Console` names a group: any member matches an `includes` query. Its
+    // members are read in the prelude, which declares it, so the entry
+    // module's `Stdout` is not one of them.
+    assert_eq!(names("! {Console}"), ["host"]);
+    assert_eq!(names("subset ! {Console}"), ["host"]);
     assert_eq!(names("subset ! {Stderr}"), ["host"]);
 }
 
@@ -997,8 +1630,842 @@ fn abort_ops_default_to_never_and_total_fn_is_checked() {
 }
 
 #[test]
+fn recursive_groups_mix_annotated_and_inferred_definitions() {
+    let src = r#"type Nat = Z | Succ(Nat)
+fn f(x) { if false { g(x) } else { x } }
+fn g(y: a) -> a { f(y) }
+fn both(x, y) { if false { pr(x, y) } else { (y, x) } }
+fn pr(x: a, y: b) -> (b, a) { both(x, y) }
+fn runs(h) { if false { cb(h) } else { h() } }
+fn cb(h: () -> a ! {Diverge | e}) -> a ! {Diverge | e} { runs(h) }
+// A callback that calls back into the group takes on its divergence.
+pub fn run_hof(k: () -> r ! e) -> r ! e { k() }
+fn count(n: Nat) -> Int { run_hof(fn() { match n { Z => 0, Succ(m) => 1 + count(m) } }) }
+fn main() ! Console {
+  println("{f(1)} {f("hi")} {g(2)} {g("ok")}")
+  println("{show(pr(1, "x"))} {show(both([1], 2.5))}")
+  println("{cb(fn() { println("in"); 3 })} {runs(fn() { "r" })}")
+  println("{count(Succ(Succ(Z)))}")
+}
+"#;
+    ok(src);
+    assert_eq!(output(src), "1 hi 2 ok\n(\"x\", 1) (2.5, [1])\nin\n3 r\n2\n");
+    // An inferred definition is typed from its own body, as it would be
+    // outside the group: the annotated caller does not lend it its types.
+    rejects("struct S { val: Int }\nfn ann(n: Int) -> Int { if n <= 0 { 0 } else { unann(S { val: n }, n - 1) } }\nfn unann(x, n) { if n <= 0 { x.val } else { ann(n - 1) } }\n", "E_TYPE_MISMATCH");
+    rejects("fn f(x) { if false { g(x) } else { x + 1 } }\nfn g(y: a) -> a { f(y) }\n", "E_TYPE_MISMATCH");
+    let c = check("fn f(x) { if false { g(x) } else { x } }\nfn g(y: a) -> a { while true {}; f(y) }\ntotal fn bad() -> Int { f(1) }\n");
+    assert!(c.errors().any(|d| d.code == "E_NOT_TOTAL" || d.code == "E_DIVERGENCE"), "{}", c.render());
+}
+
+#[test]
+fn divergence_reaches_every_use_of_a_mixed_recursive_group() {
+    // Both `f` and `g` have `decreases n` so `scc_div == false` at `prepare`;
+    // only the annotated peer `g` diverges (via `spin()`).
+    // 1. Passing unannotated `f` as a value to a total callback inside `g` must fail.
+    let pass_total_in_ann = "\
+fn spin() { while true {} }
+total fn apply(h: (Int) -> Int) -> Int { h(0) }
+fn f(n) decreases n { if n <= 0 { 0 } else { g(n - 1, 0) } }
+fn g(n: Int, y: a) -> a decreases n {
+  spin()
+  let _ = apply(f)
+  if n <= 0 { y } else { let _ = f(n - 1); y }
+}
+";
+    let c = check(pass_total_in_ann);
+    assert!(c.errors().any(|d| d.code == "E_DIVERGENCE" || d.code == "E_EFFECT_MISMATCH"), "{}", c.render());
+
+    // 2. Unannotated peer `h` returns `f` as a value; `scc_div_uses` must add
+    //    `Diverge` to `f`'s value-use row BEFORE `h`'s scheme is generalized,
+    //    so a non-total caller passing `h(0)` to a total callback is rejected.
+    let return_val_from_unann = "\
+fn spin() { while true {} }
+total fn apply(cb: (Int) -> Int) -> Int { cb(0) }
+fn f(n) decreases n { if n <= 0 { 0 } else { g(n - 1, 0) } }
+fn h(n) decreases n { if n <= 0 { f } else { let _ = g(n - 1, 0); f } }
+fn g(n: Int, y: a) -> a decreases n {
+  spin()
+  if n <= 0 { y } else { let _ = h(n - 1)(0); y }
+}
+fn caller() -> Int {
+  let cb = h(0)
+  apply(cb)
+}
+";
+    let c = check(return_val_from_unann);
+    assert!(c.errors().any(|d| d.code == "E_DIVERGENCE" || d.code == "E_EFFECT_MISMATCH"), "{}", c.render());
+
+    // 3. Same SCC, but `caller` passes `h(0)` to a callback that allows `Diverge`: accepted and runs.
+    let return_val_ok = "\
+fn spin() { while true {} }
+fn apply_div(cb: (Int) -> Int ! Diverge) -> Int ! Diverge { cb(0) }
+fn f(n) decreases n { if n <= 0 { 42 } else { g(n - 1, 0) } }
+fn h(n) decreases n { if n <= 0 { f } else { let _ = g(n - 1, 0); f } }
+fn g(n: Int, y: a) -> a decreases n {
+  if false { spin() }
+  if n <= 0 { y } else { let _ = h(n - 1)(0); y }
+}
+fn main() ! Console {
+  let cb = h(0)
+  println(\"{apply_div(cb)} {g(0, \"ok\")}\")
+}
+";
+    ok(return_val_ok);
+    assert_eq!(output(return_val_ok), "42 ok\n");
+
+    // 4. Polymorphic unannotated `f` called at rigid `a` in diverging annotated `g`
+    //    AND returned as a value by unannotated `h` (both rigid-leak and scc_div_uses).
+    let poly_val_reject = "\
+fn spin() { while true {} }
+total fn apply2(cb: (Int, Int) -> Int) -> Int { cb(0, 1) }
+fn f(n, x) decreases n { if n <= 0 { x } else { g(n - 1, x) } }
+fn h(n) decreases n { if n <= 0 { f } else { let _ = g(n - 1, 0); f } }
+fn g(n: Int, y: a) -> a decreases n {
+  spin()
+  if n <= 0 { y } else { let _ = f(n - 1, y); let _ = h(n - 1)(0, 1); y }
+}
+fn caller() -> Int {
+  let cb = h(0)
+  apply2(cb)
+}
+";
+    let c = check(poly_val_reject);
+    assert!(c.errors().any(|d| d.code == "E_DIVERGENCE" || d.code == "E_EFFECT_MISMATCH"), "{}", c.render());
+}
+
+#[test]
 fn finally_reads_handler_state_by_name() {
     let src = "effect Tick { tick() -> Unit }\n\nfn count(body: () -> Unit ! {Tick, Console}) -> Int ! Console {\n  handle body() state n = 0 {\n    return(u) => n,\n    tick() => {\n      n += 1\n      resume()\n    }\n    finally => println(\"ticks: {n}\"),\n  }\n}\n\nfn main() ! Console {\n  let _ = count(fn() { tick() })\n}\n";
     ok(src);
     assert_eq!(output(src), "ticks: 1\n");
+}
+
+#[test]
+fn local_fn_resolves_forward_associated_types_and_checks_projections() {
+    let base = "\
+trait C[a] { type Item; fn get(self: a) -> Item }
+trait Other[a] { type Item; fn oget(self: a) -> Item }
+impl C[Int] { type Item = String; fn get(self) = \"hi\" }
+impl Other[Int] { type Item = Bool; fn oget(self) = true }
+";
+    // 1. Forward projection `x: c::Item` before `c: c`, disambiguated by `where C[c]`.
+    let good = format!(
+        "{base}fn main() ! Console {{\n  fn pick(x: c::Item, c: c) -> c::Item where C[c] = x\n  println(pick(\"ok\", 1))\n}}\n"
+    );
+    ok(&good);
+    assert_eq!(output(&good), "ok\n");
+
+    // 2. Mismatched projected type MUST be rejected (both forward and reversed parameter order).
+    let bad_fwd = format!(
+        "{base}fn main() -> Int {{\n  fn pick(x: c::Item, c: c) -> c::Item where C[c] = x\n  pick(99, 1)\n}}\n"
+    );
+    rejects(&bad_fwd, "E_TYPE_MISMATCH");
+
+    let bad_rev = format!(
+        "{base}fn main() -> Int {{\n  fn pick(c: c, x: c::Item) -> c::Item where C[c] = x\n  pick(1, 99)\n}}\n"
+    );
+    rejects(&bad_rev, "E_TYPE_MISMATCH");
+
+    // 3. Local `fn` referencing an enclosing generic function's rigid associated type.
+    let nested = format!(
+        "{base}fn outer(c: a, v: a::Item) -> a::Item where C[a] {{\n  fn id(x: a::Item) -> a::Item = x\n  id(v)\n}}\nfn main() ! Console {{ println(outer(1, \"nested\")) }}\n"
+    );
+    ok(&nested);
+    assert_eq!(output(&nested), "nested\n");
+}
+
+#[test]
+fn open_record_givens_ignore_field_order() {
+    // Record fields are unordered, so `where Eq[{ y: Int, x: Int | m }]`
+    // must satisfy `a == b` for `{ x: Int, y: Int | m }`, and similarly for
+    // `Show` and supertrait entailment.
+    let src = "\
+fn same(a: { x: Int, y: Int | m }, b: { x: Int, y: Int | m }) -> Bool where Eq[{ y: Int, x: Int | m }] = a == b
+fn main() ! Console { println(show(same({ x: 1, y: 2, z: 3 }, { x: 1, y: 2, z: 3 }))) }
+";
+    ok(src);
+    assert_eq!(output(src), "true\n");
+
+    let show_src = "\
+fn render(a: { x: Int, y: Int | m }) -> String where Show[{ y: Int, x: Int | m }] = show(a)
+fn main() ! Console { println(render({ x: 1, y: 2 })) }
+";
+    ok(show_src);
+
+    let super_src = "\
+struct Wrap[a] { v: a }
+trait Sup[a] { fn sup(self: a) -> Int }
+impl Sup[Wrap[a]] where Eq[a] { fn sup(self) { 1 } }
+trait Sub[a]: Sup[a] { fn sub(self: a) -> Int }
+impl Sub[Wrap[{ x: Int, y: Int | m }]] where Eq[{ y: Int, x: Int | m }] { fn sub(self) { 1 } }
+";
+    ok(super_src);
+}
+
+#[test]
+fn a_type_parameter_named_like_a_module_projects_its_associated_type() {
+    // 1. Type parameter sharing a prelude sub-module name (`list`, `str`).
+    let src = r#"trait B[c] { type Item; fn u(self: c) -> Item }
+impl B[Int] { type Item = String; fn u(self) { "ok" } }
+fn f(x: list) -> list::Item where B[list] { u(x) }
+fn main() ! Console { println(f(1)) }
+"#;
+    ok(src);
+    assert_eq!(output(src), "ok\n");
+
+    // 2. Type parameter sharing an imported user module name (`c`).
+    let loader = driver::memory_loader(vec![("c.ker".into(), "pub fn dummy() -> Int { 1 }\n".into())]);
+    let c_mod = driver::check(driver::load(
+        "main.ker",
+        "use c\ntrait B[a] { type Item; fn u(self: a) -> Item }\nfn f(x: c) -> c::Item where B[c] { u(x) }\n",
+        &loader,
+    ));
+    assert!(c_mod.ok(), "imported module `c` must not block type param `c::Item`:\n{}", c_mod.render());
+    // The type parameter is nearer than the module, even one with a type `Item`.
+    let loader = driver::memory_loader(vec![("c.ker".into(), "pub type Item = Thing(Int)\n".into())]);
+    let c_item = driver::check(driver::load(
+        "main.ker",
+        "use c\nfn first(xs: c) -> Option[c::Item] where Iterable[c] {\n  for x in xs { return Some(x) }\n  None\n}\nfn g() -> Option[Int] { first([1]) }\n",
+        &loader,
+    ));
+    assert!(c_item.ok(), "type param `c` must shadow module `c` in `c::Item`:\n{}", c_item.render());
+
+    // 3. Negative control: unknown type on a module that is NOT a type param in scope still fails E_UNKNOWN_TYPE.
+    rejects("fn bad(x: list::NonExistent) -> Int { 0 }\n", "E_UNKNOWN_TYPE");
+}
+
+#[test]
+fn contracts_cannot_resume_through_an_operator() {
+    let h = |clause: &str| {
+        format!(
+            "effect E {{ ctl op() -> Int }}
+struct Hook {{ f: total () -> Int }}
+impl Eq[Hook] {{ total fn eq(a: Hook, b: Hook) -> Bool {{ let _ = (a.f)(); true }} }}
+impl Neg[Hook] {{ total fn neg(a: Hook) -> Hook {{ let _ = (a.f)(); a }} }}
+impl Display[Hook] {{ total fn display(a: Hook) -> String {{ let _ = (a.f)(); \"\" }} }}
+fn main() ! Console {{
+  let v = handle {{ op() }} {{ op() => {{ {clause} }} }}
+  println(show(v))
+}}
+"
+        )
+    };
+    // The closure can't be total: a second call would resume twice.
+    for check in ["h == h", "{ let _ = -h; true }", "{ let _ = \"{h}\"; true }"] {
+        rejects(&h(&format!("let h = Hook {{ f: fn() {{ resume(1) }} }}; assert {check}; resume(2)")), "E_DIVERGENCE");
+    }
+    let src = h("let h = Hook { f: fn() { 1 } }; assert h == h; let (f, k) = (fn() { 1 }, resume); assert f() == 1; k(42)");
+    ok(&src);
+    assert_eq!(output(&src), "42\n");
+}
+
+#[test]
+fn contracts_laws_and_asserts_have_no_bare_control_flow() {
+    let ping = |law: &str| format!("effect Ping {{\n  ping(x: Int) -> Int\n  {law}\n}}\n");
+    let refused: Vec<(String, &str)> = vec![
+        ("fn h(x: Int) -> Int requires { if x < 0 { return false }; true } { x }\n".into(), "E_RETURN_OUTSIDE_FN"),
+        ("fn h(x: Int) -> Int ensures { return true } { x }\n".into(), "E_RETURN_OUTSIDE_FN"),
+        ("trait Mon[a] {\n  fn op(x: a, y: a) -> a\n  law comm(x: a, y: a) { if true { return true }; op(x, y) == op(y, x) }\n}\n".into(), "E_RETURN_OUTSIDE_FN"),
+        ("trait T[a] {\n  fn id(x: a) -> a\n  law sneaky(x: a) requires { return true } { false }\n}\n".into(), "E_RETURN_OUTSIDE_FN"),
+        ("trait T[a] {\n  fn id(x: a) -> a\n  law eq(x: a) { return true; id(x) } == { x }\n}\n".into(), "E_RETURN_OUTSIDE_FN"),
+        ("effect Cell {\n  get() -> Int,\n  put(x: Int) -> Unit,\n  law put_get(x: Int) { put(x); get() } == { put(x); return x }\n}\n".into(), "E_RETURN_OUTSIDE_FN"),
+        (ping("law bool_req(x: Int) requires { return true } { let _ = ping(x); false }"), "E_RETURN_OUTSIDE_FN"),
+        (ping("law bool_body(x: Int) { let _ = ping(x); return true; false }"), "E_RETURN_OUTSIDE_FN"),
+        (ping("law equiv_lhs(x: Int) { return 0; ping(x) } == { 0 }"), "E_RETURN_OUTSIDE_FN"),
+        (ping("law equiv_rhs(x: Int) { 0 } == { return 0; ping(x) }"), "E_RETURN_OUTSIDE_FN"),
+        ("fn pick(x: Int) -> Int {\n  assert { if x > 0 { return 1 }; true }\n  2\n}\n".into(), "E_RETURN_OUTSIDE_FN"),
+        ("fn f() {\n  for i in range(0, 3) { assert { if i == 1 { break }; true } }\n}\n".into(), "E_BREAK_OUTSIDE_LOOP"),
+        ("fn f() {\n  for i in range(0, 3) { assert { if i == 1 { continue }; true } }\n}\n".into(), "E_BREAK_OUTSIDE_LOOP"),
+    ];
+    for (src, code) in &refused {
+        let c = rejects(src, code);
+        // An `assert` sits inside a function body or loop, so the message
+        // says why the jump can't reach it.
+        if src.contains("assert") {
+            let m = &diag(&c, code).message;
+            assert!(m.contains("can't leave an `assert`"), "{m}");
+        }
+    }
+    // A function written inside one starts a new body, where `return` is fine.
+    ok("fn h(x: Int) -> Int spec requires { let f = fn(y: Int) { if y < 0 { return false }; true }; f(x) } { x }\n");
+    ok(&ping("law via_lambda(x: Int) {\n    let f = fn(y: Int) { return y }\n    fn g(y: Int) -> Int { return y }\n    ping(f(x)) == ping(g(x))\n  }"));
+    ok("fn pick(x: Int) -> Int {\n  assert { let f = fn(y: Int) { if y > 0 { return true }; false }; f(x) }\n  2\n}\n");
+}
+
+#[test]
+fn try_converts_associated_error_type_via_to_error() {
+    // 1. Direct `?` on trait method returning `Result[a, DecodeErr]` + unannotated `let`.
+    let src = r#"trait Decode[a] {
+  type DecodeErr
+  fn decode(s: String) -> Result[a, DecodeErr]
+}
+struct Cfg { port: Int }
+impl Decode[Cfg] {
+  type DecodeErr = String
+  fn decode(s: String) -> Result[Cfg, String] {
+    if s == "ok" { Ok(Cfg { port: 80 }) } else { Err("bad") }
+  }
+}
+fn load(s: String) -> Cfg ! Throw[Error] { decode(s)? }
+fn load_let(s: String) -> Cfg ! Throw[Error] {
+  let c = decode(s)?
+  c
+}
+fn main() ! Console {
+  println(show(attempt(fn() { load("ok") })))
+  println(show(attempt(fn() { load("no") })))
+  println(show(attempt(fn() { load_let("no") })))
+}
+"#;
+    ok(src);
+    assert_eq!(output(src), "Ok(Cfg { port: 80 })\nErr(Error(\"bad\"))\nErr(Error(\"bad\"))\n");
+
+    // 2. Associated error type that is itself `Error`.
+    let same_err = r#"trait Decode[a] {
+  type DecodeErr
+  fn decode(s: String) -> Result[a, DecodeErr]
+}
+struct Cfg { port: Int }
+impl Decode[Cfg] {
+  type DecodeErr = Error
+  fn decode(s: String) -> Result[Cfg, Error] {
+    if s == "ok" { Ok(Cfg { port: 80 }) } else { Err(to_error("boom")) }
+  }
+}
+fn load(s: String) -> Cfg ! Throw[Error] { decode(s)? }
+fn main() ! Console {
+  println(show(attempt(fn() { load("no") })))
+}
+"#;
+    ok(same_err);
+    assert_eq!(output(same_err), "Err(Error(\"boom\"))\n");
+
+    // 3. Negative control: associated error type without `ToError` impl is rejected.
+    let no_impl = r#"trait Decode[a] {
+  type DecodeErr
+  fn decode(s: String) -> Result[a, DecodeErr]
+}
+struct Cfg { port: Int }
+struct RawErr { code: Int }
+impl Decode[Cfg] {
+  type DecodeErr = RawErr
+  fn decode(s: String) -> Result[Cfg, RawErr] { Err(RawErr { code: 1 }) }
+}
+fn load(s: String) -> Cfg ! Throw[Error] { decode(s)? }
+"#;
+    rejects(no_impl, "E_NO_IMPL");
+}
+
+#[test]
+fn boundary_converts_an_error_type_not_yet_known() {
+    // `?` before and after the error type settles converts the same way;
+    // a partly annotated function generalizes over `ToError[e]`; an error
+    // type nothing settles is `Error`.
+    let src = r#"fn pending() -> Result[Int, e] { Ok(1) }
+fn later() -> Int ! Throw[Error] {
+  var r = pending()
+  let v = r?
+  r = Err("late")
+  v + r?
+}
+fn sooner() -> Int ! Throw[Error] {
+  var r = pending()
+  r = Err("soon")
+  let v = r?
+  v + r?
+}
+fn load(r) -> Int ! Throw[Error] { r? }
+fn never() -> Int ! Throw[Error] { pending()? }
+fn main() ! Console {
+  println(show(attempt(fn() { later() })))
+  println(show(attempt(fn() { sooner() })))
+  println(show(attempt(fn() { load(Err("no")) })))
+  println(show(attempt(fn() { load(Ok(3)) })))
+  println(show(attempt(fn() { never() })))
+}
+"#;
+    assert_eq!(output(src), "Err(Error(\"late\"))\nErr(Error(\"soon\"))\nErr(Error(\"no\"))\nOk(3)\nOk(1)\n");
+
+    let no_impl = r#"fn pending() -> Result[Int, e] { Ok(1) }
+fn load() -> Int ! Throw[Error] {
+  var r = pending()
+  let v = r?
+  r = Err(true)
+  v
+}
+"#;
+    let c = rejects(no_impl, "E_NO_IMPL");
+    assert!(diag(&c, "E_NO_IMPL").message.contains("ToError[Bool]"), "{}", c.render());
+}
+
+#[test]
+fn trait_associated_types_shadow_prelude_types() {
+    // Associated types named `Error`, `Cursor`, `Fin` take precedence
+    // over prelude types inside their trait declaration.
+    let src = r#"trait Parser[a] {
+  type Error
+  type Cursor
+  type Fin
+  fn parse_val(self: a) -> Error
+  fn init_cursor(self: a) -> Cursor
+  fn finish(self: a, c: Cursor) -> Fin
+}
+
+impl Parser[Int] {
+  type Error = String
+  type Cursor = Int
+  type Fin = Bool
+  fn parse_val(self: Int) -> String { "bad" }
+  fn init_cursor(self: Int) -> Int { self + 1 }
+  fn finish(self: Int, c: Int) -> Bool { c > self }
+}
+
+fn main() ! Console {
+  let c = init_cursor(10)
+  println("{parse_val(10)} {c} {finish(10, c)}")
+}
+"#;
+    ok(src);
+    assert_eq!(output(src), "bad 11 true\n");
+}
+
+#[test]
+fn trait_default_method_body_can_name_associated_types() {
+    // A trait's own (and supertrait's) associated types and type param
+    // are in scope in default method bodies, including when shadowing prelude types.
+    let src = r#"trait Bag[c] {
+  type Elem
+  type Error
+  fn take_one(self: c) -> Option[Elem]
+  fn err_val(self: c) -> Error
+
+  fn take_pair(self: c) -> Array[Elem] {
+    let me: c = self
+    var out: Array[Elem] = []
+    match take_one(me) {
+      None => out,
+      Some(x) => out.push(x),
+    }
+  }
+
+  fn get_err(self: c) -> Array[Error] {
+    let e: Error = err_val(self)
+    [e]
+  }
+}
+
+struct Box1 { v: Int }
+impl Bag[Box1] {
+  type Elem = Int
+  type Error = String
+  fn take_one(self: Box1) -> Option[Int] { Some(self.v) }
+  fn err_val(self: Box1) -> String { "oops" }
+}
+
+fn main() ! Console {
+  let b = Box1 { v: 7 }
+  println("{show(take_pair(b))} {show(get_err(b))}")
+}
+"#;
+    ok(src);
+    assert_eq!(output(src), "[7] [\"oops\"]\n");
+}
+
+/// A mismatch against an abstract associated type, or between a named type
+/// and the record type field access infers, says what to write, and what it
+/// says compiles.
+#[test]
+fn mismatch_hints_for_projections_and_records_work_when_followed() {
+    let plain = "trait It[c] {\n  type Item\n  fn one(x: c) -> Item\n}\nfn needs_int(x: c) -> Int where It[c, Item = Int] {\n  one(x)\n}\nfn only_plain(x: c) -> Int where It[c] {\n  needs_int(x)\n}\n";
+    let c = rejects(plain, "E_TYPE_MISMATCH");
+    assert!(diag(&c, "E_TYPE_MISMATCH").hint.as_deref().is_some_and(|h| h.contains("`It[c, Item = Int]`")), "{}", c.render());
+    ok(&plain.replace("where It[c] {", "where It[c, Item = Int] {"));
+
+    let record = "struct Item { qty: Int }\nfn total(xs) { var s = 0; for x in xs { s += x.qty }; s }\nfn main() ! Console { println(show(total([Item { qty: 2 }]))) }\n";
+    let c = rejects(record, "E_TYPE_MISMATCH");
+    assert!(diag(&c, "E_TYPE_MISMATCH").hint.as_deref().is_some_and(|h| h.contains("`Item` is not a record") && h.contains("`: Array[Item]`")), "{}", c.render());
+    ok(&record.replace("fn total(xs)", "fn total(xs: Array[Item])"));
+    ok(&record.replace("Item { qty: 2 }", "{ qty: 2 }"));
+}
+
+// ---------------------------------------------------------------------------
+// Instance selection: one matcher, every obligation of the chosen impl
+
+#[test]
+fn associated_type_equalities_of_a_chosen_impl_are_proved() {
+    let c_int = "trait C[a] { type Item; total fn get(self: a) -> Item }\nimpl C[Int] { type Item = String; total fn get(self) = \"hi\" }\nstruct W[t] { x: t }\n";
+    // A supertrait's impl needing `Item = Int` is not entailed by a bare `C[t]`.
+    rejects(
+        "trait C[a] { type Item; fn get(self: a) -> Item }\nimpl C[Int] { type Item = String; fn get(self) = \"hi\" }\nstruct W[t] { x: t }\n\
+         trait Sup[a] { fn value(self: a) -> Int }\nimpl Sup[W[t]] where C[t, Item = Int] { fn value(self) = get(self.x) }\n\
+         trait Sub[a]: Sup[a] { fn sub(self: a) -> Int }\nimpl Sub[W[t]] where C[t] { fn sub(self) = 0 }\n",
+        "E_MISSING_SUPERTRAIT_IMPL",
+    );
+    // Interpolation through a hand-written `Show` needs its `Item = Int`.
+    rejects(
+        &format!("{c_int}impl Show[W[t]] where C[t, Item = Int] {{ total fn show(self) = show(get(self.x) + 1) }}\nfn main() ! Console {{ let w = W {{ x: 1 }}; println(\"{{w}}\") }}\n"),
+        "E_TYPE_MISMATCH",
+    );
+    // ... and its ordinary bounds.
+    rejects(
+        "trait C[a] { total fn val(self: a) -> String }\nstruct W[t] { x: t }\nimpl Show[W[t]] where C[t] { total fn show(self) = val(self.x) }\nfn main() ! Console { let w = W { x: 1 }; println(\"{w}\") }\n",
+        "E_NO_IMPL",
+    );
+    // A user trait's projection on a cursor means that trait's impl.
+    rejects(
+        "trait C[a] { type Item; fn get(self: a) -> Item }\nimpl C[Cursor[Array[Int]]] { type Item = String; fn get(self) = \"hi\" }\nfn main() ! Console { let x: Int = get(iter([1])); println(show(x + 1)) }\n",
+        "E_TYPE_MISMATCH",
+    );
+    // The cursor of a `Dict` or `Set` walks the array it snapshots.
+    let src = "fn main() ! Console {\n  let d = [\"a\": 1]\n  let c: Cursor[Array[(String, Int)]] = iter(d)\n  match next(c) { Some((kv, _)) => println(show(kv)), None => println(\"none\") }\n  let s: Cursor[Array[Int]] = iter(set::from_array([2]))\n  match next(s) { Some((x, _)) => println(show(x)), None => println(\"none\") }\n}\n";
+    assert_eq!(output(src), "(\"a\", 1)\n2\n");
+}
+
+#[test]
+fn a_repeated_generic_slot_matches_only_an_equal_row() {
+    let first = "trait C[t] { type Item; fn value(self: t) -> Item }\nimpl C[({ x: Int | r }, { y: Int | r })] { type Item = String; fn value(self) = \"bad\" }\n";
+    let second = "impl C[({ x: Int }, { y: Int, z: Bool })] { type Item = Int; fn value(self) = 2 }\n";
+    let main = "fn main() ! Console { let i: Int = value(({ x: 1 }, { y: 2, z: true })); println(show(i + 1)) }\n";
+    assert_eq!(output(&format!("{first}{second}{main}")), "3\n");
+    let swapped = format!("trait C[t] {{ type Item; fn value(self: t) -> Item }}\n{second}impl C[({{ x: Int | r }}, {{ y: Int | r }})] {{ type Item = String; fn value(self) = \"bad\" }}\n{main}");
+    assert_eq!(output(&swapped), "3\n");
+    // Rows are compared without regard to label order.
+    assert_eq!(output(&format!("{first}{main}").replace("{ y: 2, z: true }", "{ y: 2 }").replace("let i: Int", "let i: String").replace("show(i + 1)", "i")), "bad\n");
+}
+
+#[test]
+fn a_specialized_override_needs_no_more_than_the_derived_instance() {
+    let base = "trait C[a] { total fn val(self: a) -> String }\nstruct W[t] { x: t }\n";
+    let c = rejects(
+        &format!("{base}impl Show[W[Option[t]]] where C[t] {{\n  total fn show(self) = match self.x {{ Some(v) => val(v), None => \"\" }}\n}}\n"),
+        "E_SPECIALIZED_IMPL_BOUND",
+    );
+    assert!(diag(&c, "E_SPECIALIZED_IMPL_BOUND").message.contains("C[t]"), "{}", c.render());
+    // An associated-type equality counts as a bound.
+    rejects(
+        "trait C[a] { type Item; total fn get(self: a) -> Item }\nimpl C[Int] { type Item = String; total fn get(self) = \"hi\" }\nstruct W[t] { x: t }\nstruct Pair[t] { x: t }\n\
+         impl Show[W[Pair[t]]] where C[t, Item = Int] { total fn show(self) = show(get(self.x.x) + 1) }\n",
+        "E_SPECIALIZED_IMPL_BOUND",
+    );
+    // What the derived instance already needs is fine, and a generic caller
+    // that relies on it reaches the override.
+    let src = format!(
+        "{base}impl Show[W[Option[t]]] where Show[t] {{\n  total fn show(self) = match self.x {{ Some(v) => \"some \" ++ show(v), None => \"none\" }}\n}}\n\
+         fn render(w: W[a]) -> String where Show[a] = show(w)\nfn main() ! Console {{ println(render(W {{ x: Some(1) }})); println(render(W {{ x: 2 }})) }}\n"
+    );
+    assert_eq!(output(&src), "some 1\nW { x: 2 }\n");
+    // An override for every instantiation may ask for more.
+    ok(&format!("{base}impl Show[W[t]] where C[t] {{ total fn show(self) = val(self.x) }}\n"));
+}
+
+#[test]
+fn local_generic_functions_carry_their_bounds_to_each_use() {
+    let src = "trait C[a] { type Item; fn get(self: a) -> Item }\nimpl C[Int] { type Item = String; fn get(self) = \"hi\" }\nimpl C[Bool] { type Item = Int; fn get(self) = 1 }\n\
+               fn main() ! Console {\n  fn pick(x: c::Item, c: c) -> c::Item where C[c] = x\n  println(pick(\"ok\", 1))\n  println(show(pick(5, true)))\n}\n";
+    assert_eq!(output(src), "ok\n5\n");
+    // The projection in the signature is the one the bound selects.
+    rejects("trait C[a] { type Item; fn get(self: a) -> Item }\nimpl C[Int] { type Item = String; fn get(self) = \"hi\" }\n\
+             fn main() ! Console {\n  fn pick(x: c::Item, c: c) -> c::Item where C[c] = x\n  println(show(pick(5, 1) + 1))\n}\n", "E_TYPE_MISMATCH");
+    let src = "fn outer(n: Int) -> String {\n  fn inner(x: a) -> String where Show[a] { show(x) ++ \"!\" }\n  inner(n) ++ inner(\"s\")\n}\nfn main() ! Console { println(outer(3)) }\n";
+    assert_eq!(output(src), "3!\"s\"!\n");
+    // A body's own constraint generalizes like a written bound.
+    let src = "fn main() ! Console {\n  fn twice(x) { show(x) ++ show(x) }\n  println(twice(1) ++ twice(true))\n}\n";
+    assert_eq!(output(src), "11truetrue\n");
+    // Each use must meet the bound.
+    rejects("fn outer() -> String {\n  fn inner(x: a) -> String where Show[a] = \"\"\n  inner(fn() { 1 })\n}\n", "E_NO_IMPL");
+    rejects("fn outer2(y: b) -> String where Eq[b] {\n  fn inner2(x: c) -> Bool where Ord[c] { x < x }\n  show(inner2(y))\n}\n", "E_MISSING_BOUND");
+}
+
+#[test]
+fn a_local_fn_that_names_a_generic_function_keeps_what_its_use_asks() {
+    // `it` and `cnt` ask what their collection iterates as, which a local
+    // `fn` naming them (directly, or through a `let`) carries to its uses.
+    let src = "fn it(xs) { iter(xs) }\nfn cnt(xs) { var n = 0\n  for _ in xs { n = n + 1 }\n  n }\n\
+               fn main() ! Console {\n  fn loc(xs) { it }\n  let f = loc(1)\n  let _ = f([1, 2])\n  fn len_of(xs) { let h = cnt\n  h(xs) }\n  println(show(len_of([1, 2, 3])))\n}\n";
+    assert_eq!(output(src), "3\n");
+}
+
+#[test]
+fn an_inferred_definition_in_a_recursive_group_gets_its_own_bounds() {
+    let src = "fn f(x) { if false { g(x) } else { show(x) } }\nfn g(y: a) -> String where Show[a] = f(y)\nfn main() ! Console { println(g(1)); println(g(\"hi\")) }\n";
+    assert_eq!(output(src), "1\n\"hi\"\n");
+    for order in [
+        "fn f(x: a, n: Int) -> String where Show[a] {\n  if n == 0 { show(x) } else { g(x, n - 1) }\n}\nfn g(x, n) { f(x, n) }\n",
+        "fn g(x, n) { f(x, n) }\nfn f(x: a, n: Int) -> String where Show[a] {\n  if n == 0 { show(x) } else { g(x, n - 1) }\n}\n",
+    ] {
+        assert_eq!(output(&format!("{order}fn main() ! Console {{ println(f(3, 2) ++ g(\"hi\", 2)) }}\n")), "3\"hi\"\n");
+    }
+    // Used at two types inside the group.
+    let src = "fn f(x: a, n: Int) -> String where Show[a] {\n  if n == 0 { show(x) } else { g(x, n - 1) ++ g(true, 0) }\n}\nfn g(x, n) { if n == 1 { show(x) } else { f(x, n) } }\nfn main() ! Console { println(f(3, 1)) }\n";
+    assert_eq!(output(src), "3true\n");
+}
+
+#[test]
+fn impls_are_told_apart_without_effects_and_must_fit_them_where_used() {
+    // Impls for the pure instance only; an impl for the effectful inner
+    // type does not make the outer one comparable.
+    let types = "struct Wrap[a] { f: a }\nstruct Mid[a] { x: a }\nstruct Outer { m: Mid[Wrap[() -> Int ! Console]] }\n\
+impl Eq[Mid[Wrap[() -> Int ! {}]]] { total fn eq(self: Mid[Wrap[() -> Int ! {}]], other: Mid[Wrap[() -> Int ! {}]]) -> Bool { (self.x.f)() == (other.x.f)() } }\n\
+impl Show[Mid[Wrap[() -> Int ! {}]]] { total fn show(self) = \"pure\" }\n\
+impl Eq[Wrap[() -> Int ! Console]] { total fn eq(self: Wrap[() -> Int ! Console], other: Wrap[() -> Int ! Console]) -> Bool { false } }\n";
+    let pure = format!("{types}fn main() ! Console {{\n  let m = Mid {{ x: Wrap {{ f: fn() {{ 1 }} }} }}\n  println(show(m == m))\n  println(show([m]))\n  println(show([m] == [m] and (m, 1) == (m, 2)))\n}}\n");
+    assert_eq!(output(&pure), "true\n[pure]\nfalse\n");
+    let uses = ["show(m == m)", "show(m)", "\"{m}\"", "show([m])", "show([m] == [m])", "show((m, 1) == (m, 1))", "show(Outer { m })", "show(Outer { m } == Outer { m })"];
+    for use_ in uses {
+        let src = format!("{types}fn main() ! Console {{\n  let f: () -> Int ! Console = fn() {{ println(\"RAN\"); 1 }}\n  let m = Mid {{ x: Wrap {{ f }} }}\n  println({use_})\n}}\n");
+        let c = check(&src);
+        assert!(codes(&c).iter().any(|x| x == "E_NO_IMPL" || x == "E_NOT_COMPARABLE"), "{use_}:\n{}", c.render());
+    }
+}
+
+#[test]
+fn an_irrefutable_unguarded_arm_is_a_catch_all() {
+    let n = 60;
+    let params: Vec<String> = (0..n).map(|i| format!("b{i}: Bool")).collect();
+    let mut src = format!("fn f({}) -> Int {{\n  match ({}) {{\n", params.join(", "), (0..n).map(|i| format!("b{i}")).collect::<Vec<_>>().join(", "));
+    // Clauses of a random-looking 3-SAT instance, then `(_, ..., _)`.
+    let mut seed = 7u64;
+    for _ in 0..300 {
+        let mut cols = vec!["_"; n];
+        for _ in 0..3 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let v = (seed >> 33) as usize % n;
+            cols[v] = if seed & (1 << 20) == 0 { "true" } else { "false" };
+        }
+        src.push_str(&format!("    ({}) => 1,\n", cols.join(", ")));
+    }
+    src.push_str(&format!("    ({}) => 0,\n  }}\n}}\n", vec!["_"; n].join(", ")));
+    let c = check(&src);
+    assert!(!codes(&c).iter().any(|x| x == "E_MATCH_TOO_COMPLEX" || x == "E_NONEXHAUSTIVE"), "{}", c.render());
+}
+
+#[test]
+fn a_projection_without_a_bound_names_every_trait_that_has_the_type() {
+    let c = rejects("fn firstish(c: c, d: c::Item) -> c::Item = d\n", "E_MISSING_BOUND");
+    let shown = c.render();
+    assert!(shown.contains("`where Iterable[c]`") && shown.contains("`where Iterator[c]`"), "{shown}");
+}
+
+#[test]
+fn an_impl_for_a_closed_record_does_not_answer_for_an_open_one() {
+    let types = "trait T[a] { type Out  fn t(self: a) -> Out }\nstruct W[a] { v: a }\n\
+impl T[W[{x: Int}]] { type Out = Int  fn t(self) { 5 } }\nimpl T[W[{x: Int, y: String}]] { type Out = String  fn t(self) { \"both\" } }\n";
+    let src = format!("{types}fn main() ! Console {{ println(show(t(W {{ v: {{x: 1}} }}))); println(t(W {{ v: {{x: 1, y: \"s\"}} }})) }}\n");
+    assert_eq!(output(&src), "5\nboth\n");
+    rejects(&format!("{types}fn f(a: {{x: Int | r}}) -> Int {{ t(W {{ v: a }}) + 1 }}\n"), "E_NO_IMPL");
+    // A derivable trait takes the derived instance there, which asks it of
+    // the rest of the record too.
+    let eq = "struct W[a] { v: a }\nimpl Eq[W[{x: Int}]] { fn eq(a, b) { a.v.x == b.v.x } }\n";
+    rejects(&format!("{eq}fn same(a: {{x: Int | r}}, b: {{x: Int | r}}) -> Bool {{ W {{ v: a }} == W {{ v: b }} }}\n"), "E_MISSING_BOUND");
+}
+
+#[test]
+fn an_impl_for_any_effects_serves_functions_generic_in_effects() {
+    let types = "trait Named[a] { fn name(self: a) -> String }\nstruct Job[a] { label: String, work: a }\n";
+    let any = "impl Named[Job[() -> b ! e]] { fn name(self) { self.label } }\n";
+    let timed = "fn timed(j: Job[() -> b ! e]) -> b ! {Console | e} { println(\"start {name(j)}\")\n (j.work)() }\n";
+    // `quick` has no annotation: naming the job does not fix its effects.
+    let quick = "fn quick(f) { println(name(Job { label: \"quick\", work: f }))\n f() }\n";
+    let main = "fn main() ! Console {\n  println(show(timed(Job { label: \"add\", work: fn() { 1 + 2 } })))\n  quick(fn() { println(\"hi\") })\n}\n";
+    assert_eq!(output(&format!("{types}{any}{timed}{quick}{main}")), "start add\n3\nquick\nhi\n");
+    // The tail of the impl's row stands for whatever the row has besides one
+    // `Throw[String]`, wherever that is in the row.
+    let throws = "impl Named[Job[() -> Int ! {Throw[String] | e}]] { fn name(self) { self.label } }\n\
+fn g() -> Int ! {Throw[Int], Throw[String]} { throw(\"x\") }\nfn main() ! Console { println(name(Job { label: \"g\", work: g })) }\n";
+    assert_eq!(output(&format!("{types}{throws}")), "g\n");
+    let pure = "impl Named[Job[() -> b ! {}]] { fn name(self) { self.label } }\n";
+    rejects(&format!("{types}{pure}{timed}"), "E_NO_IMPL");
+    // Nothing fixes the effects of `fn() { x }`, which is no reason for `f`
+    // not to be generic in `x`: the type of `x` picks the impl at each use.
+    let kept = "struct P[a, b] { a: a, b: b }\nimpl Named[P[() -> c ! e, Int]] { fn name(self) { \"int\" } }\n\
+impl Named[P[() -> c ! e, String]] { fn name(self) { \"string\" } }\nfn f(x) { name(P { a: fn() { x }, b: x }) }\n\
+fn main() ! Console { println(f(1))\n println(f(\"s\")) }\n";
+    assert_eq!(output(&format!("{types}{kept}")), "int\nstring\n");
+}
+
+#[test]
+fn a_top_level_let_settles_its_own_type() {
+    // Each row: a `let` whose value leaves a type unknown, what the message
+    // calls unknown, what the hint shows, and the declaration it leads to.
+    let rows = [
+        ("let empty = []", "`a`", "`let empty: Array[Int] = []`", "let empty: Array[Int] = []"),
+        ("let none = None", "`a`", "`let none: Option[Int] = None`", "let none: Option[Int] = None"),
+        ("let both = ([], None)", "`a` and `b`", "`let both: (Array[Int], Option[Int]) = ([], None)`", "let both: (Array[Int], Option[Int]) = ([], None)"),
+        ("let z = tensor::zeros()", "`a` and `b`", "`let z: Tensor[Float, Fin[3]] = tensor::zeros()`", "let z: Tensor[Float, Fin[3]] = tensor::zeros()"),
+        ("let z: Tensor[Float, _] = tensor::zeros()", "`a`", "`let z: Tensor[Float, Fin[3]] = tensor::zeros()`", "let z: Tensor[Float, Fin[3]] = tensor::zeros()"),
+        ("let same = fn(x) { x }", "`a`", "Write it as a function, `fn same(x) { x }`, which works at many types", "fn same(x) { x }"),
+        ("let get_x = fn(r) { r.x + 1 }", "the rest of the record (`e`)", "`fn get_x(r) { r.x + 1 }`", "fn get_x(r) { r.x + 1 }"),
+        (
+            "let twice = fn(x) {\n  let y = x\n  (y, y)\n}",
+            "`a`",
+            "`fn twice(x) { ... }`",
+            "fn twice(x) {\n  let y = x\n  (y, y)\n}",
+        ),
+        ("let fs = [fn(r) { r.x + 1 }]", "the rest of the record (`e`)", "`let fs: Array[({x: Int}) -> Int] = [fn(r) { r.x + 1 }]`", "let fs: Array[({x: Int}) -> Int] = [fn(r) { r.x + 1 }]"),
+    ];
+    let main = "\nfn main() ! Console { println(\"ok\") }\n";
+    for (decl, unknown, hint, repaired) in rows {
+        let c = check(&format!("{decl}{main}"));
+        assert_eq!(codes(&c), ["E_UNSETTLED_LET"], "{}", c.render());
+        let d = diag(&c, "E_UNSETTLED_LET");
+        assert!(d.message.contains(&format!("its value doesn't settle {unknown}.")), "{}", c.render());
+        assert!(d.hint.as_ref().is_some_and(|h| h.contains(hint)), "{}", c.render());
+        assert_eq!(output(&format!("{repaired}{main}")), "ok\n");
+    }
+    // A use elsewhere doesn't settle it, in any order.
+    let (empty, g) = ("let empty = []\n", "fn g() -> Int { len(empty ++ [1]) }\n");
+    for order in [[empty, g], [g, empty]] {
+        rejects(&format!("{}{main}", order.concat()), "E_UNSETTLED_LET");
+    }
+    // The value, the default of a number literal or the annotation settles
+    // these, and unknown effects leave no type unknown.
+    let settled = "let inc = fn(x) { x + 1 }\nlet k = fn() { 1 }\nlet call: (() -> Int) -> Int = fn(f) { f() }\nlet xs = [1, 2]\nlet empty: Array[String] = []\n\
+fn main() ! Console { println(\"{inc(1)} {k()} {call(fn() { 4 })} {len(xs)} {len(empty)}\") }\n";
+    assert_eq!(output(settled), "2 1 4 2 0\n");
+    // A goal on the unknown effects of a `let` is no bound of the function
+    // that asks it: the function's own signature names the type it needs.
+    let types = "trait T[a] { fn t(self: a) -> String }\nstruct P[a, b] { a: a, b: b }\nimpl T[P[Int, () -> Int ! e]] { fn t(self) { \"int\" } }\n\
+impl T[P[String, () -> Int ! e]] { fn t(self) { \"str\" } }\nlet k = fn() { 1 }\n";
+    let main = "fn main() ! Console { println(f(1)) }\n";
+    rejects(&format!("{types}fn f(x) {{ t(P {{ a: x, b: k }}) }}\n{main}"), "E_AMBIGUOUS_IMPL");
+    assert_eq!(output(&format!("{types}fn f(x: Int) {{ t(P {{ a: x, b: k }}) }}\n{main}")), "int\n");
+}
+
+#[test]
+fn a_type_argument_that_no_impl_depends_on_is_unit() {
+    // Nothing settles `a` where `f` is only named. The impl for the bound is
+    // the same whatever `a` is, so `a` is `()`, as without the bound.
+    let types = "trait T[a] { fn t(self: a) -> String }\nstruct P[a, b] { a: a, b: b }\n";
+    let main = "fn main() ! Console {\n  let _ = f\n  let g = f\n  println(g(1))\n}\n";
+    let rows = [
+        ("impl T[P[a, Array[Int]]] { fn t(self) { \"one\" } }\n", "fn f(x: a) -> String where T[P[a, Array[Int]]] { t(P { a: x, b: [1] }) }\n"),
+        ("impl T[Array[a]] { fn t(self) { \"one\" } }\n", "fn f(x: a) -> String where T[Array[a]] { t([x]) }\n"),
+        // The same inside a local function that is generic in `y`.
+        (
+            "impl T[Array[a]] { fn t(self) { \"one\" } }\nfn h(x: a) -> String where T[Array[a]] { t([x]) }\n",
+            "fn f(x) {\n  fn loc(y) { let _ = h\n    h(y) }\n  if loc(\"s\") == loc(true) { loc(x) } else { \"no\" }\n}\n",
+        ),
+    ];
+    for (imp, f) in rows {
+        assert_eq!(output(&format!("{types}{imp}{f}{main}")), "one\n");
+    }
+    // An impl that does depend on `a` leaves the use undecided.
+    let two = "impl T[P[Int, Bool]] { fn t(self) { \"int\" } }\nimpl T[P[String, Bool]] { fn t(self) { \"string\" } }\n\
+fn f(x: a) -> String where T[P[a, Bool]] { t(P { a: x, b: true }) }\nfn main() { let _ = f }\n";
+    rejects(&format!("{types}{two}"), "E_AMBIGUOUS_IMPL");
+}
+
+#[test]
+fn a_tensor_shown_beside_its_slice_keeps_the_shape_settled_last() {
+    // `Show` holds for the slice whatever its shape is, and the shape is
+    // settled only after that, from the signature of `ten` below `main`.
+    let src = "fn main() ! Console {\n  let a = tensor::slice(ten(), [0, 0], [1, 2])\n  let b = tensor::slice(ten(), [0, 0], [2, 1])\n  println(show(a))\n  println(show(b))\n}\n\
+fn ten() -> Tensor[Float, (Fin[2], Fin[2])] { tensor::ones() }\n";
+    assert_eq!(output(src), "tensor([[1.0, 1.0]])\ntensor([[1.0], [1.0]])\n");
+}
+
+#[test]
+fn an_impl_head_with_a_type_variable_only_inside_effects_is_refused() {
+    let head = |ty: &str| format!("trait T[x] {{ fn go(self: x) -> String }}\nstruct Job[a, e] {{ a: a, run: () -> Int ! e }}\nimpl T[{ty}] {{ fn go(self) {{ \"go\" }} }}\n");
+    for ty in ["() -> Int ! {Throw[a] | e}", "(Int, Array[() -> Int ! {Throw[Array[a]]}])", "(b, () -> Int ! {Throw[{ x: Int | a }]})", "() -> Int ! {Throw[() -> a] | e}"] {
+        let c = check(&head(ty));
+        assert_eq!(codes(&c), ["E_IMPL_EFFECT_PARAM"], "{}", c.render());
+        let d = diag(&c, "E_IMPL_EFFECT_PARAM");
+        assert!(d.message.contains("mentions `a` only inside effects") && d.message.contains("doesn't keep the effects"), "{}", c.render());
+        assert!(d.hint.as_ref().is_some_and(|h| h.contains("Mention `a` outside the effects too") && h.contains("generic function")), "{}", c.render());
+    }
+    for ty in ["(a, () -> Int ! {Throw[a] | e})", "() -> a ! {Throw[a] | e}", "() -> Int ! {Throw[() -> Int ! e]}", "Job[a, e]", "() -> Int ! {Throw[Int] | e}"] {
+        ok(&head(ty));
+    }
+    // A generic function does get the type, from each call.
+    let f = "trait Tag[a] { fn tag(self: Option[a]) -> String }\nimpl Tag[Int] { fn tag(self) { \"int\" } }\nimpl Tag[String] { fn tag(self) { \"string\" } }\n\
+fn thrown(f: () -> Int ! {Throw[a] | e}) -> String where Tag[a] { let none: Option[a] = None\n tag(none) }\n\
+fn a() -> Int ! {Throw[Int]} { throw(1) }\nfn b() -> Int ! {Throw[String]} { throw(\"b\") }\nfn main() ! Console { println(thrown(a))\n println(thrown(b)) }\n";
+    assert_eq!(output(f), "int\nstring\n");
+}
+
+#[test]
+fn a_law_names_its_own_traits_associated_type() {
+    // `Iterable` and `Iterator` have an `Item` too.
+    let src = "trait Holder[h] { type Item\n fn get(x: h) -> Item\n law l(x: h) { let a: h::Item = get(x); a == get(x) } }\n\
+impl Holder[Int] { type Item = String\n fn get(x: Int) -> String = \"v{x}\" }\nfn main() ! Console { println(\"k\") }\n";
+    assert_eq!(output(src), "k\n");
+}
+
+#[test]
+fn a_bound_names_an_associated_type_in_the_body_without_a_result_type() {
+    let last = "fn last(xs: c) where Iterable[c] { var l: Option[c::Item] = None; for y in xs { l = Some(y) }; l }\n";
+    assert_eq!(output(&format!("{last}fn main() ! Console {{ println(\"{{last([1, 2])}}\") }}\n")), "Some(2)\n");
+}
+
+#[test]
+fn a_type_an_error_leaves_unknown_brings_no_second_error() {
+    let c = check("fn main() -> Unit ! {Console} {\n  println(\"{tensor::dot(undefined_name, tensor::ones())}\")\n}\n");
+    assert_eq!(codes(&c), ["E_UNBOUND"], "{}", c.render());
+    // An unknown the error has no part in is still reported.
+    let c = check("fn main() -> Unit ! {Console} {\n  println(undefined_name)\n  println(\"{tensor::exp(tensor::ones())}\")\n}\n");
+    assert!(codes(&c).iter().any(|x| x == "E_TENSOR_DTYPE"), "{}", c.render());
+}
+
+#[test]
+fn a_wrong_tensor_is_not_also_an_undetermined_one() {
+    let main = |body: &str| check(&format!("fn main() ! Console {{\n  {body}\n}}\n"));
+    // `a @ a` does not type, so nothing is asked of the type it would have.
+    let c = main("let a: Tensor[Float, (Fin[2], Fin[3])] = tensor::zeros()\n  println(show(a @ a))");
+    assert_eq!(codes(&c), ["E_TYPE_MISMATCH"], "{}", c.render());
+    // `blur` could have said what `t` is.
+    let c = main("let t = tensor::zeros()\n  let u: Tensor[Float, Fin[2]] = blur(t)\n  println(show(u))");
+    assert_eq!(codes(&c), ["E_UNBOUND"], "{}", c.render());
+    let c = main("let w: Tensor[Fin[2]] = tensor::zeros()\n  println(show(w))");
+    assert_eq!(codes(&c), ["E_TYPE_ARITY"], "{}", c.render());
+    // Two mistakes are two errors.
+    let c = main("let w: Tensor[Float, Fin[2]] = tensor::from_array([1, 2] ++ [n])\n  println(show(w))");
+    let mut both = codes(&c);
+    both.sort();
+    assert_eq!(both, ["E_TYPE_MISMATCH", "E_UNBOUND"], "{}", c.render());
+}
+
+#[test]
+fn a_trait_is_told_to_name_its_associated_type_alone() {
+    let trait_of = |item: &str| format!("trait Container[c] {{ type Elem\n fn items(x: c) -> Array[{item}] }}\nimpl Container[Int] {{ type Elem = Int\n fn items(x: Int) -> Array[Int] = [x] }}\nfn main() ! Console {{ println(show(items(3))) }}\n");
+    let c = check(&trait_of("c::Elem"));
+    assert_eq!(codes(&c), ["E_UNSUPPORTED"], "{}", c.render());
+    assert_eq!(diag(&c, "E_UNSUPPORTED").hint.as_deref(), Some("Write `Elem`."));
+    assert_eq!(output(&trait_of("Elem")), "[3]\n");
+}
+
+/// The error codes of `src`, whose check must end within a generous limit.
+fn codes_in_time(src: &'static str) -> Vec<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().stack_size(64 << 20).spawn(move || tx.send(codes(&check(src)))).unwrap();
+    rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_else(|e| panic!("checking did not finish ({e}):\n{src}"))
+}
+
+#[test]
+fn an_impl_for_a_misspelled_type_reports_only_the_name() {
+    // The bound on `a` asks nothing, since nobody knows what `a` is.
+    assert_eq!(codes_in_time("trait Nm[a] { fn nm(x: a) -> String }\nimpl Nm[Foo[a]] where Nm[a] { fn nm(o) { nm(o) } }\n"), ["E_UNKNOWN_TYPE"]);
+    // The impl may be the one a use means, whatever else the use's type lacks.
+    let used = "trait Nm[a] { type Out\n fn nm(x: a) -> Out }\nstruct Bar[a] { v: a }\n\
+impl Nm[Foo[a]] where Nm[Bar[a]] { type Out = a\n fn nm(o) { o.v } }\nfn main() ! Console { println(show(1 + nm(Bar { v: 1 }))) }\n";
+    assert_eq!(codes_in_time(used), ["E_UNKNOWN_TYPE"]);
+}
+
+#[test]
+fn a_parameter_that_only_an_alias_mentions_is_the_unit_type() {
+    let types = "trait Nm[a] { fn nm(x: a) -> String }\nalias P[a] = ()\nalias Tagged[u] = Int\n";
+    // `Nm[a]` is asked of `()`, which this impl is for.
+    let unit = "trait Nm[a] { fn nm(x: a) -> String }\nalias P[a] = ()\nimpl Nm[P[a]] where Nm[a] { fn nm(o) { \"u\" } }\n\
+fn main() ! Console { println(nm(())) }\n";
+    assert!(codes_in_time(unit).is_empty());
+    assert_eq!(output(unit), "u\n");
+    let add = "impl Nm[Unit] { fn nm(o) { \"u\" } }\nimpl Nm[Tagged[u]] where Nm[u], Add[u] { fn nm(o) { \"tagged\" } }\nfn main() ! Console { println(nm(3)) }\n";
+    rejects(&format!("{types}{add}"), "E_NO_IMPL");
+    let plain = add.replace(", Add[u]", "");
+    assert_eq!(output(&format!("{types}{plain}")), "tagged\n");
+    // So a total method that calls the bound's method calls itself.
+    let total = "trait A[a] { total fn mk() -> a\n total fn fa(x: a) -> String }\nalias P[a] = ()\n\
+impl A[P[u]] where A[u] { total fn mk() { () }\n total fn fa(x) { let v: u = mk(); fa(v) } }\n";
+    rejects(total, "E_DIVERGENCE");
 }

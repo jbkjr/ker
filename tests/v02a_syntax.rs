@@ -516,10 +516,7 @@ fn effect_modifiers_and_capabilities() {
     assert!(e.is_cap && e.vis == Visibility::Pub);
     let mods: Vec<Option<OpMod>> = e.ops.iter().map(|o| o.modifier).collect();
     assert_eq!(mods, vec![None, None, Some(OpMod::Multi), Some(OpMod::Ctl), None, None]);
-    let kinds: Vec<OpMod> = e.ops.iter().map(|o| o.op_mod()).collect();
-    // A bare operation is call-like (`Plain`), `-> Never` is abortive; an
-    // operation may still be *named* `abort` or `tail`.
-    assert_eq!(kinds, vec![OpMod::Plain, OpMod::Abort, OpMod::Multi, OpMod::Ctl, OpMod::Plain, OpMod::Plain]);
+    // An operation may still be *named* `abort` or `tail`.
     assert_eq!(e.ops[4].name, "abort");
     assert_eq!(e.ops[5].name, "tail");
     canonical(src);
@@ -529,8 +526,6 @@ fn effect_modifiers_and_capabilities() {
     let a = assert_error("effect E { abort stop(msg: String) }", "E_PARSE");
     assert!(a.message.contains("Use `-> Never` instead of `abort`"), "{}", a.message);
     assert_error("effect E { fun get() -> Int }", "E_PARSE");
-    // `-> Never` already aborts: `ctl`/`multi` on it is a mistake.
-    assert_error("effect E { ctl stop() -> Never }", "E_PARSE");
     // Capability instances in rows.
     let f = fn_named(&parse_ok("fn f() -> Int ! {ReadDir@s, Console, State[Int]@t | e} { 1 }"), "f").clone();
     let row = f.row.unwrap();
@@ -1103,11 +1098,10 @@ fn block_bodied_arms_and_clauses_take_no_comma() {
 }
 
 #[test]
-fn effect_ops_are_newline_separated_and_never_is_abortive() {
+fn effect_ops_are_newline_separated() {
     let m = parse_ok("effect E {\n  get() -> Int\n  stop(msg: String) -> Never\n}\n");
     let ItemKind::Effect(e) = &m.items[0].kind else { panic!() };
     assert_eq!(e.ops.len(), 2);
-    assert_eq!(e.ops[1].op_mod(), OpMod::Abort);
     canonical("effect E {\n  get() -> Int\n  stop(msg: String) -> Never\n}\n");
     // Commas are still accepted, and dropped; a one-op effect fits on a line.
     assert_eq!(fmt("effect E { get() -> Int, }"), "effect E { get() -> Int }\n");
@@ -1165,4 +1159,208 @@ fn operator_hints_preserve_valid_grouping_and_binding_arrows() {
         assert!(c.errors().any(|d| d.message.contains("no final expression")), "{}", c.render());
         assert!(!c.render().contains("Remove the final"));
     }
+}
+
+#[test]
+fn line_start_item_attribute_begins_the_next_item() {
+    // Outside a block a newline does not end an expression, but a line that
+    // starts with `@name`, for an item attribute's name, begins the next
+    // item after an `invariant` or a top-level `let`.
+    let src = r#"struct S {
+  x: Int,
+}
+  invariant x > 0
+
+@tco
+fn f(n: Int) -> Int {
+  if n <= 0 { 0 } else { f(n - 1) }
+}
+"#;
+    let m = parse_ok(src);
+    assert_eq!(m.items.len(), 2);
+    let ItemKind::Fn(f) = &m.items[1].kind else { panic!("expected fn") };
+    assert_eq!(f.attrs.len(), 1);
+    let c = driver::check_str("invariant.ker", src);
+    assert!(c.ok(), "{}", c.render());
+    canonical(&fmt(src));
+
+    // After a top-level `let`, every item attribute works, and the formatter
+    // keeps the attribute on its own line with no `;`.
+    let lets = r#"let k: Int = 3
+
+@tco
+fn loop(n: Int) -> Int {
+  if n == 0 { 0 } else { loop(n - 1) }
+}
+
+let a: Tensor[Float, (Fin[1], Fin[1])] = tensor::full(2.0)
+
+@exact
+fn e(x: Tensor[Float, (Fin[1], Fin[1])]) -> Float = tensor::sum_strict(x)
+
+let two = 2
+
+@kernel
+total fn kern(x: Tensor[Float, (Fin[1], Fin[1])]) -> Tensor[Float, (Fin[1], Fin[1])] = x
+
+let three = 3
+
+@fbip
+fn id(xs: Array[Int]) -> Array[Int] = xs
+"#;
+    let m = parse_ok(lets);
+    assert_eq!(m.items.len(), 8);
+    let c = driver::check_str("lets.ker", lets);
+    assert!(c.ok(), "{}", c.render());
+    assert!(!fmt(lets).contains(';'), "{}", fmt(lets));
+
+    // Only the attribute's `@` ends the expression: other operators still
+    // continue it from the next line, and a bracketed `@`, an `@` before a
+    // variable, or an `@` followed by a space stays a product.
+    let continued = "struct P { x: Int, y: Int }\n  invariant x\n    + y > 0\n  invariant x\n    - y < 100\n\n@tco\nfn g(n: Int) -> Int { n }\n";
+    let m = parse_ok(continued);
+    assert_eq!(m.items.len(), 2);
+    assert!(driver::check_str("continued.ker", continued).ok());
+    let product = "struct M { a: Int, b: Int }\n  invariant (a\n    @ b) == 0\n\nfn g(n: Int) -> Int { n }\n";
+    assert_eq!(parse_ok(product).items.len(), 2);
+    let products = r#"alias M = Tensor[Float, (Fin[1], Fin[1])]
+let a: M = tensor::full(2.0)
+let b: M = tensor::full(3.0)
+let kernel: M = tensor::full(4.0)
+let m1: M = a
+@b
+let m2: M = a
+  @ kernel
+fn body() -> M {
+  let p = (a
+    @kernel)
+  p
+}
+fn main() ! Console { println(show(m1 + m2 + body())) }
+"#;
+    let m = parse_ok(products);
+    assert_eq!(m.items.len(), 8);
+    assert!(m.items.iter().all(|it| !matches!(&it.kind, ItemKind::Fn(f) if !f.attrs.is_empty())));
+    let ItemKind::Let(m1) = &m.items[4].kind else { panic!("expected let") };
+    assert!(matches!(m1.value.kind, ExprKind::Binary(..)), "{:?}", m1.value.kind);
+
+    // Also works for `type` invariants, `@unlawful impl` after an invariant
+    // or a `let`, same-line `;`, and multi-line `and` continuation inside an
+    // invariant.
+    let more = r#"trait Lawful[a] {
+  fn id(x: a) -> a
+
+  law refl(x: a) { id(x) == x }
+}
+
+type Wrap = Mk(Int)
+  invariant true
+    and true
+
+@unlawful("demo")
+impl Lawful[Wrap] {
+  fn id(x: Wrap) -> Wrap { x }
+}
+
+type Other = Ot(Int)
+
+let x = 1
+
+@unlawful("demo")
+impl Lawful[Other] {
+  fn id(x: Other) -> Other { x }
+}
+
+struct Semi { x: Int } invariant x > 0; @tco fn g(n: Int) -> Int { if n <= 0 { 0 } else { g(n - 1) } }
+"#;
+    let m2 = parse_ok(more);
+    assert_eq!(m2.items.len(), 8);
+    let c2 = driver::check_str("more.ker", more);
+    assert!(c2.ok(), "{}", c2.render());
+    canonical(&fmt(more));
+}
+
+#[test]
+fn raw_strings_with_backslashes_quotes_and_colons_work_in_interpolations() {
+    // Raw strings inside `{...}` interpolations must not be scanned as
+    // escaped normal strings by the lexer or by format-spec splitting.
+    let src = r####"fn main() ! Console {
+  println("{r#"\"# ++ "x"}")
+  println("{r"\" ++ "y"}")
+  println("{r#"a"b"# ++ "z"}")
+  println("{r#"a:b"# ++ "w"}")
+  println("{r#"{"# ++ r#"}"#}")
+  println("{r#"\"#:>3}")
+  println("{r##"a"#b"## ++ "!"}")
+}
+"####;
+    let c = driver::check_str("raw_interp.ker", src);
+    assert!(c.ok(), "{}", c.render());
+    let prog = ker::lower::lower_program(&c).unwrap();
+    let mut host = ker::eval::CaptureHost::new();
+    ker::eval::run_main_with(&prog, &mut host).unwrap();
+    assert_eq!(host.stdout, "\\x\n\\y\na\"bz\na:bw\n{}\n  \\\na\"#b!\n");
+    canonical(&fmt(src));
+}
+
+#[test]
+fn module_qualified_patterns_and_bare_effect_rows_parse() {
+    // Bare single module-qualified effect rows (`! std::Console`, `! m::E`)
+    // parse cleanly while plain lowercase row vars (`! e`) remain row variables.
+    let rows_src = r#"fn run_console() ! std::Console {
+  println("ok")
+}
+
+fn poly(f: () -> Int ! e) -> Int ! e {
+  f()
+}
+"#;
+    let m_rows = parse_ok(rows_src);
+    assert_eq!(m_rows.items.len(), 2);
+    let c_rows = driver::check_str("rows.ker", rows_src);
+    assert!(c_rows.ok(), "{}", c_rows.render());
+    canonical(&fmt(rows_src));
+
+    // Multi-module check + eval: module-qualified constructor/struct patterns
+    // (`m::A(n)`, `m::B`, `m::Pt { x }`) and bare `! m::E`.
+    let dir = std::env::temp_dir().join(format!("ker-qualified-patterns-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("m.ker"),
+        r#"pub type T = A(Int) | B
+pub struct Pt { x: Int, y: Int }
+pub effect E { get() -> Int }
+"#,
+    )
+    .unwrap();
+    let main_src = r#"use m
+
+fn use_e() -> Int ! m::E {
+  m::get()
+}
+
+fn main() ! std::Console {
+  let p = m::Pt { x: 10, y: 20 }
+  let m::Pt { x, .. } = p
+  let v = match m::A(3) {
+    m::A(n) => n,
+    m::B => 0,
+  }
+  let r = handle use_e() {
+    m::get() => resume(x + v)
+  }
+  println("{r}")
+}
+"#;
+    let main_path = dir.join("main.ker");
+    std::fs::write(&main_path, main_src).unwrap();
+    canonical(&fmt(main_src));
+    let c = driver::check_path(&main_path).unwrap();
+    assert!(c.ok(), "{}", c.render());
+    let prog = ker::lower::lower_program(&c).unwrap();
+    let mut host = ker::eval::CaptureHost::new();
+    ker::eval::run_main_with(&prog, &mut host).unwrap();
+    assert_eq!(host.stdout, "13\n");
+    let _ = std::fs::remove_dir_all(&dir);
 }

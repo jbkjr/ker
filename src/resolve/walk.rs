@@ -110,12 +110,25 @@ struct WalkOut {
 /// far above any id the parser hands out.
 const SYNTH_BASE: u32 = 0x4000_0000;
 
+/// What an operation clause has done with its handler state so far.
+struct ClauseState {
+    state: Option<NodeId>,
+    /// `resume` may have been used: called, or taken as a value.
+    resume_used: bool,
+    /// The assignments to the state so far, none after a use of `resume`.
+    assigned: Vec<(String, Span)>,
+}
+
 /// A scope boundary the walker is inside of (innermost last): it decides
 /// what `var` mutation and `break`/`continue`/`return` may cross.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Frame {
     /// A top-level function, test or property body.
     Fn,
+    /// A contract or a law: no function body, so no `return`.
+    Contract,
+    /// An `assert`: a check, which no jump can leave.
+    Assert,
     Lambda,
     LocalFn,
     HandleBody,
@@ -156,39 +169,43 @@ struct Walker<'a> {
     /// Binders of `result` in `ensures` clauses.
     result_ids: HashSet<NodeId>,
     edges: BTreeSet<DefId>,
+    /// Dot-call candidates: edges that only order inference.
+    order: BTreeSet<DefId>,
     out: &'a mut WalkOut,
     frames: Vec<Frame>,
     /// `var` binder → number of frames when it was declared.
     var_depth: HashMap<NodeId, usize>,
-    /// Parallel to `resume`: the clause's state `var` (var-mode handlers)
-    /// and whether the clause may already have resumed.
-    clause_state: Vec<(Option<NodeId>, bool)>,
+    /// Parallel to `resume`: what the clause has done with its state so far.
+    clause_state: Vec<ClauseState>,
+    /// Associated types in scope while walking a `trait` declaration (signatures
+    /// and default method bodies).
+    trait_assoc: Vec<String>,
 }
 
 /// Walk every definition body: record what each name occurrence means and
 /// the bookkeeping later passes need, and build the dependency graph.
 pub(super) fn walk_bodies(r: &mut Resolved, diags: &mut Vec<Diagnostic>) {
     let mut edges = vec![BTreeSet::new(); r.defs.len()];
+    let mut order_edges = vec![BTreeSet::new(); r.defs.len()];
     let mut out = WalkOut::default();
     for d in 0..r.defs.len() {
         let def = DefId(d as u32);
-        let mut w = Walker {
-            r: &*r,
-            module: r.def(def).module,
-            source: r.def(def).source,
-            def,
-            locals: Vec::new(),
-            resume: Vec::new(),
-            resume_abort: Vec::new(),
-            result_ids: HashSet::new(),
-            edges: BTreeSet::new(),
-            out: &mut out,
-            frames: Vec::new(),
-            var_depth: HashMap::new(),
-            clause_state: Vec::new(),
-        };
+        let mut w = Walker::new(r, r.def(def).module, r.def(def).source, def, &mut out);
         w.walk_def();
-        edges[d] = std::mem::take(&mut w.edges);
+        let calls = std::mem::take(&mut w.edges);
+        order_edges[d] = w.order.difference(&calls).copied().collect();
+        edges[d] = calls.union(&w.order).copied().collect();
+    }
+    for ra in &r.row_aliases {
+        let mut w = Walker::new(r, ra.module, ra.source, DefId(0), &mut out);
+        for l in &ra.row.labels {
+            for a in &l.args {
+                w.walk_type(a);
+            }
+            if let Some(i) = &l.instance {
+                w.walk_type(i);
+            }
+        }
     }
     diags.extend(std::mem::take(&mut out.diags));
     r.res = out.res;
@@ -208,6 +225,37 @@ pub(super) fn walk_bodies(r: &mut Resolved, diags: &mut Vec<Diagnostic>) {
     r.field_binders = out.field_binders;
     r.default_params = out.default_params;
     r.graph = DepGraph::new(edges);
+    r.order_edges = order_edges;
+}
+
+/// The errors for names in a type written outside the program (a `ker
+/// query` pattern), read in `module`'s scope: unknown types and effects.
+pub fn check_type_names(r: &Resolved, module: usize, source: SourceId, te: &TypeExpr) -> Vec<Diagnostic> {
+    let mut out = WalkOut::default();
+    Walker::new(r, module, source, DefId(0), &mut out).walk_type(te);
+    out.diags
+}
+
+impl<'a> Walker<'a> {
+    fn new(r: &'a Resolved, module: usize, source: SourceId, def: DefId, out: &'a mut WalkOut) -> Walker<'a> {
+        Walker {
+            r,
+            module,
+            source,
+            def,
+            locals: Vec::new(),
+            resume: Vec::new(),
+            resume_abort: Vec::new(),
+            result_ids: HashSet::new(),
+            edges: BTreeSet::new(),
+            order: BTreeSet::new(),
+            out,
+            frames: Vec::new(),
+            var_depth: HashMap::new(),
+            clause_state: Vec::new(),
+            trait_assoc: Vec::new(),
+        }
+    }
 }
 
 impl Walker<'_> {
@@ -232,14 +280,7 @@ impl Walker<'_> {
     }
 
     fn edge_value(&mut self, v: ValueRef) {
-        let target = match v {
-            ValueRef::Def(d) => Some(d),
-            ValueRef::Ctor(c) => self.r.ty(self.r.ctor(c).type_id).def,
-            ValueRef::Op(o) => self.r.effect(self.r.op(o).effect).def,
-            ValueRef::Method(t, _) => self.r.trait_(t).def,
-            ValueRef::Builtin(_) => None,
-        };
-        if let Some(t) = target {
+        if let Some(t) = self.r.value_def(v) {
             self.edges.insert(t);
         }
     }
@@ -264,7 +305,8 @@ impl Walker<'_> {
     }
 
     /// `x.f(...)` may call a function `f` defined with the receiver's type
-    /// (in any module) or a trait method `f`: depend on every candidate.
+    /// (in any module) or a trait method `f`: inference, which picks one by
+    /// that type, sees every candidate first.
     fn edge_dot_call(&mut self, name: &str) {
         let mut cands: Vec<ValueRef> = Vec::new();
         for m in 0..self.r.modules.len() {
@@ -279,7 +321,7 @@ impl Walker<'_> {
         }
         for v in cands {
             if matches!(v, ValueRef::Def(_) | ValueRef::Method(..)) {
-                self.edge_value(v);
+                self.order.extend(self.r.value_def(v));
             }
         }
         self.edge_head_variants(name);
@@ -369,8 +411,8 @@ impl Walker<'_> {
                     if let Some(t) = &prm.ty {
                         self.walk_type(t);
                     }
-                    self.bind_param(prm);
                 }
+                self.bind_params(&p.params);
                 self.block(&p.body);
                 self.frames.pop();
             }
@@ -405,6 +447,7 @@ impl Walker<'_> {
             (ItemKind::Alias(a), _) => self.walk_type(&a.ty),
             (ItemKind::Effect(e), _) => {
                 for op in &e.ops {
+                    self.check_unique_op_params(&op.params, op.span);
                     for (_, t) in &op.params {
                         self.walk_type(t);
                     }
@@ -425,17 +468,18 @@ impl Walker<'_> {
                 let tid = di.trait_id.unwrap();
                 // Associated types in scope: the trait's own and its
                 // supertraits' (`IndexSet` sees `Index`'s `Key`).
-                let mut assoc = t.assoc_types.clone();
+                self.trait_assoc = t.assoc_types.iter().map(|(n, _)| n.clone()).collect();
                 for st in self.r.all_supertraits(tid) {
                     for n in &self.r.trait_(st).assoc_types {
-                        assoc.push((n.clone(), Span::DUMMY));
+                        self.trait_assoc.push(n.clone());
                     }
                 }
                 for (mi, op) in t.methods.iter().enumerate() {
+                    self.check_unique_op_params(&op.params, op.span);
                     for (_, ty) in &op.params {
-                        self.walk_type_in_trait(ty, &assoc);
+                        self.walk_type(ty);
                     }
-                    self.walk_type_in_trait(&op.ret, &assoc);
+                    self.walk_type(&op.ret);
                     if let Some(row) = &op.row {
                         self.walk_row(row);
                     }
@@ -455,35 +499,9 @@ impl Walker<'_> {
                         self.locals.truncate(mark);
                     }
                 }
+                self.trait_assoc.clear();
             }
             _ => {}
-        }
-    }
-
-    /// A type inside a trait declaration: bare associated type names
-    /// (`Item`) are projections on the trait parameter.
-    fn walk_type_in_trait(&mut self, t: &TypeExpr, assoc: &[(String, Span)]) {
-        match t {
-            TypeExpr::Named { path, args, .. } if path.qual.is_empty() && args.is_empty() && assoc.iter().any(|(n, _)| *n == path.name) => {}
-            TypeExpr::Named { path, args, span } => {
-                if self.r.lookup_type(self.module, path).is_none() {
-                    self.walk_type(t);
-                    return;
-                }
-                let _ = span;
-                self.walk_type(&TypeExpr::Named { path: path.clone(), args: vec![], span: *span });
-                args.iter().for_each(|a| self.walk_type_in_trait(a, assoc));
-            }
-            TypeExpr::Tuple(items, _) => items.iter().for_each(|i| self.walk_type_in_trait(i, assoc)),
-            TypeExpr::Fn { params, ret, row, .. } => {
-                params.iter().for_each(|p| self.walk_type_in_trait(p, assoc));
-                self.walk_type_in_trait(ret, assoc);
-                if let Some(r) = row {
-                    self.walk_row(r);
-                }
-            }
-            TypeExpr::Record { fields, .. } => fields.iter().for_each(|(_, f)| self.walk_type_in_trait(f, assoc)),
-            TypeExpr::Var(..) | TypeExpr::Infer(_) | TypeExpr::Nat(..) => {}
         }
     }
 
@@ -676,11 +694,10 @@ impl Walker<'_> {
         for b in &f.bounds {
             self.walk_bound(b);
         }
-        self.frames.push(if local { Frame::LocalFn } else { Frame::Fn });
-        let saved_clause = std::mem::take(&mut self.clause_state);
-        for p in &f.params {
-            self.bind_param(p);
-        }
+        // A law's hidden function is a law, not a function.
+        self.frames.push(if local { Frame::LocalFn } else if crate::resolve::is_law_fn(&f.name) { Frame::Contract } else { Frame::Fn });
+        self.bind_params(&f.params);
+        self.frames.push(Frame::Contract);
         for c in &f.contracts {
             if c.kind.is_ensures() {
                 // `result` is an ordinary name bound to the return value
@@ -697,8 +714,8 @@ impl Walker<'_> {
                 self.expr(&c.expr);
             }
         }
+        self.frames.pop();
         self.block(&f.body);
-        self.clause_state = saved_clause;
         self.frames.pop();
         self.locals.truncate(mark);
     }
@@ -710,8 +727,9 @@ impl Walker<'_> {
                     self.edges.insert(d);
                 }
                 let tr = self.r.trait_(t).clone();
+                let supers = self.r.all_supertraits(t);
                 for (n, te, sp) in &b.assoc_eqs {
-                    if !tr.assoc_types.contains(n) {
+                    if !std::iter::once(&t).chain(&supers).any(|s| self.r.trait_(*s).assoc_types.contains(n)) {
                         let msg = format!("The trait `{}` has no associated type `{}`.", tr.name, n);
                         self.err("E_UNKNOWN_ASSOC_TYPE", *sp, msg);
                     }
@@ -729,6 +747,9 @@ impl Walker<'_> {
     fn walk_type(&mut self, t: &TypeExpr) {
         match t {
             TypeExpr::Named { path, args, span } => {
+                if path.qual.is_empty() && args.is_empty() && self.trait_assoc.contains(&path.name) {
+                    return;
+                }
                 match self.r.lookup_type(self.module, path) {
                     Some(TypeRef::Type(tid)) => {
                         if let Some(d) = self.r.ty(tid).def {
@@ -738,16 +759,18 @@ impl Walker<'_> {
                     Some(TypeRef::Alias(a)) => {
                         self.edges.insert(self.r.aliases[a.index()].def);
                     }
-                    None if path.qual.len() == 1 && path.qual[0].chars().next().is_some_and(|c| c.is_lowercase()) && args.is_empty() && self.r.lookup_type(self.module, &Path::simple(path.qual[0].clone(), path.span)).is_none() && !self.r.scopes[self.module].modules.contains_key(&path.qual[0]) => {
+                    None if self.r.is_projection_syntax(self.module, path, args.is_empty()) => {
                         // `c::Item`: an associated-type projection on a type
                         // variable (checked by the type checker).
                     }
                     None => {
                         let names: Vec<String> = self.r.scopes[self.module].types.keys().cloned().collect();
                         let sugg = suggest(&path.name, names.iter());
-                        let msg = format!("I can't find a type named `{}`.", path.to_text());
+                        let (msg, hidden) = self.not_found(path, Role::Type, format!("I can't find a type named `{}`.", path.to_text()));
                         let d = self.err("E_UNKNOWN_TYPE", *span, msg);
-                        if let Some((hint, replacement)) = renamed_type_hint(path) {
+                        if hidden {
+                            // The message is the whole story.
+                        } else if let Some((hint, replacement)) = renamed_type_hint(path) {
                             d.hint = Some(hint);
                             if let Some(r) = replacement {
                                 d.repairs.push(crate::diag::RepairEdit {
@@ -845,10 +868,25 @@ impl Walker<'_> {
     /// Bind a parameter: its (possibly synthesized) name, then the names
     /// of an irrefutable destructuring pattern (refutable ones are
     /// `E_REFUTABLE_PARAM`, decided with the types).
-    fn bind_param(&mut self, p: &Param) {
-        self.bind(p.id, &p.name);
-        if let Some(pat) = &p.pat {
-            self.pat(pat);
+    fn bind_params(&mut self, params: &[Param]) {
+        let mut seen = HashSet::new();
+        for p in params {
+            if p.pat.is_none() && p.name != "_" && !seen.insert(p.name.clone()) {
+                self.err("E_DUPLICATE", p.span, format!("The parameter `{}` is declared more than once.", p.name));
+            }
+            self.bind(p.id, &p.name);
+            if let Some(pat) = &p.pat {
+                self.pat_seen(pat, &mut seen);
+            }
+        }
+    }
+
+    fn check_unique_op_params(&mut self, params: &[(String, TypeExpr)], span: Span) {
+        let mut seen = HashSet::new();
+        for (n, _) in params {
+            if n != "_" && !seen.insert(n.as_str()) {
+                self.err("E_DUPLICATE", span, format!("The parameter `{}` is declared more than once.", n));
+            }
         }
     }
 
@@ -888,7 +926,7 @@ impl Walker<'_> {
                 Frame::HandleBody => "a `handle` body",
                 Frame::HandleClause => "a handler clause",
                 Frame::HandleRet => "a handler's `return`/`finally` clause",
-                Frame::Fn | Frame::Loop => continue,
+                Frame::Fn | Frame::Contract | Frame::Assert | Frame::Loop => continue,
             };
             // Handler state (`handle ... state s`) travels with each
             // continuation, so it can't be shared with a closure.
@@ -904,10 +942,11 @@ impl Walker<'_> {
                 c.vars.push(b);
             }
         }
-        if let Some((Some(sb), true)) = self.clause_state.last() {
-            if *sb == b {
-                let msg = format!("The handler state `{}` is changed after `resume`: the continuation has already run with the old value, so this change could never be seen.", name);
-                self.err("E_STATE_AFTER_RESUME", span, msg).hint = Some(format!("Update `{}` before calling `resume(...)`.", name));
+        if let Some(c) = self.clause_state.iter_mut().find(|c| c.state == Some(b)) {
+            if c.resume_used {
+                self.state_after_resume(name, span, "");
+            } else {
+                c.assigned.push((name.to_string(), span));
             }
         }
     }
@@ -921,7 +960,7 @@ impl Walker<'_> {
             return;
         }
         let depth = self.var_depth.get(&b).copied().unwrap_or(0).min(self.frames.len());
-        if self.frames[depth..].iter().any(|f| !matches!(f, Frame::Fn | Frame::Loop)) {
+        if self.frames[depth..].iter().any(|f| !matches!(f, Frame::Fn | Frame::Contract | Frame::Assert | Frame::Loop)) {
             self.out.captured_vars.insert(b);
         }
     }
@@ -959,6 +998,13 @@ impl Walker<'_> {
                     }
                     handle = true;
                 }
+                Frame::Contract => break,
+                Frame::Assert => {
+                    let code = if kind == Control::Return { "E_RETURN_OUTSIDE_FN" } else { "E_BREAK_OUTSIDE_LOOP" };
+                    let msg = format!("`{}` can't leave an `assert`: an assertion is a check, not control flow.", kind.as_str());
+                    self.err(code, span, msg).hint = Some("Compute the value first, then assert on it.".into());
+                    return;
+                }
                 Frame::Fn | Frame::Lambda | Frame::LocalFn => {
                     if kind == Control::Return {
                         record(self.out, &crossed);
@@ -979,19 +1025,49 @@ impl Walker<'_> {
         }
     }
 
-    fn mark_resumed(&mut self) {
-        if let Some(top) = self.clause_state.last_mut() {
-            top.1 = true;
+    /// `resume` takes the handler state as it is where it is used, called or
+    /// not, so no assignment may run after that.
+    fn state_after_resume(&mut self, name: &str, span: Span, again: &str) {
+        let msg = format!("The handler state `{}` can change here after `resume` has been used: `resume` takes the state as it is at that point, so it would not see this change.", name);
+        self.err("E_STATE_AFTER_RESUME", span, msg).hint = Some(format!("Update `{}` before calling `resume` or taking it as a value{}.", name, again));
+    }
+
+    /// The `resume` of clause `k` is used here.
+    fn use_resume(&mut self, k: NodeId) {
+        if let Some(i) = self.resume.iter().position(|r| *r == k) {
+            self.clause_state[i].resume_used = true;
         }
     }
 
-    fn resumed_flag(&self) -> bool {
-        self.clause_state.last().is_some_and(|c| c.1)
+    fn resume_used(&self) -> Vec<bool> {
+        self.clause_state.iter().map(|c| c.resume_used).collect()
     }
 
-    fn set_resumed(&mut self, v: bool) {
-        if let Some(top) = self.clause_state.last_mut() {
-            top.1 = v;
+    fn set_resume_used(&mut self, used: &[bool]) {
+        for (c, u) in self.clause_state.iter_mut().zip(used) {
+            c.resume_used = *u;
+        }
+    }
+
+    /// Where alternatives meet: `resume` may have been used if any of them used
+    /// it.
+    fn join_resume_used(&mut self, used: &[bool]) {
+        for (c, u) in self.clause_state.iter_mut().zip(used) {
+            c.resume_used |= *u;
+        }
+    }
+
+    /// Walk a loop: it may run again, so an assignment in it can follow a use
+    /// of `resume` further down.
+    fn repeated(&mut self, walk: impl FnOnce(&mut Self)) {
+        let start: Vec<usize> = self.clause_state.iter().map(|c| c.assigned.len()).collect();
+        walk(self);
+        for (i, n) in start.into_iter().enumerate() {
+            if self.clause_state[i].resume_used {
+                for (name, span) in self.clause_state[i].assigned.split_off(n) {
+                    self.state_after_resume(&name, span, " and outside this loop, which may run again");
+                }
+            }
         }
     }
 
@@ -1000,6 +1076,7 @@ impl Walker<'_> {
             if let Some(b) = self.lookup_local(&path.name) {
                 self.out.res.insert(e.id, Res::Local(LocalId(b)));
                 self.note_capture(b);
+                self.use_resume(b);
                 if self.result_ids.contains(&b) {
                     self.out.result_of.insert(e.id, b);
                 }
@@ -1036,6 +1113,7 @@ impl Walker<'_> {
                 self.edge_value(v);
                 self.out.res.insert(e.id, Res::Value(v));
             }
+            None if self.not_recordable(path) => {}
             None => {
                 let mut names: Vec<String> = self.locals.iter().map(|(n, _)| n.clone()).collect();
                 let scope = &self.r.scopes[self.module];
@@ -1043,10 +1121,12 @@ impl Walker<'_> {
                 names.extend(scope.values.keys().filter(|k| k.chars().next().map(|c| c.is_uppercase()) == Some(upper)).cloned());
                 let sugg = suggest(&path.name, names.iter());
                 let what = if upper { "constructor" } else { "variable or function" };
-                let msg = format!("I can't find a {} named `{}`.", what, path.to_text());
+                let (msg, hidden) = self.not_found(path, Role::Value, format!("I can't find a {} named `{}`.", what, path.to_text()));
                 let d = self.err("E_UNBOUND", path.span, msg);
                 let quals: Vec<&str> = path.qual.iter().map(String::as_str).collect();
-                if let Some((hint, replacement)) = renamed_name_hint(&quals, &path.name) {
+                if hidden {
+                    // The message is the whole story.
+                } else if let Some((hint, replacement)) = renamed_name_hint(&quals, &path.name) {
                     d.hint = Some(hint);
                     if let Some(r) = replacement {
                         d.repairs.push(crate::diag::RepairEdit {
@@ -1075,6 +1155,53 @@ impl Walker<'_> {
         }
     }
 
+    /// Refuse `E::record` / `E::replay` of a capability effect or of an
+    /// effect with an operation a transcript cannot record (no helpers are
+    /// derived for them).
+    fn not_recordable(&mut self, path: &Path) -> bool {
+        if path.name != "record" && path.name != "replay" {
+            return false;
+        }
+        let Some((e, joined)) = self.r.helper_effect(self.module, path) else { return false };
+        let ei = self.r.effect(e);
+        if joined != format!("{}::{}", ei.name, path.name) {
+            return false;
+        }
+        if ei.is_cap {
+            let msg = format!("`{}` can't record `{}`: it is a capability effect, so only a named handler (`handle ... as h`) can handle it, and recording handles the effect anonymously.", path.to_text(), ei.name);
+            self.err("E_NOT_RECORDABLE", path.span, msg).hint = Some(format!("Declare `effect {}` without `cap` to record it.", ei.name));
+            return true;
+        }
+        let msg = match self.r.unrecordable_op(e) {
+            None => return false,
+            Some(Unrecordable::NotOnce(o)) => {
+                let op = self.r.op(o);
+                let why = match op.kind {
+                    OpMod::Multi => format!("`{}` is `multi` (it may resume more than once)", op.name),
+                    _ => format!("`{}` never resumes (it returns `Never`)", op.name),
+                };
+                format!("`{}` needs every operation of `{}` to resume exactly once, but {}.", path.to_text(), ei.name, why)
+            }
+            Some(Unrecordable::SameName(a, b, ctor)) => {
+                let (a, b) = (&self.r.op(a).name, &self.r.op(b).name);
+                format!("`{}` can't tell the operations `{a}` and `{b}` of `{}` apart: a transcript shows both as `{ctor}`. Rename one of them.", path.to_text(), ei.name)
+            }
+        };
+        self.err("E_NOT_RECORDABLE", path.span, msg);
+        true
+    }
+
+    /// The message for a `path` that names nothing in reach: why, when it is
+    /// another package's `pub(pkg)` item (what an import of it says) or an
+    /// opaque type's constructor, else `missing`. Whether it was either.
+    fn not_found(&self, path: &Path, role: Role, missing: String) -> (String, bool) {
+        let opaque = || (role == Role::Value).then(|| self.r.opaque_reason(self.module, path)).flatten();
+        match self.r.hidden_reason(self.module, path, role).or_else(opaque) {
+            Some(why) => (why, true),
+            None => (missing, false),
+        }
+    }
+
     /// `Config { host, port = 1 }` / `Config { ..base, port = 1 }`.
     fn struct_lit(&mut self, e: &Expr, path: &Path, base: Option<&Expr>, fields: &[FieldInit]) {
         if let Some(b) = base {
@@ -1086,7 +1213,7 @@ impl Walker<'_> {
         let c = match self.r.lookup_value(self.module, path) {
             Some(ValueRef::Ctor(c)) => c,
             _ => {
-                let msg = format!("I can't find a struct or constructor named `{}`.", path.to_text());
+                let (msg, _) = self.not_found(path, Role::Value, format!("I can't find a struct or constructor named `{}`.", path.to_text()));
                 self.err("E_UNBOUND", path.span, msg);
                 return;
             }
@@ -1147,12 +1274,6 @@ impl Walker<'_> {
                 }
                 self.expr(f);
                 args.iter().for_each(|a| self.expr(a));
-                // Calling the clause's `resume` as a first-class value.
-                if let (ExprKind::Var(_), Some(k)) = (&f.kind, self.resume.last()) {
-                    if self.out.res.get(&f.id) == Some(&Res::Local(LocalId(*k))) {
-                        self.mark_resumed();
-                    }
-                }
             }
             ExprKind::Field(b, _, _) => self.expr(b),
             ExprKind::Index(b, i) => {
@@ -1163,7 +1284,7 @@ impl Walker<'_> {
                 if *op == UnOp::Neg {
                     self.edge_trait("Neg");
                 }
-                self.expr(x)
+                self.expr(x);
             }
             ExprKind::Binary(BinOp::Pipe, l, rhs) => {
                 if let ExprKind::Call(f, args) = &rhs.kind {
@@ -1210,41 +1331,39 @@ impl Walker<'_> {
                     }
                 }
                 self.frames.push(Frame::Lambda);
-                for p in params {
-                    self.bind_param(p);
-                }
+                self.bind_params(params);
                 self.block(body);
                 self.frames.pop();
                 self.locals.truncate(mark);
             }
             ExprKind::If(c, t, els) => {
                 self.expr(c);
-                let before = self.resumed_flag();
+                let before = self.resume_used();
                 self.block(t);
-                let after_then = self.resumed_flag();
-                self.set_resumed(before);
+                let after_then = self.resume_used();
+                self.set_resume_used(&before);
                 if let Some(e) = els {
                     self.expr(e);
                 }
-                let after_else = self.resumed_flag();
-                self.set_resumed(after_then || after_else);
+                self.join_resume_used(&after_then);
             }
             ExprKind::Match(s, arms) => {
                 self.expr(s);
-                let before = self.resumed_flag();
-                let mut any = before;
+                let mut bodies = Vec::new();
                 for a in arms {
-                    self.set_resumed(before);
                     let mark = self.locals.len();
                     self.pat(&a.pat);
+                    // A later arm may run after this guard, not this body.
                     if let Some(g) = &a.guard {
                         self.expr(g);
                     }
+                    let guarded = self.resume_used();
                     self.expr(&a.body);
+                    bodies.push(self.resume_used());
+                    self.set_resume_used(&guarded);
                     self.locals.truncate(mark);
-                    any |= self.resumed_flag();
                 }
-                self.set_resumed(any);
+                bodies.iter().for_each(|b| self.join_resume_used(b));
             }
             ExprKind::Handle(body, h) => self.handle(e, body, h),
             ExprKind::Block(b) => self.block(b),
@@ -1267,7 +1386,13 @@ impl Walker<'_> {
                 self.expr(x);
                 self.walk_type(t);
             }
-            ExprKind::Assert(x) => self.expr(x),
+            // Like a contract, an assertion is a check, not control flow:
+            // `return`, `break` and `continue` cannot leave it.
+            ExprKind::Assert(x) => {
+                self.frames.push(Frame::Assert);
+                self.expr(x);
+                self.frames.pop();
+            }
             ExprKind::Interp(parts) => {
                 for p in parts {
                     if let InterpPart::Expr { expr: x, .. } = p {
@@ -1280,15 +1405,17 @@ impl Walker<'_> {
                 let mark = self.locals.len();
                 self.frames.push(Frame::Loop);
                 self.pat(pat);
-                self.block(body);
+                self.repeated(|w| w.block(body));
                 self.frames.pop();
                 self.locals.truncate(mark);
             }
             ExprKind::While { cond, body } => {
-                self.expr(cond);
-                self.frames.push(Frame::Loop);
-                self.block(body);
-                self.frames.pop();
+                self.repeated(|w| {
+                    w.expr(cond);
+                    w.frames.push(Frame::Loop);
+                    w.block(body);
+                    w.frames.pop();
+                });
             }
             ExprKind::Break => self.control(Control::Break, e.span),
             ExprKind::Continue => self.control(Control::Continue, e.span),
@@ -1325,7 +1452,9 @@ impl Walker<'_> {
                     }
                 }
                 args.iter().for_each(|a| self.expr(a));
-                self.mark_resumed();
+                if let Some(k) = self.resume.last() {
+                    self.use_resume(*k);
+                }
             }
         }
     }
@@ -1413,12 +1542,13 @@ impl Walker<'_> {
                     self.out.readonly_state.insert(c.state_id);
                 }
             }
+            let mut seen = HashSet::new();
             for p in &c.params {
-                self.pat(p);
+                self.pat_seen(p, &mut seen);
             }
             // A `-> Never` operation never resumes: its clause has no
             // continuation to call.
-            let abort = self.out.clause_op.get(&c.resume_id).is_some_and(|o| self.r.op(*o).sig.op_mod() == OpMod::Abort);
+            let abort = self.out.clause_op.get(&c.resume_id).is_some_and(|o| self.r.op(*o).kind == OpMod::Abort);
             if !abort {
                 // `resume` is also a first-class value in the clause
                 // (a continuation, never `Send`).
@@ -1426,7 +1556,7 @@ impl Walker<'_> {
             }
             self.resume.push(c.resume_id);
             self.resume_abort.push(abort);
-            self.clause_state.push((if var_mode { Some(c.state_id) } else { None }, false));
+            self.clause_state.push(ClauseState { state: var_mode.then_some(c.state_id), resume_used: false, assigned: Vec::new() });
             self.expr(&c.body);
             self.clause_state.pop();
             self.resume.pop();
@@ -1511,11 +1641,23 @@ impl Walker<'_> {
     }
 
     fn pat(&mut self, p: &Pat) {
+        self.pat_seen(p, &mut HashSet::new());
+    }
+
+    fn pat_seen(&mut self, p: &Pat, seen_binders: &mut HashSet<String>) {
         match &p.kind {
-            PatKind::Var(n) => self.bind(p.id, n),
-            PatKind::As(n, inner) => {
+            PatKind::Var(n) => {
+                if n != "_" && !seen_binders.insert(n.clone()) {
+                    self.err("E_DUPLICATE", p.span, format!("The variable `{}` is bound more than once in this pattern.", n));
+                }
                 self.bind(p.id, n);
-                self.pat(inner);
+            }
+            PatKind::As(n, inner) => {
+                if n != "_" && !seen_binders.insert(n.clone()) {
+                    self.err("E_DUPLICATE", p.span, format!("The variable `{}` is bound more than once in this pattern.", n));
+                }
+                self.bind(p.id, n);
+                self.pat_seen(inner, seen_binders);
             }
             PatKind::Ctor(path, args) => {
                 match self.r.lookup_value(self.module, path) {
@@ -1531,19 +1673,22 @@ impl Walker<'_> {
                             .map(|(k, _)| k.clone())
                             .collect();
                         let sugg = suggest(&path.name, names.iter());
-                        let msg = format!("I can't find a constructor named `{}`.", path.to_text());
+                        let (msg, hidden) = self.not_found(path, Role::Value, format!("I can't find a constructor named `{}`.", path.to_text()));
                         let d = self.err("E_UNBOUND", path.span, msg);
                         let quals: Vec<&str> = path.qual.iter().map(String::as_str).collect();
-                        if let Some((hint, _)) = renamed_name_hint(&quals, &path.name) {
+                        if hidden {
+                            // The message is the whole story.
+                        } else if let Some((hint, _)) = renamed_name_hint(&quals, &path.name) {
                             d.hint = Some(hint);
                         } else if let Some(s) = sugg {
                             d.hint = Some(format!("Did you mean `{}`?", s));
                         }
                     }
                 }
-                args.iter().for_each(|a| self.pat(a));
+                args.iter().for_each(|a| self.pat_seen(a, seen_binders));
             }
             PatKind::Struct(path, fields, rest) => {
+                let mut dup_fields = HashSet::new();
                 match self.r.lookup_value(self.module, path) {
                     Some(ValueRef::Ctor(c)) => {
                         self.out.pat_ctor.insert(p.id, c);
@@ -1566,6 +1711,7 @@ impl Walker<'_> {
                                             d.hint = Some(format!("Did you mean `{}`?", s));
                                         }
                                     } else if !seen.insert(n.clone()) {
+                                        dup_fields.insert(n.clone());
                                         let msg = format!("The field `{}` appears twice in this pattern.", n);
                                         self.err("E_DUPLICATE", span, msg);
                                     }
@@ -1580,23 +1726,33 @@ impl Walker<'_> {
                         }
                     }
                     _ => {
-                        let msg = format!("I can't find a struct or constructor named `{}`.", path.to_text());
+                        let (msg, _) = self.not_found(path, Role::Value, format!("I can't find a struct or constructor named `{}`.", path.to_text()));
                         self.err("E_UNBOUND", path.span, msg);
                     }
                 }
                 for (name, sub, id) in fields {
                     match sub {
-                        Some(sp) => self.pat(sp),
-                        None => self.bind(*id, name),
+                        Some(sp) => self.pat_seen(sp, seen_binders),
+                        None => {
+                            if !dup_fields.contains(name) && name != "_" && !seen_binders.insert(name.clone()) {
+                                self.err("E_DUPLICATE", p.span, format!("The variable `{}` is bound more than once in this pattern.", name));
+                            }
+                            self.bind(*id, name);
+                        }
                     }
                 }
             }
-            PatKind::Tuple(items) => items.iter().for_each(|i| self.pat(i)),
+            PatKind::Tuple(items) => items.iter().for_each(|i| self.pat_seen(i, seen_binders)),
             PatKind::Record(fields, _) => {
                 for (name, sub, id) in fields {
                     match sub {
-                        Some(sp) => self.pat(sp),
-                        None => self.bind(*id, name),
+                        Some(sp) => self.pat_seen(sp, seen_binders),
+                        None => {
+                            if name != "_" && !seen_binders.insert(name.clone()) {
+                                self.err("E_DUPLICATE", p.span, format!("The variable `{}` is bound more than once in this pattern.", name));
+                            }
+                            self.bind(*id, name);
+                        }
                     }
                 }
             }

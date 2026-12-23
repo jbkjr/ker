@@ -11,19 +11,21 @@
 //! so locations read `<input>:1:5` rather than pointing into the synthesized
 //! program.
 
+use std::collections::HashSet;
 use std::io::{self, BufRead, IsTerminal, Write};
 
-use crate::ast::ItemKind;
-use crate::diag::{Diagnostic, HoleGoal};
+use crate::ast::{walk_expr_mut, Block, Expr, ExprKind, ItemKind, Stmt, VisitMut};
+use crate::diag::{Diagnostic, HoleGoal, RepairEdit};
 use crate::driver::{self, Checked};
 use crate::eval::{self, CaptureHost, EvalError, StdHost, TestOptions};
-use crate::lexer::{lex, Kw, Tok};
+use crate::infer::match_head;
+use crate::lexer::{lex, InterpTok, Kw, Tok};
 use crate::lower;
 use crate::parser;
-use crate::resolve::{DefId, ValueRef};
+use crate::resolve::{DefId, TraitId, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::tools;
-use crate::types::{Ty, TyPrinter};
+use crate::types::{Scheme, Ty, TyPrinter};
 
 /// File name the synthesized session program is checked under.
 const SESSION_FILE: &str = "<repl>";
@@ -31,6 +33,10 @@ const SESSION_FILE: &str = "<repl>";
 const INPUT_NAME: &str = "<input>";
 /// Wrapper used by `:type`, so the expression may perform any effect.
 const TYPE_FN: &str = "repl_type_query_";
+/// How the session program's text names a snapshot of a session variable's
+/// earlier value; the compiler sees it under a name no program can write
+/// ([`HideSnapshots`]).
+const SNAP_PREFIX: &str = "__ker_repl_snap_";
 
 const HELP: &str = "\
 Type an expression to evaluate it, or a declaration to define it.
@@ -49,7 +55,7 @@ Commands:
   :effects [expr] (:e)      an expression's effect row; alone, the effects in scope
   :list           (:ls)     show everything defined in this session
   :load <file>              add the declarations from a .ker file (its `main` is skipped)
-  :test [--seed N] [--exact] [name]
+  :test [--seed N] [--in SOURCE] [--exact] [name]
                             run this session's tests and props (failures print a replay)
   :audit                    capability audit of this session's definitions
   :iface                    signature-only interface of this session's definitions
@@ -76,10 +82,49 @@ struct Decl {
     /// Namespace used for replacement: `value`, `type`, `effect`, `trait`,
     /// `impl`, `test` or `use`.
     ns: &'static str,
-    /// Keyword shown to the user: `fn`, `let`, `type`, ...
+    /// Keyword shown to the user: `fn`, `let`, `var`, `type`, ...
     kind: &'static str,
     name: String,
+    /// Source text fed to the compiler.
     text: String,
+    /// User-facing source text for `:list` and `:doc`.
+    display: String,
+    /// Leading `///` doc comments (for session `var`s).
+    docs: String,
+    /// Declared type annotation without leading `:` (for session `var`s).
+    ty_ann: Option<String>,
+    /// Internal hidden snapshot backing prior values of mutated session `var`s.
+    hidden: bool,
+    /// Session `var` names already frozen into this `let`/`var`'s RHS.
+    frozen: HashSet<String>,
+    /// The user's input, when `text` rewrites it.
+    origin: Option<Origin>,
+}
+
+impl Decl {
+    fn simple(ns: &'static str, kind: &'static str, name: String, text: String) -> Self {
+        Self { ns, kind, name, display: text.clone(), text, docs: String::new(), ty_ann: None, hidden: false, frozen: HashSet::new(), origin: None }
+    }
+
+    /// A session `var`'s declaration: `head`, then `region` copied from
+    /// offset `user_at` of the user's `input`, then `tail`.
+    fn var(name: &str, head: &str, region: &str, tail: &str, input: &str, user_at: usize) -> Self {
+        let origin = (input.get(user_at..user_at + region.len()) == Some(region)).then(|| Origin { input: input.to_string(), code_at: head.len(), user_at, len: region.len() });
+        // What it reads of its own name is the value before, bound in `head`.
+        let frozen = HashSet::from([name.to_string()]);
+        Self { origin, frozen, ..Decl::simple("value", "var", name.to_string(), format!("{head}{region}{tail}")) }
+    }
+}
+
+/// The user's input behind a rewritten declaration, and the one region of
+/// the declaration's text copied from it verbatim
+/// (`text[code_at..][..len] == input[user_at..][..len]`).
+#[derive(Clone, Debug)]
+struct Origin {
+    input: String,
+    code_at: usize,
+    user_at: usize,
+    len: usize,
 }
 
 /// A region of the synthesized program that came from one piece of user text.
@@ -91,9 +136,26 @@ struct Chunk {
     /// `start..end` (e.g. in the `fn main() {` wrapper) cover the whole text.
     outer: (usize, usize),
     name: String,
+    /// The text shown in its diagnostics: the user's input.
     text: String,
+    /// For a rewritten declaration, the region of the synthesized text
+    /// copied from the input: `(offset in the chunk, offset in text, len)`.
+    region: Option<(usize, usize, usize)>,
     /// The chunk is an expression wrapped in the synthesized `main`.
     expr: bool,
+}
+
+impl Chunk {
+    /// The synthesized range `start..end` of this chunk as a span of its
+    /// shown text, if the text has it.
+    fn to_text(&self, start: usize, end: usize) -> Option<Span> {
+        let (a, b) = (start.checked_sub(self.start)?, end.checked_sub(self.start)?);
+        match self.region {
+            None => Some(Span::new(a, b)),
+            Some((code_at, user_at, len)) if code_at <= a && b <= code_at + len => Some(Span::new(user_at + a - code_at, user_at + b - code_at)),
+            Some(_) => None,
+        }
+    }
 }
 
 /// The session's declarations (plus an optional wrapped expression) as one
@@ -101,6 +163,32 @@ struct Chunk {
 struct Synth {
     text: String,
     chunks: Vec<Chunk>,
+    /// The names of the session's hidden declarations in `text`.
+    snapshots: HashSet<String>,
+}
+
+/// Renames the snapshots in the parsed session program as compiler-made
+/// names (`$...`), which text can't spell. Every tool then leaves them out
+/// by its one rule for such names.
+struct HideSnapshots<'a>(&'a HashSet<String>);
+
+impl HideSnapshots<'_> {
+    fn rename(&self, name: &mut String) {
+        if self.0.contains(name) {
+            name.insert(0, '$');
+        }
+    }
+}
+
+impl VisitMut for HideSnapshots<'_> {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        if let ExprKind::Var(p) = &mut e.kind {
+            if p.qual.is_empty() {
+                self.rename(&mut p.name);
+            }
+        }
+        walk_expr_mut(self, e)
+    }
 }
 
 impl Synth {
@@ -115,7 +203,11 @@ impl Synth {
             let end = text.len();
             text.push_str("\n\n");
             let name = if fresh.contains(&i) { fresh_name.to_string() } else { format!("<repl: {} {}>", d.kind, d.name) };
-            chunks.push(Chunk { start, end, outer: (start, end + 1), name, text: d.text.clone(), expr: false });
+            let (text, region) = match &d.origin {
+                Some(o) => (o.input.clone(), Some((o.code_at, o.user_at, o.len))),
+                None => (d.text.clone(), None),
+            };
+            chunks.push(Chunk { start, end, outer: (start, end + 1), name, text, region, expr: false });
         }
         if let Some((func, input)) = tail {
             let outer_start = text.len();
@@ -124,25 +216,33 @@ impl Synth {
             text.push_str(input);
             let end = text.len();
             text.push_str("\n}\n");
-            chunks.push(Chunk { start, end, outer: (outer_start, text.len()), name: INPUT_NAME.to_string(), text: input.to_string(), expr: true });
+            chunks.push(Chunk { start, end, outer: (outer_start, text.len()), name: INPUT_NAME.to_string(), text: input.to_string(), region: None, expr: true });
         }
-        Synth { text, chunks }
+        let snapshots = decls.iter().filter(|d| d.hidden).map(|d| d.name.clone()).collect();
+        Synth { text, chunks, snapshots }
     }
 
     fn check(&self) -> Checked {
-        driver::check_str(SESSION_FILE, &self.text)
+        let mut front = driver::load(SESSION_FILE, &self.text, &driver::no_loader);
+        let mut hide = HideSnapshots(&self.snapshots);
+        for m in front.modules.iter_mut().filter(|m| m.source == front.entry) {
+            for item in &mut m.ast.items {
+                // Only constants are frozen, so only they read snapshots.
+                if let ItemKind::Let(l) = &mut item.kind {
+                    hide.rename(&mut l.name);
+                    hide.visit_expr(&mut l.value);
+                }
+            }
+        }
+        driver::check(front)
     }
 
     /// The chunk a span of the synthesized program belongs to, and the span
     /// re-based onto the chunk's own text.
     fn locate(&self, span: Span) -> Option<(&Chunk, Span)> {
         let ch = self.chunks.iter().find(|ch| span.start >= ch.outer.0 && span.start < ch.outer.1.max(ch.outer.0 + 1))?;
-        let local = if span.start >= ch.start && span.start <= ch.end {
-            Span::new(span.start - ch.start, span.end.clamp(span.start, ch.end) - ch.start)
-        } else {
-            Span::new(0, ch.text.len())
-        };
-        Some((ch, local))
+        let local = Some(span.start).filter(|s| (ch.start..=ch.end).contains(s)).and_then(|s| ch.to_text(s, span.end.clamp(s, ch.end)));
+        Some((ch, local.unwrap_or(Span::new(0, ch.text.len()))))
     }
 
     fn input_chunk(&self) -> Option<&Chunk> {
@@ -164,12 +264,10 @@ fn render_diag(synth: &Synth, c: &Checked, d: &Diagnostic) -> String {
     local.repairs = d
         .repairs
         .iter()
-        .filter(|r| r.start >= ch.start && r.end <= ch.end)
-        .map(|r| {
-            let mut r = r.clone();
-            r.start -= ch.start;
-            r.end -= ch.start;
-            r
+        .filter(|r| r.end <= ch.end)
+        .filter_map(|r| {
+            let at = ch.to_text(r.start, r.end)?;
+            Some(RepairEdit { start: at.start, end: at.end, ..r.clone() })
         })
         .collect();
     if ch.expr {
@@ -189,7 +287,7 @@ fn render_hole(synth: &Synth, c: &Checked, h: &HoleGoal) -> String {
             let mut local = h.clone();
             local.source = id;
             local.span = span;
-            // The synthesized wrappers are not something the user can call.
+            // The synthesized wrappers are not user values.
             local.candidates.retain(|cand| !cand.expr.starts_with("main(") && !cand.expr.starts_with(TYPE_FN));
             local.render(&sm)
         }
@@ -258,36 +356,124 @@ fn is_identifier(s: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InputKind {
     Decl,
+    /// Statements: they start with `var`, or assign outside any bracket.
+    Stmts,
     Expr,
 }
 
-/// `var name = value` alone (one statement): a session variable.
-fn session_var(text: &str) -> Option<(&str, &str)> {
-    let rest = text.strip_prefix("var ")?.trim_start();
-    let (name, value) = rest.split_once('=')?;
-    let name = name.split(':').next()?.trim();
-    if !is_identifier(name) || value.contains(';') || value.trim().is_empty() {
-        return None;
-    }
-    Some((name, value.trim()))
+struct ParsedVar {
+    docs: String,
+    name: String,
+    ty_ann: Option<String>,
+    rhs: String,
+    /// Offset of `rhs` in the input.
+    rhs_at: usize,
 }
 
-/// `name = rhs` or `name op= rhs` (one statement, a plain name).
-fn split_assignment(text: &str) -> Option<(&str, Option<char>, &str)> {
-    let i = text.find('=')?;
-    let (lhs, rhs) = (&text[..i], &text[i + 1..]);
-    if rhs.starts_with('=') || text.contains(';') {
-        return None;
-    }
-    let lhs = lhs.trim_end();
-    let (name, op) = match lhs.chars().last()? {
-        c @ ('+' | '-' | '*' | '/') => (lhs[..lhs.len() - 1].trim(), Some(c)),
-        _ => (lhs, None),
+struct ParsedAssign {
+    name: String,
+    /// Non-empty for compound ops (`+= v`) or place updates (`[0] = v`, `.x = v`).
+    op_or_place: Option<String>,
+    rhs: String,
+    /// Offsets of `rhs` and of `op_or_place` in the input.
+    rhs_at: usize,
+    suffix_at: usize,
+}
+
+/// What precedes the input when it is parsed as the statements of a block.
+const BLOCK_OPEN: &str = "{\n";
+
+/// `text` as the statements of a block, whose spans count from the start of
+/// [`BLOCK_OPEN`], or what is wrong with it, placed in `text`.
+fn parse_statements(text: &str) -> Result<Block, Vec<Diagnostic>> {
+    let parse = |wrapped: String| {
+        let mut next_id = 0u32;
+        parser::parse_expr_str(&wrapped, SourceId(0), &mut next_id)
     };
-    if !is_identifier(name) || rhs.trim().is_empty() {
-        return None;
+    let closed = parse(format!("{BLOCK_OPEN}{text}\n}}"));
+    if let Ok(Expr { kind: ExprKind::Block(b), .. }) = closed {
+        return Ok(b);
     }
-    Some((name, op, rhs.trim()))
+    // Where the input stops short, the parser says that it met the end of
+    // the text, not a `}` nobody typed.
+    let mut diags = parse(format!("{BLOCK_OPEN}{text}")).err().or(closed.err()).unwrap_or_default();
+    let at = |p: usize| p.saturating_sub(BLOCK_OPEN.len()).min(text.len());
+    for d in &mut diags {
+        d.span = Span::new(at(d.span.start), at(d.span.end));
+        d.repairs.clear();
+    }
+    Err(diags)
+}
+
+/// The part of `text` at `span` of its [`parse_statements`] tree, and its offset.
+fn source_at(text: &str, span: Span) -> (String, usize) {
+    let at = span.start - BLOCK_OPEN.len();
+    (text[at..span.end - BLOCK_OPEN.len()].to_string(), at)
+}
+
+/// `var name [: T] = value` alone, with optional leading `///` doc comments:
+/// a session variable.
+fn session_var(text: &str, block: &Block) -> Option<ParsedVar> {
+    let ([Stmt::Var { name, ty, value, span, .. }], None) = (block.stmts.as_slice(), &block.tail) else { return None };
+    let docs = text[..source_at(text, *span).1].trim().to_string();
+    let ty_ann = ty.as_ref().map(|t| source_at(text, t.span()).0);
+    let (rhs, rhs_at) = source_at(text, value.span);
+    Some(ParsedVar { docs, name: name.clone(), ty_ann, rhs, rhs_at })
+}
+
+/// `name = rhs`, `name op= rhs`, or `name[i] = rhs` alone.
+fn split_assignment(text: &str, block: &Block) -> Option<ParsedAssign> {
+    let ([Stmt::Assign { target, op, value, span }], None) = (block.stmts.as_slice(), &block.tail) else { return None };
+    let (rhs, rhs_at) = source_at(text, value.span);
+    let (suffix, suffix_at) = source_at(text, Span::new(target.name_span.end, span.end));
+    let op_or_place = (op.is_some() || !target.segs.is_empty()).then_some(suffix);
+    Some(ParsedAssign { name: target.name.clone(), op_or_place, rhs, rhs_at, suffix_at })
+}
+
+/// Whether `code` names `name`, inside an interpolated string too (`.name`
+/// is a field).
+fn mentions_ident(code: &str, name: &str) -> bool {
+    let mut after_dot = false;
+    lex(code, SourceId(0)).tokens.iter().any(|t| {
+        let field = std::mem::replace(&mut after_dot, matches!(t.tok, Tok::Dot));
+        match &t.tok {
+            Tok::Lower(w) => !field && w == name,
+            Tok::Interp(parts) => parts.iter().any(|p| matches!(p, InterpTok::Expr(sp) if code.get(sp.start..sp.end).is_some_and(|x| mentions_ident(x, name)))),
+            _ => false,
+        }
+    })
+}
+
+/// Rename the sole top-level `let` binding in `code` to `new_name` (dropping
+/// any leading doc comments) using its parsed AST span.
+fn rename_let_binding(code: &str, new_name: &str) -> Option<String> {
+    let mut next_id = 0u32;
+    let parsed = parser::parse_module(code, SourceId(0), &mut next_id);
+    let item = parsed.module.items.first()?;
+    let ItemKind::Let(l) = &item.kind else { return None };
+    Some(format!("{}{}{}", &code[item.span.start..l.name_span.start], new_name, &code[l.name_span.end..]))
+}
+
+/// Freeze `var_name` to `snap_name` inside `d`'s RHS expression when `d` is a
+/// `let`/`var` whose RHS references `var_name`. A value that reads the
+/// variable only through a function follows the function, and so changes.
+fn freeze_var_in_decl(d: &mut Decl, var_name: &str, snap_name: &str) {
+    if !matches!(d.kind, "let" | "var") || d.frozen.contains(var_name) {
+        return;
+    }
+    let mut next_id = 0u32;
+    let parsed = parser::parse_module(&d.text, SourceId(0), &mut next_id);
+    let Some(item) = parsed.module.items.first() else { return };
+    let ItemKind::Let(l) = &item.kind else { return };
+    let val = l.value.span;
+    let Some(rhs) = d.text.get(val.start..val.end) else { return };
+    if !mentions_ident(rhs, var_name) {
+        return;
+    }
+    let wrapped = format!("{{\n  let {} = {}\n  {}\n}}", var_name, snap_name, rhs);
+    d.text = format!("{}{}{}", &d.text[..val.start], wrapped, &d.text[val.end..]);
+    d.origin = None;
+    d.frozen.insert(var_name.to_string());
 }
 
 /// Does `text` parse as an expression, or as the statements of a block
@@ -297,8 +483,7 @@ fn parses_as_body(text: &str, out: &mut dyn Write) -> bool {
     match parser::parse_expr_str(text, SourceId(0), &mut next_id) {
         Ok(_) => true,
         Err(diags) => {
-            let mut next_id = 0u32;
-            if parser::parse_expr_str(&format!("{{\n{}\n}}", text), SourceId(0), &mut next_id).is_ok() {
+            if parse_statements(text).is_ok() {
                 return true;
             }
             let _ = write!(out, "{}", render_parse_errors(INPUT_NAME, text, &diags));
@@ -320,8 +505,63 @@ fn classify(text: &str) -> InputKind {
         [Tok::Lower(w), Tok::Kw(Kw::Effect), ..] if w == "cap" => InputKind::Decl,
         [Tok::Lower(w), Tok::Str(_), ..] if w == "itest" => InputKind::Decl,
         [Tok::Lower(w), Tok::Kw(Kw::Fn), Tok::Lower(_), ..] if w == "total" => InputKind::Decl,
+        [Tok::Kw(Kw::Var), ..] => InputKind::Stmts,
+        toks if assigns(toks) => InputKind::Stmts,
         _ => InputKind::Expr,
     }
+}
+
+/// Is there an assignment sign outside every bracket? In an expression only
+/// a handler's `state n = 0` has one, and it reads the same as a statement.
+fn assigns(toks: &[&Tok]) -> bool {
+    let mut depth = 0i64;
+    toks.iter().any(|t| {
+        depth += nesting(t);
+        depth == 0 && matches!(t, Tok::Eq | Tok::PlusEq | Tok::MinusEq | Tok::StarEq | Tok::SlashEq)
+    })
+}
+
+/// How much deeper in brackets the text after `t` is.
+fn nesting(t: &Tok) -> i64 {
+    match t {
+        Tok::LParen | Tok::LBracket | Tok::LBrace => 1,
+        Tok::RParen | Tok::RBracket | Tok::RBrace => -1,
+        _ => 0,
+    }
+}
+
+/// For each of `fresh` that is an `impl`, the earlier session `impl` (an
+/// index into `decls`) that it replaces: the one for the same trait whose
+/// head is the same type up to renaming its variables, after aliases are
+/// expanded. The compiler's typed heads decide, matched both ways as impl
+/// selection matches them, so `impl Show[Box[b]]` replaces
+/// `impl Show[Box[a]]` and `impl Show[W]` replaces `impl Show[Wrap]` when
+/// `W` is an alias of `Wrap`.
+fn superseded_impls(decls: &[Decl], fresh: &[Decl]) -> Vec<Option<usize>> {
+    let mut out = vec![None; fresh.len()];
+    if !fresh.iter().any(|d| d.ns == "impl") || !decls.iter().any(|d| d.ns == "impl") {
+        return out;
+    }
+    let all: Vec<Decl> = decls.iter().chain(fresh).cloned().collect();
+    let synth = Synth::build(&all, &[], INPUT_NAME, None);
+    let c = synth.check();
+    let r = &c.resolved;
+    // Every session impl's declaration index, trait and head.
+    let heads: Vec<(usize, TraitId, &Scheme)> = r
+        .impls
+        .iter()
+        .filter_map(|imp| {
+            let def = r.def(imp.def);
+            let decl = synth.chunks.iter().position(|ch| def.source == c.entry && def.span.start >= ch.start && def.span.start < ch.end)?;
+            Some((decl, imp.trait_id?, c.typed.impl_heads.get(&imp.id)?))
+        })
+        .collect();
+    let same = |a: &Scheme, b: &Scheme| match_head(a, &b.ty).is_some() && match_head(b, &a.ty).is_some();
+    for (k, slot) in out.iter_mut().enumerate() {
+        let Some(&(_, tr, head)) = heads.iter().find(|(i, ..)| *i == decls.len() + k) else { continue };
+        *slot = heads.iter().find(|&&(i, t, h)| i < decls.len() && t == tr && same(h, head)).map(|&(i, ..)| i);
+    }
+    out
 }
 
 fn item_kind(k: &ItemKind) -> (&'static str, &'static str) {
@@ -353,6 +593,7 @@ fn errors_at_end(text: &str, diags: &[Diagnostic]) -> bool {
 pub struct Repl {
     decls: Vec<Decl>,
     real_io: bool,
+    next_snap: usize,
 }
 
 impl Default for Repl {
@@ -365,17 +606,29 @@ impl Repl {
     /// A hermetic session: programs see an in-memory console, filesystem,
     /// clock and seeded random source, and their output is copied to `out`.
     pub fn new() -> Repl {
-        Repl { decls: Vec::new(), real_io: false }
+        Repl { decls: Vec::new(), real_io: false, next_snap: 0 }
     }
 
     /// A session whose programs use the real console, filesystem and clock.
     pub fn with_real_io() -> Repl {
-        Repl { decls: Vec::new(), real_io: true }
+        Repl { decls: Vec::new(), real_io: true, next_snap: 0 }
     }
 
     /// Names of the accumulated declarations, as `kind name`.
     pub fn definitions(&self) -> Vec<String> {
-        self.decls.iter().map(|d| format!("{} {}", d.kind, d.name)).collect()
+        self.decls.iter().filter(|d| !d.hidden).map(|d| format!("{} {}", d.kind, d.name)).collect()
+    }
+
+    fn fresh_internal(&mut self, cand: &[Decl], prefix: &str, avoid: &str) -> String {
+        loop {
+            let id = self.next_snap;
+            self.next_snap += 1;
+            let name = format!("{prefix}{id}");
+            let used = avoid.contains(&name) || cand.iter().any(|d| d.name == name || d.text.contains(&name));
+            if !used {
+                return name;
+            }
+        }
     }
 
     /// Whether `text` is unfinished: an open bracket or string, or an
@@ -385,33 +638,16 @@ impl Repl {
         if trimmed.is_empty() || trimmed.starts_with(':') {
             return false;
         }
-        let mut depth = 0i64;
-        let mut in_str = false;
-        let mut chars = trimmed.chars().peekable();
-        while let Some(c) = chars.next() {
-            if in_str {
-                match c {
-                    '\\' => {
-                        chars.next();
-                    }
-                    '"' => in_str = false,
-                    _ => {}
-                }
-                continue;
-            }
-            match c {
-                '"' => in_str = true,
-                '/' if chars.peek() == Some(&'/') => {
-                    while chars.peek().is_some_and(|&n| n != '\n') {
-                        chars.next();
-                    }
-                }
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => depth -= 1,
-                _ => {}
-            }
+        let lexed = lex(trimmed, SourceId(0));
+        if lexed
+            .diagnostics
+            .iter()
+            .any(|d| d.span.end >= trimmed.len() && d.message.contains("missing its closing"))
+        {
+            return true;
         }
-        if in_str || depth > 0 {
+        let depth: i64 = lexed.tokens.iter().map(|t| nesting(&t.tok)).sum();
+        if depth > 0 {
             return true;
         }
         if depth < 0 {
@@ -420,6 +656,7 @@ impl Repl {
         let mut next_id = 0u32;
         match classify(trimmed) {
             InputKind::Decl => errors_at_end(trimmed, &parser::parse_module(trimmed, SourceId(0), &mut next_id).diagnostics),
+            InputKind::Stmts => parse_statements(trimmed).is_err_and(|diags| errors_at_end(trimmed, &diags)),
             InputKind::Expr => match parser::parse_expr_str(trimmed, SourceId(0), &mut next_id) {
                 Ok(_) => false,
                 Err(diags) => errors_at_end(trimmed, &diags),
@@ -436,17 +673,22 @@ impl Repl {
         if let Some(cmd) = text.strip_prefix(':') {
             return self.command(cmd.trim(), out);
         }
-        if let Some((name, value)) = session_var(text) {
-            // A session `var` is a constant redefined by each assignment.
-            self.define(&format!("let {} = {}", name, value), INPUT_NAME, false, out);
-            return Flow::Continue;
-        }
-        if let Some(def) = self.var_assignment(text) {
-            self.define(&def, INPUT_NAME, false, out);
-            return Flow::Continue;
-        }
         match classify(text) {
             InputKind::Decl => self.define(text, INPUT_NAME, false, out),
+            InputKind::Stmts => match parse_statements(text) {
+                Ok(b) => {
+                    if let Some(pv) = session_var(text, &b) {
+                        self.define_var(pv, text, out);
+                    } else if let Some(pa) = split_assignment(text, &b).filter(|pa| self.decls.iter().any(|d| !d.hidden && d.kind == "var" && d.name == pa.name)) {
+                        self.assign_var(pa, text, out);
+                    } else {
+                        self.evaluate(text, None, out);
+                    }
+                }
+                Err(diags) => {
+                    let _ = write!(out, "{}", render_parse_errors(INPUT_NAME, text, &diags));
+                }
+            },
             InputKind::Expr => {
                 self.evaluate(text, None, out);
             }
@@ -454,16 +696,97 @@ impl Repl {
         Flow::Continue
     }
 
-    /// `x = e` / `x += e` on a session constant: its new definition, the
-    /// old one's expression updated in place.
-    fn var_assignment(&self, text: &str) -> Option<String> {
-        let (lhs, op, rhs) = split_assignment(text)?;
-        let d = self.decls.iter().find(|d| d.kind == "let" && d.name == lhs)?;
-        let old = d.text.split_once('=').map(|(_, v)| v.trim())?;
-        Some(match op {
-            None => format!("let {} = {}", lhs, rhs),
-            Some(op) => format!("let {} = {{\n  var v = ({})\n  v {}= ({})\n  v\n}}", lhs, old, op, rhs),
-        })
+    fn snapshot_and_freeze(&mut self, cand: &mut [Decl], old_idx: usize, var_name: &str, avoid: &str) -> Option<String> {
+        let snap = self.fresh_internal(cand, SNAP_PREFIX, avoid);
+        let renamed = rename_let_binding(&cand[old_idx].text, &snap)?;
+        cand[old_idx].text = renamed;
+        cand[old_idx].origin = None;
+        cand[old_idx].display = cand[old_idx].text.clone();
+        cand[old_idx].name = snap.clone();
+        cand[old_idx].kind = "let";
+        cand[old_idx].hidden = true;
+        cand[old_idx].docs.clear();
+        cand[old_idx].ty_ann = None;
+        for (i, d) in cand.iter_mut().enumerate() {
+            if i != old_idx {
+                freeze_var_in_decl(d, var_name, &snap);
+            }
+        }
+        Some(snap)
+    }
+
+    fn commit_var_candidate(&mut self, cand: Vec<Decl>, slot: usize, var_name: &str, out: &mut dyn Write) {
+        let synth = Synth::build(&cand, &[slot], INPUT_NAME, None);
+        let c = synth.check();
+        if !c.ok() {
+            for d in c.user_diagnostics().filter(|d| d.is_error()) {
+                let _ = writeln!(out, "{}", render_diag(&synth, &c, d));
+            }
+            let n = c.user_diagnostics().filter(|d| d.is_error()).count();
+            let _ = writeln!(out, "{} error(s); nothing was defined.", n);
+            return;
+        }
+        // Evaluating the variable initializes every constant of the
+        // candidate session once; a failure rolls the session back.
+        let previous = std::mem::replace(&mut self.decls, cand);
+        if !self.evaluate(var_name, Some(var_name), out) {
+            self.decls = previous;
+            let _ = writeln!(out, "a constant failed to evaluate; nothing was defined.");
+        }
+    }
+
+    fn define_var(&mut self, pv: ParsedVar, raw_text: &str, out: &mut dyn Write) {
+        let mut cand = self.decls.clone();
+        let old_idx = cand.iter().position(|d| !d.hidden && d.ns == "value" && d.name == pv.name);
+        let mut snap = None;
+        if let Some(i) = old_idx {
+            // The new value may read the old one (`var x = x + 1`), and
+            // constants computed from it keep the value they saw.
+            if matches!(cand[i].kind, "var" | "let") {
+                snap = self.snapshot_and_freeze(&mut cand, i, &pv.name, &pv.rhs);
+            } else {
+                cand.remove(i);
+            }
+        }
+        let ty_part = pv.ty_ann.as_ref().map(|t| format!(": {t}")).unwrap_or_default();
+        let doc_prefix = if pv.docs.is_empty() { String::new() } else { format!("{}\n", pv.docs) };
+        let (pre, post) = match &snap {
+            Some(s) if mentions_ident(&pv.rhs, &pv.name) => (format!("{{\n  let {} = {}\n  ", pv.name, s), "\n}"),
+            _ => (String::new(), ""),
+        };
+        let head = format!("{doc_prefix}let {}{ty_part} = {pre}", pv.name);
+        cand.push(Decl { display: raw_text.to_string(), docs: pv.docs, ty_ann: pv.ty_ann, ..Decl::var(&pv.name, &head, &pv.rhs, post, raw_text, pv.rhs_at) });
+        let slot = cand.len() - 1;
+        self.commit_var_candidate(cand, slot, &pv.name, out);
+    }
+
+    fn assign_var(&mut self, pa: ParsedAssign, raw_text: &str, out: &mut dyn Write) {
+        let mut cand = self.decls.clone();
+        let Some(old_idx) = cand.iter().position(|d| !d.hidden && d.kind == "var" && d.name == pa.name) else {
+            self.evaluate(raw_text, None, out);
+            return;
+        };
+        let docs = cand[old_idx].docs.clone();
+        let ty_ann = cand[old_idx].ty_ann.clone();
+        let Some(snap) = self.snapshot_and_freeze(&mut cand, old_idx, &pa.name, raw_text) else {
+            self.evaluate(raw_text, None, out);
+            return;
+        };
+        let ty_part = ty_ann.as_ref().map(|t| format!(": {t}")).unwrap_or_default();
+        let doc_prefix = if docs.is_empty() { String::new() } else { format!("{docs}\n") };
+        let (pre, region, post, user_at) = match &pa.op_or_place {
+            Some(suffix) => {
+                let tmp = self.fresh_internal(&cand, "__ker_repl_tmp_", raw_text);
+                (format!("{{\n  let {} = {}\n  var {} = {}\n  {}", pa.name, snap, tmp, pa.name, tmp), suffix, format!("\n  {}\n}}", tmp), pa.suffix_at)
+            }
+            None if mentions_ident(&pa.rhs, &pa.name) => (format!("{{\n  let {} = {}\n  ", pa.name, snap), &pa.rhs, "\n}".to_string(), pa.rhs_at),
+            None => (String::new(), &pa.rhs, String::new(), pa.rhs_at),
+        };
+        let head = format!("{doc_prefix}let {}{ty_part} = {pre}", pa.name);
+        let display = format!("{doc_prefix}var {}{ty_part} = ... // updated by `{raw_text}`", pa.name);
+        cand.push(Decl { display, docs, ty_ann, ..Decl::var(&pa.name, &head, region, &post, raw_text, user_at) });
+        let slot = cand.len() - 1;
+        self.commit_var_candidate(cand, slot, &pa.name, out);
     }
 
     fn command(&mut self, cmd: &str, out: &mut dyn Write) -> Flow {
@@ -491,11 +814,12 @@ impl Repl {
                 }
             }
             "ls" | "list" => {
-                if self.decls.is_empty() {
+                let visible: Vec<&Decl> = self.decls.iter().filter(|d| !d.hidden).collect();
+                if visible.is_empty() {
                     let _ = writeln!(out, "(nothing defined yet)");
                 }
-                for d in &self.decls {
-                    let _ = writeln!(out, "{}\n", d.text);
+                for d in visible {
+                    let _ = writeln!(out, "{}\n", d.display);
                 }
             }
             "load" => {
@@ -523,8 +847,9 @@ impl Repl {
             }
             "d" | "doc" => self.doc(arg, out),
             "reset" => {
-                let n = self.decls.len();
+                let n = self.decls.iter().filter(|d| !d.hidden).count();
                 self.decls.clear();
+                self.next_snap = 0;
                 let _ = writeln!(out, "forgot {} definition(s); starting fresh.", n);
             }
             "" => {
@@ -589,7 +914,9 @@ impl Repl {
             let item_text = text[prev..end].trim().to_string();
             prev = end;
             let (ns, kind) = item_kind(&item.kind);
+            // An impl is named by its head: `impl Show[P]`.
             let name = item.kind.name();
+            let name = if ns == "impl" { name.trim_start_matches("impl ").to_string() } else { name };
             if kind == "fn" && name == "main" {
                 if from_file {
                     let _ = writeln!(out, "(skipped `fn main`: the REPL runs each expression you type as its own `main`)");
@@ -598,20 +925,34 @@ impl Repl {
                 let _ = writeln!(out, "In the REPL there is no need for `fn main`: type the expression you would put inside it, and it runs right away.");
                 return;
             }
-            fresh.push(Decl { ns, kind, name, text: item_text });
+            fresh.push(Decl::simple(ns, kind, name, item_text));
         }
         if fresh.is_empty() {
             let _ = writeln!(out, "(nothing to define)");
             return;
         }
-        // Replace same-named declarations in place; append the rest.
+        // Replace pre-existing same-named declarations in place (an `impl`
+        // replaces the one with the same head); append the rest. Never
+        // overwrite earlier items from the same input/file (so intra-file
+        // duplicates remain errors or distinct tests), and never clobber
+        // distinct `use` statements from the same module.
+        let same_head = superseded_impls(&self.decls, &fresh);
         let mut cand = self.decls.clone();
+        let base_len = cand.len();
+        let mut used_slots = HashSet::new();
         let mut slots = Vec::new();
         let mut replaced = Vec::new();
-        for d in &fresh {
-            match cand.iter().position(|o| o.ns == d.ns && o.name == d.name) {
+        for (d, same_head) in fresh.iter().zip(same_head) {
+            let found = match d.ns {
+                "impl" => same_head.filter(|i| !used_slots.contains(i)),
+                _ => cand[..base_len].iter().enumerate().position(|(idx, o)| {
+                    !o.hidden && !used_slots.contains(&idx) && o.ns == d.ns && if d.ns == "use" { o.text == d.text } else { o.name == d.name }
+                }),
+            };
+            match found {
                 Some(i) => {
                     cand[i] = d.clone();
+                    used_slots.insert(i);
                     slots.push(i);
                     replaced.push(true);
                 }
@@ -632,10 +973,11 @@ impl Repl {
             let _ = writeln!(out, "{} error(s); nothing was defined.", n);
             return;
         }
-        // Review C6: a replacement can break constants that already exist
-        // (`let k = f(1)` after `f` is redefined to trap). Build every global
-        // of the candidate session before committing anything.
-        if replaced.iter().any(|r| *r) || fresh.iter().any(|d| d.kind == "let") {
+        // A replacement or a new definition that
+        // shadows a prelude/imported symbol can break constants that already
+        // exist (`let k = abs(-5)` after `fn abs` is defined to trap). Build
+        // every global of the candidate session whenever any constant exists.
+        if cand.iter().any(|d| matches!(d.kind, "let" | "var")) {
             match lower::lower_program(&c) {
                 Ok(prog) => {
                     if let Err(e) = eval::init_globals_only(&prog) {
@@ -767,12 +1109,12 @@ impl Repl {
         }
         let c = Synth::build(&self.decls, &[], INPUT_NAME, None).check();
         let def = |user: bool| c.resolved.defs.iter().rev().find(|d| d.is_std != user && d.name == name && matches!(d.kind, DefKind::Fn | DefKind::Let));
-        if let Some(d) = self.decls.iter().rev().find(|d| d.name == name) {
-            let docs: Vec<&str> = d.text.lines().map(str::trim).take_while(|l| l.starts_with("///")).map(|l| l.trim_start_matches("///").trim()).collect();
+        if let Some(d) = self.decls.iter().rev().find(|d| !d.hidden && d.name == name) {
+            let docs: Vec<&str> = d.display.lines().map(str::trim).take_while(|l| l.starts_with("///")).map(|l| l.trim_start_matches("///").trim()).collect();
             let sig = match def(true) {
                 Some(x) if c.ok() && x.kind == DefKind::Fn => tools::signature(&c, x.id),
                 _ => {
-                    let decl = d.text.lines().map(str::trim).find(|l| !l.starts_with("///")).unwrap_or("");
+                    let decl = d.display.lines().map(str::trim).find(|l| !l.starts_with("///")).unwrap_or("");
                     decl.split_once('{').map(|(h, _)| h.trim_end()).unwrap_or(decl).to_string()
                 }
             };
@@ -881,18 +1223,27 @@ impl Repl {
                 return;
             }
         };
-        let mut opts = TestOptions { repl_replay: true, prop_param_names: eval::prop_param_names(&c), ..TestOptions::default() };
-        // `[--seed N] [--samples N] [--exact] [name]`: the replay hint's shape.
+        let mut opts = TestOptions {
+            replay: eval::Replay::Repl,
+            live_itests: true,
+            ..TestOptions::default()
+        };
+        // `[--seed N] [--samples N] [--in SOURCE] [--exact] [name]`: the replay hint's shape.
         let mut rest = filter.trim();
         loop {
             let (word, after) = rest.split_once(char::is_whitespace).map(|(w, a)| (w, a.trim_start())).unwrap_or((rest, ""));
             let (num, after_num) = after.split_once(char::is_whitespace).map(|(w, a)| (w, a.trim_start())).unwrap_or((after, ""));
             match word {
                 "--exact" => opts.exact = true,
+                "--in" if !num.is_empty() => {
+                    opts.in_source = Some(num.to_string());
+                    rest = after_num;
+                    continue;
+                }
                 "--seed" | "--samples" => {
                     let parsed = if word == "--seed" { num.parse::<u64>().ok().map(|n| opts.seed = n) } else { num.parse::<u32>().ok().filter(|n| *n > 0).map(|n| opts.samples = n) };
                     if parsed.is_none() {
-                        let _ = writeln!(out, "usage: :test [--seed N] [--samples N] [--exact] [name]   ({} needs a positive number)", word);
+                        let _ = writeln!(out, "usage: :test [--seed N] [--samples N] [--in SOURCE] [--exact] [name]   ({} needs a positive number)", word);
                         return;
                     }
                     rest = after_num;
@@ -903,6 +1254,10 @@ impl Repl {
             rest = after;
         }
         opts.filter = (!rest.is_empty()).then(|| rest.to_string());
+        if let Some(msg) = opts.unknown_in_source(&prog.sources) {
+            let _ = writeln!(out, "{msg}");
+            return;
+        }
         let report = eval::run_tests(&prog, &opts);
         if report.outcomes.is_empty() && report.setup_error.is_none() {
             match &opts.filter {

@@ -400,7 +400,7 @@ fn cli_package_lifecycle_new_check_test_cache_build_run() {
     assert_eq!(int_at(&j, &["cache", "hits"]), 2);
     assert_eq!(int_at(&j, &["cache", "itest_never_cached"]), 1);
     assert_eq!(int_at(&j, &["passed"]), 3);
-    assert_eq!(j.get("cache").and_then(|c| c.get("key_fields")).and_then(Json::as_array).map(|a| a.len()), Some(12));
+    assert_eq!(j.get("cache").and_then(|c| c.get("key_fields")).and_then(Json::as_array).map(|a| a.len()), Some(14));
 
     // Editing what one test depends on invalidates exactly that test.
     edit(&main, "\"hello from \" ++ who", "\"hello from \" ++ who ++ \"\"");

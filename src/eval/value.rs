@@ -1,4 +1,4 @@
-//! Runtime values, structural equality and comparison, `key_cmp`, `show`,
+//! Runtime values, structural equality and comparison, `key_cmp_checked`, `show`,
 //! and type-name rendering.
 
 use std::cell::{Cell, RefCell};
@@ -329,8 +329,10 @@ pub(crate) fn collection_kind(t: TypeIdx) -> Option<&'static str> {
 pub(super) fn register_collections(prog: &Program) {
     let mut kinds = Vec::new();
     for t in &prog.types {
-        let base = t.name.rsplit("::").next().unwrap_or(&t.name);
-        let kind = match base {
+        if !t.is_std {
+            continue;
+        }
+        let kind = match t.name.as_str() {
             "Dict" => "Dict",
             "Set" => "Set",
             "SortedDict" => "SortedDict",
@@ -358,12 +360,8 @@ pub fn numpy_cmp(x: f64, y: f64) -> Ordering {
 
 /// The NumPy total order used for `Dict`/`SortedDict` keys: IEEE order on
 /// numbers except that `-0.0 == 0.0` and `NaN` (any payload) equals itself
-/// and sorts after everything; structural elsewhere.
-pub fn key_cmp(a: &Value, b: &Value) -> Ordering {
-    key_cmp_checked(a, b).unwrap_or(Ordering::Equal)
-}
-
-/// [`key_cmp`], failing on values nested past [`MAX_VALUE_DEPTH`].
+/// and sorts after everything; structural elsewhere. Fails on values nested
+/// past [`MAX_VALUE_DEPTH`].
 pub fn key_cmp_checked(a: &Value, b: &Value) -> Result<Ordering, TooDeep> {
     key_cmp_at(a, b, 0)
 }
@@ -649,9 +647,14 @@ pub fn type_name(prog: &Program, t: &IrType) -> String {
         IrType::Bool => "Bool".into(),
         IrType::String => "String".into(),
         IrType::Unit => "Unit".into(),
+        IrType::Never => "Never".into(),
         IrType::Array(t) => format!("Array[{}]", type_name(prog, t)),
         IrType::Tuple(ts) => format!("({}{}", list(ts), crate::fmt::tuple_end(ts.len())),
         IrType::Record(fs) => format!("{{{}}}", fs.iter().map(|(n, t)| format!("{}: {}", n, type_name(prog, t))).collect::<Vec<_>>().join(", ")),
+        IrType::OpenRecord(fs, i) => {
+            let fields = fs.iter().map(|(n, t)| format!("{}: {}", n, type_name(prog, t))).collect::<Vec<_>>().join(", ");
+            if fields.is_empty() { format!("{{| t{}}}", i) } else { format!("{{{} | t{}}}", fields, i) }
+        }
         IrType::Adt(i, args) => {
             let name = prog.types.get(i.index()).map(|t| t.name.clone()).unwrap_or_else(|| format!("T{}", i.0));
             if args.is_empty() {
@@ -664,6 +667,11 @@ pub fn type_name(prog: &Program, t: &IrType) -> String {
         IrType::Cont(ps, r) => format!("Cont[({}) -> {}]", list(ps), type_name(prog, r)),
         IrType::Param(i) => format!("t{}", i),
         IrType::Erased => "_".into(),
+        IrType::IndexSet(n, v) if **v == IrType::Int => if *n < 0 { "Fin[?]".into() } else { format!("Fin[{}]", n) },
+        IrType::IndexSet(_, v) => type_name(prog, v),
+        IrType::Dtype(crate::tensor::DType::F64) => "Float".into(),
+        IrType::Dtype(crate::tensor::DType::I64) => "Int".into(),
+        IrType::Dtype(d) => d.name().into(),
         IrType::Cap(e) => format!("Cap[{}]", prog.effects.get(e.index()).map(|e| e.name.as_str()).unwrap_or("?")),
         other => other.to_string(),
     }

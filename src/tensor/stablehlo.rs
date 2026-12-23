@@ -76,6 +76,25 @@ fn unsupported<T>(m: String) -> HResult<T> {
     Err(StableHloError::Unsupported(m))
 }
 
+fn is_int_arith(dt: DType, op: &DiffOp) -> bool {
+    dt.is_int()
+        && matches!(
+            op,
+            DiffOp::Binary(_)
+                | DiffOp::Unary(UnaryOp::Neg | UnaryOp::Abs)
+                | DiffOp::DotGeneral(_)
+                | DiffOp::Conv2d(_)
+                | DiffOp::Conv2dBackInput { .. }
+                | DiffOp::Conv2dBackWeight { .. }
+                | DiffOp::ReduceSum { .. }
+                | DiffOp::SumStrict { .. }
+                | DiffOp::UnbroadcastTo(_)
+                | DiffOp::ScatterAdd { .. }
+                | DiffOp::ScatterAddInto { .. }
+                | DiffOp::FiniteEnum { .. }
+        )
+}
+
 /// `tensor<2x3xf64>`, `tensor<f32>`, `tensor<0x4xi1>`.
 pub fn tensor_type(dtype: DType, shape: &[usize]) -> String {
     let mut s = String::from("tensor<");
@@ -377,7 +396,34 @@ impl Emitter {
     }
 
     fn emit_graph(&mut self, g: &DiffGraph, args: &[String]) -> HResult<Vec<String>> {
-        let live = g.live();
+        let mut live = g.live();
+        // A dead node stays when running it could stop the program (an index
+        // out of range, integer overflow or division by zero, an effect, or a
+        // `Scan` whose body may hold one of these), so that a device stops
+        // where the host does. A dead float strict sum cannot stop, so a
+        // kernel that never uses one does not need the ordered reduction
+        // StableHLO lacks: it is dropped, and a live one is refused.
+        for (id, n) in g.nodes().iter().enumerate() {
+            if is_int_arith(n.dtype, &n.op)
+                || matches!(
+                    &n.op,
+                    DiffOp::Gather { .. }
+                        | DiffOp::ScatterAdd { .. }
+                        | DiffOp::ScatterAddInto { .. }
+                        | DiffOp::OuterEffect { .. }
+                        | DiffOp::Scan(_)
+                )
+            {
+                live[id] = true;
+            }
+        }
+        for id in (0..g.nodes().len()).rev() {
+            if live[id] {
+                for i in &g.nodes()[id].inputs {
+                    live[i.0] = true;
+                }
+            }
+        }
         let mut vals: Vec<Option<String>> = vec![None; g.nodes().len()];
         for id in 0..g.nodes().len() {
             if live[id] {
@@ -402,23 +448,7 @@ impl Emitter {
         // undefined), so an exported kernel would silently disagree.
         // Integer indices, gathers, comparisons, selects and shape ops are
         // exact and stay.
-        let int_arith = dt.is_int()
-            && matches!(
-                &n.op,
-                DiffOp::Binary(_)
-                    | DiffOp::Unary(UnaryOp::Neg | UnaryOp::Abs)
-                    | DiffOp::DotGeneral(_)
-                    | DiffOp::Conv2d(_)
-                    | DiffOp::Conv2dBackInput { .. }
-                    | DiffOp::Conv2dBackWeight { .. }
-                    | DiffOp::ReduceSum { .. }
-                    | DiffOp::SumStrict { .. }
-                    | DiffOp::UnbroadcastTo(_)
-                    | DiffOp::ScatterAdd { .. }
-                    | DiffOp::ScatterAddInto { .. }
-                    | DiffOp::FiniteEnum { .. }
-            );
-        if int_arith {
+        if is_int_arith(dt, &n.op) {
             return unsupported(format!(
                 "integer `{}` ({}) traps on overflow in Ker but wraps in StableHLO; compute in a float dtype inside a `@kernel` (cast with `tensor::cast_f64` / `cast_f32`)",
                 n.op.name(),
@@ -644,6 +674,13 @@ impl Emitter {
             DiffOp::Gather { axis } => {
                 let (xs, is) = (&ish[0], &ish[1]);
                 self.guard(&ins[1], idt[1], is, xs[*axis])?;
+                if xs[*axis] == 0 {
+                    // Empty gathered axis: `guard` already fails whenever `is`
+                    // has any index and succeeds vacuously when `is` is empty,
+                    // while `stablehlo.gather` forbids `slice_sizes[axis] = 1`
+                    // on a length-0 operand dimension.
+                    return Ok(self.splat(dt, &shape, 0.0));
+                }
                 let (q, r) = (is.len(), xs.len());
                 let offset: Vec<usize> = (0..*axis).chain(axis + q..q + r - 1).collect();
                 let mut sizes = xs.clone();

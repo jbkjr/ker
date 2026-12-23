@@ -33,10 +33,37 @@ fn main() ! Console {
 
 A trap inside `f` ends the program on both backends. Contain it with `isolate::run` (section 1.2). On the native backend, inputs, captured values and results cross threads, so they must be transferable: numbers, strings, arrays, tuples, records and structs of those, and `Dict`, `SortedDict` and `Set` (deep-copied with their key order). Closures and handles (`Net`, `Process`, directories) are not transferable.
 
-The checker enforces this with the built-in `Send` predicate: `par_map` requires `Send[a]` and `Send[b]` of its element and result types, `isolate::run` requires `Send[a]` of its result, and `task::spawn` and `task::spawn_finally` require `Send[a]` of a task's result. Concrete types are checked directly. A continuation (`resume`) is never `Send`, and neither is a closure that captures one or performs an effect that is not thread-safe. A type parameter is `Send` only when the enclosing function says so, so generic code that calls these functions passes the obligation on to its own callers with `where Send[a]`. Without the bound, `ker check` reports `E_NOT_SEND` with the hint to add it.
+The checker enforces this with the built-in `Send` predicate. `par_map` requires `Send[a]` and `Send[b]` of its element and result types and `Send[(a) -> b ! e]` of its callback, `isolate::run` requires `Send[a]` of the result and `Send[() -> a ! e]` of the thunk, `task::spawn` and `task::spawn_finally` require `Send[a]` of the result and `Send[() -> a]` of the thunk, and `shared::new` and `shared::swap` require `Send[a]` of the value stored in a cell. Concrete types are checked directly. A continuation (`resume`), a scoped capability that is not thread-safe, a device tensor and a foreign handle are never `Send`, and neither is a type that holds one, or a function type whose effects are not thread-safe. A type parameter is `Send` only when the enclosing function says so, so generic code that calls these functions passes the obligation on to its own callers with `where Send[a]`. Without the bound, `ker check` reports `E_NOT_SEND` with the hint to add it.
+
+A `par_map` callback and an `isolate::run` thunk must also be pure, and the call finishes only if the function does. Their signatures say both with the built-in `Pure` predicate on the function's effect row, which holds when the row has no effect but the hidden `Diverge` (it may not terminate, and it does nothing else): `par_map(xs: Array[a], f: (a) -> b ! e) -> Array[b] ! e` and `isolate::run(f: () -> a ! e) -> Result[a, TrapInfo] ! e`, both `where Pure[e]` and declared `total`. Like `map`, each call carries the `Diverge` of the function it is given, so a `total fn` may call them with a function that always finishes and not with one that may not. A helper that hands a function to `isolate::run` or `par_map` carries that function's row the same way, with nothing to write: a closure or helper whose types are inferred may not finish exactly when the function it was given may not, and it can still be used where other effects are allowed. An effect inside a lambda passed to them is `E_UNHANDLED_EFFECT` where it is performed, and a function value that performs one is `E_EFFECT_MISMATCH`. A row parameter is `Pure` only when the enclosing function says so, so a wrapper passes the obligation on with `where Pure[e]` as it does with `Send`; without the bound, `ker check` reports `E_NOT_PURE` with the hint to add it. `Pure`, like `Send`, `Data`, `OneShot` and `ThreadSafe`, is sealed: an `impl` of it is `E_SEALED_TRAIT`.
 
 ```ker
-fn par_apply(xs: Array[a], f: (a) -> b) -> Array[b] where Send[a], Send[b] {
+fn guarded(f: () -> a ! e) -> Result[a, TrapInfo] ! e where Pure[e], Send[a], Send[() -> a ! e] {
+  isolate::run(f)
+}
+
+total fn total_of(xs: Array[Int]) -> Int {
+  match guarded(fn() {
+    var s = 0
+    for x in xs {
+      s += x
+    }
+    s
+  }) {
+    Ok(v) => v,
+    Err(_) => 0,
+  }
+}
+
+fn main() ! Console {
+  println(show(total_of([1, 2, 3])))
+}
+```
+
+A function type says nothing about what a closure captures, so the checker looks at the closure itself where it can see it. When a function asks `Send` of a parameter's type (`par_map`'s `f` under `Send[(a) -> b]`), an argument that is a lambda or a local `fn`, written in the call or bound to a local by a chain of plain `let`s, may not capture a value that is not `Send`, nor capture another such lambda or local `fn` (at any depth) that does: `ker check` reports `E_NOT_SEND` and names the captured value. The same holds for the rest of the block after `with x <- par_map(xs)`. A wrapper that hands its own callback to one of these functions gets this check for its callers only if its signature asks for it:
+
+```ker
+fn par_apply(xs: Array[a], f: (a) -> b) -> Array[b] where Send[a], Send[b], Send[(a) -> b] {
   par_map(xs, f)
 }
 
@@ -46,7 +73,7 @@ fn main() ! Console {
 }
 ```
 
-A continuation that reaches the pool at run time anyway (one the checker cannot see, hidden behind a destructuring `let`) traps with `par_map: a continuation cannot cross threads` on both backends, and `isolate::run` returns it as `Err(TrapInfo)` with category `"internal"`.
+The checker sees into no other closure: one held in a data structure, returned by a call, taken apart by a pattern, built inside a block or an `if`, or reached through a function's parameter, a `var`, a cell or a called function's body. Such a closure is checked when it crosses to another thread. A continuation, a device tensor or a foreign handle that reaches the pool traps with `par_map: a continuation cannot cross threads (nor can a device tensor or foreign handle)` (`E_CONT_THREAD`) on both backends, one that reaches `shared::new` or `shared::swap` traps with `shared::new: the value cannot be shared` (or `shared::swap: ...`, `E_TRAP_SHARED`), and `isolate::run` returns it as `Err(TrapInfo)` with category `"internal"` and the message that the input or result cannot cross the isolate boundary. A scoped capability or a device session that crosses unused is harmless: code that uses one performs its effect, which is not thread-safe, so that code's type is not `Send`. Tasks run cooperatively on the thread of their `task::group` (section 1.4), so a task crosses no thread and nothing is checked where one starts: a closure spawned as a task that the checker lets through runs inside the task, and a continuation it resumes there is still one-shot.
 
 The native pool starts one worker per online core, up to 64. Set the `KER_THREADS` environment variable to an integer from 1 to 64 to choose the number of workers instead: values below 1 mean 1, values above 64 mean 64, and an empty or non-integer value falls back to the core count. The worker count changes only the schedule, never a `par_map` result.
 
@@ -54,7 +81,7 @@ Only one map at a time can submit work to the pool. A map called on a worker, or
 
 ### 1.2 `isolate::run`
 
-`isolate::run(f)` runs the thunk `f` in a fresh isolate. On the native backend, that is its own context and thread, sharing no mutable state with the caller. A trap inside `f` is contained and returned as `Err(TrapInfo)`, and the caller carries on. This covers division by zero, an out-of-bounds index, `panic` and stack overflow. `TrapInfo.category` is the same on both backends: `"arithmetic"`, `"bounds"`, `"panic"`, `"stack-overflow"`, `"key"`, `"conversion"`, `"contract"` and so on. The `message` text may differ between backends.
+`isolate::run(f)` runs the thunk `f` in a fresh isolate. On the native backend, that is its own context and thread, sharing no mutable state with the caller. A trap inside `f` is contained and returned as `Err(TrapInfo)`, and the caller carries on. This covers division by zero, an out-of-bounds index, `panic` and stack overflow. A loop that never ends is not a trap: `isolate::run(f)` finishes only if `f` does, so it carries `f`'s hidden `Diverge` (section 1.1). `TrapInfo.category` is the same on both backends: `"arithmetic"`, `"bounds"`, `"panic"`, `"stack-overflow"`, `"key"`, `"conversion"`, `"contract"` and so on. The `message` text may differ between backends.
 
 ```ker
 fn ratio(a: Int, b: Int) -> Int {
@@ -86,9 +113,11 @@ There is no way to catch a trap within the same computation. The boundary is the
 
 A `Shared[a]` holds one value that readers see atomically:
 
-- `shared::new(v)` makes a cell.
+- `shared::new(v)` makes a cell (requires `Send[a]`).
 - `shared::read(s)` returns its current value.
-- `shared::swap(s, v)` installs `v` and returns the previous value, atomically: when several threads swap the same cell, each previous value is returned to exactly one of them.
+- `shared::swap(s, v)` installs `v` and returns the previous value, atomically (requires `Send[a]`): when several threads swap the same cell, each previous value is returned to exactly one of them.
+
+The `Send[a]` bound is there because any thread holding the cell handle may read the value: continuations, thread-affine handles and closures that are not `Send` cannot be stored, and generic callers carry `where Send[a]`.
 
 Every operation on a cell performs the `Sync` effect. A cell's value depends on when other code swapped it, so `Sync` marks the functions whose result can depend on the schedule. A `par_map` callback and an `isolate::run` thunk must be pure, so neither can touch a cell, and a `par_map` result never depends on how its work was scheduled. A top-level `let` cannot perform `Sync` either, so a cell is made at run time and passed to whoever needs it. `main` lists `Sync` like any other effect it allows. In a package, a dependency needs the `Sync` capability granted in `ker.caps`.
 
@@ -221,7 +250,7 @@ test "ask writes the message and returns the reply" {
 }
 ```
 
-**Capabilities.** The root package may use `Net` freely. A dependency may use it only when the root's `ker.caps` grants `Net` and lists the hosts it may reach in `net_hosts`. A pattern is an exact host or `*.suffix`, matched textually and case-insensitively (so an IPv6 host in a call must use the same spelling as its grant, e.g. `::1` or `[::1]`). Access is denied by default: a granted dependency with no `net_hosts` reaches no host. A connection made on a dependency's behalf, directly or by a more trusted package running its callback, must be allowed by the `net_hosts` of every restricted package on the chain (Chapter 3, section 1.3). The check runs before any socket is created, on both backends:
+**Capabilities.** The root package may use `Net` freely. A dependency may use it only when the root's `ker.caps` grants `Net` and lists the hosts it may reach in `net_hosts`. A pattern is an exact host or `*.suffix`, matched textually and case-insensitively (so an IPv6 host in a call must use the same spelling as its grant, e.g. `::1` or `[::1]`). Access is denied by default: a granted dependency with no `net_hosts` reaches no host. An entry is an IP address, a DNS name or `*.suffix`, with no port. A DNS label holds letters, digits and `-`, and neither starts nor ends with `-`; a name whose last label is a number (`host.123`, `host.0x1f`) is refused, since it reads as an address. A malformed entry is `E_CAPS_SYNTAX`. A connection made on a dependency's behalf, directly or by a more trusted package running its callback, must be allowed by the `net_hosts` of every restricted package on the chain (Chapter 3, section 1.3). The check runs before any socket is created, on both backends:
 
 ```toml
 [grant.netlib]
@@ -343,7 +372,12 @@ It also enforces the header and body limits before allocating. TLS is version 1.
 
 With `follow_redirects = true`, the client follows at most `max_redirects` hops (10 by default). It refuses an HTTPS-to-HTTP downgrade, drops `Authorization`, `Cookie` and `Proxy-Authorization` when the origin changes, and dials afresh for each hop. Errors are `HttpError` values (`InvalidUrl`, `SmugglingError`, `LimitExceeded`, `RedirectError`, `TlsError`, ...).
 
-On the server side, `serve_once(listener, handler)` and `serve_raw_once` accept one plain HTTP/1.1 connection from `net::listen`. They parse the request under the same rules and write the handler's response.
+On the server side, `serve_once(listener, handler)` and `serve_raw_once` accept one plain HTTP/1.1 connection from `net::listen`. They parse the request under the same rules and write the handler's response. On top of those rules:
+
+- an HTTP/1.1 request needs exactly one valid `Host` (two are a `SmugglingError`, a missing or malformed one a `ProtocolError`); an empty `Host` is valid, as a client sends one when the target has no authority (RFC 9112 §3.2);
+- `Transfer-Encoding` in an HTTP/1.0 request, or in an HTTP/1.0 response the client reads, is a `SmugglingError`.
+
+`serialize_response` refuses a body on a `1xx`, `204` or `304` response and writes no `Content-Length` on one; `serialize_chunked_response` refuses those statuses.
 
 ---
 
@@ -384,7 +418,7 @@ Floats are stored as their IEEE-754 bits. Replay is strict and stops at the firs
 
 `--trace-mask Clock,Rand` leaves effects outside the trace. A masked effect is passed to the live host while recording, is never written to the trace, and is served live again on replay. A trace that contains an event for a masked effect is refused, so a trace can neither observe nor inject an answer for a masked effect. A replay needs the same `--trace-mask` the recording used (`ker run --replay t.ndjson --trace-mask Clock,Rand FILE`): the mask decides which effects reach the live host, so it comes from the command line, never from the trace file, and a replay whose mask differs from the trace's is refused. Recording and replay run on the evaluator: `--record` and `--replay` cannot be combined with the native-only options.
 
-A trace records the exact replies of `Args` and `Env`, so a replay sees the recorded command line and environment whatever the live ones are; `--replay` therefore takes no program arguments after `--` (exit 2). Trace files are created with mode `0600`. `ker.caps` grant checks run live before a replayed answer is used, so a grant revoked since the recording fails closed, and a lookup `ker.caps` denied is never written to a trace. A masked `Args` or `Env` is refused on replay (`E_REPLAY_MASKED`) rather than read live.
+A trace records the exact replies of `Args` and `Env`, so a replay sees the recorded command line and environment whatever the live ones are; `--replay` therefore takes no program arguments after `--` (exit 2). Trace files are created with mode `0600`. `ker.caps` grant checks run live before a replayed answer is used, so a grant revoked since the recording fails closed. An operation `ker.caps` denied (a file, directory, host or environment variable) is refused before it reaches the host, so it is never written to a trace or answered from one. A masked `Args` or `Env` is refused on replay (`E_REPLAY_MASKED`) rather than read live.
 
 ---
 
@@ -400,10 +434,12 @@ A trace records the exact replies of `Args` and `Env`, so a replay sees the reco
 | `std::csv` | RFC 4180 parsing (streaming `feed` / `finish`) and writing (`format_record`, `try_format_record`) |
 | `std::json` | `parse`, `format`, `format_strict` and typed decoders (`as_int`, `field`, ...) with error paths |
 | `std::bytes` | fixed-width integer and float packing (`pack_int`, `unpack_float`, ...) in either byte order |
-| `std::fs` | path algebra (`normalize`, `join_within`, `extension`, ...) and text-file helpers |
+| `std::fs` | path algebra (`normalize`, `join_within`, `extension`, ...) and text-file helpers; the directory capabilities `fs::open_read_dir` and `fs::open_write_dir` are built in |
 | `std::time` | `Instant`, `Duration`, ISO 8601 / RFC 3339 formatting and parsing |
 | `std::process` | argv-only processes (section 1.6) |
 | `std::cli` | declarative command-line parsing with generated help; `parse_args` reads the program's own arguments (`Args`), and `with_args` / `with_env` fake them in tests |
+
+`fs::open_read_dir(root, fn(dir) { ... })` and `fs::open_write_dir` open a directory handle that lives only for its callback. Call them directly, or write `with dir <- fs::open_read_dir(root)`; taking one as a value (storing it, passing it, calling it through a variable) is `E_DIR_CAP_VALUE`.
 
 Use `bigint::compare(a, b)` for numeric comparison (−1, 0, 1) and `bigint::sort_numeric(xs)` for ascending numeric order. For example, `bigint::sort_numeric(map([1, 1000000000, -2], bigint::from_int))` puts −2 first. Generic `sort` and comparison operators use structural order on `BigInt`, comparing the sign flag and then the array of base-10⁹ limbs starting at the least significant limb. This puts 1000000000 before 1.
 

@@ -196,8 +196,8 @@ pub struct Grant {
     pub dep: String,
     pub dep_digest: String,
     pub caps: BTreeSet<Capability>,
-    pub read_dirs: Vec<String>,
-    pub write_dirs: Vec<String>,
+    pub read_dirs: Option<Vec<String>>,
+    pub write_dirs: Option<Vec<String>>,
     pub net_hosts: Vec<String>,
 }
 
@@ -259,7 +259,7 @@ fn valid_pin_path(p: &str) -> bool {
     !p.is_empty()
         && !p.starts_with('~')
         && !p.contains('$')
-        && !p.contains('\0')
+        && !p.chars().any(char::is_control)
         && !p.contains('\\')
         && !Path::new(p).components().any(|c| c == Component::ParentDir)
 }
@@ -281,7 +281,7 @@ fn parse_device(doc: &super::manifest::TomlDoc, name: &str, sec: &super::manifes
         let e = need(k)?;
         let p = want_str(doc, e, k)?.to_string();
         if !valid_pin_path(&p) {
-            return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.line, e.col, format!("`{}` = {:?} must be a fixed path (no `~`, `$VAR`, `\\` or `..` component)", k, p)));
+            return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.line, e.col, format!("`{}` = {:?} must be a fixed path (no `~`, `$VAR`, `\\`, control characters or `..` component)", k, p)));
         }
         Ok(p)
     };
@@ -303,7 +303,7 @@ fn parse_device(doc: &super::manifest::TomlDoc, name: &str, sec: &super::manifes
     }
     let te = need("target")?;
     let target = want_str(doc, te, "target")?.to_string();
-    if target.is_empty() || target.chars().any(|c| c.is_whitespace() || c == '$') {
+    if target.is_empty() || target.chars().any(|c| c.is_whitespace() || c.is_control() || c == '$') {
         return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, te.line, te.col, format!("`target` = {:?} is not a device target such as \"metal:0\"", target)));
     }
     let (provider, provider_digest) = match (sec.entries.contains_key("provider"), sec.entries.contains_key("provider_digest")) {
@@ -329,7 +329,7 @@ pub enum CapRequest<'a> {
 /// climbs above its root.
 pub fn normalize_rel_path(p: &str) -> Option<Vec<String>> {
     let path = Path::new(p);
-    if path.is_absolute() || p.contains('\\') {
+    if path.is_absolute() || p.contains('\\') || p.chars().any(char::is_control) {
         return None;
     }
     let mut out: Vec<String> = Vec::new();
@@ -355,10 +355,28 @@ fn host_ip(h: &str) -> Option<std::net::IpAddr> {
     }
 }
 
+/// Whether a DNS label is numeric — all ASCII digits (decimal or octal) or
+/// a `0x...` / `0X...` hex literal (which POSIX `inet_aton` / BSD
+/// `getaddrinfo` may parse as an IPv4 component rather than a DNS TLD).
+pub(crate) fn is_numeric_host_label(l: &str) -> bool {
+    if l.is_empty() {
+        return false;
+    }
+    if l.bytes().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = l.strip_prefix("0x").or_else(|| l.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.bytes().all(|c| c.is_ascii_hexdigit());
+    }
+    false
+}
+
 /// Whether `host` matches a `net_hosts` pattern. IP literals compare as
 /// addresses, so `[::1]`, `::1` and `0:0:0:0:0:0:0:1` are one host; a
 /// `*.suffix` pattern matches any proper subdomain of a name (never an IP
-/// literal); any other name must be equal, ignoring ASCII case.
+/// literal or a numeric final label); any other name must be equal, ignoring
+/// ASCII case. The C runtime's `kt_host_matches` is the same rule; both run
+/// the cases of runtime/test_host_cases.h.
 pub fn host_matches(pattern: &str, host: &str) -> bool {
     match (host_ip(pattern), host_ip(host)) {
         (Some(p), Some(h)) => return p == h,
@@ -368,7 +386,12 @@ pub fn host_matches(pattern: &str, host: &str) -> bool {
     let pattern = pattern.to_ascii_lowercase();
     let host = host.to_ascii_lowercase();
     match pattern.strip_prefix("*.") {
-        Some(suffix) => host.len() > suffix.len() + 1 && host.ends_with(&format!(".{}", suffix)),
+        Some(suffix) => {
+            if host.rsplit('.').next().is_some_and(is_numeric_host_label) {
+                return false;
+            }
+            host.len() > suffix.len() + 1 && host.ends_with(&format!(".{}", suffix))
+        }
         None => host == pattern,
     }
 }
@@ -390,22 +413,40 @@ fn net_request_host(h: &str) -> &str {
     }
 }
 
-/// A valid `net_hosts` entry: a DNS name or IPv4 literal, optionally under
-/// a `*.` wildcard, or an IPv6 literal (bare or bracketed).
+/// A valid `net_hosts` entry: a DNS name (at most 253 bytes; labels of
+/// 1..=63 `[A-Za-z0-9-]` bytes without leading or trailing `-`; final label
+/// neither all digits nor a `0x...` hex literal), optionally under a `*.`
+/// wildcard, or an IPv4/IPv6 literal (bare or bracketed).
 fn valid_host_pattern(h: &str) -> bool {
     if host_ip(h).is_some() {
         return true;
     }
     let body = h.strip_prefix("*.").unwrap_or(h);
-    !body.is_empty() && body.split('.').all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+    if body.is_empty() || body.len() > 253 {
+        return false;
+    }
+    let mut last = "";
+    for l in body.split('.') {
+        let b = l.as_bytes();
+        if b.is_empty()
+            || b.len() > 63
+            || b[0] == b'-'
+            || b[b.len() - 1] == b'-'
+            || !b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+        {
+            return false;
+        }
+        last = l;
+    }
+    !is_numeric_host_label(last)
 }
 
 impl Grant {
-    fn dirs_for(&self, cap: Capability) -> &[String] {
+    fn dirs_for(&self, cap: Capability) -> Option<&[String]> {
         if cap.writes() {
-            &self.write_dirs
+            self.write_dirs.as_deref()
         } else {
-            &self.read_dirs
+            self.read_dirs.as_deref()
         }
     }
 
@@ -481,7 +522,8 @@ pub fn parse_caps(text: &str) -> PkgResult<CapsFile> {
         if !is_sha256_digest(&dep_digest) {
             return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, de.line, de.col, format!("`{}` is not a sha256: digest", dep_digest)));
         }
-        let list = |k: &str| -> PkgResult<Vec<String>> { sec.entries.get(k).map(|e| want_str_array(&doc, e, k)).transpose().map(Option::unwrap_or_default) };
+        let opt_list = |k: &str| -> PkgResult<Option<Vec<String>>> { sec.entries.get(k).map(|e| want_str_array(&doc, e, k)).transpose() };
+        let list = |k: &str| -> PkgResult<Vec<String>> { opt_list(k).map(Option::unwrap_or_default) };
         let mut caps = BTreeSet::new();
         if let Some(e) = sec.entries.get("caps") {
             for c in want_str_array(&doc, e, "caps")? {
@@ -489,18 +531,30 @@ pub fn parse_caps(text: &str) -> PkgResult<CapsFile> {
                 caps.insert(cap);
             }
         }
-        let mut read_dirs = list("read_dirs")?;
-        let mut write_dirs = list("write_dirs")?;
+        let mut read_dirs = opt_list("read_dirs")?;
+        let mut write_dirs = opt_list("write_dirs")?;
         let mut net_hosts = list("net_hosts")?;
         for (key, dirs) in [("read_dirs", &read_dirs), ("write_dirs", &write_dirs)] {
-            for d in dirs {
-                if normalize_rel_path(d).is_none() {
-                    let e = &sec.entries[key];
-                    return Err(PkgError::at("E_CAPS_SCOPE_ESCAPE", CAPS_FILE, e.line, e.col, format!("`{}` must be a relative directory inside the application root", d)));
+            if let Some(dirs) = dirs {
+                let e = &sec.entries[key];
+                for d in dirs {
+                    if d.is_empty() {
+                        return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.line, e.col, format!("`{}` entry may not be empty (use `.` for the application root, or `[]` for no directory)", key)));
+                    }
+                    if d.chars().any(char::is_control) {
+                        return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.line, e.col, format!("`{}` entry {:?} may not contain control characters", key, d)));
+                    }
+                    if normalize_rel_path(d).is_none() {
+                        return Err(PkgError::at("E_CAPS_SCOPE_ESCAPE", CAPS_FILE, e.line, e.col, format!("`{}` must be a relative directory inside the application root", d)));
+                    }
                 }
             }
         }
         for h in &net_hosts {
+            if h.chars().any(char::is_control) {
+                let e = &sec.entries["net_hosts"];
+                return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.line, e.col, format!("`net_hosts` entry {:?} may not contain control characters", h)));
+            }
             if !valid_host_pattern(h) {
                 let e = &sec.entries["net_hosts"];
                 return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.line, e.col, format!("`{}` is not a host or `*.domain` pattern", h)));
@@ -539,7 +593,7 @@ pub fn parse_caps(text: &str) -> PkgResult<CapsFile> {
                         CAPS_FILE,
                         e.line,
                         e.col,
-                        format!("`env_vars` entry {:?} must be an exact variable name (non-empty; no `=`, NUL or wildcard such as `*`)", v),
+                        format!("`env_vars` entry {:?} must be an exact variable name (non-empty; no `=`, control characters or wildcard such as `*`)", v),
                     ));
                 }
             }
@@ -547,10 +601,14 @@ pub fn parse_caps(text: &str) -> PkgResult<CapsFile> {
             vs.dedup();
             grant_env_vars.insert(dep.to_string(), vs);
         }
-        read_dirs.sort();
-        read_dirs.dedup();
-        write_dirs.sort();
-        write_dirs.dedup();
+        if let Some(ds) = &mut read_dirs {
+            ds.sort();
+            ds.dedup();
+        }
+        if let Some(ds) = &mut write_dirs {
+            ds.sort();
+            ds.dedup();
+        }
         net_hosts.sort();
         net_hosts.dedup();
         grants.insert(dep.to_string(), Grant { dep: dep.to_string(), dep_digest, caps, read_dirs, write_dirs, net_hosts });
@@ -568,7 +626,7 @@ pub fn parse_caps(text: &str) -> PkgResult<CapsFile> {
 /// matched byte-for-byte (case-sensitive), so wildcard and glob characters
 /// are refused rather than given a meaning.
 pub fn valid_env_var_name(v: &str) -> bool {
-    !v.is_empty() && !v.chars().any(|c| matches!(c, '=' | '\0' | '*' | '?' | '[' | ']'))
+    !v.is_empty() && !v.chars().any(|c| c.is_control() || matches!(c, '=' | '*' | '?' | '[' | ']'))
 }
 
 impl CapsFile {
@@ -584,11 +642,11 @@ impl CapsFile {
             s.push_str(&format!("digest = {}\n", toml_quote(&g.dep_digest)));
             let caps: Vec<String> = g.caps.iter().map(|c| c.as_str().to_string()).collect();
             s.push_str(&format!("caps = {}\n", toml_str_array(&caps)));
-            if !g.read_dirs.is_empty() {
-                s.push_str(&format!("read_dirs = {}\n", toml_str_array(&g.read_dirs)));
+            if let Some(ds) = &g.read_dirs {
+                s.push_str(&format!("read_dirs = {}\n", toml_str_array(ds)));
             }
-            if !g.write_dirs.is_empty() {
-                s.push_str(&format!("write_dirs = {}\n", toml_str_array(&g.write_dirs)));
+            if let Some(ds) = &g.write_dirs {
+                s.push_str(&format!("write_dirs = {}\n", toml_str_array(ds)));
             }
             if !g.net_hosts.is_empty() {
                 s.push_str(&format!("net_hosts = {}\n", toml_str_array(&g.net_hosts)));
@@ -675,13 +733,16 @@ impl CapsFile {
                     return Err(PkgError::new("E_CAPS_SYNTAX", format!("`{}` is not a path-scoped capability", c)));
                 }
                 let want = normalize_rel_path(p).ok_or_else(|| PkgError::new("E_CAPS_SCOPE_ESCAPE", format!("`{}` (for `{}`) leaves the application root", p, dep)))?;
-                let allowed = g.dirs_for(c).iter().filter_map(|d| normalize_rel_path(d)).any(|d| want.len() >= d.len() && want[..d.len()] == d[..]);
+                let allowed = match g.dirs_for(c) {
+                    None => true,
+                    Some(dirs) => dirs.iter().filter_map(|d| normalize_rel_path(d)).any(|d| want.len() >= d.len() && want[..d.len()] == d[..]),
+                };
                 if allowed {
                     Ok(())
                 } else {
                     Err(PkgError::new(
                         "E_CAPS_SCOPE_DENIED",
-                        format!("`{}` may use `{}` only under {:?}, not `{}`", dep, c, g.dirs_for(c), p),
+                        format!("`{}` may use `{}` only under {:?}, not `{}`", dep, c, g.dirs_for(c).unwrap_or(&[]), p),
                     ))
                 }
             }
@@ -920,23 +981,34 @@ mod tests {
         assert!(host_matches("API.example.com", "api.EXAMPLE.com"));
     }
 
+    /// `kt_host_matches`, the C runtime's side of the rule, runs the same
+    /// table in runtime/test_runtime_v2.c.
     #[test]
-    fn ipv6_host_patterns_canonicalize() {
+    fn host_matches_agrees_with_the_shared_case_table() {
+        let mut n = 0;
+        for line in include_str!("../../runtime/test_host_cases.h").lines() {
+            let Some(rest) = line.strip_prefix("HOST_CASE(") else { continue };
+            let parts: Vec<&str> = rest.split('"').collect();
+            let [_, pattern, _, host, answer] = parts[..] else { panic!("one case a line: {line}") };
+            let want = match answer {
+                ", 1)" => true,
+                ", 0)" => false,
+                _ => panic!("an answer of 0 or 1: {line}"),
+            };
+            assert_eq!(host_matches(pattern, host), want, "{line}");
+            n += 1;
+        }
+        assert!(n > 50, "only {n} cases read");
+    }
+
+    #[test]
+    fn ipv6_host_patterns_and_request_hosts_are_read() {
         for p in ["::1", "[::1]", "fe80::1", "[2001:db8::42]", "127.0.0.1", "*.example.com"] {
             assert!(valid_host_pattern(p), "{p}");
         }
         for p in ["[::1", "::1]", "[127.0.0.1]", "[]", "*.[::1]", ""] {
             assert!(!valid_host_pattern(p), "{p}");
         }
-        assert!(host_matches("::1", "[::1]"));
-        assert!(host_matches("[::1]", "::1"));
-        assert!(host_matches("[::1]", "0:0:0:0:0:0:0:1"));
-        assert!(host_matches("2001:DB8::42", "[2001:db8:0::42]"));
-        assert!(!host_matches("::1", "::2"));
-        assert!(!host_matches("::1", "127.0.0.1"));
-        // a wildcard names subdomains, never an IP literal
-        assert!(!host_matches("*.0.0.1", "127.0.0.1"));
-        assert!(!host_matches("localhost", "[::1]"));
         assert_eq!(net_request_host("[::1]:8080"), "[::1]");
         assert_eq!(net_request_host("[::1]"), "[::1]");
         assert_eq!(net_request_host("::1"), "::1");

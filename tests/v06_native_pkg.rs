@@ -238,3 +238,108 @@ fn a_granted_plain_library_is_linked_with_dash_l() {
     grant(&t, "\"NativeFFI\"");
     assert_eq!(build(&t).err().map(|e| e.code), Some("E_NATIVE_C_COMPILE"));
 }
+
+/// An error inside a macro is reported at the macro's use in the C source,
+/// with its definition.
+#[test]
+fn a_c_error_names_the_macro_it_comes_from() {
+    let t = workspace("cmacro", "c_sources = [\"csrc/fast_add.c\"]");
+    t.write("c_math/csrc/fast_add.c", "#define BAD nonexistent_token\nint f(void);\nint f(void) { return BAD; }\n");
+    grant(&t, "\"NativeFFI\"");
+    let e = build(&t).err().expect("the C file does not compile");
+    assert_eq!(e.code, "E_NATIVE_C_COMPILE");
+    for text in ["nonexistent_token", "return BAD;", "#define BAD nonexistent_token"] {
+        assert!(e.message.contains(text), "{}", e.message);
+    }
+}
+
+/// A line is a directive only if it is one in the source. Text that a macro
+/// produces is C, so a `#` or `%:` line made by one does not compile.
+#[test]
+fn text_that_a_macro_produces_is_not_a_directive() {
+    let t = workspace("cdirective", "c_sources = [\"csrc/fast_add.c\"]");
+    t.write("c_math/csrc/more.h", "#define MORE 1\n");
+    for hash in ["#", "%:"] {
+        for line in ["include \"more.h\"", "define MORE 1"] {
+            let source = |start: &str| format!("#define HASH {hash}\n{start} {line}\nint f(void);\nint f(void) {{ return MORE; }}\n");
+            t.write("c_math/csrc/fast_add.c", &source(hash));
+            grant(&t, "\"NativeFFI\"");
+            assert_eq!(build(&t).err().map(|e| (e.code, e.message)), None, "{hash} {line}");
+            t.write("c_math/csrc/fast_add.c", &source("HASH"));
+            grant(&t, "\"NativeFFI\"");
+            assert_eq!(build(&t).err().map(|e| e.code), Some("E_NATIVE_C_COMPILE"), "{hash} {line}");
+        }
+    }
+}
+
+/// Run-time dispatch as C libraries write it: a function with a CPU feature
+/// of its own (`i8mm` on arm64, `avx2` on x86-64), called only where a probe
+/// finds the feature. Both paths compute 192, so the output says that the
+/// file builds and its object runs; on any other CPU, or with a compiler
+/// that does not know the feature, only the plain function is compiled.
+#[test]
+fn a_c_source_that_marks_a_function_with_a_cpu_feature_builds_and_runs() {
+    let t = workspace("cpufeature", "c_sources = [\"csrc/fast_add.c\"]");
+    t.write(
+        "c_math/csrc/fast_add.c",
+        r#"#include <stdio.h>
+#include <stdint.h>
+
+static int64_t dot_plain(int8_t n) { return 32 * 2 * (int64_t)n; }
+
+#if defined(__clang__)
+#define KNOWS_I8MM (__clang_major__ >= 13)
+#else
+#define KNOWS_I8MM (__GNUC__ >= 10)
+#endif
+#if defined(__aarch64__) && KNOWS_I8MM
+#include <arm_neon.h>
+#ifdef __clang__
+__attribute__((noinline, target("i8mm")))
+#else
+__attribute__((noinline, target("+i8mm")))
+#endif
+static int64_t dot_wide(int8_t n) {
+    return vaddvq_s32(vmmlaq_s32(vdupq_n_s32(0), vdupq_n_s8(n), vdupq_n_s8(2)));
+}
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+static int has_wide(void) {
+    int v = 0;
+    size_t n = sizeof v;
+    return sysctlbyname("hw.optional.arm.FEAT_I8MM", &v, &n, NULL, 0) == 0 && v;
+}
+#else
+#include <sys/auxv.h>
+static int has_wide(void) { return (getauxval(AT_HWCAP2) >> 13) & 1; }
+#endif
+#elif defined(__x86_64__)
+#include <immintrin.h>
+__attribute__((noinline, target("avx2")))
+static int64_t dot_wide(int8_t n) {
+    __m256i p = _mm256_mullo_epi16(_mm256_set1_epi16(n), _mm256_set1_epi16(4));
+    int16_t v[16];
+    _mm256_storeu_si256((__m256i *)v, p);
+    int64_t sum = 0;
+    for (int i = 0; i < 16; i++) sum += v[i];
+    return sum;
+}
+static int has_wide(void) { return __builtin_cpu_supports("avx2"); }
+#else
+static int64_t dot_wide(int8_t n) { return dot_plain(n); }
+static int has_wide(void) { return 0; }
+#endif
+
+volatile int8_t ker_arg = 3;
+
+__attribute__((constructor)) static void banner(void) {
+    printf("dot=%lld\n", (long long)(has_wide() ? dot_wide(ker_arg) : dot_plain(ker_arg)));
+    fflush(stdout);
+}
+"#,
+    );
+    grant(&t, "\"NativeFFI\"");
+    let (_, nb) = build(&t).unwrap_or_else(|e| panic!("{e:?}"));
+    let out = run(&nb.binary.unwrap().binary_path);
+    assert!(out.contains("dot=192") && out.contains("sum=5"), "{out}");
+}

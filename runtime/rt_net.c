@@ -574,52 +574,6 @@ int kt_conn_write_async(KtAsyncTask *t, KtConn *k, const void *buf, size_t n, si
 static const char kt_dial_denied[] = "\000ker.caps: ";
 #define KT_DIAL_DENIED_LEN (sizeof kt_dial_denied - 1)
 
-/* Strict dotted quad (no leading zeros, as Rust's Ipv4Addr parser). */
-static int dial_ipv4(const char *h, size_t n, uint8_t out[4]) {
-    size_t i = 0;
-    for (int part = 0; part < 4; part++) {
-        if (i >= n || h[i] < '0' || h[i] > '9') return 0;
-        size_t st = i;
-        unsigned v = 0;
-        while (i < n && h[i] >= '0' && h[i] <= '9' && i - st < 4) { v = v * 10 + (unsigned)(h[i] - '0'); i++; }
-        size_t len = i - st;
-        if (len > 3 || v > 255 || (len > 1 && h[st] == '0')) return 0;
-        out[part] = (uint8_t)v;
-        if (part < 3) {
-            if (i >= n || h[i] != '.') return 0;
-            i++;
-        }
-    }
-    return i == n;
-}
-
-/* An IP literal (dotted quad, bare or bracketed IPv6 without a zone):
- * family 4 or 6 and the address; 0 when `h` is not one. */
-static int dial_ip_literal(const char *h, size_t n, int *family, uint8_t addr[16]) {
-    memset(addr, 0, 16);
-    if (n && memchr(h, '\0', n)) return 0;
-    if (dial_ipv4(h, n, addr)) { *family = 4; return 1; }
-    const char *s = h;
-    size_t sl = n;
-    if (n >= 2 && h[0] == '[' && h[n - 1] == ']') { s = h + 1; sl = n - 2; }
-    if (!sl || sl > 63 || !memchr(s, ':', sl) || memchr(s, '%', sl)) return 0;
-    if (memchr(s, '.', sl)) {
-        /* an embedded dotted quad is as strict as a bare one */
-        const char *col = s + sl;
-        while (col > s && col[-1] != ':') col--;
-        uint8_t tail[4];
-        if (!dial_ipv4(col, (size_t)(s + sl - col), tail)) return 0;
-    }
-    char buf[64];
-    memcpy(buf, s, sl);
-    buf[sl] = '\0';
-    struct in6_addr a6;
-    if (inet_pton(AF_INET6, buf, &a6) != 1) return 0;
-    memcpy(addr, &a6, 16);
-    *family = 6;
-    return 1;
-}
-
 static int dial_ldh(const char *h, size_t n) {
     if (n == 0 || n > 253) return 0;
     size_t st = 0;
@@ -627,11 +581,7 @@ static int dial_ldh(const char *h, size_t n) {
         if (i == n || h[i] == '.') {
             size_t len = i - st;
             if (len == 0 || len > 63 || h[st] == '-' || h[i - 1] == '-') return 0;
-            if (i == n) {
-                int digits = 1;
-                for (size_t j = st; j < i; j++) if (h[j] < '0' || h[j] > '9') digits = 0;
-                if (digits) return 0;
-            }
+            if (i == n && kt_host_numeric_label(h + st, len)) return 0;
             st = i + 1;
             continue;
         }
@@ -677,38 +627,12 @@ static int dial_public(int family, const uint8_t a[16]) {
     return 1;
 }
 
-static int dial_ascii_ieq(const char *a, const char *b, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        unsigned char x = (unsigned char)a[i], y = (unsigned char)b[i];
-        if (x >= 'A' && x <= 'Z') x = (unsigned char)(x - 'A' + 'a');
-        if (y >= 'A' && y <= 'Z') y = (unsigned char)(y - 'A' + 'a');
-        if (x != y) return 0;
-    }
-    return 1;
-}
-
-/* host_matches in src/pkg/caps.rs: IP literals compare as addresses; a
- * `*.suffix` pattern matches a proper subdomain of a name (never an IP);
- * anything else is equal ignoring ASCII case. */
-static int dial_pattern_matches(const char *p, size_t pl, const char *h, size_t hl) {
-    int pf = 0, hf = 0;
-    uint8_t pa[16], ha[16];
-    int pip = dial_ip_literal(p, pl, &pf, pa), hip = dial_ip_literal(h, hl, &hf, ha);
-    if (pip && hip) return pf == hf && !memcmp(pa, ha, 16);
-    if (hip) return 0;
-    if (pl >= 2 && p[0] == '*' && p[1] == '.') {
-        size_t sl = pl - 2;
-        return hl > sl + 1 && h[hl - sl - 1] == '.' && dial_ascii_ieq(h + hl - sl, p + 2, sl);
-    }
-    return pl == hl && dial_ascii_ieq(p, h, pl);
-}
-
 /* Whether pattern `p` names the address literally (an embedded IPv4
  * address also matches its IPv4 pattern). */
 static int dial_pattern_names_ip(const char *p, size_t pl, int family, const uint8_t a[16]) {
     int pf = 0;
     uint8_t pa[16];
-    if (!dial_ip_literal(p, pl, &pf, pa)) return 0;
+    if (!kt_host_ip_literal(p, pl, &pf, pa)) return 0;
     if (pf == family && !memcmp(pa, a, 16)) return 1;
     uint8_t v4[16] = {0};
     return family == 6 && pf == 4 && dial_embedded_v4(a, v4) && !memcmp(pa, v4, 4);
@@ -753,7 +677,7 @@ static int dial_entry_host(const char *pkg, size_t pl, const char *pats, size_t 
     while (d < end) {
         const char *e = memchr(d, '\002', (size_t)(end - d));
         if (!e) e = end;
-        if (e > d && dial_pattern_matches(d, (size_t)(e - d), a->h, a->hl)) return 1;
+        if (e > d && kt_host_matches(d, (size_t)(e - d), a->h, a->hl)) return 1;
         d = e + 1;
     }
     return 0;
@@ -864,7 +788,7 @@ static int dial_test_resolve(const char *map, const char *name, size_t nl, uint1
                 if (!bar) bar = iend;
                 int fam = 0;
                 uint8_t a[16];
-                if (dial_ip_literal(ip, (size_t)(bar - ip), &fam, a)) {
+                if (kt_host_ip_literal(ip, (size_t)(bar - ip), &fam, a)) {
                     lens[*count] = make_addr(&out[*count], (uint8_t)fam, a, port);
                     (*count)++;
                 }
@@ -930,7 +854,7 @@ int32_t kt_net_dial_connect(const KtStorage *host, int64_t port, int public_only
     }
     int fam = 0;
     uint8_t lit[16];
-    int is_ip = dial_ip_literal(h, hl, &fam, lit);
+    int is_ip = kt_host_ip_literal(h, hl, &fam, lit);
     if (!is_ip && (memchr(h, '\0', hl) || !dial_ldh(h, hl))) {
         snprintf(msg, msgcap, "E_NET_INVALID: `%.*s` is not an IP literal or a lowercase DNS name", (int)(hl > 300 ? 300 : hl), h);
         rc = KT_IO_INVALID_INPUT;

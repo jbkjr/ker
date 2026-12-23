@@ -67,8 +67,13 @@ pub enum Visibility {
 }
 
 impl Visibility {
-    /// Visible outside its module (`pub` or `pub(pkg)`).
+    /// Visible outside its package (`pub` only).
     pub fn is_pub(self) -> bool {
+        matches!(self, Visibility::Pub)
+    }
+
+    /// Visible outside its module within the same package (`pub` or `pub(pkg)`).
+    pub fn is_pkg_visible(self) -> bool {
         !matches!(self, Visibility::Private)
     }
 
@@ -309,6 +314,8 @@ pub struct StructDecl {
     pub name_span: Span,
     pub params: Vec<String>,
     pub fields: Vec<FieldDef>,
+    /// From `{` to `}` around the field list.
+    pub body_span: Span,
     pub derives: Vec<Path>,
     pub invariants: Vec<Invariant>,
 }
@@ -440,7 +447,7 @@ impl LawStatus {
 }
 
 /// What a generated law property checks (carried to `ker test`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LawMeta {
     /// Trait or effect name.
     pub owner: String,
@@ -510,25 +517,6 @@ pub struct OpSig {
     /// Default argument per parameter (`level: Int = 0`), parallel to
     /// `params` (empty when none has one).
     pub defaults: Vec<Option<Expr>>,
-}
-
-impl OpSig {
-    /// The operation's kind: the explicit `ctl`/`multi`, else abortive when
-    /// it returns `Never`, else call-like.
-    pub fn op_mod(&self) -> OpMod {
-        match self.modifier {
-            Some(m) => m,
-            None if self.ret.is_never_name() => OpMod::Abort,
-            None => OpMod::Plain,
-        }
-    }
-}
-
-impl TypeExpr {
-    /// Is this the plain type name `Never`?
-    pub fn is_never_name(&self) -> bool {
-        matches!(self, TypeExpr::Named { path, args, .. } if args.is_empty() && path.qual.is_empty() && path.name == "Never")
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -656,6 +644,8 @@ pub struct FnDecl {
     pub name: String,
     pub name_span: Span,
     pub params: Vec<Param>,
+    /// Byte offset right after `)` of the parameter list (`0` for synthetic fns).
+    pub params_end: usize,
     pub ret: Option<TypeExpr>,
     pub row: Option<RowExpr>,
     pub bounds: Vec<Bound>,
@@ -678,6 +668,8 @@ impl FnDecl {
             r.span.end
         } else if let Some(t) = &self.ret {
             t.span().end
+        } else if self.params_end > 0 {
+            self.params_end
         } else {
             self.params.last().map(|p| p.span.end).unwrap_or(self.name_span.end)
         }
@@ -749,6 +741,31 @@ impl TypeExpr {
             | TypeExpr::Record { span, .. }
             | TypeExpr::Infer(span)
             | TypeExpr::Nat(_, span) => *span,
+        }
+    }
+
+    pub fn with_span(mut self, new_span: Span) -> Self {
+        match &mut self {
+            TypeExpr::Named { span, .. }
+            | TypeExpr::Var(_, span)
+            | TypeExpr::Tuple(_, span)
+            | TypeExpr::Fn { span, .. }
+            | TypeExpr::Record { span, .. }
+            | TypeExpr::Infer(span)
+            | TypeExpr::Nat(_, span) => *span = new_span,
+        }
+        self
+    }
+
+    /// True when attaching a trailing `! {row}` to this return type would bind
+    /// to an inner function arrow unless wrapped in parentheses.
+    pub fn needs_row_parens(&self) -> bool {
+        match self {
+            TypeExpr::Fn { ret, row, span, .. } => {
+                let inner_end = row.as_ref().map(|r| r.span.end).unwrap_or_else(|| ret.span().end);
+                span.end == inner_end
+            }
+            _ => false,
         }
     }
 }
@@ -898,9 +915,9 @@ pub enum ExprKind {
     StructLit { path: Path, base: Option<Box<Expr>>, fields: Vec<FieldInit> },
     /// `["a": 1, "b": 2]` or `[:]` (empty dict literal).
     Dict(Vec<(Expr, Expr)>),
-    /// `scale: 5` as a call argument (v0.4). Only the parser produces it,
-    /// and name resolution rewrites every call into positional form, so
-    /// later passes never see one.
+    /// `scale: 5` as a call argument (v0.4). Name resolution rewrites a call
+    /// of a known callee into positional form; a dot-call keeps its named
+    /// arguments until inference picks the callee (`Typed::dot_args`).
     NamedArg { name: String, name_span: Span, value: Box<Expr> },
     /// v0.8 typed index comprehension `[i, j => body]` (`generator: false`,
     /// a `Tensor`) or reduction generator `for l => body` (`generator:
@@ -1045,6 +1062,22 @@ impl Stmt {
             Stmt::Expr(e) => e.span,
         }
     }
+
+    /// The expressions the statement evaluates, in order: an assignment's
+    /// index expressions, outermost first, then its value. A local `fn` has
+    /// none: its body is code of its own.
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        let (place, value): (&[PlaceSeg], Option<&Expr>) = match self {
+            Stmt::Let { pat: _, ty: _, value, span: _ } | Stmt::Var { id: _, name: _, name_span: _, ty: _, value, span: _ } | Stmt::With { pat: _, expr: value, span: _ } | Stmt::Expr(value) => (&[], Some(value)),
+            Stmt::Assign { target: Place { id: _, name: _, name_span: _, segs, span: _ }, op: _, value, span: _ } => (segs, Some(value)),
+            Stmt::Fn(_) => (&[], None),
+        };
+        let index = place.iter().filter_map(|seg| match seg {
+            PlaceSeg::Index(e) => Some(e),
+            PlaceSeg::Field(_, _) => None,
+        });
+        index.chain(value)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,6 +1110,15 @@ pub enum PatKind {
 }
 
 impl Pat {
+    /// Each binder of this pattern with the part of `value` it takes its value
+    /// from: the matching element of a tuple literal, otherwise all of `value`.
+    pub fn binder_sources<'e>(&self, value: &'e Expr) -> Vec<(NodeId, &'e Expr)> {
+        match (&self.kind, &value.kind) {
+            (PatKind::Tuple(ps), ExprKind::Tuple(xs)) if ps.len() == xs.len() => ps.iter().zip(xs).flat_map(|(p, x)| p.binder_sources(x)).collect(),
+            _ => self.binders().into_iter().map(|(id, _)| (id, value)).collect(),
+        }
+    }
+
     /// Binder ids introduced by this pattern, with names, in source order.
     pub fn binders(&self) -> Vec<(NodeId, String)> {
         let mut out = Vec::new();
@@ -1128,6 +1170,16 @@ impl Expr {
                 | ExprKind::For { .. }
                 | ExprKind::While { .. }
         )
+    }
+
+    /// The callee of a dot-call `x.f(...)`, as `(x, f, span of f)`; `None`
+    /// for anything else, including a parenthesized field `(x.f)(...)`,
+    /// whose span ends at the closing parenthesis.
+    pub fn as_method(&self) -> Option<(&Expr, &str, Span)> {
+        match &self.kind {
+            ExprKind::Field(base, name, nspan) if self.span.end == nspan.end => Some((base, name, *nspan)),
+            _ => None,
+        }
     }
 
     /// For `a |> f(b)` returns `(f, [a, b])`; for a plain call `(f, args)`.

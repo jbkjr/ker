@@ -282,3 +282,38 @@ fn main() ! {DeviceOpen, Console} {
         &format!("{y}\n{dx}\n{y}\n{dx}\n"),
     );
 }
+
+#[test]
+fn vjp_on_half_precision_lambda_local_and_wrapper_preserves_dtype() {
+    // Lifted lambdas, local fns, and value wrappers must record
+    // half-precision return scalars in FnHalf so ad::vjp builds an F16/BF16
+    // cotangent graph rather than erasing the return type to F32.
+    parity(
+        r#"total fn vjp_f16_lambda(x: Tensor[F16, Fin[1]]) -> Tensor[F16, Fin[1]] {
+  let (_, g) = ad::vjp(fn(y: Tensor[F16, Fin[1]]) { y[0] }, x, x[0])
+  g + x
+}
+
+total fn vjp_bf16_local(x: Tensor[BF16, Fin[2]]) -> Tensor[BF16, Fin[2]] {
+  total fn pick(y: Tensor[BF16, Fin[2]]) -> BF16 { tensor::sum_strict(y * y) }
+  let (_, g) = ad::vjp(pick, x, x[0])
+  g + x
+}
+
+total fn vjp_f16_wrapper(x: Tensor[F16, Fin[2]]) -> Tensor[F16, Fin[2]] {
+  let (_, g) = ad::vjp(tensor::sum_strict, x, x[0])
+  g + x
+}
+
+fn main() ! Console {
+  let x16: Tensor[F16, Fin[1]] = tensor::ones()
+  let xbf: Tensor[BF16, Fin[2]] = tensor::ones()
+  let x16_2: Tensor[F16, Fin[2]] = tensor::ones()
+  println(show(vjp_f16_lambda(x16)))
+  println(show(vjp_bf16_local(xbf)))
+  println(show(vjp_f16_wrapper(x16_2)))
+}
+"#,
+        "tensor([2.0])\ntensor([3.0, 3.0])\ntensor([2.0, 2.0])\n",
+    );
+}

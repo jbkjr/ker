@@ -496,7 +496,10 @@ fn directory_capabilities_are_confined() {
         "fn main() -> Unit ! {{Console, FS}} {{\n  let r = attempt(fn() {{\n    let _ = fs::open_write_dir(\"{d}\", fn(dir) {{ dir.write_at(\"a.txt\", \"hi\") }})\n    println(show(fs::open_read_dir(\"{d}\", fn(dir) {{ (dir.read_at(\"a.txt\"), dir.list_at(\".\")) }})))\n    match fs::open_read_dir(\"{d}\", fn(dir) {{ dir.read_at(\"../escape.txt\") }}) {{\n      Ok(_) => \"escaped\",\n      Err(e) => show(e.kind()),\n    }}\n  }})\n  println(show(r))\n}}\n"
     );
     // Host I/O failures are values: an escape is `Err(PathEscape)`, not a trap.
-    assert_eq!(out(&src), "(Ok(\"hi\"), Ok([\"a.txt\"]))\nOk(\"PathEscape\")\n");
+    let p = program(&src);
+    let mut host = CaptureHost::with_real_dirs();
+    eval::run_main_with(&p, &mut host).unwrap();
+    assert_eq!(host.stdout, "(Ok(\"hi\"), Ok([\"a.txt\"]))\nOk(\"PathEscape\")\n");
     let _ = std::fs::remove_file(dir.join("a.txt"));
     let _ = std::fs::remove_dir(&dir);
 }
@@ -668,12 +671,14 @@ fn the_v02a_showcase_example_runs() {
 // ---------------------------------------------------------------------------
 // Hand-written core traits nested in containers
 
+/// The parts of a container are shown with `Show`, also inside a `Display`.
 #[test]
 fn nested_custom_eq_ord_show_are_called_inside_containers() {
     let src = r#"type Money = Money(Int, String)
 impl Eq[Money] { fn eq(x, y) { let Money(a, _) = x; let Money(b, _) = y; a == b } }
 impl Ord[Money] { fn cmp(x, y) { let Money(a, _) = x; let Money(b, _) = y; cmp(b, a) } }
 impl Show[Money] { fn show(m) { let Money(a, c) = m; show(a) ++ " " ++ c } }
+impl Display[Money] { fn display(m) { let r = {a: m}; "{[m]} {(m, 1)} {r}" } }
 
 struct Wallet { owner: String, cash: Array[Money] }
 
@@ -683,9 +688,10 @@ fn main() -> Unit ! Console {
   println("{(Money(1, "x"), [Money(2, "y")])}")
   println(show(([Money(1, "a")] == [Money(1, "b")], Some(Money(1, "a")) != Some(Money(2, "a")))))
   println(show(([Money(1, "a")] < [Money(2, "a")], (Money(3, "a"), 0) > (Money(3, "b"), 1))))
+  println("{Money(7, "z")}")
 }
 "#;
-    let expected = "Wallet { owner: \"ada\", cash: [5 USD, 2 EUR] }\n(1 x, [2 y])\n(true, true)\n(false, false)\n";
+    let expected = "Wallet { owner: \"ada\", cash: [5 USD, 2 EUR] }\n(1 x, [2 y])\n(true, true)\n(false, false)\n[7 z] (7 z, 1) {a: 7 z}\n";
     assert_eq!(out(src), expected);
     // The native back end calls the same user impls inside containers.
     let dir = std::env::temp_dir().join(format!("ker-oracle-impls-{}", std::process::id()));
@@ -765,7 +771,10 @@ fn main() -> Unit ! {{Console, FS}} {{
 }}
 "#
     );
-    assert_eq!(out(&src), "Ok((Ok(\"hi\"), \"PathEscape\"))\nNotFound\n");
+    let p = program(&src);
+    let mut host = CaptureHost::with_real_dirs();
+    eval::run_main_with(&p, &mut host).unwrap();
+    assert_eq!(host.stdout, "Ok((Ok(\"hi\"), \"PathEscape\"))\nNotFound\n");
     let _ = std::fs::remove_file(dir.join("a.txt"));
     let _ = std::fs::remove_dir(&dir);
 }
@@ -943,7 +952,7 @@ fn h4_an_escaped_one_shot_continuation_traps_without_finally() {
     // not a silent re-entry.
     let src = r#"effect Grab { ctl grab() -> Int }
 
-effect Stash { stash(k: (Int) -> Unit ! {Console, Stash}) -> Unit }
+effect Stash { stash(k: (Int) -> Unit ! {Console, Stash, Diverge}) -> Unit }
 
 fn main() -> Unit ! Console {
   handle {
@@ -1548,4 +1557,31 @@ fn rc2_m6_integer_from_float_traps_on_non_integral_values() {
     }
     let e = run_with("3000000000.0").expect_err("out of range");
     assert_eq!(e.code, "E_TRAP_OVERFLOW", "{e}");
+}
+
+#[test]
+fn a_first_class_resume_keeps_the_state_its_clause_set() {
+    let src = r#"effect Op { ctl op() -> Int }
+fn id_w(k: () -> (Int, Int) ! e) -> (Int, Int) ! e { k() }
+fn id_k(k: () -> a ! e) -> a ! e { k() }
+fn main() ! Console {
+  // 1. `with` turns handler state `n` into `Bind::Cell`, then `let k = resume`.
+  let (v1, st1) = handle { op() + 1 } state n = 1 {
+    op() => { with id_w(); n = 99; let k = resume; k(5) },
+    return(x) => (x, n),
+  }
+  // 2. The value leaves the `with` continuation that updated the state.
+  let (v2, st2) = handle { op() + 1 } state n = 1 {
+    op() => { let k = { with id_k(); n = 88; resume }; k(5) },
+    return(x) => (x, n),
+  }
+  // 3. Without `with`.
+  let (v3, st3) = handle { op() + 1 } state n = 1 {
+    op() => { n = 77; let k = resume; k(5) },
+    return(x) => (x, n),
+  }
+  println("{v1} {st1 + 1} {v2} {st2 + 1} {v3} {st3 + 1}")
+}
+"#;
+    assert_eq!(out(src), "6 100 6 89 6 78\n");
 }

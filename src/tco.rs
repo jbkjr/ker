@@ -63,29 +63,38 @@ fn is_cleanup(op: &Op) -> Option<V> {
 /// The cleanup run on the way from block `b` (entered with `carry` bound to
 /// the call's result, or nothing for an abort path) to a `Return` of that
 /// result (or to `Propagate`). `None` when anything else happens on the way.
-fn exit_chain(fun: &Fun, b: B, carry: Option<V>, out: &mut Vec<(Vec<V>, Op, SpanId)>, depth: u32) -> bool {
-    if depth > 64 {
-        return false;
-    }
-    let blk = &fun.blocks[b.index()];
-    for (outs, op, sp) in &blk.insts {
-        match is_cleanup(op) {
-            Some(v) if Some(v) != carry && outs.is_empty() => out.push((vec![], op.clone(), *sp)),
+fn exit_chain(fun: &Fun, mut b: B, mut carry: Option<V>, out: &mut Vec<(Vec<V>, Op, SpanId)>) -> bool {
+    // Each block has one successor on the chain, so a chain longer than the
+    // function's block count is a cycle.
+    for _ in 0..fun.blocks.len() {
+        let blk = &fun.blocks[b.index()];
+        for (outs, op, sp) in &blk.insts {
+            match is_cleanup(op) {
+                Some(v) if Some(v) != carry && outs.is_empty() => out.push((vec![], op.clone(), *sp)),
+                _ => return false,
+            }
+        }
+        match (&blk.end.0, carry) {
+            (Term::Return(v), Some(c)) => return *v == c,
+            (Term::Propagate, None) => return true,
+            (Term::Jump((t, args)), Some(c)) => {
+                let tb = &fun.blocks[t.index()];
+                if args.len() != 1 || args[0] != c || tb.params.len() != 1 || *t == fun.entry {
+                    return false;
+                }
+                b = *t;
+                carry = Some(tb.params[0]);
+            }
+            (Term::Jump((t, args)), None) => {
+                if !args.is_empty() || !fun.blocks[t.index()].params.is_empty() || *t == fun.entry {
+                    return false;
+                }
+                b = *t;
+            }
             _ => return false,
         }
     }
-    match (&blk.end.0, carry) {
-        (Term::Return(v), Some(c)) => *v == c,
-        (Term::Propagate, None) => true,
-        (Term::Jump((t, args)), Some(c)) => {
-            let tb = &fun.blocks[t.index()];
-            args.len() == 1 && args[0] == c && tb.params.len() == 1 && *t != fun.entry && exit_chain(fun, *t, Some(tb.params[0]), out, depth + 1)
-        }
-        (Term::Jump((t, args)), None) => {
-            args.is_empty() && fun.blocks[t.index()].params.is_empty() && *t != fun.entry && exit_chain(fun, *t, None, out, depth + 1)
-        }
-        _ => false,
-    }
+    false
 }
 
 fn cleanup_key(ops: &[(Vec<V>, Op, SpanId)]) -> Vec<String> {
@@ -97,7 +106,7 @@ fn cleanup_key(ops: &[(Vec<V>, Op, SpanId)]) -> Vec<String> {
 /// Whether moving `hoist` before a call with these operands keeps its meaning.
 fn hoist_ok(fun: &Fun, callee: &Target, args: &[V], hoist: &[(Vec<V>, Op, SpanId)]) -> bool {
     let mut operands: BTreeSet<V> = args.iter().copied().collect();
-    if let Target::Closure(v, _) | Target::Indirect(v, _) = callee {
+    if let Target::Closure(v, _) = callee {
         operands.insert(*v);
     }
     let lends = operands.iter().any(|v| fun.vals[v.index()].mode == Mode::Borrowed);
@@ -121,11 +130,11 @@ pub(crate) fn tail_site(fun: &Fun, b: B) -> Option<TailSite> {
             return None;
         }
         let mut hoist = Vec::new();
-        if !exit_chain(fun, ok.0, Some(okb.params[0]), &mut hoist, 0) {
+        if !exit_chain(fun, ok.0, Some(okb.params[0]), &mut hoist) {
             return None;
         }
         let mut on_abort = Vec::new();
-        if !exit_chain(fun, abort.0, None, &mut on_abort, 0) || cleanup_key(&hoist) != cleanup_key(&on_abort) {
+        if !exit_chain(fun, abort.0, None, &mut on_abort) || cleanup_key(&hoist) != cleanup_key(&on_abort) {
             return None;
         }
         if !hoist_ok(fun, callee, args, &hoist) {
@@ -149,7 +158,7 @@ pub(crate) fn tail_site(fun: &Fun, b: B) -> Option<TailSite> {
         Term::Return(v) => v == r,
         Term::Jump((t, a)) => {
             let tb = &fun.blocks[t.index()];
-            a.len() == 1 && a[0] == *r && tb.params.len() == 1 && *t != fun.entry && exit_chain(fun, *t, Some(tb.params[0]), &mut hoist, 0)
+            a.len() == 1 && a[0] == *r && tb.params.len() == 1 && *t != fun.entry && exit_chain(fun, *t, Some(tb.params[0]), &mut hoist)
         }
         _ => false,
     };
@@ -185,8 +194,15 @@ pub(crate) fn loopable_in_c(fun: &Fun, sigs: &[Signature]) -> bool {
         return false;
     }
     fun.blocks.iter().all(|b| {
-        !matches!(&b.end.0, Term::ClaimYield { .. } | Term::Invoke { suspend: Some(_), .. })
-            && !b.insts.iter().any(|(_, op, _)| matches!(op, Op::YieldStart { .. } | Op::ContResumeState(_) | Op::ContClauseEnd(..)))
+        !matches!(
+            &b.end.0,
+            Term::ClaimYield { .. }
+                | Term::ContClauseEnd { .. }
+                | Term::Invoke { suspend: Some(_), .. }
+        ) && !b
+            .insts
+            .iter()
+            .any(|(_, op, _)| matches!(op, Op::YieldStart { .. } | Op::ContResumeState(_)))
     })
 }
 
@@ -199,7 +215,12 @@ pub(crate) fn loopable_in_c(fun: &Fun, sigs: &[Signature]) -> bool {
 pub(crate) fn needs_frames(sigs: &[Signature], fun: &Fun, yielding: &BTreeSet<Sym>, me: &Sym) -> bool {
     (fun.blocks.iter().any(|b| matches!(b.end.0, Term::ClaimYield { .. }))
         || (sigs[fun.sig.index()].status.abort && yielding.contains(me)))
-        && fun.blocks.iter().any(|b| matches!(b.end.0, Term::Invoke { .. } | Term::Perform { .. }))
+        && fun.blocks.iter().any(|b| {
+            matches!(
+                b.end.0,
+                Term::Invoke { .. } | Term::Perform { .. } | Term::ContClauseEnd { .. }
+            )
+        })
 }
 
 /// Can a handler of this operation let a yield through? Use every
@@ -214,8 +235,8 @@ pub(crate) fn clause_yields(handlers: &[HandlerDesc], effect: &Sym, op: usize, y
 /// out of: a fixpoint over the call graph from every `YieldStart`. A
 /// `Perform` yields when a clause of some handler of its effect does; a
 /// closure call when a thunk bound to its closure signature does, or when it
-/// may resume a claimed continuation of that signature; a call through a
-/// function pointer or an aborting primitive when any function does.
+/// may resume a claimed continuation of that signature; a call of an
+/// aborting primitive when any function does.
 /// Conservative: a handler is not credited with claiming its own yields.
 /// Empty when no handler claims yields.
 pub(crate) fn yielding_funcs(
@@ -231,24 +252,16 @@ pub(crate) fn yielding_funcs(
         Some(LayoutKind::Runtime(RtObj::Closure(cs))) => Some(*cs),
         _ => None,
     };
-    // Closure thunks by signature, continuation signatures, function values.
+    // Closure thunks by signature, and continuation signatures.
     let mut thunks: BTreeMap<Sig, BTreeSet<Sym>> = BTreeMap::new();
     let mut cont_sigs: BTreeSet<Sig> = BTreeSet::new();
-    let mut fn_values: BTreeSet<Sym> = BTreeSet::new();
     for fun in funcs.values() {
         for b in &fun.blocks {
             for (_, op, _) in &b.insts {
-                match op {
-                    Op::MakeClosure { clo, code, .. } => {
-                        if let Some(cs) = closure_sig(*clo) {
-                            thunks.entry(cs).or_default().insert(code.clone());
-                        }
-                        fn_values.insert(code.clone());
+                if let Op::MakeClosure { clo, code, .. } = op {
+                    if let Some(cs) = closure_sig(*clo) {
+                        thunks.entry(cs).or_default().insert(code.clone());
                     }
-                    Op::FnRef(s) => {
-                        fn_values.insert(s.clone());
-                    }
-                    _ => {}
                 }
             }
             if let Term::ClaimYield { arms, .. } = &b.end.0 {
@@ -264,6 +277,11 @@ pub(crate) fn yielding_funcs(
             }
         }
     }
+    let finally: BTreeSet<&Sym> = funcs
+        .iter()
+        .filter(|(_, f)| f.blocks.iter().any(|b| b.insts.iter().any(|(_, op, _)| matches!(op, Op::ArmFinally(..)))))
+        .map(|(name, _)| name)
+        .collect();
     let mut y: BTreeSet<Sym> = BTreeSet::new();
     loop {
         let before = y.len();
@@ -274,7 +292,6 @@ pub(crate) fn yielding_funcs(
                 Target::Closure(_, cs) => {
                     cont_sigs.contains(cs) || thunks.get(cs).is_some_and(|ts| ts.iter().any(|t| y.contains(t)))
                 }
-                Target::Indirect(..) => fn_values.iter().any(|s| y.contains(s)),
                 Target::Prim(p) => primitive(*p).is_some_and(|pr| pr.sig.status.abort) && !y.is_empty(),
             }
         };
@@ -290,6 +307,9 @@ pub(crate) fn yielding_funcs(
                 }) || match &b.end.0 {
                     Term::Invoke { callee, .. } | Term::TailCall(callee, _) => target_yields(callee, &y),
                     Term::Perform { label, op_idx, .. } => clause_yields(handlers, &label.effect, *op_idx as usize, &y),
+                    // Unwinding the continuation runs the `finally`s of the
+                    // functions a yield passed out of.
+                    Term::ContClauseEnd { .. } => y.iter().any(|g| finally.contains(g)),
                     _ => false,
                 }
             });
@@ -671,8 +691,7 @@ pub struct TrmcCons {
 /// that stores `r` in exactly one pointer slot.
 fn alloc_with(fun: &Fun, layouts: &[LayoutDef], op: &Op, r: V) -> Option<(Layout, u32, Vec<Op>)> {
     let (layout, slots): (Layout, Vec<(u32, V)>) = match op {
-        Op::AllocTag(l, _, kvs) => (*l, kvs.clone()),
-        Op::AllocReuse(l, _, _, vs) => (*l, vs.iter().enumerate().map(|(i, v)| (i as u32, *v)).collect()),
+        Op::AllocTag(l, _, kvs) | Op::AllocReuse(l, _, _, kvs) => (*l, kvs.clone()),
         _ => return None,
     };
     let d = layouts.get(layout.index())?;
@@ -731,7 +750,7 @@ fn trmc_tail(
         Term::Return(v) => v == cell,
         Term::Jump((t, a)) => {
             let tb = &fun.blocks[t.index()];
-            a.len() == 1 && a[0] == *cell && tb.params.len() == 1 && *t != fun.entry && exit_chain(fun, *t, Some(tb.params[0]), &mut hoist, 0)
+            a.len() == 1 && a[0] == *cell && tb.params.len() == 1 && *t != fun.entry && exit_chain(fun, *t, Some(tb.params[0]), &mut hoist)
         }
         _ => false,
     };
@@ -787,7 +806,7 @@ pub fn trmc_sites(fun: &Fun, me: &Sym, sigs: &[Signature], layouts: &[LayoutDef]
             // (now owning what the allocation stored) is dropped with the
             // partial result: the abort path must drop exactly that.
             let mut on_abort = Vec::new();
-            if !exit_chain(fun, abort.0, None, &mut on_abort, 0) {
+            if !exit_chain(fun, abort.0, None, &mut on_abort) {
                 continue;
             }
             let mut want: Vec<(Vec<V>, Op, SpanId)> = hoist.clone();
@@ -923,9 +942,11 @@ pub(crate) fn eliminate_invariant_params(fun: &mut Fun) {
 // the back end compiles to a loop. Checked on the resolved program, so
 // `ker check` reports it as well as every build.
 
-use crate::ast::{AttrKind, BinOp, Block as AstBlock, ContractKind, Expr, ExprKind, Stmt};
+use crate::ast::{BinOp, Block as AstBlock, ContractKind, Expr, ExprKind, ItemKind, PlaceSeg, Stmt};
+use crate::core_ir::FnAttrs;
 use crate::diag::Diagnostic;
-use crate::resolve::{DefId, DefKind, Res, Resolved, ValueRef};
+use crate::infer::Typed;
+use crate::resolve::{DefId, DefKind, Res, Resolved, TraitId, ValueRef};
 use crate::span::Span;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -935,14 +956,58 @@ enum Pos {
     /// The last argument of a constructor in tail position
     /// (`Cons(x, f(rest))`: tail recursion modulo cons).
     ConsLast,
+    /// A tail position but for the scope of this captured `var`, which ends
+    /// after it: the rest of the `var`'s block runs inside a handler that
+    /// holds the variable.
+    VarScope(crate::ast::NodeId),
     Other,
+}
+
+/// Why a recursive call does not run as a loop.
+#[derive(Clone, PartialEq, Eq)]
+pub enum NotLoop {
+    NotTail,
+    /// The call is the last thing the function does, but the scope of this
+    /// captured `var` is still open.
+    VarScope(String),
+    AsValue,
+}
+
+impl std::fmt::Display for NotLoop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotLoop::NotTail => f.write_str("this recursive call is not in tail position"),
+            NotLoop::VarScope(x) => write!(f, "this recursive call runs inside the scope of the `var` `{x}`, which a closure, handler or `with` captures and which ends only after the call"),
+            NotLoop::AsValue => f.write_str("this function is used as a value, so calls through it are not compiled as loops"),
+        }
+    }
+}
+
+impl NotLoop {
+    /// What to do about it, short of giving up the loop.
+    pub fn advice(&self) -> String {
+        match self {
+            NotLoop::VarScope(x) => format!("Move `var {x}` and what captures it into a helper function (or a block of its own) that returns the value the call needs"),
+            _ => "Make the recursive call the last thing the function does (pass an accumulator), or return it wrapped in one constructor (`Cons(x, f(rest))`)".into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TcoSelf {
+    Def(DefId),
+    Method(TraitId, u32),
+    Local(crate::ast::NodeId),
 }
 
 struct TcoWalk<'a> {
     r: &'a Resolved,
+    typed: &'a Typed,
     /// The annotated function itself.
-    me: DefId,
+    me: TcoSelf,
     members: &'a [DefId],
+    /// Trait default methods belonging to this recursive cycle.
+    methods: &'a [(TraitId, u32)],
     /// Local `fn`s (by declaration) that reach the cycle: they are lifted
     /// into functions whose tail calls join it, so they count as members
     /// (rc2 Fable H5).
@@ -952,12 +1017,28 @@ struct TcoWalk<'a> {
     /// handler, a `with` callback, a `for` body, or an `ensures` checked
     /// after the body; rc2 Fable H5).
     ret_pos: Pos,
-    bad: Vec<(Span, &'static str)>,
+    bad: Vec<(Span, NotLoop)>,
 }
 
 impl TcoWalk<'_> {
+    fn method_ref(&self, callee: &Expr) -> Option<(TraitId, u32)> {
+        if let Some(Res::Value(ValueRef::Method(tr, i))) = self.r.res.get(&callee.id) {
+            return Some((*tr, *i));
+        }
+        if self.r.dispatch(callee.id).is_some_and(|u| u.direct.is_some()) {
+            return None;
+        }
+        match self.typed.insts.get(&callee.id).map(|inst| inst.target) {
+            Some(crate::infer::Target::Value(ValueRef::Method(tr, i))) => Some((tr, i)),
+            _ => None,
+        }
+    }
+
     fn is_member(&self, callee: &Expr) -> bool {
-        if self.r.dispatch_uses.get(&callee.id).is_some_and(|u| u.direct.is_some_and(|d| self.members.contains(&d))) {
+        if self.r.dispatch(callee.id).is_some_and(|u| u.direct.is_some_and(|d| self.members.contains(&d))) {
+            return true;
+        }
+        if !self.methods.is_empty() && self.method_ref(callee).is_some_and(|m| self.methods.contains(&m)) {
             return true;
         }
         match self.r.res.get(&callee.id) {
@@ -968,8 +1049,14 @@ impl TcoWalk<'_> {
     }
 
     fn is_self(&self, callee: &Expr) -> bool {
-        self.r.dispatch_uses.get(&callee.id).is_some_and(|u| u.direct == Some(self.me))
-            || matches!(self.r.res.get(&callee.id), Some(Res::Value(ValueRef::Def(x))) if *x == self.me)
+        match self.me {
+            TcoSelf::Def(me) => {
+                self.r.dispatch(callee.id).is_some_and(|u| u.direct == Some(me))
+                    || matches!(self.r.res.get(&callee.id), Some(Res::Value(ValueRef::Def(x))) if *x == me)
+            }
+            TcoSelf::Method(tr, i) => self.method_ref(callee) == Some((tr, i)),
+            TcoSelf::Local(b) => matches!(self.r.res.get(&callee.id), Some(Res::Local(crate::resolve::LocalId(x))) if *x == b),
+        }
     }
 
     /// Walk `e` with `return` aimed at `ret`.
@@ -979,11 +1066,37 @@ impl TcoWalk<'_> {
         self.ret_pos = saved;
     }
 
+    /// A recursive call at `span` in position `pos`.
+    fn recursive_call(&mut self, span: Span, pos: Pos) {
+        let why = match pos {
+            Pos::Tail | Pos::ConsLast => return,
+            Pos::VarScope(x) => NotLoop::VarScope(self.r.binders.get(&x).cloned().unwrap_or_default()),
+            Pos::Other => NotLoop::NotTail,
+        };
+        self.bad.push((span, why));
+    }
+
     fn block(&mut self, b: &AstBlock, mut pos: Pos) {
         let saved = self.ret_pos;
         for s in &b.stmts {
             match s {
-                Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Assign { value, .. } | Stmt::Expr(value) => self.expr(value, Pos::Other),
+                Stmt::Var { id, value, .. } if self.r.captured_vars.contains(id) => {
+                    self.expr(value, Pos::Other);
+                    for p in [&mut pos, &mut self.ret_pos] {
+                        if *p == Pos::Tail {
+                            *p = Pos::VarScope(*id);
+                        }
+                    }
+                }
+                Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Expr(value) => self.expr(value, Pos::Other),
+                Stmt::Assign { target, value, .. } => {
+                    for seg in &target.segs {
+                        if let PlaceSeg::Index(idx) = seg {
+                            self.expr(idx, Pos::Other);
+                        }
+                    }
+                    self.expr(value, Pos::Other);
+                }
                 // The rest of the block becomes a callback: nothing after a
                 // `with` is in the function's own tail position, and a
                 // `return` there leaves only the callback.
@@ -1008,23 +1121,22 @@ impl TcoWalk<'_> {
 
     fn call(&mut self, e: &Expr, callee: &Expr, args: &[Expr], pos: Pos) {
         if self.is_member(callee) {
-            if pos == Pos::Other {
-                self.bad.push((e.span, "this recursive call is not in tail position"));
-            }
+            self.recursive_call(e.span, pos);
             if let ExprKind::Field(recv, _, _) = &callee.kind {
                 self.expr(recv, Pos::Other);
             }
             args.iter().for_each(|a| self.expr(a, Pos::Other));
             return;
         }
-        if matches!(callee.kind, ExprKind::Ctor(_)) && pos == Pos::Tail {
+        if matches!(callee.kind, ExprKind::Ctor(_)) && matches!(pos, Pos::Tail | Pos::VarScope(_)) {
             let last = args.len().saturating_sub(1);
             for (i, a) in args.iter().enumerate() {
                 // Tail recursion modulo cons compiles direct self calls
                 // only (rc2 Fable H5: not `Cons(x, g(..))` with `g` another
                 // member of the cycle).
                 let direct = matches!(&a.kind, ExprKind::Call(c, _) if self.is_self(c));
-                self.expr(a, if i == last && direct { Pos::ConsLast } else { Pos::Other });
+                let last_pos = if pos == Pos::Tail { Pos::ConsLast } else { pos };
+                self.expr(a, if i == last && direct { last_pos } else { Pos::Other });
             }
             return;
         }
@@ -1038,18 +1150,14 @@ impl TcoWalk<'_> {
             ExprKind::Call(c, args) => self.call(e, c, args, pos),
             ExprKind::Binary(BinOp::Pipe, a, b) => match &b.kind {
                 ExprKind::Call(c, args) if self.is_member(c) => {
-                    if pos != Pos::Tail {
-                        self.bad.push((e.span, "this recursive call is not in tail position"));
-                    }
+                    self.recursive_call(e.span, pos);
                     self.expr(a, Pos::Other);
                     args.iter().for_each(|x| self.expr(x, Pos::Other));
                 }
                 // `x |> f`: a direct call of `f` (rc2 Fable: not a use of
                 // `f` as a value).
                 ExprKind::Var(_) if self.is_member(b) => {
-                    if pos != Pos::Tail {
-                        self.bad.push((e.span, "this recursive call is not in tail position"));
-                    }
+                    self.recursive_call(e.span, pos);
                     self.expr(a, Pos::Other);
                 }
                 _ => {
@@ -1087,7 +1195,7 @@ impl TcoWalk<'_> {
                 })
             }),
             ExprKind::Var(_) if self.is_member(e) => {
-                self.bad.push((e.span, "this function is used as a value, so calls through it are not compiled as loops"));
+                self.bad.push((e.span, NotLoop::AsValue));
             }
             _ => crate::totality::for_each_child(e, &mut |c| match c {
                 crate::totality::Child::Expr(x) => self.expr(x, Pos::Other),
@@ -1097,91 +1205,274 @@ impl TcoWalk<'_> {
     }
 }
 
-/// The local `fn`s declared in `body` whose bodies call a member of the
-/// cycle, directly or through another such local `fn`.
-fn cycle_local_fns(r: &Resolved, body: &AstBlock, members: &[DefId]) -> BTreeSet<crate::ast::NodeId> {
-    let mut fns: Vec<&crate::ast::FnDecl> = Vec::new();
-    fn collect_expr<'b>(e: &'b Expr, out: &mut Vec<&'b crate::ast::FnDecl>) {
-        crate::totality::for_each_child(e, &mut |c| match c {
-            crate::totality::Child::Expr(x) => collect_expr(x, out),
-            crate::totality::Child::Block(x) => collect(x, out),
-        });
-    }
-    fn collect<'b>(b: &'b AstBlock, out: &mut Vec<&'b crate::ast::FnDecl>) {
-        for s in &b.stmts {
-            match s {
-                Stmt::Fn(f) => {
-                    out.push(f);
-                    collect(&f.body, out);
+fn collect_local_fns_expr<'b>(e: &'b Expr, out: &mut Vec<&'b crate::ast::FnDecl>) {
+    crate::totality::for_each_child(e, &mut |c| match c {
+        crate::totality::Child::Expr(x) => collect_local_fns_expr(x, out),
+        crate::totality::Child::Block(x) => collect_local_fns_block(x, out),
+    });
+}
+
+fn collect_local_fns_block<'b>(b: &'b AstBlock, out: &mut Vec<&'b crate::ast::FnDecl>) {
+    for s in &b.stmts {
+        match s {
+            Stmt::Fn(f) => {
+                out.push(f);
+                collect_local_fns_block(&f.body, out);
+            }
+            Stmt::Assign { target, value, .. } => {
+                for seg in &target.segs {
+                    if let PlaceSeg::Index(idx) = seg {
+                        collect_local_fns_expr(idx, out);
+                    }
                 }
-                Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Assign { value, .. } | Stmt::Expr(value) | Stmt::With { expr: value, .. } => collect_expr(value, out),
+                collect_local_fns_expr(value, out);
             }
-        }
-        if let Some(t) = &b.tail {
-            collect_expr(t, out);
+            Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Expr(value) | Stmt::With { expr: value, .. } => {
+                collect_local_fns_expr(value, out);
+            }
         }
     }
-    collect(body, &mut fns);
-    let mut set = BTreeSet::new();
-    loop {
-        let mut grew = false;
-        for f in &fns {
-            if set.contains(&f.id) {
-                continue;
+    if let Some(t) = &b.tail {
+        collect_local_fns_expr(t, out);
+    }
+}
+
+impl TcoWalk<'_> {
+    /// Add the local `fn`s declared in `body` whose bodies call a member of
+    /// the cycle, directly or through another such local `fn`: they are
+    /// lifted into functions whose tail calls join the cycle.
+    fn add_cycle_local_fns(&mut self, body: &AstBlock) {
+        let mut fns: Vec<&crate::ast::FnDecl> = Vec::new();
+        collect_local_fns_block(body, &mut fns);
+        loop {
+            let mut grew = false;
+            for f in &fns {
+                if self.locals.contains(&f.id) {
+                    continue;
+                }
+                let mut hit = false;
+                crate::totality::visit_block(&f.body, &mut |e| hit |= self.is_member(e));
+                if hit {
+                    self.locals.insert(f.id);
+                    grew = true;
+                }
             }
-            let mut hit = false;
-            crate::totality::visit_block(&f.body, &mut |e| {
-                hit |= match r.res.get(&e.id) {
-                    Some(Res::Value(ValueRef::Def(x))) => members.contains(x),
-                    Some(Res::Local(crate::resolve::LocalId(b))) => set.contains(b),
-                    _ => false,
-                } || r.dispatch_uses.get(&e.id).is_some_and(|u| u.direct.is_some_and(|d| members.contains(&d)));
-            });
-            if hit {
-                set.insert(f.id);
-                grew = true;
+            if !grew {
+                return;
             }
-        }
-        if !grew {
-            return set;
         }
     }
 }
 
-/// `E_TCO` for every recursive call of an `@tco` function that is not a
-/// self or mutual tail call (or the last argument of a constructor in tail
-/// position, compiled by tail recursion modulo cons).
-pub fn check_program(r: &Resolved) -> Vec<Diagnostic> {
+/// The local `fn`s in `all_fns` that lie on a cycle with `target_id`
+/// (always including `target_id` itself).
+fn local_fn_cycle(r: &Resolved, all_fns: &[&crate::ast::FnDecl], target_id: crate::ast::NodeId) -> BTreeSet<crate::ast::NodeId> {
+    // 1. Local fns reachable from target_id.
+    let mut from_target = BTreeSet::from([target_id]);
+    loop {
+        let mut grew = false;
+        for f in all_fns {
+            if !from_target.contains(&f.id) {
+                continue;
+            }
+            crate::totality::visit_block(&f.body, &mut |e| {
+                if let Some(Res::Local(crate::resolve::LocalId(b))) = r.res.get(&e.id) {
+                    if all_fns.iter().any(|g| g.id == *b) && from_target.insert(*b) {
+                        grew = true;
+                    }
+                }
+            });
+        }
+        if !grew {
+            break;
+        }
+    }
+    // 2. Local fns that can reach target_id.
+    let mut to_target = BTreeSet::from([target_id]);
+    loop {
+        let mut grew = false;
+        for f in all_fns {
+            if to_target.contains(&f.id) {
+                continue;
+            }
+            let mut hit = false;
+            crate::totality::visit_block(&f.body, &mut |e| {
+                if let Some(Res::Local(crate::resolve::LocalId(b))) = r.res.get(&e.id) {
+                    hit |= to_target.contains(b);
+                }
+            });
+            if hit && to_target.insert(f.id) {
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    from_target.intersection(&to_target).copied().collect()
+}
+
+fn push_tco_diags(
+    out: &mut Vec<Diagnostic>,
+    source: crate::span::SourceId,
+    marked: &str,
+    checked_after: bool,
+    bad: Vec<(Span, NotLoop)>,
+) {
+    for (span, why) in bad {
+        let extra = if checked_after { " (`ensures` is checked after the call returns)" } else { "" };
+        out.push(
+            Diagnostic::error(
+                "E_TCO",
+                source,
+                span,
+                format!("{marked}, but {why}{extra}: it would use stack space for every step instead of running as a loop."),
+            )
+            .with_hint(format!("{}; otherwise remove `@tco`.", why.advice())),
+        );
+    }
+}
+
+fn check_local_tco_in_fns(r: &Resolved, typed: &Typed, source: crate::span::SourceId, all_fns: &[&crate::ast::FnDecl], out: &mut Vec<Diagnostic>) {
+    for &lf in all_fns {
+        if !FnAttrs::of(&lf.attrs).tco {
+            continue;
+        }
+        let checked_after = lf.contracts.iter().any(|c| c.kind == ContractKind::Ensures);
+        let top = if checked_after { Pos::Other } else { Pos::Tail };
+        let locals = local_fn_cycle(r, all_fns, lf.id);
+        let mut w = TcoWalk { r, typed, me: TcoSelf::Local(lf.id), members: &[], methods: &[], locals, ret_pos: top, bad: Vec::new() };
+        w.block(&lf.body, top);
+        push_tco_diags(out, source, &format!("`{}` is marked `@tco`", lf.name), checked_after, w.bad);
+    }
+}
+
+/// A named function body the `@tco` rule applies to: a top-level `fn`, an
+/// `impl` method or a trait default method.
+struct Subject<'a> {
+    source: crate::span::SourceId,
+    name: &'a str,
+    is_std: bool,
+    /// Marked `@tco` itself or, for an impl method, on its trait method.
+    tco: bool,
+    body: &'a AstBlock,
+    /// A postcondition is checked after the body: nothing is in tail position.
+    checked_after: bool,
+    me: TcoSelf,
+}
+
+impl Subject<'_> {
+    /// Where its `@tco` promise was written, for messages.
+    fn marked(&self, r: &Resolved) -> String {
+        let name = self.name;
+        match self.me {
+            TcoSelf::Method(tr, _) => format!("The default `{name}` of trait `{}` is marked `@tco`", r.trait_(tr).name),
+            TcoSelf::Def(d) => match (r.def(d).impl_id.and_then(|iid| r.impls[iid.index()].trait_id), r.fn_decl(d)) {
+                (Some(tr), Some(f)) if !FnAttrs::of(&f.attrs).tco => format!("`{name}` is marked `@tco` by its trait `{}`", r.trait_(tr).name),
+                _ => format!("`{name}` is marked `@tco`"),
+            },
+            TcoSelf::Local(_) => format!("`{name}` is marked `@tco`"),
+        }
+    }
+
+    /// The calls within its recursive cycle that do not run as loops.
+    fn non_tail_calls(&self, r: &Resolved, typed: &Typed, g: &crate::resolve::DepGraph) -> Vec<(Span, NotLoop)> {
+        let members: Vec<DefId> = match self.me {
+            TcoSelf::Def(d) => g.scc(d).iter().copied().filter(|x| matches!(r.def(*x).kind, DefKind::Fn | DefKind::ImplMethod)).collect(),
+            _ => Vec::new(),
+        };
+        let methods: Vec<(TraitId, u32)> = match self.me {
+            TcoSelf::Method(tr, i) => vec![(tr, i)],
+            _ => Vec::new(),
+        };
+        let top = if self.checked_after { Pos::Other } else { Pos::Tail };
+        let mut w = TcoWalk { r, typed, me: self.me, members: &members, methods: &methods, locals: BTreeSet::new(), ret_pos: top, bad: Vec::new() };
+        w.add_cycle_local_fns(self.body);
+        w.block(self.body, top);
+        w.bad
+    }
+}
+
+fn subjects(r: &Resolved) -> Vec<Subject<'_>> {
     let mut out = Vec::new();
     for d in &r.defs {
-        if !matches!(d.kind, DefKind::Fn | DefKind::ImplMethod) {
-            continue;
+        match d.kind {
+            DefKind::Fn | DefKind::ImplMethod => {
+                let Some(f) = r.fn_decl(d.id) else { continue };
+                out.push(Subject {
+                    source: d.source,
+                    name: &f.name,
+                    is_std: d.is_std,
+                    tco: FnAttrs::of_def(r, d.id, f).tco,
+                    body: &f.body,
+                    checked_after: f.contracts.iter().any(|c| c.kind == ContractKind::Ensures),
+                    me: TcoSelf::Def(d.id),
+                });
+            }
+            DefKind::Trait => {
+                let (ItemKind::Trait(td), Some(tr)) = (&r.item(d.id).kind, r.traits.iter().find(|t| t.def == Some(d.id))) else { continue };
+                for (mi, op) in td.methods.iter().enumerate() {
+                    let Some(body) = &op.default_body else { continue };
+                    out.push(Subject {
+                        source: d.source,
+                        name: &op.name,
+                        is_std: d.is_std,
+                        tco: FnAttrs::of(&op.attrs).tco,
+                        body,
+                        checked_after: false,
+                        me: TcoSelf::Method(tr.id, mi as u32),
+                    });
+                }
+            }
+            _ => {}
         }
-        let Some(f) = r.fn_decl(d.id) else { continue };
-        if !f.attrs.iter().any(|a| matches!(a.kind, AttrKind::Tco)) {
-            continue;
+    }
+    out
+}
+
+/// The local `fn`s declared anywhere in definition `d`.
+fn local_fns_of<'a>(r: &'a Resolved, d: &crate::resolve::DefInfo) -> Vec<&'a crate::ast::FnDecl> {
+    let mut fns = Vec::new();
+    if matches!(d.kind, DefKind::Fn | DefKind::ImplMethod) {
+        if let Some(f) = r.fn_decl(d.id) {
+            collect_local_fns_block(&f.body, &mut fns);
+            for c in &f.contracts {
+                collect_local_fns_expr(&c.expr, &mut fns);
+            }
         }
-        let g = r.graph_with_dispatch();
-        let members: Vec<DefId> = g.scc(d.id).iter().copied().filter(|x| matches!(r.def(*x).kind, DefKind::Fn | DefKind::ImplMethod)).collect();
-        // A postcondition is checked after the body: nothing is in tail
-        // position.
-        let checked_after = f.contracts.iter().any(|c| c.kind == ContractKind::Ensures);
-        let top = if checked_after { Pos::Other } else { Pos::Tail };
-        let locals = cycle_local_fns(r, &f.body, &members);
-        let mut w = TcoWalk { r, me: d.id, members: &members, locals, ret_pos: top, bad: Vec::new() };
-        w.block(&f.body, top);
-        for (span, why) in w.bad {
-            let extra = if checked_after { " (`ensures` is checked after the call returns)" } else { "" };
-            out.push(
-                Diagnostic::error(
-                    "E_TCO",
-                    d.source,
-                    span,
-                    format!("`{}` is marked `@tco`, but {why}{extra}: it would use stack space for every step instead of running as a loop.", f.name),
-                )
-                .with_hint("Make the recursive call the last thing the function does (pass an accumulator), or return it wrapped in one constructor (`Cons(x, f(rest))`); otherwise remove `@tco`."),
-            );
+        return fns;
+    }
+    match (&r.item(d.id).kind, d.kind) {
+        (ItemKind::Trait(td), DefKind::Trait) => {
+            for body in td.methods.iter().filter_map(|op| op.default_body.as_ref()) {
+                collect_local_fns_block(body, &mut fns);
+            }
         }
+        (ItemKind::Let(l), DefKind::Let) => collect_local_fns_expr(&l.value, &mut fns),
+        (ItemKind::Test(t), _) => collect_local_fns_block(&t.body, &mut fns),
+        (ItemKind::Prop(p), _) => collect_local_fns_block(&p.body, &mut fns),
+        _ => {}
+    }
+    fns
+}
+
+/// Does any function of the program promise `@tco`?
+pub fn has_tco(r: &Resolved) -> bool {
+    subjects(r).iter().any(|s| s.tco) || r.defs.iter().any(|d| local_fns_of(r, d).iter().any(|f| FnAttrs::of(&f.attrs).tco))
+}
+
+/// `E_TCO` for every recursive call of an `@tco` function (top-level `fn`,
+/// `impl` method, trait default method, or local `fn`) that is not a self or
+/// mutual tail call (or the last argument of a constructor in tail position,
+/// compiled by tail recursion modulo cons).
+pub fn check_program(r: &Resolved, typed: &Typed) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    let g = r.graph_with_dispatch();
+    for s in subjects(r).iter().filter(|s| s.tco) {
+        push_tco_diags(&mut out, s.source, &s.marked(r), s.checked_after, s.non_tail_calls(r, typed, &g));
+    }
+    for d in &r.defs {
+        check_local_tco_in_fns(r, typed, d.source, &local_fns_of(r, d), &mut out);
     }
     out
 }
@@ -1190,23 +1481,16 @@ pub fn check_program(r: &Resolved) -> Vec<Diagnostic> {
 /// function that is neither a self or mutual tail call nor the last
 /// argument of a constructor in tail position (tail recursion modulo cons),
 /// whether or not the function is marked `@tco`. Each entry is
-/// `(function, its source, the call's span, why it is not a loop)`.
-pub fn non_tail_recursive_calls(r: &Resolved) -> Vec<(DefId, crate::span::SourceId, Span, String)> {
-    let mut out = Vec::new();
+/// `(function name, its source, the call's span, why it is not a loop)`.
+pub fn non_tail_recursive_calls<'a>(r: &'a Resolved, typed: &Typed) -> Vec<(&'a str, crate::span::SourceId, Span, NotLoop)> {
     let g = r.graph_with_dispatch();
-    for d in &r.defs {
-        if d.is_std || !matches!(d.kind, DefKind::Fn | DefKind::ImplMethod) || !g.is_recursive(d.id) {
+    let mut out = Vec::new();
+    for s in subjects(r) {
+        if s.is_std || matches!(s.me, TcoSelf::Def(d) if !g.is_recursive(d)) {
             continue;
         }
-        let Some(f) = r.fn_decl(d.id) else { continue };
-        let members: Vec<DefId> = g.scc(d.id).iter().copied().filter(|x| matches!(r.def(*x).kind, DefKind::Fn | DefKind::ImplMethod)).collect();
-        let checked_after = f.contracts.iter().any(|c| c.kind == ContractKind::Ensures);
-        let top = if checked_after { Pos::Other } else { Pos::Tail };
-        let locals = cycle_local_fns(r, &f.body, &members);
-        let mut w = TcoWalk { r, me: d.id, members: &members, locals, ret_pos: top, bad: Vec::new() };
-        w.block(&f.body, top);
-        for (span, why) in w.bad {
-            out.push((d.id, d.source, span, why.to_string()));
+        for (span, why) in s.non_tail_calls(r, typed, &g) {
+            out.push((s.name, s.source, span, why));
         }
     }
     out
@@ -1216,7 +1500,7 @@ pub fn non_tail_recursive_calls(r: &Resolved) -> Vec<(DefId, crate::span::Source
 /// (`KtTailWord`: an integer, a double, a pointer, a boxed value, or a
 /// plain struct or tuple by value; rc2 Fable H5).
 pub fn word_packable(rep: Rep) -> bool {
-    !matches!(rep, Rep::FnPtr(_) | Rep::Prompt | Rep::Token(_))
+    !matches!(rep, Rep::Prompt | Rep::Token(_))
 }
 
 /// Most arguments a tail request carries (the emitted request is sized to
@@ -1276,25 +1560,23 @@ pub fn form_indirect_tail_calls(funcs: &mut BTreeMap<Sym, Fun>, sigs: &[Signatur
             break;
         }
     }
-    for (name, ss) in closure_sites {
-        let fun = funcs.get_mut(&name).expect("fun");
-        for s in &ss {
+    // Apply every qualifying closure and direct tail-call site to a function
+    // before compacting it: `compact` deletes unreachable blocks and renumbers
+    // all remaining `B` and `V` indices, which would invalidate sites collected
+    // before compaction.
+    for name in &names {
+        let mut sites = closure_sites.remove(name).unwrap_or_default();
+        if let Some(ds) = direct_sites.remove(name) {
+            sites.extend(ds.into_iter().filter(|s| matches!(&s.callee, Target::Direct(g) if bounce.contains(g))));
+        }
+        if sites.is_empty() {
+            continue;
+        }
+        let fun = funcs.get_mut(name).expect("fun");
+        for s in &sites {
             apply_site(fun, s);
         }
         compact(fun);
-    }
-    for (name, ss) in direct_sites {
-        let fun = funcs.get_mut(&name).expect("fun");
-        let mut any = false;
-        for s in &ss {
-            if matches!(&s.callee, Target::Direct(g) if bounce.contains(g)) {
-                apply_site(fun, s);
-                any = true;
-            }
-        }
-        if any {
-            compact(fun);
-        }
     }
 }
 
@@ -1354,7 +1636,7 @@ fn closure_tail_site(fun: &Fun, b: B) -> Option<TailSite> {
         Term::Invoke { ok, abort, .. } => {
             let okb = &fun.blocks[ok.0.index()];
             let mut ab = Vec::new();
-            if !exit_chain(fun, ok.0, okb.params.first().copied(), &mut ok_drops, 0) || !exit_chain(fun, abort.0, None, &mut ab, 0) {
+            if !exit_chain(fun, ok.0, okb.params.first().copied(), &mut ok_drops) || !exit_chain(fun, abort.0, None, &mut ab) {
                 return None;
             }
             let count = |v: &[(Vec<V>, Op, SpanId)]| v.iter().filter(|(_, op, _)| matches!(op, Op::Drop(x) if *x == callee_v)).count();
@@ -1367,7 +1649,7 @@ fn closure_tail_site(fun: &Fun, b: B) -> Option<TailSite> {
             let mut all: Vec<(Vec<V>, Op, SpanId)> = blk.insts[k + 1..].to_vec();
             if let Term::Jump((t, _)) = &blk.end.0 {
                 let tb = &fun.blocks[t.index()];
-                if !exit_chain(fun, *t, tb.params.first().copied(), &mut all, 0) {
+                if !exit_chain(fun, *t, tb.params.first().copied(), &mut all) {
                     return None;
                 }
             }

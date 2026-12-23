@@ -8,6 +8,7 @@
 pub mod ast;
 pub mod bindgen;
 pub mod c_emit_v2;
+pub mod caps_scope;
 pub mod cli;
 pub mod contracts;
 pub mod core_ir;
@@ -46,6 +47,7 @@ pub mod pkg;
 pub mod proptest;
 pub mod repl;
 pub mod resolve;
+mod resume;
 mod run_child;
 pub mod sha256;
 pub mod span;

@@ -4,16 +4,22 @@
 
 mod build;
 mod builtins;
+mod callgraph;
 mod checks;
+mod laws;
 mod model;
 mod sugar;
 mod walk;
 
 pub use crate::ids::*;
 pub use build::{resolve, resolve_with};
-pub use builtins::{is_device_op, BUILTINS, STD_PRIVATE_SUB, STD_SUBS};
+pub use callgraph::{named_calls, CallGraph, CallableId, Code, Promise};
+pub use builtins::{is_device_op, BUILTINS, STD_PRIVATE_SUB, STD_SUBS, TRUSTED, Trusted};
 pub use checks::*;
+pub use laws::{is_law_fn, law_of};
 pub use model::*;
-pub use sugar::{is_synthetic_name, DEFAULT_PREFIX};
+pub(crate) use sugar::{match_args, needs_match, ArgMatch, Slot};
+pub use sugar::{default_value_name, is_synthetic_name, DEFAULT_PREFIX};
+pub use walk::check_type_names;
 
 pub const STD_MODULE: &str = "std";

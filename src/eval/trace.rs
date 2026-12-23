@@ -8,7 +8,7 @@
 use std::rc::Rc;
 
 use crate::core_ir::{BuiltinOp, FnId, NumOp, Program, ScalarKind, TensorOp};
-use crate::tensor::ad::{BinaryOp, UnaryOp};
+use crate::tensor::ad::{BinaryOp, DiffOp, UnaryOp};
 use crate::tensor::{ConvCfg, DType, DiffGraph, DotDims, NodeId};
 
 use super::machine::{Machine, R};
@@ -60,6 +60,14 @@ impl<'p, 'h> Machine<'p, 'h> {
             _ => return Err(self.ad_fail("E_AD_UNSUPPORTED", "a non-numeric value flows into a differentiated computation".into())),
         };
         r.map_err(|e| self.ad_fail("E_AD_UNSUPPORTED", e.to_string()))
+    }
+
+    /// [`one_shape`](crate::tensor::engine::one_shape) while tracing, where
+    /// every shape is known: an error of the compile, with the same code.
+    fn one_node_shape(&mut self, op: &str, ns: &[NodeId]) -> R<()> {
+        let g = &self.tracer.as_ref().unwrap().graph;
+        let shapes: Vec<&[usize]> = ns.iter().map(|n| g.shape(*n)).collect();
+        crate::tensor::engine::one_shape(op, &shapes).map_err(|e| self.ad_fail(e.code(), e.to_string()))
     }
 
     fn g(&mut self) -> &mut DiffGraph {
@@ -211,6 +219,7 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             Select => {
                 let (c, a, b) = (self.node(&v[0])?, self.node(&v[1])?, self.node(&v[2])?);
+                self.one_node_shape("select", &[c, a, b])?;
                 self.g().select(c, a, b)
             }
             Unary(u) => {
@@ -219,10 +228,12 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             Binary(b) => {
                 let (x, y) = (self.node(&v[0])?, self.node(&v[1])?);
+                self.one_node_shape(DiffOp::Binary(b).name(), &[x, y])?;
                 self.g().binary(b, x, y)
             }
             Compare(d) => {
                 let (x, y) = (self.node(&v[0])?, self.node(&v[1])?);
+                self.one_node_shape("compare", &[x, y])?;
                 self.g().compare(d, x, y)
             }
             Scale => {
@@ -246,6 +257,9 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             Softmax => {
                 let x = self.node(&v[0])?;
+                if self.g().shape(x).is_empty() {
+                    return Err(self.ad_fail("E_TENSOR_SHAPE", "E_TENSOR_SHAPE: softmax needs rank >= 1".into()));
+                }
                 let ax = self.usize_of(&v[1])?;
                 self.g().softmax(x, ax)
             }
@@ -517,7 +531,7 @@ fn flatten_traced(g: &mut DiffGraph, v: &Value, t: &ArgTree, outs: &mut Vec<Node
             }
             _ => Err(bad()),
         },
-        ArgTree::Leaf { dtype, .. } => {
+        ArgTree::Leaf { dtype, shape, .. } => {
             let n = match v {
                 Value::Traced(n) => Ok(*n),
                 Value::Tensor(x) => Ok(g.constant((**x).clone())),
@@ -528,7 +542,14 @@ fn flatten_traced(g: &mut DiffGraph, v: &Value, t: &ArgTree, outs: &mut Vec<Node
                 Value::Bool(b) if *dtype == DType::Bool => g.scalar(DType::Bool, *b as u8 as f64),
                 _ => return Err(bad()),
             };
-            outs.push(n.map_err(|e| (e.code().to_string(), e.to_string()))?);
+            let id = n.map_err(|e| (e.code().to_string(), e.to_string()))?;
+            if g.dtype(id) != *dtype || g.shape(id) != shape.as_slice() {
+                return Err((
+                    "E_TENSOR_SHAPE".to_string(),
+                    format!("traced output has dtype {:?} and shape {:?}, expected {:?} and {:?}", g.dtype(id), g.shape(id), dtype, shape),
+                ));
+            }
+            outs.push(id);
             Ok(())
         }
     }

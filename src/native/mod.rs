@@ -6,7 +6,7 @@
 //! signatures and public types below must not change without updating the
 //! CLI and the differential tests.
 //!
-//! Effect strategy hints come from the IR: each handler clause carries a
+//! A handler clause is compiled by its
 //! [`ResumeKind`](crate::core_ir::ResumeKind) (`Never` = abort,
 //! `Tail` = direct/evidence passing, `Once`, `Many` = multi-shot). A back
 //! end that cannot run a clause shape returns [`NativeError`] with code
@@ -316,6 +316,70 @@ pub fn device_runtime(program: &Program) -> Result<Option<PathBuf>, NativeError>
     }
 }
 
+fn format_ir_type(program: &Program, ty: &crate::core_ir::IrType) -> String {
+    use crate::core_ir::IrType as T;
+    match ty {
+        T::Int => "Int".into(),
+        T::Float => "Float".into(),
+        T::Bool => "Bool".into(),
+        T::String => "String".into(),
+        T::Unit => "Unit".into(),
+        T::Never => "Never".into(),
+        T::I8 => "I8".into(),
+        T::I16 => "I16".into(),
+        T::I32 => "I32".into(),
+        T::U8 => "U8".into(),
+        T::U16 => "U16".into(),
+        T::U32 => "U32".into(),
+        T::U64 => "U64".into(),
+        T::F32 => "F32".into(),
+        T::Char => "Char".into(),
+        T::Bytes => "Bytes".into(),
+        T::Cap(e) => {
+            let name = program.effects.get(e.index()).map(|x| x.name.as_str()).unwrap_or("Cap");
+            format!("Cap({name})")
+        }
+        T::Array(elem) => format!("Array[{}]", format_ir_type(program, elem)),
+        T::Tuple(xs) => format!("({})", xs.iter().map(|x| format_ir_type(program, x)).collect::<Vec<_>>().join(", ")),
+        T::Record(fs) => {
+            let fields: Vec<String> = fs.iter().map(|(k, v)| format!("{k}: {}", format_ir_type(program, v))).collect();
+            format!("{{{}}}", fields.join(", "))
+        }
+        T::OpenRecord(..) => crate::eval::value::type_name(program, ty),
+        T::Adt(id, args) => {
+            let raw = program.types.get(id.index()).map(|t| t.name.as_str()).unwrap_or("Adt");
+            let name = raw.strip_prefix("std::").unwrap_or(raw);
+            if args.is_empty() {
+                name.to_string()
+            } else {
+                format!("{name}[{}]", args.iter().map(|a| format_ir_type(program, a)).collect::<Vec<_>>().join(", "))
+            }
+        }
+        T::Fn(ps, ret) => format!(
+            "({}) -> {}",
+            ps.iter().map(|p| format_ir_type(program, p)).collect::<Vec<_>>().join(", "),
+            format_ir_type(program, ret)
+        ),
+        T::Cont(ps, ret) => format!(
+            "Cont(({}) -> {})",
+            ps.iter().map(|p| format_ir_type(program, p)).collect::<Vec<_>>().join(", "),
+            format_ir_type(program, ret)
+        ),
+        T::Param(i) => format!("Param({i})"),
+        T::Erased => "Erased".into(),
+        T::Tensor(dt, dims) => format!("Tensor[{dt:?}, {dims:?}]"),
+        T::ParamValue(_) | T::TensorOf(..) | T::IndexSet(..) | T::Dtype(_) => crate::eval::value::type_name(program, ty),
+    }
+}
+
+fn canonical_handle_spec(program: &Program, ty: &crate::core_ir::IrType) -> crate::lir::ExportHandleSpec {
+    let kind_name = format_ir_type(program, ty);
+    // Type ids are unique within a library, and a handle never leaves its own.
+    let digest = crate::sha256::sha256(format!("{ty:?}").as_bytes());
+    let type_tag = u64::from_le_bytes(digest[..8].try_into().unwrap()) | 1;
+    crate::lir::ExportHandleSpec { kind_name, type_tag }
+}
+
 /// Core IR → MIR → LIR → C11 (`runtime_v2.h`).
 fn lower(program: &Program, opts: &NativeOptions) -> Result<Lowered, NativeError> {
     crate::core_ir::verify(program).map_err(|e| NativeError::new("E_INTERNAL_IR", e.join("; ")))?;
@@ -331,18 +395,27 @@ fn lower(program: &Program, opts: &NativeOptions) -> Result<Lowered, NativeError
     if opts.shared {
         for &fid in &program.exports {
             if let (Some(Some(sym)), Some(func)) = (lowered.fn_syms.get(fid.index()), program.functions.get(fid.index())) {
-                let offset = func.captures.len();
-                for (pi, (_, ty)) in func.params.iter().enumerate() {
-                    if let crate::core_ir::IrType::Tensor(dt, dims) = ty {
-                        lir.export_tensor_params.insert(
-                            (sym.clone(), offset + pi),
-                            crate::lir::ExportTensorSpec {
-                                dtype: kt_tensor_dtype_code(*dt),
-                                dims: dims.clone(),
+                let surface = program.export_surfaces.get(&fid);
+                let spec = |(kind_name, type_tag): &(String, u64)| crate::lir::ExportHandleSpec { kind_name: kind_name.clone(), type_tag: *type_tag };
+                let params = func
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(pi, (_, ty))| {
+                        let sp = surface.and_then(|s| s.params.get(pi));
+                        crate::lir::ExportParamAbi {
+                            handle: sp.map(|p| spec(&p.handle)).unwrap_or_else(|| canonical_handle_spec(program, ty)),
+                            tensor: match ty {
+                                crate::core_ir::IrType::Tensor(dt, dims) => Some(crate::lir::ExportTensorSpec { dtype: kt_tensor_dtype_code(*dt), dims: dims.clone() }),
+                                _ => None,
                             },
-                        );
-                    }
-                }
+                            half: sp.and_then(|p| p.half),
+                            fin: sp.and_then(|p| p.fin),
+                        }
+                    })
+                    .collect();
+                let result_handle = surface.map(|s| spec(&s.result_handle)).unwrap_or_else(|| canonical_handle_spec(program, &func.ret));
+                lir.export_abis.insert(sym.clone(), crate::lir::ExportAbi { params, result_handle });
             }
         }
     }

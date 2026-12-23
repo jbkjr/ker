@@ -181,7 +181,7 @@ fn law_free_names_resolve_in_the_declaring_module() {
     t.file("aa.ker", "pub fn verdict() -> Bool = false\npub trait Rule[a] {\n  fn pick(x: a) -> a\n  law false_one(x: a) {\n    let ignored = fn(verdict: Bool) { verdict }\n    verdict()\n  }\n}\n");
     let r = test_file(&t, "main.ker", "use aa\nfn verdict() -> Bool = true\nimpl aa::Rule[Int] { fn pick(x: Int) -> Int = x }\n");
     assert_ne!(r.code, 0, "{}", r.all());
-    assert!(r.all().contains("FAIL  law Rule[Int]::false_one"), "{}", r.all());
+    assert!(r.all().contains("FAIL  law aa::Rule[Int]::false_one"), "{}", r.all());
 
     // Packages: the law uses the dependency's private `check`; the root's
     // own `check` (always true) must not capture it.
@@ -198,9 +198,72 @@ fn law_free_names_resolve_in_the_declaring_module() {
     );
     let r = ker_in(&t, "app", &["test", "--no-cache"]);
     assert_ne!(r.code, 0, "{}", r.all());
-    assert!(r.all().contains("FAIL  law Monoid[Int]::checked"), "{}", r.all());
-    assert!(r.all().contains("FAIL  law Monoid[Int]::shadowy"), "{}", r.all());
+    assert!(r.all().contains("FAIL  law dep::Monoid[Int]::checked"), "{}", r.all());
+    assert!(r.all().contains("FAIL  law dep::Monoid[Int]::shadowy"), "{}", r.all());
     assert!(!r.all().contains("UNBOUND"), "{}", r.all());
+}
+
+#[test]
+fn cross_module_law_dot_calls_resolve_in_declaring_module() {
+    let t = Temp::new("law-dot");
+    t.file(
+        "tr.ker",
+        "pub trait Double[a] {\n  fn dbl(self: a) -> Int\n  law dbl_pos(x: a) { x.dbl() >= 0 }\n}\n",
+    );
+
+    // 1. Implementing module's own `fn dbl` (private or pub) must not capture `x.dbl()`.
+    let r = test_file(
+        &t,
+        "priv_shadow.ker",
+        "use tr::{Double}\nstruct N { v: Int }\nfn dbl(self: N) -> Int = 100\nimpl Double[N] { fn dbl(self: N) -> Int = -1 }\n",
+    );
+    assert_ne!(r.code, 0, "private fn dbl hijacked law dot-call: {}", r.all());
+    assert!(r.all().contains("FAIL  law tr::Double[N]::dbl_pos"), "{}", r.all());
+
+    let r = test_file(
+        &t,
+        "pub_shadow.ker",
+        "use tr::{Double}\npub struct N { v: Int }\npub fn dbl(self: N) -> Int = 100\nimpl Double[N] { fn dbl(self: N) -> Int = -1 }\n",
+    );
+    assert_ne!(r.code, 0, "pub fn dbl hijacked law dot-call: {}", r.all());
+    assert!(r.all().contains("FAIL  law tr::Double[N]::dbl_pos"), "{}", r.all());
+
+    // 2. Without importing `dbl` (only `Double`), `x.dbl()` still resolves in `tr`.
+    let r = test_file(
+        &t,
+        "no_import.ker",
+        "use tr::{Double}\nstruct N { v: Int }\nimpl Double[N] { fn dbl(self: N) -> Int = -1 }\n",
+    );
+    assert_ne!(r.code, 0, "{}", r.all());
+    assert!(r.all().contains("FAIL  law tr::Double[N]::dbl_pos"), "{}", r.all());
+    assert!(!r.all().contains("NO METHOD"), "{}", r.all());
+
+    // 3. A struct field named `dbl` in the implementing module must not trigger E_FIELD_CALL.
+    let r = test_file(
+        &t,
+        "field_shadow.ker",
+        "use tr::{Double}\nstruct N { dbl: Int }\nimpl Double[N] { fn dbl(self: N) -> Int = -1 }\n",
+    );
+    assert_ne!(r.code, 0, "{}", r.all());
+    assert!(r.all().contains("FAIL  law tr::Double[N]::dbl_pos"), "{}", r.all());
+    assert!(!r.all().contains("FIELD CALL"), "{}", r.all());
+}
+
+#[test]
+fn cross_module_laws_qualify_handle_clauses_and_local_fn_rows_and_bounds() {
+    let t = Temp::new("law-handle-local");
+    t.file(
+        "tr.ker",
+        "effect Ask { ask() -> Int }\ntrait LocalNum[b] { fn to_n(x: b) -> Int }\nimpl LocalNum[Int] { fn to_n(x: Int) -> Int = x }\npub trait Eval[a] {\n  fn eval_it(x: a) -> Int\n  law uses_handle(x: a) {\n    let k = handle ask() { ask() => resume(10) }\n    eval_it(x) == k\n  }\n  law uses_local_fn(x: a) {\n    fn f() -> Int ! Ask { ask() }\n    fn g(y: b) -> Int where LocalNum[b] { to_n(y) }\n    let k = handle f() { Ask::ask() => resume(g(10)) }\n    eval_it(x) == k\n  }\n}\n",
+    );
+    let r = test_file(
+        &t,
+        "app.ker",
+        "use tr::{Eval, eval_it}\nstruct S { v: Int }\nimpl Eval[S] { fn eval_it(x: S) -> Int = 10 }\n",
+    );
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(r.all().contains("ok    law tr::Eval[S]::uses_handle"), "{}", r.all());
+    assert!(r.all().contains("ok    law tr::Eval[S]::uses_local_fn"), "{}", r.all());
 }
 
 // ---------------------------------------------------------------------------
@@ -439,14 +502,13 @@ fn code_actions_synthesize_only_the_requested_holes() {
     let start = Instant::now();
     let holes = db.holes_in("p.ker", at, at);
     let took = start.elapsed();
-    assert_eq!(holes.len(), 1);
+    assert_eq!((holes.len(), holes[0].name.as_str(), holes[0].span.start), (1, "h0", at));
     assert!(!holes[0].candidates.is_empty());
     assert!(took.as_secs_f64() < 2.0, "one hole took {took:?}");
     for c in &holes[0].candidates {
         let mut filled = src.clone();
         filled.replace_range(holes[0].span.start..holes[0].span.end, &c.expr);
         assert!(ker::driver::check_str("p.ker", &filled).ok(), "`{}`", c.expr);
-        break;
     }
 
     // One function with ten holes, all requested.
@@ -481,6 +543,11 @@ fn hole_fills_never_break_callers() {
         let checked = ker::driver::check_str("p.ker", &filled);
         assert!(checked.ok(), "`{}`: {}", c.expr, checked.render());
     }
+    // Fills checked in place are limited by count, not by time, so the
+    // same request always offers the same few.
+    assert!(exprs.len() <= 4, "{exprs:?}");
+    let again = db.holes_in("p.ker", 0, src.len());
+    assert_eq!(again[0].candidates.iter().map(|c| c.expr.as_str()).collect::<Vec<_>>(), exprs);
     // A total function's self-recursion stays checked in its copies.
     let src = "total fn f(n: Int) -> Int { if n <= 0 { 0 } else { ?h } }\n";
     let mut db = KerdDb::new();

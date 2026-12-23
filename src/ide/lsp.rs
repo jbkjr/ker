@@ -242,9 +242,16 @@ fn pos(line: usize, character: usize) -> Json {
     Json::obj().with("line", line).with("character", character)
 }
 fn range(text: &str, span: Span) -> Json {
-    let (l, c) = position(text, span.start);
-    let (el, ec) = position(text, span.end);
-    Json::obj().with("start", pos(l, c)).with("end", pos(el, ec))
+    ranges(text)(span)
+}
+/// [`range`] for many spans of one text, which is indexed once.
+fn ranges(text: &str) -> impl Fn(Span) -> Json + '_ {
+    let lines = crate::span::LineIndex::new(text);
+    move |span| {
+        let (l, c) = lines.utf16_position(text, span.start);
+        let (el, ec) = lines.utf16_position(text, span.end);
+        Json::obj().with("start", pos(l, c)).with("end", pos(el, ec))
+    }
 }
 fn read_pos(p: &Json) -> Option<(usize, usize)> {
     Some((usize::try_from(p.get("line")?.as_i64()?).ok()?, usize::try_from(p.get("character")?.as_i64()?).ok()?))
@@ -285,6 +292,18 @@ fn capabilities() -> Json {
                 .with("workspace", Json::obj().with("workspaceFolders", Json::obj().with("supported", true).with("changeNotifications", true))),
         )
         .with("serverInfo", Json::obj().with("name", "kerd").with("version", env!("CARGO_PKG_VERSION")))
+}
+
+/// Whether two folder paths name the same place, textually or on disk.
+fn same_root(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let la = crate::ide::kerd::lexical_normalize(a);
+    let lb = crate::ide::kerd::lexical_normalize(b);
+    if la.is_some() && la == lb {
+        return true;
+    }
+    let ca = la.as_deref().unwrap_or(a).canonicalize().ok();
+    let cb = lb.as_deref().unwrap_or(b).canonicalize().ok();
+    ca.is_some() && ca == cb
 }
 
 /// The workspace roots an `initialize` request authorizes: `rootUri` and
@@ -465,7 +484,7 @@ impl LspServer {
                         event.and_then(|e| e.get(key)).and_then(Json::as_array).unwrap_or(&[]).iter().filter_map(|f| f.get("uri")?.as_str()).filter_map(file_uri_path).map(std::path::PathBuf::from).collect()
                     };
                     let removed = uris("removed");
-                    roots.retain(|r| !removed.contains(r));
+                    roots.retain(|r| !removed.iter().any(|rem| same_root(r, rem)));
                     roots.extend(uris("added"));
                     let confine = Confine::roots(roots);
                     self.db.set_confine(confine);
@@ -640,6 +659,7 @@ impl LspServer {
     }
 
     fn document_symbols(&mut self, uri: &str, text: &str) -> Json {
+        let range = ranges(text);
         Json::Array(
             self.db
                 .symbols(uri)
@@ -653,7 +673,7 @@ impl LspServer {
                         "type" => 5,
                         _ => 13,
                     };
-                    Json::obj().with("name", s.name).with("detail", s.signature).with("kind", kind).with("range", range(text, s.span)).with("selectionRange", range(text, s.selection_span))
+                    Json::obj().with("name", s.name).with("detail", s.signature).with("kind", kind).with("range", range(s.span)).with("selectionRange", range(s.selection_span))
                 })
                 .collect(),
         )
@@ -702,7 +722,19 @@ impl LspServer {
     }
 
     fn completion(&mut self, uri: &str, text: &str, line: usize, col: usize, offset: usize) -> Json {
-        let start = text[..offset].char_indices().rev().find(|(_, c)| !c.is_alphanumeric() && *c != '_' && *c != ':' && *c != '?').map(|(i, c)| i + c.len_utf8()).unwrap_or(0);
+        let bytes = text.as_bytes();
+        let mut start = offset;
+        while start > 0 {
+            let ch = text[..start].chars().next_back().unwrap();
+            let prev = start - ch.len_utf8();
+            if ch.is_alphanumeric() || ch == '_' || ch == '?' {
+                start = prev;
+            } else if ch == ':' && prev > 0 && bytes[prev - 1] == b':' {
+                start = prev - 1;
+            } else {
+                break;
+            }
+        }
         let prefix = &text[start..offset];
         let hole = self.db.checked(uri).and_then(|c| c.holes().iter().find(|h| h.source == c.entry && h.span.start <= offset && offset <= h.span.end).map(|h| h.span));
         Json::Array(
@@ -766,6 +798,7 @@ impl LspServer {
         }
         // v1.2 (Fable): every compiler repair, labelled by applicability.
         let digest = crate::sha256::sha256_hex(text.as_bytes());
+        let range = ranges(text);
         for d in self.db.diagnostics(uri) {
             if d.span.end < lo || d.span.start > hi {
                 continue;
@@ -776,7 +809,7 @@ impl LspServer {
                     continue;
                 }
                 let (label, preferred) = applicability(&rep.applicability);
-                let diag = Json::obj().with("range", range(text, d.span)).with("severity", severity(d.severity)).with("code", d.code.as_str()).with("source", "ker").with("message", d.message.as_str());
+                let diag = Json::obj().with("range", range(d.span)).with("severity", severity(d.severity)).with("code", d.code.as_str()).with("source", "ker").with("message", d.message.as_str());
                 actions.push(
                     Json::obj()
                         .with("title", format!("{}{}", rep.description, label))
@@ -817,13 +850,14 @@ impl LspServer {
                         })
                         .collect(),
                 ),
-                None => Json::Array(
+                None => Json::Array({
+                    let range = ranges(&text);
                     self.db
                         .diagnostics(&uri)
                         .into_iter()
-                        .map(|d| Json::obj().with("range", range(&text, d.span)).with("severity", severity(d.severity)).with("code", d.code).with("source", "ker").with("message", d.message))
-                        .collect(),
-                ),
+                        .map(|d| Json::obj().with("range", range(d.span)).with("severity", severity(d.severity)).with("code", d.code).with("source", "ker").with("message", d.message))
+                        .collect()
+                }),
             };
             if force == Some(uri.as_str()) || self.published.get(&uri) != Some(&diagnostics) {
                 self.published.insert(uri.clone(), diagnostics.clone());

@@ -222,12 +222,16 @@ fn own_override_hides_its_fields_from_that_traits_search() {
     runs_both(&t, "q01.ker", "ok\n");
     let r = ker(&t, "", &["test", "--no-cache", t.path("q01.ker").to_str().unwrap()]);
     assert!(r.code == 0 && r.out.contains("1 passed, 0 failed"), "q01 test: {}", r.all());
-    // h2: without its own impl, `NoEq`'s `Box[Int]` field needs the generic impl.
-    t.file("h2.ker", "struct Box[t] { x: t }\nimpl Eq[Box[t]] where Eq[t] {\n  fn eq(a: Box[t], b: Box[t]) -> Bool = a.x == b.x\n}\nstruct NoEq { b: Box[Int], tag: Int }\nfn main() {\n  println(\"field {NoEq { b: Box { x: 1 }, tag: 0 } == NoEq { b: Box { x: 2 }, tag: 0 }}\")\n}\n");
-    for b in ["--eval", "--native"] {
-        let r = ker(&t, "", &["run", b, t.path("h2.ker").to_str().unwrap()]);
-        assert!(r.code != 0 && r.all().contains("UNSUPPORTED RUNTIME"), "h2 {b}: {}", r.all());
-    }
+    // h2: without its own impl, `NoEq`'s `Box[Int]` field uses the generic
+    // impl at `Box[Int]`, and each instantiation of a generic `Show` or
+    // `Ord` impl runs inside containers.
+    t.file("h2.ker", "struct Box[t] { x: t }\nimpl Eq[Box[t]] where Eq[t] {\n  fn eq(a: Box[t], b: Box[t]) -> Bool = true\n}\nstruct NoEq { b: Box[Int], tag: Int }\nfn main() {\n  println(\"field {NoEq { b: Box { x: 1 }, tag: 0 } == NoEq { b: Box { x: 2 }, tag: 0 }}\")\n}\n");
+    runs_both(&t, "h2.ker", "field true\n");
+    t.file(
+        "generic.ker",
+        "struct Box[t] { x: t }\nimpl Show[Box[t]] where Show[t] {\n  fn show(a: Box[t]) -> String = \"B<\" ++ show(a.x) ++ \">\"\n}\nimpl Ord[Box[t]] where Ord[t] {\n  fn cmp(a: Box[t], b: Box[t]) -> Ordering = cmp(b.x, a.x)\n}\nfn main() {\n  println(show([Box { x: 1 }, Box { x: 2 }]))\n  println(\"{(Box { x: \"s\" }, [Box { x: 1.5 }])}\")\n  println(\"{cmp([Box { x: 1 }], [Box { x: 2 }])} {[Box { x: \"a\" }] < [Box { x: \"b\" }]}\")\n  println(show(sort([Box { x: 1 }, Box { x: 3 }, Box { x: 2 }])))\n}\n",
+    );
+    runs_both(&t, "generic.ker", "[B<1>, B<2>]\n(B<\"s\">, [B<1.5>])\nGreater false\n[B<3>, B<2>, B<1>]\n");
     // `W`'s `Eq` impl does not hide its `Inner` from `show`.
     t.file(
         "show.ker",
@@ -441,6 +445,6 @@ fn trait_laws_name_a_third_module_by_path() {
     let p = t.file("main.ker", "use aa\nimpl aa::Rule[Int] { fn pick(x: Int) -> Int = x }\nfn main() -> Unit ! Console { println(\"ok\") }\n");
     let r = ker(&t, "", &["test", "--no-cache", p.to_str().unwrap()]);
     assert_eq!(r.code, 0, "{}", r.all());
-    assert!(r.all().contains("ok    law Rule[Int]::annot ("), "{}", r.all());
+    assert!(r.all().contains("ok    law aa::Rule[Int]::annot ("), "{}", r.all());
     runs_both(&t, "main.ker", "ok\n");
 }

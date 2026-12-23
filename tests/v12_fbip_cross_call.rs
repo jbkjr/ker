@@ -1199,3 +1199,776 @@ fn single_block_straight_helper_respects_cumulative_instruction_budget() {
     let bytes = std::fs::metadata(&c_path).unwrap().len();
     assert!(bytes < 350_000, "single-block helper escaped instruction budget: emitted C was {bytes} bytes");
 }
+
+#[test]
+fn mutual_tail_calls_do_not_infer_an_unprovable_unique_result() {
+    let t = Temp::new("mutual-tailcall");
+    let src = r#"use std::list::{List, Cons, Nil}
+
+effect Ping { ping() -> Unit }
+
+fn peek(xs: List[Int]) -> Int {
+  match xs {
+    Nil => 0,
+    Cons(h, _) => h,
+  }
+}
+
+fn step_a(n: Int, acc: List[Int]) -> List[Int] ! Ping {
+  ping()
+  if n <= 0 {
+    let _ = peek(acc)
+    acc
+  } else {
+    step_b(n - 1, Cons(n, acc))
+  }
+}
+
+fn step_b(n: Int, acc: List[Int]) -> List[Int] ! Ping {
+  ping()
+  if n <= 0 { acc } else { step_a(n - 1, Cons(n, acc)) }
+}
+
+fn tri_a(n: Int, acc: List[Int]) -> List[Int] ! Ping {
+  ping()
+  if n <= 0 {
+    let _ = peek(acc)
+    acc
+  } else {
+    tri_b(n - 1, Cons(n, acc))
+  }
+}
+
+fn tri_b(n: Int, acc: List[Int]) -> List[Int] ! Ping {
+  ping()
+  if n <= 0 { acc } else { tri_c(n - 1, Cons(n, acc)) }
+}
+
+fn tri_c(n: Int, acc: List[Int]) -> List[Int] ! Ping {
+  ping()
+  if n <= 0 { acc } else { tri_a(n - 1, Cons(n, acc)) }
+}
+
+fn tri_entry(n: Int) -> List[Int] ! Ping {
+  tri_b(n, Nil)
+}
+
+fn main() ! Console {
+  let r1 = handle step_b(4, Nil) { ping() => resume() }
+  let r2 = handle step_a(3, Nil) { ping() => resume() }
+  let r3 = handle tri_entry(5) { ping() => resume() }
+  println(show(r1))
+  println(show(r2))
+  println(show(r3))
+}
+"#;
+    let f = t.file("mutual_tailcall.ker", src);
+    let r = ok(&f, &[]);
+    assert_eq!(
+        r.out,
+        "Cons(1, Cons(2, Cons(3, Cons(4, Nil))))\n\
+         Cons(1, Cons(2, Cons(3, Nil)))\n\
+         Cons(1, Cons(2, Cons(3, Cons(4, Cons(5, Nil)))))\n"
+    );
+}
+
+#[test]
+fn fbip0_refuses_allocating_list_sort_and_parse_float() {
+    let t = Temp::new("fbip-alloc");
+    let cases = [
+        (
+            "sort_int",
+            r#"use std::list::{List, Cons, Nil}
+@fbip(0)
+fn sort_shared(xs: List[Int]) -> Int {
+  let s = list::sort(xs)
+  list::len(s) + list::len(xs)
+}
+fn main() ! Console {
+  let xs = Cons(3, Cons(1, Cons(2, Nil)))
+  println(show(sort_shared(xs)))
+}
+"#,
+            "sort_shared",
+        ),
+        (
+            "sort_float",
+            r#"use std::list::{List, Cons, Nil}
+@fbip(0)
+fn sort_shared(xs: List[Float]) -> Int {
+  let s = list::sort(xs)
+  list::len(s) + list::len(xs)
+}
+fn main() ! Console {
+  let xs = Cons(3.0, Cons(1.0, Cons(2.0, Nil)))
+  println(show(sort_shared(xs)))
+}
+"#,
+            "sort_shared",
+        ),
+        (
+            "sort_string",
+            r#"use std::list::{List, Cons, Nil}
+@fbip(0)
+fn sort_shared(p: (List[String], Int)) -> Int {
+  let s = list::sort(p.0)
+  list::len(s) + list::len(p.0)
+}
+fn main() ! Console {
+  let p = (Cons("b", Cons("a", Nil)), 1)
+  println(show(sort_shared(p)))
+}
+"#,
+            "sort_shared",
+        ),
+        (
+            "sort_bytes",
+            r#"use std::list::{List, Cons, Nil}
+@fbip(0)
+fn sort_shared(p: (List[Bytes], Int)) -> Int {
+  let s = list::sort(p.0)
+  list::len(s) + list::len(p.0)
+}
+fn main() ! Console {
+  let p = (Cons(bytes::from_string("b"), Cons(bytes::from_string("a"), Nil)), 1)
+  println(show(sort_shared(p)))
+}
+"#,
+            "sort_shared",
+        ),
+        (
+            "sort_wrapper",
+            r#"use std::list::{List, Cons, Nil}
+fn sort_wrap(xs: List[Int]) -> List[Int] { list::sort(xs) }
+@fbip(0)
+fn caller(xs: List[Int]) -> Int {
+  let s = sort_wrap(xs)
+  list::len(s) + list::len(xs)
+}
+fn main() ! Console {
+  let xs = Cons(3, Cons(1, Cons(2, Nil)))
+  println(show(caller(xs)))
+}
+"#,
+            "caller",
+        ),
+        (
+            "parse_float_reuse",
+            r#"use std::prim
+@fbip(0)
+fn sneaky_parse(opt: Option[Float], s: String) -> Option[Float] {
+  match opt {
+    Some(_) => prim::parse_float(s),
+    None => None,
+  }
+}
+fn main() ! Console {
+  let s = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001.5"
+  println(show(sneaky_parse(Some(0.0), s)))
+}
+"#,
+            "sneaky_parse",
+        ),
+    ];
+    for (name, src, fn_name) in cases {
+        let f = t.file(&format!("{name}.ker"), src);
+        let o = ker(&["run", "--native-only", "--asan"], &f);
+        let err = text(&o.stderr);
+        assert_ne!(
+            o.status.code(),
+            Some(0),
+            "{name}: allocating call inside @fbip(0) unexpectedly compiled:\nstdout:\n{}\nstderr:\n{err}",
+            text(&o.stdout)
+        );
+        assert!(
+            err.contains("error[E_FBIP]") && err.contains(fn_name),
+            "{name}: expected E_FBIP blaming {fn_name}:\n{err}"
+        );
+    }
+}
+
+#[test]
+fn fbip_is_enforced_on_trait_default_methods() {
+    let t = Temp::new("trait-default-fbip");
+
+    let alloc_direct = r#"type L = Nil | Cons(Int, L)
+
+trait T[a] {
+  @fbip(0)
+  fn make(x: a) -> L {
+    Cons(1, Cons(2, Nil))
+  }
+}
+
+struct S {}
+impl T[S] {}
+
+fn main() ! Console {
+  match (S {}).make() {
+    Nil => println("0"),
+    Cons(h, _) => println(show(h)),
+  }
+}
+"#;
+    let f = t.file("alloc_direct.ker", alloc_direct);
+    let o = ker(&["run", "--native-only", "--asan"], &f);
+    let err = text(&o.stderr);
+    assert_ne!(o.status.code(), Some(0), "allocating @fbip(0) trait default compiled:\n{err}");
+    assert!(err.contains("error[E_FBIP]") && err.contains("T.make"), "expected E_FBIP on T.make:\n{err}");
+
+    let alloc_generic = r#"type L = Nil | Cons(Int, L)
+
+trait T[a] {
+  @fbip(0)
+  fn make(x: a) -> L {
+    Cons(1, Cons(2, Nil))
+  }
+}
+
+impl T[Int] {}
+
+fn call_it(x: a) -> L where T[a] { x.make() }
+
+fn main() ! Console {
+  println(show(call_it(1)))
+}
+"#;
+    let f2 = t.file("alloc_generic.ker", alloc_generic);
+    let o2 = ker(&["run", "--native-only", "--asan"], &f2);
+    let err2 = text(&o2.stderr);
+    assert_ne!(o2.status.code(), Some(0), "generic call to allocating @fbip(0) trait default compiled:\n{err2}");
+    assert!(err2.contains("error[E_FBIP]") && err2.contains("T.make"), "expected E_FBIP on T.make:\n{err2}");
+
+    let reuse_shared = r#"use std::list::{List, Cons, Nil}
+
+trait Bump[a] {
+  @fbip(0)
+  fn bump_head(x: a, xs: List[Int]) -> List[Int] {
+    match xs {
+      Nil => Nil,
+      Cons(h, rest) => Cons(h + 1, rest),
+    }
+  }
+}
+
+struct S {}
+impl Bump[S] {}
+
+fn main() ! Console {
+  let xs = Cons(10, Cons(20, Nil))
+  let ys = (S {}).bump_head(xs)
+  println(show(list::len(xs) + list::len(ys)))
+}
+"#;
+    let f3 = t.file("reuse_shared.ker", reuse_shared);
+    let o3 = ker(&["run", "--native-only", "--asan"], &f3);
+    let err3 = text(&o3.stderr);
+    assert_ne!(o3.status.code(), Some(0), "shared arg to @fbip(0) trait default compiled:\n{err3}");
+    assert!(err3.contains("error[E_FBIP]"), "expected E_FBIP on shared call:\n{err3}");
+
+    let reuse_unique = r#"use std::list::{List, Cons, Nil}
+
+trait Bump[a] {
+  @fbip(0)
+  fn bump_head(x: a, xs: List[Int]) -> List[Int] {
+    match xs {
+      Nil => Nil,
+      Cons(h, rest) => Cons(h + 1, rest),
+    }
+  }
+}
+
+struct S {}
+impl Bump[S] {}
+
+fn main() ! {Console, RuntimeStats} {
+  let xs = Cons(10, Cons(20, Nil))
+  let lbl = "trait_bump"
+  bench_reset_stats()
+  let ys = (S {}).bump_head(xs)
+  bench_report_stats(lbl)
+  println(show(ys))
+}
+"#;
+    let f4 = t.file("reuse_unique.ker", reuse_unique);
+    let r4 = ok(&f4, &[]);
+    assert_eq!(r4.out, "Cons(11, Cons(20, Nil))\n");
+    assert_eq!(cells(&r4.native, "trait_bump"), (0, 1));
+}
+
+#[test]
+fn slot_updates_stay_correct_across_a_multi_resume() {
+    let t = Temp::new("slot_multi");
+
+    // 1. Smallest case (Array[Bool]) with effectful helper between ArrayGet and ArraySet.
+    let bool_slot = r#"effect Flip { multi flip() -> Bool }
+fn f() -> Bool ! Flip { flip() }
+fn step(a: Array[Bool]) -> Int ! Flip {
+  let _ = a[0]
+  let b = f()
+  if set_at(a, 0, b)[0] { 1 } else { 2 }
+}
+fn main() ! Console {
+  println(show(handle step([false]) { flip() => resume(true) + resume(false) }))
+}
+"#;
+    let r1 = ok(&t.file("bool_slot.ker", bool_slot), &[]);
+    assert_eq!(r1.out, "3\n");
+
+    // 2. Nested Array[Array[Int]] and Array[String] mutated across multi resume (0 leaks).
+    let nested_slot = r#"effect Flip { multi flip() -> Int }
+fn pick() -> Int ! Flip { flip() }
+fn update_grid(g: Array[Array[Int]]) -> Int ! Flip {
+  let row = g[0]
+  let delta = pick()
+  let row2 = set_at(row, 0, row[0] + delta)
+  let g2 = set_at(g, 0, row2)
+  g2[0][0]
+}
+fn update_strs(xs: Array[String]) -> String ! Flip {
+  let old = xs[0]
+  let tag = show(pick())
+  let xs2 = set_at(xs, 0, old ++ ":" ++ tag)
+  xs2[0]
+}
+fn main() ! Console {
+  let n = handle update_grid([[10, 20]]) { flip() => resume(1) + resume(100) }
+  let s = handle update_strs(["hi"]) { flip() => resume(1) ++ "|" ++ resume(2) }
+  println("{n} {s}")
+}
+"#;
+    let r2 = ok(&t.file("nested_slot.ker", nested_slot), &[]);
+    assert_eq!(r2.out, "121 hi:1|hi:2\n");
+
+    // A resume between or after the takes of a nested update: each
+    // resumption writes back into its own copy of every taken array.
+    let nested_take = r#"effect Flip { multi flip() -> Int }
+fn pick() -> Int ! Flip { flip() }
+fn inner_then_resume(g: Array[Array[Array[Int]]]) -> Int ! Flip {
+  let row = g[0]
+  let cell = row[1]
+  let d = pick()
+  let g2 = set_at(g, 0, set_at(row, 1, set_at(cell, 0, cell[0] + d)))
+  g2[0][1][0] * 1000 + g2[0][0][0]
+}
+fn resume_then_inner(g: Array[Array[Array[Int]]]) -> Int ! Flip {
+  let row = g[0]
+  let d = pick()
+  let cell = row[1]
+  let g2 = set_at(g, 0, set_at(row, 1, set_at(cell, 0, cell[0] + d)))
+  g2[0][1][0] * 1000 + g2[0][0][0]
+}
+fn main() ! Console {
+  let a = handle inner_then_resume([[[1], [10]]]) { flip() => resume(1) + resume(100) }
+  let b = handle resume_then_inner([[[2], [20]]]) { flip() => resume(1) + resume(100) }
+  println("{a} {b}")
+}
+"#;
+    let r_nested = ok(&t.file("nested_take.ker", nested_take), &[]);
+    assert_eq!(r_nested.out, "121002 141004\n");
+
+    // 3. Control: pure helper between ArrayGet and ArraySet still reuses nested array in place (0 allocs).
+    let pure_ctrl = r#"fn inc(x: Int) -> Int { x + 1 }
+fn bump_row(g: Array[Array[Int]]) -> Array[Array[Int]] {
+  let row = g[0]
+  let row2 = set_at(row, 0, inc(row[0]))
+  set_at(g, 0, row2)
+}
+fn main() ! {Console, RuntimeStats} {
+  let g = [[10, 20], [30, 40]]
+  let lbl = "pure_slot"
+  bench_reset_stats()
+  let g2 = bump_row(g)
+  bench_report_stats(lbl)
+  println(show(g2[0][0]))
+}
+"#;
+    let r3 = ok(&t.file("pure_ctrl.ker", pure_ctrl), &[]);
+    assert_eq!(r3.out, "11\n");
+    assert_eq!(stats(&r3.native, "pure_slot")["allocs"], 0, "pure slot_update should keep 0 allocs: {:?}", stats(&r3.native, "pure_slot"));
+}
+
+#[test]
+fn chained_fbip0_calls_keep_a_unique_result() {
+    let t = Temp::new("fbip_chain");
+
+    // 1. Positive cases: chaining @fbip(0) recursive `bump`, `@fbip(0)` identity `id_l`,
+    //    `@fbip(0)` tail-recursive `rev(xs, acc)`, unannotated `rev_plain` -> `@fbip(0) rev`,
+    //    recursive builder `make(3)` -> `@fbip(0) rev`, and mixed-arity `Tree` `inc_tree(inc_tree(tr))`.
+    let ok_src = r#"use std::list::{List, Cons, Nil}
+
+type Tree = Leaf(Int) | Branch(Tree, Tree)
+
+@fbip(0)
+fn id_l(xs: List[Int]) -> List[Int] { xs }
+
+@fbip(0)
+fn bump(xs: List[Int]) -> List[Int] {
+  match xs {
+    Nil => Nil,
+    Cons(h, t) => Cons(h + 1, bump(t)),
+  }
+}
+
+@fbip(0)
+fn rev(xs: List[Int], acc: List[Int]) -> List[Int] {
+  match xs {
+    Nil => acc,
+    Cons(h, t) => rev(t, Cons(h, acc)),
+  }
+}
+
+fn rev_plain(xs: List[Int], acc: List[Int]) -> List[Int] {
+  match xs {
+    Nil => acc,
+    Cons(h, t) => rev_plain(t, Cons(h, acc)),
+  }
+}
+
+fn make_list(n: Int) -> List[Int] {
+  if n <= 0 { Nil } else { Cons(n, make_list(n - 1)) }
+}
+
+@fbip(0)
+fn inc_tree(tr: Tree) -> Tree {
+  match tr {
+    Leaf(x) => Leaf(x + 1),
+    Branch(l, r) => Branch(inc_tree(l), inc_tree(r)),
+  }
+}
+
+fn main() ! {Console, RuntimeStats} {
+  let a0 = Cons(1, Cons(2, Nil))
+  let lbl_a = "bump_chain"
+  bench_reset_stats()
+  let a = bump(bump(id_l(a0)))
+  bench_report_stats(lbl_a)
+
+  let b0 = Cons(1, Cons(2, Cons(3, Nil)))
+  let lbl_b = "rev_chain"
+  bench_reset_stats()
+  let b = rev(rev(b0, Nil), Nil)
+  bench_report_stats(lbl_b)
+
+  let c0 = Cons(10, Cons(20, Cons(30, Nil)))
+  let lbl_c = "plain_to_fbip"
+  bench_reset_stats()
+  let c = rev(rev_plain(c0, Nil), Nil)
+  bench_report_stats(lbl_c)
+
+  let d = rev(make_list(3), Nil)
+
+  let t0 = Branch(Leaf(1), Leaf(2))
+  let lbl_t = "tree_chain"
+  bench_reset_stats()
+  let t1 = inc_tree(inc_tree(t0))
+  bench_report_stats(lbl_t)
+
+  println("{show(a)} | {show(b)} | {show(c)} | {show(d)} | {show(t1)}")
+}
+"#;
+    let f = t.file("chain_ok.ker", ok_src);
+    let r = ok(&f, &[]);
+    assert_eq!(
+        r.out,
+        "Cons(3, Cons(4, Nil)) | \
+         Cons(1, Cons(2, Cons(3, Nil))) | \
+         Cons(10, Cons(20, Cons(30, Nil))) | \
+         Cons(1, Cons(2, Cons(3, Nil))) | \
+         Branch(Leaf(3), Leaf(4))\n"
+    );
+    assert_eq!(cells(&r.native, "bump_chain"), (0, 4));
+    assert_eq!(cells(&r.native, "rev_chain"), (0, 6));
+    assert_eq!(cells(&r.native, "plain_to_fbip"), (0, 6));
+    assert_eq!(cells(&r.native, "tree_chain"), (0, 6));
+
+    // 2. Soundness negative controls: shared accumulator or shared intermediate must still fail.
+    let bad_cases = [
+        (
+            "shared_acc",
+            r#"use std::list::{List, Cons, Nil}
+@fbip(0)
+fn bump(xs: List[Int]) -> List[Int] {
+  match xs { Nil => Nil, Cons(h, t) => Cons(h + 1, bump(t)) }
+}
+@fbip(0)
+fn rev(xs: List[Int], acc: List[Int]) -> List[Int] {
+  match xs { Nil => acc, Cons(h, t) => rev(t, Cons(h, acc)) }
+}
+fn main() ! Console {
+  let xs = Cons(1, Nil)
+  let acc = Cons(9, Nil)
+  let r = bump(rev(xs, acc))
+  println("{show(r)} {show(acc)}")
+}
+"#,
+        ),
+        (
+            "shared_intermediate",
+            r#"use std::list::{List, Cons, Nil}
+@fbip(0)
+fn bump(xs: List[Int]) -> List[Int] {
+  match xs { Nil => Nil, Cons(h, t) => Cons(h + 1, bump(t)) }
+}
+fn main() ! Console {
+  let y = bump(Cons(1, Nil))
+  let z = bump(y)
+  println("{show(y)} {show(z)}")
+}
+"#,
+        ),
+    ];
+    for (name, src) in bad_cases {
+        let bf = t.file(&format!("{name}.ker"), src);
+        let o = ker(&["run", "--native-only", "--asan"], &bf);
+        let err = text(&o.stderr);
+        assert_ne!(o.status.code(), Some(0), "{name}: shared chain unexpectedly compiled:\n{err}");
+        assert!(err.contains("error[E_FBIP]"), "{name}: expected E_FBIP:\n{err}");
+    }
+}
+
+#[test]
+fn nested_array_updates_stay_in_place_across_calls_that_keep_their_effects() {
+    let t = Temp::new("slot_pure_calls");
+    let program = |decls: &str, step: &str, main: &str| {
+        format!(
+            "{decls}\nfn bump(g: Array[Array[Int]], n: Int) -> Int {{\n  if n <= 0 {{ g[0][0] }} else {{\n    let row = g[0]\n    let v = {step}\n    bump(set_at(g, 0, set_at(row, 0, v)), n - 1)\n  }}\n}}\nfn main() ! {{Console, RuntimeStats}} {{\n  {main}\n  let g = [array::range(0, 8)]\n  bench_reset_stats()\n  let ans = bump(g, 50)\n  bench_report_stats(\"loop\")\n  println(show(ans))\n}}\n"
+        )
+    };
+    let handled = program("fn helper(x: Int) -> Int { handle { x + 1 } { throw(_) => 0 } }", "helper(row[0])", "");
+    let other_eq = program(
+        "struct Foo { x: Int }\nimpl Eq[Foo] { fn eq(a: Foo, b: Foo) -> Bool { handle { a.x == b.x } { throw(_) => false } } }\nfn one(b: Bool) -> Int { 1 }",
+        "row[0] + one(row[0] == 0)",
+        "let _ = [Foo { x: 1 }] == [Foo { x: 1 }]",
+    );
+    let unrelated_multi = program(
+        "effect Choice { multi branch() -> Bool }\nfn helper(x: Int) -> Int { handle { x + 1 } { throw(_) => 0 } }",
+        "helper(row[0])",
+        "let _ = handle { branch() } { branch() => resume(true) or resume(false) }",
+    );
+    for (name, src) in [("handled", handled), ("other_eq", other_eq), ("unrelated_multi", unrelated_multi)] {
+        let r = both(&t.file(&format!("{name}.ker"), &src), &[]);
+        assert_eq!((r.code, strip_stats_lines(&r.out).trim()), (0, "50"), "{name}");
+        // At most the first update copies a row.
+        assert!(stats(&r.native, "loop")["allocs"] <= 1, "{name}: {:?}", stats(&r.native, "loop"));
+    }
+}
+
+#[test]
+fn a_dropped_continuation_without_finally_leaves_callers_as_loops() {
+    let t = Temp::new("clause_end_loop");
+    let src = r#"use std::list::{List, Cons, Nil}
+effect Pick { ctl pick() -> Int }
+effect Other { ctl oth() -> Int }
+effect Esc { esc() -> Never }
+fn other() -> Int { handle { oth() } { oth() => resume(1) + 1 } }
+fn drop_k(k: (Int) -> Int ! {Esc, Diverge}) -> Int { 99 }
+fn no_pick(x: Int) -> Int ! {Pick, Esc} { if x == -99 { esc() } else { x + 1 } }
+fn wrap(x: Int) -> Int ! Esc { handle { no_pick(x) } { pick() => drop_k(fn(v) { resume(v) }) } }
+@tco
+fn build(n: Int) -> List[Int] ! Esc { if n <= 0 { Nil } else { Cons(wrap(n), build(n - 1)) } }
+fn main() ! Console {
+  println(show(other()))
+  println(show(handle { list::len(build(2000)) } { esc() => -1 }))
+}
+"#;
+    let r = both(&t.file("main.ker", src), &[]);
+    assert_eq!((r.code, r.out.as_str()), (0, "2\n2000\n"));
+}
+
+#[test]
+fn a_regular_recursive_type_may_hold_a_large_finite_type() {
+    let t = Temp::new("wide_arg");
+    let wide = r#"use std::list::{List, Cons, Nil}
+struct P[a, b] { l: a, r: b }
+fn dup(x: a) -> P[a, a] { P { l: x, r: x } }
+type Even[x] = EZero | ESucc(x, Odd[x])
+type Odd[x] = OSucc(x, Even[x])
+fn main() ! Console {
+  let big = dup(dup(dup(dup(dup(dup(dup(dup(dup(dup(1))))))))))
+  let ev = ESucc(big, OSucc(big, EZero))
+  println(show((list::len(Cons(big, Nil)), match ev { EZero => 0, ESucc(_, _) => 1 })))
+}
+"#;
+    let r = both(&t.file("wide.ker", wide), &[]);
+    assert_eq!((r.code, r.out.as_str()), (0, "(1, 1)\n"));
+    // One that keeps growing is still refused.
+    let nest = "type Nest[a] = Flat(a) | Deep(Nest[(a, a)])\nfn f(n: Nest[Int]) -> Int { match n { Flat(x) => x, Deep(_) => 0 } }\nfn main() ! Console { println(show(f(Flat(3)))) }\n";
+    let o = ker(&["run", "--native-only"], &t.file("nest.ker", nest));
+    assert!(text(&o.stderr).contains("(a nested data type); native code cannot specialize it"), "{}", text(&o.stderr));
+    // So is a regular family with too many instantiations to specialize
+    // (named at the first level past the bound), which the evaluator runs.
+    let mut tower = String::from("type T0[a] = A0(a)\n");
+    for k in 1..=24 {
+        tower.push_str(&format!("type T{k}[a] = A{k}(T{}[(a, a)]) | B{k}(T{}[Array[a]])\n", k - 1, k - 1));
+    }
+    let mut value = format!("A0({}1{})", "[".repeat(24), "]".repeat(24));
+    for k in 1..=24 {
+        value = format!("B{k}({value})");
+    }
+    tower.push_str(&format!("fn f(t: T24[Int]) -> Int {{ match t {{ A24(_) => 0, B24(_) => 1 }} }}\nfn main() ! Console {{ println(show(f({value}))) }}\n"));
+    let f = t.file("tower.ker", &tower);
+    let o = ker(&["run", "--native-only"], &f);
+    assert!(text(&o.stderr).contains("`T10[a]` can hold too many differently instantiated data types; native code cannot specialize it"), "{}", text(&o.stderr));
+    let o = ker(&["run", "--eval"], &f);
+    assert_eq!(text(&o.stdout), "1\n", "{}", text(&o.stderr));
+}
+
+#[test]
+fn nonregular_recursive_adt_with_large_sibling_type_arg_is_refused_without_hanging() {
+    let t = Temp::new("nonreg_large_arg");
+    let run_timed = |file: &Path, secs: u64| -> Result<Output, String> {
+        let mut child = Command::new(KER)
+            .args(["run", "--native-only"])
+            .arg(file)
+            .current_dir(root())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                return Ok(child.wait_with_output().unwrap());
+            }
+            if start.elapsed() > std::time::Duration::from_secs(secs) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("ker run --native-only timed out after {secs}s"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    };
+
+    // 1. Trailing >1024-node type arg must not mask growth in the first arg.
+    let boom = r#"struct P[a, b] { l: a, r: b }
+fn dup(x: a) -> P[a, a] { P { l: x, r: x } }
+type Boom[a, b] = End(a, b) | Grow(Boom[(a, a), b])
+
+fn main() ! Console {
+  let big = dup(dup(dup(dup(dup(dup(dup(dup(dup(dup(1))))))))))
+  let x: Boom[Int, _] = End(42, big)
+  println(show(match x { End(n, _) => n, Grow(_) => 0 }))
+}
+"#;
+    let f_boom = t.file("boom.ker", boom);
+    let o1 = run_timed(&f_boom, 5).expect("Boom[Int, big] must be refused cleanly, not hang");
+    assert_ne!(o1.status.code(), Some(0), "Boom[Int, big] must be rejected natively");
+    assert!(
+        text(&o1.stderr).contains("(a nested data type); native code cannot specialize it"),
+        "expected E_NATIVE_UNSUPPORTED:\n{}",
+        text(&o1.stderr)
+    );
+
+    // 2. Two >1024-node type args where the first still grows must also be refused cleanly.
+    let boom2 = r#"struct P[a, b] { l: a, r: b }
+fn dup(x: a) -> P[a, a] { P { l: x, r: x } }
+type Boom[a, b] = End(a, b) | Grow(Boom[(a, a), b])
+
+fn main() ! Console {
+  let big = dup(dup(dup(dup(dup(dup(dup(dup(dup(dup(1))))))))))
+  let x: Boom[_, _] = End(big, big)
+  println(show(match x { End(_, _) => 42, Grow(_) => 0 }))
+}
+"#;
+    let f_boom2 = t.file("boom2.ker", boom2);
+    let o2 = run_timed(&f_boom2, 5).expect("Boom[big, big] must be refused cleanly, not hang");
+    assert_ne!(o2.status.code(), Some(0), "Boom[big, big] must be rejected natively");
+    assert!(
+        text(&o2.stderr).contains("(a nested data type); native code cannot specialize it"),
+        "expected E_NATIVE_UNSUPPORTED:\n{}",
+        text(&o2.stderr)
+    );
+
+    // 3. Regular finite permutation with a >1024-node arg still compiles and runs natively.
+    let swap = r#"struct P[a, b] { l: a, r: b }
+fn dup(x: a) -> P[a, a] { P { l: x, r: x } }
+type Swap[a, b] = Done(a, b) | Flip(Swap[b, a])
+
+fn main() ! Console {
+  let big = dup(dup(dup(dup(dup(dup(dup(dup(dup(dup(1))))))))))
+  let x: Swap[_, Int] = Flip(Done(7, big))
+  println(show(match x { Done(_, n) => n, Flip(Done(n, _)) => n, Flip(Flip(_)) => 0 }))
+}
+"#;
+    let r3 = both(&t.file("swap.ker", swap), &[]);
+    assert_eq!((r3.code, r3.out.as_str()), (0, "7\n"));
+}
+
+#[test]
+fn fbip_on_trait_method_is_enforced_on_impls_and_overrides() {
+    let t = Temp::new("fbip_trait_impl");
+
+    // 1. Overriding a trait method with `@fbip(0)` default must still enforce `@fbip(0)`.
+    let override_alloc = r#"type L = Nil | Cons(Int, L)
+
+trait Make[a] {
+  @fbip(0)
+  fn make(x: a) -> L { Nil }
+}
+
+impl Make[Int] {
+  fn make(x: Int) -> L { Cons(x, Cons(x, Nil)) }
+}
+
+fn main() ! Console {
+  match make(1) { Cons(v, _) => println(show(v)), Nil => println("0") }
+}
+"#;
+    let o1 = ker(&["run", "--native-only", "--asan"], &t.file("override_alloc.ker", override_alloc));
+    let err1 = text(&o1.stderr);
+    assert_ne!(o1.status.code(), Some(0), "allocating impl override of @fbip(0) trait method compiled:\n{err1}");
+    assert!(err1.contains("error[E_FBIP]"), "expected E_FBIP on allocating override:\n{err1}");
+
+    // 2. Implementing a bodyless `@fbip(0)` trait method with allocations must fail `E_FBIP`.
+    let bodyless_alloc = r#"type L = Nil | Cons(Int, L)
+
+trait Make[a] {
+  @fbip(0)
+  fn make(x: a) -> L
+}
+
+impl Make[Int] {
+  fn make(x: Int) -> L { Cons(x, Cons(x, Nil)) }
+}
+
+fn main() ! Console {
+  match make(1) { Cons(v, _) => println(show(v)), Nil => println("0") }
+}
+"#;
+    let o2 = ker(&["run", "--native-only", "--asan"], &t.file("bodyless_alloc.ker", bodyless_alloc));
+    let err2 = text(&o2.stderr);
+    assert_ne!(o2.status.code(), Some(0), "allocating impl of bodyless @fbip(0) trait method compiled:\n{err2}");
+    assert!(err2.contains("error[E_FBIP]"), "expected E_FBIP on allocating impl:\n{err2}");
+
+    // 3. Valid zero-alloc in-place reuse impl of a bodyless `@fbip(0)` trait method compiles and reuses.
+    let bodyless_ok = r#"use std::list::{List, Cons, Nil}
+
+trait Bump[a] {
+  @fbip(0)
+  fn bump_head(x: a, xs: List[Int]) -> List[Int]
+}
+
+struct S {}
+impl Bump[S] {
+  fn bump_head(x: S, xs: List[Int]) -> List[Int] {
+    match xs {
+      Nil => Nil,
+      Cons(h, rest) => Cons(h + 1, rest),
+    }
+  }
+}
+
+fn main() ! {Console, RuntimeStats} {
+  let xs = Cons(10, Cons(20, Nil))
+  let lbl = "impl_bump"
+  bench_reset_stats()
+  let ys = (S {}).bump_head(xs)
+  bench_report_stats(lbl)
+  println(show(ys))
+}
+"#;
+    let r3 = ok(&t.file("bodyless_ok.ker", bodyless_ok), &[]);
+    assert_eq!(r3.out, "Cons(11, Cons(20, Nil))\n");
+    assert_eq!(cells(&r3.native, "impl_bump"), (0, 1));
+}

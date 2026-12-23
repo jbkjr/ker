@@ -898,9 +898,6 @@ impl ker::host::HostEnv for CaptureStdHost {
     fn check_dial_scope(&mut self, spec: &str, host: &str) -> String {
         self.inner.check_dial_scope(spec, host)
     }
-    fn check_spawn_scope(&mut self, spec: &str) {
-        self.inner.check_spawn_scope(spec)
-    }
 }
 
 fn eval_path_with_test_resolver(
@@ -912,10 +909,8 @@ fn eval_path_with_test_resolver(
         let mut coord = ker::pkg::kiface::BuildCoordinator::new(&target.join("target"));
         let (wb, checked, _) = coord.check_root(target).expect("check_root");
         assert!(checked.ok(), "check failed:\n{}", checked.render());
-        let mut p = ker::lower::lower_program_with(&checked, false, false).expect("lower");
         let policy = ker::pkg::scope::ScopePolicy::for_graph(&wb.graph).expect("scope policy");
-        ker::pkg::scope::instrument(&mut p, &policy);
-        p
+        ker::pkg::scope::lower_confined(&checked, &policy, false, false, &[]).expect("lower")
     } else {
         let front = ker::driver::load_path(target).expect("load_path");
         let checked = ker::driver::check_with(front, ker::driver::CheckOptions::default());
@@ -1393,4 +1388,61 @@ fn main() ! {Console, Env, ReadFS} {
     assert!(lines[5].starts_with("dep read secret: err:") && lines[5].contains("PermissionDenied") && !lines[5].contains("TOPSECRET"), "{out}");
     assert_eq!(lines[6], "root env after: Ok(Some(\"s3cr3t_val\"))", "{out}");
     assert_eq!(lines[7], "root read after: Ok(\"TOPSECRET\")", "{out}");
+}
+
+#[test]
+fn test_cache_invalidates_on_revoked_caps_scope_and_mem_limit() {
+    // Revoking a `ker.caps` scope (`env_vars`) or changing
+    // `KER_MEM_LIMIT_MB` must invalidate cached test passes.
+    let t = TempDir::new("pkg-cache-caps");
+    t.write("depc/ker.toml", &manifest("depc", &[]));
+    t.write(
+        "depc/src/lib.ker",
+        "use std::env\npub fn read_my_var() -> Result[Option[String], IoError] ! Env = env::get(\"MY_VAR\")\n",
+    );
+    t.write("app/ker.toml", &manifest("app", &["depc"]));
+    t.write(
+        "app/src/lib.ker",
+        r#"use depc::{read_my_var}
+test "scoped_env" {
+  let r = handle read_my_var() {
+    env_var(k) => resume(Ok(Some("mock:" ++ k))),
+  }
+  match r {
+    Ok(Some(v)) => assert(v == "mock:MY_VAR"),
+    _ => assert(false),
+  }
+}
+
+test "alloc_tensor" {
+  let t: Tensor[Float, Fin[1000000]] = tensor::zeros()
+  assert(tensor::len(t) == 1000000)
+}
+"#,
+    );
+    let app = t.path("app");
+    grant_all(&app, &[("depc", "caps = [\"Env\"]\nenv_vars = [\"MY_VAR\"]")]);
+
+    // 1. First run passes and populates the cache.
+    let r1 = ker_in(&app, &["test", "--filter", "scoped_env", "."]);
+    assert_ok("initial scoped_env run", &r1);
+    assert!(text(&r1.stdout).contains("0 hit(s), 1 ran"), "{}", both(&r1));
+
+    // 2. Second run with identical ker.caps hits the cache.
+    let r2 = ker_in(&app, &["test", "--filter", "scoped_env", "."]);
+    assert_ok("warm scoped_env run", &r2);
+    assert!(text(&r2.stdout).contains("1 hit(s), 0 ran"), "{}", both(&r2));
+
+    // 3. Revoke MY_VAR in ker.caps: the cached pass MUST NOT survive.
+    grant_all(&app, &[("depc", "caps = [\"Env\"]\nenv_vars = []")]);
+    let r3 = ker_in(&app, &["test", "--filter", "scoped_env", "."]);
+    assert_eq!(code(&r3), 1, "revoked env_vars must invalidate cache and fail:\n{}", both(&r3));
+    assert!(!text(&r3.stdout).contains("cached: ok"), "stale cache hit after revocation:\n{}", both(&r3));
+
+    // 4. KER_MEM_LIMIT_MB must also be part of the cache key.
+    let m1 = ker_env(&app, &os(&["test", "--filter", "alloc_tensor", "."]), &[("KER_MEM_LIMIT_MB", OsString::from("1024"))]);
+    assert_ok("alloc_tensor with 1024 MB", &m1);
+    let m2 = ker_env(&app, &os(&["test", "--filter", "alloc_tensor", "."]), &[("KER_MEM_LIMIT_MB", OsString::from("1"))]);
+    assert_eq!(code(&m2), 1, "1 MB memory limit must invalidate cached pass and fail:\n{}", both(&m2));
+    assert!(!text(&m2.stdout).contains("cached: ok"), "stale cache hit under tighter KER_MEM_LIMIT_MB:\n{}", both(&m2));
 }

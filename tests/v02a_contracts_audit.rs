@@ -1051,12 +1051,12 @@ impl Show[BadShow] {
   }
 }
 
-fn bad_fmt() -> String {
-  \"{1:.2d}\"
+fn bad_fmt(x: a) -> String where Display[a] {
+  \"{x:.2d}\"
 }
 
 fn calls_bad_fmt() -> String {
-  bad_fmt()
+  bad_fmt(1)
 }
 
 fn plain_interp(n: Int) -> String {
@@ -1080,12 +1080,60 @@ fn show_bad_arr(xs: Array[BadShow]) -> String {
     let a = tools::audit(&c);
     let entry = |name: &str| a.entries.iter().find(|e| e.name == name).unwrap_or_else(|| panic!("missing {}", name));
 
-    assert!(entry("bad_fmt").may_trap, "non-empty format spec can trap E_FORMAT_SPEC");
+    assert!(entry("bad_fmt").may_trap, "a format spec on a type parameter can trap E_FORMAT_SPEC");
     assert!(entry("calls_bad_fmt").may_trap, "transitive callee with format spec may trap");
     assert!(!entry("plain_interp").may_trap, "plain Int interpolation without format spec is trap-free");
     assert!(entry("cmp_bad_arr").may_trap, "structural Array == with trapping custom Eq may trap");
     assert!(!entry("cmp_good_arr").may_trap, "structural Array == with trap-free custom Eq is trap-free");
     assert!(entry("show_bad_arr").may_trap, "show on Array of trapping custom Show may trap");
+}
+
+#[test]
+fn an_inferred_bound_dispatches_like_the_same_bound_written_out() {
+    // A goal an unannotated function keeps as a bound is proved by that
+    // bound, so its code dispatches on it: what it may run, for the audit
+    // and for `@exact`, is what the annotated twin may run. For a type with
+    // unknown parts (`TT[Box[a]]`) and for a plain type variable (`UU[a]`),
+    // at top level and in a local `fn`.
+    let src = "trait TT[a] { fn tt(self: a, x: Int) -> Int }\n\
+type Box[a] = B(Array[a])\n\
+impl TT[Box[Int]] { fn tt(self, x) { x * x } }\n\
+impl TT[Box[String]] { fn tt(self, x) { debug_trace(\"z\", x) } }\n\
+trait UU[a] { fn uu(self: a, x: Int) -> Int }\n\
+impl UU[Int] { fn uu(self, x) { x * x } }\n\
+impl UU[String] { fn uu(self, x) { debug_trace(\"z\", x) } }\n\
+fn f_open(xs, x) { B(xs).tt(x) }\n\
+fn f_annot(xs: Array[a], x: Int) -> Int where TT[Box[a]] { B(xs).tt(x) }\n\
+fn g_open(y, x) { y.uu(x) }\n\
+fn g_annot(y: a, x: Int) -> Int where UU[a] { y.uu(x) }\n\
+fn g_local(y, x) { fn go(z) { z.uu(x) }\n go(y) }\n";
+    let c = check(src);
+    assert!(c.ok(), "{}", c.render());
+    let a = tools::audit(&c);
+    let entry = |name: &str| a.entries.iter().find(|e| e.name == name).unwrap_or_else(|| panic!("missing {}", name));
+    for name in ["f_open", "f_annot", "g_open", "g_annot", "g_local"] {
+        let e = entry(name);
+        assert!(e.may_overflow && e.debug_trace, "{name} may run either impl: {e:?}");
+    }
+
+    let exact = "use std::tensor\n\
+trait TT[a] { fn tt(self: a, x: Tensor[Float, Fin[3]]) -> Float }\n\
+type Box[a] = B(Array[a])\n\
+impl TT[Box[Int]] { fn tt(self, x) { tensor::reduce_sum(x) } }\n\
+impl TT[Box[String]] { fn tt(self, x) { tensor::sum_strict(x) } }\n\
+impl TT[Int] { fn tt(self, x) { tensor::reduce_sum(x) } }\n\
+impl TT[String] { fn tt(self, x) { tensor::sum_strict(x) } }\n";
+    for f in [
+        "@exact fn e(xs, x) { B(xs).tt(x) }",
+        "@exact fn e(xs: Array[a], x: Tensor[Float, Fin[3]]) -> Float where TT[Box[a]] { B(xs).tt(x) }",
+        "@exact fn e(y, x) { y.tt(x) }",
+        "@exact fn e(y: a, x: Tensor[Float, Fin[3]]) -> Float where TT[a] { y.tt(x) }",
+        "@exact fn e(y, x) { fn go(z) { z.tt(x) }\n go(y) }",
+        "@exact fn e(xs, x) { fn go(ys) { B(ys).tt(x) }\n go(xs) }",
+    ] {
+        let c = check(&format!("{exact}{f}\n"));
+        assert!(error_codes(&c).contains(&"E_EXACT_INDIRECT_CALL".to_string()), "{f}\n{}", c.render());
+    }
 }
 
 #[test]
@@ -1117,19 +1165,22 @@ fn cli_version_and_subcommand_help() {
 fn sol_reaudit_match_guard_mutation_prover_soundness() {
     let dir = TempDir::new("sol-reaudit-guard");
     let bad = "\
-fn f() -> Int
+fn f(c: Bool) -> Int
   ensures result == 1
 {
   var n = 1
   match true {
-    _ if { n = 2; false } => 1,
+    _ if { n = 2; c } => 1,
     _ => { return n },
   }
 }
 fn main() ! Console {
-  println(show(f()))
+  println(show(f(false)))
 }
 ";
+    // A guard known to be false: the later arm always returns the written `n`.
+    let decided = check(&bad.replace("fn f(c: Bool)", "fn f()").replace("n = 2; c", "n = 2; false").replace("f(false)", "f()"));
+    assert!(decided.errors().any(|d| d.code == "E_CONTRACT_FAILS"), "{}", decided.render());
     let c = check(bad);
     assert!(c.ok(), "{}", c.render());
     assert!(
@@ -1970,4 +2021,104 @@ fn safe_float_for(xs: Array[Float]) -> Float {
     assert!(may_ov("sub_in_if"), "if-block -= on Int must set may_overflow");
     assert!(may_ov("mul_in_local"), "local fn *= on Int must set may_overflow");
     assert!(!may_ov("safe_float_for"), "for-loop += on Float must not set may_overflow");
+}
+
+#[test]
+fn audit_rows_for_lets_and_trait_defaults_follow_what_their_code_runs() {
+    let src = "\
+trait Sq[a] {
+  fn sq(x: a) -> Int
+  fn sq2(x: a) -> Int { sq(x) * sq(x) }
+  fn loud(x: a) -> () ! {Stdout} { println(\"{sq(x)}\") }
+  fn pick(x: a) -> Bool { [true, false][sq(x)] }
+}
+
+impl Sq[Int] {
+  fn sq(x: Int) -> Int { x * x }
+}
+
+trait Chain[a] {
+  total fn triple(x: a, n: Int) -> Int { n * 3 }
+  total fn chained(x: a, n: Int) -> Int { triple(x, n) }
+  fn shout(x: a) -> () ! {Stdout} { loud(1) }
+}
+
+impl Chain[Bool] {}
+
+total fn call(n: Int) -> Int { chained(false, n) }
+
+let big: Int = 4611686018427387904
+let prod: Int = big * 4
+let square: (Int) -> Int = fn(x) { x * x }
+
+fn outer(n: Int) -> Int {
+  fn inner(x: Int) -> Int { x * x }
+  inner(n)
+}
+
+fn main() ! {Stdout} {
+  println(\"{square(3)} {prod} {outer(2)} {sq2(3)} {pick(1)} {call(1)}\")
+  loud(2)
+  shout(true)
+}
+";
+    let c = check(src);
+    assert!(c.ok(), "{}", c.render());
+    let a = tools::audit(&c);
+    let row = |name: &str| a.entries.iter().find(|e| e.name == name).unwrap_or_else(|| panic!("missing audit entry for {name}"));
+    // A default body is a callable of its own: what it may do flows to
+    // the defaults and functions that run it.
+    for name in ["prod", "square", "Sq.sq2", "outer", "main", "Chain.chained", "call"] {
+        assert!(row(name).may_overflow && row(name).may_trap, "{name} may overflow");
+    }
+    assert!(!row("big").may_overflow && !row("big").may_trap, "a literal in range cannot trap");
+    assert_eq!(row("Sq.loud").leaf_sinks, vec!["Stdout.println".to_string()]);
+    let stdout_chain = row("Sq.loud").provenance.iter().find(|(l, _)| l == "Stdout").map(|(_, ch)| ch.join(" -> "));
+    assert_eq!(stdout_chain.as_deref(), Some("Sq.loud -> Stdout.println"));
+    let shout_chain = row("Chain.shout").provenance.iter().find(|(l, _)| l == "Stdout").map(|(_, ch)| ch.join(" -> "));
+    assert_eq!(shout_chain.as_deref(), Some("Chain.shout -> Sq.loud -> Stdout.println"));
+    assert_eq!((row("Sq.pick").proved_obligations, row("Sq.pick").unproved_domain_obligations), (0, 1));
+    assert_eq!(row("Sq.sq2").unproved_domain_obligations, 0, "obligations of a sibling default are not this method's");
+    // A local function's flags belong to the function that declares it.
+    assert!(!a.entries.iter().any(|e| e.name.contains("::")), "{:?}", a.entries.iter().map(|e| &e.name).collect::<Vec<_>>());
+}
+
+#[test]
+fn audit_reports_overflow_in_narrowing_conditional_updates_and_int_tensors() {
+    let src = "\
+total fn generic_lit() -> a where FromInt[a] { 300 }
+total fn ok_i8_lit() -> I8 { 1 }
+total fn if_add(c: Bool, x: Int) -> Int { var y = x; if c { y += 1 }; y }
+fn if_idx(c: Bool, xs: Array[Int], i: Int) -> Array[Int] { var a = xs; if c { a[i] = 1 }; a }
+total fn narrow_u64(n: Int) -> U64 { from_int(n) }
+total fn t_add(a: Tensor[Int, Fin[1]], b: Tensor[Int, Fin[1]]) -> Tensor[Int, Fin[1]] { a + b }
+total fn t_neg(a: Tensor[Int, Fin[1]]) -> Tensor[Int, Fin[1]] { tensor::neg(a) }
+total fn t_scale(k: Int, a: Tensor[Int, Fin[1]]) -> Tensor[Int, Fin[1]] { tensor::scale(k, a) }
+fn t_cast_i64(a: Tensor[Float, Fin[1]]) -> Tensor[Int, Fin[1]] { tensor::cast_i64(a) }
+total fn t_float_add(a: Tensor[Float, Fin[1]], b: Tensor[Float, Fin[1]]) -> Tensor[Float, Fin[1]] { a + b }
+";
+    let c = check(src);
+    assert!(c.ok(), "{}", c.render());
+    let a = tools::audit(&c);
+    let entry = |name: &str| {
+        a.entries
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| panic!("missing audit entry for {name}"))
+    };
+    for name in ["generic_lit", "if_add", "narrow_u64", "t_add", "t_neg", "t_scale", "t_cast_i64"] {
+        let e = entry(name);
+        assert!(e.may_overflow, "{name} must report may_overflow: true");
+        assert!(e.may_trap, "{name} must report may_trap: true");
+    }
+    let idx_e = entry("if_idx");
+    assert!(idx_e.may_trap, "if_idx must report may_trap: true");
+    assert!(idx_e.unproved_domain_obligations >= 1, "if_idx has an unproved index obligation");
+
+    let ok_e = entry("ok_i8_lit");
+    assert!(!ok_e.may_overflow, "in-range 1 : I8 must stay may_overflow: false");
+    assert!(!ok_e.may_trap, "in-range 1 : I8 must stay may_trap: false");
+
+    let tf = entry("t_float_add");
+    assert!(!tf.may_overflow, "float tensor addition must stay may_overflow: false");
 }

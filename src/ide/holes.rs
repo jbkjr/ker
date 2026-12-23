@@ -218,6 +218,47 @@ impl<'a> Search<'a> {
                 );
             }
         }
+        // Indexing a local `Tensor[elem, shape]` or `Array[elem]` with a local
+        // index (e.g. `t[i]` inside `sum(for i => ?v)` or a `for` loop).
+        for b in self.bindings {
+            if !b.is_local || !self.budget() {
+                continue;
+            }
+            let (elem, idx_ty) = match subst.zonk(&b.scheme.ty) {
+                Ty::Con(TyCon::Tensor, args) if args.len() == 2 => (args[0].clone(), args[1].clone()),
+                Ty::Con(TyCon::Array, args) if args.len() == 1 => (args[0].clone(), Ty::int()),
+                _ => continue,
+            };
+            if !may_match(&goal, &elem) {
+                continue;
+            }
+            let mut s0 = subst.clone();
+            if s0.unify(&goal, &elem).is_err() {
+                continue;
+            }
+            for idx in self.bindings {
+                if !idx.is_local || idx.name == b.name || !self.budget() {
+                    continue;
+                }
+                let mut s = s0.clone();
+                let (ity, _) = instantiate(&idx.scheme, &mut s);
+                let zity = s.zonk(&ity);
+                let unifies = s.unify(&idx_ty, &ity).is_ok()
+                    || (matches!(b.scheme.ty, Ty::Con(TyCon::Tensor, _)) && (matches!(zity, Ty::Error) || zity == Ty::unit()));
+                if unifies && constraints_possible(self.checked, &mut s, constraints) {
+                    self.add(
+                        &mut out,
+                        Expr {
+                            text: format!("{}[{}]", b.name, idx.name),
+                            cost: 2,
+                            local_cost: 0,
+                            effects: vec![],
+                            subst: s,
+                        },
+                    );
+                }
+            }
+        }
         // A type-indexed search composes expressions only for a known type
         // head. For an unconstrained generic argument, select a value that
         // already exists in scope rather than inventing arbitrarily typed
@@ -426,12 +467,6 @@ fn builtin_assoc(c: &Checked, tr: crate::resolve::TraitId, name: &str, ty: &Ty) 
         ("Index" | "IndexSet", "Val", TyCon::Array, _) => args.first().cloned(),
         ("Index" | "IndexSet", "Key", _, "Dict" | "SortedDict") => args.first().cloned(),
         ("Index" | "IndexSet", "Val", _, "Dict" | "SortedDict") => args.get(1).cloned(),
-        ("Iterable", "Item", TyCon::Array, _) | ("Iterable", "Item", _, "List" | "Set") => {
-            args.first().cloned()
-        }
-        ("Iterable", "Item", _, "Dict" | "SortedDict") if args.len() == 2 => {
-            Some(Ty::Tuple(args.clone()))
-        }
         _ => None,
     }
 }
@@ -658,7 +693,8 @@ fn validate(c: &Checked, h: &HoleGoal, expr: &str) -> bool {
     };
     let text = format!("{before}{expr}{after}");
     let loader = kerd::sources_loader(c);
-    let new = quietly(|| driver::check(driver::load(&file.name, &text, &loader)));
+    let mut new = quietly(|| driver::check(driver::load_entry(kerd::edited_entry(c, h.source, text), &loader)));
+    driver::check_backend(&mut new);
     if !new.ok() {
         return false;
     }
@@ -695,8 +731,9 @@ const SEARCH_BUDGET: Duration = Duration::from_millis(800);
 const MIN_HOLE_BUDGET: Duration = Duration::from_millis(40);
 /// At most this many ranked candidates per hole are validated and offered.
 const MAX_VALIDATED: usize = 24;
-/// Holes outside a plain top-level function are validated one full check
-/// per candidate, so only the best few are tried.
+/// A hole outside a plain top-level function, or one whose function's
+/// callers read the filled body, needs one full check per candidate, so only
+/// the best few are tried.
 const MAX_SINGLY_VALIDATED: usize = 4;
 
 /// A hole's ranked, not yet validated candidates: (text, effects).
@@ -829,9 +866,30 @@ pub(crate) fn quietly<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+pub(crate) fn type_has_infer(t: &crate::ast::TypeExpr) -> bool {
+    use crate::ast::TypeExpr;
+    match t {
+        TypeExpr::Infer(_) => true,
+        TypeExpr::Var(..) | TypeExpr::Nat(..) => false,
+        TypeExpr::Named { args, .. } => args.iter().any(type_has_infer),
+        TypeExpr::Tuple(ts, _) => ts.iter().any(type_has_infer),
+        TypeExpr::Fn { params, ret, .. } => params.iter().any(type_has_infer) || type_has_infer(ret),
+        TypeExpr::Record { fields, .. } => fields.iter().any(|(_, ft)| type_has_infer(ft)),
+    }
+}
+
+/// True when `f`'s signature omits a parameter/return annotation or uses `_`,
+/// so filling a hole in its body can narrow or constrain its inferred scheme.
+pub(crate) fn has_inferred_sig(f: &crate::ast::FnDecl) -> bool {
+    !f.fully_annotated()
+        || f.ret.as_ref().is_some_and(type_has_infer)
+        || f.params.iter().any(|p| p.ty.as_ref().is_some_and(type_has_infer))
+}
+
 /// Whether filling a hole of `f` can change another function's check: some
 /// function that (transitively) calls `f` has contracts, obligations, a
-/// `total` or `@tco` marker, or `f` is mutually recursive. Copies of `f`
+/// `total` or `@tco` marker, or `f` itself has an inferred signature, a
+/// `total`/`@tco`/contract marker, or is mutually recursive. Copies of `f`
 /// cannot show that; the fill must then be checked in place (Fable rc2
 /// "Hole fills break callers").
 fn callers_sensitive(c: &Checked, f: &crate::ast::FnDecl) -> bool {
@@ -883,7 +941,9 @@ fn callers_sensitive(c: &Checked, f: &crate::ast::FnDecl) -> bool {
         crate::ast::ItemKind::Impl(_) | crate::ast::ItemKind::Let(_) | crate::ast::ItemKind::Struct(_) | crate::ast::ItemKind::Type(_) => true,
         _ => false,
     };
-    reach.contains(&target_item)
+    has_inferred_sig(f)
+        || sensitive_item(target_item)
+        || reach.contains(&target_item)
         || reach.iter().any(|i| sensitive_item(*i))
         || c.obligations.sites.iter().any(|s| r.def(s.def).source == c.entry && item_of(r.def(s.def).span).is_some_and(|i| reach.contains(&i)))
         || c.contracts.iter().any(|k| k.source == c.entry && item_of(k.span).is_some_and(|i| reach.contains(&i)))
@@ -893,18 +953,21 @@ fn callers_sensitive(c: &Checked, f: &crate::ast::FnDecl) -> bool {
 /// renamed to `copy`, so a copy's self-recursion stays self-recursion for
 /// the termination and `@tco` checks. Field names (`x.name`) are kept.
 fn rename_self(item: &str, name: &str, copy: &str) -> String {
+    use crate::lexer::Tok;
     let toks = crate::lexer::lex(item, crate::span::SourceId(0)).tokens;
     let mut out = String::with_capacity(item.len() + 16);
     let mut at = 0;
-    let mut prev_dot = false;
-    for t in toks {
-        let is_name = matches!(t.tok, crate::lexer::Tok::Lower(ref n) if n == name);
-        if is_name && !prev_dot && t.span.end <= item.len() {
+    for (idx, t) in toks.iter().enumerate() {
+        let is_name = matches!(t.tok, Tok::Lower(ref n) if n == name);
+        let prev = idx.checked_sub(1).map(|i| &toks[i].tok);
+        let next = toks.get(idx + 1).map(|t| &t.tok);
+        let skip = matches!(prev, Some(Tok::Dot))
+            || (matches!(next, Some(Tok::Colon)) && matches!(prev, Some(Tok::LBrace | Tok::LParen | Tok::Comma)));
+        if is_name && !skip && t.span.end <= item.len() {
             out.push_str(&item[at..t.span.start]);
             out.push_str(copy);
             at = t.span.end;
         }
-        prev_dot = matches!(t.tok, crate::lexer::Tok::Dot);
     }
     out.push_str(&item[at..]);
     out
@@ -963,13 +1026,18 @@ fn validate_jobs(c: &Checked, jobs: &[(&HoleGoal, Vec<String>)]) -> Vec<Vec<bool
     }
     text.push('\n');
     let loader = kerd::sources_loader(c);
-    let new = driver::check(driver::load(&file.name, &text, &loader));
+    let mut new = driver::check(driver::load_entry(kerd::edited_entry(c, file.id, text), &loader));
+    driver::check_backend(&mut new);
     let mut bad = vec![false; copies.len()];
     for d in new.diagnostics.iter().filter(|d| d.is_error()) {
         let at = copies.iter().position(|cp| d.source == new.entry && cp.2 <= d.span.start && d.span.start < cp.3);
         match at {
             Some(j) => bad[j] = true,
-            // An error outside every copy: nothing can be trusted.
+            // An error inside the original unfilled function is expected when
+            // the hole itself caused an ambiguity (e.g. `sum(for i => ?v)`);
+            // any unrelated error inside `f` will also trigger inside every copy.
+            None if batched.iter().any(|(_, _, _, fspan)| d.source == new.entry && fspan.start <= d.span.start && d.span.start < fspan.end) => {}
+            // An error outside every copy and original hole function: nothing can be trusted.
             None => return out,
         }
     }
@@ -990,7 +1058,8 @@ fn validate_jobs(c: &Checked, jobs: &[(&HoleGoal, Vec<String>)]) -> Vec<Vec<bool
         };
         out[*k][*i] = same;
     }
-    // Callers whose checks read the filled body: confirm in place.
+    // Callers whose checks read the filled body or its inferred signature:
+    // confirm in place.
     for &(k, h, f, _) in &batched {
         if !callers_sensitive(c, f) {
             continue;

@@ -5,19 +5,39 @@ use std::collections::HashSet;
 use crate::ast::*;
 use crate::diag::{Diagnostic, HoleCandidate, HoleGoal, RepairEdit, Severity};
 use crate::resolve::*;
-use crate::span::SourceId;
+use crate::span::{SourceId, Span};
 use crate::types::*;
 
 use super::{HoleRec, Infer, Wanted, SOURCE_TEXT};
 
 impl<'r> Infer<'r> {
-    /// Repair edit that adds `labels` to a function's declared row.
-    pub(super) fn row_repair(&self, ret_end: Option<usize>, declared: Option<&RowExpr>, labels: &[String]) -> Option<RepairEdit> {
-        let ret_end = ret_end?;
+    /// Whether `d` is an impl's method for a method its trait declares
+    /// `total`.
+    pub(super) fn implements_total_method(&self, d: DefId) -> bool {
+        let r = self.r;
+        r.def(d).kind == DefKind::ImplMethod
+            && r.impls.iter().any(|i| i.trait_id.is_some_and(|t| i.methods.iter().any(|(n, m)| *m == d && r.trait_(t).methods.iter().any(|tm| tm.name == *n && tm.is_total))))
+    }
+
+    /// Repair edit that adds `labels` to a function's declared row; `None`
+    /// when it allows them all already, since then no edit of the row
+    /// helps.
+    pub(super) fn row_repair(&self, ret_span: Option<Span>, wrap_parens: bool, declared: Option<&RowExpr>, labels: &[String]) -> Option<RepairEdit> {
+        let ret_span = ret_span?;
         let (start, end, text) = match declared {
-            None => (ret_end, ret_end, format!(" ! {{{}}}", labels.join(", "))),
+            None if wrap_parens => {
+                let inner = self.slice(ret_span);
+                if inner.is_empty() {
+                    return None;
+                }
+                (ret_span.start, ret_span.end, format!("({}) ! {{{}}}", inner, labels.join(", ")))
+            }
+            None => (ret_span.end, ret_span.end, format!(" ! {{{}}}", labels.join(", "))),
             Some(rw) => {
                 let mut names: Vec<String> = rw.labels.iter().map(|l| crate::fmt::row_to_string(&RowExpr { labels: vec![l.clone()], rest: None, span: l.span }).trim_matches(|c| c == '{' || c == '}').to_string()).collect();
+                if labels.iter().all(|l| names.contains(l)) {
+                    return None;
+                }
                 for l in labels {
                     if !names.contains(l) {
                         names.push(l.clone());

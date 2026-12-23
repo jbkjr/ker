@@ -702,6 +702,8 @@ fn base_key(sem: &str) -> HermeticTestKey {
         profile_opt_level: "debug-O0".into(),
         cc_id_and_flags_incl_sanitizers: "clang-17 -O0 -fsanitize=address,undefined".into(),
         contract_mode: "default".into(),
+        caps_scope: digest_of(b"scopes"),
+        run_env: vec!["KER_MEM_LIMIT_MB=1024".into(), "cwd=./".into()],
         foreign_lib_digests: vec![digest_of(b"libm")],
         fixture_digests: vec![digest_of(b"fixture-1"), digest_of(b"fixture-2")],
         seed: 42,
@@ -711,7 +713,7 @@ fn base_key(sem: &str) -> HermeticTestKey {
 }
 
 #[test]
-fn hermetic_test_cache_keys_on_all_twelve_fields_and_never_caches_itest() {
+fn hermetic_test_cache_keys_on_every_field_and_never_caches_itest() {
     // A real test definition's Tier 3 hash.
     let src = "total fn double(n: Int) -> Int { n * 2 }\n\ntest \"double doubles\" {\n  assert(double(21) == 42)\n}\n";
     let c = driver::check_str("t.ker", src);
@@ -749,6 +751,8 @@ fn hermetic_test_cache_keys_on_all_twelve_fields_and_never_caches_itest() {
         ("profile_opt_level", Box::new(|k| k.profile_opt_level = "release-O2".into())),
         ("cc_id_and_flags_incl_sanitizers", Box::new(|k| k.cc_id_and_flags_incl_sanitizers = "clang-17 -O0".into())),
         ("contract_mode", Box::new(|k| k.contract_mode = "verify-proved".into())),
+        ("caps_scope", Box::new(|k| k.caps_scope = digest_of(b"other scopes"))),
+        ("run_env", Box::new(|k| k.run_env[1] = "cwd=./src".into())),
         ("foreign_lib_digests", Box::new(|k| k.foreign_lib_digests.push(digest_of(b"libz")))),
         ("fixture_digests", Box::new(|k| k.fixture_digests[1] = digest_of(b"fixture-2-edited"))),
         ("seed", Box::new(|k| k.seed = 43)),
@@ -1037,6 +1041,25 @@ pub fn get_first(c: c) -> Int where Container[c, Elem = Int] { first(c) }
 }
 
 #[test]
+fn a_client_impl_never_changes_which_impl_its_library_chooses() {
+    // An impl is chosen from a partly known type among the impls the
+    // code's own package sees: its own, its dependencies' and `std`'s.
+    let t = TempDir::new("client_impl");
+    let root = t.path();
+    write(root, "lib/ker.toml", &manifest("lib", &[]));
+    write(root, "lib/src/lib.ker", "pub trait T[a] { fn t(self: a) -> String }\npub type Box[a] = B(Array[a])\nimpl T[Box[Int]] { fn t(self) = \"int\" }\npub fn empty_name(u: Unit) -> String { B([]).t() }\n");
+    write(root, "app/ker.toml", &manifest("app", &[("lib", "../lib")]));
+    let app = |body: &str| format!("use lib::{{empty_name, Box, B, T, t}}\nstruct Mine {{ x: Int }}\nimpl T[Box[Mine]] {{ fn t(self) = \"mine\" }}\nfn main() -> String {{ {body} }}\n");
+    write(root, "app/src/main.ker", &app("empty_name(()) ++ B([Mine { x: 1 }]).t()"));
+    let mut co = BuildCoordinator::new(&root.join("target"));
+    assert_eq!(co.link_and_run(&root.join("app")).unwrap().value, "\"intmine\"");
+    // The client's own code sees both impls.
+    write(root, "app/src/main.ker", &app("B([]).t()"));
+    let err = co.build_workspace(&root.join("app")).unwrap_err();
+    assert!(err.to_string().contains("AMBIGUOUS IMPL"), "{err}");
+}
+
+#[test]
 fn build_coordinator_rejects_undeclared_and_ill_typed_packages() {
     let t = TempDir::new("undeclared");
     let root = t.path();
@@ -1053,4 +1076,56 @@ fn build_coordinator_rejects_undeclared_and_ill_typed_packages() {
     assert_eq!(co.link_and_run(&root.join("app")).unwrap().value, "2");
     write(root, "app/src/main.ker", "use mid\nfn main() -> Int { mid::two() ++ \"x\" }\n");
     assert_eq!(err_code(co.build_workspace(&root.join("app"))), "E_BUILD_CHECK_FAILED");
+}
+
+#[test]
+fn lock_source_round_trips_git_tag_containing_hash() {
+    // A git tag containing `#` (or `#tag=`) must round-trip
+    // through `LockSource::to_text` / `LockSource::parse`.
+    for tag in ["v1#2", "v1#tag=2", "a#b#c"] {
+        let src = ker::pkg::lock::LockSource::Git {
+            url: "https://example.invalid/repo".into(),
+            reference: GitRef::Tag(tag.into()),
+        };
+        let text = src.to_text();
+        assert_eq!(ker::pkg::lock::LockSource::parse(&text), Some(src), "roundtrip failed for {text}");
+    }
+    // A git URL containing `#` must be rejected by the manifest parser.
+    let bad = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\nb = { git = \"https://example.invalid/repo#frag\", tag = \"v1\" }\n";
+    assert_eq!(err_code(parse_manifest(bad)), "E_MANIFEST_DEP_SOURCE");
+}
+
+#[test]
+fn lock_verification_rejects_tampered_dependencies_array() {
+    // `verify_pins` must reject a `ker.lock` whose
+    // `dependencies` array omits or alters resolved dependency edges.
+    let t = TempDir::new("tampered-deps");
+    let root = t.path();
+    write(root, "dep/ker.toml", &manifest("dep", &[]));
+    write(root, "dep/src/lib.ker", "pub fn one() -> Int = 1\n");
+    write(root, "app/ker.toml", &manifest("app", &[("dep", "../dep")]));
+    write(root, "app/src/main.ker", "use dep\nfn main() -> Int = dep::one()\n");
+    let g = resolve_workspace(&t.join("app"), &ResolveOptions { include_dev: true, ..Default::default() }).unwrap();
+    let lock = g.to_lockfile();
+    lock.write(&t.join("app")).unwrap();
+    assert!(ker::pkg::lock::resolve_locked_workspace(&t.join("app"), &ResolveOptions::default()).is_ok());
+
+    // Empty `dependencies` on the root package in ker.lock -> E_LOCK_STALE.
+    let mut tampered = lock.clone();
+    tampered.packages.get_mut("app").unwrap().dependencies.clear();
+    tampered.write(&t.join("app")).unwrap();
+    assert_eq!(err_code(ker::pkg::lock::resolve_locked_workspace(&t.join("app"), &ResolveOptions::default())), "E_LOCK_STALE");
+}
+
+#[test]
+fn semver_requirements_ignore_build_metadata_in_precedence() {
+    // Semver 2.0.0 §10 ignores `+build` metadata for
+    // precedence; `^` and `~` must agree with `=`.
+    let v_a = Semver::parse("1.0.0+a").unwrap();
+    let v_plain = Semver::parse("1.0.0").unwrap();
+    for req_s in ["=1.0.0+b", "^1.0.0+b", "~1.0.0+b"] {
+        let req = VersionReq::parse(req_s).unwrap();
+        assert!(req.matches(&v_a), "{req_s} must match 1.0.0+a");
+        assert!(req.matches(&v_plain), "{req_s} must match 1.0.0");
+    }
 }

@@ -92,8 +92,8 @@ fn main() ! {Console, DeviceOpen} {
 
 Every lifetime, concurrency, continuation, and reproducibility invariant is enforced at check time:
 
-* **No skolem escape (`E_DEVICE_ESCAPE`).** Neither `Device[d]`, `DeviceTensor[T, S, d]`, nor a closure performing `Device@d` may leave the `device::open` block: not as the block's result, and not by being stored where it outlives the block (an outer `var`, or an argument to a closure or effect handler defined outside it). A `var` declared inside the block may hold one. Copy values back with `device::to_host(gpu, t)` before returning or storing them.
-* **Thread-affine (`!Send`, `E_NOT_SEND`).** `Device[d]` and `DeviceTensor[T, S, d]` are neither `Send` nor `Data`, so they cannot cross `par_map`, `isolate::run`, or `task::spawn`.
+* **No skolem escape (`E_DEVICE_ESCAPE`).** Neither `Device[d]`, `DeviceTensor[T, S, d]`, nor a closure performing `Device@d` may leave the `device::open` block: not as the block's result, and not by being stored where it outlives the block (an outer `var`, or an argument to a closure or effect handler defined outside it). A `var` declared inside the block may hold one. The check reads types: a closure that only holds `gpu` or a tensor without using it may leave, because after the block it has no way to use them. Copy values back with `device::to_host(gpu, t)` before returning or storing them.
+* **Thread-affine (`!Send`, `E_NOT_SEND`).** `Device[d]` and `DeviceTensor[T, S, d]` are neither `Send` nor `Data`, so they cannot cross `par_map`, `isolate::run`, `shared::new` / `shared::swap`, or `task::spawn`. A device tensor hidden where the checker cannot see it (inside a closure, say) is refused when it crosses at run time, like a continuation (chapter 4, section 1.1).
 * **One-shot scopes (`OneShot`, `E_NOT_ONESHOT`).** Because a device session closes in a `finally` handler, a `multi` effect cannot resume inside a `device::open` block.
 * **No `@exact` device execution (`E_EXACT_DEVICE`).** Functions marked `@exact` promise host bit-reproducibility and cannot call device operations or carry `DeviceOpen` / `Device@d`.
 * **Static device names (`E_DEVICE_NAME_DYNAMIC`) and kernels (`E_DEVICE_KERNEL_VALUE`).** `device::open` requires a string literal, and `device::compile` requires a statically named non-generic `@kernel` or `ad::grad` / `ad::value_and_grad` of a non-generic `total fn`. `device::*` operations cannot be used as first-class values (`E_DEVICE_VALUE`).
@@ -246,7 +246,9 @@ Donation is therefore automatic: `w = k(w, g)` in a training loop donates `w` on
 
 `device::donate(x)` is the identity at run time: it changes no buffer handling. It is a static last-use assertion that states the intent to donate:
 
-* Using `x` again before reassigning it—across statements, branches, or a loop back-edge—is rejected at check time with `E_DEVICE_DONATE_NOT_LAST_USE`.
+* `x` must be a local variable (`device::donate(x)`, `x |> device::donate`), so the checker can follow it.
+* Using `x` again before reassigning it—across statements, branches, a failed match guard, or a loop back-edge—is rejected at check time with `E_DEVICE_DONATE_NOT_LAST_USE`.
+* Code that may run at another time—a closure, a local `fn`, a handler's operation clause, or the rest of a block after `with`—may not mention a local that the function donates outside that code, nor donate one from outside it: the checker can't tell when such code runs.
 * `W_DEVICE_NO_DONATE` (`ker check --perf` only) is a syntactic advisory. It flags `x = f(.., x, ..)` or `let x = f(.., x, ..)` where the device tensor `x` is passed without `device::donate`. It checks neither uniqueness nor the run-time outcome: the call may still donate, and wrapping the argument in `device::donate` silences the advisory by making the last use checked.
 * `ker run --native-only --stats` reports `device_live_bytes`, `device_donations`, and `device_donation_misses` on the `STATS label=exit` line.
 
@@ -390,7 +392,7 @@ caps = ["Device"]
 devices = ["metal"]
 ```
 
-A dependency cannot pin its own plugin: only the root `ker.caps` declares `[device.<name>]`, and `[grant.<dep>]` must list both `caps = ["Device"]` and every non-reference device name in `devices = [...]` (`E_CAPS_UNGRANTED` otherwise). The device names a dependency opens are read from its syntax tree, not its text: every `device::open` in its functions, closures, `impl` methods, trait default methods, tests, and constants, recorded in its compiled interface. Spacing (`device::open ("metal")`), comments, or moving the call into a method do not hide one from the grant check. A dependency whose interface is unavailable fails closed (`E_CAPS_UNGRANTED`).
+A dependency cannot pin its own plugin: only the root `ker.caps` declares `[device.<name>]`, and `[grant.<dep>]` must list both `caps = ["Device"]` and every non-reference device name in `devices = [...]` (`E_CAPS_UNGRANTED` otherwise). The device names a dependency opens are read from its syntax tree, not its text: every `device::open` in its functions, closures, `impl` methods, trait default methods, and constants, recorded in its compiled interface (its own tests, properties, and laws run only under its own `ker test` and are excluded). Spacing (`device::open ("metal")`), comments, or moving the call into a method do not hide one from the grant check. A dependency whose interface is unavailable fails closed (`E_CAPS_UNGRANTED`).
 
 ### 6.1 Verified loader: private verified copy (`openat(O_NOFOLLOW)`)
 
@@ -410,7 +412,7 @@ At compile time, `ker` verifies the plugin, manifest, and optional provider SHA-
 
 * **`ker audit` (text and JSON protocol 2).** Any program that opens a device reports `device: Device (Foreign TCB, non-erasable)` (JSON: `capability: "Device"`, `tcb: "Foreign"`, `erasable: false`, `accel_abi_version: 1`), every opened device's target and SHA-256 pins, every compiled kernel's StableHLO SHA-256, and an explicit note that `system frameworks / transitive dynamic deps: unpinned`.
 * **`trust.ker` ban (`E_TRUST_DEVICE`).** Device execution is a non-erasable Foreign TCB; a `trusted pure` entry in `trust.ker` cannot wrap a function that uses `std::device`.
-* **Test caching vs `itest`.** A `test` reaching only `"reference"`, or pins whose verified manifests declare `deterministic_cpu = true` (such as `ker_pjrt_cpu_ref.accel.toml`), remains hermetic and cacheable, with `accel_abi_version=1` and the plugin/manifest/provider digests hashed into its test-cache key. The decision follows the verified manifest, never the pin's `target` string. A test reaching any other device (such as `"metal"`, whose manifest says `deterministic_cpu = false`) is automatically treated as an uncached `itest`.
+* **Test caching vs `itest`.** A `test` reaching only `"reference"`, or pins whose verified manifests declare `deterministic_cpu = true` (such as `ker_pjrt_cpu_ref.accel.toml`), remains hermetic and cacheable, with `accel_abi_version=1` and the plugin/manifest/provider digests hashed into its test-cache key. The decision follows the verified manifest, never the pin's `target` string. A test reaching any other device (such as `"metal"`, whose manifest says `deterministic_cpu = false`) is automatically treated as an uncached `itest`. The devices a test reaches are the names of the `device::open` calls that running it runs, read from the lowered program (which every impl a dispatch selects, a supertrait's included, is part of).
 
 ## 7. Building and using plugins (`ker_metal` and `ker_pjrt`) and `kDLMetal` DLPack
 
@@ -464,7 +466,7 @@ Compile-time diagnostics, advisories, and runtime loader error prefixes introduc
 | `E_DEVICE_NAME_DYNAMIC` | check | `device::open` argument is not a string literal |
 | `E_DEVICE_KERNEL_VALUE` | check | `device::compile` kernel is generic, computed, or has unsupported parameter/result types |
 | `E_DEVICE_VALUE` | check | a `device::*` operation is used as a first-class value instead of called directly |
-| `E_DEVICE_DONATE_NOT_LAST_USE` | check | a tensor passed to `device::donate` is used again before being reassigned |
+| `E_DEVICE_DONATE_NOT_LAST_USE` | check | a tensor passed to `device::donate` is used again before being reassigned, is mentioned by a closure, local `fn`, clause or `with` block, or is not a local variable |
 | `E_EXACT_DEVICE` | check | an `@exact` function performs device operations or carries `DeviceOpen` / `Device@d` |
 | `E_NOT_SEND` | check | `Device[d]` or `DeviceTensor[T, S, d]` is captured across a thread boundary |
 | `E_NOT_ONESHOT` | check | a `multi` effect may resume inside a `device::open` scope |

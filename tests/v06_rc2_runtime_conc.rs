@@ -509,9 +509,13 @@ fn main() ! {Console, Net} {
 "#;
 
 const NET_HOSTS: &str = r#"fn main() ! {Console, Net} {
-  for h in ["010.0.0.1", "1.2.3.04", "256.0.0.1", "1.2.3", "[127.0.0.1]", "[::1"] {
+  for h in ["010.0.0.1", "1.2.3.04", "256.0.0.1", "1.2.3", "[127.0.0.1]", "[::1", "::00001", "[::00001]", "0:0:0:00000::1", "::1%lo0"] {
     match net::listen(h, 0) {
       Ok(_) => println("{h} accepted"),
+      Err(e) => println("{e}"),
+    }
+    match net::dial(h, 9, true) {
+      Ok(_) => println("{h} dialled"),
       Err(e) => println("{e}"),
     }
   }
@@ -540,12 +544,13 @@ fn native_net_handles_are_random_tokens_and_reads_and_hosts_are_strict() {
 }
 
 #[test]
-fn ipv4_literals_with_leading_zeros_are_refused_on_both_back_ends() {
+fn malformed_ip_literals_are_refused_on_both_back_ends() {
     let t = TempDir::new("nethosts");
     t.write("hosts.ker", NET_HOSTS);
     let out = parity(&t.0, "hosts.ker");
-    for h in ["010.0.0.1", "1.2.3.04", "256.0.0.1", "1.2.3", "[127.0.0.1]", "[::1"] {
+    for h in ["010.0.0.1", "1.2.3.04", "256.0.0.1", "1.2.3", "[127.0.0.1]", "[::1", "::00001", "[::00001]", "0:0:0:00000::1", "::1%lo0"] {
         assert!(out.contains(&format!("E_NET_INVALID: `{h}` is not an IP literal or `localhost`")), "{h} not refused:\n{out}");
+        assert!(out.contains(&format!("E_NET_INVALID: `{h}` is not an IP literal or a lowercase DNS name")), "{h} not refused by dial:\n{out}");
     }
 }
 
@@ -773,7 +778,9 @@ fn main() ! Sync {
         let err = text(&result.stderr);
         assert_clean(backend, &err);
         assert_eq!(code(&result), 3, "{err}");
-        assert!(err.contains("shared::swap: cyclic"), "{err}");
+        // Both back ends report the cycle in the same words.
+        let msg = "shared::swap: the value refers back to this cell, so storing it would make a cycle";
+        assert!(err.lines().any(|l| l.strip_prefix("internal: ").unwrap_or(l) == msg), "{err}");
         if backend == "--asan" {
             let stats = exit_stats(&text(&result.stdout));
             assert_eq!((stats["live_bytes"], stats["shared_cells"], stats["snapshot_bytes"]), (0, 0, 0));
@@ -808,5 +815,193 @@ fn main() ! Console {
     assert_eq!(parity(&t.0, "transfer.ker"), "(InvalidTask, false, InvalidTask, Done(77))\n[Done(77)]\n");
     t.write("private.ker", "fn forged() -> Task { Task(1, -1) }\n");
     let check = ker_in(&t.0, &["check", "private.ker"]);
-    assert!(!check.status.success() && text(&check.stdout).contains("constructor named `Task`"));
+    assert!(!check.status.success() && text(&check.stdout).contains("`Task` is a constructor of the opaque type `Task`"));
+}
+
+#[test]
+fn large_frames_on_worker_and_isolate_stacks_trap_cleanly() {
+    let t = TempDir::new("worker-stack");
+
+    // 1. Recursive descend + >1 MiB frame in isolate::run at --opt 0 (and --asan).
+    let f_iso = t.write(
+        "iso_big.ker",
+        r#"alias T0 = (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)
+alias T1 = (T0, T0, T0, T0)
+alias T2 = (T1, T1, T1, T1)
+alias T3 = (T2, T2, T2, T2)
+alias T4 = (T3, T3, T3, T3)
+alias T5 = (T4, T4, T4, T4)
+
+fn mk(x: Int) -> T5 {
+  let t0: T0 = (x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x)
+  let t1: T1 = (t0, t0, t0, t0)
+  let t2: T2 = (t1, t1, t1, t1)
+  let t3: T3 = (t2, t2, t2, t2)
+  let t4: T4 = (t3, t3, t3, t3)
+  (t4, t4, t4, t4)
+}
+
+fn big(x: Int) -> Int {
+  let a0 = mk(x)
+  let a1 = mk(x + 1)
+  let a2 = mk(x + 2)
+  let a3 = mk(x + 3)
+  a0.0.0.0.0.0.0 + a1.0.0.0.0.0.0 + a2.0.0.0.0.0.0 + a3.0.0.0.0.0.0
+}
+
+fn descend(d: Int, trigger: Bool) -> Int {
+  if d <= 0 { if trigger { big(1) } else { 1 } } else { descend(d - 1, trigger) + 1 }
+}
+
+fn main() ! Console {
+  var lo = 0
+  var hi = 200000
+  while lo + 1 < hi {
+    let mid = lo + int::quot(hi - lo, 2)
+    match isolate::run(fn() { descend(mid, false) }) {
+      Ok(_) => { lo = mid },
+      Err(_) => { hi = mid },
+    }
+  }
+  let d = lo
+  match isolate::run(fn() { descend(d, true) }) {
+    Ok(v) => println("ok:{v}"),
+    Err(e) => println("trapped:{e.category}"),
+  }
+}
+"#,
+    );
+    let bin_iso = t.path("iso_big_bin");
+    let build = ker_in(&t.0, &["build", "--opt", "0", "--stats", f_iso.to_str().unwrap(), "-o", bin_iso.to_str().unwrap()]);
+    assert_eq!(code(&build), 0, "build iso_big failed:\n{}", text(&build.stderr));
+    let run = Command::new(&bin_iso).current_dir(&t.0).output().unwrap();
+    let out = text(&run.stdout);
+    let err = text(&run.stderr);
+    assert_eq!(code(&run), 0, "iso_big crashed or failed (expected clean trap):\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("trapped:stack-overflow"), "expected trapped:stack-overflow:\n{out}");
+    assert_eq!(exit_stats(&out)["live_bytes"], 0, "iso_big leaked:\n{out}");
+
+    // 1b. Same under --opt 0 --asan.
+    let bin_iso_asan = t.path("iso_big_asan_bin");
+    let build = ker_in(&t.0, &["build", "--opt", "0", "--asan", "--stats", f_iso.to_str().unwrap(), "-o", bin_iso_asan.to_str().unwrap()]);
+    assert_eq!(code(&build), 0, "build iso_big_asan failed:\n{}", text(&build.stderr));
+    let run = Command::new(&bin_iso_asan)
+        .current_dir(&t.0)
+        .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1:abort_on_error=0")
+        .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+        .output()
+        .unwrap();
+    let out = text(&run.stdout);
+    let err = text(&run.stderr);
+    assert_clean("iso_big_asan", &err);
+    assert_eq!(code(&run), 0, "iso_big_asan crashed or failed:\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("trapped:stack-overflow"), "expected trapped:stack-overflow under ASan:\n{out}");
+    assert_eq!(exit_stats(&out)["live_bytes"], 0, "iso_big_asan leaked:\n{out}");
+
+    // 2. Recursive descend + >1 MiB frame in par_map at --opt 0.
+    let f_pm = t.write(
+        "pm_big.ker",
+        r#"alias T0 = (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)
+alias T1 = (T0, T0, T0, T0)
+alias T2 = (T1, T1, T1, T1)
+alias T3 = (T2, T2, T2, T2)
+alias T4 = (T3, T3, T3, T3)
+alias T5 = (T4, T4, T4, T4)
+
+fn mk(x: Int) -> T5 {
+  let t0: T0 = (x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x)
+  let t1: T1 = (t0, t0, t0, t0)
+  let t2: T2 = (t1, t1, t1, t1)
+  let t3: T3 = (t2, t2, t2, t2)
+  let t4: T4 = (t3, t3, t3, t3)
+  (t4, t4, t4, t4)
+}
+
+fn big(x: Int) -> Int {
+  let a0 = mk(x)
+  let a1 = mk(x + 1)
+  let a2 = mk(x + 2)
+  let a3 = mk(x + 3)
+  a0.0.0.0.0.0.0 + a1.0.0.0.0.0.0 + a2.0.0.0.0.0.0 + a3.0.0.0.0.0.0
+}
+
+fn descend(d: Int, trigger: Bool) -> Int {
+  if d <= 0 { if trigger { big(1) } else { 1 } } else { descend(d - 1, trigger) + 1 }
+}
+
+fn main() ! Console {
+  var lo = 0
+  var hi = 200000
+  while lo + 1 < hi {
+    let mid = lo + int::quot(hi - lo, 2)
+    match isolate::run(fn() { descend(mid, false) }) {
+      Ok(_) => { lo = mid },
+      Err(_) => { hi = mid },
+    }
+  }
+  let d = lo - 5
+  let _ = par_map([d, d], fn(depth) { descend(depth, true) })
+  println("ok")
+}
+"#,
+    );
+    let bin_pm = t.path("pm_big_bin");
+    let build = ker_in(&t.0, &["build", "--opt", "0", "--stats", f_pm.to_str().unwrap(), "-o", bin_pm.to_str().unwrap()]);
+    assert_eq!(code(&build), 0, "build pm_big failed:\n{}", text(&build.stderr));
+    let run = Command::new(&bin_pm).current_dir(&t.0).output().unwrap();
+    let out = text(&run.stdout);
+    let err = text(&run.stderr);
+    assert_eq!(code(&run), 3, "pm_big crashed instead of trapping stack overflow:\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(err.contains("stack overflow"), "expected stack overflow trap:\n{err}");
+    assert_eq!(exit_stats(&out)["live_bytes"], 0, "pm_big leaked:\n{out}");
+
+    // 3. Zero-recursion >8 MiB frame in isolate::run and direct par_map([1], big) at --opt 0.
+    let mut big_lets = String::new();
+    for i in 0..34 {
+        big_lets.push_str(&format!("  let a{i} = mk(x + {i})\n"));
+    }
+    let f_zero = t.write(
+        "zero_rec_big.ker",
+        &format!(
+            r#"alias T0 = (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)
+alias T1 = (T0, T0, T0, T0)
+alias T2 = (T1, T1, T1, T1)
+alias T3 = (T2, T2, T2, T2)
+alias T4 = (T3, T3, T3, T3)
+alias T5 = (T4, T4, T4, T4)
+
+fn mk(x: Int) -> T5 {{
+  let t0: T0 = (x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x)
+  let t1: T1 = (t0, t0, t0, t0)
+  let t2: T2 = (t1, t1, t1, t1)
+  let t3: T3 = (t2, t2, t2, t2)
+  let t4: T4 = (t3, t3, t3, t3)
+  (t4, t4, t4, t4)
+}}
+
+fn big(x: Int) -> Int {{
+{big_lets}  a0.0.0.0.0.0.0 + a33.0.0.0.0.0.0
+}}
+
+fn main() ! Console {{
+  println("main:{{big(1)}}")
+  match isolate::run(fn() {{ big(1) }}) {{
+    Ok(v) => println("iso:{{v}}"),
+    Err(e) => println("trapped:{{e.category}}"),
+  }}
+  let ys = par_map([1], big)
+  println("pm:{{ys[0]}}")
+}}
+"#
+        ),
+    );
+    let bin_zero = t.path("zero_big_bin");
+    let build = ker_in(&t.0, &["build", "--opt", "0", "--stats", f_zero.to_str().unwrap(), "-o", bin_zero.to_str().unwrap()]);
+    assert_eq!(code(&build), 0, "build zero_rec_big failed:\n{}", text(&build.stderr));
+    let run = Command::new(&bin_zero).current_dir(&t.0).output().unwrap();
+    let out = text(&run.stdout);
+    let err = text(&run.stderr);
+    assert_eq!(code(&run), 0, "zero_rec_big crashed:\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("main:35\niso:35\npm:35\n"), "unexpected zero_rec_big output:\n{out}");
+    assert_eq!(exit_stats(&out)["live_bytes"], 0, "zero_rec_big leaked:\n{out}");
 }

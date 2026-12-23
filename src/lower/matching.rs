@@ -90,7 +90,8 @@ impl<'r> Lowerer<'r> {
     /// arm only.
     #[allow(clippy::type_complexity)]
     pub(super) fn compile_match_tuple(&mut self, cx: &mut FnCx, comps: Vec<(LocalId, Ty)>, sty: Ty, split: Vec<(Vec<Option<&'r Pat>>, Vec<NodeId>)>, arms: Vec<(&'r Pat, Option<&'r Expr>, ArmBody<'r>)>) -> IrExpr {
-        let whole = VirtTuple { local: cx.fresh(), ty: self.ir(&sty), comps: comps.iter().map(|(l, _)| Atom::Local(*l)).collect() };
+        let whole_ty = self.ir(&sty);
+        let whole = VirtTuple { local: cx.fresh_typed(whole_ty.clone()), ty: whole_ty, comps: comps.iter().map(|(l, _)| Atom::Local(*l)).collect() };
         let rows: Vec<MRow<'r>> = split
             .into_iter()
             .zip(&arms)
@@ -134,7 +135,7 @@ impl<'r> Lowerer<'r> {
                 Some(w) if w.local == l => match mat {
                     Some(existing) => existing,
                     None => {
-                        let nl = cx.fresh();
+                        let nl = cx.fresh_typed(w.ty.clone());
                         built.push((nl, w.ty.clone(), IrRhs::Tuple(w.comps.clone())));
                         mat = Some(nl);
                         nl
@@ -193,10 +194,11 @@ impl<'r> Lowerer<'r> {
                 let mut args = captures.clone();
                 let ps = params.clone();
                 let func = *func;
-                args.extend(self.capture_atoms(cx, &ps));
+                let mut b = Vec::new();
+                args.extend(self.capture_atoms(cx, &ps, &mut b));
                 let ret = self.prog.functions[func.index()].ret.clone();
-                let l = cx.fresh();
-                IrExpr::Let { var: l, ty: ret, rhs: IrRhs::CallDirect { func, args }, body: Box::new(IrExpr::Atom(Atom::Local(l))) }
+                let l = cx.fresh_typed(ret.clone());
+                wrap(b, IrExpr::Let { var: l, ty: ret, rhs: IrRhs::CallDirect { func, args }, body: Box::new(IrExpr::Atom(Atom::Local(l))) })
             }
         }
     }
@@ -248,7 +250,7 @@ impl<'r> Lowerer<'r> {
                     Ty::Tuple(ts) if ts.len() == n => ts.clone(),
                     _ => vec![Ty::Error; n],
                 };
-                let comps: Vec<Occ> = tys.into_iter().map(|t| Occ { local: cx.fresh(), ty: t }).collect();
+                let comps: Vec<Occ> = tys.into_iter().map(|t| { let it = self.ir(&t); Occ { local: cx.fresh_typed(it), ty: t } }).collect();
                 let new_rows = rows
                     .into_iter()
                     .map(|mut row| {
@@ -277,7 +279,7 @@ impl<'r> Lowerer<'r> {
                     }
                     _ => vec![],
                 };
-                let comps: Vec<Occ> = fields.iter().map(|(_, t)| Occ { local: cx.fresh(), ty: t.clone() }).collect();
+                let comps: Vec<Occ> = fields.iter().map(|(_, t)| { let it = self.ir(t); Occ { local: cx.fresh_typed(it), ty: t.clone() } }).collect();
                 let new_rows = rows
                     .into_iter()
                     .map(|mut row| {
@@ -319,7 +321,7 @@ impl<'r> Lowerer<'r> {
                 for c in &present {
                     let ftys = self.fields_of(*c, &targs);
                     let n = ftys.len();
-                    let focc: Vec<Occ> = ftys.into_iter().map(|t| Occ { local: cx.fresh(), ty: t }).collect();
+                    let focc: Vec<Occ> = ftys.into_iter().map(|t| { let it = self.ir(&t); Occ { local: cx.fresh_typed(it), ty: t } }).collect();
                     let sub_rows: Vec<MRow<'r>> = rows
                         .iter()
                         .filter_map(|row| {

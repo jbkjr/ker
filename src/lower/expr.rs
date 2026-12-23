@@ -12,6 +12,8 @@ enum PlaceStep {
     ArrayIndex(Atom),
     /// `d[k]` on a `Dict` / `SortedDict` (std function names).
     DictIndex { key: Atom, get: &'static str, insert: &'static str },
+    /// `c[k]` / `c[k] = v` through a user `impl Index` / `impl IndexSet`.
+    TraitIndex { key: Atom, key_ty: Ty },
     /// `.f` on a record.
     Label(String),
     /// `.0` on a tuple of `n` components.
@@ -27,12 +29,13 @@ impl<'r> Lowerer<'r> {
         loop {
             match cur {
                 IrExpr::Let { var, ty: t, rhs, body } => {
+                    cx.note_local(var, t.clone());
                     b.push((var, t, rhs));
                     cur = *body;
                 }
                 IrExpr::Atom(a) => return a,
                 other => {
-                    let l = cx.fresh();
+                    let l = cx.fresh_typed(ty.clone());
                     b.push((l, ty, IrRhs::Expr(Box::new(other))));
                     return Atom::Local(l);
                 }
@@ -41,16 +44,28 @@ impl<'r> Lowerer<'r> {
     }
 
     pub(super) fn bind_rhs(&mut self, cx: &mut FnCx, rhs: IrRhs, ty: IrType, b: &mut Binds) -> Atom {
-        let l = cx.fresh();
+        let l = cx.fresh_typed(ty.clone());
+        if reported_later(&rhs) {
+            self.call_spans.insert((cx.name.clone(), l.0), self.at);
+        }
         b.push((l, ty, rhs));
         Atom::Local(l)
+    }
+
+    /// Read `field` of `base`, a value of type `bt`.
+    fn field_get(&mut self, cx: &mut FnCx, base: &Atom, bt: &IrType, field: Field, b: &mut Binds) -> Atom {
+        let ty = self.prog.field_type(bt, &field).unwrap_or_else(|| {
+            self.internal_error(cx, format!("a value of type `{bt}` has no field `{field:?}`"));
+            IrType::Erased
+        });
+        self.bind_rhs(cx, IrRhs::FieldGet { base: base.clone(), field }, ty, b)
     }
 
     pub(super) fn as_local(&mut self, cx: &mut FnCx, a: Atom, ty: IrType, b: &mut Binds) -> LocalId {
         match a {
             Atom::Local(l) => l,
             other => {
-                let l = cx.fresh();
+                let l = cx.fresh_typed(ty.clone());
                 b.push((l, ty, IrRhs::Atom(other)));
                 l
             }
@@ -72,7 +87,7 @@ impl<'r> Lowerer<'r> {
     pub(super) fn captures_of_stmts(&self, cx: &FnCx, visit: &dyn Fn(&mut dyn FnMut(&Expr)), stmts: &dyn Fn(&mut dyn FnMut(&Stmt))) -> Vec<NodeId> {
         let r = self.r;
         let mut refs: Vec<NodeId> = Vec::new();
-        let measure_target = cx.measure.as_ref().map(|m| (m.target, m.key));
+        let measures: Vec<(RecTarget, NodeId)> = cx.measures.iter().map(|m| (m.target, m.key)).collect();
         // Assignment targets of a statement (and everything in a local
         // `fn` body, whose statements no expression contains).
         let place = |s: &Stmt, refs: &mut Vec<NodeId>| match s {
@@ -101,13 +116,13 @@ impl<'r> Lowerer<'r> {
             });
             let b = match &e.kind {
                 ExprKind::Var(_) => match r.res.get(&e.id) {
-                    Some(Res::Local(RLocal(b))) => Some(*b),
+                    Some(Res::Local(RLocal(b))) => {
+                        // `resume` as a value passes the clause's state on.
+                        refs.extend(self.resume_state.get(b));
+                        Some(*b)
+                    }
                     Some(Res::Value(ValueRef::Def(d))) => {
-                        if let Some((RecTarget::Def(t), key)) = measure_target {
-                            if t == *d {
-                                refs.push(key);
-                            }
-                        }
+                        refs.extend(measures.iter().filter(|(t, _)| *t == RecTarget::Def(*d)).map(|(_, key)| *key));
                         None
                     }
                     _ => None,
@@ -121,12 +136,13 @@ impl<'r> Lowerer<'r> {
                 }
                 _ => None,
             };
+            // A call the measure is checked at needs the measure's key,
+            // however it names the function (a dot-call too).
+            if let Some(c) = r.direct_callee(e) {
+                refs.extend(measures.iter().filter(|(t, _)| t.is(c)).map(|(_, key)| *key));
+            }
             if let Some(b) = b {
-                if let Some((RecTarget::Local(t), key)) = measure_target {
-                    if t == b {
-                        refs.push(key);
-                    }
-                }
+                refs.extend(measures.iter().filter(|(t, _)| *t == RecTarget::Local(b)).map(|(_, key)| *key));
                 refs.push(b);
             }
         });
@@ -174,7 +190,7 @@ impl<'r> Lowerer<'r> {
     ) -> (FnId, Vec<Atom>) {
         let fid = self.alloc_fn();
         let name = self.child_name(&cx.name, suffix);
-        let mut child = FnCx { name: name.clone(), def: cx.def, source: cx.source, next: 0, env: HashMap::new(), mono: cx.mono.clone(), measure: cx.measure.clone(), fn_keys: Vec::new(), vars: HashSet::new(), loops: Vec::new(), ret_loop: None, escape: None, cell_keys: Vec::new() };
+        let mut child = FnCx { name: name.clone(), def: cx.def, callable: cx.callable, source: cx.source, next: 0, env: HashMap::new(), mono: cx.mono.clone(), measures: cx.measures.clone(), fn_keys: Vec::new(), vars: HashSet::new(), loops: Vec::new(), ret_loop: None, escape: None, cell_keys: Vec::new(), local_tys: HashMap::new(), ev_applied: HashSet::new() };
         for k in &cx.fn_keys {
             if let Some(v @ (Bind::LocalFn { .. } | Bind::PolyLocalFn { .. })) = cx.env.get(k) {
                 if child.env.insert(*k, v.clone()).is_none() {
@@ -195,8 +211,11 @@ impl<'r> Lowerer<'r> {
         let mut fh = super::ad_pass::FnHalf::default();
         for id in captures {
             if let Some(Bind::Local(l, t)) = cx.env.get(id) {
-                let nl = child.fresh();
+                let nl = child.fresh_typed(t.clone());
                 child.env.insert(*id, Bind::Local(nl, t.clone()));
+                if let Some(st) = self.frozen_state.get(id) {
+                    child.env.insert(*st, Bind::Local(nl, t.clone()));
+                }
                 caps.push((nl, t.clone()));
                 cap_atoms.push(Atom::Local(*l));
                 fh.caps.push(self.binder_half(cx, *id));
@@ -205,7 +224,7 @@ impl<'r> Lowerer<'r> {
         let mut ps = Vec::new();
         let mut plocals = Vec::new();
         for (id, t) in params {
-            let nl = child.fresh();
+            let nl = child.fresh_typed(t.clone());
             if let Some(id) = id {
                 child.env.insert(id, Bind::Local(nl, t.clone()));
                 fh.params.push(self.binder_half(cx, id));
@@ -228,6 +247,13 @@ impl<'r> Lowerer<'r> {
     // Expressions
 
     pub(super) fn tail(&mut self, cx: &mut FnCx, e: &'r Expr) -> IrExpr {
+        let outer = std::mem::replace(&mut self.at, e.span);
+        let t = self.tail_of(cx, e);
+        self.at = outer;
+        t
+    }
+
+    fn tail_of(&mut self, cx: &mut FnCx, e: &'r Expr) -> IrExpr {
         match &e.kind {
             ExprKind::If(c, then, els) => {
                 let mut b = Vec::new();
@@ -317,7 +343,9 @@ impl<'r> Lowerer<'r> {
                     // TT-2B: a `var` assigned in the continuation is
                     // captured, a cell the continuation reaches through its
                     // handle; only handler state is threaded through here.
-                    wc.vars.retain(|v| !matches!(cx.env.get(v), Some(Bind::Cell { .. })) && !r.captured_vars.contains(v));
+                    wc.vars.retain(|v| !r.captured_vars.contains(v));
+                    let assigns_state = !wc.vars.is_empty();
+                    wc.vars.retain(|v| !matches!(cx.env.get(v), Some(Bind::Cell { .. })));
                     if !wc.vars.is_empty() || wc.breaks || wc.continues || wc.returns {
                         let res = self.with_crossing(cx, blk, i, expr, pat.as_ref(), &wc, &mut b);
                         return wrap(b, IrExpr::Atom(res));
@@ -326,15 +354,10 @@ impl<'r> Lowerer<'r> {
                         ExprKind::Call(f, a) => (f, a.iter().collect()),
                         _ => (expr, vec![]),
                     };
-                    let (lam_ty, ret_ty) = match self.t.with_info.get(&expr.id) {
-                        Some((l, rt)) => (self.cty(cx, l), self.cty(cx, rt)),
-                        None => (IrType::Erased, IrType::Erased),
-                    };
-                    let lam_ret = match &lam_ty {
-                        IrType::Fn(_, rt) => (**rt).clone(),
-                        _ => IrType::Erased,
-                    };
-                    let caps = self.captures_of_stmts(
+                    let (lam_sty, rest_sty) = self.with_types(cx, expr);
+                    let (lam_ty, ret_ty) = (self.ir(&lam_sty), self.ir(&rest_sty));
+                    let (_, lam_ret) = self.fn_parts(cx, Some(&lam_sty), 1, "the rest of a `with` block");
+                    let mut caps = self.captures_of_stmts(
                         cx,
                         &|f| {
                             for s in &blk.stmts[i + 1..] {
@@ -346,19 +369,26 @@ impl<'r> Lowerer<'r> {
                         },
                         &|g| blk.stmts[i + 1..].iter().for_each(|s| g(s)),
                     );
-                    // Evaluate the explicit arguments before building the closure.
+                    // Evaluate the callee before explicit arguments, then build
+                    // the continuation closure.
+                    let wcallee = self.with_callee(cx, callee, &[], &mut b);
                     let mut arg_atoms = Vec::new();
                     let mut arg_tys = Vec::new();
                     for a in &args {
                         arg_atoms.push(self.atom(cx, a, &mut b));
                         arg_tys.push(self.ety(cx, a));
                     }
-                    let (lam_params, pat_ty) = match self.t.with_info.get(&expr.id).map(|(l, _)| self.conc(cx, l)) {
-                        Some(Ty::Fn(ps, ..)) if pat.is_some() => {
-                            let pt = ps.first().cloned().unwrap_or(Ty::Error);
-                            (vec![(None, self.ir(&pt))], pt)
+                    let (mut arg_atoms, mut arg_tys) = self.place_args(cx, expr.id, arg_atoms, arg_tys, &mut b);
+                    if !assigns_state {
+                        self.freeze_state(cx, &mut caps, &mut b);
+                    }
+                    let (lam_params, pat_ty) = match (&lam_sty, pat) {
+                        (Ty::Fn(ps, ..), Some(_)) if ps.len() == 1 => (vec![(None, self.ir(&ps[0]))], ps[0].clone()),
+                        (_, Some(_)) => {
+                            self.internal_error(cx, "the rest of a `with` block that binds a pattern takes no value".into());
+                            (vec![(None, IrType::Erased)], Ty::Error)
                         }
-                        _ => (vec![], Ty::Error),
+                        (_, None) => (vec![], Ty::Error),
                     };
                     let (fid, cap_atoms) = self.lift(cx, FnKind::Lambda, "with", &caps, lam_params, lam_ret, expr.span, |s, c, ps, _| match pat {
                         Some(p) => s.compile_match(c, ps[0], pat_ty, vec![(p, None, ArmBody::Rest(blk, i + 1))]),
@@ -367,11 +397,10 @@ impl<'r> Lowerer<'r> {
                     let clo = self.bind_rhs(cx, IrRhs::MakeClosure { func: fid, captures: cap_atoms }, lam_ty.clone(), &mut b);
                     arg_atoms.push(clo);
                     arg_tys.push(lam_ty);
-                    let res = self.call_resolved(cx, callee, arg_atoms, arg_tys, ret_ty, expr.span, &mut b);
-                    self.evidence_last(cx, expr.id, &res, &mut b);
+                    let res = self.call_with_callee(cx, expr, callee, wcallee, arg_atoms, arg_tys, ret_ty, &mut b);
                     return wrap(b, IrExpr::Atom(res));
                 }
-                Stmt::Fn(f) => self.local_fn(cx, f),
+                Stmt::Fn(f) => self.local_fn(cx, f, &mut b),
                 Stmt::Expr(x) => {
                     self.atom(cx, x, &mut b);
                 }
@@ -386,8 +415,8 @@ impl<'r> Lowerer<'r> {
         }
     }
 
-    fn local_fn(&mut self, cx: &mut FnCx, f: &'r FnDecl) {
-        let caps = self.captures_of_stmts(
+    fn local_fn(&mut self, cx: &mut FnCx, f: &'r FnDecl, b: &mut Binds) {
+        let mut caps = self.captures_of_stmts(
             cx,
             &|v| {
                 for c in &f.contracts {
@@ -397,11 +426,19 @@ impl<'r> Lowerer<'r> {
             },
             &|g| f.body.stmts.iter().for_each(|s| g(s)),
         );
+        if caps.iter().any(|c| self.resume_state.contains_key(c)) {
+            self.freeze_state(cx, &mut caps, b);
+        }
         if self.t.local_schemes.contains_key(&f.id) {
             // Generalized: each use picks (and lifts) its own instance.
             self.poly_decls.insert(f.id, f);
             self.poly_tokens += 1;
-            cx.env.insert(f.id, Bind::PolyLocalFn { captures: caps, token: self.poly_tokens });
+            let held = |v: &NodeId| match cx.env.get(v) {
+                Some(cell @ Bind::Cell { key, .. }) if caps.contains(key) => Some((*v, cell.clone())),
+                _ => None,
+            };
+            let cells = cx.cell_keys.iter().filter_map(held).collect();
+            cx.env.insert(f.id, Bind::PolyLocalFn { captures: caps, cells, token: self.poly_tokens });
             cx.fn_keys.push(f.id);
             return;
         }
@@ -412,10 +449,8 @@ impl<'r> Lowerer<'r> {
 
     /// Lift local `fn` `f` at the types `cx.mono` gives it.
     fn lift_local_fn(&mut self, cx: &mut FnCx, f: &'r FnDecl, caps: &[NodeId]) -> FnId {
-        let (ptys, ret) = match self.t.binder_types.get(&f.id).map(|t| self.conc(cx, t)) {
-            Some(Ty::Fn(ps, r, _)) => (ps.iter().map(|x| self.ir(x)).collect::<Vec<_>>(), self.ir(&r)),
-            _ => (f.params.iter().map(|_| IrType::Erased).collect(), IrType::Erased),
-        };
+        let sfty = self.t.binder_types.get(&f.id).map(|t| self.conc(cx, t));
+        let (ptys, ret) = self.fn_parts(cx, sfty.as_ref(), f.params.len(), &format!("local function `{}`", f.name));
         let params: Vec<(Option<NodeId>, IrType)> = f.params.iter().zip(&ptys).map(|(p, t)| (Some(p.id), t.clone())).collect();
         let caps2 = caps.to_vec();
         let fid_slot = FnId(self.prog.functions.len() as u32);
@@ -423,15 +458,17 @@ impl<'r> Lowerer<'r> {
         let outer = cx.env.insert(f.id, Bind::LocalFn { func: fid_slot, captures: caps.to_vec() });
         cx.fn_keys.push(f.id);
         let (fid, _) = self.lift(cx, FnKind::Local, &f.name, caps, params, ret.clone(), f.span, move |s, c, plocals, fid| {
+            c.callable = Some(crate::resolve::CallableId::Local(f.id));
             c.env.insert(f.id, Bind::LocalFn { func: fid, captures: caps2.clone() });
             c.fn_keys.push(f.id);
-            c.measure = None;
             let ps: Vec<(LocalId, IrType)> = plocals.iter().copied().zip(ptys.iter().cloned()).collect();
             s.fn_body(c, f, plocals, &ps, &ret, RecTarget::Local(f.id), None, &caps2)
         });
+        if let Some(sfty) = &sfty {
+            self.set_fn_sig_half(fid, sfty);
+        }
         debug_assert_eq!(fid, fid_slot);
-        self.prog.functions[fid.index()].fbip = fbip_of(&f.attrs);
-        self.prog.functions[fid.index()].tco = crate::core_ir::tco_of(&f.attrs);
+        self.set_fn_attrs(fid, FnAttrs::of(&f.attrs), CallableId::Local(f.id));
         match outer {
             Some(b) => cx.env.insert(f.id, b),
             None => cx.env.remove(&f.id),
@@ -440,19 +477,34 @@ impl<'r> Lowerer<'r> {
     }
 
     /// The instance of generalized local `fn` `b` used by expression `use_id`.
-    fn poly_instance(&mut self, cx: &mut FnCx, b: NodeId, token: u32, captures: &[NodeId], use_id: NodeId) -> FnId {
+    fn poly_instance(&mut self, cx: &mut FnCx, b: NodeId, token: u32, captures: &[NodeId], cells: Vec<(NodeId, Bind)>, use_id: NodeId) -> FnId {
         let f = self.poly_decls[&b];
         let gens = self.t.local_schemes.get(&b).cloned().unwrap_or_default();
         let args: Vec<Ty> = match self.t.local_insts.get(&use_id) {
             Some(a) => a.iter().map(|t| self.conc(cx, t)).collect(),
             None => gens.iter().map(|v| self.conc(cx, &Ty::Var(*v))).collect(),
         };
-        let key = (token, format!("{:?}", args));
+        let key = (token, args.iter().map(|t| self.canon(t)).collect::<Vec<_>>());
         if let Some(fid) = self.poly_insts.get(&key) {
             return *fid;
         }
         let saved: Vec<(u32, Option<Ty>)> = gens.iter().zip(&args).map(|(v, a)| (*v, cx.mono.insert((false, *v), a.clone()))).collect();
+        // `f` finds each variable where it was when `f` was declared. A clause's
+        // state may have moved into a cell since (each use passes `f` what the
+        // cell holds), or be a value here that `f` reads from its cell.
+        let outer = (cx.env.clone(), cx.cell_keys.clone());
+        for c in captures {
+            if let Some(Bind::Cell { ty, .. }) = cx.env.get(c).cloned() {
+                let l = cx.fresh_typed(ty.clone());
+                cx.env.insert(*c, Bind::Local(l, ty));
+            }
+        }
+        for (v, cell) in cells {
+            cx.env.insert(v, cell);
+            cx.cell_keys.push(v);
+        }
         let fid = self.lift_local_fn(cx, f, captures);
+        (cx.env, cx.cell_keys) = outer;
         for (v, old) in saved {
             match old {
                 Some(t) => cx.mono.insert((false, v), t),
@@ -464,6 +516,13 @@ impl<'r> Lowerer<'r> {
     }
 
     pub(super) fn atom(&mut self, cx: &mut FnCx, e: &'r Expr, b: &mut Binds) -> Atom {
+        let outer = std::mem::replace(&mut self.at, e.span);
+        let a = self.atom_of(cx, e, b);
+        self.at = outer;
+        a
+    }
+
+    fn atom_of(&mut self, cx: &mut FnCx, e: &'r Expr, b: &mut Binds) -> Atom {
         let r = self.r;
         match &e.kind {
             ExprKind::Int(n) => self.literal(cx, e, Atom::Int(*n), b),
@@ -481,7 +540,7 @@ impl<'r> Lowerer<'r> {
             ExprKind::Ascribe(x, _) => self.atom(cx, x, b),
             ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
                 let res = self.lower_call(cx, e, b);
-                self.evidence_last(cx, e.id, &res, b);
+                self.evidence_last(cx, e.id, &res, e.span, b);
                 res
             }
             ExprKind::Binary(BinOp::Mod, l, rhs) => {
@@ -517,19 +576,19 @@ impl<'r> Lowerer<'r> {
                             self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Compare(cmp), args: vec![x, y], arg_types: vec![lt.clone(), lt] }, IrType::Bool, b)
                         }
                         Target::Value(ValueRef::Method(tr, i)) => {
-                            let rhs = self.method_call(cx, tr, i, &inst.ty, vec![x, y], vec![lt.clone(), lt]);
+                            let rhs = self.method_call(cx, tr, i, &inst.ty, &inst.args, vec![x, y], vec![lt.clone(), lt]);
                             self.bind_rhs(cx, rhs, ret, b)
                         }
-                        _ => Atom::Unit,
+                        _ => self.missing(cx, "the comparison or trait method of an operator"),
                     },
-                    None => Atom::Unit,
+                    None => self.missing(cx, "the instance of an operator"),
                 }
             }
             ExprKind::Unary(UnOp::Neg, x) => {
                 // Fold `-literal` at the literal's own type.
                 if !self.t.insts.contains_key(&x.id) {
                     match &x.kind {
-                        ExprKind::Int(n) => return Atom::Int(n.wrapping_neg()),
+                        ExprKind::Int(n) if *n != i64::MIN => return Atom::Int(-n),
                         ExprKind::Float(f) => return Atom::Float(-f),
                         _ => {}
                     }
@@ -537,17 +596,19 @@ impl<'r> Lowerer<'r> {
                 // Fable Low: `-128` at a built-in sized integer is the
                 // literal `from_int(-128)`, not `neg(from_int(128))` (whose
                 // `128` overflows `I8`). User types keep their `Neg` impl.
-                if let (ExprKind::Int(n), Some(Inst { target: Target::Value(ValueRef::Method(tr, i)), ty: lty })) = (&x.kind, self.t.insts.get(&x.id).cloned()) {
-                    let st = self.method_self_ty(cx, tr, i, &lty);
-                    if matches!(self.t.instance_for(self.r, tr, &st), Some(Instance::Builtin)) {
-                        return self.literal(cx, x, Atom::Int(n.wrapping_neg()), b);
+                if let (ExprKind::Int(n), Some(Inst { target: Target::Value(ValueRef::Method(tr, _)), args, .. })) = (&x.kind, self.t.insts.get(&x.id)) {
+                    let st = self.method_self_ty(cx, args);
+                    // `-0` (a float's `-0.0`) and a second `-` on `Int`'s minimum
+                    // are real negations.
+                    if !matches!(*n, 0 | i64::MIN) && matches!(self.t.instance_for(self.r, *tr, &st), Some(Instance::Builtin)) {
+                        return self.literal(cx, x, Atom::Int(-n), b);
                     }
                 }
                 let a = self.atom(cx, x, b);
                 let ty = self.ety(cx, x);
                 match self.t.insts.get(&e.id).cloned() {
-                    Some(Inst { target: Target::Value(ValueRef::Method(tr, i)), ty: ity }) => {
-                        let rhs = self.method_call(cx, tr, i, &ity, vec![a], vec![ty.clone()]);
+                    Some(Inst { target: Target::Value(ValueRef::Method(tr, i)), ty: ity, args }) => {
+                        let rhs = self.method_call(cx, tr, i, &ity, &args, vec![a], vec![ty.clone()]);
                         self.bind_rhs(cx, rhs, ty, b)
                     }
                     _ => a,
@@ -558,6 +619,9 @@ impl<'r> Lowerer<'r> {
                 self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Compare(CmpOp::Eq), args: vec![a, Atom::Bool(false)], arg_types: vec![IrType::Bool, IrType::Bool] }, IrType::Bool, b)
             }
             ExprKind::Field(base, name, _) => {
+                if let Some((cap_base, o, eargs)) = self.cap_op_of(cx, e) {
+                    return self.cap_op_closure(cx, e, cap_base, o, eargs, b);
+                }
                 let a = self.atom(cx, base, b);
                 let bt = self.ety_surface(cx, base);
                 let field = match &bt {
@@ -592,15 +656,15 @@ impl<'r> Lowerer<'r> {
                 self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArrayGet, args: vec![x, i], arg_types: vec![at, IrType::Int] }, ty, b)
             }
             ExprKind::Lambda(params, body) => {
-                let caps = self.captures_of_stmts(cx, &|v| crate::totality::visit_block(body, v), &|f| body.stmts.iter().for_each(|s| f(s)));
-                let fty = self.ety(cx, e);
-                let (ptys, ret) = match &fty {
-                    IrType::Fn(ps, rt) => (ps.clone(), (**rt).clone()),
-                    _ => (params.iter().map(|_| IrType::Erased).collect(), IrType::Erased),
-                };
+                let mut caps = self.captures_of_stmts(cx, &|v| crate::totality::visit_block(body, v), &|f| body.stmts.iter().for_each(|s| f(s)));
+                self.freeze_state(cx, &mut caps, b);
+                let sfty = self.ety_surface(cx, e);
+                let fty = self.ir(&sfty);
+                let (ptys, ret) = self.fn_parts(cx, Some(&sfty), params.len(), "a lambda");
                 let ps: Vec<(Option<NodeId>, IrType)> = params.iter().zip(ptys).map(|(p, t)| (Some(p.id), t)).collect();
                 let ret2 = ret.clone();
                 let (fid, cap_atoms) = self.lift(cx, FnKind::Lambda, "lambda", &caps, ps, ret, e.span, |s, c, _, _| s.with_param_pats(c, params, Box::new(move |s2: &mut Lowerer<'r>, c2: &mut FnCx| s2.fn_block(c2, body, ret2))));
+                self.set_fn_sig_half(fid, &sfty);
                 self.bind_rhs(cx, IrRhs::MakeClosure { func: fid, captures: cap_atoms }, fty, b)
             }
             ExprKind::Handle(body, h) => self.handle(cx, e, body, h, b),
@@ -656,49 +720,29 @@ impl<'r> Lowerer<'r> {
             ExprKind::For { pat, iter, body } => self.for_loop(cx, e, pat, iter, body, b),
             ExprKind::While { cond, body } => self.while_loop(cx, cond, body, b),
             ExprKind::Break | ExprKind::Continue => {
-                self.emit_loop_exit(cx, matches!(e.kind, ExprKind::Break), b);
-                Atom::Unit
+                let ty = self.ety(cx, e);
+                self.emit_loop_exit(cx, matches!(e.kind, ExprKind::Break), ty, e.span, b)
             }
             ExprKind::Return(x) => {
                 let v = match x {
                     Some(x) => self.atom(cx, x, b),
                     None => Atom::Unit,
                 };
-                self.emit_return(cx, v, b);
-                Atom::Unit
+                let ty = self.ety(cx, e);
+                self.emit_return(cx, v, ty, e.span, b)
             }
             ExprKind::Try(x) => self.try_expr(cx, e, x, b),
             ExprKind::NamedArg { value, .. } => self.atom(cx, value, b),
-            ExprKind::Comprehension { .. } => Atom::Unit,
-            ExprKind::Placeholder => Atom::Unit,
+            ExprKind::Comprehension { .. } => self.missing(cx, "the loops of a tensor comprehension"),
+            ExprKind::Placeholder => self.missing(cx, "the parameter that `_` stands for"),
             ExprKind::StructLit { base, fields, .. } => self.struct_lit(cx, e, base.as_deref(), fields, b),
             ExprKind::Dict(entries) => self.dict_lit(cx, e, entries, b),
             ExprKind::Resume(args) => {
-                let k = match r.resume_of.get(&e.id).and_then(|id| cx.env.get(id)) {
-                    Some(Bind::Local(l, _)) => Atom::Local(*l),
-                    _ => Atom::Unit,
-                };
-                let mut xs: Vec<Atom> = args.iter().map(|x| self.atom(cx, x, b)).collect();
-                // `resume()` is `resume(())`.
-                if xs.is_empty() {
-                    xs.push(Atom::Unit);
-                }
-                // C1: pass the clause's current state on to the continuation.
-                if let Some(st) = r.resume_of.get(&e.id).and_then(|k| self.resume_state.get(k)) {
-                    match cx.env.get(st) {
-                        Some(Bind::Local(l, _)) => xs.push(Atom::Local(*l)),
-                        // Threaded through a scoped handler (a `with`
-                        // continuation or a captured `var`'s scope).
-                        Some(Bind::Cell { .. }) => {
-                            let st = *st;
-                            let v = self.read_binder(cx, st, b);
-                            xs.push(v);
-                        }
-                        _ => xs.push(Atom::Unit),
-                    }
-                }
+                let xs: Vec<Atom> = args.iter().map(|x| self.atom(cx, x, b)).collect();
                 let ty = self.ety(cx, e);
-                self.bind_rhs(cx, IrRhs::Resume { k, args: xs }, ty, b)
+                let res = self.lower_resume(cx, r.resume_of.get(&e.id).copied(), xs, ty, b);
+                self.evidence_last(cx, e.id, &res, e.span, b);
+                res
             }
         }
     }
@@ -713,25 +757,26 @@ impl<'r> Lowerer<'r> {
             Some(Res::Local(RLocal(id))) => match cx.env.get(&id).cloned() {
                 Some(Bind::Local(..) | Bind::Cell { .. }) => self.read_binder(cx, id, b),
                 Some(Bind::LocalFn { func, captures }) => {
-                    let caps = self.capture_atoms(cx, &captures);
+                    let caps = self.capture_atoms(cx, &captures, b);
                     let ty = self.ety(cx, e);
                     self.bind_rhs(cx, IrRhs::MakeClosure { func, captures: caps }, ty, b)
                 }
-                Some(Bind::PolyLocalFn { captures, token }) => {
-                    let func = self.poly_instance(cx, id, token, &captures, e.id);
-                    let caps = self.capture_atoms(cx, &captures);
+                Some(Bind::PolyLocalFn { captures, cells, token }) => {
+                    let func = self.poly_instance(cx, id, token, &captures, cells, e.id);
+                    let caps = self.capture_atoms(cx, &captures, b);
                     let ty = self.ety(cx, e);
                     self.bind_rhs(cx, IrRhs::MakeClosure { func, captures: caps }, ty, b)
                 }
-                None => Atom::Unit,
+                None => self.missing(cx, "the value of a local variable"),
             },
             Some(Res::Value(v)) => {
                 let ty = self.ety(cx, e);
-                let inst = self.t.insts.get(&e.id).map(|i| i.ty.clone()).unwrap_or(Ty::Error);
+                let t = self.t;
+                let (inst, targs) = t.insts.get(&e.id).map_or((&Ty::Error, &[][..]), |i| (&i.ty, i.args.as_slice()));
                 match v {
                     ValueRef::Def(d) if r.def(d).kind == DefKind::Let => Atom::Global(self.global(d)),
                     ValueRef::Def(d) => {
-                        let args = self.inst_args(cx, d, &inst);
+                        let args = self.inst_args(cx, d, e.id);
                         let fid = self.instance(d, args);
                         self.bind_rhs(cx, IrRhs::MakeClosure { func: fid, captures: vec![] }, ty, b)
                     }
@@ -740,27 +785,34 @@ impl<'r> Lowerer<'r> {
                         if nfields == 0 {
                             self.bind_rhs(cx, IrRhs::Construct { ty: tyidx, tag, args: vec![] }, ty, b)
                         } else {
-                            let f = self.wrapper_for(cx, v, &inst, &ty);
+                            let f = self.wrapper_for(cx, v, inst, targs, &ty, e.span);
                             self.bind_rhs(cx, IrRhs::MakeClosure { func: f, captures: vec![] }, ty, b)
                         }
                     }
                     _ => {
-                        let f = self.wrapper_for(cx, v, &inst, &ty);
+                        let f = self.wrapper_for(cx, v, inst, targs, &ty, e.span);
                         self.bind_rhs(cx, IrRhs::MakeClosure { func: f, captures: vec![] }, ty, b)
                     }
                 }
             }
-            None => Atom::Unit,
+            None => self.missing(cx, "what a name refers to"),
         }
     }
 
-    pub(super) fn capture_atoms(&self, cx: &FnCx, ids: &[NodeId]) -> Vec<Atom> {
-        ids.iter()
-            .map(|id| match cx.env.get(id) {
-                Some(Bind::Local(l, _)) => Atom::Local(*l),
-                _ => Atom::Unit,
-            })
-            .collect()
+    pub(super) fn capture_atoms(&mut self, cx: &mut FnCx, ids: &[NodeId], b: &mut Binds) -> Vec<Atom> {
+        ids.iter().map(|id| self.capture_atom(cx, *id, b)).collect()
+    }
+
+    /// The value of binder `id` where it is used, for a function that takes
+    /// it as a capture. A handler clause's state may have moved into a cell
+    /// since the function was declared (a captured `var` or a `with` holds
+    /// what the rest of the clause assigns): it is read from there.
+    fn capture_atom(&mut self, cx: &mut FnCx, id: NodeId, b: &mut Binds) -> Atom {
+        match cx.env.get(&id) {
+            Some(Bind::Local(l, _)) => Atom::Local(*l),
+            Some(Bind::Cell { .. }) => self.read_binder(cx, id, b),
+            _ => self.missing(cx, "the local a function captures"),
+        }
     }
 
     pub(super) fn ctor_info(&self, c: CtorId) -> (TypeIdx, u32, usize) {
@@ -768,44 +820,68 @@ impl<'r> Lowerer<'r> {
         (self.type_map[&ci.type_id], ci.tag as u32, ci.fields.len())
     }
 
+    /// Lower a direct `resume(...)` or piped/called `resume` identifier,
+    /// passing the clause's current handler state along.
+    pub(super) fn lower_resume(&mut self, cx: &mut FnCx, resume_id: Option<NodeId>, mut xs: Vec<Atom>, ty: IrType, b: &mut Binds) -> Atom {
+        let k = match resume_id.and_then(|id| cx.env.get(&id)) {
+            Some(Bind::Local(l, _)) => Atom::Local(*l),
+            _ => self.missing(cx, "the continuation of a `resume`"),
+        };
+        // `resume()` is `resume(())`.
+        if xs.is_empty() {
+            xs.push(Atom::Unit);
+        }
+        // C1: pass the clause's current state on to the continuation.
+        if let Some(st) = resume_id.and_then(|id| self.resume_state.get(&id).copied()) {
+            xs.push(self.capture_atom(cx, st, b));
+        }
+        self.bind_rhs(cx, IrRhs::Resume { k, args: xs }, ty, b)
+    }
+
     /// Call a named callee with evaluated arguments.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn call_resolved(&mut self, cx: &mut FnCx, callee: &'r Expr, args: Vec<Atom>, arg_tys: Vec<IrType>, ret: IrType, span: Span, b: &mut Binds) -> Atom {
+    pub(super) fn call_resolved(&mut self, cx: &mut FnCx, call_id: NodeId, callee: &'r Expr, args: Vec<Atom>, arg_tys: Vec<IrType>, ret: IrType, span: Span, b: &mut Binds) -> Atom {
         let r = self.r;
         match r.res.get(&callee.id).copied() {
+            Some(Res::Local(RLocal(id))) if r.clause_op.contains_key(&id) => self.lower_resume(cx, Some(id), args, ret, b),
             Some(Res::Local(RLocal(id))) => match cx.env.get(&id).cloned() {
                 Some(Bind::LocalFn { func, captures }) => {
-                    let mut all = self.capture_atoms(cx, &captures);
+                    let mut all = self.capture_atoms(cx, &captures, b);
                     all.extend(args.iter().cloned());
-                    self.decreases_check(cx, RecTarget::Local(id), &args, b);
+                    self.decreases_check(cx, call_id, callee, &args, b);
                     self.bind_rhs(cx, IrRhs::CallDirect { func, args: all }, ret, b)
                 }
-                Some(Bind::PolyLocalFn { captures, token }) => {
-                    let func = self.poly_instance(cx, id, token, &captures, callee.id);
-                    let mut all = self.capture_atoms(cx, &captures);
+                Some(Bind::PolyLocalFn { captures, cells, token }) => {
+                    let func = self.poly_instance(cx, id, token, &captures, cells, callee.id);
+                    let mut all = self.capture_atoms(cx, &captures, b);
                     all.extend(args.iter().cloned());
+                    self.decreases_check(cx, call_id, callee, &args, b);
                     self.bind_rhs(cx, IrRhs::CallDirect { func, args: all }, ret, b)
                 }
                 Some(Bind::Local(..) | Bind::Cell { .. }) => {
                     let f = self.read_binder(cx, id, b);
                     self.bind_rhs(cx, IrRhs::CallIndirect { callee: f, args }, ret, b)
                 }
-                None => Atom::Unit,
+                None => self.missing(cx, "the local function of a call"),
             },
-            Some(Res::Value(v)) => self.call_value(cx, callee, v, args, arg_tys, ret, span, b),
-            None => Atom::Unit,
+            Some(Res::Value(v)) => self.call_value(cx, call_id, callee, v, args, arg_tys, ret, span, b),
+            None => {
+                let f = self.atom(cx, callee, b);
+                self.bind_rhs(cx, IrRhs::CallIndirect { callee: f, args }, ret, b)
+            }
         }
     }
 
     /// Call value `v` named by `callee` (whose instantiation the checker
     /// recorded) with evaluated arguments.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn call_value(&mut self, cx: &mut FnCx, callee: &'r Expr, v: ValueRef, args: Vec<Atom>, arg_tys: Vec<IrType>, ret: IrType, span: Span, b: &mut Binds) -> Atom {
+    pub(super) fn call_value(&mut self, cx: &mut FnCx, call_id: NodeId, callee: &'r Expr, v: ValueRef, args: Vec<Atom>, arg_tys: Vec<IrType>, ret: IrType, span: Span, b: &mut Binds) -> Atom {
         let r = self.r;
-        let inst = self.t.insts.get(&callee.id).map(|i| i.ty.clone()).unwrap_or(Ty::Error);
+        let t = self.t;
+        let (inst, targs) = t.insts.get(&callee.id).map_or((&Ty::Error, &[][..]), |i| (&i.ty, i.args.as_slice()));
         // A head-type `std` call (`map` on a `List`) runs the
         // variant the checker selected (`list::map`).
-        let v = match self.t.insts.get(&callee.id).map(|i| i.target) {
+        let v = match t.insts.get(&callee.id).map(|i| i.target) {
             Some(Target::Value(t)) => t,
             _ => v,
         };
@@ -815,10 +891,8 @@ impl<'r> Lowerer<'r> {
                 self.bind_rhs(cx, IrRhs::CallIndirect { callee: Atom::Global(g), args }, ret, b)
             }
             ValueRef::Def(d) => {
-                let targs = self.inst_args(cx, d, &inst);
-                let fid = self.instance(d, targs);
-                self.decreases_check(cx, RecTarget::Def(d), &args, b);
-                self.bind_rhs(cx, IrRhs::CallDirect { func: fid, args }, ret, b)
+                self.decreases_check(cx, call_id, callee, &args, b);
+                self.call_def(cx, callee.id, d, args, ret, b)
             }
             ValueRef::Ctor(c) => {
                 let (ty, tag, _) = self.ctor_info(c);
@@ -827,69 +901,100 @@ impl<'r> Lowerer<'r> {
             ValueRef::Op(o) => {
                 let op = r.op(o);
                 let eff = self.effect_map[&op.effect];
-                let effect_args = self.op_effect_args(cx, o, &inst);
+                let effect_args = self.op_effect_args(cx, o, targs, false, span);
                 self.bind_rhs(cx, IrRhs::Perform { effect: eff, op: op.index as u32, args, effect_args, target: None }, ret, b)
             }
             ValueRef::Builtin(bi) if matches!(r.builtins[bi.index()].name, "open_read_dir" | "open_write_dir") && args.len() == 2 => {
                 // `match open(path) { Ok(dir) => k(dir), Err(e) => throw(e) }`:
                 // a directory that cannot be opened throws its `IoError`.
-                let op = builtin_op(r.builtins[bi.index()].name, r.builtins[bi.index()].module);
-                let (Some(rtid), Some(etid)) = (self.std_tid("Result"), self.std_tid("IoError")) else { return Atom::Unit };
+                let Some(op) = builtin_op(r.builtins[bi.index()].name, r.builtins[bi.index()].module) else {
+                    self.internal_error(cx, format!("unhandled builtin `{}` during lowering", r.builtins[bi.index()].name));
+                    return Atom::Unit;
+                };
+                let is_write = r.builtins[bi.index()].name == "open_write_dir";
+                let dir_eff = r
+                    .effects
+                    .iter()
+                    .find(|ef| ef.name == if is_write { "WriteDir" } else { "ReadDir" } && r.modules[ef.module].is_std())
+                    .and_then(|ef| self.effect_map.get(&ef.id).copied());
+                let (Some(dir_eff), Some(rtid), Some(etid), Some(teff)) = (dir_eff, self.std_tid("Result"), self.std_tid("IoError"), self.throw_effect()) else {
+                    self.internal_error(cx, "the standard library lacks a declaration that opening a directory needs".into());
+                    return Atom::Unit;
+                };
+                let dir_ty = IrType::Cap(dir_eff);
                 let ridx = self.type_map[&rtid];
                 let io_ty = IrType::Adt(self.type_map[&etid], vec![]);
-                let res_ty = IrType::Adt(ridx, vec![IrType::Erased, io_ty.clone()]);
+                let res_ty = IrType::Adt(ridx, vec![dir_ty.clone(), io_ty.clone()]);
                 let opened = self.bind_rhs(cx, IrRhs::Builtin { op, args: vec![args[0].clone()], arg_types: vec![IrType::String] }, res_ty.clone(), b);
                 let l = self.as_local(cx, opened, res_ty.clone(), b);
-                let throw_eff = r.effects.iter().find(|ef| ef.name == "Throw" && r.modules[ef.module].is_std()).map(|ef| ef.id);
-                let Some(teff) = throw_eff.and_then(|t| self.effect_map.get(&t).copied()) else { return Atom::Unit };
-                let (dv, ev) = (cx.fresh(), cx.fresh());
+                let (dv, ev) = (cx.fresh_typed(dir_ty.clone()), cx.fresh_typed(io_ty.clone()));
+                let mut ok_ws = self.throw_conversions_for(cx, call_id);
+                let io_surface = Ty::Con(TyCon::Adt(etid), vec![]);
+                let err_ws = match ok_ws.iter().position(|t| *t == io_surface) {
+                    Some(pos) => vec![ok_ws.remove(pos)],
+                    None => vec![],
+                };
                 let mut okb = Vec::new();
                 let called = self.bind_rhs(cx, IrRhs::CallIndirect { callee: args[1].clone(), args: vec![Atom::Local(dv)] }, ret.clone(), &mut okb);
+                self.apply_evidence_and_throws(cx, call_id, ok_ws, &called, span, &mut okb);
                 let mut errb = Vec::new();
-                let thrown = self.bind_rhs(cx, IrRhs::Perform { effect: teff, op: 0, args: vec![Atom::Local(ev)], effect_args: vec![io_ty.clone()], target: None }, ret.clone(), &mut errb);
+                let io_label = self.throw_label_args(cx, &io_surface, false, span);
+                let thrown = self.bind_rhs(cx, IrRhs::Perform { effect: teff, op: 0, args: vec![Atom::Local(ev)], effect_args: io_label, target: None }, ret.clone(), &mut errb);
+                self.apply_evidence_and_throws(cx, call_id, err_ws, &thrown, span, &mut errb);
                 let sw = IrExpr::Switch {
                     scrut: Atom::Local(l),
                     ty: res_ty,
                     arms: vec![
-                        SwitchArm { pat: SwitchPat::Ctor { ty: ridx, tag: 0 }, bindings: vec![(dv, IrType::Erased)], body: wrap(okb, IrExpr::Atom(called)) },
+                        SwitchArm { pat: SwitchPat::Ctor { ty: ridx, tag: 0 }, bindings: vec![(dv, dir_ty)], body: wrap(okb, IrExpr::Atom(called)) },
                         SwitchArm { pat: SwitchPat::Ctor { ty: ridx, tag: 1 }, bindings: vec![(ev, io_ty)], body: wrap(errb, IrExpr::Atom(thrown)) },
                     ],
                     default: None,
                 };
                 self.bind_expr(cx, sw, ret, b)
             }
-            ValueRef::Builtin(bi) if crate::resolve::is_device_op(r.builtins[bi.index()].module, r.builtins[bi.index()].name) => self.device_call(cx, callee, bi, &inst, args, span, b),
+            ValueRef::Builtin(bi) if crate::resolve::is_device_op(r.builtins[bi.index()].module, r.builtins[bi.index()].name) => self.device_call(cx, call_id, callee, bi, &inst, args, span, b),
             ValueRef::Builtin(bi) if self.is_tensor_builtin(bi) => self.tensor_call(cx, bi, &inst, args, arg_tys, ret, span, b),
             ValueRef::Builtin(bi) => {
                 if let Some(f) = self.core_builtin(cx, bi, &inst, span) {
                     return self.bind_rhs(cx, IrRhs::CallDirect { func: f, args }, ret, b);
                 }
-                let op = builtin_op(r.builtins[bi.index()].name, r.builtins[bi.index()].module);
+                let Some(op) = builtin_op(r.builtins[bi.index()].name, r.builtins[bi.index()].module) else {
+                    self.internal_error(cx, format!("unhandled builtin `{}` during lowering", r.builtins[bi.index()].name));
+                    return Atom::Unit;
+                };
                 self.bind_rhs(cx, IrRhs::Builtin { op, args, arg_types: arg_tys }, ret, b)
             }
             ValueRef::Method(tr, i) => {
-                if let Some(a) = self.builtin_index_method(cx, tr, i, &inst, &args, &arg_tys, &ret, span, b) {
+                if let Some(a) = self.builtin_index_method(cx, tr, i, targs, &args, &arg_tys, &ret, span, b) {
                     return a;
                 }
-                let rhs = self.method_call(cx, tr, i, &inst, args, arg_tys);
+                let rhs = self.method_call(cx, tr, i, inst, targs, args, arg_tys);
                 self.bind_rhs(cx, rhs, ret, b)
             }
         }
+    }
+
+    /// Call definition `d`, referenced at node `callee` (whose instantiation
+    /// the checker recorded), with evaluated arguments.
+    pub(super) fn call_def(&mut self, cx: &mut FnCx, callee: NodeId, d: DefId, args: Vec<Atom>, ret: IrType, b: &mut Binds) -> Atom {
+        let targs = self.inst_args(cx, d, callee);
+        let fid = self.instance(d, targs);
+        self.bind_rhs(cx, IrRhs::CallDirect { func: fid, args }, ret, b)
     }
 
     /// A numeric literal: itself at its own type, otherwise its recorded
     /// `from_int`/`from_float` conversion (folded for `Float`, an impl call
     /// for a user type such as `Dual`).
     fn literal(&mut self, cx: &mut FnCx, e: &'r Expr, lit: Atom, b: &mut Binds) -> Atom {
-        let Some(Inst { target: Target::Value(ValueRef::Method(tr, i)), ty }) = self.t.insts.get(&e.id).cloned() else { return lit };
-        let self_ty = self.method_self_ty(cx, tr, i, &ty);
+        let Some(Inst { target: Target::Value(ValueRef::Method(tr, i)), ty, args }) = self.t.insts.get(&e.id).cloned() else { return lit };
+        let self_ty = self.method_self_ty(cx, &args);
         match (&lit, &self_ty) {
             (Atom::Int(n), Ty::Con(TyCon::Float, _)) => return Atom::Float(*n as f64),
             (_, Ty::Con(TyCon::Int | TyCon::Float, _)) => return lit,
             _ => {}
         }
         let (lit_ty, ret) = (if matches!(lit, Atom::Float(_)) { IrType::Float } else { IrType::Int }, self.ety(cx, e));
-        let rhs = self.method_call(cx, tr, i, &ty, vec![lit], vec![lit_ty]);
+        let rhs = self.method_call(cx, tr, i, &ty, &args, vec![lit], vec![lit_ty]);
         self.bind_rhs(cx, rhs, ret, b)
     }
 
@@ -903,7 +1008,7 @@ impl<'r> Lowerer<'r> {
         let Some(otid) = self.std_tid("Option") else { return opt };
         let oidx = self.type_map[&otid];
         let l = self.as_local(cx, opt, IrType::Adt(oidx, vec![vty.clone()]), b);
-        let x = cx.fresh();
+        let x = cx.fresh_typed(vty.clone());
         let sw = IrExpr::Switch {
             scrut: Atom::Local(l),
             ty: IrType::Adt(oidx, vec![vty.clone()]),
@@ -930,7 +1035,7 @@ impl<'r> Lowerer<'r> {
                 let h = self.cell_handle(cx, key);
                 self.bind_rhs(cx, IrRhs::Perform { effect, op: get, args: vec![], effect_args: vec![], target: Some(h) }, ty, b)
             }
-            _ => Atom::Unit,
+            _ => self.missing(cx, "the value of a local variable"),
         }
     }
 
@@ -949,7 +1054,9 @@ impl<'r> Lowerer<'r> {
                 let h = self.cell_handle(cx, key);
                 self.bind_rhs(cx, IrRhs::Perform { effect, op: set, args: vec![v], effect_args: vec![], target: Some(h) }, IrType::Unit, b);
             }
-            _ => {}
+            _ => {
+                self.missing(cx, "the variable an assignment writes");
+            }
         }
     }
 
@@ -957,7 +1064,7 @@ impl<'r> Lowerer<'r> {
         let a = self.atom(cx, value, b);
         let ty = self.binder_ty(cx, id);
         // A fresh slot of its own (never an alias of the initializer's local).
-        let l = cx.fresh();
+        let l = cx.fresh_typed(ty.clone());
         b.push((l, ty.clone(), IrRhs::Atom(a)));
         cx.env.insert(id, Bind::Local(l, ty));
         cx.vars.insert(id);
@@ -969,7 +1076,10 @@ impl<'r> Lowerer<'r> {
     /// store the root.
     fn assign_stmt(&mut self, cx: &mut FnCx, target: &'r Place, op: Option<AssignOp>, value: &'r Expr, span: Span, b: &mut Binds) {
         let r = self.r;
-        let Some(Res::Local(RLocal(root))) = r.res.get(&target.id).copied() else { return };
+        let Some(Res::Local(RLocal(root))) = r.res.get(&target.id).copied() else {
+            self.missing(cx, "the variable an assignment writes");
+            return;
+        };
         // A plain overwrite needs no read of the old value. Reading after
         // the RHS keeps xs live across xs = push(xs, x), forcing a copy.
         if target.segs.is_empty() && op.is_none() {
@@ -985,16 +1095,39 @@ impl<'r> Lowerer<'r> {
             let (step, next) = match seg {
                 PlaceSeg::Index(ix) => {
                     let k = self.atom(cx, ix, b);
+                    let kt = self.ety_surface(cx, ix);
                     match &cur_ty {
                         Ty::Con(TyCon::Array, a) => (PlaceStep::ArrayIndex(k), a.first().cloned().unwrap_or(Ty::Error)),
-                        t => {
+                        t if matches!(self.std_head(t), Some("Dict" | "SortedDict")) => {
                             let sorted = self.std_head(t) == Some("SortedDict");
                             let v = match t {
-                                Ty::Con(_, a) => a.get(1).cloned().unwrap_or(Ty::Error),
-                                _ => Ty::Error,
+                                Ty::Con(_, a) if a.len() >= 2 => a[1].clone(),
+                                _ => {
+                                    let shown = crate::types::TyPrinter::new(self.r, &self.t.subst).ty(t);
+                                    self.internal_error(cx, format!("expected 2 type arguments on `{}` during place indexing", shown));
+                                    Ty::Error
+                                }
                             };
                             let (get, insert) = if sorted { ("sorted_dict__get", "sorted_dict__insert") } else { ("dict__get", "dict__insert") };
                             (PlaceStep::DictIndex { key: k, get, insert }, v)
+                        }
+                        Ty::Error => (PlaceStep::TraitIndex { key: k, key_ty: kt }, Ty::Error),
+                        t => {
+                            let index_tr = r.trait_named("Index");
+                            let set_tr = r.trait_named("IndexSet");
+                            let val_ty = index_tr.and_then(|tr| self.t.assoc_type(r, tr, "Val", t));
+                            let has_set = set_tr.is_some_and(|tr| matches!(self.t.instance_for(r, tr, t), Some(Instance::Impl(..))));
+                            if let (true, Some(v)) = (has_set, val_ty) {
+                                (PlaceStep::TraitIndex { key: k, key_ty: kt }, v)
+                            } else {
+                                if let Some(tr) = set_tr {
+                                    self.missing_instance_ice(cx, tr, "set_at", t);
+                                } else {
+                                    let shown = crate::types::TyPrinter::new(self.r, &self.t.subst).ty(t);
+                                    self.internal_error(cx, format!("missing `IndexSet` instance for `{}` during lowering", shown));
+                                }
+                                (PlaceStep::TraitIndex { key: k, key_ty: kt }, Ty::Error)
+                            }
                         }
                     }
                 }
@@ -1055,7 +1188,7 @@ impl<'r> Lowerer<'r> {
                 let at = self.ir(from);
                 self.verify_array_index_s(cx, base, k, at, &b_s, &i_s, span, b);
             }
-            (DomainKind::KeyIndex, PlaceStep::DictIndex { key, .. }) => self.verify_dict_key_s(cx, from, base, key, &b_s, &i_s, span, b),
+            (DomainKind::KeyIndex, PlaceStep::DictIndex { key, .. } | PlaceStep::TraitIndex { key, .. }) => self.verify_dict_key_s(cx, from, base, key, &b_s, &i_s, span, b),
             _ => {}
         }
     }
@@ -1096,13 +1229,34 @@ impl<'r> Lowerer<'r> {
             PlaceStep::ArrayIndex(i) => self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArrayGet, args: vec![base, i.clone()], arg_types: vec![fty, IrType::Int] }, tty, b),
             PlaceStep::DictIndex { key, get, .. } => {
                 let kt = match from {
-                    Ty::Con(_, a) => a[0].clone(),
-                    _ => Ty::Error,
+                    Ty::Con(_, a) if !a.is_empty() => a[0].clone(),
+                    _ => {
+                        let shown = crate::types::TyPrinter::new(self.r, &self.t.subst).ty(from);
+                        self.internal_error(cx, format!("expected key type argument on `{}` during dict read", shown));
+                        return Atom::Unit;
+                    }
                 };
                 let opt = self.option_ty(to.clone());
                 let f = Ty::Fn(vec![from.clone(), kt], Box::new(opt), Box::new(Ty::RowEmpty));
                 let o = self.std_call(cx, get, f, vec![base, key.clone()], b);
                 self.unwrap_or_trap(cx, o, tty, "KeyError: the key is not in the dict".into(), span, b)
+            }
+            PlaceStep::TraitIndex { key, key_ty } => {
+                if *from == Ty::Error || *to == Ty::Error {
+                    return Atom::Unit;
+                }
+                let Some(tr) = self.r.trait_named("Index") else {
+                    self.internal_error(cx, "missing `Index` trait during lowering".into());
+                    return Atom::Unit;
+                };
+                let Some(mi) = self.r.trait_(tr).methods.iter().position(|m| m.name == "index") else {
+                    self.internal_error(cx, "missing `Index::index` method during lowering".into());
+                    return Atom::Unit;
+                };
+                let ft = Ty::Fn(vec![from.clone(), key_ty.clone()], Box::new(to.clone()), Box::new(Ty::RowEmpty));
+                let targs = self.lowered_method_args(cx, tr, from);
+                let rhs = self.method_call(cx, tr, mi as u32, &ft, &targs, vec![base, key.clone()], vec![fty, self.ir(key_ty)]);
+                self.bind_rhs(cx, rhs, tty, b)
             }
             PlaceStep::Label(l) => self.bind_rhs(cx, IrRhs::FieldGet { base, field: Field::Label(l.clone()) }, tty, b),
             PlaceStep::TupleIndex(i, _) => self.bind_rhs(cx, IrRhs::FieldGet { base, field: Field::Index(*i) }, tty, b),
@@ -1116,11 +1270,32 @@ impl<'r> Lowerer<'r> {
             PlaceStep::ArrayIndex(i) => self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArraySet, args: vec![base, i.clone(), v], arg_types: vec![fty.clone(), IrType::Int, self.ir(to)] }, fty, b),
             PlaceStep::DictIndex { key, insert, .. } => {
                 let kt = match from {
-                    Ty::Con(_, a) => a[0].clone(),
-                    _ => Ty::Error,
+                    Ty::Con(_, a) if !a.is_empty() => a[0].clone(),
+                    _ => {
+                        let shown = crate::types::TyPrinter::new(self.r, &self.t.subst).ty(from);
+                        self.internal_error(cx, format!("expected key type argument on `{}` during dict write", shown));
+                        return Atom::Unit;
+                    }
                 };
                 let f = Ty::Fn(vec![from.clone(), kt, to.clone()], Box::new(from.clone()), Box::new(Ty::RowEmpty));
                 self.std_call(cx, insert, f, vec![base, key.clone(), v], b)
+            }
+            PlaceStep::TraitIndex { key, key_ty } => {
+                if *from == Ty::Error || *to == Ty::Error {
+                    return Atom::Unit;
+                }
+                let Some(tr) = self.r.trait_named("IndexSet") else {
+                    self.internal_error(cx, "missing `IndexSet` trait during lowering".into());
+                    return Atom::Unit;
+                };
+                let Some(mi) = self.r.trait_(tr).methods.iter().position(|m| m.name == "set_at") else {
+                    self.internal_error(cx, "missing `IndexSet::set_at` method during lowering".into());
+                    return Atom::Unit;
+                };
+                let ft = Ty::Fn(vec![from.clone(), key_ty.clone(), to.clone()], Box::new(from.clone()), Box::new(Ty::RowEmpty));
+                let targs = self.lowered_method_args(cx, tr, from);
+                let rhs = self.method_call(cx, tr, mi as u32, &ft, &targs, vec![base, key.clone(), v], vec![fty.clone(), self.ir(key_ty), self.ir(to)]);
+                self.bind_rhs(cx, rhs, fty, b)
             }
             PlaceStep::Label(l) => self.bind_rhs(cx, IrRhs::RecordUpdate { base, fields: vec![(l.clone(), v)] }, fty, b),
             PlaceStep::TupleIndex(i, n) => {
@@ -1129,7 +1304,7 @@ impl<'r> Lowerer<'r> {
                     if j == *i {
                         items.push(v.clone());
                     } else {
-                        items.push(self.bind_rhs(cx, IrRhs::FieldGet { base: base.clone(), field: Field::Index(j) }, IrType::Erased, b));
+                        items.push(self.field_get(cx, &base, &fty, Field::Index(j), b));
                     }
                 }
                 self.bind_rhs(cx, IrRhs::Tuple(items), fty, b)
@@ -1140,7 +1315,7 @@ impl<'r> Lowerer<'r> {
                     if j == *index {
                         items.push(v.clone());
                     } else {
-                        items.push(self.bind_rhs(cx, IrRhs::FieldGet { base: base.clone(), field: Field::Ctor(j) }, IrType::Erased, b));
+                        items.push(self.field_get(cx, &base, &fty, Field::Ctor(j), b));
                     }
                 }
                 self.bind_rhs(cx, IrRhs::Construct { ty: *ty, tag: *tag, args: items }, fty, b)
@@ -1168,36 +1343,49 @@ impl<'r> Lowerer<'r> {
         match r.trait_named(trn) {
             Some(tr) => {
                 let fty = Ty::Fn(vec![t.clone(), t.clone()], Box::new(t.clone()), Box::new(Ty::RowEmpty));
-                let rhs = self.method_call(cx, tr, 0, &fty, vec![cur, v], vec![ty.clone(), ty.clone()]);
+                let targs = self.lowered_method_args(cx, tr, &t);
+                let rhs = self.method_call(cx, tr, 0, &fty, &targs, vec![cur, v], vec![ty.clone(), ty.clone()]);
                 self.bind_rhs(cx, rhs, ty, b)
             }
-            None => v,
+            None => self.missing(cx, "the operator trait of a compound assignment"),
         }
     }
 
     // ---- control --------------------------------------------------------
 
     /// Leave the function with `v` (`return v`).
-    pub(super) fn emit_return(&mut self, cx: &mut FnCx, v: Atom, b: &mut Binds) {
-        if let Some(id) = cx.ret_loop {
+    pub(super) fn emit_return(&mut self, cx: &mut FnCx, v: Atom, ty: IrType, span: Span, b: &mut Binds) -> Atom {
+        if let Some((id, _)) = cx.ret_loop {
             self.bind_rhs(cx, IrRhs::Break { id, value: v }, IrType::Unit, b);
-        } else if let Some(esc) = cx.escape.clone() {
-            self.escape(cx, &esc, 1, v, b);
+            return Atom::Unit;
         }
+        if let Some(esc) = cx.escape.clone() {
+            if let Some((op, _)) = esc.ret_op {
+                return self.escape(cx, &esc, op, vec![v], ty, span, b);
+            }
+        }
+        self.internal_error(cx, "`return` with no enclosing function body or escape to return through".into());
+        Atom::Unit
     }
 
-    /// `break` / `continue` of the innermost loop (`kind` 2 / 3 when it is
-    /// outside a `with` continuation).
-    pub(super) fn emit_loop_exit(&mut self, cx: &mut FnCx, is_break: bool, b: &mut Binds) {
+    /// `break` / `continue` of the innermost loop (performed as a typed escape
+    /// op when outside a `with` / `var_scope` continuation).
+    pub(super) fn emit_loop_exit(&mut self, cx: &mut FnCx, is_break: bool, ty: IrType, span: Span, b: &mut Binds) -> Atom {
         match cx.loops.last().copied() {
             Some(id) => {
                 let rhs = if is_break { IrRhs::Break { id, value: Atom::Unit } } else { IrRhs::Continue { id } };
                 self.bind_rhs(cx, rhs, IrType::Unit, b);
+                Atom::Unit
             }
             None => {
                 if let Some(esc) = cx.escape.clone() {
-                    self.escape(cx, &esc, if is_break { 2 } else { 3 }, Atom::Unit, b);
+                    let op = if is_break { esc.break_op } else { esc.continue_op };
+                    if let Some(op) = op {
+                        return self.escape(cx, &esc, op, vec![], ty, span, b);
+                    }
                 }
+                self.internal_error(cx, format!("`{}` with no enclosing loop or escape to leave through", if is_break { "break" } else { "continue" }));
+                Atom::Unit
             }
         }
     }
@@ -1209,7 +1397,7 @@ impl<'r> Lowerer<'r> {
             return self.block_tail(cx, blk, 0);
         }
         let id = self.new_loop();
-        let saved = cx.ret_loop.replace(id);
+        let saved = cx.ret_loop.replace((id, ret.clone()));
         let saved_loops = std::mem::take(&mut cx.loops);
         let inner = self.block_tail(cx, blk, 0);
         cx.loops = saved_loops;
@@ -1218,7 +1406,7 @@ impl<'r> Lowerer<'r> {
         let v = self.bind_expr(cx, inner, ret.clone(), &mut lb);
         self.bind_rhs(cx, IrRhs::Break { id, value: v }, IrType::Unit, &mut lb);
         let body = wrap(lb, IrExpr::Atom(Atom::Unit));
-        let l = cx.fresh();
+        let l = cx.fresh_typed(ret.clone());
         IrExpr::Let { var: l, ty: ret, rhs: IrRhs::Loop { id, body: Box::new(body) }, body: Box::new(IrExpr::Atom(Atom::Local(l))) }
     }
 
@@ -1241,10 +1429,10 @@ impl<'r> Lowerer<'r> {
     fn struct_lit(&mut self, cx: &mut FnCx, e: &'r Expr, base: Option<&'r Expr>, fields: &'r [FieldInit], b: &mut Binds) -> Atom {
         let r = self.r;
         let ty = self.ety(cx, e);
-        let Some(c) = r.struct_ctor.get(&e.id).copied() else { return Atom::Unit };
+        let Some(c) = r.struct_ctor.get(&e.id).copied() else { return self.missing(cx, "the constructor of a struct literal") };
         let (tyidx, tag, n) = self.ctor_info(c);
         let names = r.ctor(c).field_names.clone().unwrap_or_default();
-        let base_atom = base.map(|x| self.atom(cx, x, b));
+        let base_atom = base.map(|x| (self.atom(cx, x, b), self.ety(cx, x)));
         let mut given: Vec<(usize, Atom)> = Vec::new();
         for f in fields {
             let a = self.atom(cx, &f.value, b);
@@ -1255,8 +1443,8 @@ impl<'r> Lowerer<'r> {
             match given.iter().rev().find(|(j, _)| *j == i) {
                 Some((_, a)) => args.push(a.clone()),
                 None => match &base_atom {
-                    Some(ba) => args.push(self.bind_rhs(cx, IrRhs::FieldGet { base: ba.clone(), field: Field::Ctor(i as u32) }, IrType::Erased, b)),
-                    None => args.push(Atom::Unit),
+                    Some((ba, bt)) => args.push(self.field_get(cx, ba, bt, Field::Ctor(i as u32), b)),
+                    None => args.push(self.missing(cx, "a field of a struct literal")),
                 },
             }
         }
@@ -1282,7 +1470,7 @@ impl<'r> Lowerer<'r> {
         self.std_call(cx, name, f, vec![arr], b)
     }
 
-    /// `c[k]` on a dict (an array index is a plain `ArrayGet`).
+    /// `c[k]` on a dict or user `impl Index` (an array index is a plain `ArrayGet`).
     fn index_read(&mut self, cx: &mut FnCx, e: &'r Expr, base: &'r Expr, idx: &'r Expr, b: &mut Binds) -> Atom {
         let bt = self.ety_surface(cx, base);
         let x = self.atom(cx, base, b);
@@ -1290,13 +1478,27 @@ impl<'r> Lowerer<'r> {
         let vt = self.ety_surface(cx, e);
         let step = match &bt {
             Ty::Con(TyCon::Array, _) | Ty::Error => PlaceStep::ArrayIndex(i),
-            t => {
+            t if matches!(self.std_head(t), Some("Dict" | "SortedDict")) => {
                 let sorted = self.std_head(t) == Some("SortedDict");
                 if self.proved_domain(e.id) == Some(DomainKind::KeyIndex) {
                     // `verify-proved`: the prover discharged `c.has(k)`.
                     self.verify_dict_key(cx, t, &x, &i, base, idx, e.span, b);
                 }
                 PlaceStep::DictIndex { key: i, get: if sorted { "sorted_dict__get" } else { "dict__get" }, insert: "" }
+            }
+            t => {
+                let Some(tr) = self.r.trait_named("Index") else {
+                    self.internal_error(cx, "missing `Index` trait during lowering".into());
+                    return Atom::Unit;
+                };
+                if !matches!(self.t.instance_for(self.r, tr, t), Some(Instance::Impl(..))) {
+                    self.missing_instance_ice(cx, tr, "index", t);
+                    return Atom::Unit;
+                }
+                if self.proved_domain(e.id) == Some(DomainKind::KeyIndex) {
+                    self.verify_dict_key(cx, t, &x, &i, base, idx, e.span, b);
+                }
+                PlaceStep::TraitIndex { key: i, key_ty: self.ety_surface(cx, idx) }
             }
         };
         self.place_get(cx, &step, x, &bt, &vt, e.span, b)
@@ -1311,9 +1513,38 @@ impl<'r> Lowerer<'r> {
                 InterpPart::Expr { expr, spec } => {
                     let v = self.atom(cx, expr, b);
                     let t = self.ety_surface(cx, expr);
-                    let ty = self.ir(&t);
                     match spec {
-                        Some(sp) => self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::FormatSpec, args: vec![v, Atom::Str(sp.clone())], arg_types: vec![ty, IrType::String] }, IrType::String, b),
+                        Some(sp) => {
+                            let is_fmt_prim = matches!(
+                                &t,
+                                Ty::Con(
+                                    TyCon::Int
+                                        | TyCon::I8
+                                        | TyCon::I16
+                                        | TyCon::I32
+                                        | TyCon::U8
+                                        | TyCon::U16
+                                        | TyCon::U32
+                                        | TyCon::U64
+                                        | TyCon::Float
+                                        | TyCon::F32
+                                        | TyCon::BF16
+                                        | TyCon::F16
+                                        | TyCon::Bool
+                                        | TyCon::String
+                                        | TyCon::Fin(_)
+                                        | TyCon::DynFin,
+                                    _
+                                )
+                            );
+                            if is_fmt_prim {
+                                let ty = self.ir(&t);
+                                self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::FormatSpec, args: vec![v, Atom::Str(sp.clone())], arg_types: vec![ty, IrType::String] }, IrType::String, b)
+                            } else {
+                                let s = self.display(cx, v, &t, b);
+                                self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::FormatSpec, args: vec![s, Atom::Str(sp.clone())], arg_types: vec![IrType::String, IrType::String] }, IrType::String, b)
+                            }
+                        }
                         None => self.display(cx, v, &t, b),
                     }
                 }
@@ -1345,8 +1576,8 @@ impl<'r> Lowerer<'r> {
             }
         }
         if let Some(tr) = r.trait_named("Show") {
-            if self.core_override(tr, t, false) && !self.register_core_impls(tr, CoreTrait::Show, t, cx.def) {
-                self.core_override_unsupported(cx.def, Span::DUMMY, "Showing a value that contains a generic type with a hand-written `Show` impl");
+            if self.core_site(tr, CoreTrait::Show, t, false) == super::mono::CoreReg::Nested {
+                self.core_depth_unsupported(cx.def, Span::DUMMY, tr, t);
             }
         }
         self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Show, args: vec![v], arg_types: vec![ty] }, IrType::String, b)
@@ -1355,7 +1586,6 @@ impl<'r> Lowerer<'r> {
     /// `x?` on a `Result[a, e]`: `Ok(v)` gives `v`, `Err(err)` performs
     /// `Throw[e].throw(err)`.
     fn try_expr(&mut self, cx: &mut FnCx, e: &'r Expr, x: &'r Expr, b: &mut Binds) -> Atom {
-        let r = self.r;
         let rt = self.ety_surface(cx, x);
         let a = self.atom(cx, x, b);
         let (ok_t, err_t) = match &rt {
@@ -1363,16 +1593,16 @@ impl<'r> Lowerer<'r> {
             _ => (Ty::Error, Ty::Error),
         };
         let (ok_ir, err_ir) = (self.ir(&ok_t), self.ir(&err_t));
-        let Some(rtid) = self.std_tid("Result") else { return Atom::Unit };
+        let Some(rtid) = self.std_tid("Result") else { return self.missing(cx, "std `Result`") };
         let ridx = self.type_map[&rtid];
-        let throw_eff = r.effects.iter().find(|ef| ef.name == "Throw" && r.modules[ef.module].is_std()).map(|ef| ef.id);
-        let Some(teff) = throw_eff.and_then(|t| self.effect_map.get(&t).copied()) else { return Atom::Unit };
+        let Some(teff) = self.throw_effect() else { return self.missing(cx, "std `Throw`") };
         let l = self.as_local(cx, a, self.ir(&rt), b);
-        let (okv, errv) = (cx.fresh(), cx.fresh());
+        let (okv, errv) = (cx.fresh_typed(ok_ir.clone()), cx.fresh_typed(err_ir.clone()));
         let mut eb = Vec::new();
-        let perform = IrRhs::Perform { effect: teff, op: 0, args: vec![Atom::Local(errv)], effect_args: vec![err_ir.clone()], target: None };
-        let perform = self.with_evidence(cx, e.id, perform);
+        let effect_args = self.throw_label_args(cx, &err_t, false, e.span);
+        let perform = IrRhs::Perform { effect: teff, op: 0, args: vec![Atom::Local(errv)], effect_args, target: None };
         let res = self.bind_rhs(cx, perform, ok_ir.clone(), &mut eb);
+        self.evidence_last(cx, e.id, &res, e.span, &mut eb);
         let sw = IrExpr::Switch {
             scrut: Atom::Local(l),
             ty: self.ir(&rt),
