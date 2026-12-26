@@ -571,7 +571,8 @@ fn resolve_supertraits(r: &mut Resolved, diags: &mut Vec<Diagnostic>) {
     }
 }
 
-/// Resolve the trait each `impl` names.
+/// Resolve the trait each `impl` names, and note which of its methods the
+/// trait declares `total`.
 fn resolve_impl_traits(r: &mut Resolved, diags: &mut Vec<Diagnostic>) {
     for i in 0..r.impls.len() {
         let def = r.impls[i].def;
@@ -579,7 +580,12 @@ fn resolve_impl_traits(r: &mut Resolved, diags: &mut Vec<Diagnostic>) {
         if let ItemKind::Impl(decl) = &r.item(def).kind {
             let path = decl.trait_name.clone();
             match r.lookup_trait(m, &path) {
-                Some(t) => r.impls[i].trait_id = Some(t),
+                Some(t) => {
+                    let total = |f: &&FnDecl| r.trait_(t).methods.iter().any(|m| m.name == f.name && m.is_total);
+                    let bound: Vec<_> = decl.methods.iter().filter(total).map(|f| (f.id, t)).collect();
+                    r.total_by_trait.extend(bound);
+                    r.impls[i].trait_id = Some(t);
+                }
                 None => diags.push(Diagnostic::error(
                     "E_UNKNOWN_TRAIT",
                     r.def(def).source,

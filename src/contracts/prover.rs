@@ -2219,7 +2219,8 @@ impl<'r> Prover<'r> {
                     let m = env2.mark();
                     // Its body is checked as its own function, under the
                     // walk's reporting mode, source and givens.
-                    let decreases = f.contracts.iter().find(|c| f.is_total && c.kind == ContractKind::Decreases).map(|dc| TotalDecreases {
+                    let is_total = self.r.must_finish(f).is_some();
+                    let decreases = f.contracts.iter().find(|c| is_total && c.kind == ContractKind::Decreases).map(|dc| TotalDecreases {
                         def: None,
                         local_id: Some(f.id),
                         fn_name: f.name.clone(),
@@ -2227,7 +2228,7 @@ impl<'r> Prover<'r> {
                         measure: &dc.expr,
                     });
                     let ctx = Ctx {
-                        in_total: f.is_total,
+                        in_total: is_total,
                         cur_fn_name: f.name.clone(),
                         cur_decreases: decreases,
                         may_lift_requires: true,
