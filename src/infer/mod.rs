@@ -84,6 +84,20 @@ pub enum DotCall {
     Method(TraitId, u32),
 }
 
+/// The call an expression makes, as inference checked it, regardless of
+/// spelling (`f(a)`, `r.f(a)`, `x |> f`, `x |> f(a)`, `x |> f(a, _)`,
+/// `x |> r.f`, `x |> r.f()`, `x |> r.f(a)`, `x |> r.f(a, _)`).
+pub struct CallInfo<'e> {
+    /// The callee expression (`Field` for a dot-call; its id keys
+    /// [`Typed::insts`]).
+    pub head: &'e Expr,
+    /// The explicit arguments in call order: the receiver first for a
+    /// resolved dot-call, then [`Expr::resolved_call_parts`].
+    pub args: Vec<&'e Expr>,
+    /// The resolved dot-call recorded at the call's expression id, if any.
+    pub dot: Option<DotCall>,
+}
+
 /// A type's `invariant` / `spec invariant` clause, checked as a pure `Bool`
 /// with the fields in scope.
 #[derive(Clone, Debug)]

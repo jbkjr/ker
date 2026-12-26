@@ -372,13 +372,7 @@ impl<'r> Lowerer<'r> {
                     // Evaluate the callee before explicit arguments, then build
                     // the continuation closure.
                     let wcallee = self.with_callee(cx, callee, &[], &mut b);
-                    let mut arg_atoms = Vec::new();
-                    let mut arg_tys = Vec::new();
-                    for a in &args {
-                        arg_atoms.push(self.atom(cx, a, &mut b));
-                        arg_tys.push(self.ety(cx, a));
-                    }
-                    let (mut arg_atoms, mut arg_tys) = self.place_args(cx, expr.id, arg_atoms, arg_tys, &mut b);
+                    let (mut arg_atoms, mut arg_tys) = self.with_args(cx, expr, &args, &mut b);
                     if !assigns_state {
                         self.freeze_state(cx, &mut caps, &mut b);
                     }
