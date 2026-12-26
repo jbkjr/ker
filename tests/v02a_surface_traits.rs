@@ -181,6 +181,68 @@ fn dot_calls_run() {
     assert_eq!(output("fn main() -> Unit ! {Console} { println(show([1, 2].len())) }\n"), "2\n");
 }
 
+/// The declarations as one program in the order written, and reversed.
+fn both_orders(decls: &[&str]) -> [String; 2] {
+    let mut decls = decls.to_vec();
+    let written = decls.join("\n");
+    decls.reverse();
+    [written, decls.join("\n")]
+}
+
+#[test]
+fn a_bare_pipe_into_a_dot_call_is_checked_like_the_call_in_either_order() {
+    // `x |> r.f` is `r.f(x)`, so both callers get the same error.
+    let cases = [
+        ("fn f(r: R, x: Int) -> Int = x + 1", "fn g(r: R) -> Int = \"no\" |> r.f", "fn g(r: R) -> Int = r.f(\"no\")", "E_TYPE_MISMATCH"),
+        ("fn f(r: R, x: Int) -> Int = x + 1", "fn g(r: R) -> String = 1 |> r.f", "fn g(r: R) -> String = r.f(1)", "E_TYPE_MISMATCH"),
+        ("fn f(r: R, x: Int) -> Int ! Console { println(\"f\"); x }", "fn g(r: R) -> Int = 1 |> r.f", "fn g(r: R) -> Int = r.f(1)", "E_UNHANDLED_EFFECT"),
+        ("fn f(r: R, x: Int) -> Int { while x > 0 {}; x }", "total fn g(r: R) -> Int = 1 |> r.f", "total fn g(r: R) -> Int = r.f(1)", "E_DIVERGENCE"),
+        ("fn f(r: R, x: Int, y: Int) -> Int = x + y", "fn g(r: R) -> Int = 1 |> r.f", "fn g(r: R) -> Int = r.f(1)", "E_ARITY"),
+    ];
+    for (f, pipe, call, code) in cases {
+        for caller in [pipe, call] {
+            for src in both_orders(&["struct R {}", f, caller]) {
+                rejects(&src, code);
+            }
+        }
+    }
+    // Only a written argument list fills defaults: `1 |> r.f` passes `1` alone.
+    let f = "fn f(r: R, x: Int, y: Int = 10) -> Int = x + y";
+    for src in both_orders(&["struct R {}", f, "fn g(r: R) -> Int = 1 |> r.f"]) {
+        rejects(&src, "E_ARITY");
+    }
+    for src in both_orders(&["struct R {}", f, "fn g(r: R) -> Int = 1 |> r.f()", "fn main() ! Console { println(show(g(R {}))) }"]) {
+        assert_eq!(output(&src), "11\n");
+    }
+}
+
+#[test]
+fn a_bare_pipe_into_a_dot_call_runs_in_either_order() {
+    let decls = [
+        "struct R { by: Int }",
+        "fn f(r: R, x: Int) -> Int = x + r.by",
+        "fn each(r: R, xs: Array[Int]) -> Array[Int] ! Console { println(\"each\"); map(xs, fn(x) { x |> r.f }) }",
+        "fn g(r: R) -> Array[Int] ! Console = [1, 2] |> r.each",
+        "fn main() ! Console { println(show(g(R { by: 3 }))) }",
+    ];
+    for src in both_orders(&decls) {
+        assert_eq!(output(&src), "each\n[4, 5]\n");
+    }
+}
+
+#[test]
+fn a_with_statement_on_a_piped_dot_call_may_omit_defaults_in_either_order() {
+    // The call is complete before its result takes the continuation, so
+    // `f` gets the default it omits.
+    for call in ["1 |> r.f(20)", "20 |> r.f(1, _)"] {
+        let g = format!("fn g(r: R) -> Int {{\n  with ({call})\n  3\n}}");
+        let decls = ["struct R {}", "fn f(r: R, x: Int, y: Int, z: Int = 100) -> ((() -> Int) -> Int) = fn(k: () -> Int) { k() + x + y + z }", &g];
+        for src in both_orders(&decls) {
+            ok(&src);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // `var`, loops, places, early exit
 

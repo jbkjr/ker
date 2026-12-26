@@ -1240,7 +1240,10 @@ impl Rewriter<'_> {
     /// arguments it names or omits first.
     fn dot_default_edges(&mut self, f: &Expr, args: &[Expr], lead: usize, call_id: NodeId) {
         let Some((_, name, _)) = f.as_method() else { return };
-        let cont = self.with_calls.contains(&call_id);
+        // `with (a |> x.f(b))` makes the whole call, then passes the
+        // continuation to its result: `f` gets every default it omits.
+        let piped = lead > 0 || args.iter().any(|a| matches!(a.kind, ExprKind::Placeholder));
+        let cont = !piped && self.with_calls.contains(&call_id);
         let refs: Vec<&Expr> = args.iter().collect();
         for c in self.dot_defaults.get(name).into_iter().flatten() {
             if needs_match(&c.sig, lead + usize::from(c.receiver) + refs.len(), cont, &refs) {

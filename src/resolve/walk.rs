@@ -304,14 +304,23 @@ impl Walker<'_> {
         }
     }
 
-    /// `x.f(...)` may call a function `f` defined with the receiver's type
-    /// (in any module) or a trait method `f`: inference, which picks one by
-    /// that type, sees every candidate first.
-    fn edge_dot_call(&mut self, name: &str) {
+    /// A dot-call, in any spelling (`x.f(a)`, `a |> x.f`, `a |> x.f(_)`),
+    /// may call a function `f` defined with the receiver's type (in any
+    /// module) or a trait method `f`: inference, which picks one by that
+    /// type, sees every candidate first. What is a call and what its head
+    /// is ([`Expr::call_parts`], [`Expr::as_method`]) is read as inference
+    /// reads it.
+    fn edge_dot_call(&mut self, e: &Expr) {
+        let Some((_, name, _)) = e.call_parts().and_then(|(head, _)| head.as_method()) else { return };
         let mut cands: Vec<ValueRef> = Vec::new();
+        // What a module holds under `name` and what it shows other modules
+        // are one definition in a program that resolves; inference runs on
+        // one that does not, too, and reads either.
         for m in 0..self.r.modules.len() {
-            if let Some(v) = self.r.scopes[m].values.get(name) {
-                cands.push(*v);
+            for sc in [&self.r.scopes[m], &self.r.pkg_exports[m], &self.r.exports[m]] {
+                if let Some(v) = sc.values.get(name) {
+                    cands.push(*v);
+                }
             }
         }
         for (_, sc) in &self.r.std_subs {
@@ -1262,6 +1271,7 @@ impl Walker<'_> {
     }
 
     fn expr(&mut self, e: &Expr) {
+        self.edge_dot_call(e);
         match &e.kind {
             // A numeric literal may run a `FromInt`/`FromFloat` impl.
             ExprKind::Int(_) => self.edge_trait("FromInt"),
@@ -1269,9 +1279,6 @@ impl Walker<'_> {
             ExprKind::BigInt(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Unit | ExprKind::Hole(_) => {}
             ExprKind::Var(p) | ExprKind::Ctor(p) => self.resolve_value(e, p),
             ExprKind::Call(f, args) => {
-                if let ExprKind::Field(_, name, _) = &f.kind {
-                    self.edge_dot_call(name);
-                }
                 self.expr(f);
                 args.iter().for_each(|a| self.expr(a));
             }
@@ -1296,9 +1303,6 @@ impl Walker<'_> {
                             self.out.pipe_placeholders.insert(e.id);
                         }
                         self.expr(l);
-                        if let ExprKind::Field(_, name, _) = &f.kind {
-                            self.edge_dot_call(name);
-                        }
                         self.expr(f);
                         for a in args {
                             if !matches!(a.kind, ExprKind::Placeholder) {

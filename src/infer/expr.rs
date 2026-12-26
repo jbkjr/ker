@@ -201,7 +201,10 @@ impl<'r> Infer<'r> {
         } else if let Some(t) = self.out.def_types.get(&d).cloned() {
             t
         } else {
-            self.s.fresh_ty()
+            // Every definition a body can select is inferred before it, or
+            // with it: the edge that says so is missing from the graph.
+            self.error("E_INTERNAL", span, format!("internal compiler error: `{name}` is used here before its type is known, so this use can't be checked."));
+            Ty::Error
         };
         if let Some(&w) = self.unsync_wrappers.get(&super::UnsyncOwner::Def(d)) {
             self.note_unsync(&ty, w);
