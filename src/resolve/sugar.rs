@@ -1238,12 +1238,8 @@ impl Rewriter<'_> {
     /// A dot-call may run the defaults of any callee its name can select
     /// ([`dot_candidates`]): inference sees those of each candidate whose
     /// arguments it names or omits first.
-    fn dot_default_edges(&mut self, f: &Expr, args: &[Expr], lead: usize, call_id: NodeId) {
+    fn dot_default_edges(&mut self, f: &Expr, args: &[Expr], lead: usize, cont: bool) {
         let Some((_, name, _)) = f.as_method() else { return };
-        // `with (a |> x.f(b))` makes the whole call, then passes the
-        // continuation to its result: `f` gets every default it omits.
-        let piped = lead > 0 || args.iter().any(|a| matches!(a.kind, ExprKind::Placeholder));
-        let cont = !piped && self.with_calls.contains(&call_id);
         let refs: Vec<&Expr> = args.iter().collect();
         for c in self.dot_defaults.get(name).into_iter().flatten() {
             if needs_match(&c.sig, lead + usize::from(c.receiver) + refs.len(), cont, &refs) {
@@ -1265,11 +1261,15 @@ impl Rewriter<'_> {
     /// are already filled from outside the argument list (the piped value).
     /// Returns `let` statements that keep a reordered argument list's
     /// source evaluation order, when needed.
-    fn rewrite_call(&mut self, f: &Expr, args: &mut Vec<Expr>, lead: &[&str], call_id: NodeId, span: Span) -> Vec<Stmt> {
+    fn rewrite_call(&mut self, f: &Expr, args: &mut Vec<Expr>, lead: &[&str], call_id: NodeId, piped: bool, span: Span) -> Vec<Stmt> {
+        // A direct `with f(a)` gets its continuation as the last argument;
+        // `with (x |> f(a))` makes the whole call first, then passes the
+        // continuation to its result, so `f` gets every default it omits.
+        let cont = !piped && self.with_calls.contains(&call_id);
         let (sig, fname) = match self.classify(f) {
             Callee::Sig(s, n) => (s, n),
             Callee::Dot => {
-                self.dot_default_edges(f, args, lead.len(), call_id);
+                self.dot_default_edges(f, args, lead.len(), cont);
                 return Vec::new();
             }
             Callee::Unknown => {
@@ -1285,8 +1285,6 @@ impl Rewriter<'_> {
                 return Vec::new();
             }
         };
-        // A `with f(a)` call gets its continuation as the last argument.
-        let cont = self.with_calls.contains(&call_id);
         let m = {
             let refs: Vec<&Expr> = args.iter().collect();
             if !needs_match(&sig, lead.len() + refs.len(), cont, &refs) {
@@ -1490,7 +1488,7 @@ impl VisitMut for Rewriter<'_> {
                 args.iter_mut().for_each(|a| self.visit_expr(a));
                 let lead: &[&str] = if args.iter().any(|a| matches!(a.kind, ExprKind::Placeholder)) { &[] } else { &["the piped value"] };
                 let (cid, span) = (rhs.id, rhs.span);
-                let mut lets = self.rewrite_call(f, args, lead, cid, span);
+                let mut lets = self.rewrite_call(f, args, lead, cid, true, span);
                 if !lets.is_empty() {
                     // The piped value first, then the explicit arguments in
                     // source order, around the whole pipe.
@@ -1510,7 +1508,7 @@ impl VisitMut for Rewriter<'_> {
         match &mut e.kind {
             ExprKind::Call(f, args) => {
                 let (cid, span) = (e.id, e.span);
-                let lets = self.rewrite_call(f, args, &[], cid, span);
+                let lets = self.rewrite_call(f, args, &[], cid, false, span);
                 if !lets.is_empty() && self.with_calls.contains(&cid) {
                     self.with_lets.insert(cid, lets);
                 } else if !lets.is_empty() {

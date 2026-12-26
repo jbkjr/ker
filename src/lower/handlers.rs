@@ -878,13 +878,7 @@ impl<'r> Lowerer<'r> {
             WithCallee::Named => WithCallee::Named,
         };
         let mut arg_keys = Vec::new();
-        let mut arg_atoms = Vec::new();
-        let mut arg_tys = Vec::new();
-        for a in &args {
-            arg_atoms.push(self.atom(cx, a, b));
-            arg_tys.push(self.ety(cx, a));
-        }
-        let (arg_atoms, arg_tys) = self.place_args(cx, expr.id, arg_atoms, arg_tys, b);
+        let (arg_atoms, arg_tys) = self.with_args(cx, expr, &args, b);
         for (at, ty) in arg_atoms.into_iter().zip(&arg_tys) {
             arg_keys.push(self.synth_bind(cx, at, ty.clone(), b));
         }
@@ -999,6 +993,24 @@ impl<'r> Lowerer<'r> {
         } else {
             WithCallee::Value(self.atom(cx, callee, b))
         }
+    }
+
+    /// Evaluate the explicit arguments of a `with` statement (`with f(args)`),
+    /// placing any named or default arguments recorded at `expr.id`. When
+    /// `expr` is not a call (e.g. `with (x |> r.f(a))`), `expr` was already
+    /// evaluated as the callee value (including its own `dot_args`), so no
+    /// arguments remain to place here.
+    pub(super) fn with_args(&mut self, cx: &mut FnCx, expr: &'r Expr, args: &[&'r Expr], b: &mut Binds) -> (Vec<Atom>, Vec<IrType>) {
+        if !matches!(expr.kind, ExprKind::Call(..)) {
+            return (Vec::new(), Vec::new());
+        }
+        let mut atoms = Vec::with_capacity(args.len());
+        let mut tys = Vec::with_capacity(args.len());
+        for a in args {
+            atoms.push(self.atom(cx, a, b));
+            tys.push(self.ety(cx, a));
+        }
+        self.place_args(cx, expr.id, atoms, tys, b)
     }
 
     /// Call the callee `with_callee` evaluated with `args` (the continuation

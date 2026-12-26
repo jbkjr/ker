@@ -236,9 +236,39 @@ fn a_with_statement_on_a_piped_dot_call_may_omit_defaults_in_either_order() {
     // `f` gets the default it omits.
     for call in ["1 |> r.f(20)", "20 |> r.f(1, _)"] {
         let g = format!("fn g(r: R) -> Int {{\n  with ({call})\n  3\n}}");
-        let decls = ["struct R {}", "fn f(r: R, x: Int, y: Int, z: Int = 100) -> ((() -> Int) -> Int) = fn(k: () -> Int) { k() + x + y + z }", &g];
+        let decls = [
+            "struct R {}",
+            "fn f(r: R, x: Int, y: Int, z: Int = 100) -> ((() -> Int) -> Int) = fn(k: () -> Int) { k() + x + y + z }",
+            &g,
+            "fn main() ! Console { println(show(g(R {}))) }",
+        ];
         for src in both_orders(&decls) {
-            ok(&src);
+            assert_eq!(output(&src), "124\n");
+        }
+    }
+    // Crossing control flow in the continuation lowers the same `with`.
+    let decls = [
+        "struct R {}",
+        "fn f(r: R, x: Int, y: Int, z: Int = 100) -> ((() -> Int) -> Int) = fn(k: () -> Int) { k() + x + y + z }",
+        "fn g(r: R) -> Int {\n  with (1 |> r.f(20))\n  return 3\n}",
+        "fn main() ! Console { println(show(g(R {}))) }",
+    ];
+    for src in both_orders(&decls) {
+        assert_eq!(output(&src), "3\n");
+    }
+}
+
+#[test]
+fn a_with_statement_on_a_piped_plain_call_may_omit_defaults_in_either_order() {
+    for call in ["1 |> f(20)", "20 |> f(1, _)", "1 |> f(z: 100, y: 20)"] {
+        let g = format!("fn g() -> Int {{\n  with ({call})\n  3\n}}");
+        let decls = [
+            "fn f(x: Int, y: Int, z: Int = 100) -> ((() -> Int) -> Int) = fn(k: () -> Int) { k() + x + y + z }",
+            &g,
+            "fn main() ! Console { println(show(g())) }",
+        ];
+        for src in both_orders(&decls) {
+            assert_eq!(output(&src), "124\n");
         }
     }
 }

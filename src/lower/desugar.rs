@@ -810,8 +810,7 @@ impl<'r> Lowerer<'r> {
     /// parameter order (receiver first, input in its placeholder slot).
     pub(super) fn lower_call(&mut self, cx: &mut FnCx, e: &'r Expr, b: &mut Binds) -> Atom {
         let r = self.r;
-        let dot = self.t.dot_calls.get(&e.id).copied();
-        let (callee, mut args) = e.resolved_call_parts(r).unwrap();
+        let crate::infer::CallInfo { head: callee, args, dot } = self.t.call(r, e).unwrap();
         // Evaluate the input once, even when its parameter comes
         // after other arguments. Match contracts::prover::call.
         let piped = match &e.kind {
@@ -823,13 +822,7 @@ impl<'r> Lowerer<'r> {
         } else {
             None
         };
-        let pre_callee = if cap_op.is_some() {
-            None
-        } else if dot.is_some() {
-            // Only resolved methods take a receiver. Reading a
-            // function field in `(x.f)(...)` stays indirect.
-            let ExprKind::Field(base, ..) = &callee.kind else { unreachable!() };
-            args.insert(0, base);
+        let pre_callee = if cap_op.is_some() || dot.is_some() {
             None
         } else {
             // A later argument may overwrite a mutable function value.
