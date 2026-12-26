@@ -258,6 +258,21 @@ fn a_with_statement_on_a_piped_dot_call_may_omit_defaults_in_either_order() {
     }
 }
 
+#[test]
+fn a_with_statement_on_a_piped_plain_call_may_omit_defaults_in_either_order() {
+    for call in ["1 |> f(20)", "20 |> f(1, _)", "1 |> f(z: 100, y: 20)"] {
+        let g = format!("fn g() -> Int {{\n  with ({call})\n  3\n}}");
+        let decls = [
+            "fn f(x: Int, y: Int, z: Int = 100) -> ((() -> Int) -> Int) = fn(k: () -> Int) { k() + x + y + z }",
+            &g,
+            "fn main() ! Console { println(show(g())) }",
+        ];
+        for src in both_orders(&decls) {
+            assert_eq!(output(&src), "124\n");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // `var`, loops, places, early exit
 
