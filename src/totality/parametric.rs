@@ -723,21 +723,22 @@ impl<'a> Walker<'a> {
                 }
                 None => self.out.all = true,
             },
-            ExprKind::Call(callee, _) => {
-                match t.dot_calls.get(&e.id) {
-                    Some(DotCall::Fn(ValueRef::Def(d))) => self.name(*d),
-                    Some(DotCall::Fn(ValueRef::Ctor(_))) | None => {}
-                    // A built-in, method or operation the dot-call resolves
-                    // to is tested at its head's instantiation.
-                    Some(DotCall::Fn(_) | DotCall::Method(..)) => self.out.all |= !t.insts.contains_key(&callee.id),
-                }
-                for d in t.defaults_of(e.id) {
-                    self.out.names.push(d.helper);
-                }
-                // A conversion the call inserts.
-                if !tested && t.proofs.contains_key(&(e.id, UseAt::Expr)) {
-                    let args: Vec<&Expr> = e.call_parts().map(|(_, a)| a).unwrap_or_default();
-                    self.operands(e, &args);
+            ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
+                if let Some(call) = t.call(r, e) {
+                    match call.dot {
+                        Some(DotCall::Fn(ValueRef::Def(d))) => self.name(d),
+                        Some(DotCall::Fn(ValueRef::Ctor(_))) | None => {}
+                        // A built-in, method or operation the dot-call resolves
+                        // to is tested at its head's instantiation.
+                        Some(DotCall::Fn(_) | DotCall::Method(..)) => self.out.all |= !t.insts.contains_key(&call.head.id),
+                    }
+                    for d in t.defaults_of(e.id) {
+                        self.out.names.push(d.helper);
+                    }
+                    // A conversion the call inserts.
+                    if !tested && t.proofs.contains_key(&(e.id, UseAt::Expr)) {
+                        self.operands(e, &call.args);
+                    }
                 }
                 self.children(e);
             }
@@ -754,7 +755,7 @@ impl<'a> Walker<'a> {
                 }
                 if array_concat && !tested {
                     self.test_trusted(&Ty::Fn(vec![self.ty(a.id), self.ty(b.id)], Box::new(self.ty(e.id)), Box::new(Ty::RowEmpty)));
-                } else if !matches!(op, BinOp::And | BinOp::Or | BinOp::Pipe) && !tested {
+                } else if !matches!(op, BinOp::And | BinOp::Or) && !tested {
                     self.operands(e, &[a, b]);
                 }
                 self.children(e);
