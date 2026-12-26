@@ -1347,11 +1347,32 @@ impl Subst {
         let r = self.unify_shallow(a, b);
         // Two bound variables whose bindings unified are now equal: link
         // them, so unifying them again (shared subterms) is immediate
-        // instead of re-walking both structures (review F1).
+        // instead of re-walking both structures (review F1). Equal rows
+        // need not be the same row: `y` may be `x` with `Diverge` repeated
+        // on top, and then `y` is the one to link, or `x` would contain
+        // itself.
         if let (Ok(()), Some(x), Some(y)) = (&r, la, lb) {
-            self.set_binding(x, Ty::Var(y));
+            let (from, to) = if self.row_reaches(y, x) { (y, x) } else { (x, y) };
+            self.set_binding(from, Ty::Var(to));
         }
         r
+    }
+
+    /// Whether the row `from` is bound to has the variable `to` in its tail,
+    /// however many labels and bound variables come first.
+    fn row_reaches(&self, from: u32, to: u32) -> bool {
+        let Some(mut cur) = self.bindings[from as usize].as_ref() else { return false };
+        loop {
+            cur = match cur {
+                Ty::RowExt(_, _, tail) => tail,
+                Ty::Var(v) if *v == to => return true,
+                Ty::Var(v) => match &self.bindings[*v as usize] {
+                    Some(b) => b,
+                    None => return false,
+                },
+                _ => return false,
+            };
+        }
     }
 
     fn unify_shallow(&mut self, a: Ty, b: Ty) -> Result<(), UnifyError> {
@@ -2115,6 +2136,19 @@ mod tests {
         let mut s = Subst::new();
         let a = Ty::row(vec![("Console".into(), vec![])], Ty::RowEmpty);
         assert!(s.unify(&a, &Ty::RowEmpty).is_err());
+    }
+
+    #[test]
+    fn rows_equal_up_to_a_repeated_diverge_unify_in_either_order() {
+        let diverge = |tail: &Ty| Ty::RowExt(DIVERGE.into(), vec![], Box::new(tail.clone()));
+        for flip in [false, true] {
+            let mut s = Subst::new();
+            let (f, v, r) = (s.fresh_erow(), s.fresh_erow(), s.fresh_erow());
+            s.unify(&f, &diverge(&r)).unwrap();
+            s.unify(&v, &diverge(&f)).unwrap();
+            if flip { s.unify(&v, &f) } else { s.unify(&f, &v) }.unwrap();
+            assert_eq!((s.zonk(&f), s.zonk(&v)), (diverge(&r), diverge(&r)), "flip: {flip}");
+        }
     }
 
     #[test]
