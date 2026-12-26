@@ -1768,7 +1768,7 @@ const MAX_RUNS: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum NoSummary {
     /// There is no code of it here to read: a built-in, an `extern`, a
-    /// function of another package, a trait method.
+    /// trait method.
     NoCode,
     /// It is recursive together with other functions.
     Group,
