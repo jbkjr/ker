@@ -10,10 +10,14 @@
 //!      donation blocking/unblocking, cross-thread deleter after `sess`+`ctx` close,
 //!      and C11 ASan+UBSan 0-leak verification.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use common::BuiltCommandExt;
 
 use ker::native::link::{
     compile_native_sources, resolve_homebrew_in, resolve_pkg_config_from_pc_dirs, CSourceInput,
@@ -277,7 +281,7 @@ linpkg = { path = "../linpkg" }
     let built = co.build_native(&t.path("app"), &nopts).expect("build with NativeFFI grant");
     let out = Command::new(&built.binary.as_ref().unwrap().binary_path)
         .env("KER_MEM_LIMIT_MB", "1024")
-        .output()
+        .output_built()
         .expect("run app-bin");
     assert!(out.status.success(), "app-bin failed: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
@@ -535,7 +539,7 @@ crypto_pkg = { path = "../crypto_pkg" }
     // Confirm linked binary executes cleanly
     let run = Command::new(&bin)
         .env("KER_MEM_LIMIT_MB", "1024")
-        .output()
+        .output_built()
         .expect("run app-mac-bin");
     assert!(run.status.success(), "stderr={}", String::from_utf8_lossy(&run.stderr));
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "openssl-security-ok");
