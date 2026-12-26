@@ -125,13 +125,13 @@ pub(super) fn is_trusted_ord_ty(r: &Resolved, typed: &Typed, ty: &crate::types::
 /// parameter, closure variable, or computed expression) rather than a static
 /// def, constructor, builtin, trait method, dot-call, or known local `fn`?
 pub(super) fn is_higher_order_call(r: &Resolved, typed: &Typed, local_fns: &HashMap<NodeId, (&FnDecl, SourceId)>, e: &Expr) -> bool {
-    if typed.dot_calls.contains_key(&e.id) {
-        return false;
-    }
-    let Some((callee, _)) = e.call_parts() else {
+    let Some(call) = typed.call(r, e) else {
         return false;
     };
-    match r.res.get(&callee.id) {
+    if call.dot.is_some() {
+        return false;
+    }
+    match r.res.get(&call.head.id) {
         Some(Res::Value(_)) => false,
         Some(Res::Local(LocalId(b))) if local_fns.contains_key(b) => false,
         _ => true,
@@ -212,33 +212,21 @@ pub(crate) fn is_builtin_len_call(r: &Resolved, typed: &Typed, tr: crate::resolv
 /// Operand type of a comparison operator or a call to a std comparison helper,
 /// builtin `cmp`, or `Eq`/`Ord` trait method.
 pub(super) fn compare_call_arg_ty<'a>(r: &Resolved, typed: &'a Typed, e: &Expr) -> Option<&'a crate::types::Ty> {
+    let call = typed.call(r, e)?;
     let is_cmp_builtin = |b: crate::resolve::BuiltinId| {
         let bi = &r.builtins[b.index()];
         bi.module.is_none() && bi.name == "cmp"
     };
     let is_cmp_trait = |tr: crate::resolve::TraitId| matches!(r.trait_(tr).name.as_str(), "Eq" | "Ord");
-    if let Some(dc) = typed.dot_calls.get(&e.id) {
-        let is_cmp = match dc {
-            crate::infer::DotCall::Fn(ValueRef::Def(cd)) => is_std_compare_wrapper(r, *cd),
-            crate::infer::DotCall::Fn(ValueRef::Builtin(b)) => is_cmp_builtin(*b),
-            crate::infer::DotCall::Method(tr, _) => is_cmp_trait(*tr),
-            _ => false,
-        };
-        if is_cmp {
-            if let ExprKind::Call(callee, _) = &e.kind {
-                if let ExprKind::Field(base, _, _) = &callee.kind {
-                    return typed.expr_types.get(&base.id);
-                }
-            }
-        }
-        return None;
-    }
-    let (callee, args) = e.call_parts()?;
-    let target_val = match r.res.get(&callee.id) {
-        Some(Res::Value(v)) => Some(*v),
-        _ => match typed.insts.get(&callee.id).map(|i| i.target) {
-            Some(crate::infer::Target::Value(v)) => Some(v),
-            _ => None,
+    let target_val = match call.dot {
+        Some(crate::infer::DotCall::Fn(v)) => Some(v),
+        Some(crate::infer::DotCall::Method(tr, i)) => Some(ValueRef::Method(tr, i)),
+        None => match r.res.get(&call.head.id) {
+            Some(Res::Value(v)) => Some(*v),
+            _ => match typed.insts.get(&call.head.id).map(|i| i.target) {
+                Some(crate::infer::Target::Value(v)) => Some(v),
+                _ => None,
+            },
         },
     };
     let is_cmp = match target_val {
@@ -247,10 +235,7 @@ pub(super) fn compare_call_arg_ty<'a>(r: &Resolved, typed: &'a Typed, e: &Expr) 
         Some(ValueRef::Method(tr, _)) => is_cmp_trait(tr),
         _ => false,
     };
-    if is_cmp {
-        return args.first().and_then(|a| typed.expr_types.get(&a.id));
-    }
-    None
+    is_cmp.then(|| call.args.first().and_then(|a| typed.expr_types.get(&a.id))).flatten()
 }
 
 /// Collect the impl methods of `traits` reachable through a structural use
@@ -339,8 +324,9 @@ pub(super) fn compute_non_o1(
                 }
                 ExprKind::Binary(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, a, _) => typed.expr_types.get(&a.id),
                 ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
+                    let Some(call) = typed.call(r, x) else { return };
                     hit |= is_higher_order_call(r, typed, local_fns, x);
-                    let builtin = match (typed.dot_calls.get(&x.id), x.call_parts().and_then(|(callee, _)| typed.insts.get(&callee.id))) {
+                    let builtin = match (call.dot.as_ref(), typed.insts.get(&call.head.id)) {
                         (Some(crate::infer::DotCall::Fn(ValueRef::Builtin(b))), _) | (_, Some(crate::infer::Inst { target: crate::infer::Target::Value(ValueRef::Builtin(b)), .. })) => Some(*b),
                         _ => None,
                     };
@@ -500,6 +486,7 @@ impl<'r> Prover<'r> {
                     }
                 }
                 ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
+                    let Some(call) = self.typed.call(r, x) else { return };
                     if is_higher_order_call(r, self.typed, &self.local_fns, x) {
                         violation = Some((x.span, "calls a higher-order function parameter or closure (unbounded cost)".into()));
                         return;
@@ -510,7 +497,7 @@ impl<'r> Prover<'r> {
                             return;
                         }
                     }
-                    if let Some(crate::infer::DotCall::Fn(vref)) = self.typed.dot_calls.get(&x.id) {
+                    if let Some(crate::infer::DotCall::Fn(vref)) = call.dot {
                         match vref {
                             ValueRef::Builtin(b) => {
                                 let bi = &r.builtins[b.index()];
@@ -524,8 +511,8 @@ impl<'r> Prover<'r> {
                                 }
                             }
                             ValueRef::Def(callee) => {
-                                if self.non_o1.contains(callee) && !enclosing_def.is_some_and(|ed| g.scc(ed).contains(callee)) {
-                                    violation = Some((x.span, format!("calls `{}` (recursive or O(n))", r.def(*callee).name)));
+                                if self.non_o1.contains(&callee) && !enclosing_def.is_some_and(|ed| g.scc(ed).contains(&callee)) {
+                                    violation = Some((x.span, format!("calls `{}` (recursive or O(n))", r.def(callee).name)));
                                     return;
                                 }
                             }
@@ -536,26 +523,24 @@ impl<'r> Prover<'r> {
                         violation = Some((x.span, format!("calls `{}` (recursive or O(n))", r.def(da.helper).name)));
                         return;
                     }
-                    if let Some((callee, _)) = x.call_parts() {
-                        if let Some(inst) = self.typed.insts.get(&callee.id) {
-                            match inst.target {
-                                crate::infer::Target::Value(ValueRef::Builtin(b)) => {
-                                    let bi = &r.builtins[b.index()];
-                                    if is_on_builtin(bi.name, bi.module) {
-                                        let full = match bi.module {
-                                            Some(m) => format!("{}::{}", m, bi.name),
-                                            None => bi.name.to_string(),
-                                        };
-                                        violation = Some((x.span, format!("calls `{}` (an O(n) operation)", full)));
-                                    }
+                    if let Some(inst) = self.typed.insts.get(&call.head.id) {
+                        match inst.target {
+                            crate::infer::Target::Value(ValueRef::Builtin(b)) => {
+                                let bi = &r.builtins[b.index()];
+                                if is_on_builtin(bi.name, bi.module) {
+                                    let full = match bi.module {
+                                        Some(m) => format!("{}::{}", m, bi.name),
+                                        None => bi.name.to_string(),
+                                    };
+                                    violation = Some((x.span, format!("calls `{}` (an O(n) operation)", full)));
                                 }
-                                crate::infer::Target::Value(ValueRef::Def(cd)) => {
-                                    if self.non_o1.contains(&cd) && !enclosing_def.is_some_and(|ed| g.scc(ed).contains(&cd)) {
-                                        violation = Some((x.span, format!("calls `{}` (recursive or O(n))", r.def(cd).name)));
-                                    }
-                                }
-                                _ => {}
                             }
+                            crate::infer::Target::Value(ValueRef::Def(cd)) => {
+                                if self.non_o1.contains(&cd) && !enclosing_def.is_some_and(|ed| g.scc(ed).contains(&cd)) {
+                                    violation = Some((x.span, format!("calls `{}` (recursive or O(n))", r.def(cd).name)));
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }

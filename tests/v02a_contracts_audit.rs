@@ -145,6 +145,42 @@ total fn wrapper(n: Int) -> Bool {
 }
 
 #[test]
+fn contracts_read_piped_dot_calls_like_calls() {
+    let spellings = ["r.f(1)", "1 |> r.f", "1 |> r.f()", "1 |> r.f(_)"];
+    let pure_f = "fn f(r: R, x: Int) -> Int = x + 1";
+    for sp in spellings {
+        for clause in [
+            format!("fn g(r: R) -> Int requires {{ let y: Int = {sp}; true }} = 0"),
+            format!("fn g(r: R) -> Int ensures {{ let y: Int = {sp}; result == 0 }} = 0"),
+        ] {
+            for src in [
+                format!("struct R {{}}\n{pure_f}\n{clause}\n"),
+                format!("{clause}\n{pure_f}\nstruct R {{}}\n"),
+            ] {
+                let c = check(&src);
+                assert!(c.ok(), "expected `{sp}` to be accepted:\n{}", c.render());
+            }
+        }
+    }
+    // A recursive or effectful callee is still refused in every spelling.
+    let rec_f = "total fn f(r: R, x: Int) -> Int decreases x = if x <= 0 { 0 } else { f(r, x - 1) }";
+    let eff_f = "fn f(r: R, x: Int) -> Int ! Console { println(\"f\"); x + 1 }";
+    for sp in spellings {
+        let rec = check(&format!("struct R {{}}\n{rec_f}\nfn g(r: R) -> Int requires {{ let y: Int = {sp}; true }} = 0\n"));
+        assert!(error_codes(&rec).contains(&"E_RECURSIVE_CONTRACT".to_string()), "`{sp}` should reject recursive f:\n{}", rec.render());
+        let eff = check(&format!("struct R {{}}\n{eff_f}\nfn g(r: R) -> Int requires {{ let y: Int = {sp}; true }} = 0\n"));
+        let codes = error_codes(&eff);
+        assert!(codes.contains(&"E_IMPURE_CONTRACT".to_string()), "`{sp}` should reject effectful f:\n{}", eff.render());
+        assert!(!codes.contains(&"E_RECURSIVE_CONTRACT".to_string()), "`{sp}` should not also emit E_RECURSIVE_CONTRACT:\n{}", eff.render());
+    }
+    // Piped O(n) comparisons are refused in every spelling, matching `a.cmp(b)`.
+    for sp in ["a.cmp(b)", "b |> a.cmp", "b |> a.cmp()", "b |> a.cmp(_)"] {
+        let c = check(&format!("fn f(a: Array[Int], b: Array[Int]) -> Bool\n  requires (({sp}) == Equal)\n{{\n  true\n}}\n"));
+        assert!(error_codes(&c).contains(&"E_RECURSIVE_CONTRACT".to_string()), "`{sp}` should emit E_RECURSIVE_CONTRACT:\n{}", c.render());
+    }
+}
+
+#[test]
 fn spec_contracts_allow_recursion_loops_and_traversals() {
     let src = "\
 use std::list::{List, Cons, Nil}
