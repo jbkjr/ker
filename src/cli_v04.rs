@@ -840,13 +840,8 @@ fn run_native_test(opts: &NativeOptions, root: &Path, coord: &mut BuildCoordinat
         Err(e) => return fail(e.code, format!("building the native test failed: {}", e.message)),
     };
     let Some(bin) = nb.binary else { return fail("E_NATIVE_BUILD", "the native test produced no binary".into()) };
-    let mut cmd = std::process::Command::new(&bin.binary_path);
-    if itest {
-        cmd.env_remove(HERMETIC_TEST_ENV);
-    } else {
-        cmd.env(HERMETIC_TEST_ENV, "1");
-    }
-    let output = match cmd.output() {
+    let hermetic = if itest { None } else { Some("1") };
+    let output = match crate::run_child::output(&bin.binary_path, &[], &[(HERMETIC_TEST_ENV, hermetic)]) {
         Ok(o) => o,
         Err(e) => return fail("E_IO", format!("cannot run the native test: {e}")),
     };
