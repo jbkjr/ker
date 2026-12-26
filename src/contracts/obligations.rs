@@ -776,7 +776,7 @@ impl<'r> Prover<'r> {
     /// `scatter_add` (which traps when called outside a kernel export).
     pub(super) fn check_total_callee(&mut self, span: Span, f: &'r FnDecl, source: SourceId) {
         let kernel_from_host = !self.allow_kernel_gather && self.kernel_only.contains(&f.id);
-        if !(self.ctx.report_calls && self.ctx.in_total) || (f.is_total && !kernel_from_host) || !self.domain_traps(f, source) {
+        if !(self.ctx.report_calls && self.ctx.in_total) || (self.r.must_finish(f).is_some() && !kernel_from_host) || !self.domain_traps(f, source) {
             return;
         }
         if kernel_from_host {
@@ -891,7 +891,7 @@ impl<'r> Prover<'r> {
         if !(self.ctx.report_calls && self.ctx.in_total) {
             return;
         }
-        let (f, source, is_total_impl) = match self.r.res.get(&e.id) {
+        let (f, source) = match self.r.res.get(&e.id) {
             Some(Res::Value(ValueRef::Def(d))) if matches!(self.r.def(*d).kind, DefKind::Fn) => {
                 if self.r.def(*d).is_std {
                     let dn = self.r.def(*d).name.as_str();
@@ -907,7 +907,7 @@ impl<'r> Prover<'r> {
                     self.check_dispatch_obligations(e.span, None, e.id, UseAt::Expr, &[], &[], &[], &Env::new());
                 }
                 match self.r.fn_decl(*d) {
-                    Some(f) => (f, self.r.def(*d).source, self.total_impl_methods.contains(d)),
+                    Some(f) => (f, self.r.def(*d).source),
                     None => return,
                 }
             }
@@ -916,7 +916,7 @@ impl<'r> Prover<'r> {
                 return;
             }
             Some(Res::Local(LocalId(b))) => match self.local_fns.get(b) {
-                Some(&(f, source)) => (f, source, false),
+                Some(&found) => found,
                 None => return,
             },
             Some(Res::Value(ValueRef::Builtin(b))) => {
@@ -1001,7 +1001,7 @@ impl<'r> Prover<'r> {
             return;
         }
         let kernel_from_host = !self.allow_kernel_gather && self.kernel_only.contains(&f.id);
-        if ((f.is_total || is_total_impl) && !kernel_from_host) || !self.domain_traps(f, source) {
+        if (self.r.must_finish(f).is_some() && !kernel_from_host) || !self.domain_traps(f, source) {
             return;
         }
         if kernel_from_host {
@@ -2099,7 +2099,7 @@ impl<'r> Prover<'r> {
             if Some(md) != checked_direct && !f.contracts.is_empty() {
                 self.note_trap();
             }
-            if !r.def(md).is_std && !self.total_impl_methods.contains(&md) {
+            if !r.def(md).is_std && !matches!(r.must_finish(f), Some(MustFinish::ByTrait(_))) {
                 self.check_total_callee(span, f, r.def(md).source);
             }
         }

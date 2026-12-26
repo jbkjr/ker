@@ -3,6 +3,9 @@
 //! `finally`, scoped capabilities, Fable Twists B and C, sized scalars,
 //! collections, format specs) with the semantics the spec fixes.
 
+mod common;
+
+use common::BuiltCommandExt;
 use ker::driver;
 use ker::eval::{self, CaptureHost, EvalError};
 use ker::lower;
@@ -698,7 +701,7 @@ fn main() -> Unit ! Console {
     std::fs::create_dir_all(&dir).unwrap();
     let opts = ker::native::NativeOptions { output: dir.join("impls"), ..Default::default() };
     let r = ker::native::build_binary(&program(src), &opts).unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
-    let o = std::process::Command::new(&r.binary_path).output().unwrap();
+    let o = std::process::Command::new(&r.binary_path).output_built().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(String::from_utf8_lossy(&o.stdout), expected);

@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::*;
 use crate::diag::Diagnostic;
 use crate::infer::Typed;
-use crate::resolve::{CallableId, DefId, DefKind, LocalId, Res, Resolved, UseAt, ValueRef};
+use crate::resolve::{CallableId, DefId, DefKind, LocalId, MustFinish, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::totality::Child;
 
@@ -340,10 +340,6 @@ struct Prover<'r> {
     /// A probe reached a function already being probed: its result is
     /// provisional and is not cached.
     domain_cycle: bool,
-    /// Fable B2: impl methods of a trait method declared `total fn`. Their
-    /// bodies carry the `total fn` obligations whether or not the impl
-    /// repeats `total` (callers rely on the trait's promise).
-    total_impl_methods: HashSet<DefId>,
     /// v0.8-final (Fable H3): the declarations (`FnDecl` ids) of the
     /// `@kernel` functions and of the functions used only inside them (see
     /// [`kernel_only_fns`]), whose gathers and scatters report index
@@ -434,18 +430,7 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
         }
     }
     let (non_o1, non_o1_locals) = compute_non_o1(r, typed, &local_fns);
-    let mut total_impl_methods = HashSet::new();
-    let mut trait_impl_methods = HashSet::new();
-    for imp in &r.impls {
-        let Some(tr) = imp.trait_id else { continue };
-        let methods = &r.trait_(tr).methods;
-        for (name, md) in &imp.methods {
-            trait_impl_methods.insert(*md);
-            if methods.iter().any(|m| m.name == *name && m.is_total) {
-                total_impl_methods.insert(*md);
-            }
-        }
-    }
+    let trait_impl_methods: HashSet<DefId> = r.impls.iter().filter(|i| i.trait_id.is_some()).flat_map(|i| i.methods.iter().map(|(_, md)| *md)).collect();
     let mut p = Prover {
         r,
         typed,
@@ -481,7 +466,6 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
         domain_cache: HashMap::new(),
         domain_probing: Vec::new(),
         domain_cycle: false,
-        total_impl_methods,
         kernel_only: kernel_only_fns(r),
         allow_kernel_gather: false,
         cur_def: None,
@@ -710,10 +694,14 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
                     if let Some(size) = f.params.first().filter(|_| sized_arbitrary.contains(&d.id)) {
                         env.insert(size.id, AV::Int(Iv { lo: Some(0), hi: None }));
                     }
-                    let is_total = f.is_total || p.total_impl_methods.contains(&d.id);
+                    // Fable B2: an impl of a `total` trait method carries the
+                    // obligations whether or not it repeats `total` (callers
+                    // rely on the trait's promise).
+                    let must_finish = r.must_finish(f);
+                    let is_total = must_finish.is_some();
                     p.ctx.in_total = is_total;
                     p.ctx.may_lift_requires = !trait_impl_methods.contains(&d.id);
-                    p.ctx.trait_total = p.total_impl_methods.contains(&d.id).then(|| f.name.clone());
+                    p.ctx.trait_total = matches!(must_finish, Some(MustFinish::ByTrait(_))).then(|| f.name.clone());
                     p.allow_kernel_gather = p.kernel_only.contains(&f.id);
                     p.ctx.cur_fn_name = f.name.clone();
                     p.ctx.cur_data_givens = p.data_givens_for_def(d.id);
