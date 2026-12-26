@@ -16,9 +16,11 @@ impl Typed {
     /// its explicit arguments in call order (receiver first for a dot-call),
     /// and the [`super::DotCall`] recorded at `e.id`, if any.
     ///
-    /// Returns `None` for non-calls and for the written right-hand `Call`
-    /// inside a pipe (`x |> f(a)`), which inference checks as part of the
-    /// enclosing pipe rather than as a call of its own.
+    /// Returns `None` for a non-call and for a call inference recorded no
+    /// type for. That is the written right-hand `Call` inside a pipe
+    /// (`x |> f(a)`), which inference checks as part of the enclosing pipe
+    /// rather than as a call of its own, and code inference did not reach
+    /// after an error it has already reported.
     pub fn call<'e>(&self, r: &Resolved, e: &'e Expr) -> Option<CallInfo<'e>> {
         if !self.expr_types.contains_key(&e.id) {
             return None;
