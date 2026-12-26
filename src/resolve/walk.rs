@@ -313,9 +313,14 @@ impl Walker<'_> {
     fn edge_dot_call(&mut self, e: &Expr) {
         let Some((_, name, _)) = e.call_parts().and_then(|(head, _)| head.as_method()) else { return };
         let mut cands: Vec<ValueRef> = Vec::new();
+        // What a module holds under `name` and what it shows other modules
+        // are one definition in a program that resolves; inference runs on
+        // one that does not, too, and reads either.
         for m in 0..self.r.modules.len() {
-            if let Some(v) = self.r.scopes[m].values.get(name) {
-                cands.push(*v);
+            for sc in [&self.r.scopes[m], &self.r.pkg_exports[m], &self.r.exports[m]] {
+                if let Some(v) = sc.values.get(name) {
+                    cands.push(*v);
+                }
             }
         }
         for (_, sc) in &self.r.std_subs {
