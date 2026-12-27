@@ -185,5 +185,7 @@ pub fn instantiate_summary(
         g.edge(fresh[i], cap, why);
     }
 
-    Ok(summary.interface.instantiate(&slot_map, &ty_args))
+    summary
+        .interface
+        .instantiate(&slot_map, &ty_args, &summary.params, ctx.line)
 }

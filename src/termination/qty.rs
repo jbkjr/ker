@@ -42,6 +42,53 @@ pub fn qualify_type_args(
     Ok(ty_args)
 }
 
+/// Classification of a written function or declaration mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrittenMark {
+    /// Seed added to the function's qualifier, if any (`WrittenDiverge` or `WrittenFn`).
+    pub seed: Option<SeedKind>,
+    /// Whether the mark requires the function to finish (`total` or a closed
+    /// row without `Diverge`).
+    pub must_finish: bool,
+    /// Whether the written row has an open tail (`! e`).
+    pub is_open: bool,
+}
+
+/// Classify a written mark from `(is_total, row)`.
+///
+/// - When `allow_total_open` is false (function types and built-ins), `total`
+///   with an open row (`! e`) is unsupported regardless of other labels.
+/// - When `allow_total_open` is true (function declarations), `total fn` with
+///   an open row is an open total owner (`must_finish = false`, `is_open = true`).
+/// - Otherwise `Diverge` and `total` compose independently: `total` with a
+///   closed row containing `Diverge` produces both a seed and `must_finish = true`.
+pub fn classify_written_mark(
+    is_total: bool,
+    row: Option<&WrittenRow>,
+    allow_total_open: bool,
+) -> Result<WrittenMark, &'static str> {
+    if let Some(wr) = row {
+        if wr.tail.is_some() {
+            if is_total && !allow_total_open {
+                return Err("total_fn_type_open_row");
+            }
+            return Ok(WrittenMark {
+                seed: wr.has_diverge.then_some(SeedKind::WrittenDiverge),
+                must_finish: false,
+                is_open: true,
+            });
+        }
+        let seed = wr.has_diverge.then_some(SeedKind::WrittenDiverge);
+        let must_finish = is_total || !wr.has_diverge;
+        return Ok(WrittenMark { seed, must_finish, is_open: false });
+    }
+    if is_total {
+        Ok(WrittenMark { seed: None, must_finish: true, is_open: false })
+    } else {
+        Ok(WrittenMark { seed: Some(SeedKind::WrittenFn), must_finish: false, is_open: false })
+    }
+}
+
 /// Polarity of a qualifier position relative to an enclosing function interface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotPol {
@@ -106,19 +153,47 @@ impl QTy {
 
     /// Replace every `QId` using `slot_map` (allocating fresh qualifiers for a
     /// summary's interface) and every `Param(i)` present in `ty_args` (leaving
-    /// any outer `Param` untouched).
-    pub fn instantiate(&self, slot_map: &HashMap<QId, QId>, ty_args: &HashMap<u32, QTy>) -> QTy {
-        match self {
+    /// any outer `Param` not owned by `owned_params` untouched). Returns an
+    /// error if an owned `Kind::Type` parameter has no argument in `ty_args`.
+    pub fn instantiate(
+        &self,
+        slot_map: &HashMap<QId, QId>,
+        ty_args: &HashMap<u32, QTy>,
+        owned_params: &[(u32, Kind)],
+        line: usize,
+    ) -> Result<QTy, Unsupported> {
+        Ok(match self {
             QTy::Plain => QTy::Plain,
-            QTy::Param(i) => ty_args.get(i).cloned().unwrap_or(QTy::Param(*i)),
+            QTy::Param(i) => {
+                if let Some(arg) = ty_args.get(i) {
+                    arg.clone()
+                } else if owned_params.iter().any(|&(idx, k)| idx == *i && k == Kind::Type) {
+                    return Err(Unsupported::new("missing_type_param_arg", line));
+                } else {
+                    QTy::Param(*i)
+                }
+            }
             QTy::Fn { params, ret, own } => QTy::Fn {
-                params: params.iter().map(|p| p.instantiate(slot_map, ty_args)).collect(),
-                ret: Box::new(ret.instantiate(slot_map, ty_args)),
+                params: params
+                    .iter()
+                    .map(|p| p.instantiate(slot_map, ty_args, owned_params, line))
+                    .collect::<Result<Vec<_>, _>>()?,
+                ret: Box::new(ret.instantiate(slot_map, ty_args, owned_params, line)?),
                 own: *slot_map.get(own).unwrap_or(own),
             },
-            QTy::Tuple(items) => QTy::Tuple(items.iter().map(|it| it.instantiate(slot_map, ty_args)).collect()),
-            QTy::Array(elem) => QTy::Array(Box::new(elem.instantiate(slot_map, ty_args))),
-        }
+            QTy::Tuple(items) => QTy::Tuple(
+                items
+                    .iter()
+                    .map(|it| it.instantiate(slot_map, ty_args, owned_params, line))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            QTy::Array(elem) => QTy::Array(Box::new(elem.instantiate(
+                slot_map,
+                ty_args,
+                owned_params,
+                line,
+            )?)),
+        })
     }
 
     /// Whether `self` contains any concrete function type `QTy::Fn`.
@@ -180,8 +255,16 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
 
     match ty {
         Ty::Error => Err(Unsupported::new("error_type", ctx.line)),
-        Ty::Gen(i) => Ok(QTy::Param(*i)),
+        Ty::Gen(i) => {
+            if written.is_some() {
+                return Err(Unsupported::new("written_shape_mismatch", ctx.line));
+            }
+            Ok(QTy::Param(*i))
+        }
         Ty::Var(_) | Ty::Rigid(_) => {
+            if written.is_some() {
+                return Err(Unsupported::new("written_shape_mismatch", ctx.line));
+            }
             if let Some(&idx) = ctx.gen_map.get(ty) {
                 Ok(QTy::Param(idx))
             } else {
@@ -192,11 +275,16 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
         }
         Ty::Tuple(items) => {
             if items.is_empty() {
-                return Ok(QTy::Plain);
+                match written {
+                    None | Some(WrittenTy::Con(TyCon::Unit, _)) => return Ok(QTy::Plain),
+                    Some(WrittenTy::Tuple(ws)) if ws.is_empty() => return Ok(QTy::Plain),
+                    _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
+                }
             }
             let witems = match written {
+                None => None,
                 Some(WrittenTy::Tuple(ws)) if ws.len() == items.len() => Some(ws.as_slice()),
-                _ => None,
+                _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
             };
             let mut out = Vec::with_capacity(items.len());
             for (i, it) in items.iter().enumerate() {
@@ -207,10 +295,13 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
         }
         Ty::Fn(params, ret, _row) => {
             let (wparams, wret, wmark) = match written {
-                Some(WrittenTy::Fn { params: wp, ret: wr, is_total, row: wrw }) if wp.len() == params.len() => {
+                None => (None, None, None),
+                Some(WrittenTy::Fn { params: wp, ret: wr, is_total, row: wrw })
+                    if wp.len() == params.len() =>
+                {
                     (Some(wp.as_slice()), Some(wr.as_ref()), Some((*is_total, wrw.as_ref())))
                 }
-                _ => (None, None, None),
+                _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
             };
             let mut qparams = Vec::with_capacity(params.len());
             for (i, p) in params.iter().enumerate() {
@@ -224,44 +315,26 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                     if let Some(wr) = wrow {
                         ctx.check_written_row(wr)?;
                     }
-                    match (is_total, wrow) {
-                        (_, Some(wr)) if wr.has_diverge => {
-                            let q = g.fresh();
-                            g.seed(q, SeedInfo { kind: SeedKind::WrittenDiverge, source: ctx.source, span: ctx.span });
-                            q
-                        }
-                        // `total (...) -> ... ! e` is deferred until written
-                        // `total` on open function types is added.
-                        (true, Some(wr)) if wr.tail.is_some() => {
-                            return Err(Unsupported::new("total_fn_type_open_row", ctx.line));
-                        }
-                        // Closed finishing function type: `total (...) -> ...` or `(...) -> ... ! {}` / `! {Stdout}`.
-                        (true, _) => {
-                            let q = g.fresh();
-                            g.edge(q, ctx.must_finish, EdgeWhy::WrittenMark(ctx.span));
-                            q
-                        }
-                        (false, Some(wr)) if wr.tail.is_none() => {
-                            let q = g.fresh();
-                            g.edge(q, ctx.must_finish, EdgeWhy::WrittenMark(ctx.span));
-                            q
-                        }
-                        // Open effect row `! e`: each function type occurrence
-                        // gets its own fresh qualifier; `! e` shares nothing
-                        // between occurrences when a body is present.
-                        (false, Some(_)) => g.fresh(),
-                        // Unmarked function type `(...) -> ...` without row: may loop.
-                        (false, None) => {
-                            let q = g.fresh();
-                            g.seed(q, SeedInfo { kind: SeedKind::WrittenFn, source: ctx.source, span: ctx.span });
-                            q
-                        }
+                    let mark = classify_written_mark(is_total, wrow, false)
+                        .map_err(|kind| Unsupported::new(kind, ctx.line))?;
+                    let q = g.fresh();
+                    if let Some(kind) = mark.seed {
+                        g.seed(q, SeedInfo { kind, source: ctx.source, span: ctx.span });
                     }
+                    if mark.must_finish {
+                        g.edge(q, ctx.must_finish, EdgeWhy::WrittenMark(ctx.span));
+                    }
+                    q
                 }
             };
             Ok(QTy::Fn { params: qparams, ret: Box::new(qret), own })
         }
         Ty::Con(con, args) => match con {
+            TyCon::Unit => match written {
+                None | Some(WrittenTy::Con(TyCon::Unit, _)) => Ok(QTy::Plain),
+                Some(WrittenTy::Tuple(ws)) if ws.is_empty() => Ok(QTy::Plain),
+                _ => Err(Unsupported::new("written_shape_mismatch", ctx.line)),
+            },
             TyCon::Int
             | TyCon::Float
             | TyCon::I8
@@ -277,21 +350,29 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
             | TyCon::Never
             | TyCon::Bool
             | TyCon::String
-            | TyCon::Unit
             | TyCon::BF16
             | TyCon::F16
-            | TyCon::Fin(_) => Ok(QTy::Plain),
+            | TyCon::Fin(_) => match written {
+                None => Ok(QTy::Plain),
+                Some(WrittenTy::Con(wcon, _)) if wcon == con => Ok(QTy::Plain),
+                _ => Err(Unsupported::new("written_shape_mismatch", ctx.line)),
+            },
             TyCon::Array => {
                 if args.len() != 1 {
                     return Err(Unsupported::new("malformed_array_type", ctx.line));
                 }
                 let elem_ty = &args[0];
                 let welem = match written {
-                    Some(WrittenTy::Con(TyCon::Array, wargs)) => match wargs.first() {
-                        Some(WrittenArg::Ty(w)) => Some(w),
-                        _ => None,
-                    },
-                    _ => None,
+                    None => None,
+                    Some(WrittenTy::Con(TyCon::Array, wargs)) if wargs.len() == 1 => {
+                        match &wargs[0] {
+                            WrittenArg::Ty(w) => Some(w),
+                            WrittenArg::Row(_) => {
+                                return Err(Unsupported::new("written_shape_mismatch", ctx.line))
+                            }
+                        }
+                    }
+                    _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
                 };
                 let qelem = qualify_ty(elem_ty, welem, ctx, g)?;
                 Ok(QTy::Array(Box::new(qelem)))

@@ -6,7 +6,7 @@
 //! `Stmt`, and `PatKind` is exhaustive with no wildcard arm so every unhandled
 //! construct reports an explicit `Unsupported`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::ids::DefId;
@@ -17,7 +17,7 @@ use crate::types::{Kind, Ty};
 
 use super::graph::{BfsTree, EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::judge::{judge_owner, Objection};
-use super::qty::{qualify_ty, qualify_type_args, zonk_ty, zonk_tys, QTy, QualCtx};
+use super::qty::{classify_written_mark, qualify_ty, qualify_type_args, zonk_ty, zonk_tys, QTy, QualCtx};
 use super::sub::sub;
 use super::summary::{instantiate_summary, solve_summary, FnAlias, Summary};
 use super::Unsupported;
@@ -73,13 +73,8 @@ pub fn is_closed_total_fn(r: &Resolved, t: &Typed, f: &FnDecl) -> bool {
     if r.must_finish(f).is_none() || f.ret.is_none() {
         return false;
     }
-    match &f.row {
-        None => true,
-        Some(_) => t
-            .written_rows
-            .get(&WrittenKey::FnRow(f.id))
-            .is_none_or(|wr| wr.tail.is_none()),
-    }
+    let wr = f.row.as_ref().and_then(|_| t.written_rows.get(&WrittenKey::FnRow(f.id)));
+    classify_written_mark(true, wr, true).is_ok_and(|m| m.must_finish)
 }
 
 /// Seed `own` from any recorded `LoopSite` whose innermost callable is `owner`.
@@ -105,8 +100,10 @@ pub fn prepare_callable(
     t: &Typed,
     sources: &SourceMap,
     loop_sites_by_owner: &HashMap<LoopOwner, Vec<&LoopSite>>,
+    visited_owners: &mut HashSet<LoopOwner>,
     g: &mut Graph,
 ) -> Result<PreparedCallable, Unsupported> {
+    visited_owners.insert(spec.loop_owner);
     let line_of = |span: Span| sources.get(spec.source).line_col(span.start).line;
     for p in spec.params {
         if p.default.is_some() {
@@ -184,8 +181,10 @@ pub fn prepare_callable(
             line: line_of(rw_span),
         };
         ctx.check_written_row(wr)?;
-        if wr.has_diverge {
-            g.seed(qown, SeedInfo { kind: SeedKind::WrittenDiverge, source: spec.source, span: rw_span });
+        let mark = classify_written_mark(spec.is_total, Some(wr), true)
+            .map_err(|kind| Unsupported::new(kind, line_of(rw_span)))?;
+        if let Some(kind) = mark.seed {
+            g.seed(qown, SeedInfo { kind, source: spec.source, span: rw_span });
         }
     }
 
@@ -247,6 +246,7 @@ pub struct BodyWalker<'a> {
     pub summaries: &'a HashMap<DefId, Summary>,
     pub scc_sigs: &'a HashMap<DefId, PreparedCallable>,
     pub loop_sites_by_owner: &'a HashMap<LoopOwner, Vec<&'a LoopSite>>,
+    pub visited_owners: &'a mut HashSet<LoopOwner>,
     pub g: &'a mut Graph,
     pub gen_map: HashMap<Ty, u32>,
     pub next_param_idx: u32,
@@ -363,6 +363,7 @@ impl<'a> BodyWalker<'a> {
             self.t,
             self.sources,
             self.loop_sites_by_owner,
+            self.visited_owners,
             self.g,
         ) {
             Ok(p) => p,
@@ -909,7 +910,16 @@ impl<'a> BodyWalker<'a> {
                             return QTy::Plain;
                         }
                     };
-                    return sig.interface.instantiate(&HashMap::new(), &ty_args);
+                    return match sig
+                        .interface
+                        .instantiate(&HashMap::new(), &ty_args, &sig.own_params, line)
+                    {
+                        Ok(q) => q,
+                        Err(u) => {
+                            self.unsupported.push(u);
+                            QTy::Plain
+                        }
+                    };
                 }
                 if let Some(summary) = self.summaries.get(&d).cloned() {
                     let args = self.t.insts.get(&e.id).map(|i| i.args.as_slice()).unwrap_or(&[]);
@@ -984,20 +994,24 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("ho_builtin", e.span);
             return QTy::Plain;
         }
-        let own = match row {
-            Some(wr) if wr.has_diverge => {
-                self.note_unsupported("builtin_may_loop", e.span);
-                return QTy::Plain;
-            }
-            Some(wr) if wr.tail.is_some() => {
+        let own = match classify_written_mark(*is_total, row.as_ref(), false) {
+            Err(_) => {
                 self.note_unsupported("builtin_open_row", e.span);
                 return QTy::Plain;
             }
-            None if !*is_total => {
+            Ok(m) if m.seed.is_some() => {
                 self.note_unsupported("builtin_may_loop", e.span);
                 return QTy::Plain;
             }
-            _ => QId::FINISHES,
+            Ok(m) if m.is_open => {
+                self.note_unsupported("builtin_open_row", e.span);
+                return QTy::Plain;
+            }
+            Ok(m) if m.must_finish => QId::FINISHES,
+            Ok(_) => {
+                self.note_unsupported("builtin_may_loop", e.span);
+                return QTy::Plain;
+            }
         };
         let inst_args = self
             .t
@@ -1035,16 +1049,20 @@ impl<'a> BodyWalker<'a> {
         };
         let mut qps = Vec::with_capacity(ps.len());
         for p in ps {
-            match qualify_ty(p, None, &mut ctx, self.g) {
-                Ok(q) => qps.push(q.instantiate(&HashMap::new(), &ty_args)),
+            match qualify_ty(p, None, &mut ctx, self.g)
+                .and_then(|q| q.instantiate(&HashMap::new(), &ty_args, &params, line))
+            {
+                Ok(q) => qps.push(q),
                 Err(u) => {
                     self.unsupported.push(u);
                     qps.push(QTy::Plain);
                 }
             }
         }
-        let qrt = match qualify_ty(rt, None, &mut ctx, self.g) {
-            Ok(q) => q.instantiate(&HashMap::new(), &ty_args),
+        let qrt = match qualify_ty(rt, None, &mut ctx, self.g)
+            .and_then(|q| q.instantiate(&HashMap::new(), &ty_args, &params, line))
+        {
+            Ok(q) => q,
             Err(u) => {
                 self.unsupported.push(u);
                 QTy::Plain
@@ -1121,7 +1139,14 @@ impl<'a> BodyWalker<'a> {
                 }
                 QTy::Plain
             }
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Concat => {
+            BinOp::Mod => {
+                // Floored `%` is a primitive `Int` operator (no trait instance).
+                if lq.contains_fn() || rq.contains_fn() {
+                    self.note_unsupported("binary_non_plain", e.span);
+                }
+                QTy::Plain
+            }
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Concat => {
                 self.walk_trait_op(e, &[&lq, &rq], "binary_trait_fn_type")
             }
             BinOp::MatMul => {
@@ -1141,26 +1166,27 @@ impl<'a> BodyWalker<'a> {
     }
 
     /// Check an operator resolved through a trait method (arithmetic, `++`,
-    /// unary `-`): reject function-typed operands and non-total trait methods,
-    /// then return the qualified result type.
+    /// unary `-`): reject function-typed operands, missing or non-method
+    /// instances, and non-total trait methods, then return the qualified
+    /// result type.
     fn walk_trait_op(&mut self, e: &Expr, operands: &[&QTy], fn_type_kind: &'static str) -> QTy {
         if operands.iter().any(|q| q.contains_fn()) {
             self.note_unsupported(fn_type_kind, e.span);
             return QTy::Plain;
         }
-        if let Some(inst) = self.t.insts.get(&e.id) {
-            if let Target::Value(ValueRef::Method(tr, mi)) = inst.target {
-                let is_total = self
-                    .r
-                    .trait_(tr)
-                    .methods
-                    .get(mi as usize)
-                    .is_some_and(|m| m.is_total);
-                if !is_total {
-                    self.note_unsupported("op_non_total_trait", e.span);
-                    return QTy::Plain;
-                }
-            }
+        let Some(Target::Value(ValueRef::Method(tr, mi))) = self.t.insts.get(&e.id).map(|i| i.target) else {
+            self.note_unsupported("op_missing_trait_inst", e.span);
+            return QTy::Plain;
+        };
+        let is_total = self
+            .r
+            .trait_(tr)
+            .methods
+            .get(mi as usize)
+            .is_some_and(|m| m.is_total);
+        if !is_total {
+            self.note_unsupported("op_non_total_trait", e.span);
+            return QTy::Plain;
         }
         let Some(res_ty) = self.expr_ty(e.id, e.span) else {
             return QTy::Plain;

@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ids::DefId;
 use crate::infer::{LoopOwner, LoopSite, Typed, WrittenKey};
 use crate::resolve::{DefKind, Resolved, DEFAULT_PREFIX};
-use crate::span::SourceMap;
+use crate::span::{SourceId, SourceMap};
 use crate::types::{Ty, DIVERGE};
 
 use graph::{Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
@@ -69,11 +69,32 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         return out;
     }
 
-    // Index recorded loop sites by innermost enclosing callable.
+    // Index recorded loop sites by innermost enclosing callable, rejecting any
+    // seed-kind loop site in a user file that lacks an owner.
+    let std_sources: HashSet<SourceId> = r
+        .modules
+        .iter()
+        .filter(|m| m.is_std())
+        .map(|m| m.source)
+        .collect();
     let mut loop_sites_by_owner: HashMap<LoopOwner, Vec<&LoopSite>> = HashMap::new();
+    let mut user_seed_sites: Vec<(LoopOwner, usize)> = Vec::new();
     for site in &t.loop_sites {
-        if let Some(owner) = site.owner {
-            loop_sites_by_owner.entry(owner).or_default().push(site);
+        let is_seed = SeedKind::from_loop_kind(site.kind).is_some();
+        let is_user = !std_sources.contains(&site.source);
+        match site.owner {
+            Some(owner) => {
+                loop_sites_by_owner.entry(owner).or_default().push(site);
+                if is_seed && is_user {
+                    let line = sources.get(site.source).line_col(site.span.start).line;
+                    user_seed_sites.push((owner, line));
+                }
+            }
+            None if is_seed && is_user => {
+                let line = sources.get(site.source).line_col(site.span.start).line;
+                out.unsupported.push(Unsupported::new("loop_site_no_owner", line));
+            }
+            None => {}
         }
     }
 
@@ -123,26 +144,44 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
 
     // Walk SCCs of the final call graph in dependency order (callees first).
     let mut summaries: HashMap<DefId, Summary> = HashMap::new();
+    let mut visited_owners: HashSet<LoopOwner> = HashSet::new();
     for scc in &r.graph_with_dispatch().sccs {
         let members: Vec<DefId> = scc.iter().copied().filter(|d| user_fns.contains(d)).collect();
         if members.is_empty() {
             continue;
         }
-        analyze_scc(r, t, sources, &members, &loop_sites_by_owner, &mut summaries, &mut out);
+        analyze_scc(
+            r,
+            t,
+            sources,
+            &members,
+            &loop_sites_by_owner,
+            &mut visited_owners,
+            &mut summaries,
+            &mut out,
+        );
         if !out.unsupported.is_empty() {
             return out;
+        }
+    }
+
+    for (owner, line) in user_seed_sites {
+        if !visited_owners.contains(&owner) {
+            out.unsupported.push(Unsupported::new("loop_site_unvisited_owner", line));
         }
     }
 
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_scc(
     r: &Resolved,
     t: &Typed,
     sources: &SourceMap,
     members: &[DefId],
     loop_sites_by_owner: &HashMap<LoopOwner, Vec<&LoopSite>>,
+    visited_owners: &mut HashSet<LoopOwner>,
     summaries: &mut HashMap<DefId, Summary>,
     out: &mut CheckResult,
 ) {
@@ -211,8 +250,15 @@ fn analyze_scc(
             capture_mark: 2,
             self_binder: None,
         };
-        let prep = match prepare_callable(&spec, &empty_gen, t, sources, loop_sites_by_owner, &mut g)
-        {
+        let prep = match prepare_callable(
+            &spec,
+            &empty_gen,
+            t,
+            sources,
+            loop_sites_by_owner,
+            visited_owners,
+            &mut g,
+        ) {
             Ok(p) => p,
             Err(u) => {
                 out.unsupported.push(u);
@@ -234,6 +280,7 @@ fn analyze_scc(
             summaries,
             scc_sigs: &scc_sigs,
             loop_sites_by_owner,
+            visited_owners,
             g: &mut g,
             gen_map: HashMap::new(),
             next_param_idx: 0,
