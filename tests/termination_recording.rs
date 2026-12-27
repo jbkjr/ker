@@ -198,38 +198,6 @@ fn main() -> Array[Int] {
 }
 
 #[test]
-fn labels_off_omits_diverge_and_leaves_ordinary_check_unchanged() {
-    let src = r#"
-total fn spin() -> Int {
-    while false {}
-    0
-}
-
-fn main() -> Int { spin() }
-"#;
-    let ordinary = driver::check(parse_one(src));
-    assert!(
-        ordinary.diagnostics.iter().any(|d| d.is_error()),
-        "ordinary check should refuse a while loop in a total fn"
-    );
-
-    let off = driver::check_labels_off(parse_one(src));
-    assert!(
-        !off.diagnostics.iter().any(|d| d.is_error()),
-        "labels-off check should not report divergence errors: {:?}",
-        off.diagnostics
-    );
-    assert!(
-        !any_diverge_in_typed(&off.typed),
-        "labels-off check left a Diverge label in Typed"
-    );
-    assert!(
-        off.typed.loop_sites.iter().any(|s| s.kind == LoopKind::While),
-        "labels-off check must still record the while loop site"
-    );
-}
-
-#[test]
 fn written_total_with_diverge_is_refused_with_labels_off_too() {
     // `total` and `Diverge` written on one function type or trait method:
     // in declarations that no function uses, and in a signature.
@@ -260,4 +228,36 @@ fn written_total_with_diverge_is_refused_with_labels_off_too() {
     for checked in [driver::check(parse_one(accepted)), driver::check_labels_off(parse_one(accepted))] {
         assert!(!checked.diagnostics.iter().any(|d| d.is_error()), "{:?}", checked.diagnostics);
     }
+}
+
+#[test]
+fn labels_off_omits_diverge_and_leaves_ordinary_check_unchanged() {
+    let src = r#"
+total fn spin() -> Int {
+    while false {}
+    0
+}
+
+fn main() -> Int { spin() }
+"#;
+    let ordinary = driver::check(parse_one(src));
+    assert!(
+        ordinary.diagnostics.iter().any(|d| d.is_error()),
+        "ordinary check should refuse a while loop in a total fn"
+    );
+
+    let off = driver::check_labels_off(parse_one(src));
+    assert!(
+        !off.diagnostics.iter().any(|d| d.is_error()),
+        "labels-off check should not report divergence errors: {:?}",
+        off.diagnostics
+    );
+    assert!(
+        !any_diverge_in_typed(&off.typed),
+        "labels-off check left a Diverge label in Typed"
+    );
+    assert!(
+        off.typed.loop_sites.iter().any(|s| s.kind == LoopKind::While),
+        "labels-off check must still record the while loop site"
+    );
 }

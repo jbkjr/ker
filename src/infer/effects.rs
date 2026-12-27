@@ -258,10 +258,10 @@ impl<'r> Infer<'r> {
         }
     }
 
-    /// The same for effects that have no body to judge them by, a function
-    /// type's and a trait method's, from the row as written: `written`
-    /// records a `Diverge` whether or not the row's type keeps the label, so
-    /// this holds with labels off too.
+    /// The same for a function type and for what a trait method declares,
+    /// whatever any implementation of it does, from the row as written:
+    /// `written` records a `Diverge` whether or not the row's type keeps the
+    /// label, so this holds with labels off too.
     pub(super) fn check_total_written(&mut self, m: usize, written: &super::WrittenRow, at: Span) {
         if written.has_diverge {
             self.refuse_total_with_diverge(m, at);
