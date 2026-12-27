@@ -1087,3 +1087,26 @@ fn f() -> Int { 1 }
         s
     );
 }
+
+#[test]
+fn objects_to_match_on_parameter_written_as_underscore() {
+    let src = "\
+type Work = Work(() -> Int)
+total fn go(w: _) -> Int { match w { Work(k) => k() } }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["go"]);
+}
+
+#[test]
+fn objects_when_underscore_parameter_hands_loop_to_marked_field() {
+    let src = "\
+type H = H((total () -> Int) -> Int)
+fn spin() -> Int { while false {}; 1 }
+fn go(h: _) -> Int { match h { H(f) => f(spin) } }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["go"]);
+}

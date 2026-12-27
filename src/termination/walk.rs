@@ -748,46 +748,23 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    fn bind_id_from_binder_type(&mut self, id: NodeId, span: Span) {
-        let Some(ty) = self.t.binder_types.get(&id).cloned() else {
-            self.note_unsupported("missing_binder_type", span);
+    /// Open a compound pattern against its own recorded type in
+    /// `Typed.pat_types` when the matched value qualified as `QTy::Plain`
+    /// (for example a `Never` scrutinee such as `match return 1 { .. }`).
+    /// Reports `plain_scrutinee` if the pattern's own type is also `Plain`.
+    fn bind_pat_from_pat_type(&mut self, pat: &Pat) {
+        let Some(ty) = self.t.pat_types.get(&pat.id).cloned() else {
+            self.note_unsupported("missing_pat_type", pat.span);
             return;
         };
-        let q = self.qualify(&ty, None, span);
-        self.env.insert(id, q);
-    }
-
-    /// Bind every name in `pat` from `Typed.binder_types` when the matched
-    /// value is `QTy::Plain` because execution never reaches the pattern (for
-    /// example `match return 1 { .. }`). Deferred pattern forms still report
-    /// `Unsupported`.
-    fn bind_pat_from_binders(&mut self, pat: &Pat) {
-        match &pat.kind {
-            PatKind::Wild
-            | PatKind::Unit
-            | PatKind::Int(_)
-            | PatKind::Float(_)
-            | PatKind::Str(_)
-            | PatKind::Bool(_) => {}
-            PatKind::Var(_) => self.bind_id_from_binder_type(pat.id, pat.span),
-            PatKind::As(_, inner) => {
-                self.bind_id_from_binder_type(pat.id, pat.span);
-                self.bind_pat_from_binders(inner);
-            }
-            PatKind::Tuple(ps) | PatKind::Ctor(_, ps) => {
-                for p in ps {
-                    self.bind_pat_from_binders(p);
+        let prev_unsup = self.unsupported.len();
+        match self.qualify(&ty, None, pat.span) {
+            QTy::Plain => {
+                if self.unsupported.len() == prev_unsup {
+                    self.note_unsupported("plain_scrutinee", pat.span);
                 }
             }
-            PatKind::Struct(_, fields, _) => {
-                for (_, sub, id) in fields {
-                    match sub {
-                        Some(p) => self.bind_pat_from_binders(p),
-                        None => self.bind_id_from_binder_type(*id, pat.span),
-                    }
-                }
-            }
-            PatKind::Record(..) => self.note_unsupported("record_pat", pat.span),
+            q => self.bind_pat(pat, &q),
         }
     }
 
@@ -812,7 +789,7 @@ impl<'a> BodyWalker<'a> {
                         self.bind_pat(p, el);
                     }
                 }
-                QTy::Plain => self.bind_pat_from_binders(pat),
+                QTy::Plain => self.bind_pat_from_pat_type(pat),
                 _ => {
                     self.note_unsupported("tuple_pat_mismatch", pat.span);
                 }
@@ -823,7 +800,7 @@ impl<'a> BodyWalker<'a> {
                     return;
                 };
                 match val {
-                    QTy::Plain => self.bind_pat_from_binders(pat),
+                    QTy::Plain => self.bind_pat_from_pat_type(pat),
                     QTy::Con { con: TyCon::Adt(tid), args }
                         if *tid == self.r.ctor(ctor).type_id =>
                     {
@@ -847,7 +824,7 @@ impl<'a> BodyWalker<'a> {
                     return;
                 };
                 match val {
-                    QTy::Plain => self.bind_pat_from_binders(pat),
+                    QTy::Plain => self.bind_pat_from_pat_type(pat),
                     QTy::Con { con: TyCon::Adt(tid), args }
                         if *tid == self.r.ctor(ctor).type_id =>
                     {

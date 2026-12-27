@@ -226,6 +226,7 @@ fn analyze_scc(
             .map(|vs| zonk_tys(t, vs))
             .unwrap_or_default();
         let body_fty = if gvs.is_empty() { sc.ty.clone() } else { sc.ty.instantiate(&gvs) };
+        let body_fty = zonk_ty(t, &body_fty);
         let (param_tys, ret_ty) = match body_fty {
             Ty::Fn(ps, rt, _) => (ps, *rt),
             _ => {
