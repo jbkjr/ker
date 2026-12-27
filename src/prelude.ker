@@ -1413,23 +1413,23 @@ pub cap effect WriteDir {
 }
 
 /// Read a whole file as text, returning a failure as `Err(IoError)`.
-fn fs__try_read_text(path: String) -> Result[String, IoError] ! ReadFS {
+total fn fs__try_read_text(path: String) -> Result[String, IoError] ! ReadFS {
   read_file(path)
 }
 
 /// Read a whole file as text, throwing a failure (reading never requires
 /// `WriteFS`).
-fn fs__read_text(path: String) -> String ! {ReadFS, Throw[IoError]} {
+total fn fs__read_text(path: String) -> String ! {ReadFS, Throw[IoError]} {
   read_file(path)?
 }
 
 /// Create or replace a file, returning a failure as `Err(IoError)`.
-fn fs__try_write_text(path: String, content: String) -> Result[Unit, IoError] ! WriteFS {
+total fn fs__try_write_text(path: String, content: String) -> Result[Unit, IoError] ! WriteFS {
   write_file(path, content)
 }
 
 /// Create or replace a file, throwing a failure.
-fn fs__write_text(path: String, content: String) ! {WriteFS, Throw[IoError]} {
+total fn fs__write_text(path: String, content: String) ! {WriteFS, Throw[IoError]} {
   write_file(path, content)?
 }
 
@@ -1438,12 +1438,12 @@ fn fs__write_text(path: String, content: String) ! {WriteFS, Throw[IoError]} {
 // their own (`RuntimeStats`), outside `Console`.
 
 /// Restart the allocation counters.
-fn runtime_stats__reset() ! RuntimeStats {
+total fn runtime_stats__reset() ! RuntimeStats {
   bench_reset_stats()
 }
 
 /// Report the allocations since the last `reset`, under `label`.
-fn runtime_stats__report(label: String) ! RuntimeStats {
+total fn runtime_stats__report(label: String) ! RuntimeStats {
   bench_report_stats(label)
 }
 
