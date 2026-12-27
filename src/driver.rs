@@ -312,6 +312,17 @@ fn pass_tables(typed: &infer::Typed) -> (Option<HashSet<crate::ast::NodeId>>, Ha
 /// file, or a package without `[native]`) every extern is
 /// `E_EXTERN_NO_NATIVE`.
 pub fn check_with_foreign(front: Frontend, opts: CheckOptions, policy: &crate::ffi::ForeignPolicy) -> Checked {
+    check_with_foreign_mode(front, opts, policy, false)
+}
+
+/// Check a program with `Diverge` labels omitted from inference effect rows.
+/// Used by development targets and tests for the separate termination pass;
+/// nothing in the `ker` binary calls this.
+pub fn check_labels_off(front: Frontend) -> Checked {
+    check_with_foreign_mode(front, CheckOptions::default(), &crate::ffi::ForeignPolicy::default(), true)
+}
+
+fn check_with_foreign_mode(front: Frontend, opts: CheckOptions, policy: &crate::ffi::ForeignPolicy, labels_off: bool) -> Checked {
     let Frontend { sources, modules, diagnostics: mut diags, entry } = front;
     infer::register_sources(&sources);
     let mut resolved = resolve::resolve_with(modules, opts.release);
@@ -342,7 +353,7 @@ pub fn check_with_foreign(front: Frontend, opts: CheckOptions, policy: &crate::f
     let key = |d: &Diagnostic| (d.code.clone(), d.source, d.span, d.message.clone());
     let mut circle = false;
     let mut typed = loop {
-        let mut typed = infer::infer_program(&resolved, &answers[answers.len() - 1]);
+        let mut typed = infer::infer_program_with(&resolved, &answers[answers.len() - 1], labels_off);
         reported.push(typed.diagnostics.iter().map(key).collect());
         // Inference chooses each dot-call's callee and the impl methods
         // each trait dispatch runs: those are the program's calls.

@@ -104,7 +104,9 @@ impl<'r> Infer<'r> {
             ValueRef::Def(d) => return self.def_ref_type(e.id, e.span, d, name, direct_call),
             ValueRef::Ctor(c) => {
                 let sc = self.out.ctor_schemes[c.index()].clone();
-                self.instantiate_with_args(&sc, e.span, name, true, Some((e.id, None))).0
+                let (t, args) = self.instantiate_with_args(&sc, e.span, name, true, Some((e.id, None)));
+                self.out.extra_inst_args.insert(e.id, args);
+                t
             }
             ValueRef::Op(o) => {
                 let eff = r.op(o).effect;
@@ -150,7 +152,9 @@ impl<'r> Infer<'r> {
                     Role::Method(t, i) => Some((t, i)),
                     Role::Dict => None,
                 });
-                self.instantiate_with_args(&sc, e.span, name, true, Some((e.id, method))).0
+                let (t, args) = self.instantiate_with_args(&sc, e.span, name, true, Some((e.id, method)));
+                self.out.extra_inst_args.insert(e.id, args);
+                t
             }
             ValueRef::Method(t, i) => {
                 let sc = self.out.method_schemes.get(&(t, i)).cloned().unwrap_or_else(|| Scheme::mono(Ty::Error));
@@ -342,7 +346,7 @@ impl<'r> Infer<'r> {
             }
             ExprKind::Lambda(params, body) => {
                 self.closed_arg = self.closed_args.remove(&e.id);
-                let t = self.lambda(params, body, expected);
+                let t = self.lambda(e.id, params, body, expected);
                 self.closed_arg = None;
                 t
             }
@@ -423,7 +427,7 @@ impl<'r> Infer<'r> {
                 Ty::Tuple(tys)
             }
             ExprKind::Ascribe(x, te) => {
-                let t = self.texpr_local(te);
+                let t = self.texpr_local(te, Some(super::WrittenKey::Ascribe(e.id)));
                 self.expr(x, Some(&t));
                 t
             }
@@ -465,6 +469,7 @@ impl<'r> Infer<'r> {
             ExprKind::For { pat, iter, body } => self.for_expr(e, pat, iter, body),
             ExprKind::While { cond, body } => {
                 self.require_div(
+                    super::LoopKind::While,
                     "A `while` loop might run forever.",
                     e.span,
                     "replace the `while` loop with a `for` over a finite collection or `range(...)`, or with a recursive `total fn` that has a `decreases` measure",
@@ -1058,7 +1063,8 @@ impl<'r> Infer<'r> {
                 let arg_ty = self.expr(args[0], None);
                 self.ffi_close_sites.push((arg_ty.clone(), args[0].span, self.source));
                 let sc = self.out.builtin_schemes[b.index()].clone();
-                let fty = self.instantiate(&sc, callee.span, "ffi::close", true);
+                let (fty, inst_args) = self.instantiate_with_args(&sc, callee.span, "ffi::close", true, None);
+                self.out.extra_inst_args.insert(callee.id, inst_args);
                 self.out.insts.insert(callee.id, Inst { target: Target::Value(ValueRef::Builtin(b)), ty: fty.clone(), args: vec![] });
                 self.out.expr_types.insert(callee.id, fty.clone());
                 self.apply(e, callee, fty, vec![], "ffi::close".into(), Some((args[0], arg_ty)), &[], None, expected)
@@ -1683,7 +1689,7 @@ impl<'r> Infer<'r> {
     }
 
 
-    fn lambda(&mut self, params: &'r [Param], body: &'r Block, expected: Option<&Ty>) -> Ty {
+    fn lambda(&mut self, id: NodeId, params: &'r [Param], body: &'r Block, expected: Option<&Ty>) -> Ty {
         let exp = match expected.map(|t| self.s.shallow(t)) {
             Some(Ty::Fn(p, r, row)) if p.len() == params.len() => Some((p, *r, *row)),
             _ => None,
@@ -1692,11 +1698,11 @@ impl<'r> Infer<'r> {
         for (i, p) in params.iter().enumerate() {
             let t = match (&p.ty, &exp) {
                 (Some(te), Some((ep, _, _))) => {
-                    let ann = self.texpr_local(te);
+                    let ann = self.texpr_local(te, Some(super::WrittenKey::Param(p.id)));
                     self.unify_at(&ep[i], &ann, p.span);
                     ann
                 }
-                (Some(te), None) => self.texpr_local(te),
+                (Some(te), None) => self.texpr_local(te, Some(super::WrittenKey::Param(p.id))),
                 (None, Some((ep, _, _))) => ep[i].clone(),
                 (None, None) => self.s.fresh_ty(),
             };
@@ -1711,6 +1717,7 @@ impl<'r> Infer<'r> {
         // thunk performs nothing; calling it collects its latent row.
         let outer_collectors = std::mem::take(&mut self.collectors);
         self.enter_fn_value();
+        self.callable_stack.push(super::LoopOwner::Lambda(id));
         let mark = self.scope.len();
         for (p, t) in params.iter().zip(&ptys) {
             self.bind(p.id, &p.name, t.clone());
@@ -1730,11 +1737,13 @@ impl<'r> Infer<'r> {
         // without it (or that is `total`) does not take it.
         if self.block_captures(body, 0, None).into_iter().any(|b| self.one_shot_cont(b)) {
             self.require_div(
+                super::LoopKind::OneShotClosure,
                 "This closure calls a one-shot `resume`, so calling it a second time stops the program; a closure that may do so has `Diverge` among its effects, and the function type expected here does not allow `Diverge`.",
                 body.span,
                 "add `Diverge`, or a row variable such as `| e`, to the effects of that function type (`Diverge` only if it isn't written `total`); or call `resume` outside the closure, or make the operation `multi`",
             );
         }
+        self.callable_stack.pop();
         self.ctx.pop();
         self.collectors = outer_collectors;
         self.ambient = saved;
@@ -1761,7 +1770,7 @@ impl<'r> Infer<'r> {
                 Stmt::Let { pat, ty, value, .. } => {
                     let t = match ty {
                         Some(te) => {
-                            let ann = self.texpr_local(te);
+                            let ann = self.texpr_local(te, Some(super::WrittenKey::LocalLet(pat.id)));
                             self.expr(value, Some(&ann));
                             ann
                         }
@@ -1790,7 +1799,7 @@ impl<'r> Infer<'r> {
                 Stmt::Var { id, name, ty, value, span, .. } => {
                     let t = match ty {
                         Some(te) => {
-                            let ann = self.texpr_local(te);
+                            let ann = self.texpr_local(te, Some(super::WrittenKey::LocalVar(*id)));
                             self.expr(value, Some(&ann));
                             ann
                         }
@@ -1930,17 +1939,17 @@ impl<'r> Infer<'r> {
             .params
             .iter()
             .map(|p| match &p.ty {
-                Some(t) => self.texpr(t),
+                Some(t) => self.texpr(t, Some(super::WrittenKey::Param(p.id))),
                 None => self.s.fresh_ty(),
             })
             .collect();
         let (ret, row) = match &f.ret {
             Some(t) => {
-                let ret = self.texpr(t);
+                let ret = self.texpr(t, Some(super::WrittenKey::FnRet(f.id)));
                 let row = match &f.row {
                     Some(rw) => {
                         let mut scope = std::mem::take(&mut self.tvs);
-                        let r = self.row_in(rw, self.module, &mut scope, Mode::Flex);
+                        let r = self.row_in(rw, self.module, &mut scope, Mode::Flex, Some(super::WrittenKey::FnRow(f.id)));
                         self.tvs = scope;
                         r
                     }
@@ -1985,7 +1994,7 @@ impl<'r> Infer<'r> {
             row
         };
         // Hidden `Diverge`: an unmarked local `fn` may diverge.
-        let row = if must_finish.is_some() { row } else { Ty::RowExt(DIVERGE.into(), vec![], Box::new(row)) };
+        let row = if must_finish.is_some() || self.labels_off() { row } else { Ty::RowExt(DIVERGE.into(), vec![], Box::new(row)) };
         // Hidden `Foreign~unsync`, when this pass over the group knows that
         // the body reaches it (`infer_scc`), as for a top-level `fn`.
         let assumed = self.unsync_assumed.contains(&super::UnsyncOwner::Local(f.id));
@@ -2014,6 +2023,7 @@ impl<'r> Infer<'r> {
             must_finish,
         });
         self.open_local_fns.push(f.id);
+        self.callable_stack.push(super::LoopOwner::LocalFn(f.id));
         let outer_preds = self.pred_givens.len();
         self.pred_givens.extend(preds.iter().map(|(p, _)| p.clone()));
         self.fn_body(f, &params, &ret, DivKey::Local(f.id));
@@ -2026,6 +2036,7 @@ impl<'r> Infer<'r> {
         self.pred_givens.truncate(outer_preds);
         self.written_bounds.truncate(outer_written);
         self.ctx.pop();
+        self.callable_stack.pop();
         self.open_local_fns.pop();
         self.collectors = outer_collectors;
         self.set_div_ctx(saved_div);

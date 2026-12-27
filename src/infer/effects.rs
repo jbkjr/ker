@@ -250,6 +250,9 @@ impl<'r> Infer<'r> {
     /// declaration (or a function type) in module `m` says they are, and
     /// `at` is where. `Diverge@s` is `Diverge` here too.
     pub(super) fn check_total_effects(&mut self, m: usize, own: &Ty, at: Span) {
+        if self.labels_off() {
+            return;
+        }
         if own.row_parts().0.iter().any(|(l, _)| label_base(l).0 == DIVERGE) {
             let msg = "`total` says that this function always finishes, but `Diverge` among its effects says that it may run forever. The two can't stand together.";
             let d = self.error_in(m, "E_NOT_TOTAL", at, msg);
@@ -259,9 +262,34 @@ impl<'r> Infer<'r> {
         }
     }
 
+    /// The innermost callable enclosing the current expression.
+    pub(super) fn current_loop_owner(&self) -> Option<super::LoopOwner> {
+        if let Some(ov) = self.loop_owner_override {
+            return ov;
+        }
+        if let Some(&c) = self.callable_stack.last() {
+            return Some(c);
+        }
+        if let Some((tr, mi)) = self.default_method {
+            return Some(super::LoopOwner::Default(tr, mi));
+        }
+        self.def.map(super::LoopOwner::Def)
+    }
+
     /// Ask for `Diverge` here, for the reason `message`. `fix` says what to
     /// change in the code; [`Self::way_out`] adds what else can be done.
-    pub(super) fn require_div(&mut self, message: &str, span: Span, fix: &str) {
+    pub(super) fn require_div(&mut self, kind: super::LoopKind, message: &str, span: Span, fix: &str) {
+        self.out.loop_sites.push(super::LoopSite {
+            source: self.source,
+            span,
+            kind,
+            owner: self.current_loop_owner(),
+            reason: message.to_string(),
+            fix: fix.to_string(),
+        });
+        if self.labels_off() {
+            return;
+        }
         self.div_reason.get_or_insert_with(|| message.to_string());
         let z = self.s.zonk(&self.ambient);
         let (labels, tail) = z.row_parts();
@@ -356,24 +384,27 @@ impl<'r> Infer<'r> {
         let given = self.flow.as_ref().is_none_or(|(_, c)| c.given_itself(tid));
         let how = if given { format!("take in a `{}`, directly or through the functions and effects it uses", name) } else { format!("hand a `{}` to a function it receives", name) };
         let msg = format!("Matching on `{}` may not terminate: `{}` contains a function that can {} (a negatively recursive type).", name, name, how);
-        self.require_div_in(&msg, span, &format!("do without taking a `{name}` apart here"), ambient, ctx, div);
+        self.require_div_in(super::LoopKind::NegativeType, &msg, span, &format!("do without taking a `{name}` apart here"), ambient, ctx, div);
     }
 
     /// Require `Div` in a saved effect context (used by deferred D2, D3 and `for` checks).
-    pub(super) fn require_div_in(&mut self, msg: &str, span: Span, fix: &str, ambient: &Ty, ctx: &Option<EffCtx>, div: DivCtx) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn require_div_in(&mut self, kind: super::LoopKind, msg: &str, span: Span, fix: &str, ambient: &Ty, ctx: &Option<EffCtx>, div: DivCtx) {
         let saved_amb = std::mem::replace(&mut self.ambient, ambient.clone());
         let saved_ctx = std::mem::take(&mut self.ctx);
         let saved_div = self.div_ctx();
+        let saved_owner = self.loop_owner_override.replace(div.owner);
         self.set_div_ctx(div);
         self.ctx.extend(ctx.iter().cloned());
-        self.require_div(msg, span, fix);
+        self.require_div(kind, msg, span, fix);
+        self.loop_owner_override = saved_owner;
         self.set_div_ctx(saved_div);
         self.ctx = saved_ctx;
         self.ambient = saved_amb;
     }
 
     pub(super) fn div_ctx(&self) -> DivCtx {
-        DivCtx { def: self.def, infer: self.div_infer, total: self.total, total_kw: self.total_kw }
+        DivCtx { def: self.def, infer: self.div_infer, total: self.total, total_kw: self.total_kw, owner: self.current_loop_owner() }
     }
 
     pub(super) fn set_div_ctx(&mut self, d: DivCtx) {
@@ -669,7 +700,9 @@ impl<'r> Infer<'r> {
             // has it, closed to `{}` where the context can't take it, and
             // otherwise owed by the ambient row (`Carries`).
             Ty::Var(cv) if self.s.is_pure(*cv) => {
-                if !al.iter().any(|(l, _)| l == DIVERGE) {
+                if self.labels_off() {
+                    drop(self.s.unify(&ct, &Ty::RowEmpty));
+                } else if !al.iter().any(|(l, _)| l == DIVERGE) {
                     match at {
                         Ty::Var(_) if !self.forbids_div() => self.deferred_preds.push((Pred::Carries(ct.clone(), at.clone()), span, self.source, self.def)),
                         _ => drop(self.s.unify(&ct, &Ty::RowEmpty)),
@@ -830,7 +863,7 @@ impl<'r> Infer<'r> {
     /// otherwise. The declared rows of one recursive group diverge
     /// together, so between two of them nothing is owed.
     fn carry(&mut self, p: &Ty, r: &Ty, span: Span) -> bool {
-        if self.is_carried(p, r) {
+        if self.labels_off() || self.is_carried(p, r) {
             return true;
         }
         let rt = self.s.zonk(r).row_parts().1;
@@ -1189,7 +1222,7 @@ impl<'r> Infer<'r> {
         let row = self.s.fresh_erow();
         let label = instanced_label(&r.effect(eff).label);
         let lam_row = Ty::RowExt(label, vec![sk.clone()], Box::new(row.clone()));
-        if self.scoped(std::slice::from_ref(&sk), &ret, |me| me.with_rest(pat, &cap, &lam_row, b, rest, &ret)) {
+        if self.scoped(std::slice::from_ref(&sk), &ret, |me| me.with_rest(expr.id, pat, &cap, &lam_row, b, rest, &ret)) {
             let msg = format!("The `{}` capability can't escape the `{}` call that opened it.", eff_name, bn);
             self.error("E_SKOLEM_ESCAPE", expr.span, msg).hint = Some("Return plain data from the rest of the block.".into());
         }
@@ -1271,10 +1304,12 @@ impl<'r> Infer<'r> {
 
     /// The rest of block `b` from statement `rest`, checked as the callback
     /// of `with p <- opener(...)`: `p` binds `bound`, under the effects `row`.
-    pub(super) fn with_rest(&mut self, pat: Option<&'r Pat>, bound: &Ty, row: &Ty, b: &'r Block, rest: usize, ret: &Ty) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_rest(&mut self, with_id: NodeId, pat: Option<&'r Pat>, bound: &Ty, row: &Ty, b: &'r Block, rest: usize, ret: &Ty) {
         let saved = std::mem::replace(&mut self.ambient, row.clone());
         let outer_collectors = std::mem::take(&mut self.collectors);
         self.enter_fn_value();
+        self.callable_stack.push(super::LoopOwner::With(with_id));
         let mark = self.scope.len();
         if let Some(p) = pat {
             self.pat(p, bound);
@@ -1284,6 +1319,7 @@ impl<'r> Infer<'r> {
         }
         self.block_from(b, rest, Some(ret));
         self.scope.truncate(mark);
+        self.callable_stack.pop();
         self.ctx.pop();
         self.collectors = outer_collectors;
         self.ambient = saved;
@@ -1366,7 +1402,7 @@ impl<'r> Infer<'r> {
         }
         let ret = self.expected_or_fresh(expected);
         let row = self.s.fresh_erow();
-        if self.scoped(&sks, &ret, |me| me.with_rest(pat, &bound, &row, b, rest, &ret)) {
+        if self.scoped(&sks, &ret, |me| me.with_rest(expr.id, pat, &bound, &row, b, rest, &ret)) {
             let msg = format!("The index set opened by `tensor::{}` can't escape the rest of its block (through the result or an outer variable).", bn);
             self.error("E_SKOLEM_ESCAPE", expr.span, msg).hint = Some("Return plain data, such as a `Float` or `tensor::to_array(x)`, from the rest of the block.".into());
         }

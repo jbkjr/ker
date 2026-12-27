@@ -1,0 +1,230 @@
+//! Tests for the inference-side recording tables and labels-off switch.
+//!
+//! Exercises `driver`, `ast`, `infer`, and `types` directly without importing
+//! `ker::termination`.
+
+use ker::ast::{ExprKind, ItemKind, Stmt};
+use ker::driver;
+use ker::infer::{LoopKind, LoopOwner, Typed, WrittenArg, WrittenKey, WrittenTy};
+use ker::types::{Ty, TyCon, DIVERGE};
+
+fn parse_one(src: &str) -> driver::Frontend {
+    driver::load("test.ker", src, &driver::no_loader)
+}
+
+fn ty_has_div(ty: &Ty) -> bool {
+    let mut found = false;
+    ty.walk(&mut |x| {
+        if let Ty::RowExt(l, _, _) = x {
+            if ker::types::label_base(l).0 == DIVERGE {
+                found = true;
+            }
+        }
+    });
+    found
+}
+
+fn any_diverge_in_typed(t: &Typed) -> bool {
+    let z = |ty: &Ty| t.subst.zonk(ty);
+    t.schemes.values().any(|s| ty_has_div(&s.ty))
+        || t.expr_types.values().any(ty_has_div)
+        || t.binder_types.values().any(ty_has_div)
+        || t.pat_types.values().any(ty_has_div)
+        || t.fn_rows.values().any(ty_has_div)
+        || t.insts.values().any(|i| ty_has_div(&i.ty) || i.args.iter().any(ty_has_div))
+        || t.extra_inst_args.values().any(|vs| vs.iter().any(|a| ty_has_div(&z(a))))
+        || t.local_insts.values().any(|vs| vs.iter().any(|a| ty_has_div(&z(a))))
+        || t.method_schemes.values().any(|s| ty_has_div(&s.ty))
+        || t.builtin_schemes.iter().any(|s| ty_has_div(&s.ty))
+        || t.op_schemes.iter().any(|s| ty_has_div(&s.ty))
+        || t.ctor_schemes.iter().any(|s| ty_has_div(&s.ty))
+        || t.impl_heads.values().any(|s| ty_has_div(&s.ty))
+}
+
+#[test]
+fn loop_sites_record_innermost_enclosing_callable() {
+    let src = r#"
+fn outer() {
+    while false {}
+    fn inner() {
+        while false {}
+    }
+    let lam = fn() {
+        while false {}
+    };
+    inner();
+    lam()
+}
+
+fn main() { outer() }
+"#;
+    let checked = driver::check(parse_one(src));
+    assert!(
+        !checked.diagnostics.iter().any(|d| d.is_error()),
+        "unexpected errors: {:?}",
+        checked.diagnostics
+    );
+
+    let outer_def = checked
+        .resolved
+        .defs
+        .iter()
+        .find(|d| d.name == "outer" && !checked.resolved.modules[d.module].is_std())
+        .expect("outer def")
+        .id;
+    let outer_fn = checked.resolved.fn_decl(outer_def).expect("outer FnDecl");
+
+    let mut local_fn_id = None;
+    let mut lambda_id = None;
+    for stmt in &outer_fn.body.stmts {
+        match stmt {
+            Stmt::Fn(f) if f.name == "inner" => local_fn_id = Some(f.id),
+            Stmt::Let { value, .. } if matches!(value.kind, ExprKind::Lambda(..)) => {
+                lambda_id = Some(value.id);
+            }
+            _ => {}
+        }
+    }
+    let local_fn_id = local_fn_id.expect("local fn inner");
+    let lambda_id = lambda_id.expect("lambda expr");
+
+    let while_owners: Vec<Option<LoopOwner>> = checked
+        .typed
+        .loop_sites
+        .iter()
+        .filter(|s| s.kind == LoopKind::While)
+        .map(|s| s.owner)
+        .collect();
+
+    assert!(
+        while_owners.contains(&Some(LoopOwner::Def(outer_def))),
+        "expected Def(outer) owner in {:?}",
+        while_owners
+    );
+    assert!(
+        while_owners.contains(&Some(LoopOwner::LocalFn(local_fn_id))),
+        "expected LocalFn(inner) owner in {:?}",
+        while_owners
+    );
+    assert!(
+        while_owners.contains(&Some(LoopOwner::Lambda(lambda_id))),
+        "expected Lambda owner in {:?}",
+        while_owners
+    );
+}
+
+#[test]
+fn default_param_written_type_keeps_owners_type_variable() {
+    let src = r#"
+fn keep(items: Array[t] = []) -> Array[t] {
+    items
+}
+
+fn main() -> Array[Int] {
+    keep()
+}
+"#;
+    let checked = driver::check(parse_one(src));
+    assert!(
+        !checked.diagnostics.iter().any(|d| d.is_error()),
+        "unexpected errors: {:?}",
+        checked.diagnostics
+    );
+
+    let keep_def = checked
+        .resolved
+        .defs
+        .iter()
+        .find(|d| d.name == "keep" && !checked.resolved.modules[d.module].is_std())
+        .expect("keep def")
+        .id;
+    let keep_fn = checked.resolved.fn_decl(keep_def).expect("keep FnDecl");
+    let param = &keep_fn.params[0];
+
+    let owner_var = checked
+        .typed
+        .generic_vars
+        .get(&keep_def)
+        .and_then(|vs| vs.first())
+        .map(|ty| checked.typed.subst.zonk(ty))
+        .expect("keep generic var");
+
+    let param_written = checked
+        .typed
+        .written_types
+        .get(&WrittenKey::Param(param.id))
+        .expect("written type for keep's parameter");
+    let ret_written = checked
+        .typed
+        .written_types
+        .get(&WrittenKey::FnRet(keep_fn.id))
+        .expect("written type for keep's return");
+
+    let extract_elem_var = |wt: &WrittenTy| -> Ty {
+        match wt {
+            WrittenTy::Con(TyCon::Array, args) => match args.first() {
+                Some(WrittenArg::Ty(WrittenTy::Var(t))) => t.clone(),
+                other => panic!("expected WrittenTy::Var inside Array, got {other:?}"),
+            },
+            other => panic!("expected Array WrittenTy, got {other:?}"),
+        }
+    };
+
+    assert_eq!(extract_elem_var(param_written), owner_var);
+    assert_eq!(extract_elem_var(ret_written), owner_var);
+
+    // Also confirm the generated default helper recorded its own distinct key
+    // with its own type variable.
+    let helper_def = checked
+        .resolved
+        .defs
+        .iter()
+        .find(|d| {
+            d.name.starts_with(ker::resolve::DEFAULT_PREFIX)
+                && d.name.contains("keep")
+                && !checked.resolved.modules[d.module].is_std()
+        })
+        .expect("generated default helper")
+        .id;
+    let ItemKind::Fn(helper_fn) = &checked.resolved.item(helper_def).kind else {
+        panic!("expected Fn item for default helper");
+    };
+    let helper_ret = checked
+        .typed
+        .written_types
+        .get(&WrittenKey::FnRet(helper_fn.id))
+        .expect("written return type for default helper");
+    assert_ne!(extract_elem_var(helper_ret), owner_var);
+}
+
+#[test]
+fn labels_off_omits_diverge_and_leaves_ordinary_check_unchanged() {
+    let src = r#"
+total fn spin() -> Int {
+    while false {}
+    0
+}
+
+fn main() -> Int { spin() }
+"#;
+    let ordinary = driver::check(parse_one(src));
+    assert!(
+        ordinary.diagnostics.iter().any(|d| d.is_error()),
+        "ordinary check should refuse a while loop in a total fn"
+    );
+
+    let off = driver::check_labels_off(parse_one(src));
+    assert!(
+        !off.diagnostics.iter().any(|d| d.is_error()),
+        "labels-off check should not report divergence errors: {:?}",
+        off.diagnostics
+    );
+    assert!(
+        !any_diverge_in_typed(&off.typed),
+        "labels-off check left a Diverge label in Typed"
+    );
+    assert!(
+        off.typed.loop_sites.iter().any(|s| s.kind == LoopKind::While),
+        "labels-off check must still record the while loop site"
+    );
+}

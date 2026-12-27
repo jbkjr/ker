@@ -116,7 +116,7 @@ impl<'r> Infer<'r> {
         let mut outs = 0usize;
         for p in &f.params {
             let t = match &p.ty {
-                Some(te) => self.texpr_in(te, m, &mut scope, Mode::Rigid),
+                Some(te) => self.texpr_in(te, m, &mut scope, Mode::Rigid, Some(super::WrittenKey::Param(p.id))),
                 None => Ty::Error,
             };
             if p.out {
@@ -151,7 +151,7 @@ impl<'r> Infer<'r> {
             params.push(t);
         }
         let ret_ty = match &f.ret {
-            Some(te) => self.texpr_in(te, m, &mut scope, Mode::Rigid),
+            Some(te) => self.texpr_in(te, m, &mut scope, Mode::Rigid, Some(super::WrittenKey::FnRet(f.id))),
             None => Ty::unit(),
         };
         let ffi_ret = match self.ffi_ret(&ret_ty) {
@@ -167,7 +167,7 @@ impl<'r> Infer<'r> {
             }
         };
         if let Some(rw) = &f.row {
-            let row = self.row_in(rw, m, &mut scope, Mode::Rigid);
+            let row = self.row_in(rw, m, &mut scope, Mode::Rigid, Some(super::WrittenKey::FnRow(f.id)));
             let (labels, tail) = row.row_parts();
             if labels.iter().any(|(l, _)| l != FOREIGN) || !matches!(tail, Ty::RowEmpty) {
                 let msg = format!("A foreign function performs exactly `Foreign`; `{}` declares `! {}`.", f.name, self.show_row(&row));
@@ -196,7 +196,11 @@ impl<'r> Infer<'r> {
         // of it drops both (`Infer::certified_call`), so a `total fn` that
         // calls the extern directly, skipping the wrapper's domain guard, is
         // still `E_DIVERGENCE`.
-        let row = Ty::RowExt(DIVERGE.into(), vec![], Box::new(Ty::RowExt(FOREIGN.into(), vec![], Box::new(Ty::RowEmpty))));
+        let row = if self.labels_off() {
+            Ty::RowExt(FOREIGN.into(), vec![], Box::new(Ty::RowEmpty))
+        } else {
+            Ty::RowExt(DIVERGE.into(), vec![], Box::new(Ty::RowExt(FOREIGN.into(), vec![], Box::new(Ty::RowEmpty))))
+        };
         let fty = Ty::Fn(params.clone(), Box::new(ret.clone()), Box::new(row.clone()));
         let sc = Scheme { kinds: vec![], names: vec![], bounds: vec![], preds: vec![], ty: fty };
         self.pre_schemes.insert(d, (sc.clone(), vec![]));
