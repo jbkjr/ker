@@ -1,0 +1,1183 @@
+//! AST walk and shared callable analysis for the termination pass.
+//!
+//! All four callable forms (top-level `fn`, local `fn`, `let`-bound lambda,
+//! and anonymous lambda) go through the same preparation, body walk, judging,
+//! closed-owner wiring, and summary pipeline. Every match over `ExprKind`,
+//! `Stmt`, and `PatKind` is exhaustive with no wildcard arm so every unhandled
+//! construct reports an explicit `Unsupported`.
+
+use std::collections::HashMap;
+
+use crate::ast::*;
+use crate::ids::DefId;
+use crate::infer::{LoopOwner, LoopSite, Target, Typed, WrittenKey, WrittenTy};
+use crate::resolve::{BuiltinFn, LocalId, Res, Resolved, UseAt, ValueRef};
+use crate::span::{SourceId, SourceMap, Span};
+use crate::types::{Kind, Ty};
+
+use super::graph::{BfsTree, EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
+use super::judge::{judge_owner, Objection};
+use super::qty::{qualify_ty, qualify_type_args, zonk_ty, zonk_tys, QTy, QualCtx};
+use super::sub::sub;
+use super::summary::{instantiate_summary, solve_summary, FnAlias, Summary};
+use super::Unsupported;
+
+/// Description of one callable (top-level `fn`, local `fn`, `let`-bound
+/// lambda, or anonymous lambda) fed into the shared analysis pipeline.
+pub struct CallableSpec<'a> {
+    pub origin: Option<SummaryOrigin>,
+    pub name: &'a str,
+    pub name_span: Span,
+    pub source: SourceId,
+    pub params: &'a [Param],
+    pub body: &'a Block,
+    /// Final parameter types and return type (in body variable space).
+    pub param_tys: Vec<Ty>,
+    pub ret_ty: Ty,
+    pub ret_written: Option<(WrittenKey, Span)>,
+    pub row_written: Option<(WrittenKey, Span)>,
+    pub is_total: bool,
+    pub is_closed: bool,
+    /// Unconditional seed on the callable's own qualifier (e.g. an unmarked
+    /// `pub fn` or unmarked local `fn`).
+    pub implicit_seed: Option<SeedInfo>,
+    pub loop_owner: LoopOwner,
+    /// Quantified variables owned by this callable: `(body_var, param_idx, kind)`.
+    pub own_params: Vec<(Option<Ty>, u32, Kind)>,
+    pub next_param_idx: u32,
+    /// Watermark below which nodes are captured outer nodes (`2` for top-level
+    /// definitions, `g.len()` before preparation for local callables).
+    pub capture_mark: u32,
+    /// If `Some(id)`, bind the callable's own interface inside its body for
+    /// direct recursion.
+    pub self_binder: Option<NodeId>,
+}
+
+/// Qualified interface and metadata prepared for one callable before walking
+/// its body.
+pub struct PreparedCallable {
+    pub mark: u32,
+    pub interface: QTy,
+    pub params: Vec<QTy>,
+    pub ret: QTy,
+    pub own: QId,
+    pub must_finish: QId,
+    pub own_params: Vec<(u32, Kind)>,
+    pub gen_map: HashMap<Ty, u32>,
+    pub next_param_idx: u32,
+}
+
+/// Whether a `FnDecl` is a closed must-finish owner: declared `total fn` with
+/// a written return type and no open `! e` row tail.
+pub fn is_closed_total_fn(r: &Resolved, t: &Typed, f: &FnDecl) -> bool {
+    if r.must_finish(f).is_none() || f.ret.is_none() {
+        return false;
+    }
+    match &f.row {
+        None => true,
+        Some(_) => t
+            .written_rows
+            .get(&WrittenKey::FnRow(f.id))
+            .is_none_or(|wr| wr.tail.is_none()),
+    }
+}
+
+/// Seed `own` from any recorded `LoopSite` whose innermost callable is `owner`.
+fn seed_loop_sites(
+    loop_sites_by_owner: &HashMap<LoopOwner, Vec<&LoopSite>>,
+    owner: LoopOwner,
+    own: QId,
+    g: &mut Graph,
+) {
+    let Some(sites) = loop_sites_by_owner.get(&owner) else { return };
+    for site in sites {
+        if let Some(kind) = SeedKind::from_loop_kind(site.kind) {
+            g.seed(own, SeedInfo { kind, source: site.source, span: site.span });
+        }
+    }
+}
+
+/// Prepare a callable's qualified interface, `must_finish` sink, own
+/// qualifier, written-row seeds, and recorded loop-site seeds.
+pub fn prepare_callable(
+    spec: &CallableSpec<'_>,
+    base_gen_map: &HashMap<Ty, u32>,
+    t: &Typed,
+    sources: &SourceMap,
+    loop_sites_by_owner: &HashMap<LoopOwner, Vec<&LoopSite>>,
+    g: &mut Graph,
+) -> Result<PreparedCallable, Unsupported> {
+    let line_of = |span: Span| sources.get(spec.source).line_col(span.start).line;
+    for p in spec.params {
+        if p.default.is_some() {
+            return Err(Unsupported::new("default_param", line_of(p.span)));
+        }
+        if p.pat.is_some() {
+            return Err(Unsupported::new("param_pattern", line_of(p.span)));
+        }
+    }
+    if spec.params.len() != spec.param_tys.len() {
+        return Err(Unsupported::new("callable_param_arity_mismatch", line_of(spec.name_span)));
+    }
+
+    let must_finish = g.fresh();
+    let mut gen_map = base_gen_map.clone();
+    let mut own_params = Vec::with_capacity(spec.own_params.len());
+    for (body_var, idx, kind) in &spec.own_params {
+        if let Some(v) = body_var {
+            gen_map.insert(v.clone(), *idx);
+        }
+        own_params.push((*idx, *kind));
+    }
+
+    let mut qparams = Vec::with_capacity(spec.params.len());
+    for (p, pt) in spec.params.iter().zip(spec.param_tys.iter()) {
+        let written = match &p.ty {
+            Some(te) => Some(
+                t.written_types
+                    .get(&WrittenKey::Param(p.id))
+                    .ok_or_else(|| Unsupported::new("missing_written_type", line_of(te.span())))?,
+            ),
+            None => None,
+        };
+        let mut ctx = QualCtx {
+            gen_map: &gen_map,
+            must_finish,
+            source: spec.source,
+            span: p.span,
+            line: line_of(p.span),
+        };
+        qparams.push(qualify_ty(pt, written, &mut ctx, g)?);
+    }
+
+    let ret_written = match spec.ret_written {
+        Some((key, sp)) => Some(
+            t.written_types
+                .get(&key)
+                .ok_or_else(|| Unsupported::new("missing_written_type", line_of(sp)))?,
+        ),
+        None => None,
+    };
+    let ret_span = spec.ret_written.map(|(_, sp)| sp).unwrap_or(spec.name_span);
+    let qret = {
+        let mut ctx = QualCtx {
+            gen_map: &gen_map,
+            must_finish,
+            source: spec.source,
+            span: ret_span,
+            line: line_of(ret_span),
+        };
+        qualify_ty(&spec.ret_ty, ret_written, &mut ctx, g)?
+    };
+
+    let qown = g.fresh();
+    if let Some((key, rw_span)) = spec.row_written {
+        let wr = t
+            .written_rows
+            .get(&key)
+            .ok_or_else(|| Unsupported::new("missing_written_row", line_of(rw_span)))?;
+        let ctx = QualCtx {
+            gen_map: &gen_map,
+            must_finish,
+            source: spec.source,
+            span: rw_span,
+            line: line_of(rw_span),
+        };
+        ctx.check_written_row(wr)?;
+        if wr.has_diverge {
+            g.seed(qown, SeedInfo { kind: SeedKind::WrittenDiverge, source: spec.source, span: rw_span });
+        }
+    }
+
+    if let Some(seed) = spec.implicit_seed {
+        g.seed(qown, seed);
+    }
+    seed_loop_sites(loop_sites_by_owner, spec.loop_owner, qown, g);
+
+    let interface = QTy::Fn { params: qparams.clone(), ret: Box::new(qret.clone()), own: qown };
+    Ok(PreparedCallable {
+        mark: spec.capture_mark,
+        interface,
+        params: qparams,
+        ret: qret,
+        own: qown,
+        must_finish,
+        own_params,
+        gen_map,
+        next_param_idx: spec.next_param_idx,
+    })
+}
+
+/// Judge a callable against `bfs` (rooted at `QId::MAY_LOOP`), then wire the
+/// closed-owner edge `own -> must_finish` if it was not refused.
+///
+/// The same order is used for every callable kind (top-level `fn`, local `fn`,
+/// `let`-bound lambda, and anonymous lambda). Returns whether the callable was
+/// refused.
+pub fn judge_and_close_callable(
+    spec: &CallableSpec<'_>,
+    prep: &PreparedCallable,
+    bfs: &BfsTree,
+    sources: &SourceMap,
+    g: &mut Graph,
+    objections: &mut Vec<Objection>,
+) -> bool {
+    let targets: &[QId] = if spec.is_total {
+        &[prep.own, prep.must_finish]
+    } else {
+        &[prep.must_finish]
+    };
+    if let Some(obj) = judge_owner(bfs, targets, spec.name, spec.source, spec.name_span, sources) {
+        objections.push(obj);
+        return true;
+    }
+    if spec.is_closed {
+        g.edge(prep.own, prep.must_finish, EdgeWhy::ClosedOwner(spec.name_span));
+    }
+    false
+}
+
+/// Walk the body of one definition (and any nested local `fn`s or lambdas)
+/// within the current SCC's graph.
+pub struct BodyWalker<'a> {
+    pub r: &'a Resolved,
+    pub t: &'a Typed,
+    pub sources: &'a SourceMap,
+    pub source: SourceId,
+    pub summaries: &'a HashMap<DefId, Summary>,
+    pub scc_sigs: &'a HashMap<DefId, PreparedCallable>,
+    pub loop_sites_by_owner: &'a HashMap<LoopOwner, Vec<&'a LoopSite>>,
+    pub g: &'a mut Graph,
+    pub gen_map: HashMap<Ty, u32>,
+    pub next_param_idx: u32,
+    pub ambient: QId,
+    pub ret_target: QTy,
+    pub must_finish: QId,
+    pub env: HashMap<NodeId, QTy>,
+    pub local_summaries: HashMap<NodeId, Summary>,
+    pub let_fn_aliases: HashMap<NodeId, FnAlias>,
+    pub objections: &'a mut Vec<Objection>,
+    pub unsupported: &'a mut Vec<Unsupported>,
+}
+
+impl<'a> BodyWalker<'a> {
+    fn line(&self, span: Span) -> usize {
+        self.sources.get(self.source).line_col(span.start).line
+    }
+
+    fn note_unsupported(&mut self, kind: &'static str, span: Span) {
+        self.unsupported.push(Unsupported::new(kind, self.line(span)));
+    }
+
+    fn fit(&mut self, actual: &QTy, expected: &QTy, why: EdgeWhy, span: Span) {
+        if let Err(kind) = sub(actual, expected, why, self.g) {
+            self.note_unsupported(kind, span);
+        }
+    }
+
+    fn expr_ty(&mut self, id: NodeId, span: Span) -> Option<Ty> {
+        match self.t.expr_types.get(&id) {
+            Some(ty) => Some(ty.clone()),
+            None => {
+                self.note_unsupported("missing_expr_type", span);
+                None
+            }
+        }
+    }
+
+    fn qualify(&mut self, ty: &Ty, written: Option<&WrittenTy>, span: Span) -> QTy {
+        let line = self.line(span);
+        let mut ctx = QualCtx {
+            gen_map: &self.gen_map,
+            must_finish: self.must_finish,
+            source: self.source,
+            span,
+            line,
+        };
+        match qualify_ty(ty, written, &mut ctx, self.g) {
+            Ok(q) => q,
+            Err(u) => {
+                self.unsupported.push(u);
+                QTy::Plain
+            }
+        }
+    }
+
+    /// Walk `spec.body` in the prepared callable's environment, fit its tail
+    /// into `prep.ret`, and restore the enclosing walker state.
+    pub fn walk_callable_body(&mut self, spec: &CallableSpec<'_>, prep: &PreparedCallable) {
+        let saved_ambient = self.ambient;
+        let saved_ret = std::mem::replace(&mut self.ret_target, prep.ret.clone());
+        let saved_must_finish = self.must_finish;
+        let saved_gen_map = std::mem::replace(&mut self.gen_map, prep.gen_map.clone());
+        let saved_next_param = self.next_param_idx;
+
+        self.ambient = prep.own;
+        self.must_finish = prep.must_finish;
+        self.next_param_idx = prep.next_param_idx;
+
+        let prev_self = spec
+            .self_binder
+            .map(|id| (id, self.env.insert(id, prep.interface.clone())));
+        let mut saved_params = Vec::with_capacity(spec.params.len());
+        for (p, pq) in spec.params.iter().zip(prep.params.iter()) {
+            saved_params.push((p.id, self.env.insert(p.id, pq.clone())));
+        }
+
+        let body_qty = self.walk_block(spec.body);
+        self.fit(&body_qty, &prep.ret, EdgeWhy::Ret(spec.body.span), spec.body.span);
+
+        for (id, old) in saved_params {
+            match old {
+                Some(q) => {
+                    self.env.insert(id, q);
+                }
+                None => {
+                    self.env.remove(&id);
+                }
+            }
+        }
+        if let Some((id, old)) = prev_self {
+            match old {
+                Some(q) => {
+                    self.env.insert(id, q);
+                }
+                None => {
+                    self.env.remove(&id);
+                }
+            }
+        }
+        self.ambient = saved_ambient;
+        self.ret_target = saved_ret;
+        self.must_finish = saved_must_finish;
+        self.gen_map = saved_gen_map;
+        self.next_param_idx = saved_next_param;
+    }
+
+    /// Shared end-to-end analysis for any local callable (local `fn`,
+    /// `let`-bound lambda, or anonymous lambda).
+    fn analyze_local_callable(&mut self, spec: &CallableSpec<'_>, save_summary: bool) -> QTy {
+        let prep = match prepare_callable(
+            spec,
+            &self.gen_map,
+            self.t,
+            self.sources,
+            self.loop_sites_by_owner,
+            self.g,
+        ) {
+            Ok(p) => p,
+            Err(u) => {
+                self.unsupported.push(u);
+                return QTy::Plain;
+            }
+        };
+
+        let outer_must_finish = self.must_finish;
+        self.walk_callable_body(spec, &prep);
+
+        let bfs = self.g.bfs_from(QId::MAY_LOOP);
+        let refused = judge_and_close_callable(spec, &prep, &bfs, self.sources, self.g, self.objections);
+
+        // Solve any local summary BEFORE wiring `prep.must_finish -> outer_must_finish`
+        // so `to_must_finish` stays separate from `to_captured`.
+        if save_summary {
+            if let Some(origin @ SummaryOrigin::Local(binder)) = spec.origin {
+                let sinks: &[QId] = if refused { &[] } else { &[prep.must_finish] };
+                let summary = solve_summary(
+                    origin,
+                    prep.interface.clone(),
+                    prep.own_params.clone(),
+                    prep.own,
+                    sinks,
+                    prep.mark,
+                    refused,
+                    &bfs,
+                    self.g,
+                );
+                self.local_summaries.insert(binder, summary);
+            }
+        }
+
+        if !refused {
+            self.g.edge(prep.must_finish, outer_must_finish, EdgeWhy::ClosedOwner(spec.name_span));
+        }
+
+        prep.interface
+    }
+
+    pub fn walk_block(&mut self, b: &Block) -> QTy {
+        for s in &b.stmts {
+            self.walk_stmt(s);
+        }
+        match &b.tail {
+            Some(tail) => self.walk_expr(tail),
+            None => QTy::Plain,
+        }
+    }
+
+    fn walk_stmt(&mut self, s: &Stmt) {
+        match s {
+            Stmt::Let { pat, ty, value, span } => self.walk_let(pat, ty.as_ref(), value, *span),
+            Stmt::Fn(f) => self.walk_local_fn(f),
+            Stmt::Expr(x) => {
+                let _ = self.walk_expr(x);
+            }
+            Stmt::Var { span, .. } => self.note_unsupported("var_stmt", *span),
+            Stmt::Assign { span, .. } => self.note_unsupported("assign_stmt", *span),
+            Stmt::With { span, .. } => self.note_unsupported("with_stmt", *span),
+        }
+    }
+
+    fn walk_let(&mut self, pat: &Pat, ty: Option<&TypeExpr>, value: &Expr, span: Span) {
+        // An unannotated `let` bound to a lambda or a function name gets its
+        // own copy of the function's interface qualifiers at each use.
+        if ty.is_none() {
+            if let PatKind::Var(_) = &pat.kind {
+                if let ExprKind::Lambda(params, body) = &value.kind {
+                    self.walk_lambda_callable(value, params, body, Some(pat.id));
+                    return;
+                }
+                if let ExprKind::Var(_) = &value.kind {
+                    if let Some(alias) = self.try_fn_alias(value) {
+                        self.let_fn_aliases.insert(pat.id, alias);
+                        return;
+                    }
+                }
+            }
+        }
+
+        let val_qty = self.walk_expr(value);
+        let bound_qty = if let Some(te) = ty {
+            let Some(pat_ty) = self.t.pat_types.get(&pat.id).cloned() else {
+                self.note_unsupported("missing_pat_type", pat.span);
+                return;
+            };
+            let Some(written) = self.t.written_types.get(&WrittenKey::LocalLet(pat.id)).cloned() else {
+                self.note_unsupported("missing_written_type", te.span());
+                return;
+            };
+            let ann_qty = self.qualify(&pat_ty, Some(&written), te.span());
+            self.fit(&val_qty, &ann_qty, EdgeWhy::WrittenMark(span), span);
+            ann_qty
+        } else {
+            val_qty
+        };
+        self.bind_pat(pat, &bound_qty);
+    }
+
+    fn try_fn_alias(&self, value: &Expr) -> Option<FnAlias> {
+        match self.r.res.get(&value.id).copied()? {
+            Res::Value(ValueRef::Def(d)) if self.summaries.contains_key(&d) => {
+                Some(FnAlias::Def { def: d, val_expr_id: value.id })
+            }
+            Res::Local(LocalId(b)) if self.local_summaries.contains_key(&b) => {
+                Some(FnAlias::Local { binder: b, val_expr_id: value.id })
+            }
+            Res::Local(LocalId(b)) => self.let_fn_aliases.get(&b).cloned(),
+            _ => None,
+        }
+    }
+
+    fn bind_pat(&mut self, pat: &Pat, val: &QTy) {
+        match &pat.kind {
+            PatKind::Wild | PatKind::Unit => {}
+            PatKind::Var(_) => {
+                self.env.insert(pat.id, val.clone());
+            }
+            PatKind::As(_, inner) => {
+                self.env.insert(pat.id, val.clone());
+                self.bind_pat(inner, val);
+            }
+            PatKind::Tuple(ps) => match val {
+                QTy::Tuple(elems) if elems.len() == ps.len() => {
+                    for (p, el) in ps.iter().zip(elems.iter()) {
+                        self.bind_pat(p, el);
+                    }
+                }
+                QTy::Plain if ps.is_empty() => {}
+                _ => {
+                    self.note_unsupported("tuple_pat_mismatch", pat.span);
+                }
+            },
+            PatKind::Int(_) | PatKind::Float(_) | PatKind::Str(_) | PatKind::Bool(_) => {
+                self.note_unsupported("literal_pat", pat.span);
+            }
+            PatKind::Ctor(..) => self.note_unsupported("ctor_pat", pat.span),
+            PatKind::Record(..) => self.note_unsupported("record_pat", pat.span),
+            PatKind::Struct(..) => self.note_unsupported("struct_pat", pat.span),
+        }
+    }
+
+    fn walk_lambda_callable(
+        &mut self,
+        lam_expr: &Expr,
+        params: &[Param],
+        body: &Block,
+        let_binder: Option<NodeId>,
+    ) -> QTy {
+        let Some(lam_ty) = self.expr_ty(lam_expr.id, lam_expr.span) else {
+            return QTy::Plain;
+        };
+        let (param_tys, ret_ty) = match lam_ty {
+            Ty::Fn(ps, rt, _) => (ps, *rt),
+            _ => {
+                self.note_unsupported("lambda_non_fn", lam_expr.span);
+                return QTy::Plain;
+            }
+        };
+        let spec = CallableSpec {
+            origin: let_binder.map(SummaryOrigin::Local),
+            name: "<lambda>",
+            name_span: lam_expr.span,
+            source: self.source,
+            params,
+            body,
+            param_tys,
+            ret_ty,
+            ret_written: None,
+            row_written: None,
+            is_total: false,
+            is_closed: false,
+            implicit_seed: None,
+            loop_owner: LoopOwner::Lambda(lam_expr.id),
+            own_params: Vec::new(),
+            next_param_idx: self.next_param_idx,
+            capture_mark: self.g.len(),
+            self_binder: None,
+        };
+        self.analyze_local_callable(&spec, let_binder.is_some())
+    }
+
+    fn walk_local_fn(&mut self, f: &FnDecl) {
+        if !f.contracts.is_empty() {
+            self.note_unsupported("contract", f.span);
+            return;
+        }
+
+        let Some(bty) = self.t.binder_types.get(&f.id).cloned() else {
+            self.note_unsupported("missing_binder_type", f.name_span);
+            return;
+        };
+        let (param_tys, ret_ty) = match bty {
+            Ty::Fn(ps, rt, _) => (ps, *rt),
+            _ => {
+                self.note_unsupported("local_fn_non_fn", f.name_span);
+                return;
+            }
+        };
+
+        let mut own_params = Vec::new();
+        let mut next_param_idx = self.next_param_idx;
+        if let Some(gens) = self.t.local_schemes.get(&f.id) {
+            for &var_id in gens {
+                let kind = self.t.subst.var_kind(var_id);
+                own_params.push((Some(zonk_ty(self.t, &Ty::Var(var_id))), next_param_idx, kind));
+                next_param_idx += 1;
+            }
+        }
+
+        let is_total = self.r.must_finish(f).is_some();
+        let is_closed = is_closed_total_fn(self.r, self.t, f);
+        let implicit_seed = (!is_total).then_some(SeedInfo {
+            kind: SeedKind::LocalFn,
+            source: self.source,
+            span: f.name_span,
+        });
+        let spec = CallableSpec {
+            origin: Some(SummaryOrigin::Local(f.id)),
+            name: &f.name,
+            name_span: f.name_span,
+            source: self.source,
+            params: &f.params,
+            body: &f.body,
+            param_tys,
+            ret_ty,
+            ret_written: f.ret.as_ref().map(|t| (WrittenKey::FnRet(f.id), t.span())),
+            row_written: f.row.as_ref().map(|rw| (WrittenKey::FnRow(f.id), rw.span)),
+            is_total,
+            is_closed,
+            implicit_seed,
+            loop_owner: LoopOwner::LocalFn(f.id),
+            own_params,
+            next_param_idx,
+            capture_mark: self.g.len(),
+            self_binder: Some(f.id),
+        };
+        let _ = self.analyze_local_callable(&spec, true);
+    }
+
+    pub fn walk_expr(&mut self, e: &Expr) -> QTy {
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) => {
+                if let Some(proof) = self.t.proofs.get(&(e.id, UseAt::Expr)) {
+                    if !proof.steps.is_empty() {
+                        self.note_unsupported("literal_trait_impl", e.span);
+                    }
+                }
+                QTy::Plain
+            }
+            ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Unit => QTy::Plain,
+            ExprKind::Break | ExprKind::Continue => QTy::Plain,
+            ExprKind::Var(_) => self.walk_var(e),
+            ExprKind::Call(callee, args) => {
+                let arg_refs: Vec<&Expr> = args.iter().collect();
+                self.walk_call(e, callee, &arg_refs)
+            }
+            ExprKind::Binary(BinOp::Pipe, lhs, rhs) => self.walk_pipe(e, lhs, rhs),
+            ExprKind::Binary(op, lhs, rhs) => self.walk_binary(e, *op, lhs, rhs),
+            ExprKind::Unary(op, inner) => self.walk_unary(e, *op, inner),
+            ExprKind::Lambda(params, body) => self.walk_lambda_callable(e, params, body, None),
+            ExprKind::If(cond, then_b, else_e) => {
+                let _ = self.walk_expr(cond);
+                let Some(res_ty) = self.expr_ty(e.id, e.span) else {
+                    return QTy::Plain;
+                };
+                let res = self.qualify(&res_ty, None, e.span);
+                let t_qty = self.walk_block(then_b);
+                self.fit(&t_qty, &res, EdgeWhy::Choice(e.span), e.span);
+                if let Some(el) = else_e {
+                    let e_qty = self.walk_expr(el);
+                    self.fit(&e_qty, &res, EdgeWhy::Choice(e.span), e.span);
+                }
+                res
+            }
+            ExprKind::Block(b) => self.walk_block(b),
+            ExprKind::Array(items) => {
+                let Some(res_ty) = self.expr_ty(e.id, e.span) else {
+                    return QTy::Plain;
+                };
+                let prev_unsup = self.unsupported.len();
+                let res = self.qualify(&res_ty, None, e.span);
+                let elem_qty = match &res {
+                    QTy::Array(el) => (**el).clone(),
+                    _ => {
+                        if self.unsupported.len() == prev_unsup {
+                            self.note_unsupported("array_non_array_type", e.span);
+                        }
+                        return QTy::Plain;
+                    }
+                };
+                for it in items {
+                    let iq = self.walk_expr(it);
+                    self.fit(&iq, &elem_qty, EdgeWhy::ArrayElem(it.span), it.span);
+                }
+                res
+            }
+            ExprKind::Index(base, idx) => {
+                let base_qty = self.walk_expr(base);
+                let _ = self.walk_expr(idx);
+                if !self.t.part_reads.contains(&e.id) {
+                    self.note_unsupported("index_trait", e.span);
+                    return QTy::Plain;
+                }
+                match base_qty {
+                    QTy::Array(elem) => *elem,
+                    _ => {
+                        self.note_unsupported("index_non_array", e.span);
+                        QTy::Plain
+                    }
+                }
+            }
+            ExprKind::Tuple(items) => {
+                if items.is_empty() {
+                    return QTy::Plain;
+                }
+                let qtys = items.iter().map(|it| self.walk_expr(it)).collect();
+                QTy::Tuple(qtys)
+            }
+            ExprKind::Field(base, name, _nspan) => {
+                let base_qty = self.walk_expr(base);
+                if let Ok(idx) = name.parse::<usize>() {
+                    if matches!(self.t.expr_types.get(&base.id), Some(Ty::Tuple(_))) {
+                        return match base_qty {
+                            QTy::Tuple(mut elems) if idx < elems.len() => elems.swap_remove(idx),
+                            _ => {
+                                self.note_unsupported("tuple_field_mismatch", e.span);
+                                QTy::Plain
+                            }
+                        };
+                    }
+                }
+                self.note_unsupported("field_access", e.span);
+                QTy::Plain
+            }
+            ExprKind::While { cond, body } => {
+                // Loop seed comes from `Typed.loop_sites`, not re-derived here.
+                let _ = self.walk_expr(cond);
+                let _ = self.walk_block(body);
+                QTy::Plain
+            }
+            ExprKind::Return(val) => {
+                if let Some(x) = val {
+                    let xq = self.walk_expr(x);
+                    let target = self.ret_target.clone();
+                    self.fit(&xq, &target, EdgeWhy::Return(e.span), e.span);
+                }
+                QTy::Plain
+            }
+            ExprKind::Ascribe(x, te) => {
+                let xq = self.walk_expr(x);
+                let Some(res_ty) = self.expr_ty(e.id, e.span) else {
+                    return QTy::Plain;
+                };
+                let Some(written) = self.t.written_types.get(&WrittenKey::Ascribe(e.id)).cloned() else {
+                    self.note_unsupported("missing_written_type", te.span());
+                    return QTy::Plain;
+                };
+                let ann_qty = self.qualify(&res_ty, Some(&written), te.span());
+                self.fit(&xq, &ann_qty, EdgeWhy::WrittenMark(e.span), e.span);
+                ann_qty
+            }
+            // Explicit unsupported arms (no wildcard): every deferred construct
+            // is named so new AST variants cannot slip past unchecked.
+            ExprKind::BigInt(_) => {
+                self.note_unsupported("big_int", e.span);
+                QTy::Plain
+            }
+            ExprKind::Ctor(_) => {
+                self.note_unsupported("ctor_expr", e.span);
+                QTy::Plain
+            }
+            ExprKind::Hole(_) => {
+                self.note_unsupported("hole_expr", e.span);
+                QTy::Plain
+            }
+            ExprKind::Match(..) => {
+                self.note_unsupported("match_expr", e.span);
+                QTy::Plain
+            }
+            ExprKind::Handle(..) => {
+                self.note_unsupported("handle_expr", e.span);
+                QTy::Plain
+            }
+            ExprKind::Record(..) => {
+                self.note_unsupported("record_lit", e.span);
+                QTy::Plain
+            }
+            ExprKind::RecordUpdate(..) => {
+                self.note_unsupported("record_update", e.span);
+                QTy::Plain
+            }
+            ExprKind::Assert(_) => {
+                self.note_unsupported("assert_expr", e.span);
+                QTy::Plain
+            }
+            ExprKind::Resume(_) => {
+                self.note_unsupported("resume_expr", e.span);
+                QTy::Plain
+            }
+            ExprKind::Interp(_) => {
+                self.note_unsupported("interp_expr", e.span);
+                QTy::Plain
+            }
+            ExprKind::For { .. } => {
+                self.note_unsupported("for_loop", e.span);
+                QTy::Plain
+            }
+            ExprKind::Try(_) => {
+                self.note_unsupported("try_expr", e.span);
+                QTy::Plain
+            }
+            ExprKind::Placeholder => {
+                self.note_unsupported("placeholder", e.span);
+                QTy::Plain
+            }
+            ExprKind::StructLit { .. } => {
+                self.note_unsupported("struct_lit", e.span);
+                QTy::Plain
+            }
+            ExprKind::Dict(_) => {
+                self.note_unsupported("dict_lit", e.span);
+                QTy::Plain
+            }
+            ExprKind::NamedArg { .. } => {
+                self.note_unsupported("named_arg", e.span);
+                QTy::Plain
+            }
+            ExprKind::Comprehension { .. } => {
+                self.note_unsupported("comprehension", e.span);
+                QTy::Plain
+            }
+        }
+    }
+
+    fn walk_var(&mut self, e: &Expr) -> QTy {
+        let Some(res) = self.r.res.get(&e.id).copied() else {
+            self.note_unsupported("unresolved_var", e.span);
+            return QTy::Plain;
+        };
+        match res {
+            Res::Local(LocalId(b)) => {
+                if self.r.clause_op.contains_key(&b) {
+                    self.note_unsupported("resume_value", e.span);
+                    return QTy::Plain;
+                }
+                if let Some(summary) = self.local_summaries.get(&b).cloned() {
+                    let args = self
+                        .t
+                        .local_insts
+                        .get(&e.id)
+                        .map(|vs| zonk_tys(self.t, vs))
+                        .unwrap_or_default();
+                    return self.inst_summary(&summary, &args, e.span);
+                }
+                if let Some(alias) = self.let_fn_aliases.get(&b).cloned() {
+                    return self.inst_fn_alias(&alias, e.span);
+                }
+                if let Some(q) = self.env.get(&b) {
+                    return q.clone();
+                }
+                self.note_unsupported("unknown_local", e.span);
+                QTy::Plain
+            }
+            Res::Value(v) => self.walk_value_ref(e, v),
+        }
+    }
+
+    fn inst_summary(&mut self, summary: &Summary, args: &[Ty], span: Span) -> QTy {
+        let line = self.line(span);
+        let mut ctx = QualCtx {
+            gen_map: &self.gen_map,
+            must_finish: self.must_finish,
+            source: self.source,
+            span,
+            line,
+        };
+        match instantiate_summary(summary, args, span, &mut ctx, self.g) {
+            Ok(q) => q,
+            Err(u) => {
+                self.unsupported.push(u);
+                QTy::Plain
+            }
+        }
+    }
+
+    fn inst_fn_alias(&mut self, alias: &FnAlias, span: Span) -> QTy {
+        match alias {
+            FnAlias::Def { def, val_expr_id } => {
+                let Some(summary) = self.summaries.get(def).cloned() else {
+                    self.note_unsupported("unsummarized_alias_def", span);
+                    return QTy::Plain;
+                };
+                let args = self.t.insts.get(val_expr_id).map(|i| i.args.as_slice()).unwrap_or(&[]);
+                self.inst_summary(&summary, args, span)
+            }
+            FnAlias::Local { binder, val_expr_id } => {
+                let Some(summary) = self.local_summaries.get(binder).cloned() else {
+                    self.note_unsupported("unsummarized_alias_local", span);
+                    return QTy::Plain;
+                };
+                let args = self
+                    .t
+                    .local_insts
+                    .get(val_expr_id)
+                    .map(|vs| zonk_tys(self.t, vs))
+                    .unwrap_or_default();
+                self.inst_summary(&summary, &args, span)
+            }
+        }
+    }
+
+    fn walk_value_ref(&mut self, e: &Expr, v: ValueRef) -> QTy {
+        // Check whether head-type redirect replaced `v` in `Typed.insts`.
+        let v = match self.t.insts.get(&e.id).map(|i| i.target) {
+            Some(Target::Value(actual)) => actual,
+            _ => v,
+        };
+        match v {
+            ValueRef::Def(d) => {
+                if let Some(sig) = self.scc_sigs.get(&d) {
+                    // Same-SCC peer: share the peer's qualifier nodes so
+                    // mutual recursion solves as one fixed point, substituting
+                    // any `Kind::Type` arguments from `Inst.args`.
+                    let inst_args = self.t.insts.get(&e.id).map(|i| i.args.as_slice()).unwrap_or(&[]);
+                    if sig.own_params.iter().all(|(_, k)| *k != Kind::Type) {
+                        return sig.interface.clone();
+                    }
+                    let line = self.line(e.span);
+                    let mut ctx = QualCtx {
+                        gen_map: &self.gen_map,
+                        must_finish: self.must_finish,
+                        source: self.source,
+                        span: e.span,
+                        line,
+                    };
+                    let ty_args = match qualify_type_args(&sig.own_params, inst_args, &mut ctx, self.g) {
+                        Ok(m) => m,
+                        Err(u) => {
+                            self.unsupported.push(u);
+                            return QTy::Plain;
+                        }
+                    };
+                    return sig.interface.instantiate(&HashMap::new(), &ty_args);
+                }
+                if let Some(summary) = self.summaries.get(&d).cloned() {
+                    let args = self.t.insts.get(&e.id).map(|i| i.args.as_slice()).unwrap_or(&[]);
+                    return self.inst_summary(&summary, args, e.span);
+                }
+                let di = self.r.def(d);
+                if di.kind == crate::resolve::DefKind::Let {
+                    self.note_unsupported("top_level_let_use", e.span);
+                } else {
+                    self.note_unsupported("std_def", e.span);
+                }
+                QTy::Plain
+            }
+            ValueRef::Builtin(b) => self.walk_builtin_ref(e, b),
+            ValueRef::Op(o) => {
+                let op = self.r.op(o);
+                let eff = self.r.effect(op.effect);
+                // First-order host effect ops (e.g. `Stdout::println`, `print`)
+                // have no user handler and no function values. `written_ops`
+                // records only parameter and return types (operation
+                // declarations have no written effect row), so a parameterless
+                // host effect op's own qualifier is `FINISHES`.
+                if eff.host && eff.params.is_empty() {
+                    let written_plain = self.t.written_ops.get(o.index()).is_some_and(|(wps, wrt)| {
+                        !wps.iter().any(written_contains_fn) && !written_contains_fn(wrt)
+                    });
+                    if written_plain {
+                        if let Some(Ty::Fn(ps, rt, _)) = self.t.insts.get(&e.id).map(|i| &i.ty) {
+                            let qps: Vec<QTy> = ps.iter().map(|p| self.qualify(p, None, e.span)).collect();
+                            let qrt = self.qualify(rt, None, e.span);
+                            if qps.iter().all(QTy::is_plain) && qrt.is_plain() {
+                                return QTy::Fn { params: qps, ret: Box::new(qrt), own: QId::FINISHES };
+                            }
+                        }
+                    }
+                }
+                self.note_unsupported("effect_op", e.span);
+                QTy::Plain
+            }
+            ValueRef::Ctor(_) => {
+                self.note_unsupported("ctor_expr", e.span);
+                QTy::Plain
+            }
+            ValueRef::Method(..) => {
+                self.note_unsupported("trait_method_value", e.span);
+                QTy::Plain
+            }
+        }
+    }
+
+    fn walk_builtin_ref(&mut self, e: &Expr, b: crate::ids::BuiltinId) -> QTy {
+        let bf: &BuiltinFn = &self.r.builtins[b.index()];
+        let is_special = matches!(
+            (bf.module, bf.name),
+            (Some("fs"), "open_read_dir" | "open_write_dir")
+                | (Some("device"), _)
+                | (Some("ad"), _)
+                | (Some("tensor"), "sized" | "refine_shape" | "window")
+                | (Some("ffi"), "close")
+        );
+        if is_special {
+            self.note_unsupported("callback_builtin", e.span);
+            return QTy::Plain;
+        }
+        let wty = &self.t.written_builtins[b.index()];
+        let sc = &self.t.builtin_schemes[b.index()];
+        let WrittenTy::Fn { params: wparams, ret: wret, is_total, row } = wty else {
+            self.note_unsupported("builtin_non_fn", e.span);
+            return QTy::Plain;
+        };
+        if wparams.iter().any(written_contains_fn) || written_contains_fn(wret) {
+            self.note_unsupported("ho_builtin", e.span);
+            return QTy::Plain;
+        }
+        let own = match row {
+            Some(wr) if wr.has_diverge => {
+                self.note_unsupported("builtin_may_loop", e.span);
+                return QTy::Plain;
+            }
+            Some(wr) if wr.tail.is_some() => {
+                self.note_unsupported("builtin_open_row", e.span);
+                return QTy::Plain;
+            }
+            None if !*is_total => {
+                self.note_unsupported("builtin_may_loop", e.span);
+                return QTy::Plain;
+            }
+            _ => QId::FINISHES,
+        };
+        let inst_args = self
+            .t
+            .extra_inst_args
+            .get(&e.id)
+            .map(|vs| zonk_tys(self.t, vs))
+            .unwrap_or_default();
+        let params: Vec<(u32, Kind)> = sc.kinds.iter().enumerate().map(|(i, &k)| (i as u32, k)).collect();
+        let line = self.line(e.span);
+        let mut arg_ctx = QualCtx {
+            gen_map: &self.gen_map,
+            must_finish: self.must_finish,
+            source: self.source,
+            span: e.span,
+            line,
+        };
+        let ty_args = match qualify_type_args(&params, &inst_args, &mut arg_ctx, self.g) {
+            Ok(m) => m,
+            Err(u) => {
+                self.unsupported.push(u);
+                return QTy::Plain;
+            }
+        };
+        let Ty::Fn(ps, rt, _) = &sc.ty else {
+            self.note_unsupported("builtin_non_fn", e.span);
+            return QTy::Plain;
+        };
+        let empty_gen = HashMap::new();
+        let mut ctx = QualCtx {
+            gen_map: &empty_gen,
+            must_finish: self.must_finish,
+            source: self.source,
+            span: e.span,
+            line,
+        };
+        let mut qps = Vec::with_capacity(ps.len());
+        for p in ps {
+            match qualify_ty(p, None, &mut ctx, self.g) {
+                Ok(q) => qps.push(q.instantiate(&HashMap::new(), &ty_args)),
+                Err(u) => {
+                    self.unsupported.push(u);
+                    qps.push(QTy::Plain);
+                }
+            }
+        }
+        let qrt = match qualify_ty(rt, None, &mut ctx, self.g) {
+            Ok(q) => q.instantiate(&HashMap::new(), &ty_args),
+            Err(u) => {
+                self.unsupported.push(u);
+                QTy::Plain
+            }
+        };
+        QTy::Fn { params: qps, ret: Box::new(qrt), own }
+    }
+
+    fn walk_pipe(&mut self, e: &Expr, lhs: &Expr, rhs: &Expr) -> QTy {
+        if self.t.dot_calls.contains_key(&e.id) {
+            self.note_unsupported("dot_call", e.span);
+            return QTy::Plain;
+        }
+        if self.r.pipe_placeholders.contains(&e.id) {
+            if let ExprKind::Call(f, args) = &rhs.kind {
+                let all: Vec<&Expr> = args
+                    .iter()
+                    .map(|a| if matches!(a.kind, ExprKind::Placeholder) { lhs } else { a })
+                    .collect();
+                return self.walk_call(e, f, &all);
+            }
+        }
+        match &rhs.kind {
+            ExprKind::Call(f, args) => {
+                let mut all = Vec::with_capacity(args.len() + 1);
+                all.push(lhs);
+                all.extend(args.iter());
+                self.walk_call(e, f, &all)
+            }
+            _ => self.walk_call(e, rhs, &[lhs]),
+        }
+    }
+
+    fn walk_call(&mut self, e: &Expr, callee: &Expr, args: &[&Expr]) -> QTy {
+        if self.t.dot_calls.contains_key(&e.id) {
+            self.note_unsupported("dot_call", e.span);
+            return QTy::Plain;
+        }
+        if self.t.dot_args.contains_key(&e.id) {
+            self.note_unsupported("default_or_named_args", e.span);
+            return QTy::Plain;
+        }
+        let callee_qty = self.walk_expr(callee);
+        let arg_qtys: Vec<QTy> = args.iter().map(|a| self.walk_expr(a)).collect();
+        match callee_qty {
+            QTy::Fn { params, ret, own } => {
+                if args.len() != params.len() {
+                    self.note_unsupported("call_arity_mismatch", e.span);
+                    return QTy::Plain;
+                }
+                for ((arg_expr, aq), pq) in args.iter().zip(arg_qtys.iter()).zip(params.iter()) {
+                    self.fit(aq, pq, EdgeWhy::Arg(arg_expr.span), arg_expr.span);
+                }
+                self.g.edge(own, self.ambient, EdgeWhy::Call(e.span));
+                *ret
+            }
+            _ => {
+                if self.unsupported.is_empty() {
+                    self.note_unsupported("indirect_call_shape", e.span);
+                }
+                QTy::Plain
+            }
+        }
+    }
+
+    fn walk_binary(&mut self, e: &Expr, op: BinOp, lhs: &Expr, rhs: &Expr) -> QTy {
+        let lq = self.walk_expr(lhs);
+        let rq = self.walk_expr(rhs);
+        match op {
+            BinOp::And | BinOp::Or => QTy::Plain,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                if lq.contains_fn() || rq.contains_fn() {
+                    self.note_unsupported("binary_non_plain", e.span);
+                }
+                QTy::Plain
+            }
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Concat => {
+                self.walk_trait_op(e, &[&lq, &rq], "binary_trait_fn_type")
+            }
+            BinOp::MatMul => {
+                self.note_unsupported("matmul", e.span);
+                QTy::Plain
+            }
+            BinOp::Pipe => unreachable!("handled in walk_expr"),
+        }
+    }
+
+    fn walk_unary(&mut self, e: &Expr, op: UnOp, inner: &Expr) -> QTy {
+        let iq = self.walk_expr(inner);
+        match op {
+            UnOp::Not => QTy::Plain,
+            UnOp::Neg => self.walk_trait_op(e, &[&iq], "unary_trait_fn_type"),
+        }
+    }
+
+    /// Check an operator resolved through a trait method (arithmetic, `++`,
+    /// unary `-`): reject function-typed operands and non-total trait methods,
+    /// then return the qualified result type.
+    fn walk_trait_op(&mut self, e: &Expr, operands: &[&QTy], fn_type_kind: &'static str) -> QTy {
+        if operands.iter().any(|q| q.contains_fn()) {
+            self.note_unsupported(fn_type_kind, e.span);
+            return QTy::Plain;
+        }
+        if let Some(inst) = self.t.insts.get(&e.id) {
+            if let Target::Value(ValueRef::Method(tr, mi)) = inst.target {
+                let is_total = self
+                    .r
+                    .trait_(tr)
+                    .methods
+                    .get(mi as usize)
+                    .is_some_and(|m| m.is_total);
+                if !is_total {
+                    self.note_unsupported("op_non_total_trait", e.span);
+                    return QTy::Plain;
+                }
+            }
+        }
+        let Some(res_ty) = self.expr_ty(e.id, e.span) else {
+            return QTy::Plain;
+        };
+        self.qualify(&res_ty, None, e.span)
+    }
+}
+
+fn written_contains_fn(w: &WrittenTy) -> bool {
+    match w {
+        WrittenTy::Fn { .. } => true,
+        WrittenTy::Tuple(items) => items.iter().any(written_contains_fn),
+        WrittenTy::Record { fields, .. } => fields.iter().any(|(_, f)| written_contains_fn(f)),
+        WrittenTy::Con(_, args) => args.iter().any(|a| match a {
+            crate::infer::WrittenArg::Ty(t) => written_contains_fn(t),
+            crate::infer::WrittenArg::Row(_) => false,
+        }),
+        WrittenTy::Var(_) | WrittenTy::Infer | WrittenTy::Opaque(_) => false,
+    }
+}
