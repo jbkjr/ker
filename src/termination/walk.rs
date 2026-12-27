@@ -17,8 +17,8 @@ use crate::types::{Kind, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
-    check_effect_row_ty, classify_written_mark, qualify_ty, qualify_type_args, zonk_ty, zonk_tys,
-    Dir, QArg, QTy, QualCtx,
+    check_effect_row_ty, classify_written_mark, declared_field, qualify_ty, qualify_type_args,
+    zonk_ty, zonk_tys, Dir, QArg, QTy, QualCtx,
 };
 use super::sub::sub;
 use super::summary::{
@@ -214,9 +214,6 @@ pub fn prepare_callable(
     for p in spec.params {
         if p.default.is_some() {
             return Err(Unsupported::new("default_param", line_of(p.span)));
-        }
-        if p.pat.is_some() {
-            return Err(Unsupported::new("param_pattern", line_of(p.span)));
         }
     }
     if spec.params.len() != spec.param_tys.len() {
@@ -430,6 +427,9 @@ impl<'a> BodyWalker<'a> {
         let mut saved_params = Vec::with_capacity(spec.params.len());
         for (p, pq) in spec.params.iter().zip(prep.params.iter()) {
             saved_params.push((p.id, self.env.insert(p.id, pq.clone())));
+            if let Some(pat) = &p.pat {
+                self.bind_pat(pat, pq);
+            }
         }
 
         let body_qty = self.walk_block(spec.body);
@@ -727,9 +727,78 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    fn open_ctor_field(&mut self, ctor: CtorId, field: usize, args: &[QArg], span: Span) -> QTy {
+        let line = self.line(span);
+        let ctx = QualCtx {
+            r: self.r,
+            t: self.t,
+            gen_map: &self.gen_map,
+            must_finish: self.must_finish,
+            source: self.source,
+            span,
+            line,
+            decl_args: None,
+        };
+        match declared_field(ctor, field, args, &ctx, self.g) {
+            Ok(q) => q,
+            Err(u) => {
+                self.unsupported.push(u);
+                QTy::Plain
+            }
+        }
+    }
+
+    fn bind_id_from_binder_type(&mut self, id: NodeId, span: Span) {
+        let Some(ty) = self.t.binder_types.get(&id).cloned() else {
+            self.note_unsupported("missing_binder_type", span);
+            return;
+        };
+        let q = self.qualify(&ty, None, span);
+        self.env.insert(id, q);
+    }
+
+    /// Bind every name in `pat` from `Typed.binder_types` when the matched
+    /// value is `QTy::Plain` because execution never reaches the pattern (for
+    /// example `match return 1 { .. }`). Deferred pattern forms still report
+    /// `Unsupported`.
+    fn bind_pat_from_binders(&mut self, pat: &Pat) {
+        match &pat.kind {
+            PatKind::Wild
+            | PatKind::Unit
+            | PatKind::Int(_)
+            | PatKind::Float(_)
+            | PatKind::Str(_)
+            | PatKind::Bool(_) => {}
+            PatKind::Var(_) => self.bind_id_from_binder_type(pat.id, pat.span),
+            PatKind::As(_, inner) => {
+                self.bind_id_from_binder_type(pat.id, pat.span);
+                self.bind_pat_from_binders(inner);
+            }
+            PatKind::Tuple(ps) | PatKind::Ctor(_, ps) => {
+                for p in ps {
+                    self.bind_pat_from_binders(p);
+                }
+            }
+            PatKind::Struct(_, fields, _) => {
+                for (_, sub, id) in fields {
+                    match sub {
+                        Some(p) => self.bind_pat_from_binders(p),
+                        None => self.bind_id_from_binder_type(*id, pat.span),
+                    }
+                }
+            }
+            PatKind::Record(..) => self.note_unsupported("record_pat", pat.span),
+        }
+    }
+
     fn bind_pat(&mut self, pat: &Pat, val: &QTy) {
         match &pat.kind {
-            PatKind::Wild | PatKind::Unit => {}
+            PatKind::Wild
+            | PatKind::Unit
+            | PatKind::Int(_)
+            | PatKind::Float(_)
+            | PatKind::Str(_)
+            | PatKind::Bool(_) => {}
             PatKind::Var(_) => {
                 self.env.insert(pat.id, val.clone());
             }
@@ -743,17 +812,81 @@ impl<'a> BodyWalker<'a> {
                         self.bind_pat(p, el);
                     }
                 }
-                QTy::Plain if ps.is_empty() => {}
+                QTy::Plain => self.bind_pat_from_binders(pat),
                 _ => {
                     self.note_unsupported("tuple_pat_mismatch", pat.span);
                 }
             },
-            PatKind::Int(_) | PatKind::Float(_) | PatKind::Str(_) | PatKind::Bool(_) => {
-                self.note_unsupported("literal_pat", pat.span);
+            PatKind::Ctor(_, ps) => {
+                let Some(&ctor) = self.r.pat_ctor.get(&pat.id) else {
+                    self.note_unsupported("missing_pat_ctor", pat.span);
+                    return;
+                };
+                match val {
+                    QTy::Plain => self.bind_pat_from_binders(pat),
+                    QTy::Con { con: TyCon::Adt(tid), args }
+                        if *tid == self.r.ctor(ctor).type_id =>
+                    {
+                        if ps.len() != self.r.ctor(ctor).fields.len() {
+                            self.note_unsupported("ctor_pat_arity_mismatch", pat.span);
+                            return;
+                        }
+                        for (fi, sub_pat) in ps.iter().enumerate() {
+                            let field_qty = self.open_ctor_field(ctor, fi, args, sub_pat.span);
+                            self.bind_pat(sub_pat, &field_qty);
+                        }
+                    }
+                    _ => {
+                        self.note_unsupported("ctor_pat_mismatch", pat.span);
+                    }
+                }
             }
-            PatKind::Ctor(..) => self.note_unsupported("ctor_pat", pat.span),
+            PatKind::Struct(_, fields, _) => {
+                let Some(&ctor) = self.r.pat_ctor.get(&pat.id) else {
+                    self.note_unsupported("missing_pat_ctor", pat.span);
+                    return;
+                };
+                match val {
+                    QTy::Plain => self.bind_pat_from_binders(pat),
+                    QTy::Con { con: TyCon::Adt(tid), args }
+                        if *tid == self.r.ctor(ctor).type_id =>
+                    {
+                        let Some(field_names) = self.r.ctor(ctor).field_names.as_deref() else {
+                            self.note_unsupported("missing_ctor_field_names", pat.span);
+                            return;
+                        };
+                        let by_name: Option<HashMap<&str, usize>> = (fields.len() > 4).then(|| {
+                            field_names
+                                .iter()
+                                .enumerate()
+                                .map(|(i, n)| (n.as_str(), i))
+                                .collect()
+                        });
+                        for (fname, sub_pat, binder_id) in fields {
+                            let fi = match &by_name {
+                                Some(m) => m.get(fname.as_str()).copied(),
+                                None => field_names.iter().position(|n| n == fname),
+                            };
+                            let Some(fi) = fi else {
+                                self.note_unsupported("missing_struct_pat_field", pat.span);
+                                return;
+                            };
+                            let field_span = sub_pat.as_ref().map(|p| p.span).unwrap_or(pat.span);
+                            let field_qty = self.open_ctor_field(ctor, fi, args, field_span);
+                            match sub_pat {
+                                Some(sp) => self.bind_pat(sp, &field_qty),
+                                None => {
+                                    self.env.insert(*binder_id, field_qty);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        self.note_unsupported("struct_pat_mismatch", pat.span);
+                    }
+                }
+            }
             PatKind::Record(..) => self.note_unsupported("record_pat", pat.span),
-            PatKind::Struct(..) => self.note_unsupported("struct_pat", pat.span),
         }
     }
 
@@ -880,6 +1013,22 @@ impl<'a> BodyWalker<'a> {
                 }
                 res
             }
+            ExprKind::Match(scrut, arms) => {
+                let scrut_qty = self.walk_expr(scrut);
+                let Some(res_ty) = self.expr_ty(e.id, e.span) else {
+                    return QTy::Plain;
+                };
+                let res = self.qualify(&res_ty, None, e.span);
+                for arm in arms {
+                    self.bind_pat(&arm.pat, &scrut_qty);
+                    if let Some(guard) = &arm.guard {
+                        let _ = self.walk_expr(guard);
+                    }
+                    let body_qty = self.walk_expr(&arm.body);
+                    self.fit(&body_qty, &res, EdgeWhy::Choice(arm.span), arm.span);
+                }
+                res
+            }
             ExprKind::Block(b) => self.walk_block(b),
             ExprKind::Array(items) => {
                 let Some(res_ty) = self.expr_ty(e.id, e.span) else {
@@ -975,10 +1124,6 @@ impl<'a> BodyWalker<'a> {
             }
             ExprKind::Hole(_) => {
                 self.note_unsupported("hole_expr", e.span);
-                QTy::Plain
-            }
-            ExprKind::Match(..) => {
-                self.note_unsupported("match_expr", e.span);
                 QTy::Plain
             }
             ExprKind::Handle(..) => {
