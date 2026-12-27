@@ -1,15 +1,18 @@
 //! Which way values flow through a type. One walk over a type as written,
-//! keeping the direction in which each part sits, gives two tables:
+//! keeping the direction in which each part sits, gives three tables:
 //!
 //! - [`Polarities`]: the directions in which each parameter of each data
 //!   type and each effect occurs in its declaration.
+//! - [`param_flow`]: for each data type and each of its parameters, whether
+//!   a value of the type gives the parameter out, takes it in, or both
+//!   (read by the termination pass).
 //! - [`Contains`]: the directions in which a value of each data type, or
 //!   code performing each effect, meets each data type and each function
 //!   performing an effect. A data type that meets itself through a flip is
 //!   negatively recursive (D2); an effect refers to itself when code
 //!   performing it takes in a function performing it (D3).
 //!
-//! Both range over the declarations, data types and effects together: a
+//! They range over the declarations, data types and effects together: a
 //! field can hold a function whose row names an effect, and an operation's
 //! type can mention a data type.
 
@@ -120,9 +123,21 @@ fn mentions(t: &Ty, p: impl Fn(&Ty) -> bool) -> bool {
     seen
 }
 
+/// Whether parameter `k` of data type `ti` is mentioned by none of its fields.
+fn unmentioned(ctors: &[Scheme], ops: &[Scheme], ti: &TypeInfo, k: usize) -> bool {
+    !declared(ctors, ops, Decl::Type(ti)).iter().any(|(f, _)| mentions(f, |x| *x == Ty::Gen(k as u32)))
+}
+
 /// Every declaration a table has an entry for, in a fixed order.
 fn decls(r: &Resolved) -> Vec<Decl<'_>> {
     r.types.iter().filter(|ti| ti.builtin.is_none()).map(Decl::Type).chain(r.effects.iter().map(Decl::Effect)).collect()
+}
+
+/// Which way a type parameter flows through values of its type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParamFlow {
+    pub gives: bool,
+    pub takes: bool,
 }
 
 /// The directions in which the parameters of each data type and each
@@ -192,32 +207,34 @@ impl Polarities {
     /// The table for the program's declarations: constructor schemes by
     /// `CtorId`, operation schemes by `OpId`.
     pub fn new(r: &Resolved, ctors: &[Scheme], ops: &[Scheme]) -> Self {
-        let hidden = |ti: &TypeInfo, k: usize| {
-            payload::hides_contents(ti)
-                && !declared(ctors, ops, Decl::Type(ti)).iter().any(|(f, _)| mentions(f, |x| *x == Ty::Gen(k as u32)))
-        };
-        let mut table = Polarities {
+        let hidden = |ti: &TypeInfo, k: usize| payload::hides_contents(ti) && unmentioned(ctors, ops, ti, k);
+        Polarities {
             types: r
                 .types
                 .iter()
                 .map(|ti| if ti.builtin.is_some() { vec![] } else { (0..ti.params.len()).map(|k| if hidden(ti, k) { Polarity::POS } else { Polarity::default() }).collect() })
                 .collect(),
             effects: r.effects.iter().map(|e| vec![Polarity::default(); e.params.len()]).collect(),
-        };
+        }
+        .solve(r, ctors, ops)
+    }
+
+    /// Repeat the walk over every declaration until the table stops changing.
+    fn solve(mut self, r: &Resolved, ctors: &[Scheme], ops: &[Scheme]) -> Self {
         let decls = decls(r);
         loop {
             let mut changed = false;
             for &decl in &decls {
                 let mut out = match decl {
-                    Decl::Type(ti) => table.types[ti.id.index()].clone(),
-                    Decl::Effect(e) => table.effects[e.id.index()].clone(),
+                    Decl::Type(ti) => self.types[ti.id.index()].clone(),
+                    Decl::Effect(e) => self.effects[e.id.index()].clone(),
                 };
                 for (t, d) in declared(ctors, ops, decl) {
-                    table.walk(r, t, d, &mut Params(&mut out));
+                    self.walk(r, t, d, &mut Params(&mut out));
                 }
                 let entry = match decl {
-                    Decl::Type(ti) => &mut table.types[ti.id.index()],
-                    Decl::Effect(e) => &mut table.effects[e.id.index()],
+                    Decl::Type(ti) => &mut self.types[ti.id.index()],
+                    Decl::Effect(e) => &mut self.effects[e.id.index()],
                 };
                 if out != *entry {
                     *entry = out;
@@ -225,7 +242,7 @@ impl Polarities {
                 }
             }
             if !changed {
-                return table;
+                return self;
             }
         }
     }
@@ -361,6 +378,47 @@ impl Polarities {
         }
         self.walk(r, &tail, d, m);
     }
+}
+
+/// Which way each data type's parameters flow through values of the type,
+/// read by the termination pass.
+///
+/// Built-in types keep an empty entry. Every parameter that no field mentions,
+/// every parameter that stands only in the type's own recursion, and every
+/// argument of an effect label in a function's row flows both ways.
+pub fn param_flow(r: &Resolved, ctors: &[Scheme], ops: &[Scheme]) -> Vec<Vec<ParamFlow>> {
+    let mut table = Polarities {
+        types: r
+            .types
+            .iter()
+            .map(|ti| {
+                if ti.builtin.is_some() {
+                    vec![]
+                } else {
+                    (0..ti.params.len()).map(|k| if unmentioned(ctors, ops, ti, k) { Polarity::BOTH } else { Polarity::default() }).collect()
+                }
+            })
+            .collect(),
+        effects: r.effects.iter().map(|e| vec![Polarity::BOTH; e.params.len()]).collect(),
+    }
+    .solve(r, ctors, ops);
+    let mut any_empty = false;
+    for entries in &mut table.types {
+        for p in entries {
+            if p.is_none() {
+                *p = Polarity::BOTH;
+                any_empty = true;
+            }
+        }
+    }
+    if any_empty {
+        table = table.solve(r, ctors, ops);
+    }
+    table
+        .types
+        .into_iter()
+        .map(|entries| entries.into_iter().map(|p| ParamFlow { gives: p.direct || p.back, takes: p.neg }).collect())
+        .collect()
 }
 
 /// A declaration as [`Contains`] numbers it: the data types by `TypeId`,

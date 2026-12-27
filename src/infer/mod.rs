@@ -27,6 +27,7 @@ mod tables;
 mod tyexpr;
 
 pub use device::{DeviceKernelMode, DeviceKernelRef};
+pub use polarity::ParamFlow;
 pub use solve::{costly_invariants, dispatch_edges};
 pub(crate) use solve::{implied_traits, method_runs, shows_with, with_supers};
 pub(crate) use solve::trait_assoc_of;
@@ -334,6 +335,8 @@ pub struct Typed {
     /// `type Item = T` in an impl, over the impl head's `Gen` variables.
     pub impl_assoc: HashMap<(ImplId, String), Ty>,
     pub negative_types: HashSet<TypeId>,
+    /// By `TypeId`, then parameter: does a value of the type give the parameter out, take it in, or both.
+    pub param_flow: Vec<Vec<ParamFlow>>,
     /// The data types the payload walk takes at their declarations (nested
     /// ones, and those with too many instantiations), with the reason.
     pub nested_types: HashMap<TypeId, String>,
