@@ -3,12 +3,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::infer::ParamFlow;
+use crate::ids::CtorId;
+use crate::infer::{ParamFlow, Typed};
+use crate::resolve::{Resolved, ValueRef};
 use crate::span::Span;
-use crate::types::{Kind, Ty};
+use crate::types::{Kind, Ty, TyCon};
 
 use super::graph::{BfsTree, EdgeWhy, Graph, QId, SeedInfo, StampBfs, SummaryOrigin};
-use super::qty::{qualify_type_args, Dir, QTy, QualCtx};
+use super::qty::{declared_field, qualify_type_args, Dir, QArg, QTy, QualCtx};
 use super::Unsupported;
 
 /// One interface qualifier slot of a callable summary, recording whether the
@@ -37,6 +39,9 @@ pub struct SummaryEdges {
     /// Interface slots paired with the nearest captured outer nodes (`2..mark`)
     /// they reach without passing through another captured node.
     pub to_captured: Vec<(usize, QId)>,
+    /// Direct seed reaching the summary's own sink (only for bodyless
+    /// declarations whose field marks contradict themselves).
+    pub seed_to_sink: Option<SeedInfo>,
 }
 
 /// Solved summary of a callable over its interface.
@@ -169,6 +174,7 @@ pub fn solve_summary_edges(
         to_must_finish,
         from_captured,
         to_captured,
+        seed_to_sink: None,
     }
 }
 
@@ -254,7 +260,78 @@ pub fn apply_summary(
     for &(i, cap) in &solved.to_captured {
         changed |= g.edge(fresh[i], cap, why);
     }
+    if let Some(seed) = solved.seed_to_sink {
+        changed |= g.seed(use_sink, seed);
+    }
     changed
+}
+
+/// Build the solved summary of a constructor with fields from its declared
+/// field types (`declared_field`).
+pub fn build_ctor_summary(
+    r: &Resolved,
+    t: &Typed,
+    ctor: CtorId,
+    line: usize,
+) -> Result<Summary, Unsupported> {
+    let ci = r.ctor(ctor);
+    let ti = r.ty(ci.type_id);
+    let mut cg = Graph::new();
+    let sink = cg.fresh();
+
+    let mut params = Vec::with_capacity(ti.param_kinds.len());
+    let mut decl_args = Vec::with_capacity(ti.param_kinds.len());
+    for (i, &kind) in ti.param_kinds.iter().enumerate() {
+        params.push((i as u32, kind));
+        match kind {
+            Kind::Type => decl_args.push(QArg::Ty(QTy::Param(i as u32))),
+            Kind::EffectRow => decl_args.push(QArg::EffectRow(cg.fresh())),
+            Kind::RecordRow => return Err(Unsupported::new("record_type", line)),
+        }
+    }
+
+    let empty_gen = HashMap::new();
+    let ctx = QualCtx {
+        r,
+        t,
+        gen_map: &empty_gen,
+        must_finish: sink,
+        source: r.modules[ti.module].source,
+        span: ci.span,
+        line,
+        decl_args: None,
+    };
+    let mut qfields = Vec::with_capacity(ci.fields.len());
+    for fi in 0..ci.fields.len() {
+        qfields.push(declared_field(ctor, fi, &decl_args, &ctx, &mut cg)?);
+    }
+
+    let interface = QTy::Fn {
+        params: qfields,
+        ret: Box::new(QTy::Con { con: TyCon::Adt(ci.type_id), args: decl_args }),
+        own: QId::FINISHES,
+    };
+    let slots = collect_interface_slots(&interface, 2, &t.param_flow);
+    let may_loop_bfs = cg.bfs_from(QId::MAY_LOOP);
+    let empty_handed = HashSet::new();
+    let mut scratch = StampBfs::new(cg.len() as usize);
+    let mut summary = solve_summary(
+        SummaryOrigin::Value(ValueRef::Ctor(ctor)),
+        interface,
+        params,
+        slots,
+        QId::FINISHES,
+        true,
+        &empty_handed,
+        &[sink],
+        2,
+        &may_loop_bfs,
+        None,
+        &cg,
+        &mut scratch,
+    );
+    summary.solved.seed_to_sink = may_loop_bfs.first_seed_to(sink);
+    Ok(summary)
 }
 
 /// Instantiate a finalized [`Summary`] from an earlier group at a use site by

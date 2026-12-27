@@ -5,7 +5,7 @@
 use crate::infer::ParamFlow;
 
 use super::graph::{EdgeWhy, Graph, QId};
-use super::qty::{Dir, QTy};
+use super::qty::{con_param_dir, Dir, QArg, QTy};
 
 /// Add qualifier flow edge(s) between `a` and `b` according to `dir`.
 pub fn sub_q(a: QId, b: QId, dir: Dir, why: EdgeWhy, g: &mut Graph) {
@@ -71,6 +71,20 @@ pub fn sub(
             Ok(())
         }
         (QTy::Array(a), QTy::Array(b)) => sub(a, b, dir, param_flow, why, g),
+        (
+            QTy::Con { con: c1, args: a1 },
+            QTy::Con { con: c2, args: a2 },
+        ) if c1 == c2 && a1.len() == a2.len() => {
+            for (i, (x, y)) in a1.iter().zip(a2.iter()).enumerate() {
+                let arg_dir = dir.combine(con_param_dir(*c1, i, param_flow));
+                match (x, y) {
+                    (QArg::Ty(tx), QArg::Ty(ty)) => sub(tx, ty, arg_dir, param_flow, why, g)?,
+                    (QArg::EffectRow(qx), QArg::EffectRow(qy)) => sub_q(*qx, *qy, arg_dir, why, g),
+                    _ => return Err("sub_shape_mismatch"),
+                }
+            }
+            Ok(())
+        }
         _ => Err("sub_shape_mismatch"),
     }
 }
