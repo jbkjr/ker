@@ -431,7 +431,7 @@ impl<'r> Infer<'r> {
             for (p, k) in ra.params.iter().zip(&ra.param_kinds) {
                 scope.insert(p.clone(), self.s.fresh(*k));
             }
-            let t = self.row_in(&ra.row, ra.module, &mut scope, Mode::Fixed);
+            let (t, _) = self.row_in_written(&ra.row, ra.module, &mut scope, Mode::Fixed);
             if t.has_error() {
                 self.out.error_type_sites.push((ra.source, ra.name_span, format!("row alias `{}`", ra.name)));
             }
@@ -445,7 +445,14 @@ impl<'r> Infer<'r> {
                 scope.insert(p.clone(), Ty::Gen(i as u32));
                 Ty::Gen(i as u32)
             }).collect();
-            let fields: Vec<Ty> = c.fields.iter().map(|f| self.texpr_in(f, m, &mut scope, Mode::Fixed)).collect();
+            let mut fields = Vec::with_capacity(c.fields.len());
+            let mut wfields = Vec::with_capacity(c.fields.len());
+            for f in &c.fields {
+                let (ft, wt) = self.texpr_in_written(f, m, &mut scope, Mode::Fixed);
+                fields.push(ft);
+                wfields.push(wt);
+            }
+            self.out.written_ctors.push(wfields);
             let result = Ty::Con(TyCon::Adt(c.type_id), gens);
             let ty = if fields.is_empty() { result } else { Ty::Fn(fields, Box::new(result), Box::new(Ty::RowEmpty)) };
             // Declared parameter kinds: `type Work[e] = Work(() -> Unit ! e)`
@@ -473,8 +480,15 @@ impl<'r> Infer<'r> {
                     kinds.push(k);
                 }
             }
-            let params: Vec<Ty> = o.sig.params.iter().map(|(_, t)| self.texpr_in(t, e.module, &mut scope, Mode::Fixed)).collect();
-            let ret = self.texpr_in(&o.sig.ret, e.module, &mut scope, Mode::Fixed);
+            let mut params = Vec::with_capacity(o.sig.params.len());
+            let mut wparams = Vec::with_capacity(o.sig.params.len());
+            for (_, t) in &o.sig.params {
+                let (pt, wt) = self.texpr_in_written(t, e.module, &mut scope, Mode::Fixed);
+                params.push(pt);
+                wparams.push(wt);
+            }
+            let (ret, wret) = self.texpr_in_written(&o.sig.ret, e.module, &mut scope, Mode::Fixed);
+            self.out.written_ops.push((wparams, wret));
             let eff_args: Vec<Ty> = (0..e.params.len()).map(|i| Ty::Gen(i as u32)).collect();
             let row = Ty::RowExt(e.label.clone(), eff_args, Box::new(Ty::RowEmpty));
             let mut preds = Vec::new();
@@ -497,7 +511,12 @@ impl<'r> Infer<'r> {
             // (closed callback parameters still do). One that runs a callback
             // states it with a row variable, `(() -> a ! e) -> ... ! e`, so the
             // callback's `Diverge` reaches the caller.
-            let ty = match self.texpr_in(&te, r.std_module, &mut scope, Mode::Fixed) {
+            let (raw_ty, mut wty) = self.texpr_in_written(&te, r.std_module, &mut scope, Mode::Fixed);
+            if let super::WrittenTy::Fn { is_total, .. } = &mut wty {
+                *is_total = true;
+            }
+            self.out.written_builtins.push(wty);
+            let ty = match raw_ty {
                 Ty::Fn(p, ret, row) => {
                     let (ls, t) = row.row_parts();
                     Ty::Fn(p, ret, Box::new(Ty::row(ls.into_iter().filter(|(l, _)| l != DIVERGE).collect(), t)))
@@ -550,18 +569,28 @@ impl<'r> Infer<'r> {
                         kinds.push(k);
                     }
                 }
-                let params: Vec<Ty> = m.params.iter().map(|(_, pt)| self.texpr_in(pt, t.module, &mut scope, Mode::Fixed)).collect();
-                let ret = self.texpr_in(&m.ret, t.module, &mut scope, Mode::Fixed);
-                let mut row = match &m.row {
-                    Some(rw) => self.row_in(rw, t.module, &mut scope, Mode::Fixed),
-                    None => Ty::RowEmpty,
+                let mut params = Vec::with_capacity(m.params.len());
+                let mut wparams = Vec::with_capacity(m.params.len());
+                for (_, pt) in &m.params {
+                    let (t, wt) = self.texpr_in_written(pt, t.module, &mut scope, Mode::Fixed);
+                    params.push(t);
+                    wparams.push(wt);
+                }
+                let (ret, wret) = self.texpr_in_written(&m.ret, t.module, &mut scope, Mode::Fixed);
+                let (mut row, wrow) = match &m.row {
+                    Some(rw) => {
+                        let (rt, wr) = self.row_in_written(rw, t.module, &mut scope, Mode::Fixed);
+                        (rt, Some(wr))
+                    }
+                    None => (Ty::RowEmpty, None),
                 };
+                self.out.written_methods.insert((t.id, i as u32), super::WrittenMethod { params: wparams, ret: wret, row: wrow, is_total: m.is_total });
                 if let (true, Some(rw)) = (m.is_total, &m.row) {
                     self.check_total_effects(t.module, &row, rw.span);
                 }
                 // Hidden `Diverge` (PLAN_V1 §1.3): an unmarked trait method
                 // may diverge; `total fn` promises termination.
-                if !m.is_total {
+                if !m.is_total && !self.labels_off() {
                     row = Ty::RowExt(DIVERGE.into(), vec![], Box::new(row));
                 }
                 self.out.method_schemes.insert((t.id, i as u32), Scheme { kinds, names, bounds: vec![(t.id, Ty::Gen(0))], preds, ty: Ty::Fn(params, Box::new(ret), Box::new(row)) });
@@ -576,7 +605,8 @@ impl<'r> Infer<'r> {
                     scope.insert(v.clone(), Ty::Gen(names.len() as u32));
                     names.push(v);
                 }
-                let mut head = self.texpr_in(&decl.ty, imp.module, &mut scope, Mode::Fixed);
+                let (mut head, whead) = self.texpr_in_written(&decl.ty, imp.module, &mut scope, Mode::Fixed);
+                self.out.written_impl_heads.insert(imp.id, whead);
                 let kinds = self.var_kinds_of(&decl.ty, imp.module, &names);
                 let hidden = only_in_effects(&head, &kinds);
                 for &i in &hidden {
@@ -616,11 +646,12 @@ impl<'r> Infer<'r> {
                             self.error_in(imp.module, "E_KIND_MISMATCH", te.span(), msg);
                         }
                     }
-                    let t = self.texpr_in(te, imp.module, &mut scope, Mode::Fixed);
+                    let (t, wt) = self.texpr_in_written(te, imp.module, &mut scope, Mode::Fixed);
                     if t.has_error() {
                         let di = r.def(imp.def);
                         self.out.error_type_sites.push((di.source, *sp, format!("associated type `{}` of `{}`", n, di.name)));
                     }
+                    self.out.written_impl_assoc.insert((imp.id, n.clone()), wt);
                     self.out.impl_assoc.insert((imp.id, n.clone()), t);
                 }
                 self.out.impl_heads.insert(imp.id, Scheme { kinds, names, bounds, preds, ty: head });

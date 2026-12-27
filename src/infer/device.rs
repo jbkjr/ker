@@ -171,7 +171,7 @@ impl<'r> Infer<'r> {
         let row = self.s.fresh_erow();
         let lam_row = self.device_row(dev, &sk, false, row.clone());
         self.device_sites.push(Default::default());
-        if self.scoped(std::slice::from_ref(&sk), &ret, |me| me.with_rest(pat, &cap, &lam_row, b, rest, &ret)) {
+        if self.scoped(std::slice::from_ref(&sk), &ret, |me| me.with_rest(expr.id, pat, &cap, &lam_row, b, rest, &ret)) {
             self.device_escape(&ret, &sk, expr.span);
         }
         self.check_pred(&Pred::OneShot(row.clone()), expr.span, self.source);

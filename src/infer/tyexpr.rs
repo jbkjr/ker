@@ -8,7 +8,7 @@ use crate::resolve::*;
 use crate::span::Span;
 use crate::types::*;
 
-use super::{Infer, Mode, Origin, Role, Wanted};
+use super::{Infer, Mode, Origin, Role, Wanted, WrittenArg, WrittenRow, WrittenTy};
 
 /// What expanding one written type may still cost. Once it is cut off
 /// (`stopped`), every level returns `Ty::Error`; a type nested too deeply
@@ -119,7 +119,8 @@ impl<'r> Infer<'r> {
     pub(super) fn split_bound(&mut self, tr: TraitId, subject: Ty, b: &Bound, m: usize, scope: &mut HashMap<String, Ty>, mode: Mode) -> (Option<(TraitId, Ty)>, Vec<(Pred, Span)>) {
         let mut preds = Vec::new();
         for (n, te, sp) in &b.assoc_eqs {
-            let et = self.texpr_in(te, m, scope, mode);
+            // `where` bound associated-type equation has no AST node id.
+            let et = self.texpr_in(te, m, scope, mode, None);
             if let Some(owner) = self.trait_assoc.get(&tr).and_then(|v| v.iter().find(|(x, _)| x == n).map(|(_, o)| *o)) {
                 preds.push((Pred::AssocEq(owner, subject.clone(), n.clone(), et), *sp));
             }
@@ -167,22 +168,33 @@ impl<'r> Infer<'r> {
                 self.error_in(m, "E_KIND_MISMATCH", other.span(), msg).hint = Some(format!("Write `{}[e]` for a row variable `e` of the signature.", tname));
                 Ty::Error
             }
-            other => self.texpr_in(other, m, scope, mode),
+            // `where` bound subject has no AST node id.
+            other => self.texpr_in(other, m, scope, mode, None),
         }
     }
 
-    pub(super) fn texpr(&mut self, te: &TypeExpr) -> Ty {
+    pub(super) fn texpr(&mut self, te: &TypeExpr, key: Option<super::WrittenKey>) -> Ty {
         let mut scope = std::mem::take(&mut self.tvs);
-        let t = self.texpr_in(te, self.module, &mut scope, Mode::Flex);
+        let t = self.texpr_in(te, self.module, &mut scope, Mode::Flex, key);
         self.tvs = scope;
         t
     }
 
-    pub(super) fn texpr_in(&mut self, te: &TypeExpr, m: usize, scope: &mut HashMap<String, Ty>, mode: Mode) -> Ty {
-        let mut budget = TypeBudget::new();
-        let t = self.texpr_budget(te, m, scope, mode, 0, &mut budget);
-        self.report_too_deep(m, te.span(), &budget);
+    pub(super) fn texpr_in(&mut self, te: &TypeExpr, m: usize, scope: &mut HashMap<String, Ty>, mode: Mode, key: Option<super::WrittenKey>) -> Ty {
+        let (t, wt) = self.texpr_in_written(te, m, scope, mode);
+        if let Some(k) = key {
+            self.out.written_types.insert(k, wt);
+        }
         t
+    }
+
+    /// Lower a type expression and return both its [`Ty`] and its expanded
+    /// [`WrittenTy`] without inserting into `out.written_types`.
+    pub(super) fn texpr_in_written(&mut self, te: &TypeExpr, m: usize, scope: &mut HashMap<String, Ty>, mode: Mode) -> (Ty, WrittenTy) {
+        let mut budget = TypeBudget::new();
+        let res = self.texpr_budget(te, m, scope, None, mode, 0, &mut budget);
+        self.report_too_deep(m, te.span(), &budget);
+        res
     }
 
     fn report_too_deep(&mut self, m: usize, span: Span, budget: &TypeBudget) {
@@ -195,7 +207,7 @@ impl<'r> Infer<'r> {
     /// whether it stayed within the type-size budget.
     pub(super) fn check_alias_body(&mut self, te: &TypeExpr, m: usize, scope: &mut HashMap<String, Ty>) -> (Ty, bool) {
         let mut budget = TypeBudget::new();
-        let t = self.texpr_budget(te, m, scope, Mode::Fixed, 0, &mut budget);
+        let (t, _) = self.texpr_budget(te, m, scope, None, Mode::Fixed, 0, &mut budget);
         self.report_too_deep(m, te.span(), &budget);
         (t, !budget.stopped)
     }
@@ -224,15 +236,37 @@ impl<'r> Infer<'r> {
     /// A row parameter takes a row variable, or `_` where types are
     /// inferred; any other parameter takes a type.
     #[allow(clippy::too_many_arguments)]
-    fn decl_arg(&mut self, kind: Option<Kind>, owner: &str, param: Option<&String>, a: &TypeExpr, m: usize, scope: &mut HashMap<String, Ty>, mode: Mode, depth: usize, budget: &mut TypeBudget) -> Ty {
-        let Some(rk) = kind.filter(|k| k.is_row()) else { return self.texpr_budget(a, m, scope, mode, depth + 1, budget) };
+    fn decl_arg(
+        &mut self,
+        kind: Option<Kind>,
+        owner: &str,
+        param: Option<&String>,
+        a: &TypeExpr,
+        m: usize,
+        scope: &mut HashMap<String, Ty>,
+        wscope: Option<&HashMap<String, WrittenArg>>,
+        mode: Mode,
+        depth: usize,
+        budget: &mut TypeBudget,
+    ) -> (Ty, WrittenArg) {
+        let Some(rk) = kind.filter(|k| k.is_row()) else {
+            let (t, wt) = self.texpr_budget(a, m, scope, wscope, mode, depth + 1, budget);
+            return (t, WrittenArg::Ty(wt));
+        };
         match a {
-            TypeExpr::Var(v, vspan) => self.tyvar_budget(v, m, scope, mode, rk, *vspan, budget),
-            TypeExpr::Infer(_) if mode != Mode::Fixed => self.s.fresh(rk),
+            TypeExpr::Var(v, vspan) => {
+                let t = self.tyvar_budget(v, m, scope, mode, rk, *vspan, budget);
+                let wa = match wscope.and_then(|ws| ws.get(v)) {
+                    Some(WrittenArg::Row(r)) => WrittenArg::Row(r.clone()),
+                    _ => WrittenArg::Row(Some(t.clone())),
+                };
+                (t, wa)
+            }
+            TypeExpr::Infer(_) if mode != Mode::Fixed => (self.s.fresh(rk), WrittenArg::Row(None)),
             other => {
                 let msg = format!("The parameter `{}` of `{}` is {}, but `{}` is a type.", param.map(|x| x.as_str()).unwrap_or("?"), owner, rk.describe(), crate::fmt::type_to_string(other));
                 self.error_in(m, "E_KIND_MISMATCH", other.span(), msg).hint = Some("Pass a row variable (such as `e`) for this parameter.".into());
-                Ty::Error
+                (Ty::Error, WrittenArg::Row(None))
             }
         }
     }
@@ -273,111 +307,153 @@ impl<'r> Infer<'r> {
     }
 
     /// A local annotation (`let x: T`, lambda parameters, `e : T`).
-    pub(super) fn texpr_local(&mut self, te: &TypeExpr) -> Ty {
+    pub(super) fn texpr_local(&mut self, te: &TypeExpr, key: Option<super::WrittenKey>) -> Ty {
         let prev = std::mem::replace(&mut self.strict_tvs, true);
-        let t = self.texpr(te);
+        let t = self.texpr(te, key);
         self.strict_tvs = prev;
         t
     }
 
-    fn texpr_budget(&mut self, te: &TypeExpr, m: usize, scope: &mut HashMap<String, Ty>, mode: Mode, depth: usize, budget: &mut TypeBudget) -> Ty {
+    #[allow(clippy::too_many_arguments)]
+    fn texpr_budget(
+        &mut self,
+        te: &TypeExpr,
+        m: usize,
+        scope: &mut HashMap<String, Ty>,
+        wscope: Option<&HashMap<String, WrittenArg>>,
+        mode: Mode,
+        depth: usize,
+        budget: &mut TypeBudget,
+    ) -> (Ty, WrittenTy) {
         if budget.stopped || !budget.take(1) {
-            return self.report_type_budget_exceeded(m, te.span(), budget);
+            return (self.report_type_budget_exceeded(m, te.span(), budget), WrittenTy::Opaque(Ty::Error));
         }
         if depth > 64 {
             // Alias cycles are rejected by the resolver, so only a genuinely
             // enormous type gets here; never let it become a silent wildcard.
-            return budget.cut_too_deep(TOO_DEEP);
+            return (budget.cut_too_deep(TOO_DEEP), WrittenTy::Opaque(Ty::Error));
         }
         match te {
-            TypeExpr::Var(v, span) => self.tyvar_budget(v, m, scope, mode, Kind::Type, *span, budget),
+            TypeExpr::Var(v, span) => {
+                let t = self.tyvar_budget(v, m, scope, mode, Kind::Type, *span, budget);
+                let wt = match wscope.and_then(|ws| ws.get(v)) {
+                    Some(WrittenArg::Ty(w)) => w.clone(),
+                    _ => WrittenTy::Var(t.clone()),
+                };
+                (t, wt)
+            }
             // `_`: a type left for inference.
-            TypeExpr::Infer(span) => match mode {
-                Mode::Flex | Mode::Rigid => self.s.fresh_ty(),
-                Mode::Fixed => {
-                    self.error_in(m, "E_INFER_IN_DECLARATION", *span, "`_` (an inferred type) can't appear in a type declaration.").hint = Some("Write the type out.".into());
-                    Ty::Error
-                }
-            },
+            TypeExpr::Infer(span) => {
+                let t = match mode {
+                    Mode::Flex | Mode::Rigid => self.s.fresh_ty(),
+                    Mode::Fixed => {
+                        self.error_in(m, "E_INFER_IN_DECLARATION", *span, "`_` (an inferred type) can't appear in a type declaration.").hint = Some("Write the type out.".into());
+                        Ty::Error
+                    }
+                };
+                (t, WrittenTy::Infer)
+            }
             TypeExpr::Tuple(items, _) => {
                 if items.is_empty() {
-                    Ty::unit()
+                    (Ty::unit(), WrittenTy::Tuple(vec![]))
                 } else {
                     let mut out = Vec::with_capacity(items.len());
+                    let mut wout = Vec::with_capacity(items.len());
                     for i in items {
-                        out.push(self.texpr_budget(i, m, scope, mode, depth + 1, budget));
+                        let (t, w) = self.texpr_budget(i, m, scope, wscope, mode, depth + 1, budget);
+                        out.push(t);
+                        wout.push(w);
                         if budget.stopped {
-                            return Ty::Error;
+                            return (Ty::Error, WrittenTy::Opaque(Ty::Error));
                         }
                     }
-                    Ty::Tuple(out)
+                    (Ty::Tuple(out), WrittenTy::Tuple(wout))
                 }
             }
             TypeExpr::Fn { params, ret, row, is_total, .. } => {
                 let mut p = Vec::with_capacity(params.len());
+                let mut wp = Vec::with_capacity(params.len());
                 for i in params {
-                    p.push(self.texpr_budget(i, m, scope, mode, depth + 1, budget));
+                    let (t, w) = self.texpr_budget(i, m, scope, wscope, mode, depth + 1, budget);
+                    p.push(t);
+                    wp.push(w);
                     if budget.stopped {
-                        return Ty::Error;
+                        return (Ty::Error, WrittenTy::Opaque(Ty::Error));
                     }
                 }
-                let r = self.texpr_budget(ret, m, scope, mode, depth + 1, budget);
+                let (r, wr) = self.texpr_budget(ret, m, scope, wscope, mode, depth + 1, budget);
                 if budget.stopped {
-                    return Ty::Error;
+                    return (Ty::Error, WrittenTy::Opaque(Ty::Error));
                 }
                 // Hidden `Diverge` (PLAN_V1 §1.3): an unmarked function type
                 // with no row, `(a) -> b`, may diverge (`! {Diverge}`); a
                 // written row (`! e`, `! {FS}`) is preserved exactly and
                 // `total (a) -> b` is `! {}`.
                 let written = row.as_ref();
-                let row = match written {
-                    Some(rw) => self.row_in_budget(rw, m, scope, mode, depth + 1, 0, budget),
-                    None => Ty::RowEmpty,
+                let (row, wrow) = match written {
+                    Some(rw) => {
+                        let (rt, wrw) = self.row_in_budget(rw, m, scope, wscope, mode, depth + 1, 0, budget);
+                        (rt, Some(wrw))
+                    }
+                    None => (Ty::RowEmpty, None),
                 };
                 if budget.stopped {
-                    return Ty::Error;
+                    return (Ty::Error, WrittenTy::Opaque(Ty::Error));
                 }
                 if let (true, Some(rw)) = (*is_total, written) {
                     self.check_total_effects(m, &row, rw.span);
                 }
-                let row = if *is_total || written.is_some() { row } else { Ty::RowExt(DIVERGE.into(), vec![], Box::new(row)) };
-                Ty::Fn(p, Box::new(r), Box::new(row))
+                let row = if *is_total || written.is_some() || self.labels_off() { row } else { Ty::RowExt(DIVERGE.into(), vec![], Box::new(row)) };
+                (Ty::Fn(p, Box::new(r), Box::new(row)), WrittenTy::Fn { params: wp, ret: Box::new(wr), is_total: *is_total, row: wrow })
             }
             TypeExpr::Record { fields, rest, span } => {
                 if fields.len() > MAX_TYPE_DEPTH || !budget.take(fields.len()) {
-                    return self.report_type_budget_exceeded(m, *span, budget);
+                    return (self.report_type_budget_exceeded(m, *span, budget), WrittenTy::Opaque(Ty::Error));
                 }
-                let tail = match rest {
-                    Some(v) => self.tyvar_budget(v, m, scope, mode, Kind::RecordRow, *span, budget),
-                    None => Ty::RowEmpty,
+                let (tail, wrest) = match rest {
+                    Some(v) => {
+                        let t = self.tyvar_budget(v, m, scope, mode, Kind::RecordRow, *span, budget);
+                        let wr = match wscope.and_then(|ws| ws.get(v)) {
+                            Some(WrittenArg::Row(r)) => r.clone(),
+                            _ => Some(t.clone()),
+                        };
+                        (t, wr)
+                    }
+                    None => (Ty::RowEmpty, None),
                 };
                 if budget.stopped {
-                    return Ty::Error;
+                    return (Ty::Error, WrittenTy::Opaque(Ty::Error));
                 }
                 let mut labels = Vec::with_capacity(fields.len());
+                let mut wfields = Vec::with_capacity(fields.len());
                 for (n, t) in fields {
-                    let ft = self.texpr_budget(t, m, scope, mode, depth + 1, budget);
+                    let (ft, wf) = self.texpr_budget(t, m, scope, wscope, mode, depth + 1, budget);
                     if budget.stopped {
-                        return Ty::Error;
+                        return (Ty::Error, WrittenTy::Opaque(Ty::Error));
                     }
                     labels.push((field_label(n), vec![ft]));
+                    wfields.push((n.clone(), wf));
                 }
-                Ty::Record(Box::new(Ty::row(labels, tail)))
+                (Ty::Record(Box::new(Ty::row(labels, tail))), WrittenTy::Record { fields: wfields, rest: wrest })
             }
             // v0.8: an integer is only a type as the size of `Fin[n]`.
             TypeExpr::Nat(n, span) => {
                 let msg = format!("An integer in a type is only allowed as the size of an index set: write `Fin[{}]`.", n);
                 self.error_in(m, "E_INDEX_SET_LITERAL", *span, msg).hint = Some(format!("`Fin[{}]` is the index set {{0, ..., {}}}; a tensor shape is an index set or a tuple of them, such as `(Fin[2], Fin[3])`.", n, n.saturating_sub(1)));
-                Ty::Error
+                (Ty::Error, WrittenTy::Opaque(Ty::Error))
             }
             // An associated type inside its trait (`Item`, `Error`, `Cursor`, ...):
             // takes precedence over prelude or module-level types of the same name.
             TypeExpr::Named { path, args: arg_exprs, span } if path.qual.is_empty() && arg_exprs.is_empty() && scope.contains_key(&path.name) => {
                 let t = &scope[&path.name];
                 if (mode == Mode::Fixed || !matches!(t, Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::Error)) && !budget.charge_ty(t) {
-                    return self.report_type_budget_exceeded(m, *span, budget);
+                    return (self.report_type_budget_exceeded(m, *span, budget), WrittenTy::Opaque(Ty::Error));
                 }
-                t.clone()
+                let wt = match wscope.and_then(|ws| ws.get(&path.name)) {
+                    Some(WrittenArg::Ty(w)) => w.clone(),
+                    _ => WrittenTy::Var(t.clone()),
+                };
+                (t.clone(), wt)
             }
             // A projection `c::Item` on a type variable: the variable is
             // nearer than a module named like it.
@@ -389,17 +465,18 @@ impl<'r> Infer<'r> {
                     let (c, name) = (&path.qual[0], &path.name);
                     let msg = format!("Inside the trait, the associated type is written `{name}`, not `{c}::{name}`: the whole trait is about one type `{c}`, so its name alone says which type is meant.");
                     self.error_in(m, "E_UNSUPPORTED", *span, msg).hint = Some(format!("Write `{name}`."));
-                    return Ty::Error;
+                    return (Ty::Error, WrittenTy::Opaque(Ty::Error));
                 }
-                self.projection(&path.qual[0], &subj, &path.name, m, *span)
+                let t = self.projection(&path.qual[0], &subj, &path.name, m, *span);
+                (t.clone(), WrittenTy::Opaque(t))
             }
             TypeExpr::Named { path, args: arg_exprs, span } if matches!(self.r.lookup_type(m, path), Some(TypeRef::Type(t)) if self.r.ty(t).builtin == Some(crate::resolve::BuiltinType::Fin)) => {
                 match arg_exprs.as_slice() {
-                    [TypeExpr::Nat(n, _)] => Ty::Con(TyCon::Fin(*n), vec![]),
+                    [TypeExpr::Nat(n, _)] => (Ty::Con(TyCon::Fin(*n), vec![]), WrittenTy::Con(TyCon::Fin(*n), vec![])),
                     _ => {
                         let msg = "`Fin` takes one literal size, as in `Fin[4]` (sizes are not computed: there is no type-level arithmetic).".to_string();
                         self.error_in(m, "E_INDEX_SET_LITERAL", *span, msg).hint = Some("For a size known only at run time, open the tensor with `with x <- tensor::sized(xs)`.".into());
-                        Ty::Error
+                        (Ty::Error, WrittenTy::Opaque(Ty::Error))
                     }
                 }
             }
@@ -420,11 +497,13 @@ impl<'r> Infer<'r> {
                     None => (vec![], String::new(), vec![]),
                 };
                 let mut args: Vec<Ty> = Vec::with_capacity(arg_exprs.len());
+                let mut wargs: Vec<WrittenArg> = Vec::with_capacity(arg_exprs.len());
                 for (i, a) in arg_exprs.iter().enumerate() {
-                    let t = self.decl_arg(row_params.get(i).copied(), &decl_name, decl_params.get(i), a, m, scope, mode, depth, budget);
+                    let (t, wa) = self.decl_arg(row_params.get(i).copied(), &decl_name, decl_params.get(i), a, m, scope, wscope, mode, depth, budget);
                     args.push(t);
+                    wargs.push(wa);
                     if budget.stopped {
-                        return Ty::Error;
+                        return (Ty::Error, WrittenTy::Opaque(Ty::Error));
                     }
                 }
                 let found = self.r.lookup_type(m, path);
@@ -440,7 +519,7 @@ impl<'r> Infer<'r> {
                             // never a silent wildcard.
                             let msg = format!("`{}` takes {} type argument(s), but I see {}.", ti.name, ti.params.len(), args.len());
                             self.error_in(m, "E_TYPE_ARITY", *span, msg);
-                            return Ty::Error;
+                            return (Ty::Error, WrittenTy::Opaque(Ty::Error));
                         }
                         let con = ti.builtin.map(|b| b.tycon()).unwrap_or(TyCon::Adt(tid));
                         // rc2 (Astra H3): a
@@ -452,32 +531,33 @@ impl<'r> Infer<'r> {
                                 let z = self.s.zonk(shape);
                                 if let Some((code, msg, hint)) = crate::tensor::lang::invalid_tensor_shape(self.r, &z) {
                                     self.error_in(m, code, *span, msg).hint = hint;
-                                    return Ty::Error;
+                                    return (Ty::Error, WrittenTy::Opaque(Ty::Error));
                                 }
                             }
                         }
-                        Ty::Con(con, args)
+                        (Ty::Con(con, args), WrittenTy::Con(con, wargs))
                     }
                     Some(TypeRef::Alias(a)) => {
                         if self.r.cyclic_aliases.contains(&a) {
                             // Already reported as E_CYCLIC_ALIAS.
-                            return Ty::Error;
+                            return (Ty::Error, WrittenTy::Opaque(Ty::Error));
                         }
                         if self.too_large_aliases.contains(&a) {
                             // Already reported: whatever contains it is too
                             // large too, and says nothing more.
                             budget.stopped = true;
-                            return Ty::Error;
+                            return (Ty::Error, WrittenTy::Opaque(Ty::Error));
                         }
                         let al = &self.r.aliases[a.index()];
                         if al.params.len() != args.len() {
                             let msg = format!("`{}` takes {} type argument(s), but I see {}.", al.name, al.params.len(), args.len());
                             self.error_in(m, "E_TYPE_ARITY", *span, msg);
-                            return Ty::Error;
+                            return (Ty::Error, WrittenTy::Opaque(Ty::Error));
                         }
                         let mut inner: HashMap<String, Ty> = al.params.iter().cloned().zip(args).collect();
+                        let inner_w: HashMap<String, WrittenArg> = al.params.iter().cloned().zip(wargs).collect();
                         let body = al.ty.clone();
-                        self.texpr_budget(&body, al.module, &mut inner, Mode::Fixed, depth + 1, budget)
+                        self.texpr_budget(&body, al.module, &mut inner, Some(&inner_w), Mode::Fixed, depth + 1, budget)
                     }
                     // Resolver defers lowercase single-qualifier paths (`z::W`) to
                     // the type checker as potential projections; if `z` is not a
@@ -493,50 +573,81 @@ impl<'r> Infer<'r> {
                             }
                         };
                         self.error_in(m, "E_UNKNOWN_TYPE", *span, msg).hint = hint;
-                        Ty::Error
+                        (Ty::Error, WrittenTy::Opaque(Ty::Error))
                     }
-                    None => Ty::Error,
+                    None => (Ty::Error, WrittenTy::Opaque(Ty::Error)),
                 }
             }
         }
     }
 
-    pub(super) fn row_in(&mut self, rw: &RowExpr, m: usize, scope: &mut HashMap<String, Ty>, mode: Mode) -> Ty {
-        let mut budget = TypeBudget::new();
-        let t = self.row_in_budget(rw, m, scope, mode, 0, 0, &mut budget);
-        self.report_too_deep(m, rw.span, &budget);
+    pub(super) fn row_in(&mut self, rw: &RowExpr, m: usize, scope: &mut HashMap<String, Ty>, mode: Mode, key: Option<super::WrittenKey>) -> Ty {
+        let (t, wr) = self.row_in_written(rw, m, scope, mode);
+        if let Some(k) = key {
+            self.out.written_rows.insert(k, wr);
+        }
         t
     }
 
+    /// Lower an effect row expression and return both its [`Ty`] and its
+    /// expanded [`WrittenRow`] without inserting into `out.written_rows`.
+    pub(super) fn row_in_written(&mut self, rw: &RowExpr, m: usize, scope: &mut HashMap<String, Ty>, mode: Mode) -> (Ty, WrittenRow) {
+        let mut budget = TypeBudget::new();
+        let res = self.row_in_budget(rw, m, scope, None, mode, 0, 0, &mut budget);
+        self.report_too_deep(m, rw.span, &budget);
+        res
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn row_in_budget(&mut self, rw: &RowExpr, m: usize, scope: &mut HashMap<String, Ty>, mode: Mode, depth: usize, row_depth: usize, budget: &mut TypeBudget) -> Ty {
+    fn row_in_budget(
+        &mut self,
+        rw: &RowExpr,
+        m: usize,
+        scope: &mut HashMap<String, Ty>,
+        wscope: Option<&HashMap<String, WrittenArg>>,
+        mode: Mode,
+        depth: usize,
+        row_depth: usize,
+        budget: &mut TypeBudget,
+    ) -> (Ty, WrittenRow) {
         if budget.stopped || !budget.take(1) {
-            return self.report_type_budget_exceeded(m, rw.span, budget);
+            return (self.report_type_budget_exceeded(m, rw.span, budget), WrittenRow::default());
         }
         if depth > 64 {
-            return budget.cut_too_deep(TOO_DEEP);
+            return (budget.cut_too_deep(TOO_DEEP), WrittenRow::default());
         }
-        let mut tail = match &rw.rest {
-            Some(v) => self.tyvar_budget(v, m, scope, mode, Kind::EffectRow, rw.span, budget),
-            None => Ty::RowEmpty,
+        let (mut tail, mut wtail) = match &rw.rest {
+            Some(v) => {
+                let t = self.tyvar_budget(v, m, scope, mode, Kind::EffectRow, rw.span, budget);
+                let wt = match wscope.and_then(|ws| ws.get(v)) {
+                    Some(WrittenArg::Row(r)) => r.clone(),
+                    _ => Some(t.clone()),
+                };
+                (t, wt)
+            }
+            None => (Ty::RowEmpty, None),
         };
         if budget.stopped {
-            return Ty::Error;
+            return (Ty::Error, WrittenRow::default());
         }
         let mut labels = Vec::new();
+        let mut wlabels = Vec::new();
+        let mut has_diverge = false;
         for l in &rw.labels {
             if budget.stopped {
-                return Ty::Error;
+                return (Ty::Error, WrittenRow::default());
             }
             if let Some(e) = self.r.lookup_effect(m, &l.name) {
                 let ei = self.r.effect(e);
                 let (kinds, name, params) = (ei.param_kinds.clone(), ei.name.clone(), ei.params.clone());
                 let mut args: Vec<Ty> = Vec::with_capacity(l.args.len());
+                let mut wargs: Vec<WrittenArg> = Vec::with_capacity(l.args.len());
                 for (i, a) in l.args.iter().enumerate() {
-                    let t = self.decl_arg(kinds.get(i).copied(), &name, params.get(i), a, m, scope, mode, depth, budget);
+                    let (t, wa) = self.decl_arg(kinds.get(i).copied(), &name, params.get(i), a, m, scope, wscope, mode, depth, budget);
                     args.push(t);
+                    wargs.push(wa);
                     if budget.stopped {
-                        return Ty::Error;
+                        return (Ty::Error, WrittenRow::default());
                     }
                 }
                 let ei = self.r.effect(e);
@@ -549,19 +660,28 @@ impl<'r> Infer<'r> {
                 let label = match &l.instance {
                     // `E@s`: the instance is the last argument.
                     Some(inst) => {
-                        let it = self.texpr_budget(inst, m, scope, mode, depth + 1, budget);
+                        let (it, wit) = self.texpr_budget(inst, m, scope, wscope, mode, depth + 1, budget);
                         if budget.stopped {
-                            return Ty::Error;
+                            return (Ty::Error, WrittenRow::default());
                         }
                         args.push(it);
+                        wargs.push(WrittenArg::Ty(wit));
                         instanced_label(&ei.label)
                     }
                     None => ei.label.clone(),
                 };
                 if labels.len() >= MAX_TYPE_DEPTH || !budget.take(1) {
-                    return self.report_type_budget_exceeded(m, l.span, budget);
+                    return (self.report_type_budget_exceeded(m, l.span, budget), WrittenRow::default());
                 }
-                labels.push((label, args));
+                if label_base(&label).0 == DIVERGE {
+                    has_diverge = true;
+                    if !self.labels_off() {
+                        labels.push((label, args));
+                    }
+                } else {
+                    wlabels.push((label.clone(), wargs));
+                    labels.push((label, args));
+                }
             } else if let Some(a) = self.r.lookup_row_alias(m, &l.name) {
                 // Row alias: splice its labels (and tail) in.
                 if self.r.cyclic_row_aliases.contains(&a) || l.instance.is_some() {
@@ -569,10 +689,10 @@ impl<'r> Infer<'r> {
                 }
                 if self.too_large_row_aliases.contains(&a) {
                     budget.stopped = true;
-                    return Ty::Error;
+                    return (Ty::Error, WrittenRow::default());
                 }
                 if row_depth > 32 {
-                    return budget.cut_too_deep("This effect row is nested more than 32 alias levels deep.");
+                    return (budget.cut_too_deep("This effect row is nested more than 32 alias levels deep."), WrittenRow::default());
                 }
                 let info = self.r.row_alias(a).clone();
                 if info.params.len() != l.args.len() {
@@ -581,28 +701,35 @@ impl<'r> Infer<'r> {
                     continue;
                 }
                 let mut inner: HashMap<String, Ty> = HashMap::new();
+                let mut inner_w: HashMap<String, WrittenArg> = HashMap::new();
                 for ((p, k), a) in info.params.iter().zip(info.param_kinds.iter().copied()).zip(&l.args) {
-                    let t = self.decl_arg(Some(k), &info.name, Some(p), a, m, scope, mode, depth, budget);
+                    let (t, wa) = self.decl_arg(Some(k), &info.name, Some(p), a, m, scope, wscope, mode, depth, budget);
                     if budget.stopped {
-                        return Ty::Error;
+                        return (Ty::Error, WrittenRow::default());
                     }
                     inner.insert(p.clone(), t);
+                    inner_w.insert(p.clone(), wa);
                 }
-                let expanded = self.row_in_budget(&info.row, info.module, &mut inner, Mode::Fixed, depth + 1, row_depth + 1, budget);
+                let (expanded, expanded_w) = self.row_in_budget(&info.row, info.module, &mut inner, Some(&inner_w), Mode::Fixed, depth + 1, row_depth + 1, budget);
                 if budget.stopped {
                     if info.params.is_empty() {
                         self.too_large_row_aliases.insert(a);
                     }
-                    return Ty::Error;
+                    return (Ty::Error, WrittenRow::default());
                 }
                 let (ls, t) = expanded.row_parts();
                 if labels.len() + ls.len() > MAX_TYPE_DEPTH || !budget.take(ls.len()) {
                     if info.params.is_empty() {
                         self.too_large_row_aliases.insert(a);
                     }
-                    return self.report_type_budget_exceeded(m, l.span, budget);
+                    return (self.report_type_budget_exceeded(m, l.span, budget), WrittenRow::default());
                 }
                 labels.extend(ls);
+                has_diverge |= expanded_w.has_diverge;
+                wlabels.extend(expanded_w.labels);
+                if wtail.is_none() && expanded_w.tail.is_some() {
+                    wtail = expanded_w.tail;
+                }
                 match (&tail, t) {
                     (_, Ty::RowEmpty) => {}
                     (Ty::RowEmpty, t) => tail = t,
@@ -615,7 +742,7 @@ impl<'r> Infer<'r> {
                 }
             }
         }
-        Ty::row(labels, tail)
+        (Ty::row(labels, tail), WrittenRow { labels: wlabels, has_diverge, tail: wtail })
     }
 
 

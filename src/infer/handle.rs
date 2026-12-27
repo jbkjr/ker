@@ -183,6 +183,7 @@ impl<'r> Infer<'r> {
         let saved = std::mem::replace(&mut self.ambient, lam_row.clone());
         let outer_collectors = std::mem::take(&mut self.collectors);
         self.enter_fn_value();
+        self.callable_stack.push(super::LoopOwner::With(expr.id));
         let mark = self.scope.len();
         if let (Some(p), Some(pt)) = (pat, k_params.first()) {
             self.pat(p, pt);
@@ -192,6 +193,7 @@ impl<'r> Infer<'r> {
         }
         self.block_from(b, rest, Some(&lam_ret));
         self.scope.truncate(mark);
+        self.callable_stack.pop();
         self.ctx.pop();
         self.collectors = outer_collectors;
         self.ambient = saved;
@@ -652,7 +654,7 @@ impl<'r> Infer<'r> {
             // to the data-type rule at the code that takes the value apart.
             if self.out.self_ref_effects.contains(&eff) {
                 let msg = format!("Handling `{}` may not terminate: its operations can hand a function performing `{}` to the code that performs it, so a handler can loop forever.", r.effect(eff).name, r.effect(eff).name);
-                self.require_div(&msg, e.span, &format!("do without handling `{}` here", r.effect(eff).name));
+                self.require_div(super::LoopKind::SelfRefEffect, &msg, e.span, &format!("do without handling `{}` here", r.effect(eff).name));
             } else if !eff_args.is_empty() {
                 self.pending_handles.push(super::PendingHandle {
                     eff,

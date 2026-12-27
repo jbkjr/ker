@@ -116,6 +116,169 @@ pub enum Target {
     Compare(BinOp),
 }
 
+/// Identifies the AST occurrence that a recorded [`WrittenTy`] or
+/// [`WrittenRow`] annotates. Keying by the annotated node or definition
+/// rather than `(source, span)` keeps cloned synthetic declarations distinct
+/// from the source declaration they were copied from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WrittenKey {
+    /// Parameter type annotation (`Param.id`).
+    Param(NodeId),
+    /// Function return type annotation (`FnDecl.id`).
+    FnRet(NodeId),
+    /// Function effect row annotation (`FnDecl.id`).
+    FnRow(NodeId),
+    /// Top-level `let` type annotation (`DefId`).
+    TopLet(DefId),
+    /// Local `let` statement type annotation (`pat.id`).
+    LocalLet(NodeId),
+    /// Local `var` statement type annotation (`Stmt::Var.id`).
+    LocalVar(NodeId),
+    /// Ascription expression `e : T` (`Expr.id`).
+    Ascribe(NodeId),
+}
+
+/// A written type expression after alias expansion, keeping the surface marks
+/// (`total`, whether an effect row was written, whether `Diverge` was written,
+/// and whether an effect row has an open tail) that [`Ty`] erases.
+#[derive(Clone, Debug)]
+pub enum WrittenTy {
+    /// A written type variable, rigid variable, or scheme `Gen(i)`.
+    Var(Ty),
+    /// `_`: an inferred placeholder with no written marks.
+    Infer,
+    /// `()` or `(T1, T2, ...)`.
+    Tuple(Vec<WrittenTy>),
+    /// `[total] (P1, ...) -> R [! row]`.
+    Fn {
+        params: Vec<WrittenTy>,
+        ret: Box<WrittenTy>,
+        /// Whether `total` was written on this function type.
+        is_total: bool,
+        /// The written effect row, if `! ...` was written.
+        row: Option<WrittenRow>,
+    },
+    /// `{ f1: T1, ... [| r] }`.
+    Record {
+        fields: Vec<(String, WrittenTy)>,
+        /// Tail row variable, if `| r` was written.
+        rest: Option<Ty>,
+    },
+    /// Named type constructor (`Int`, `Array[T]`, `Job[e]`, ...).
+    Con(TyCon, Vec<WrittenArg>),
+    /// A type whose inner structure is opaque to surface marks (e.g. a
+    /// projection `c::Item` or an error type).
+    Opaque(Ty),
+}
+
+impl WrittenTy {
+    pub(super) fn zonk(&mut self, z: &mut impl FnMut(&Ty) -> Ty) {
+        match self {
+            WrittenTy::Var(t) | WrittenTy::Opaque(t) => *t = z(t),
+            WrittenTy::Infer => {}
+            WrittenTy::Tuple(items) => items.iter_mut().for_each(|i| i.zonk(z)),
+            WrittenTy::Fn { params, ret, row, .. } => {
+                params.iter_mut().for_each(|p| p.zonk(z));
+                ret.zonk(z);
+                if let Some(rw) = row {
+                    rw.zonk(z);
+                }
+            }
+            WrittenTy::Record { fields, rest } => {
+                fields.iter_mut().for_each(|(_, f)| f.zonk(z));
+                if let Some(r) = rest {
+                    *r = z(r);
+                }
+            }
+            WrittenTy::Con(_, args) => args.iter_mut().for_each(|a| a.zonk(z)),
+        }
+    }
+}
+
+/// An argument to a named type constructor or effect label in a [`WrittenTy`].
+#[derive(Clone, Debug)]
+pub enum WrittenArg {
+    Ty(WrittenTy),
+    /// A row-kinded argument (`e` in `Job[e]`, or `None` for `_`).
+    Row(Option<Ty>),
+}
+
+impl WrittenArg {
+    pub(super) fn zonk(&mut self, z: &mut impl FnMut(&Ty) -> Ty) {
+        match self {
+            WrittenArg::Ty(wt) => wt.zonk(z),
+            WrittenArg::Row(Some(t)) => *t = z(t),
+            WrittenArg::Row(None) => {}
+        }
+    }
+}
+
+/// A written effect row after row-alias expansion.
+#[derive(Clone, Debug, Default)]
+pub struct WrittenRow {
+    /// Written labels (excluding `Diverge`), with their written arguments.
+    pub labels: Vec<(String, Vec<WrittenArg>)>,
+    /// Whether `Diverge` (or `Diverge@s`) appeared in the written row, directly
+    /// or through a row alias.
+    pub has_diverge: bool,
+    /// The written row tail variable, if the row was written open (`| e` or
+    /// through an open row alias); `None` when closed (`! {}`, `! {FS}`).
+    pub tail: Option<Ty>,
+}
+
+impl WrittenRow {
+    pub(super) fn zonk(&mut self, z: &mut impl FnMut(&Ty) -> Ty) {
+        for (_, args) in &mut self.labels {
+            args.iter_mut().for_each(|a| a.zonk(z));
+        }
+        if let Some(t) = &mut self.tail {
+            *t = z(t);
+        }
+    }
+}
+
+/// The written form of a trait method signature.
+#[derive(Clone, Debug)]
+pub struct WrittenMethod {
+    pub params: Vec<WrittenTy>,
+    pub ret: WrittenTy,
+    pub row: Option<WrittenRow>,
+    pub is_total: bool,
+}
+
+/// The kind of loop or non-termination site recorded during inference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LoopKind {
+    While,
+    Recursion,
+    NegativeType,
+    SelfRefEffect,
+    OneShotClosure,
+    SccCall,
+}
+
+/// The innermost callable enclosing a [`LoopSite`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LoopOwner {
+    Def(DefId),
+    Default(TraitId, u32),
+    LocalFn(NodeId),
+    Lambda(NodeId),
+    With(NodeId),
+}
+
+/// A loop site recorded at `require_div` / `require_div_in` before any early
+/// return, with its location, kind, enclosing callable, reason, and fix hint.
+#[derive(Clone, Debug)]
+pub struct LoopSite {
+    pub source: SourceId,
+    pub span: Span,
+    pub kind: LoopKind,
+    pub owner: Option<LoopOwner>,
+    pub reason: String,
+    pub fix: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct HandlerInfo {
     pub effect: Option<EffectId>,
@@ -254,6 +417,40 @@ pub struct Typed {
     /// that schemes quantify. One still unknown when checking is over selects
     /// no code ([`Typed::selects_nothing`]).
     pub unasked: Vec<Ty>,
+    /// Root written type expressions lowered during inference, after alias
+    /// expansion, keyed by the annotated AST node or definition. Nested type
+    /// expressions appear inside their enclosing [`WrittenTy`] tree rather
+    /// than as separate map entries.
+    pub written_types: HashMap<WrittenKey, WrittenTy>,
+    /// Root written effect rows lowered during inference on function
+    /// declarations, after row-alias expansion, keyed by [`WrittenKey::FnRow`].
+    /// Effect rows on nested function types appear inside their enclosing
+    /// [`WrittenTy`] tree.
+    pub written_rows: HashMap<WrittenKey, WrittenRow>,
+    /// Written field types for each constructor (`CtorId` order, over `Gen`).
+    pub written_ctors: Vec<Vec<WrittenTy>>,
+    /// Written parameter and return types for each operation (`OpId` order, over `Gen`).
+    pub written_ops: Vec<(Vec<WrittenTy>, WrittenTy)>,
+    /// Written signature for each built-in (`BuiltinId` order, over `Gen`).
+    pub written_builtins: Vec<WrittenTy>,
+    /// Written signature for each trait method (`(TraitId, index)`, over `Gen`).
+    pub written_methods: HashMap<(TraitId, u32), WrittenMethod>,
+    /// Written type for each impl head (`ImplId`, over `Gen`).
+    pub written_impl_heads: HashMap<ImplId, WrittenTy>,
+    /// Written associated type for each impl (`(ImplId, name)`, over `Gen`).
+    pub written_impl_assoc: HashMap<(ImplId, String), WrittenTy>,
+    /// Loop sites recorded by `require_div` and `require_div_in` during inference.
+    pub loop_sites: Vec<LoopSite>,
+    /// Instantiation arguments (in scheme order) for uses whose `Inst.args`
+    /// stays empty: constructors, ordinary built-ins, and `ffi::close`, keyed
+    /// by the use's expression node id.
+    ///
+    /// Specially checked built-in calls that construct scoped signatures by
+    /// hand (`tensor::sized`, `tensor::refine_shape`, `tensor::window`,
+    /// `fs::open_read_dir`, `fs::open_write_dir`, `device::*`, and their
+    /// `with` forms) are not recorded here; the termination pass rejects them
+    /// as unsupported.
+    pub extra_inst_args: HashMap<NodeId, Vec<Ty>>,
     pub subst: Subst,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -627,6 +824,7 @@ pub(super) struct DivCtx {
     pub(super) infer: bool,
     pub(super) total: bool,
     pub(super) total_kw: Option<Span>,
+    pub(super) owner: Option<LoopOwner>,
 }
 
 /// An in-SCC reference to a private unmarked `fn` that did not yet have
@@ -1079,6 +1277,11 @@ pub struct Infer<'r> {
     pub(super) local_unsync: HashSet<NodeId>,
     /// The local `fn`s whose bodies are being checked, innermost last.
     pub(super) open_local_fns: Vec<NodeId>,
+    /// Active nested callables (local `fn`s, lambdas, `with` continuations),
+    /// innermost last, for recording [`LoopSite::owner`].
+    pub(super) callable_stack: Vec<LoopOwner>,
+    /// Temporary owner override during [`Infer::require_div_in`].
+    pub(super) loop_owner_override: Option<Option<LoopOwner>>,
     /// Restrict `Flex` type expressions to type variables already in scope
     /// (local annotations: `_` asks for inference).
     pub(super) strict_tvs: bool,
@@ -1100,6 +1303,9 @@ pub struct Infer<'r> {
     /// Trait → its associated types (own, then supertraits') in the order of
     /// their `Gen` slots (after the trait parameter) in method schemes.
     pub(super) trait_assoc: HashMap<TraitId, Vec<(String, TraitId)>>,
+    /// Keep `Diverge` out of effect rows and skip `Diverge` errors (used only
+    /// by the termination pass development switch).
+    labels_off: bool,
 }
 
 
@@ -1111,10 +1317,16 @@ pub struct Infer<'r> {
 /// use is decided by the ordinary rule (`weaken`, unification). The assumed
 /// set only grows, so this ends.
 pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
+    infer_program_with(r, div, false)
+}
+
+/// Infer the whole program, optionally omitting `Diverge` from effect rows.
+pub(crate) fn infer_program_with(r: &Resolved, div: &HashMap<DivKey, DivReason>, labels_off: bool) -> Typed {
     let mut assumed: HashSet<UnsyncOwner> = HashSet::new();
     let mut wrappers: Vec<(UnsyncOwner, DefId)> = Vec::new();
     let mut inf = loop {
         let mut inf = Infer::new(r, div);
+        inf.labels_off = labels_off;
         inf.unsync_assumed = assumed.clone();
         // For messages only: the wrapper the last run found for each.
         inf.unsync_wrappers.extend(wrappers.iter().copied());
@@ -1159,7 +1371,8 @@ pub fn lower_pattern(r: &Resolved, div: &HashMap<DivKey, DivReason>, s: Subst, m
     inf.s = s;
     inf.module = module;
     inf.source = r.modules[module].source;
-    let t = inf.texpr_in(te, module, &mut HashMap::new(), Mode::Flex);
+    // Standalone `ker query` pattern: no AST declaration or expression node to key.
+    let t = inf.texpr_in(te, module, &mut HashMap::new(), Mode::Flex, None);
     (t, inf.s, inf.diags)
 }
 
@@ -1271,6 +1484,8 @@ impl<'r> Infer<'r> {
             unsync_restart: HashSet::new(),
             local_unsync: HashSet::new(),
             open_local_fns: Vec::new(),
+            callable_stack: Vec::new(),
+            loop_owner_override: None,
             strict_tvs: false,
             ret_stack: Vec::new(),
             assoc_skolems: HashMap::new(),
@@ -1279,7 +1494,15 @@ impl<'r> Infer<'r> {
             assoc_deferred: Vec::new(),
             flex_local: false,
             trait_assoc: HashMap::new(),
+            labels_off: false,
         }
+    }
+
+    /// Whether inference omits `Diverge` from effect rows and skips `Diverge`
+    /// errors. Every site controlled by this switch asks this predicate.
+    #[inline]
+    pub(super) fn labels_off(&self) -> bool {
+        self.labels_off
     }
 }
 
@@ -1784,15 +2007,15 @@ impl<'r> Infer<'r> {
                     .params
                     .iter()
                     .map(|p| match &p.ty {
-                        Some(t) => self.texpr_in(t, m, &mut scope, mode),
+                        Some(t) => self.texpr_in(t, m, &mut scope, mode, Some(WrittenKey::Param(p.id))),
                         None => self.s.fresh_ty(),
                     })
                     .collect();
                 let (ret, mut row, row_inferred) = match &f.ret {
                     Some(t) => {
-                        let ret = self.texpr_in(t, m, &mut scope, mode);
+                        let ret = self.texpr_in(t, m, &mut scope, mode, Some(WrittenKey::FnRet(f.id)));
                         let row = match &f.row {
-                            Some(rw) => self.row_in(rw, m, &mut scope, mode),
+                            Some(rw) => self.row_in(rw, m, &mut scope, mode, Some(WrittenKey::FnRow(f.id))),
                             None => Ty::RowEmpty,
                         };
                         (ret, row, false)
@@ -1800,7 +2023,7 @@ impl<'r> Infer<'r> {
                     // A written row with an inferred result (a law's hidden
                     // function) still bounds the body's effects.
                     None => match &f.row {
-                        Some(rw) => (self.s.fresh_ty(), self.row_in(rw, m, &mut scope, mode), false),
+                        Some(rw) => (self.s.fresh_ty(), self.row_in(rw, m, &mut scope, mode, Some(WrittenKey::FnRow(f.id))), false),
                         None => (self.s.fresh_ty(), self.s.fresh_erow(), true),
                     },
                 };
@@ -1812,8 +2035,8 @@ impl<'r> Infer<'r> {
                 let total = r.must_finish(f).is_some();
                 let is_default = di.name.starts_with(crate::resolve::DEFAULT_PREFIX);
                 let boundary_pub = di.is_pub || di.vis.is_pkg_visible();
-                let div_infer = !total && (!boundary_pub || is_default);
-                if !total && ((boundary_pub && !is_default) || scc_div) {
+                let div_infer = !self.labels_off() && !total && (!boundary_pub || is_default);
+                if !self.labels_off() && !total && ((boundary_pub && !is_default) || scc_div) {
                     if !row.row_parts().0.iter().any(|(l, _)| l == DIVERGE) {
                         row = Ty::RowExt(DIVERGE.into(), vec![], Box::new(row));
                     }
@@ -1935,12 +2158,12 @@ impl<'r> Infer<'r> {
                 }
                 for (p, t) in f.params.iter().zip(&params) {
                     if let Some(te) = &p.ty {
-                        let ann = self.texpr_in(te, m, &mut scope, Mode::Flex);
+                        let ann = self.texpr_in(te, m, &mut scope, Mode::Flex, Some(WrittenKey::Param(p.id)));
                         self.unify_at(t, &ann, p.span);
                     }
                 }
                 if let Some(te) = &f.ret {
-                    let ann = self.texpr_in(te, m, &mut scope, Mode::Flex);
+                    let ann = self.texpr_in(te, m, &mut scope, Mode::Flex, Some(WrittenKey::FnRet(f.id)));
                     self.unify_at(&ret, &ann, te.span());
                 }
                 let fty = Ty::Fn(params.clone(), Box::new(ret.clone()), Box::new(row.clone()));
@@ -1960,7 +2183,7 @@ impl<'r> Infer<'r> {
                     row
                 };
                 if let (true, Some(rw)) = (f.is_total, &f.row) {
-                    let own = self.row_in(rw, m, &mut scope, Mode::Flex);
+                    let own = self.row_in(rw, m, &mut scope, Mode::Flex, Some(WrittenKey::FnRow(f.id)));
                     self.check_total_effects(m, &own, rw.span);
                 }
                 self.sigs.insert(d, SigInfo { params, ret, row, row_inferred: false, givens, wanted_bounds: vec![], preds, scope, div_infer: false, total });
@@ -1970,7 +2193,7 @@ impl<'r> Infer<'r> {
                 let t = match &l.ty {
                     Some(te) => {
                         let mut scope = HashMap::new();
-                        self.texpr_in(te, self.module, &mut scope, Mode::Flex)
+                        self.texpr_in(te, self.module, &mut scope, Mode::Flex, Some(WrittenKey::TopLet(d)))
                     }
                     None => self.s.fresh_ty(),
                 };
@@ -2064,7 +2287,11 @@ impl<'r> Infer<'r> {
                 // oracle it stays hermetic (its cache key carries the
                 // accelerator ABI and pin digests); on a live device it is
                 // run as an itest (`device_checks::test_device_key`).
-                let mut labels: Vec<(String, Vec<Ty>)> = vec![(DIVERGE.into(), vec![]), ("DeviceOpen".into(), vec![])];
+                let mut labels: Vec<(String, Vec<Ty>)> = if self.labels_off() {
+                    vec![("DeviceOpen".into(), vec![])]
+                } else {
+                    vec![(DIVERGE.into(), vec![]), ("DeviceOpen".into(), vec![])]
+                };
                 if t.itest {
                     // v0.4-rc2 A14: an `itest` is a live integration test. It
                     // runs on the real host (under the root's `ker.caps`), is
@@ -2110,12 +2337,12 @@ impl<'r> Infer<'r> {
             }
             DefKind::Prop => {
                 let ItemKind::Prop(p) = &r.item(d).kind else { return };
-                self.ambient = Ty::row(vec![(DIVERGE.into(), vec![])], Ty::RowEmpty);
+                self.ambient = if self.labels_off() { Ty::RowEmpty } else { Ty::row(vec![(DIVERGE.into(), vec![])], Ty::RowEmpty) };
                 self.ctx.push(EffCtx::Prop(p.name.clone()));
                 let mut params = Vec::new();
                 for prm in &p.params {
                     let t = match &prm.ty {
-                        Some(te) => self.texpr(te),
+                        Some(te) => self.texpr(te, Some(WrittenKey::Param(prm.id))),
                         None => self.s.fresh_ty(),
                     };
                     self.bind(prm.id, &prm.name, t.clone());
@@ -2261,7 +2488,7 @@ impl<'r> Infer<'r> {
         if let Some(reason) = self.div.get(&key) {
             let reason = reason.clone();
             let fix = reason.fix.as_deref().unwrap_or("add a `decreases` clause with a measure that shrinks on every call");
-            self.require_div(&reason.message, reason.span, fix);
+            self.require_div(LoopKind::Recursion, &reason.message, reason.span, fix);
         }
         for c in &f.contracts {
             let saved = std::mem::replace(&mut self.ambient, Ty::RowEmpty);
@@ -2726,7 +2953,7 @@ impl<'r> Infer<'r> {
                 self.needs_div.insert(*d);
             }
         }
-        let any_div = scc.iter().any(|d| self.needs_div.contains(d));
+        let any_div = !self.labels_off() && scc.iter().any(|d| self.needs_div.contains(d));
         if any_div {
             for d in scc {
                 let Some(sig) = self.sigs.get(d).cloned() else { continue };
@@ -2775,7 +3002,7 @@ impl<'r> Infer<'r> {
                 let or = if matches!(u.ctx, Some(EffCtx::Lambda(_))) { ", or allow `Diverge` in the expected function type (only if it isn't written `total`)" } else { "" };
                 if u.is_call {
                     let msg = format!("`{name}` might not terminate.");
-                    self.require_div_in(&msg, u.span, &format!("declare `{name}` as `total fn`{or}"), &u.ambient, &u.ctx, u.div);
+                    self.require_div_in(LoopKind::SccCall, &msg, u.span, &format!("declare `{name}` as `total fn`{or}"), &u.ambient, &u.ctx, u.div);
                 } else if let Some(Ty::Fn(_, _, row)) = self.out.expr_types.get(&u.expr_id).map(|t| self.s.zonk(t)) {
                     if !self.settle_hidden_label(&row, DIVERGE) {
                         let msg = format!("`{name}` might not terminate, so it can't be used at a total function type.");
@@ -2800,7 +3027,7 @@ impl<'r> Infer<'r> {
             let (labels, tail) = self.s.zonk(&Ty::Var(dt)).row_parts();
             self.check_declared_row(d, &labels, &tail);
             if let Ty::Var(v) = tail {
-                let want = if self.needs_div.contains(&d) && !labels.iter().any(|(l, _)| l == DIVERGE) {
+                let want = if !self.labels_off() && self.needs_div.contains(&d) && !labels.iter().any(|(l, _)| l == DIVERGE) {
                     Ty::RowExt(DIVERGE.into(), vec![], Box::new(Ty::RowEmpty))
                 } else {
                     Ty::RowEmpty
@@ -2991,7 +3218,7 @@ impl<'r> Infer<'r> {
                     name, name
                 ),
             };
-            self.require_div_in(&msg, h.span, &format!("do without handling `{name}` here"), &h.ambient, &h.ctx, h.div);
+            self.require_div_in(LoopKind::SelfRefEffect, &msg, h.span, &format!("do without handling `{name}` here"), &h.ambient, &h.ctx, h.div);
         }
         let out_ctor: Vec<Scheme> = self.out.ctor_schemes.clone();
         let fields_fn = move |c: CtorId, args: &[Ty]| -> Vec<Ty> {
@@ -3097,6 +3324,12 @@ impl<'r> Infer<'r> {
         }
         for t in self.out.pat_types.values_mut() {
             *t = z(t);
+        }
+        for wt in self.out.written_types.values_mut() {
+            wt.zonk(&mut z);
+        }
+        for wr in self.out.written_rows.values_mut() {
+            wr.zonk(&mut z);
         }
         let index = self.r.trait_named("Index");
         for (id, t) in std::mem::take(&mut self.element_reads) {
