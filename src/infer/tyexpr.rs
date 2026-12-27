@@ -258,15 +258,18 @@ impl<'r> Infer<'r> {
                 let t = self.tyvar_budget(v, m, scope, mode, rk, *vspan, budget);
                 let wa = match wscope.and_then(|ws| ws.get(v)) {
                     Some(WrittenArg::Row(r)) => WrittenArg::Row(r.clone()),
-                    _ => WrittenArg::Row(Some(t.clone())),
+                    _ => WrittenArg::Row(t.clone()),
                 };
                 (t, wa)
             }
-            TypeExpr::Infer(_) if mode != Mode::Fixed => (self.s.fresh(rk), WrittenArg::Row(None)),
+            TypeExpr::Infer(_) if mode != Mode::Fixed => {
+                let t = self.s.fresh(rk);
+                (t.clone(), WrittenArg::Row(t))
+            }
             other => {
                 let msg = format!("The parameter `{}` of `{}` is {}, but `{}` is a type.", param.map(|x| x.as_str()).unwrap_or("?"), owner, rk.describe(), crate::fmt::type_to_string(other));
                 self.error_in(m, "E_KIND_MISMATCH", other.span(), msg).hint = Some("Pass a row variable (such as `e`) for this parameter.".into());
-                (Ty::Error, WrittenArg::Row(None))
+                (Ty::Error, WrittenArg::Row(Ty::Error))
             }
         }
     }
@@ -415,9 +418,9 @@ impl<'r> Infer<'r> {
                         let t = self.tyvar_budget(v, m, scope, mode, Kind::RecordRow, *span, budget);
                         let wr = match wscope.and_then(|ws| ws.get(v)) {
                             Some(WrittenArg::Row(r)) => r.clone(),
-                            _ => Some(t.clone()),
+                            _ => t.clone(),
                         };
-                        (t, wr)
+                        (t, Some(wr))
                     }
                     None => (Ty::RowEmpty, None),
                 };
@@ -621,9 +624,9 @@ impl<'r> Infer<'r> {
                 let t = self.tyvar_budget(v, m, scope, mode, Kind::EffectRow, rw.span, budget);
                 let wt = match wscope.and_then(|ws| ws.get(v)) {
                     Some(WrittenArg::Row(r)) => r.clone(),
-                    _ => Some(t.clone()),
+                    _ => t.clone(),
                 };
-                (t, wt)
+                (t, Some(wt))
             }
             None => (Ty::RowEmpty, None),
         };
