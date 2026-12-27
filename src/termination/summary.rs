@@ -39,9 +39,6 @@ pub struct SummaryEdges {
     /// Interface slots paired with the nearest captured outer nodes (`2..mark`)
     /// they reach without passing through another captured node.
     pub to_captured: Vec<(usize, QId)>,
-    /// Direct seed reaching the summary's own sink (only for bodyless
-    /// declarations whose field marks contradict themselves).
-    pub seed_to_sink: Option<SeedInfo>,
 }
 
 /// Solved summary of a callable over its interface.
@@ -174,7 +171,6 @@ pub fn solve_summary_edges(
         to_must_finish,
         from_captured,
         to_captured,
-        seed_to_sink: None,
     }
 }
 
@@ -260,9 +256,6 @@ pub fn apply_summary(
     for &(i, cap) in &solved.to_captured {
         changed |= g.edge(fresh[i], cap, why);
     }
-    if let Some(seed) = solved.seed_to_sink {
-        changed |= g.seed(use_sink, seed);
-    }
     changed
 }
 
@@ -315,7 +308,7 @@ pub fn build_ctor_summary(
     let may_loop_bfs = cg.bfs_from(QId::MAY_LOOP);
     let empty_handed = HashSet::new();
     let mut scratch = StampBfs::new(cg.len() as usize);
-    let mut summary = solve_summary(
+    let summary = solve_summary(
         SummaryOrigin::Value(ValueRef::Ctor(ctor)),
         interface,
         params,
@@ -330,7 +323,11 @@ pub fn build_ctor_summary(
         &cg,
         &mut scratch,
     );
-    summary.solved.seed_to_sink = may_loop_bfs.first_seed_to(sink);
+    // Inference refuses a field written both `total` and with `Diverge`, so
+    // report rather than assume if a seed reaches the declaration's sink.
+    if may_loop_bfs.first_seed_to(sink).is_some() {
+        return Err(Unsupported::new("ctor_decl_total_diverge", line));
+    }
     Ok(summary)
 }
 

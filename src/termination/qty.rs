@@ -553,22 +553,25 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                                 let has_div = labels
                                     .iter()
                                     .any(|(l, _)| crate::types::label_base(l).0 == DIVERGE);
-                                if !has_div {
-                                    if let Ty::Gen(k) = tail {
-                                        match decl_args.get(k as usize) {
-                                            Some(QArg::EffectRow(q)) => *q,
-                                            _ => {
-                                                return Err(Unsupported::new(
-                                                    "decl_arg_mismatch",
-                                                    ctx.line,
-                                                ));
-                                            }
+                                if has_div {
+                                    return Err(Unsupported::new("decl_arg_mismatch", ctx.line));
+                                }
+                                match tail {
+                                    Ty::Gen(k) => match decl_args.get(k as usize) {
+                                        Some(QArg::EffectRow(q)) => *q,
+                                        _ => {
+                                            return Err(Unsupported::new(
+                                                "decl_arg_mismatch",
+                                                ctx.line,
+                                            ));
                                         }
-                                    } else {
-                                        g.fresh()
+                                    },
+                                    _ => {
+                                        return Err(Unsupported::new(
+                                            "decl_arg_mismatch",
+                                            ctx.line,
+                                        ));
                                     }
-                                } else {
-                                    g.fresh()
                                 }
                             } else {
                                 g.fresh()
