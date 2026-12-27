@@ -3214,6 +3214,20 @@ fn a_function_that_declares_no_effects_is_refused_when_a_closure_runs_its_effect
 }
 
 #[test]
+fn a_choice_between_closures_whose_effects_repeat_diverge_is_typed_in_either_order() {
+    // `h` runs a looping helper over `fallback`, then `go` itself loops, so
+    // the two closures have the same effects with `Diverge` once and twice.
+    let go = |first: &str, second: &str| {
+        format!(
+            "fn spin(k: () -> Int ! e) -> Int ! e {{ while false {{}}\n k() }}\nfn go(fallback) {{\n  let base = fallback()\n  let h = fn() {{ spin(fallback) }}\n  while false {{}}\n\
+  let next = if base > 0 {{ {first} }} else {{ {second} }}\n  next()\n}}\nfn main() ! Console {{ println(show(go(fn() {{ 2 }}))) }}\n"
+        )
+    };
+    assert_eq!(run_main(&go("fallback", "h")), "2\n");
+    assert_eq!(run_main(&go("h", "fallback")), "2\n");
+}
+
+#[test]
 fn a_closure_called_in_a_body_that_declares_no_effects_may_still_be_called_where_others_are_allowed() {
     // `double` is called in the body, then in a closure that performs an
     // effect the body handles.
