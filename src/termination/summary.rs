@@ -21,9 +21,11 @@ pub struct SummaryEdges {
     pub edges: Vec<(usize, usize)>,
     /// Input slot indices that reach the callable's sink or any nested sink.
     pub to_must_finish: Vec<usize>,
-    /// Captured outer nodes (`2..mark`) that flow into an interface slot.
+    /// Nearest recordable captured outer nodes (`2..mark`) that flow into an
+    /// interface slot without passing through another recordable captured node.
     pub from_captured: Vec<(QId, usize)>,
-    /// Interface slots that flow into a captured outer node (`2..mark`).
+    /// Interface slots paired with the nearest captured outer nodes (`2..mark`)
+    /// they reach without passing through another captured node.
     pub to_captured: Vec<(usize, QId)>,
 }
 
@@ -68,11 +70,19 @@ pub fn collect_interface_slots(interface: &QTy, mark: u32) -> Vec<(QId, bool)> {
 /// Solve the summary edges of a callable from the current constraint graph.
 ///
 /// - No summary seeds an input slot (`from_may_loop` records output slots only).
-/// - For a `total` callable's own slot, `from_may_loop` is omitted and
-///   `from_captured` retains only nodes in `handed_in` (inputs of enclosing
-///   callables); all other slots and parameter-to-own edges are kept in full.
-/// - `to_must_finish` records input slots reaching any sink in `nested_sinks`
-///   (the callable's own sink and every sink nested inside it).
+/// - `edges` and `to_must_finish` record full reachability from each interface
+///   slot, including paths through captured outer nodes. `to_must_finish`
+///   records input slots reaching any sink in `nested_sinks` (the callable's
+///   own sink and every sink nested inside it).
+/// - `to_captured` records only the nearest captured outer nodes (`2..mark`)
+///   reachable from each interface slot without passing through an earlier
+///   captured node.
+/// - `from_captured` records only the nearest recordable captured outer nodes
+///   reaching each interface slot without passing through an earlier recordable
+///   node. Every captured node is recordable except for a `total` callable's
+///   own slot, where `from_may_loop` is omitted and only captured nodes in
+///   `handed_in` (inputs of enclosing callables) are recordable; other captured
+///   nodes are traversed without being recorded.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_summary_edges(
     origin: SummaryOrigin,
@@ -100,11 +110,17 @@ pub fn solve_summary_edges(
         }
     }
 
+    let is_captured = |u: QId| u.0 >= 2 && u.0 < mark;
+
     let mut edges = Vec::new();
     let mut to_must_finish = Vec::new();
     let mut to_captured = Vec::new();
     for (i, &(src, is_input)) in slots.iter().enumerate() {
-        scratch.run_forward(g, src);
+        scratch.run_forward(g, src, is_captured);
+        for &u in scratch.stopped() {
+            to_captured.push((i, u));
+        }
+        scratch.continue_forward(g);
         for (j, &(dst, _)) in slots.iter().enumerate() {
             if i != j && scratch.reached(dst) {
                 edges.push((i, j));
@@ -113,27 +129,18 @@ pub fn solve_summary_edges(
         if is_input && nested_sinks.iter().any(|&sink| scratch.reached(sink)) {
             to_must_finish.push(i);
         }
-        if mark > 2 {
-            for &u in scratch.visited() {
-                if u.0 >= 2 && u.0 < mark {
-                    to_captured.push((i, u));
-                }
-            }
-        }
     }
 
     let mut from_captured = Vec::new();
     if mark > 2 && !slots.is_empty() {
         let rev = rev.expect("reverse adjacency required when mark > 2");
         for (j, &(dst, _)) in slots.iter().enumerate() {
-            scratch.run_reverse(rev, dst);
-            for &u in scratch.visited() {
-                if u.0 >= 2 && u.0 < mark {
-                    if is_total && dst == own && !handed_in.contains(&u) {
-                        continue;
-                    }
-                    from_captured.push((u, j));
-                }
+            let only_handed_in = is_total && dst == own;
+            scratch.run_reverse(rev, dst, |u| {
+                is_captured(u) && (!only_handed_in || handed_in.contains(&u))
+            });
+            for &u in scratch.stopped() {
+                from_captured.push((u, j));
             }
         }
     }
