@@ -660,9 +660,11 @@ fn outer() -> Int {
 }
 
 #[test]
-fn composes_total_and_diverge_on_written_function_types() {
+fn composes_total_and_diverge_on_a_written_declaration() {
+    // On a function type the two are refused where the type is read. On a
+    // declaration with a body the pass holds both against the function.
     let closed_div = "\
-fn outer(k: total () -> Int ! {Diverge}) {
+total fn outer() -> Int ! {Diverge} {
     1
 }
 ";
@@ -670,12 +672,12 @@ fn outer(k: total () -> Int ! {Diverge}) {
     assert!(r_closed.unsupported.is_empty(), "unexpected unsupported: {:?}", r_closed.unsupported);
     assert_eq!(owner_names(&r_closed), vec!["outer"]);
 
-    let open_div = "\
-fn outer(k: total () -> Int ! {Diverge | e}) {
+    let open = "\
+fn outer(k: total () -> Int ! {Stdout | e}) {
     1
 }
 ";
-    let (_, r_open) = check_labels_off(open_div);
+    let (_, r_open) = check_labels_off(open);
     assert!(
         r_open.unsupported.iter().any(|u| u.kind == "total_fn_type_open_row"),
         "expected total_fn_type_open_row, got {:?}",

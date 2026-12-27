@@ -228,3 +228,36 @@ fn main() -> Int { spin() }
         "labels-off check must still record the while loop site"
     );
 }
+
+#[test]
+fn written_total_with_diverge_is_refused_with_labels_off_too() {
+    // `total` and `Diverge` written on one function type or trait method:
+    // in declarations that no function uses, and in a signature.
+    let refused = [
+        "alias F = total () -> Int ! {Diverge}\nfn main() -> Int { 0 }\n",
+        "alias D = {Diverge}\nalias F = total () -> Int ! {D}\nfn main() -> Int { 0 }\n",
+        "type T = T(total () -> Int ! {Diverge})\nfn main() -> Int { 0 }\n",
+        "type T = A(Int) | B(total () -> Int ! {Diverge})\nfn main() -> Int { 0 }\n",
+        "struct S { f: total () -> Int ! {Diverge} }\nfn main() -> Int { 0 }\n",
+        "type B[a] = B(a)\ntype W = W(B[total () -> Int ! {Diverge}])\nfn main() -> Int { 0 }\n",
+        "cap effect Ask { ask(k: total () -> Int ! {Diverge}) -> Int }\nfn main() -> Int { 0 }\n",
+        "trait Run[a] { total fn run(x: a) -> Int ! {Diverge} }\nfn main() -> Int { 0 }\n",
+        "fn h(k: total () -> Int ! {Diverge}) -> Int { 0 }\nfn main() -> Int { 0 }\n",
+        "fn h(k: total () -> Int ! {Diverge | e}) -> Int { 0 }\nfn main() -> Int { 0 }\n",
+    ];
+    for src in refused {
+        for (mode, checked) in [
+            ("ordinary", driver::check(parse_one(src))),
+            ("labels off", driver::check_labels_off(parse_one(src))),
+        ] {
+            let not_total = checked.diagnostics.iter().filter(|d| d.code == "E_NOT_TOTAL").count();
+            assert_eq!(not_total, 1, "{mode} check of:\n{src}{:?}", checked.diagnostics);
+        }
+    }
+
+    // Each written alone, the two stand.
+    let accepted = "alias F = total () -> Int\ntype T = T(total () -> Int, () -> Int ! {Diverge})\ntrait Run[a] { total fn run(x: a) -> Int }\nfn main() -> Int { 0 }\n";
+    for checked in [driver::check(parse_one(accepted)), driver::check_labels_off(parse_one(accepted))] {
+        assert!(!checked.diagnostics.iter().any(|d| d.is_error()), "{:?}", checked.diagnostics);
+    }
+}
