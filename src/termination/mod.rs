@@ -18,12 +18,12 @@ use crate::resolve::{DefKind, Resolved, DEFAULT_PREFIX};
 use crate::span::{SourceId, SourceMap};
 use crate::types::{Ty, DIVERGE};
 
-use graph::{Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
-use judge::Objection;
+use graph::{Graph, QId, SeedInfo, SeedKind, StampBfs, SummaryOrigin};
+use judge::{judge_owner, Objection};
 use qty::{zonk_ty, zonk_tys, QTy};
-use summary::{solve_summary, Summary};
+use summary::{apply_summary, solve_summary, solve_summary_edges, Summary};
 use walk::{
-    is_closed_total_fn, judge_and_close_callable, prepare_callable, BodyWalker, CallableSpec,
+    is_closed_total_fn, prepare_callable, BodyWalker, CallableId, CallableSpec, GroupState,
     PreparedCallable,
 };
 
@@ -171,6 +171,15 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         }
     }
 
+    out.objections.sort_by(|a, b| {
+        (a.owner_source, a.owner_span.start, a.owner_span.end, a.owner_name.as_str()).cmp(&(
+            b.owner_source,
+            b.owner_span.start,
+            b.owner_span.end,
+            b.owner_name.as_str(),
+        ))
+    });
+
     out
 }
 
@@ -186,11 +195,12 @@ fn analyze_scc(
     out: &mut CheckResult,
 ) {
     let mut g = Graph::new();
+    let mut group = GroupState::new();
     let empty_gen = HashMap::new();
-    let mut specs: Vec<(DefId, CallableSpec<'_>)> = Vec::with_capacity(members.len());
-    let mut scc_sigs: HashMap<DefId, PreparedCallable> = HashMap::with_capacity(members.len());
+    let mut top_entries: Vec<(DefId, CallableId, CallableSpec<'_>, PreparedCallable)> =
+        Vec::with_capacity(members.len());
 
-    // Pass 1: build the descriptor and qualified interface for each member.
+    // Pass 1: prepare and register each top-level member of the group.
     for &d in members {
         let di = r.def(d);
         let f = r.fn_decl(d).expect("user fn has FnDecl");
@@ -231,7 +241,7 @@ fn analyze_scc(
         });
 
         let spec = CallableSpec {
-            origin: Some(SummaryOrigin::Def(d)),
+            origin: SummaryOrigin::Def(d),
             name: &f.name,
             name_span: f.name_span,
             source: di.source,
@@ -248,7 +258,6 @@ fn analyze_scc(
             own_params,
             next_param_idx: sc.kinds.len() as u32,
             capture_mark: 2,
-            self_binder: None,
         };
         let prep = match prepare_callable(
             &spec,
@@ -265,69 +274,128 @@ fn analyze_scc(
                 return;
             }
         };
-        scc_sigs.insert(d, prep);
-        specs.push((d, spec));
+        let cid = group.register_callable(&spec, &prep, None, HashSet::new());
+        group.scc_defs.insert(d, cid);
+        top_entries.push((d, cid, spec, prep));
     }
 
-    // Pass 2: walk every member's body in the shared SCC graph.
-    for &(d, ref spec) in &specs {
-        let prep = &scc_sigs[&d];
+    // Pass 2: walk every member's body once, recording nested callables and uses.
+    for &(_, cid, ref spec, ref prep) in &top_entries {
         let mut walker = BodyWalker {
             r,
             t,
             sources,
             source: spec.source,
             summaries,
-            scc_sigs: &scc_sigs,
+            group: &mut group,
             loop_sites_by_owner,
             visited_owners,
             g: &mut g,
+            current_callable: None,
+            current_handed_in: HashSet::new(),
+            active_local_fns: HashMap::new(),
             gen_map: HashMap::new(),
             next_param_idx: 0,
             ambient: QId::FINISHES,
             ret_target: QTy::Plain,
             must_finish: prep.must_finish,
             env: HashMap::new(),
-            local_summaries: HashMap::new(),
-            let_fn_aliases: HashMap::new(),
-            objections: &mut out.objections,
+            let_fn_bindings: HashMap::new(),
             unsupported: &mut out.unsupported,
         };
-        walker.walk_callable_body(spec, prep);
+        walker.walk_callable_body(cid, spec, prep);
         if !out.unsupported.is_empty() {
             return;
         }
     }
 
-    // Pass 3: judge each member and wire closed-owner edges for accepted ones.
-    let may_loop_bfs = g.bfs_from(QId::MAY_LOOP);
-    let mut refused: HashSet<DefId> = HashSet::new();
-    for &(d, ref spec) in &specs {
-        let prep = &scc_sigs[&d];
-        if judge_and_close_callable(spec, prep, &may_loop_bfs, sources, &mut g, &mut out.objections)
-        {
-            refused.insert(d);
+    // Precompute nested sinks per callable and uses indexed by callee.
+    let n_callables = group.callables.len();
+    let mut nested_sinks: Vec<Vec<QId>> = vec![Vec::new(); n_callables];
+    for rec in &group.callables {
+        let mut cur = Some(rec.id);
+        while let Some(cid) = cur {
+            nested_sinks[cid.0].push(rec.sink);
+            cur = group.callables[cid.0].parent;
+        }
+    }
+    let mut uses_by_callee: Vec<Vec<usize>> = vec![Vec::new(); n_callables];
+    for (idx, u) in group.uses.iter().enumerate() {
+        uses_by_callee[u.callee.0].push(idx);
+    }
+    let any_local_used = group.callables.iter().any(|c| c.has_use && c.mark > 2);
+
+    // Pass 3: iteratively recompute summaries and apply them to recorded uses
+    // until no new edge is added.
+    let mut scratch = StampBfs::new(g.len() as usize);
+    loop {
+        let may_loop_bfs = g.bfs_from(QId::MAY_LOOP);
+        let rev = any_local_used.then(|| g.reverse_adj());
+        let mut changed = false;
+        for rec in &group.callables {
+            if !rec.has_use {
+                continue;
+            }
+            let solved = solve_summary_edges(
+                rec.origin,
+                &rec.slots,
+                rec.own,
+                rec.is_total,
+                &rec.handed_in,
+                &nested_sinks[rec.id.0],
+                rec.mark,
+                &may_loop_bfs,
+                rev.as_deref(),
+                &g,
+                &mut scratch,
+            );
+            for &use_idx in &uses_by_callee[rec.id.0] {
+                let u = &group.uses[use_idx];
+                changed |= apply_summary(&solved, &u.fresh_slots, u.sink, u.span, &mut g);
+            }
+        }
+        if !changed {
+            break;
         }
     }
 
-    // Pass 4: extract solved summaries for every member of the SCC.
-    let active_sinks: Vec<QId> = members
-        .iter()
-        .filter(|d| !refused.contains(d))
-        .map(|d| scc_sigs[d].must_finish)
-        .collect();
-    for &d in members {
-        let prep = &scc_sigs[&d];
+    // Pass 4: judge every callable once on the finished graph, then save the
+    // finalized summaries of the top-level members for later groups.
+    let final_bfs = g.bfs_from(QId::MAY_LOOP);
+    for rec in &group.callables {
+        let targets: &[QId] = if rec.is_total {
+            &[rec.own, rec.sink]
+        } else {
+            &[rec.sink]
+        };
+        if let Some(obj) = judge_owner(
+            &final_bfs,
+            targets,
+            &rec.name,
+            rec.source,
+            rec.name_span,
+            sources,
+        ) {
+            out.objections.push(obj);
+        }
+    }
+
+    for &(d, cid, _, _) in &top_entries {
+        let rec = &group.callables[cid.0];
         let summary = solve_summary(
-            SummaryOrigin::Def(d),
-            prep.interface.clone(),
-            prep.own_params.clone(),
-            prep.own,
-            &active_sinks,
-            prep.mark,
-            refused.contains(&d),
-            &may_loop_bfs,
+            rec.origin,
+            rec.interface.clone(),
+            rec.own_params.clone(),
+            rec.slots.clone(),
+            rec.own,
+            rec.is_total,
+            &rec.handed_in,
+            &nested_sinks[rec.id.0],
+            rec.mark,
+            &final_bfs,
+            None,
             &g,
+            &mut scratch,
         );
         summaries.insert(d, summary);
     }

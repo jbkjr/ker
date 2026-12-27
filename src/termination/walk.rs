@@ -1,10 +1,10 @@
 //! AST walk and shared callable analysis for the termination pass.
 //!
 //! All four callable forms (top-level `fn`, local `fn`, `let`-bound lambda,
-//! and anonymous lambda) go through the same preparation, body walk, judging,
-//! closed-owner wiring, and summary pipeline. Every match over `ExprKind`,
-//! `Stmt`, and `PatKind` is exhaustive with no wildcard arm so every unhandled
-//! construct reports an explicit `Unsupported`.
+//! and anonymous lambda) go through the same preparation, body walk, and
+//! group-level summary closure and judging pipeline. Every match over
+//! `ExprKind`, `Stmt`, and `PatKind` is exhaustive with no wildcard arm so
+//! every unhandled construct reports an explicit `Unsupported`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,17 +15,130 @@ use crate::resolve::{BuiltinFn, LocalId, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{Kind, Ty};
 
-use super::graph::{BfsTree, EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
-use super::judge::{judge_owner, Objection};
+use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{classify_written_mark, qualify_ty, qualify_type_args, zonk_ty, zonk_tys, QTy, QualCtx};
 use super::sub::sub;
-use super::summary::{instantiate_summary, solve_summary, FnAlias, Summary};
+use super::summary::{allocate_copy, collect_interface_slots, instantiate_summary, Summary};
 use super::Unsupported;
+
+/// Index of a callable record inside one SCC's [`GroupState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CallableId(pub usize);
+
+/// Recorded callable in the current recursive group (top-level `fn`, local
+/// `fn`, `let`-bound lambda, or anonymous lambda).
+pub struct CallableRecord {
+    pub id: CallableId,
+    pub origin: SummaryOrigin,
+    pub name: String,
+    pub name_span: Span,
+    pub source: SourceId,
+    pub is_total: bool,
+    pub is_closed: bool,
+    pub interface: QTy,
+    /// Unique interface qualifier slots (`>= mark`), each paired with `is_input`.
+    pub slots: Vec<(QId, bool)>,
+    pub own: QId,
+    pub sink: QId,
+    pub mark: u32,
+    pub own_params: Vec<(u32, Kind)>,
+    pub parent: Option<CallableId>,
+    /// Input slots of the real interfaces of every enclosing callable.
+    pub handed_in: HashSet<QId>,
+    /// Whether at least one use of this callable was recorded in the group.
+    pub has_use: bool,
+}
+
+/// One recorded use of a callable in the current group, whose fresh slot copy
+/// receives summary edges during iterative group closure.
+pub struct RecordedUse {
+    pub callee: CallableId,
+    pub fresh_slots: Vec<QId>,
+    pub sink: QId,
+    pub span: Span,
+}
+
+/// All callables and uses recorded while walking one recursive group.
+#[derive(Default)]
+pub struct GroupState {
+    pub callables: Vec<CallableRecord>,
+    pub uses: Vec<RecordedUse>,
+    /// Top-level members of the current SCC -> their [`CallableId`].
+    pub scc_defs: HashMap<DefId, CallableId>,
+    /// Local `fn` binders in the current SCC -> their [`CallableId`].
+    pub local_fns: HashMap<NodeId, CallableId>,
+}
+
+impl GroupState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_callable(
+        &mut self,
+        spec: &CallableSpec<'_>,
+        prep: &PreparedCallable,
+        parent: Option<CallableId>,
+        handed_in: HashSet<QId>,
+    ) -> CallableId {
+        let id = CallableId(self.callables.len());
+        let slots = collect_interface_slots(&prep.interface, prep.mark);
+        self.callables.push(CallableRecord {
+            id,
+            origin: spec.origin,
+            name: spec.name.to_string(),
+            name_span: spec.name_span,
+            source: spec.source,
+            is_total: spec.is_total,
+            is_closed: spec.is_closed,
+            interface: prep.interface.clone(),
+            slots,
+            own: prep.own,
+            sink: prep.must_finish,
+            mark: prep.mark,
+            own_params: prep.own_params.clone(),
+            parent,
+            handed_in,
+            has_use: false,
+        });
+        id
+    }
+}
+
+/// Target of a `let`-bound function or lambda so each use allocates its own copy.
+#[derive(Clone, Debug)]
+pub enum FnTarget {
+    /// Function from an earlier SCC (summary already finalized).
+    PrevDef { def: DefId, val_expr_id: NodeId },
+    /// Callable in the current group (top-level peer, local `fn`, or `let`-lambda).
+    Group { id: CallableId, val_expr_id: Option<NodeId>, is_local: bool },
+}
+
+/// Type annotation written on a `let`-bound function or lambda, re-applied
+/// afresh at the `let` and at every use, judged in the callable holding the `let`.
+#[derive(Clone, Debug)]
+pub struct LetAnn {
+    pub pat_ty: Ty,
+    pub written: WrittenTy,
+    pub ann_span: Span,
+    pub let_span: Span,
+    pub let_sink: QId,
+    pub let_source: SourceId,
+    pub let_gen_map: HashMap<Ty, u32>,
+}
+
+/// A `let`-bound lambda or function alias, optionally wrapped in one or more
+/// `let` annotations.
+#[derive(Clone, Debug)]
+pub struct FnBinding {
+    pub target: FnTarget,
+    pub anns: Vec<LetAnn>,
+}
 
 /// Description of one callable (top-level `fn`, local `fn`, `let`-bound
 /// lambda, or anonymous lambda) fed into the shared analysis pipeline.
 pub struct CallableSpec<'a> {
-    pub origin: Option<SummaryOrigin>,
+    pub origin: SummaryOrigin,
     pub name: &'a str,
     pub name_span: Span,
     pub source: SourceId,
@@ -48,9 +161,6 @@ pub struct CallableSpec<'a> {
     /// Watermark below which nodes are captured outer nodes (`2` for top-level
     /// definitions, `g.len()` before preparation for local callables).
     pub capture_mark: u32,
-    /// If `Some(id)`, bind the callable's own interface inside its body for
-    /// direct recursion.
-    pub self_binder: Option<NodeId>,
 }
 
 /// Qualified interface and metadata prepared for one callable before walking
@@ -192,6 +302,9 @@ pub fn prepare_callable(
         g.seed(qown, seed);
     }
     seed_loop_sites(loop_sites_by_owner, spec.loop_owner, qown, g);
+    if spec.is_closed {
+        g.edge(qown, must_finish, EdgeWhy::ClosedOwner(spec.name_span));
+    }
 
     let interface = QTy::Fn { params: qparams.clone(), ret: Box::new(qret.clone()), own: qown };
     Ok(PreparedCallable {
@@ -207,35 +320,6 @@ pub fn prepare_callable(
     })
 }
 
-/// Judge a callable against `bfs` (rooted at `QId::MAY_LOOP`), then wire the
-/// closed-owner edge `own -> must_finish` if it was not refused.
-///
-/// The same order is used for every callable kind (top-level `fn`, local `fn`,
-/// `let`-bound lambda, and anonymous lambda). Returns whether the callable was
-/// refused.
-pub fn judge_and_close_callable(
-    spec: &CallableSpec<'_>,
-    prep: &PreparedCallable,
-    bfs: &BfsTree,
-    sources: &SourceMap,
-    g: &mut Graph,
-    objections: &mut Vec<Objection>,
-) -> bool {
-    let targets: &[QId] = if spec.is_total {
-        &[prep.own, prep.must_finish]
-    } else {
-        &[prep.must_finish]
-    };
-    if let Some(obj) = judge_owner(bfs, targets, spec.name, spec.source, spec.name_span, sources) {
-        objections.push(obj);
-        return true;
-    }
-    if spec.is_closed {
-        g.edge(prep.own, prep.must_finish, EdgeWhy::ClosedOwner(spec.name_span));
-    }
-    false
-}
-
 /// Walk the body of one definition (and any nested local `fn`s or lambdas)
 /// within the current SCC's graph.
 pub struct BodyWalker<'a> {
@@ -244,19 +328,20 @@ pub struct BodyWalker<'a> {
     pub sources: &'a SourceMap,
     pub source: SourceId,
     pub summaries: &'a HashMap<DefId, Summary>,
-    pub scc_sigs: &'a HashMap<DefId, PreparedCallable>,
+    pub group: &'a mut GroupState,
     pub loop_sites_by_owner: &'a HashMap<LoopOwner, Vec<&'a LoopSite>>,
     pub visited_owners: &'a mut HashSet<LoopOwner>,
     pub g: &'a mut Graph,
+    pub current_callable: Option<CallableId>,
+    pub current_handed_in: HashSet<QId>,
+    pub active_local_fns: HashMap<CallableId, NodeId>,
     pub gen_map: HashMap<Ty, u32>,
     pub next_param_idx: u32,
     pub ambient: QId,
     pub ret_target: QTy,
     pub must_finish: QId,
     pub env: HashMap<NodeId, QTy>,
-    pub local_summaries: HashMap<NodeId, Summary>,
-    pub let_fn_aliases: HashMap<NodeId, FnAlias>,
-    pub objections: &'a mut Vec<Objection>,
+    pub let_fn_bindings: HashMap<NodeId, FnBinding>,
     pub unsupported: &'a mut Vec<Unsupported>,
 }
 
@@ -305,20 +390,30 @@ impl<'a> BodyWalker<'a> {
 
     /// Walk `spec.body` in the prepared callable's environment, fit its tail
     /// into `prep.ret`, and restore the enclosing walker state.
-    pub fn walk_callable_body(&mut self, spec: &CallableSpec<'_>, prep: &PreparedCallable) {
+    pub fn walk_callable_body(
+        &mut self,
+        cid: CallableId,
+        spec: &CallableSpec<'_>,
+        prep: &PreparedCallable,
+    ) {
+        let saved_callable = self.current_callable;
+        let saved_handed_in = self.current_handed_in.clone();
         let saved_ambient = self.ambient;
         let saved_ret = std::mem::replace(&mut self.ret_target, prep.ret.clone());
         let saved_must_finish = self.must_finish;
         let saved_gen_map = std::mem::replace(&mut self.gen_map, prep.gen_map.clone());
         let saved_next_param = self.next_param_idx;
 
+        self.current_callable = Some(cid);
+        for &(q, is_input) in &self.group.callables[cid.0].slots {
+            if is_input {
+                self.current_handed_in.insert(q);
+            }
+        }
         self.ambient = prep.own;
         self.must_finish = prep.must_finish;
         self.next_param_idx = prep.next_param_idx;
 
-        let prev_self = spec
-            .self_binder
-            .map(|id| (id, self.env.insert(id, prep.interface.clone())));
         let mut saved_params = Vec::with_capacity(spec.params.len());
         for (p, pq) in spec.params.iter().zip(prep.params.iter()) {
             saved_params.push((p.id, self.env.insert(p.id, pq.clone())));
@@ -337,16 +432,8 @@ impl<'a> BodyWalker<'a> {
                 }
             }
         }
-        if let Some((id, old)) = prev_self {
-            match old {
-                Some(q) => {
-                    self.env.insert(id, q);
-                }
-                None => {
-                    self.env.remove(&id);
-                }
-            }
-        }
+        self.current_callable = saved_callable;
+        self.current_handed_in = saved_handed_in;
         self.ambient = saved_ambient;
         self.ret_target = saved_ret;
         self.must_finish = saved_must_finish;
@@ -354,9 +441,14 @@ impl<'a> BodyWalker<'a> {
         self.next_param_idx = saved_next_param;
     }
 
-    /// Shared end-to-end analysis for any local callable (local `fn`,
-    /// `let`-bound lambda, or anonymous lambda).
-    fn analyze_local_callable(&mut self, spec: &CallableSpec<'_>, save_summary: bool) -> QTy {
+    /// Shared preparation, registration, and body walk for any local callable
+    /// (local `fn`, `let`-bound lambda, or anonymous lambda). Returns its
+    /// recorded [`CallableId`]; the caller decides when copies are allocated.
+    fn analyze_local_callable(
+        &mut self,
+        spec: &CallableSpec<'_>,
+        local_fn_binder: Option<NodeId>,
+    ) -> Option<CallableId> {
         let prep = match prepare_callable(
             spec,
             &self.gen_map,
@@ -369,41 +461,72 @@ impl<'a> BodyWalker<'a> {
             Ok(p) => p,
             Err(u) => {
                 self.unsupported.push(u);
-                return QTy::Plain;
+                return None;
             }
         };
 
-        let outer_must_finish = self.must_finish;
-        self.walk_callable_body(spec, &prep);
+        let cid = self.group.register_callable(
+            spec,
+            &prep,
+            self.current_callable,
+            self.current_handed_in.clone(),
+        );
+        if let Some(binder) = local_fn_binder {
+            self.group.local_fns.insert(binder, cid);
+            self.active_local_fns.insert(cid, binder);
+        }
+        self.walk_callable_body(cid, spec, &prep);
+        if local_fn_binder.is_some() {
+            self.active_local_fns.remove(&cid);
+        }
+        Some(cid)
+    }
 
-        let bfs = self.g.bfs_from(QId::MAY_LOOP);
-        let refused = judge_and_close_callable(spec, &prep, &bfs, self.sources, self.g, self.objections);
-
-        // Solve any local summary BEFORE wiring `prep.must_finish -> outer_must_finish`
-        // so `to_must_finish` stays separate from `to_captured`.
-        if save_summary {
-            if let Some(origin @ SummaryOrigin::Local(binder)) = spec.origin {
-                let sinks: &[QId] = if refused { &[] } else { &[prep.must_finish] };
-                let summary = solve_summary(
-                    origin,
-                    prep.interface.clone(),
-                    prep.own_params.clone(),
-                    prep.own,
-                    sinks,
-                    prep.mark,
-                    refused,
-                    &bfs,
-                    self.g,
-                );
-                self.local_summaries.insert(binder, summary);
+    /// Allocate a fresh interface copy for a callable in the current group and
+    /// record the use so iterative closure applies its summary edges.
+    fn use_group_callable(
+        &mut self,
+        callee: CallableId,
+        inst_args: &[Ty],
+        use_sink: QId,
+        span: Span,
+    ) -> QTy {
+        let line = self.line(span);
+        let mut ctx = QualCtx {
+            gen_map: &self.gen_map,
+            must_finish: use_sink,
+            source: self.source,
+            span,
+            line,
+        };
+        let rec = &self.group.callables[callee.0];
+        match allocate_copy(&rec.interface, &rec.slots, &rec.own_params, inst_args, &mut ctx, self.g)
+        {
+            Ok((qty, fresh_slots)) => {
+                self.group.callables[callee.0].has_use = true;
+                self.group.uses.push(RecordedUse { callee, fresh_slots, sink: use_sink, span });
+                qty
+            }
+            Err(u) => {
+                self.unsupported.push(u);
+                QTy::Plain
             }
         }
+    }
 
-        if !refused {
-            self.g.edge(prep.must_finish, outer_must_finish, EdgeWhy::ClosedOwner(spec.name_span));
+    fn local_fn_inst_args(&self, callee: CallableId, expr_id: NodeId) -> Vec<Ty> {
+        if let Some(vs) = self.t.local_insts.get(&expr_id) {
+            return zonk_tys(self.t, vs);
         }
-
-        prep.interface
+        // A recursive self-use inside a generalized local `fn`'s own body is
+        // monomorphic at that function's own body variables (recorded in
+        // `local_schemes` rather than `local_insts`).
+        if let Some(&binder) = self.active_local_fns.get(&callee) {
+            if let Some(gens) = self.t.local_schemes.get(&binder) {
+                return gens.iter().map(|&v| zonk_ty(self.t, &Ty::Var(v))).collect();
+            }
+        }
+        Vec::new()
     }
 
     pub fn walk_block(&mut self, b: &Block) -> QTy {
@@ -430,20 +553,48 @@ impl<'a> BodyWalker<'a> {
     }
 
     fn walk_let(&mut self, pat: &Pat, ty: Option<&TypeExpr>, value: &Expr, span: Span) {
-        // An unannotated `let` bound to a lambda or a function name gets its
-        // own copy of the function's interface qualifiers at each use.
-        if ty.is_none() {
-            if let PatKind::Var(_) = &pat.kind {
-                if let ExprKind::Lambda(params, body) = &value.kind {
-                    self.walk_lambda_callable(value, params, body, Some(pat.id));
-                    return;
-                }
-                if let ExprKind::Var(_) = &value.kind {
-                    if let Some(alias) = self.try_fn_alias(value) {
-                        self.let_fn_aliases.insert(pat.id, alias);
+        // A `Var`-pattern `let` bound to a lambda or a function name keeps
+        // per-use copies even when annotated: each use (and the `let` itself
+        // once, when annotated) gets a fresh copy fitted into a fresh reading
+        // of the annotation against the enclosing callable's sink.
+        if let PatKind::Var(_) = &pat.kind {
+            let fn_binding = match &value.kind {
+                ExprKind::Lambda(params, body) => self.walk_lambda_def(value, params, body).map(|id| {
+                    FnBinding {
+                        target: FnTarget::Group { id, val_expr_id: None, is_local: true },
+                        anns: Vec::new(),
+                    }
+                }),
+                ExprKind::Var(_) => self.try_fn_alias(value),
+                _ => None,
+            };
+            if let Some(mut binding) = fn_binding {
+                if let Some(te) = ty {
+                    let Some(pat_ty) = self.t.pat_types.get(&pat.id).cloned() else {
+                        self.note_unsupported("missing_pat_type", pat.span);
                         return;
+                    };
+                    let Some(written) = self.t.written_types.get(&WrittenKey::LocalLet(pat.id)).cloned()
+                    else {
+                        self.note_unsupported("missing_written_type", te.span());
+                        return;
+                    };
+                    if !matches!(written, WrittenTy::Infer) {
+                        binding.anns.push(LetAnn {
+                            pat_ty,
+                            written,
+                            ann_span: te.span(),
+                            let_span: span,
+                            let_sink: self.must_finish,
+                            let_source: self.source,
+                            let_gen_map: self.gen_map.clone(),
+                        });
+                        // Check the annotation once at the `let`, used or not.
+                        let _ = self.instantiate_fn_binding(&binding, span);
                     }
                 }
+                self.let_fn_bindings.insert(pat.id, binding);
+                return;
             }
         }
 
@@ -466,16 +617,47 @@ impl<'a> BodyWalker<'a> {
         self.bind_pat(pat, &bound_qty);
     }
 
-    fn try_fn_alias(&self, value: &Expr) -> Option<FnAlias> {
-        match self.r.res.get(&value.id).copied()? {
-            Res::Value(ValueRef::Def(d)) if self.summaries.contains_key(&d) => {
-                Some(FnAlias::Def { def: d, val_expr_id: value.id })
+    fn try_fn_alias(&self, value: &Expr) -> Option<FnBinding> {
+        let res = self.r.res.get(&value.id).copied()?;
+        match res {
+            Res::Value(v) => {
+                let v = match self.t.insts.get(&value.id).map(|i| i.target) {
+                    Some(Target::Value(actual)) => actual,
+                    _ => v,
+                };
+                if let ValueRef::Def(d) = v {
+                    if self.summaries.contains_key(&d) {
+                        return Some(FnBinding {
+                            target: FnTarget::PrevDef { def: d, val_expr_id: value.id },
+                            anns: Vec::new(),
+                        });
+                    }
+                    if let Some(&id) = self.group.scc_defs.get(&d) {
+                        return Some(FnBinding {
+                            target: FnTarget::Group {
+                                id,
+                                val_expr_id: Some(value.id),
+                                is_local: false,
+                            },
+                            anns: Vec::new(),
+                        });
+                    }
+                }
+                None
             }
-            Res::Local(LocalId(b)) if self.local_summaries.contains_key(&b) => {
-                Some(FnAlias::Local { binder: b, val_expr_id: value.id })
+            Res::Local(LocalId(b)) => {
+                if let Some(&id) = self.group.local_fns.get(&b) {
+                    return Some(FnBinding {
+                        target: FnTarget::Group {
+                            id,
+                            val_expr_id: Some(value.id),
+                            is_local: true,
+                        },
+                        anns: Vec::new(),
+                    });
+                }
+                self.let_fn_bindings.get(&b).cloned()
             }
-            Res::Local(LocalId(b)) => self.let_fn_aliases.get(&b).cloned(),
-            _ => None,
         }
     }
 
@@ -509,25 +691,17 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    fn walk_lambda_callable(
-        &mut self,
-        lam_expr: &Expr,
-        params: &[Param],
-        body: &Block,
-        let_binder: Option<NodeId>,
-    ) -> QTy {
-        let Some(lam_ty) = self.expr_ty(lam_expr.id, lam_expr.span) else {
-            return QTy::Plain;
-        };
+    fn walk_lambda_def(&mut self, lam_expr: &Expr, params: &[Param], body: &Block) -> Option<CallableId> {
+        let lam_ty = self.expr_ty(lam_expr.id, lam_expr.span)?;
         let (param_tys, ret_ty) = match lam_ty {
             Ty::Fn(ps, rt, _) => (ps, *rt),
             _ => {
                 self.note_unsupported("lambda_non_fn", lam_expr.span);
-                return QTy::Plain;
+                return None;
             }
         };
         let spec = CallableSpec {
-            origin: let_binder.map(SummaryOrigin::Local),
+            origin: SummaryOrigin::Local(lam_expr.id),
             name: "<lambda>",
             name_span: lam_expr.span,
             source: self.source,
@@ -544,9 +718,8 @@ impl<'a> BodyWalker<'a> {
             own_params: Vec::new(),
             next_param_idx: self.next_param_idx,
             capture_mark: self.g.len(),
-            self_binder: None,
         };
-        self.analyze_local_callable(&spec, let_binder.is_some())
+        self.analyze_local_callable(&spec, None)
     }
 
     fn walk_local_fn(&mut self, f: &FnDecl) {
@@ -585,7 +758,7 @@ impl<'a> BodyWalker<'a> {
             span: f.name_span,
         });
         let spec = CallableSpec {
-            origin: Some(SummaryOrigin::Local(f.id)),
+            origin: SummaryOrigin::Local(f.id),
             name: &f.name,
             name_span: f.name_span,
             source: self.source,
@@ -602,9 +775,8 @@ impl<'a> BodyWalker<'a> {
             own_params,
             next_param_idx,
             capture_mark: self.g.len(),
-            self_binder: Some(f.id),
         };
-        let _ = self.analyze_local_callable(&spec, true);
+        let _ = self.analyze_local_callable(&spec, Some(f.id));
     }
 
     pub fn walk_expr(&mut self, e: &Expr) -> QTy {
@@ -627,7 +799,10 @@ impl<'a> BodyWalker<'a> {
             ExprKind::Binary(BinOp::Pipe, lhs, rhs) => self.walk_pipe(e, lhs, rhs),
             ExprKind::Binary(op, lhs, rhs) => self.walk_binary(e, *op, lhs, rhs),
             ExprKind::Unary(op, inner) => self.walk_unary(e, *op, inner),
-            ExprKind::Lambda(params, body) => self.walk_lambda_callable(e, params, body, None),
+            ExprKind::Lambda(params, body) => match self.walk_lambda_def(e, params, body) {
+                Some(cid) => self.use_group_callable(cid, &[], self.must_finish, e.span),
+                None => QTy::Plain,
+            },
             ExprKind::If(cond, then_b, else_e) => {
                 let _ = self.walk_expr(cond);
                 let Some(res_ty) = self.expr_ty(e.id, e.span) else {
@@ -813,17 +988,12 @@ impl<'a> BodyWalker<'a> {
                     self.note_unsupported("resume_value", e.span);
                     return QTy::Plain;
                 }
-                if let Some(summary) = self.local_summaries.get(&b).cloned() {
-                    let args = self
-                        .t
-                        .local_insts
-                        .get(&e.id)
-                        .map(|vs| zonk_tys(self.t, vs))
-                        .unwrap_or_default();
-                    return self.inst_summary(&summary, &args, e.span);
+                if let Some(&cid) = self.group.local_fns.get(&b) {
+                    let args = self.local_fn_inst_args(cid, e.id);
+                    return self.use_group_callable(cid, &args, self.must_finish, e.span);
                 }
-                if let Some(alias) = self.let_fn_aliases.get(&b).cloned() {
-                    return self.inst_fn_alias(&alias, e.span);
+                if let Some(binding) = self.let_fn_bindings.get(&b).cloned() {
+                    return self.instantiate_fn_binding(&binding, e.span);
                 }
                 if let Some(q) = self.env.get(&b) {
                     return q.clone();
@@ -835,11 +1005,11 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    fn inst_summary(&mut self, summary: &Summary, args: &[Ty], span: Span) -> QTy {
+    fn inst_summary(&mut self, summary: &Summary, args: &[Ty], use_sink: QId, span: Span) -> QTy {
         let line = self.line(span);
         let mut ctx = QualCtx {
             gen_map: &self.gen_map,
-            must_finish: self.must_finish,
+            must_finish: use_sink,
             source: self.source,
             span,
             line,
@@ -853,30 +1023,55 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    fn inst_fn_alias(&mut self, alias: &FnAlias, span: Span) -> QTy {
-        match alias {
-            FnAlias::Def { def, val_expr_id } => {
-                let Some(summary) = self.summaries.get(def).cloned() else {
-                    self.note_unsupported("unsummarized_alias_def", span);
+    fn instantiate_fn_binding(&mut self, binding: &FnBinding, use_span: Span) -> QTy {
+        let copy_sink = binding
+            .anns
+            .first()
+            .map(|a| a.let_sink)
+            .unwrap_or(self.must_finish);
+        let mut cur = match binding.target {
+            FnTarget::PrevDef { def, val_expr_id } => {
+                let Some(summary) = self.summaries.get(&def).cloned() else {
+                    self.note_unsupported("unsummarized_alias_def", use_span);
                     return QTy::Plain;
                 };
-                let args = self.t.insts.get(val_expr_id).map(|i| i.args.as_slice()).unwrap_or(&[]);
-                self.inst_summary(&summary, args, span)
+                let args = self.t.insts.get(&val_expr_id).map(|i| i.args.as_slice()).unwrap_or(&[]);
+                self.inst_summary(&summary, args, copy_sink, use_span)
             }
-            FnAlias::Local { binder, val_expr_id } => {
-                let Some(summary) = self.local_summaries.get(binder).cloned() else {
-                    self.note_unsupported("unsummarized_alias_local", span);
-                    return QTy::Plain;
+            FnTarget::Group { id, val_expr_id, is_local } => {
+                let args: Vec<Ty> = match (val_expr_id, is_local) {
+                    (Some(eid), true) => self.local_fn_inst_args(id, eid),
+                    (Some(eid), false) => self
+                        .t
+                        .insts
+                        .get(&eid)
+                        .map(|i| i.args.clone())
+                        .unwrap_or_default(),
+                    (None, _) => Vec::new(),
                 };
-                let args = self
-                    .t
-                    .local_insts
-                    .get(val_expr_id)
-                    .map(|vs| zonk_tys(self.t, vs))
-                    .unwrap_or_default();
-                self.inst_summary(&summary, &args, span)
+                self.use_group_callable(id, &args, copy_sink, use_span)
             }
+        };
+        for ann in &binding.anns {
+            let line = self.sources.get(ann.let_source).line_col(ann.ann_span.start).line;
+            let mut ctx = QualCtx {
+                gen_map: &ann.let_gen_map,
+                must_finish: ann.let_sink,
+                source: ann.let_source,
+                span: ann.ann_span,
+                line,
+            };
+            let ann_qty = match qualify_ty(&ann.pat_ty, Some(&ann.written), &mut ctx, self.g) {
+                Ok(q) => q,
+                Err(u) => {
+                    self.unsupported.push(u);
+                    return QTy::Plain;
+                }
+            };
+            self.fit(&cur, &ann_qty, EdgeWhy::WrittenMark(ann.let_span), ann.let_span);
+            cur = ann_qty;
         }
+        cur
     }
 
     fn walk_value_ref(&mut self, e: &Expr, v: ValueRef) -> QTy {
@@ -887,43 +1082,15 @@ impl<'a> BodyWalker<'a> {
         };
         match v {
             ValueRef::Def(d) => {
-                if let Some(sig) = self.scc_sigs.get(&d) {
-                    // Same-SCC peer: share the peer's qualifier nodes so
-                    // mutual recursion solves as one fixed point, substituting
-                    // any `Kind::Type` arguments from `Inst.args`.
+                if let Some(&cid) = self.group.scc_defs.get(&d) {
+                    // Same-group definition: allocate a fresh copy and record
+                    // the use so iterative summary closure fills in its edges.
                     let inst_args = self.t.insts.get(&e.id).map(|i| i.args.as_slice()).unwrap_or(&[]);
-                    if sig.own_params.iter().all(|(_, k)| *k != Kind::Type) {
-                        return sig.interface.clone();
-                    }
-                    let line = self.line(e.span);
-                    let mut ctx = QualCtx {
-                        gen_map: &self.gen_map,
-                        must_finish: self.must_finish,
-                        source: self.source,
-                        span: e.span,
-                        line,
-                    };
-                    let ty_args = match qualify_type_args(&sig.own_params, inst_args, &mut ctx, self.g) {
-                        Ok(m) => m,
-                        Err(u) => {
-                            self.unsupported.push(u);
-                            return QTy::Plain;
-                        }
-                    };
-                    return match sig
-                        .interface
-                        .instantiate(&HashMap::new(), &ty_args, &sig.own_params, line)
-                    {
-                        Ok(q) => q,
-                        Err(u) => {
-                            self.unsupported.push(u);
-                            QTy::Plain
-                        }
-                    };
+                    return self.use_group_callable(cid, inst_args, self.must_finish, e.span);
                 }
                 if let Some(summary) = self.summaries.get(&d).cloned() {
                     let args = self.t.insts.get(&e.id).map(|i| i.args.as_slice()).unwrap_or(&[]);
-                    return self.inst_summary(&summary, args, e.span);
+                    return self.inst_summary(&summary, args, self.must_finish, e.span);
                 }
                 let di = self.r.def(d);
                 if di.kind == crate::resolve::DefKind::Let {

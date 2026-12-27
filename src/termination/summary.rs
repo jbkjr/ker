@@ -1,26 +1,35 @@
 //! Solved function summaries for top-level definitions, local `fn`s, and
-//! `let`-bound lambdas or function aliases.
+//! lambdas.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::ast::NodeId;
-use crate::ids::DefId;
 use crate::span::Span;
 use crate::types::{Kind, Ty};
 
-use super::graph::{BfsTree, EdgeWhy, Graph, QId, SeedInfo, SummaryOrigin};
+use super::graph::{BfsTree, EdgeWhy, Graph, QId, SeedInfo, StampBfs, SummaryOrigin};
 use super::qty::{qualify_type_args, QTy, QualCtx, SlotPol};
 use super::Unsupported;
 
-/// Solved summary of any callable over its interface.
-///
-/// A top-level definition is simply the case with `mark == 2`, which captures
-/// no outer nodes (`from_captured` and `to_captured` are empty). A local `fn`
-/// or `let`-bound lambda keeps captured outer nodes (`2..mark`) shared while
-/// allocating fresh nodes for its own interface at each use.
+/// Solved summary edges of a callable over its `slots`, without repeating the
+/// interface structure.
+#[derive(Clone, Debug)]
+pub struct SummaryEdges {
+    pub origin: SummaryOrigin,
+    /// Output interface slot indices reachable from `MAY_LOOP`, with witness seed.
+    pub from_may_loop: Vec<(usize, SeedInfo)>,
+    /// Directed reachability edges `(from_slot, to_slot)` within `slots`.
+    pub edges: Vec<(usize, usize)>,
+    /// Input slot indices that reach the callable's sink or any nested sink.
+    pub to_must_finish: Vec<usize>,
+    /// Captured outer nodes (`2..mark`) that flow into an interface slot.
+    pub from_captured: Vec<(QId, usize)>,
+    /// Interface slots that flow into a captured outer node (`2..mark`).
+    pub to_captured: Vec<(usize, QId)>,
+}
+
+/// Solved summary of a callable over its interface.
 #[derive(Clone, Debug)]
 pub struct Summary {
-    pub origin: SummaryOrigin,
     /// Interface type (`QTy::Fn { params, ret, own }`), referencing `Param(idx)`
     /// for quantified `Kind::Type` parameters and the `QId`s listed in `slots`.
     pub interface: QTy,
@@ -30,33 +39,13 @@ pub struct Summary {
     /// Unique `QId`s owned by this callable's interface (`>= mark`), paired
     /// with whether the slot occurs in an input (contravariant) position.
     pub slots: Vec<(QId, bool)>,
-    /// Interface slot indices reachable from `MAY_LOOP`, with witness seed.
-    pub from_may_loop: Vec<(usize, SeedInfo)>,
-    /// Directed reachability edges `(from_slot, to_slot)` within `slots`.
-    pub edges: Vec<(usize, usize)>,
-    /// Input slot indices that reach a must-finish sink.
-    pub to_must_finish: Vec<usize>,
-    /// Captured outer nodes (`2..mark`) that flow into an interface slot.
-    pub from_captured: Vec<(QId, usize)>,
-    /// Interface slots that flow into a captured outer node (`2..mark`).
-    pub to_captured: Vec<(usize, QId)>,
-}
-
-/// A `let`-bound alias to an already-summarized function so each use receives
-/// its own copy of the function's interface qualifiers.
-#[derive(Clone, Debug)]
-pub enum FnAlias {
-    /// `let w = top_level_fn`: instantiate `def`'s summary fresh at each use
-    /// with the type arguments recorded on `val_expr_id`.
-    Def { def: DefId, val_expr_id: NodeId },
-    /// `let w = local_fn_or_lam`: instantiate `binder`'s summary fresh at each
-    /// use with the type arguments recorded on `val_expr_id`.
-    Local { binder: NodeId, val_expr_id: NodeId },
+    /// Solved reachability edges over `slots`.
+    pub solved: SummaryEdges,
 }
 
 /// Collect unique `(QId, is_input)` entries from `interface` whose node id is
 /// at least `mark` (excluding `FINISHES` and `MAY_LOOP`).
-fn collect_interface_slots(interface: &QTy, mark: u32) -> Vec<(QId, bool)> {
+pub fn collect_interface_slots(interface: &QTy, mark: u32) -> Vec<(QId, bool)> {
     let mut raw = Vec::new();
     interface.collect_slots(SlotPol::Pos, &mut raw);
     let mut slots: Vec<(QId, bool)> = Vec::new();
@@ -76,26 +65,34 @@ fn collect_interface_slots(interface: &QTy, mark: u32) -> Vec<(QId, bool)> {
     slots
 }
 
-/// Solve a [`Summary`] for any callable (top-level definition with `mark == 2`,
-/// or local `fn` / `let`-bound lambda with `mark >= 2`).
+/// Solve the summary edges of a callable from the current constraint graph.
+///
+/// - No summary seeds an input slot (`from_may_loop` records output slots only).
+/// - For a `total` callable's own slot, `from_may_loop` is omitted and
+///   `from_captured` retains only nodes in `handed_in` (inputs of enclosing
+///   callables); all other slots and parameter-to-own edges are kept in full.
+/// - `to_must_finish` records input slots reaching any sink in `nested_sinks`
+///   (the callable's own sink and every sink nested inside it).
 #[allow(clippy::too_many_arguments)]
-pub fn solve_summary(
+pub fn solve_summary_edges(
     origin: SummaryOrigin,
-    interface: QTy,
-    params: Vec<(u32, Kind)>,
+    slots: &[(QId, bool)],
     own: QId,
-    must_finish_sinks: &[QId],
+    is_total: bool,
+    handed_in: &HashSet<QId>,
+    nested_sinks: &[QId],
     mark: u32,
-    refused: bool,
     may_loop_bfs: &BfsTree,
+    rev: Option<&[Vec<QId>]>,
     g: &Graph,
-) -> Summary {
-    let slots = collect_interface_slots(&interface, mark);
-
+    scratch: &mut StampBfs,
+) -> SummaryEdges {
     let mut from_may_loop = Vec::new();
-    for (j, &(q, _)) in slots.iter().enumerate() {
-        // A refused must-finish owner counts as finishing for its callers.
-        if refused && q == own {
+    for (j, &(q, is_input)) in slots.iter().enumerate() {
+        if is_input {
+            continue;
+        }
+        if is_total && q == own {
             continue;
         }
         if let Some(seed) = may_loop_bfs.first_seed_to(q) {
@@ -107,41 +104,42 @@ pub fn solve_summary(
     let mut to_must_finish = Vec::new();
     let mut to_captured = Vec::new();
     for (i, &(src, is_input)) in slots.iter().enumerate() {
-        let bfs = g.bfs_from(src);
+        scratch.run_forward(g, src);
         for (j, &(dst, _)) in slots.iter().enumerate() {
-            if i != j && bfs.reaches(dst) {
+            if i != j && scratch.reached(dst) {
                 edges.push((i, j));
             }
         }
-        if is_input && must_finish_sinks.iter().any(|&sink| bfs.reaches(sink)) {
+        if is_input && nested_sinks.iter().any(|&sink| scratch.reached(sink)) {
             to_must_finish.push(i);
         }
-        for c in 2..mark {
-            let cap = QId(c);
-            if bfs.reaches(cap) {
-                to_captured.push((i, cap));
+        if mark > 2 {
+            for &u in scratch.visited() {
+                if u.0 >= 2 && u.0 < mark {
+                    to_captured.push((i, u));
+                }
             }
         }
     }
 
     let mut from_captured = Vec::new();
     if mark > 2 && !slots.is_empty() {
-        let rev = g.reverse_adj();
+        let rev = rev.expect("reverse adjacency required when mark > 2");
         for (j, &(dst, _)) in slots.iter().enumerate() {
-            let vis = Graph::bfs_reverse(&rev, dst);
-            for c in 2..mark {
-                if vis[c as usize] {
-                    from_captured.push((QId(c), j));
+            scratch.run_reverse(rev, dst);
+            for &u in scratch.visited() {
+                if u.0 >= 2 && u.0 < mark {
+                    if is_total && dst == own && !handed_in.contains(&u) {
+                        continue;
+                    }
+                    from_captured.push((u, j));
                 }
             }
         }
     }
 
-    Summary {
+    SummaryEdges {
         origin,
-        interface,
-        params,
-        slots,
         from_may_loop,
         edges,
         to_must_finish,
@@ -150,9 +148,93 @@ pub fn solve_summary(
     }
 }
 
-/// Instantiate a [`Summary`] at a use site, allocating fresh nodes for its own
-/// interface, keeping any captured outer nodes shared, and qualifying each
-/// `Kind::Type` argument once.
+/// Build a full [`Summary`] for a callable (used to save top-level summaries
+/// after their group finishes closing).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_summary(
+    origin: SummaryOrigin,
+    interface: QTy,
+    params: Vec<(u32, Kind)>,
+    slots: Vec<(QId, bool)>,
+    own: QId,
+    is_total: bool,
+    handed_in: &HashSet<QId>,
+    nested_sinks: &[QId],
+    mark: u32,
+    may_loop_bfs: &BfsTree,
+    rev: Option<&[Vec<QId>]>,
+    g: &Graph,
+    scratch: &mut StampBfs,
+) -> Summary {
+    let solved = solve_summary_edges(
+        origin,
+        &slots,
+        own,
+        is_total,
+        handed_in,
+        nested_sinks,
+        mark,
+        may_loop_bfs,
+        rev,
+        g,
+        scratch,
+    );
+    Summary { interface, params, slots, solved }
+}
+
+/// Allocate fresh qualifier nodes for a use of a callable, qualify its
+/// `Kind::Type` arguments once, and return `(instantiated_qty, fresh_slots)`.
+pub fn allocate_copy(
+    interface: &QTy,
+    slots: &[(QId, bool)],
+    params: &[(u32, Kind)],
+    inst_args: &[Ty],
+    ctx: &mut QualCtx<'_>,
+    g: &mut Graph,
+) -> Result<(QTy, Vec<QId>), Unsupported> {
+    let ty_args = qualify_type_args(params, inst_args, ctx, g)?;
+
+    let fresh: Vec<QId> = slots.iter().map(|_| g.fresh()).collect();
+    let mut slot_map = HashMap::with_capacity(slots.len());
+    for ((old_q, _), &new_q) in slots.iter().zip(&fresh) {
+        slot_map.insert(*old_q, new_q);
+    }
+
+    let qty = interface.instantiate(&slot_map, &ty_args, params, ctx.line)?;
+    Ok((qty, fresh))
+}
+
+/// Apply a callable's solved summary edges to a previously allocated copy.
+/// Returns `true` if at least one new edge was added to `g`.
+pub fn apply_summary(
+    solved: &SummaryEdges,
+    fresh: &[QId],
+    use_sink: QId,
+    use_span: Span,
+    g: &mut Graph,
+) -> bool {
+    let mut changed = false;
+    let why = EdgeWhy::Summary(solved.origin, use_span);
+    for &(j, seed) in &solved.from_may_loop {
+        changed |= g.seed(fresh[j], seed);
+    }
+    for &(i, j) in &solved.edges {
+        changed |= g.edge(fresh[i], fresh[j], why);
+    }
+    for &i in &solved.to_must_finish {
+        changed |= g.edge(fresh[i], use_sink, why);
+    }
+    for &(cap, j) in &solved.from_captured {
+        changed |= g.edge(cap, fresh[j], why);
+    }
+    for &(i, cap) in &solved.to_captured {
+        changed |= g.edge(fresh[i], cap, why);
+    }
+    changed
+}
+
+/// Instantiate a finalized [`Summary`] from an earlier group at a use site by
+/// allocating its copy and immediately applying its edges.
 pub fn instantiate_summary(
     summary: &Summary,
     inst_args: &[Ty],
@@ -160,32 +242,14 @@ pub fn instantiate_summary(
     ctx: &mut QualCtx<'_>,
     g: &mut Graph,
 ) -> Result<QTy, Unsupported> {
-    let ty_args = qualify_type_args(&summary.params, inst_args, ctx, g)?;
-
-    let fresh: Vec<QId> = summary.slots.iter().map(|_| g.fresh()).collect();
-    let mut slot_map = HashMap::with_capacity(summary.slots.len());
-    for ((old_q, _), &new_q) in summary.slots.iter().zip(&fresh) {
-        slot_map.insert(*old_q, new_q);
-    }
-
-    let why = EdgeWhy::Summary(summary.origin, use_span);
-    for &(j, seed) in &summary.from_may_loop {
-        g.seed(fresh[j], seed);
-    }
-    for &(i, j) in &summary.edges {
-        g.edge(fresh[i], fresh[j], why);
-    }
-    for &i in &summary.to_must_finish {
-        g.edge(fresh[i], ctx.must_finish, why);
-    }
-    for &(cap, j) in &summary.from_captured {
-        g.edge(cap, fresh[j], why);
-    }
-    for &(i, cap) in &summary.to_captured {
-        g.edge(fresh[i], cap, why);
-    }
-
-    summary
-        .interface
-        .instantiate(&slot_map, &ty_args, &summary.params, ctx.line)
+    let (qty, fresh) = allocate_copy(
+        &summary.interface,
+        &summary.slots,
+        &summary.params,
+        inst_args,
+        ctx,
+        g,
+    )?;
+    apply_summary(&summary.solved, &fresh, ctx.must_finish, use_span, g);
+    Ok(qty)
 }
