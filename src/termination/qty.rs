@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use crate::infer::{Typed, WrittenArg, WrittenRow, WrittenTy};
+use crate::infer::{ParamFlow, Typed, WrittenArg, WrittenRow, WrittenTy};
 use crate::span::{SourceId, Span};
 use crate::types::{Kind, Ty, TyCon};
 
@@ -89,21 +89,63 @@ pub fn classify_written_mark(
     }
 }
 
-/// Polarity of a qualifier position relative to an enclosing function interface.
+/// Flow direction carried down subtyping and interface slot collection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SlotPol {
-    /// Covariant output position (function's own qualifier, return type).
-    Pos,
-    /// Contravariant input position (parameter type).
-    Neg,
+pub enum Dir {
+    /// Covariant: actual flows into expected; interface gives the value out.
+    Forward,
+    /// Contravariant: expected flows into actual; interface takes the value in.
+    Back,
+    /// Invariant: flows in both directions; interface both gives and takes.
+    Both,
 }
 
-impl SlotPol {
-    pub fn flip(self) -> SlotPol {
+impl Dir {
+    pub fn flip(self) -> Dir {
         match self {
-            SlotPol::Pos => SlotPol::Neg,
-            SlotPol::Neg => SlotPol::Pos,
+            Dir::Forward => Dir::Back,
+            Dir::Back => Dir::Forward,
+            Dir::Both => Dir::Both,
         }
+    }
+
+    pub fn from_param_flow(flow: ParamFlow) -> Dir {
+        match (flow.gives, flow.takes) {
+            (true, false) => Dir::Forward,
+            (false, true) => Dir::Back,
+            (true, true) | (false, false) => Dir::Both,
+        }
+    }
+
+    pub fn combine(self, other: Dir) -> Dir {
+        match (self, other) {
+            (Dir::Both, _) | (_, Dir::Both) => Dir::Both,
+            (Dir::Forward, d) => d,
+            (Dir::Back, Dir::Forward) => Dir::Back,
+            (Dir::Back, Dir::Back) => Dir::Forward,
+        }
+    }
+
+    pub fn flags(self) -> (bool, bool) {
+        match self {
+            Dir::Forward => (true, false),
+            Dir::Back => (false, true),
+            Dir::Both => (true, true),
+        }
+    }
+}
+
+/// Flow direction of parameter `idx` of type constructor `con`, read from
+/// `Typed.param_flow`. Built-in constructors without a definition are both ways.
+pub fn con_param_dir(con: TyCon, idx: usize, param_flow: &[Vec<ParamFlow>]) -> Dir {
+    match con {
+        TyCon::Adt(tid) => param_flow
+            .get(tid.index())
+            .and_then(|entries| entries.get(idx))
+            .copied()
+            .map(Dir::from_param_flow)
+            .unwrap_or(Dir::Both),
+        _ => Dir::Both,
     }
 }
 
@@ -130,24 +172,25 @@ pub enum QTy {
 }
 
 impl QTy {
-    /// Collect every [`QId`] occurring in `self` together with its polarity,
-    /// in a deterministic structural order.
-    pub fn collect_slots(&self, pol: SlotPol, out: &mut Vec<(QId, SlotPol)>) {
+    /// Collect every [`QId`] occurring in `self` together with its flow
+    /// direction, in a deterministic structural order.
+    pub fn collect_slots(&self, dir: Dir, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
         match self {
             QTy::Plain | QTy::Param(_) => {}
             QTy::Fn { params, ret, own } => {
+                let pdir = dir.flip();
                 for p in params {
-                    p.collect_slots(pol.flip(), out);
+                    p.collect_slots(pdir, param_flow, out);
                 }
-                ret.collect_slots(pol, out);
-                out.push((*own, pol));
+                ret.collect_slots(dir, param_flow, out);
+                out.push((*own, dir));
             }
             QTy::Tuple(items) => {
                 for it in items {
-                    it.collect_slots(pol, out);
+                    it.collect_slots(dir, param_flow, out);
                 }
             }
-            QTy::Array(elem) => elem.collect_slots(pol, out),
+            QTy::Array(elem) => elem.collect_slots(dir, param_flow, out),
         }
     }
 

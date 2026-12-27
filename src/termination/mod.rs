@@ -272,7 +272,7 @@ fn analyze_scc(
                 return;
             }
         };
-        let cid = group.register_callable(&spec, &prep, None, HashSet::new());
+        let cid = group.register_callable(&spec, &prep, None, HashSet::new(), &t.param_flow);
         group.scc_defs.insert(d, cid);
         top_entries.push((d, cid, spec, prep));
     }

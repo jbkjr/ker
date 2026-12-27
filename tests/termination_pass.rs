@@ -544,15 +544,29 @@ total fn go() -> Int {
 #[test]
 fn sub_reports_shape_mismatch_instead_of_dropping_flow() {
     use ker::termination::graph::{EdgeWhy, Graph};
-    use ker::termination::qty::QTy;
+    use ker::termination::qty::{Dir, QTy};
     use ker::termination::sub::sub;
     use ker::span::Span;
 
     let mut g = Graph::new();
     let f = QTy::Fn { params: vec![], ret: Box::new(QTy::Plain), own: g.fresh() };
-    assert_eq!(sub(&f, &QTy::Plain, EdgeWhy::Ret(Span::DUMMY), &mut g), Err("sub_into_plain"));
+    assert_eq!(
+        sub(&f, &QTy::Plain, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
+        Err("sub_into_plain")
+    );
+    assert_eq!(
+        sub(&QTy::Plain, &f, Dir::Both, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
+        Err("sub_shape_mismatch")
+    );
+    assert_eq!(
+        sub(&f, &QTy::Plain, Dir::Both, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
+        Err("sub_shape_mismatch")
+    );
     let tup = QTy::Tuple(vec![QTy::Plain]);
-    assert_eq!(sub(&f, &tup, EdgeWhy::Ret(Span::DUMMY), &mut g), Err("sub_shape_mismatch"));
+    assert_eq!(
+        sub(&f, &tup, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
+        Err("sub_shape_mismatch")
+    );
 }
 
 #[test]

@@ -10,15 +10,17 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::ids::DefId;
-use crate::infer::{LoopOwner, LoopSite, Target, Typed, WrittenKey, WrittenTy};
+use crate::infer::{LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenTy};
 use crate::resolve::{BuiltinFn, LocalId, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{Kind, Ty};
 
 use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
-use super::qty::{classify_written_mark, qualify_ty, qualify_type_args, zonk_ty, zonk_tys, QTy, QualCtx};
+use super::qty::{
+    classify_written_mark, qualify_ty, qualify_type_args, zonk_ty, zonk_tys, Dir, QTy, QualCtx,
+};
 use super::sub::sub;
-use super::summary::{allocate_copy, collect_interface_slots, instantiate_summary, Summary};
+use super::summary::{allocate_copy, collect_interface_slots, instantiate_summary, Slot, Summary};
 use super::Unsupported;
 
 /// Index of a callable record inside one SCC's [`GroupState`].
@@ -35,8 +37,8 @@ pub struct CallableRecord {
     pub source: SourceId,
     pub is_total: bool,
     pub interface: QTy,
-    /// Unique interface qualifier slots (`>= mark`), each paired with `is_input`.
-    pub slots: Vec<(QId, bool)>,
+    /// Unique interface qualifier slots (`>= mark`), with `gives` and `takes` flags.
+    pub slots: Vec<Slot>,
     pub own: QId,
     pub sink: QId,
     pub mark: u32,
@@ -79,9 +81,10 @@ impl GroupState {
         prep: &PreparedCallable,
         parent: Option<CallableId>,
         handed_in: HashSet<QId>,
+        param_flow: &[Vec<ParamFlow>],
     ) -> CallableId {
         let id = CallableId(self.callables.len());
-        let slots = collect_interface_slots(&prep.interface, prep.mark);
+        let slots = collect_interface_slots(&prep.interface, prep.mark, param_flow);
         self.callables.push(CallableRecord {
             id,
             origin: spec.origin,
@@ -347,7 +350,7 @@ impl<'a> BodyWalker<'a> {
     }
 
     fn fit(&mut self, actual: &QTy, expected: &QTy, why: EdgeWhy, span: Span) {
-        if let Err(kind) = sub(actual, expected, why, self.g) {
+        if let Err(kind) = sub(actual, expected, Dir::Forward, &self.t.param_flow, why, self.g) {
             self.note_unsupported(kind, span);
         }
     }
@@ -397,9 +400,9 @@ impl<'a> BodyWalker<'a> {
         let saved_next_param = self.next_param_idx;
 
         self.current_callable = Some(cid);
-        for &(q, is_input) in &self.group.callables[cid.0].slots {
-            if is_input {
-                self.current_handed_in.insert(q);
+        for slot in &self.group.callables[cid.0].slots {
+            if slot.takes {
+                self.current_handed_in.insert(slot.q);
             }
         }
         self.ambient = prep.own;
@@ -462,6 +465,7 @@ impl<'a> BodyWalker<'a> {
             &prep,
             self.current_callable,
             self.current_handed_in.clone(),
+            &self.t.param_flow,
         );
         if let Some(binder) = local_fn_binder {
             self.group.local_fns.insert(binder, cid);

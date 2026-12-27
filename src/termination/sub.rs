@@ -1,41 +1,76 @@
 //! The single directed subtyping ("fits") relation for qualified types:
-//! `sub(actual, expected)` records that values of `actual` flow into places
-//! expecting `expected`.
+//! `sub(actual, expected, dir, ...)` records flow between `actual` and
+//! `expected` in one walk carrying `dir` (`Forward`, `Back`, or `Both`).
 
-use super::graph::{EdgeWhy, Graph};
-use super::qty::QTy;
+use crate::infer::ParamFlow;
 
-/// Record directed flow `actual <= expected`:
-/// - `Fn`: own qualifier and result covariant, parameters contravariant.
-/// - `Tuple` and `Array`: covariant element by element.
-/// - `Plain` flowing into any type (e.g. `Never` or unit): no edges needed.
-/// - Any non-plain value flowing into `Plain`, or any mismatched shape/arity,
-///   returns an explicit unsupported kind instead of silently dropping flow.
-pub fn sub(actual: &QTy, expected: &QTy, why: EdgeWhy, g: &mut Graph) -> Result<(), &'static str> {
+use super::graph::{EdgeWhy, Graph, QId};
+use super::qty::{Dir, QTy};
+
+/// Add qualifier flow edge(s) between `a` and `b` according to `dir`.
+pub fn sub_q(a: QId, b: QId, dir: Dir, why: EdgeWhy, g: &mut Graph) {
+    match dir {
+        Dir::Forward => {
+            g.edge(a, b, why);
+        }
+        Dir::Back => {
+            g.edge(b, a, why);
+        }
+        Dir::Both => {
+            g.edge(a, b, why);
+            g.edge(b, a, why);
+        }
+    }
+}
+
+/// Record directed flow between `actual` and `expected` in direction `dir`:
+/// - `Fn`: own qualifier and result keep `dir`, parameters flip `dir`.
+/// - `Tuple` and `Array`: keep `dir` element by element.
+/// - `Plain` fits anything only under `Forward` on the actual side and `Back`
+///   on the expected side; under `Both`, `Plain` against a non-plain type is
+///   `sub_shape_mismatch`.
+/// - Any mismatched shape/arity returns an explicit unsupported kind instead
+///   of silently dropping flow.
+pub fn sub(
+    actual: &QTy,
+    expected: &QTy,
+    dir: Dir,
+    param_flow: &[Vec<ParamFlow>],
+    why: EdgeWhy,
+    g: &mut Graph,
+) -> Result<(), &'static str> {
     match (actual, expected) {
-        (QTy::Plain, _) => Ok(()),
+        (QTy::Plain, QTy::Plain) => Ok(()),
+        (QTy::Plain, _) => match dir {
+            Dir::Forward => Ok(()),
+            Dir::Back => Err("sub_into_plain"),
+            Dir::Both => Err("sub_shape_mismatch"),
+        },
+        (_, QTy::Plain) => match dir {
+            Dir::Forward => Err("sub_into_plain"),
+            Dir::Back => Ok(()),
+            Dir::Both => Err("sub_shape_mismatch"),
+        },
         (QTy::Param(a), QTy::Param(b)) if a == b => Ok(()),
         (
             QTy::Fn { params: p1, ret: r1, own: q1 },
             QTy::Fn { params: p2, ret: r2, own: q2 },
         ) if p1.len() == p2.len() => {
+            let pdir = dir.flip();
             for (a, b) in p1.iter().zip(p2.iter()) {
-                // Contravariant in parameters: caller's expected parameter
-                // flows into callee's actual parameter.
-                sub(b, a, why, g)?;
+                sub(a, b, pdir, param_flow, why, g)?;
             }
-            sub(r1, r2, why, g)?;
-            g.edge(*q1, *q2, why);
+            sub(r1, r2, dir, param_flow, why, g)?;
+            sub_q(*q1, *q2, dir, why, g);
             Ok(())
         }
         (QTy::Tuple(a), QTy::Tuple(b)) if a.len() == b.len() => {
             for (x, y) in a.iter().zip(b.iter()) {
-                sub(x, y, why, g)?;
+                sub(x, y, dir, param_flow, why, g)?;
             }
             Ok(())
         }
-        (QTy::Array(a), QTy::Array(b)) => sub(a, b, why, g),
-        (_, QTy::Plain) => Err("sub_into_plain"),
+        (QTy::Array(a), QTy::Array(b)) => sub(a, b, dir, param_flow, why, g),
         _ => Err("sub_shape_mismatch"),
     }
 }
