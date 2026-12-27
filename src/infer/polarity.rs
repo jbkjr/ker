@@ -5,7 +5,7 @@
 //!   type and each effect occurs in its declaration.
 //! - [`param_flow`]: for each data type and each of its parameters, whether
 //!   a value of the type gives the parameter out, takes it in, or both
-//!   (read by the termination pass).
+//!   (recorded for the termination pass).
 //! - [`Contains`]: the directions in which a value of each data type, or
 //!   code performing each effect, meets each data type and each function
 //!   performing an effect. A data type that meets itself through a flip is
@@ -123,11 +123,6 @@ fn mentions(t: &Ty, p: impl Fn(&Ty) -> bool) -> bool {
     seen
 }
 
-/// Whether parameter `k` of data type `ti` is mentioned by none of its fields.
-fn unmentioned(ctors: &[Scheme], ops: &[Scheme], ti: &TypeInfo, k: usize) -> bool {
-    !declared(ctors, ops, Decl::Type(ti)).iter().any(|(f, _)| mentions(f, |x| *x == Ty::Gen(k as u32)))
-}
-
 /// Every declaration a table has an entry for, in a fixed order.
 fn decls(r: &Resolved) -> Vec<Decl<'_>> {
     r.types.iter().filter(|ti| ti.builtin.is_none()).map(Decl::Type).chain(r.effects.iter().map(Decl::Effect)).collect()
@@ -207,7 +202,10 @@ impl Polarities {
     /// The table for the program's declarations: constructor schemes by
     /// `CtorId`, operation schemes by `OpId`.
     pub fn new(r: &Resolved, ctors: &[Scheme], ops: &[Scheme]) -> Self {
-        let hidden = |ti: &TypeInfo, k: usize| payload::hides_contents(ti) && unmentioned(ctors, ops, ti, k);
+        let hidden = |ti: &TypeInfo, k: usize| {
+            payload::hides_contents(ti)
+                && !declared(ctors, ops, Decl::Type(ti)).iter().any(|(f, _)| mentions(f, |x| *x == Ty::Gen(k as u32)))
+        };
         Polarities {
             types: r
                 .types
@@ -381,24 +379,22 @@ impl Polarities {
 }
 
 /// Which way each data type's parameters flow through values of the type,
-/// read by the termination pass.
+/// recorded for the termination pass.
 ///
-/// Built-in types keep an empty entry. Every parameter that no field mentions,
-/// every parameter that stands only in the type's own recursion, and every
-/// argument of an effect label in a function's row flows both ways.
+/// The table is solved as [`Polarities`] is, from another start: every
+/// effect's entries go both ways, so an argument of an effect label in a
+/// function's row goes both ways. An entry the solve leaves empty belongs to
+/// a parameter that no field mentions, or that stands only in the type's own
+/// recursion. Such a parameter flows both ways, and a second solve carries
+/// that into the types that pass a parameter through it. Built-in types keep
+/// an empty list.
+///
+/// One kind of label argument is not counted: an argument of `E[t]@s` that
+/// mentions the instance `s`. [`Polarities::effect_row`] skips it, because
+/// no handler can be installed at such a label.
 pub fn param_flow(r: &Resolved, ctors: &[Scheme], ops: &[Scheme]) -> Vec<Vec<ParamFlow>> {
     let mut table = Polarities {
-        types: r
-            .types
-            .iter()
-            .map(|ti| {
-                if ti.builtin.is_some() {
-                    vec![]
-                } else {
-                    (0..ti.params.len()).map(|k| if unmentioned(ctors, ops, ti, k) { Polarity::BOTH } else { Polarity::default() }).collect()
-                }
-            })
-            .collect(),
+        types: r.types.iter().map(|ti| if ti.builtin.is_some() { vec![] } else { vec![Polarity::default(); ti.params.len()] }).collect(),
         effects: r.effects.iter().map(|e| vec![Polarity::BOTH; e.params.len()]).collect(),
     }
     .solve(r, ctors, ops);

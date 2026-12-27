@@ -335,7 +335,10 @@ pub struct Typed {
     /// `type Item = T` in an impl, over the impl head's `Gen` variables.
     pub impl_assoc: HashMap<(ImplId, String), Ty>,
     pub negative_types: HashSet<TypeId>,
-    /// By `TypeId`, then parameter: does a value of the type give the parameter out, take it in, or both.
+    /// By `TypeId`, then parameter: does a value of the type give the parameter
+    /// out, take it in, or both. For a parameter of kind effect row the entry
+    /// is the direction of the row itself, not of the arguments of the labels
+    /// in it.
     pub param_flow: Vec<Vec<ParamFlow>>,
     /// The data types the payload walk takes at their declarations (nested
     /// ones, and those with too many instantiations), with the reason.

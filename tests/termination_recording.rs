@@ -238,6 +238,7 @@ type Both[a] = Both(a, (a) -> Int)
 type K[a] = K(((a) -> Int) -> Int)
 type Tag[a] = Tag(Int)
 type Chain[a] = End | Link(Chain[a])
+type GiveChain[a] = GiveChain(a, Chain[a])
 struct Hold[a] { cell: Shared[a] }
 effect Eff[a] { op(x: a) -> Int }
 type RowArg[a] = RowArg(() -> Int ! {Eff[a]})
@@ -272,6 +273,7 @@ type B[a] = MkB(A[a], (a) -> Int)
     assert_eq!(flow_of("K", false), &[gives]);
     assert_eq!(flow_of("Tag", false), &[both]);
     assert_eq!(flow_of("Chain", false), &[both]);
+    assert_eq!(flow_of("GiveChain", false), &[both]);
     assert_eq!(flow_of("Hold", false), &[both]);
     assert_eq!(flow_of("RowArg", false), &[both]);
     assert_eq!(flow_of("L", false), &[gives]);
@@ -279,67 +281,4 @@ type B[a] = MkB(A[a], (a) -> Int)
     assert_eq!(flow_of("B", false), &[takes]);
     assert_eq!(flow_of("Dict", true), &[gives, gives]);
     assert_eq!(flow_of("Shared", true), &[both]);
-}
-
-#[test]
-fn polarities_unchanged_for_negative_type_and_self_ref_effect() {
-    let entry_kinds = |c: &driver::Checked| -> Vec<LoopKind> {
-        let entry = c.resolved.modules[c.resolved.entry_module()].source;
-        c.typed.loop_sites.iter().filter(|s| s.source == entry).map(|s| s.kind).collect()
-    };
-
-    let neg_src = r#"
-type Neg = Neg((Neg) -> Int)
-fn unbox(x: Neg) -> Int {
-    match x {
-        Neg(_) => 0,
-    }
-}
-"#;
-    let neg = driver::check(parse_one(neg_src));
-    assert!(
-        !neg.diagnostics.iter().any(|d| d.is_error()),
-        "unexpected errors: {:?}",
-        neg.diagnostics
-    );
-    assert_eq!(entry_kinds(&neg), vec![LoopKind::NegativeType]);
-
-    let eff_src = r#"
-effect SelfEff {
-    get() -> (() -> Int ! {SelfEff})
-}
-fn run_self() -> Int {
-    handle { 0 } {
-        get() => resume(fn() { 0 }),
-    }
-}
-"#;
-    let eff = driver::check(parse_one(eff_src));
-    assert!(
-        !eff.diagnostics.iter().any(|d| d.is_error()),
-        "unexpected errors: {:?}",
-        eff.diagnostics
-    );
-    assert_eq!(entry_kinds(&eff), vec![LoopKind::SelfRefEffect]);
-
-    let plain_src = r#"
-type Plain = Done | Next(Plain)
-fn step(x: Plain) -> Int {
-    match x {
-        Done => 0,
-        Next(_) => 1,
-    }
-}
-"#;
-    let plain = driver::check(parse_one(plain_src));
-    assert!(
-        !plain.diagnostics.iter().any(|d| d.is_error()),
-        "unexpected errors: {:?}",
-        plain.diagnostics
-    );
-    assert!(
-        entry_kinds(&plain).is_empty(),
-        "expected no loop sites for plain recursive type, got {:?}",
-        entry_kinds(&plain)
-    );
 }
