@@ -553,25 +553,13 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                                 let has_div = labels
                                     .iter()
                                     .any(|(l, _)| crate::types::label_base(l).0 == DIVERGE);
-                                if has_div {
-                                    return Err(Unsupported::new("decl_arg_mismatch", ctx.line));
-                                }
-                                match tail {
-                                    Ty::Gen(k) => match decl_args.get(k as usize) {
-                                        Some(QArg::EffectRow(q)) => *q,
-                                        _ => {
-                                            return Err(Unsupported::new(
-                                                "decl_arg_mismatch",
-                                                ctx.line,
-                                            ));
-                                        }
-                                    },
-                                    _ => {
-                                        return Err(Unsupported::new(
-                                            "decl_arg_mismatch",
-                                            ctx.line,
-                                        ));
-                                    }
+                                let arg = match tail {
+                                    Ty::Gen(k) if !has_div => decl_args.get(k as usize),
+                                    _ => None,
+                                };
+                                match arg {
+                                    Some(QArg::EffectRow(q)) => *q,
+                                    _ => return Err(Unsupported::new("decl_arg_mismatch", ctx.line)),
                                 }
                             } else {
                                 g.fresh()

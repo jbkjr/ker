@@ -1112,6 +1112,24 @@ fn go(h: _) -> Int { match h { H(f) => f(spin) } }
 }
 
 #[test]
+fn calls_parameter_written_as_underscore() {
+    let src = "total fn go(f: _) -> Int { f() }\n";
+    let (_, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected pass with labels off accepted, got {:?}", s);
+}
+
+#[test]
+fn pattern_over_value_that_never_arrives_opens_declared_fields() {
+    let src = "\
+type Work = Work(() -> Int)
+total fn go() -> Int { match (return 1, 2) { (Work(k), n) => k() } }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["go"]);
+}
+
+#[test]
 fn struct_pattern_opens_declared_fields() {
     let plain = "\
 struct Job { run: () -> Int, n: Int }
