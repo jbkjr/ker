@@ -886,7 +886,7 @@ fn objects_when_two_fields_of_one_type_param_share_qualifier() {
     let src = "\
 fn spin() -> Int { while false {}; 1 }
 type Pick[a] = One(a) | Two(a, a)
-total fn go() -> Int { match Two(fn() { 1 }, spin) { One(f) => 0, Two(f, g) => g() } }
+total fn go() -> Int { match Two(fn() { 1 }, spin) { One(f) => 0, Two(f, g) => f() } }
 ";
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
@@ -1031,7 +1031,7 @@ total fn go(o: Option[Int]) -> Int { match o { Some(n) if slow(n) => 1, _ => 0 }
 }
 
 #[test]
-fn accepts_nullary_constructor_and_literal_match() {
+fn accepts_match_joining_nullary_and_payload_constructors() {
     let src = "\
 type Opt[a] = No | Yes(a)
 total fn go(n: Int) -> Int { let o = if n == 0 { No } else { Yes(fn() { 1 }) }; match o { No => 0, Yes(f) => f() } }
@@ -1054,7 +1054,7 @@ total fn go() -> Int { let Box(f) = ap(Box, spin); f() }
 }
 
 #[test]
-fn accepts_match_binding_whole_with_unused_looping_tuple_part() {
+fn accepts_tuple_literal_match_with_unused_looping_part() {
     let src = "\
 fn spin() -> Int { while false {}; 1 }
 total fn go() -> Int { let t = (spin, 1); match t { (f, 0) => 0, (_, n) => n } }
@@ -1109,4 +1109,42 @@ fn go(h: _) -> Int { match h { H(f) => f(spin) } }
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(owner_names(&s), vec!["go"]);
+}
+
+#[test]
+fn struct_pattern_opens_declared_fields() {
+    let plain = "\
+struct Job { run: () -> Int, n: Int }
+total fn go(j: Job) -> Int { match j { Job { run, n } => run() + n } }
+";
+    let (_, s_plain) = check_labels_off(plain);
+    assert!(s_plain.unsupported.is_empty(), "unexpected unsupported: {:?}", s_plain.unsupported);
+    assert_eq!(owner_names(&s_plain), vec!["go"]);
+
+    let total = "\
+struct Job { run: total () -> Int, n: Int }
+total fn go(j: Job) -> Int { match j { Job { run, n } => run() + n } }
+";
+    let (_, s_total) = check_labels_off(total);
+    assert!(s_total.is_accepted(), "expected accepted, got {:?}", s_total);
+}
+
+#[test]
+fn as_pattern_binds_whole_value_and_parts() {
+    let plain = "\
+type Work = Work(() -> Int)
+total fn pass(w: Work) -> Work { w }
+total fn go(w: Work) -> Int { match w { Work(_) as whole => match pass(whole) { Work(k) => k() } } }
+";
+    let (_, s_plain) = check_labels_off(plain);
+    assert!(s_plain.unsupported.is_empty(), "unexpected unsupported: {:?}", s_plain.unsupported);
+    assert_eq!(owner_names(&s_plain), vec!["go"]);
+
+    let total = "\
+type Work = Work(total () -> Int)
+total fn pass(w: Work) -> Work { w }
+total fn go(w: Work) -> Int { match w { Work(_) as whole => match pass(whole) { Work(k) => k() } } }
+";
+    let (_, s_total) = check_labels_off(total);
+    assert!(s_total.is_accepted(), "expected accepted, got {:?}", s_total);
 }
