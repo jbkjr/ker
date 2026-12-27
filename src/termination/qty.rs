@@ -245,8 +245,9 @@ impl<'a> QualCtx<'a> {
 /// Build a [`QTy`] from a final [`Ty`] and its optional recorded [`WrittenTy`].
 /// Never reads `TypeExpr` or expands aliases.
 pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g: &mut Graph) -> Result<QTy, Unsupported> {
-    // Unwrap `WrittenTy::Infer` / `WrittenTy::Var` / `WrittenTy::Opaque` to
-    // no-mark qualification of `ty` (preserving `Param` lookup on `ty`).
+    // `WrittenTy::Infer` and `WrittenTy::Var` carry no marks: qualify `ty`
+    // alone (preserving `Param` lookup on `ty`). An opaque written type is
+    // unsupported.
     let written = match written {
         Some(WrittenTy::Opaque(_)) => return Err(Unsupported::new("opaque_written_type", ctx.line)),
         Some(WrittenTy::Infer | WrittenTy::Var(_)) => None,

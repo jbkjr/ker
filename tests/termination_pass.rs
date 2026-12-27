@@ -647,11 +647,16 @@ fn outer() -> Int {
     inner()
 }
 ";
-    let (_, r1) = check_labels_off(late);
-    let (_, r2) = check_labels_off(early);
-    assert!(r1.unsupported.is_empty() && r2.unsupported.is_empty());
-    assert_eq!(owner_names(&r1), vec!["inner"]);
-    assert_eq!(owner_names(&r2), vec!["inner"]);
+    // Once as written, and once with no return type written on `inner`.
+    for inner_head in ["inner() -> Int", "inner()"] {
+        let late = late.replace("inner() -> Int", inner_head);
+        let early = early.replace("inner() -> Int", inner_head);
+        let (_, r1) = check_labels_off(&late);
+        let (_, r2) = check_labels_off(&early);
+        assert!(r1.unsupported.is_empty() && r2.unsupported.is_empty());
+        assert_eq!(owner_names(&r1), vec!["inner"], "late, `{inner_head}`");
+        assert_eq!(owner_names(&r2), vec!["inner"], "early, `{inner_head}`");
+    }
 }
 
 #[test]

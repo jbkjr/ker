@@ -34,7 +34,6 @@ pub struct CallableRecord {
     pub name_span: Span,
     pub source: SourceId,
     pub is_total: bool,
-    pub is_closed: bool,
     pub interface: QTy,
     /// Unique interface qualifier slots (`>= mark`), each paired with `is_input`.
     pub slots: Vec<(QId, bool)>,
@@ -90,7 +89,6 @@ impl GroupState {
             name_span: spec.name_span,
             source: spec.source,
             is_total: spec.is_total,
-            is_closed: spec.is_closed,
             interface: prep.interface.clone(),
             slots,
             own: prep.own,
@@ -150,7 +148,6 @@ pub struct CallableSpec<'a> {
     pub ret_written: Option<(WrittenKey, Span)>,
     pub row_written: Option<(WrittenKey, Span)>,
     pub is_total: bool,
-    pub is_closed: bool,
     /// Unconditional seed on the callable's own qualifier (e.g. an unmarked
     /// `pub fn` or unmarked local `fn`).
     pub implicit_seed: Option<SeedInfo>,
@@ -175,16 +172,6 @@ pub struct PreparedCallable {
     pub own_params: Vec<(u32, Kind)>,
     pub gen_map: HashMap<Ty, u32>,
     pub next_param_idx: u32,
-}
-
-/// Whether a `FnDecl` is a closed must-finish owner: declared `total fn` with
-/// a written return type and no open `! e` row tail.
-pub fn is_closed_total_fn(r: &Resolved, t: &Typed, f: &FnDecl) -> bool {
-    if r.must_finish(f).is_none() || f.ret.is_none() {
-        return false;
-    }
-    let wr = f.row.as_ref().and_then(|_| t.written_rows.get(&WrittenKey::FnRow(f.id)));
-    classify_written_mark(true, wr, true).is_ok_and(|m| m.must_finish)
 }
 
 /// Seed `own` from any recorded `LoopSite` whose innermost callable is `owner`.
@@ -278,6 +265,8 @@ pub fn prepare_callable(
     };
 
     let qown = g.fresh();
+    // Stays true without a written row: nothing is left open.
+    let mut row_is_closed = true;
     if let Some((key, rw_span)) = spec.row_written {
         let wr = t
             .written_rows
@@ -296,13 +285,16 @@ pub fn prepare_callable(
         if let Some(kind) = mark.seed {
             g.seed(qown, SeedInfo { kind, source: spec.source, span: rw_span });
         }
+        row_is_closed = !mark.is_open;
     }
 
     if let Some(seed) = spec.implicit_seed {
         g.seed(qown, seed);
     }
     seed_loop_sites(loop_sites_by_owner, spec.loop_owner, qown, g);
-    if spec.is_closed {
+    // A closed must-finish owner: `total`, a written return type, and no open
+    // `! e` row tail.
+    if spec.is_total && spec.ret_written.is_some() && row_is_closed {
         g.edge(qown, must_finish, EdgeWhy::ClosedOwner(spec.name_span));
     }
 
@@ -565,7 +557,7 @@ impl<'a> BodyWalker<'a> {
                         anns: Vec::new(),
                     }
                 }),
-                ExprKind::Var(_) => self.try_fn_alias(value),
+                ExprKind::Var(_) => self.fn_named_by(value),
                 _ => None,
             };
             if let Some(mut binding) = fn_binding {
@@ -617,15 +609,24 @@ impl<'a> BodyWalker<'a> {
         self.bind_pat(pat, &bound_qty);
     }
 
-    fn try_fn_alias(&self, value: &Expr) -> Option<FnBinding> {
+    /// The value a name resolves to once inference has redirected it by the
+    /// head type of its use.
+    fn value_ref_at(&self, e: &Expr, v: ValueRef) -> ValueRef {
+        match self.t.insts.get(&e.id).map(|i| i.target) {
+            Some(Target::Value(actual)) => actual,
+            _ => v,
+        }
+    }
+
+    /// The function a name refers to, if it names one this pass has a summary
+    /// or a record for: a definition of an earlier group, a member of the
+    /// current group, a local `fn`, or a `let` bound to one of these or to a
+    /// lambda. Both a use of the name and a `let` that aliases it read this.
+    fn fn_named_by(&self, value: &Expr) -> Option<FnBinding> {
         let res = self.r.res.get(&value.id).copied()?;
         match res {
             Res::Value(v) => {
-                let v = match self.t.insts.get(&value.id).map(|i| i.target) {
-                    Some(Target::Value(actual)) => actual,
-                    _ => v,
-                };
-                if let ValueRef::Def(d) = v {
+                if let ValueRef::Def(d) = self.value_ref_at(value, v) {
                     if self.summaries.contains_key(&d) {
                         return Some(FnBinding {
                             target: FnTarget::PrevDef { def: d, val_expr_id: value.id },
@@ -712,7 +713,6 @@ impl<'a> BodyWalker<'a> {
             ret_written: None,
             row_written: None,
             is_total: false,
-            is_closed: false,
             implicit_seed: None,
             loop_owner: LoopOwner::Lambda(lam_expr.id),
             own_params: Vec::new(),
@@ -751,7 +751,6 @@ impl<'a> BodyWalker<'a> {
         }
 
         let is_total = self.r.must_finish(f).is_some();
-        let is_closed = is_closed_total_fn(self.r, self.t, f);
         let implicit_seed = (!is_total).then_some(SeedInfo {
             kind: SeedKind::LocalFn,
             source: self.source,
@@ -769,7 +768,6 @@ impl<'a> BodyWalker<'a> {
             ret_written: f.ret.as_ref().map(|t| (WrittenKey::FnRet(f.id), t.span())),
             row_written: f.row.as_ref().map(|rw| (WrittenKey::FnRow(f.id), rw.span)),
             is_total,
-            is_closed,
             implicit_seed,
             loop_owner: LoopOwner::LocalFn(f.id),
             own_params,
@@ -982,19 +980,17 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("unresolved_var", e.span);
             return QTy::Plain;
         };
+        if let Res::Local(LocalId(b)) = res {
+            if self.r.clause_op.contains_key(&b) {
+                self.note_unsupported("resume_value", e.span);
+                return QTy::Plain;
+            }
+        }
+        if let Some(binding) = self.fn_named_by(e) {
+            return self.instantiate_fn_binding(&binding, e.span);
+        }
         match res {
             Res::Local(LocalId(b)) => {
-                if self.r.clause_op.contains_key(&b) {
-                    self.note_unsupported("resume_value", e.span);
-                    return QTy::Plain;
-                }
-                if let Some(&cid) = self.group.local_fns.get(&b) {
-                    let args = self.local_fn_inst_args(cid, e.id);
-                    return self.use_group_callable(cid, &args, self.must_finish, e.span);
-                }
-                if let Some(binding) = self.let_fn_bindings.get(&b).cloned() {
-                    return self.instantiate_fn_binding(&binding, e.span);
-                }
                 if let Some(q) = self.env.get(&b) {
                     return q.clone();
                 }
@@ -1074,24 +1070,11 @@ impl<'a> BodyWalker<'a> {
         cur
     }
 
+    /// A use of a top-level name that `fn_named_by` does not know as a
+    /// function of this or an earlier group.
     fn walk_value_ref(&mut self, e: &Expr, v: ValueRef) -> QTy {
-        // Check whether head-type redirect replaced `v` in `Typed.insts`.
-        let v = match self.t.insts.get(&e.id).map(|i| i.target) {
-            Some(Target::Value(actual)) => actual,
-            _ => v,
-        };
-        match v {
+        match self.value_ref_at(e, v) {
             ValueRef::Def(d) => {
-                if let Some(&cid) = self.group.scc_defs.get(&d) {
-                    // Same-group definition: allocate a fresh copy and record
-                    // the use so iterative summary closure fills in its edges.
-                    let inst_args = self.t.insts.get(&e.id).map(|i| i.args.as_slice()).unwrap_or(&[]);
-                    return self.use_group_callable(cid, inst_args, self.must_finish, e.span);
-                }
-                if let Some(summary) = self.summaries.get(&d).cloned() {
-                    let args = self.t.insts.get(&e.id).map(|i| i.args.as_slice()).unwrap_or(&[]);
-                    return self.inst_summary(&summary, args, self.must_finish, e.span);
-                }
                 let di = self.r.def(d);
                 if di.kind == crate::resolve::DefKind::Let {
                     self.note_unsupported("top_level_let_use", e.span);
@@ -1162,21 +1145,14 @@ impl<'a> BodyWalker<'a> {
             return QTy::Plain;
         }
         let own = match classify_written_mark(*is_total, row.as_ref(), false) {
-            Err(_) => {
-                self.note_unsupported("builtin_open_row", e.span);
-                return QTy::Plain;
-            }
             Ok(m) if m.seed.is_some() => {
                 self.note_unsupported("builtin_may_loop", e.span);
                 return QTy::Plain;
             }
-            Ok(m) if m.is_open => {
-                self.note_unsupported("builtin_open_row", e.span);
-                return QTy::Plain;
-            }
             Ok(m) if m.must_finish => QId::FINISHES,
-            Ok(_) => {
-                self.note_unsupported("builtin_may_loop", e.span);
+            // Without a seed and without a promise, the row is open.
+            Ok(_) | Err(_) => {
+                self.note_unsupported("builtin_open_row", e.span);
                 return QTy::Plain;
             }
         };

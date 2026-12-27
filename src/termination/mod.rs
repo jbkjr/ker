@@ -23,7 +23,7 @@ use judge::{judge_owner, Objection};
 use qty::{zonk_ty, zonk_tys, QTy};
 use summary::{apply_summary, solve_summary, solve_summary_edges, Summary};
 use walk::{
-    is_closed_total_fn, prepare_callable, BodyWalker, CallableId, CallableSpec, GroupState,
+    prepare_callable, BodyWalker, CallableId, CallableSpec, GroupState,
     PreparedCallable,
 };
 
@@ -232,7 +232,6 @@ fn analyze_scc(
             .map(|(i, &k)| (gvs.get(i).cloned(), i as u32, k))
             .collect();
         let is_total = r.must_finish(f).is_some();
-        let is_closed = is_closed_total_fn(r, t, f);
         let boundary_pub = di.is_pub || di.vis.is_pkg_visible();
         let implicit_seed = (!is_total && boundary_pub).then_some(SeedInfo {
             kind: SeedKind::PubFn,
@@ -252,7 +251,6 @@ fn analyze_scc(
             ret_written: f.ret.as_ref().map(|te| (WrittenKey::FnRet(f.id), te.span())),
             row_written: f.row.as_ref().map(|rw| (WrittenKey::FnRow(f.id), rw.span)),
             is_total,
-            is_closed,
             implicit_seed,
             loop_owner: LoopOwner::Def(d),
             own_params,
