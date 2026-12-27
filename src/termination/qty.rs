@@ -442,13 +442,15 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                     let mark = classify_written_mark(is_total, wrow, false)
                         .map_err(|kind| Unsupported::new(kind, ctx.line))?;
                     if let (Some(decl_args), true, None) = (ctx.decl_args, mark.is_open, mark.seed) {
-                        if let Some(Ty::Gen(k)) = wrow.and_then(|wr| wr.tail.as_ref()) {
-                            match decl_args.get(*k as usize) {
-                                Some(QArg::EffectRow(q)) => *q,
-                                _ => return Err(Unsupported::new("decl_arg_mismatch", ctx.line)),
-                            }
-                        } else {
-                            g.fresh()
+                        // An open row in a declaration ends in one of the
+                        // type's own effect-row parameters.
+                        let arg = match wrow.and_then(|wr| wr.tail.as_ref()) {
+                            Some(Ty::Gen(k)) => decl_args.get(*k as usize),
+                            _ => None,
+                        };
+                        match arg {
+                            Some(QArg::EffectRow(q)) => *q,
+                            _ => return Err(Unsupported::new("decl_arg_mismatch", ctx.line)),
                         }
                     } else {
                         let q = g.fresh();

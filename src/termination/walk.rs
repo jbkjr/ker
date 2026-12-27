@@ -1345,6 +1345,7 @@ impl<'a> BodyWalker<'a> {
                 // their type with arguments qualified fresh from `extra_inst_args`.
                 let ci = self.r.ctor(c);
                 if !ci.fields.is_empty() {
+                    self.note_unsupported("ctor_without_summary", e.span);
                     return QTy::Plain;
                 }
                 let ti = self.r.ty(ci.type_id);
