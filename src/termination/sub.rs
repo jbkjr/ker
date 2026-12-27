@@ -5,7 +5,7 @@
 use crate::infer::ParamFlow;
 
 use super::graph::{EdgeWhy, Graph, QId};
-use super::qty::{con_param_dir, Dir, QArg, QTy};
+use super::qty::{con_param_dir, Dir, QArg, QRow, QTy};
 
 /// Add qualifier flow edge(s) between `a` and `b` according to `dir`.
 pub fn sub_q(a: QId, b: QId, dir: Dir, why: EdgeWhy, g: &mut Graph) {
@@ -80,11 +80,37 @@ pub fn sub(
                 match (x, y) {
                     (QArg::Ty(tx), QArg::Ty(ty)) => sub(tx, ty, arg_dir, param_flow, why, g)?,
                     (QArg::EffectRow(qx), QArg::EffectRow(qy)) => sub_q(*qx, *qy, arg_dir, why, g),
+                    (QArg::RecordRow(rx), QArg::RecordRow(ry)) => {
+                        sub_row(rx, ry, arg_dir, param_flow, why, g)?;
+                    }
                     _ => return Err("sub_shape_mismatch"),
                 }
             }
             Ok(())
         }
+        (QTy::Record(rx), QTy::Record(ry)) => sub_row(rx, ry, dir, param_flow, why, g),
         _ => Err("sub_shape_mismatch"),
     }
+}
+
+/// Record directed flow between two qualified record rows label by label;
+/// field sets and tails must match.
+fn sub_row(
+    actual: &QRow,
+    expected: &QRow,
+    dir: Dir,
+    param_flow: &[Vec<ParamFlow>],
+    why: EdgeWhy,
+    g: &mut Graph,
+) -> Result<(), &'static str> {
+    if actual.tail != expected.tail || actual.fields.len() != expected.fields.len() {
+        return Err("sub_shape_mismatch");
+    }
+    for ((ka, va), (kb, vb)) in actual.fields.iter().zip(expected.fields.iter()) {
+        if ka != kb {
+            return Err("sub_shape_mismatch");
+        }
+        sub(va, vb, dir, param_flow, why, g)?;
+    }
+    Ok(())
 }

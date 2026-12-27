@@ -2,13 +2,13 @@
 //! node per function type occurrence, built from `Ty` and the written marks
 //! recorded during inference (`Typed.written_*`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::ids::CtorId;
 use crate::infer::{ParamFlow, Typed, WrittenArg, WrittenRow, WrittenTy};
 use crate::resolve::Resolved;
 use crate::span::{SourceId, Span};
-use crate::types::{Kind, Ty, TyCon, DIVERGE};
+use crate::types::{field_label, Kind, Ty, TyCon, DIVERGE};
 
 use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind};
 use super::Unsupported;
@@ -172,12 +172,55 @@ pub fn con_param_dir(con: TyCon, idx: usize, param_flow: &[Vec<ParamFlow>]) -> D
     }
 }
 
+/// Qualified record row mirroring a zonked record row (`Ty::RowExt` /
+/// `Ty::RowEmpty` / row tail parameter). Field keys keep the `field_label`
+/// prefix (`.x`) used by `Ty::Record`.
+#[derive(Clone, Debug)]
+pub struct QRow {
+    pub fields: BTreeMap<String, QTy>,
+    pub tail: Option<u32>,
+}
+
+impl QRow {
+    pub fn collect_slots(&self, dir: Dir, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
+        for ft in self.fields.values() {
+            ft.collect_slots(dir, param_flow, out);
+        }
+    }
+
+    pub fn instantiate(
+        &self,
+        slot_map: &HashMap<QId, QId>,
+        ty_args: &HashMap<u32, QTy>,
+        owned_params: &[(u32, Kind)],
+        line: usize,
+    ) -> Result<QRow, Unsupported> {
+        let mut fields = BTreeMap::new();
+        for (k, v) in &self.fields {
+            fields.insert(k.clone(), v.instantiate(slot_map, ty_args, owned_params, line)?);
+        }
+        if self.tail.is_some() {
+            return Err(Unsupported::new("open_record_row", line));
+        }
+        Ok(QRow { fields, tail: None })
+    }
+
+    pub fn contains_fn(&self) -> bool {
+        self.fields.values().any(QTy::contains_fn)
+    }
+
+    pub fn is_plain(&self) -> bool {
+        self.tail.is_none() && self.fields.values().all(QTy::is_plain)
+    }
+}
+
 /// One argument of a qualified type constructor (`QTy::Con`), classified by
 /// parameter kind.
 #[derive(Clone, Debug)]
 pub enum QArg {
     Ty(QTy),
     EffectRow(QId),
+    RecordRow(QRow),
 }
 
 /// Qualified mirror of a zonked [`Ty`].
@@ -205,6 +248,8 @@ pub enum QTy {
         con: TyCon,
         args: Vec<QArg>,
     },
+    /// Structural record `{ f: T, ... [| s] }`.
+    Record(QRow),
 }
 
 impl QTy {
@@ -233,9 +278,11 @@ impl QTy {
                     match arg {
                         QArg::Ty(t) => t.collect_slots(arg_dir, param_flow, out),
                         QArg::EffectRow(q) => out.push((*q, arg_dir)),
+                        QArg::RecordRow(row) => row.collect_slots(arg_dir, param_flow, out),
                     }
                 }
             }
+            QTy::Record(row) => row.collect_slots(dir, param_flow, out),
         }
     }
 
@@ -293,9 +340,18 @@ impl QTy {
                             line,
                         )?)),
                         QArg::EffectRow(q) => Ok(QArg::EffectRow(*slot_map.get(q).unwrap_or(q))),
+                        QArg::RecordRow(row) => Ok(QArg::RecordRow(row.instantiate(
+                            slot_map,
+                            ty_args,
+                            owned_params,
+                            line,
+                        )?)),
                     })
                     .collect::<Result<Vec<_>, _>>()?,
             },
+            QTy::Record(row) => {
+                QTy::Record(row.instantiate(slot_map, ty_args, owned_params, line)?)
+            }
         })
     }
 
@@ -309,7 +365,9 @@ impl QTy {
             QTy::Con { args, .. } => args.iter().any(|a| match a {
                 QArg::Ty(t) => t.contains_fn(),
                 QArg::EffectRow(_) => true,
+                QArg::RecordRow(row) => row.contains_fn(),
             }),
+            QTy::Record(row) => row.contains_fn(),
         }
     }
 
@@ -323,7 +381,9 @@ impl QTy {
             QTy::Con { args, .. } => args.iter().all(|a| match a {
                 QArg::Ty(t) => t.is_plain(),
                 QArg::EffectRow(_) => false,
+                QArg::RecordRow(row) => row.is_plain(),
             }),
+            QTy::Record(row) => row.is_plain(),
         }
     }
 }
@@ -597,9 +657,80 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 Ok(QTy::Con { con: *con, args: qargs })
             }
         },
-        Ty::Record(_) => Err(Unsupported::new("record_type", ctx.line)),
+        Ty::Record(row) => {
+            let (wfields, whas_rest) = match written {
+                None => (None, false),
+                Some(WrittenTy::Record { fields, rest }) => {
+                    (Some(fields.as_slice()), rest.is_some())
+                }
+                _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
+            };
+            Ok(QTy::Record(qualify_record_row(row, wfields, whas_rest, ctx, g)?))
+        }
         Ty::RowEmpty | Ty::RowExt(..) => Err(Unsupported::new("row_in_value_position", ctx.line)),
     }
+}
+
+/// Qualify a record row (`Ty::RowEmpty`, `Ty::RowExt`, or a row tail variable)
+/// with optional written field marks from `WrittenTy::Record`.
+pub fn qualify_record_row(
+    row: &Ty,
+    written_fields: Option<&[(String, WrittenTy)]>,
+    written_has_rest: bool,
+    ctx: &mut QualCtx<'_>,
+    g: &mut Graph,
+) -> Result<QRow, Unsupported> {
+    let mut wmap: Option<HashMap<String, &WrittenTy>> = match written_fields {
+        None => None,
+        Some(wfs) => {
+            let mut m = HashMap::with_capacity(wfs.len());
+            for (name, wty) in wfs {
+                if m.insert(field_label(name), wty).is_some() {
+                    return Err(Unsupported::new("duplicate_record_field", ctx.line));
+                }
+            }
+            Some(m)
+        }
+    };
+    let (labels, tail) = row.row_parts();
+    let mut fields: BTreeMap<String, QTy> = BTreeMap::new();
+    for (label, args) in &labels {
+        if args.len() != 1 {
+            return Err(Unsupported::new("malformed_record_field", ctx.line));
+        }
+        if fields.contains_key(label) {
+            return Err(Unsupported::new("duplicate_record_field", ctx.line));
+        }
+        let wf = match &mut wmap {
+            None => None,
+            Some(m) => match m.remove(label) {
+                Some(w) => Some(w),
+                None if written_has_rest => None,
+                None => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
+            },
+        };
+        let fq = qualify_ty(&args[0], wf, ctx, g)?;
+        fields.insert(label.clone(), fq);
+    }
+    if wmap.as_ref().is_some_and(|m| !m.is_empty()) {
+        return Err(Unsupported::new("written_shape_mismatch", ctx.line));
+    }
+    if written_fields.is_some() && !written_has_rest && !matches!(tail, Ty::RowEmpty) {
+        return Err(Unsupported::new("written_shape_mismatch", ctx.line));
+    }
+    let qtail = match tail {
+        Ty::RowEmpty => None,
+        Ty::Error => return Err(Unsupported::new("error_type", ctx.line)),
+        Ty::Gen(_) => return Err(Unsupported::new("open_record_row", ctx.line)),
+        Ty::Var(_) | Ty::Rigid(_) => {
+            if ctx.gen_map.contains_key(&tail) {
+                return Err(Unsupported::new("open_record_row", ctx.line));
+            }
+            None
+        }
+        _ => return Err(Unsupported::new("malformed_record_row", ctx.line)),
+    };
+    Ok(QRow { fields, tail: qtail })
 }
 
 /// Qualify field `field` of constructor `ctor` at the type's qualified

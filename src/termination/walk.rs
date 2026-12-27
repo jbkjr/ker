@@ -6,19 +6,19 @@
 //! `ExprKind`, `Stmt`, and `PatKind` is exhaustive with no wildcard arm so
 //! every unhandled construct reports an explicit `Unsupported`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ast::*;
 use crate::ids::{CtorId, DefId};
 use crate::infer::{LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenTy};
 use crate::resolve::{BuiltinFn, LocalId, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
-use crate::types::{Kind, Ty, TyCon};
+use crate::types::{field_label, Kind, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
     classify_written_mark, declared_field, qualify_ty, qualify_type_args, zonk_ty, zonk_tys, Dir,
-    QArg, QTy, QualCtx,
+    QArg, QRow, QTy, QualCtx,
 };
 use super::sub::sub;
 use super::summary::{
@@ -852,7 +852,28 @@ impl<'a> BodyWalker<'a> {
                     }
                 }
             }
-            PatKind::Record(..) => self.note_unsupported("record_pat", pat.span),
+            PatKind::Record(fields, _rest) => match val {
+                QTy::Plain => self.bind_pat_from_pat_type(pat),
+                QTy::Record(row) => {
+                    for (fname, sub_pat, binder_id) in fields {
+                        let label = field_label(fname);
+                        let field_span = sub_pat.as_ref().map(|p| p.span).unwrap_or(pat.span);
+                        let Some(field_qty) = row.fields.get(&label) else {
+                            self.note_unsupported("record_pat_missing_field", field_span);
+                            return;
+                        };
+                        match sub_pat {
+                            Some(sp) => self.bind_pat(sp, field_qty),
+                            None => {
+                                self.env.insert(*binder_id, field_qty.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    self.note_unsupported("record_pat_mismatch", pat.span);
+                }
+            },
         }
     }
 
@@ -1040,7 +1061,15 @@ impl<'a> BodyWalker<'a> {
                 QTy::Tuple(qtys)
             }
             ExprKind::Field(base, name, _nspan) => {
+                let prev_unsup = self.unsupported.len();
                 let base_qty = self.walk_expr(base);
+                if self.unsupported.len() > prev_unsup {
+                    return QTy::Plain;
+                }
+                if !self.t.part_reads.contains(&e.id) {
+                    self.note_unsupported("field_not_part_read", e.span);
+                    return QTy::Plain;
+                }
                 if let Ok(idx) = name.parse::<usize>() {
                     if matches!(self.t.expr_types.get(&base.id), Some(Ty::Tuple(_))) {
                         return match base_qty {
@@ -1052,8 +1081,44 @@ impl<'a> BodyWalker<'a> {
                         };
                     }
                 }
-                self.note_unsupported("field_access", e.span);
-                QTy::Plain
+                match base_qty {
+                    QTy::Record(mut row) => {
+                        let label = field_label(name);
+                        match row.fields.remove(&label) {
+                            Some(ft) => ft,
+                            None => {
+                                self.note_unsupported("record_field_missing", e.span);
+                                QTy::Plain
+                            }
+                        }
+                    }
+                    QTy::Plain => {
+                        let base_ty = self.t.expr_types.get(&base.id).cloned();
+                        match base_ty {
+                            Some(Ty::Record(row)) => {
+                                let label = field_label(name);
+                                let (labels, _) = row.row_parts();
+                                match labels.iter().find(|(l, _)| *l == label) {
+                                    Some((_, fts)) if fts.len() == 1 => {
+                                        self.qualify(&fts[0], None, e.span)
+                                    }
+                                    _ => {
+                                        self.note_unsupported("record_field_missing", e.span);
+                                        QTy::Plain
+                                    }
+                                }
+                            }
+                            _ => {
+                                self.note_unsupported("field_access", e.span);
+                                QTy::Plain
+                            }
+                        }
+                    }
+                    _ => {
+                        self.note_unsupported("field_access", e.span);
+                        QTy::Plain
+                    }
+                }
             }
             ExprKind::While { cond, body } => {
                 // Loop seed comes from `Typed.loop_sites`, not re-derived here.
@@ -1096,13 +1161,50 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("handle_expr", e.span);
                 QTy::Plain
             }
-            ExprKind::Record(..) => {
-                self.note_unsupported("record_lit", e.span);
-                QTy::Plain
+            ExprKind::Record(fields) => {
+                let mut map = BTreeMap::new();
+                for f in fields {
+                    let fq = self.walk_expr(&f.value);
+                    if map.insert(field_label(&f.name), fq).is_some() {
+                        self.note_unsupported("duplicate_record_field", f.name_span);
+                    }
+                }
+                QTy::Record(QRow { fields: map, tail: None })
             }
-            ExprKind::RecordUpdate(..) => {
-                self.note_unsupported("record_update", e.span);
-                QTy::Plain
+            ExprKind::RecordUpdate(base, fields) => {
+                let base_qty = self.walk_expr(base);
+                let field_qtys: Vec<(String, Span, QTy)> = fields
+                    .iter()
+                    .map(|f| (field_label(&f.name), f.value.span, self.walk_expr(&f.value)))
+                    .collect();
+                let Some(res_ty) = self.expr_ty(e.id, e.span) else {
+                    return QTy::Plain;
+                };
+                let prev_unsup = self.unsupported.len();
+                let res = self.qualify(&res_ty, None, e.span);
+                if self.unsupported.len() > prev_unsup {
+                    return QTy::Plain;
+                }
+                self.fit(&base_qty, &res, EdgeWhy::RecordUpdate(base.span), base.span);
+                match &res {
+                    QTy::Record(row) => {
+                        for (label, fspan, fq) in &field_qtys {
+                            match row.fields.get(label) {
+                                Some(dst) => {
+                                    self.fit(fq, dst, EdgeWhy::RecordUpdate(*fspan), *fspan);
+                                }
+                                None => {
+                                    self.note_unsupported("record_update_missing_field", *fspan);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        self.note_unsupported("record_update_non_record_type", e.span);
+                        return QTy::Plain;
+                    }
+                }
+                res
             }
             ExprKind::Assert(_) => {
                 self.note_unsupported("assert_expr", e.span);

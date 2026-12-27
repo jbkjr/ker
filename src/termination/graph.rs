@@ -92,6 +92,7 @@ pub enum EdgeWhy {
     Choice(Span),
     ArrayElem(Span),
     TuplePart(Span),
+    RecordUpdate(Span),
     Return(Span),
     WrittenMark(Span),
     ClosedOwner(Span),
