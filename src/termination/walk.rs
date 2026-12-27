@@ -17,8 +17,8 @@ use crate::types::{Kind, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
-    check_effect_row_ty, classify_written_mark, declared_field, qualify_ty, qualify_type_args,
-    zonk_ty, zonk_tys, Dir, QArg, QTy, QualCtx,
+    classify_written_mark, declared_field, qualify_ty, qualify_type_args, zonk_ty, zonk_tys, Dir,
+    QArg, QTy, QualCtx,
 };
 use super::sub::sub;
 use super::summary::{
@@ -832,19 +832,8 @@ impl<'a> BodyWalker<'a> {
                             self.note_unsupported("missing_ctor_field_names", pat.span);
                             return;
                         };
-                        let by_name: Option<HashMap<&str, usize>> = (fields.len() > 4).then(|| {
-                            field_names
-                                .iter()
-                                .enumerate()
-                                .map(|(i, n)| (n.as_str(), i))
-                                .collect()
-                        });
                         for (fname, sub_pat, binder_id) in fields {
-                            let fi = match &by_name {
-                                Some(m) => m.get(fname.as_str()).copied(),
-                                None => field_names.iter().position(|n| n == fname),
-                            };
-                            let Some(fi) = fi else {
+                            let Some(fi) = field_names.iter().position(|n| n == fname) else {
                                 self.note_unsupported("missing_struct_pat_field", pat.span);
                                 return;
                             };
@@ -1325,40 +1314,15 @@ impl<'a> BodyWalker<'a> {
                     self.note_unsupported("ctor_without_summary", e.span);
                     return QTy::Plain;
                 }
-                let ti = self.r.ty(ci.type_id);
+                let type_id = ci.type_id;
                 let inst_args = self
                     .t
                     .extra_inst_args
                     .get(&e.id)
                     .map(|vs| zonk_tys(self.t, vs))
                     .unwrap_or_default();
-                let line = self.line(e.span);
-                let mut qargs = Vec::with_capacity(ti.param_kinds.len());
-                for (i, &kind) in ti.param_kinds.iter().enumerate() {
-                    match kind {
-                        Kind::Type => {
-                            let Some(arg_ty) = inst_args.get(i) else {
-                                self.note_unsupported("missing_inst_arg", e.span);
-                                return QTy::Plain;
-                            };
-                            qargs.push(QArg::Ty(self.qualify(arg_ty, None, e.span)));
-                        }
-                        Kind::EffectRow => {
-                            if let Some(arg_ty) = inst_args.get(i) {
-                                if let Err(u) = check_effect_row_ty(arg_ty, line) {
-                                    self.unsupported.push(u);
-                                    return QTy::Plain;
-                                }
-                            }
-                            qargs.push(QArg::EffectRow(self.g.fresh()));
-                        }
-                        Kind::RecordRow => {
-                            self.note_unsupported("record_type", e.span);
-                            return QTy::Plain;
-                        }
-                    }
-                }
-                QTy::Con { con: TyCon::Adt(ti.id), args: qargs }
+                let ty = Ty::Con(TyCon::Adt(type_id), inst_args);
+                self.qualify(&ty, None, e.span)
             }
             ValueRef::Method(..) => {
                 self.note_unsupported("trait_method_value", e.span);
