@@ -1,0 +1,799 @@
+//! Tests for the post-inference termination pass (functions and closures).
+//!
+//! Each program can be checked in three ways:
+//! - the standard compiler check (`driver::check_str`),
+//! - the termination pass on standard inference with loop labels enabled
+//!   (`check_with_labels`), and
+//! - the termination pass on inference with loop labels switched off
+//!   (`check_labels_off`).
+
+use ker::driver::{self, Checked};
+use ker::termination::graph::SeedKind;
+use ker::termination::{self, CheckResult};
+
+fn check_labels_off(src: &str) -> (Checked, CheckResult) {
+    let front = driver::load("test.ker", src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(
+        checked.ok(),
+        "expected labels-off inference to succeed for:\n{src}\n{}",
+        checked.render()
+    );
+    let res = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+    (checked, res)
+}
+
+fn check_with_labels(src: &str) -> (Checked, CheckResult) {
+    let checked = driver::check_str("test.ker", src);
+    assert!(
+        checked.ok(),
+        "expected standard inference to succeed for:\n{src}\n{}",
+        checked.render()
+    );
+    let res = termination::check(&checked.resolved, &checked.typed, &checked.sources, false);
+    (checked, res)
+}
+
+fn owner_names(res: &CheckResult) -> Vec<String> {
+    res.objections.iter().map(|o| o.owner_name.clone()).collect()
+}
+
+#[test]
+fn objects_to_while_loop_in_total_fn() {
+    let src = "\
+total fn looper() -> Int {
+    while false {}
+    1
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
+    let o = &s.objections[0];
+    assert_eq!(o.owner_name, "looper");
+    assert_eq!(o.owner_line, 1);
+    assert_eq!(o.seed.kind, SeedKind::While);
+    assert_eq!(o.seed_line, 2);
+}
+
+#[test]
+fn accepts_unused_choice_with_looping_closure_in_total_fn() {
+    let src = "\
+total fn keep(flag: Bool, cb: () -> Int ! e) -> Int ! e {
+    let _ = if flag { cb } else { fn() { while false {}; 1 } }
+    cb()
+}
+fn main() {
+    let _ = keep(true, fn() { 1 })
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected pass with labels off accepted, got {:?}", s);
+}
+
+#[test]
+fn objects_to_called_choice_with_looping_arm() {
+    let src = "\
+fn spin() {
+    while false {}
+    1
+}
+total fn run(flag: Bool) -> Int {
+    let f = if flag { fn() { 1 } } else { spin }
+    f()
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
+    assert_eq!(s.objections[0].owner_name, "run");
+    assert_eq!(s.objections[0].owner_line, 5);
+    assert_eq!(s.objections[0].seed.kind, SeedKind::While);
+    assert_eq!(s.objections[0].seed_line, 2);
+}
+
+#[test]
+fn accepts_open_total_fn_passed_looping_callback_from_plain_fn() {
+    let src = "\
+fn spin() {
+    while false {}
+    1
+}
+total fn apply(cb) {
+    cb()
+}
+fn main() {
+    let _ = apply(spin)
+}
+";
+    let (_, with_labels) = check_with_labels(src);
+    assert!(with_labels.is_accepted(), "expected pass with labels accepted, got {:?}", with_labels);
+    let (_, labels_off) = check_labels_off(src);
+    assert!(labels_off.is_accepted(), "expected pass with labels off accepted, got {:?}", labels_off);
+}
+
+#[test]
+fn accepts_open_row_param_total_fn_from_plain_fn() {
+    let src = "\
+fn spin() {
+    while false {}
+    1
+}
+total fn apply(cb: () -> Int ! e) -> Int ! e {
+    cb()
+}
+fn main() {
+    let _ = apply(spin)
+}
+";
+    let (_, with_labels) = check_with_labels(src);
+    assert!(with_labels.is_accepted(), "expected pass with labels accepted, got {:?}", with_labels);
+    let (_, labels_off) = check_labels_off(src);
+    assert!(labels_off.is_accepted(), "expected pass with labels off accepted, got {:?}", labels_off);
+}
+
+#[test]
+fn objects_to_closed_total_fn_passed_looping_callback() {
+    let src = "\
+fn spin() {
+    while false {}
+    1
+}
+total fn apply(cb) -> Int {
+    cb()
+}
+fn caller() {
+    let _ = apply(spin)
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
+    assert_eq!(s.objections[0].owner_name, "caller");
+    assert_eq!(s.objections[0].owner_line, 8);
+    assert_eq!(s.objections[0].seed.kind, SeedKind::While);
+    assert_eq!(s.objections[0].seed_line, 2);
+}
+
+#[test]
+fn accepts_closed_total_fn_when_callback_is_not_called() {
+    let src = "\
+fn spin() {
+    while false {}
+    1
+}
+total fn ignore_cb(cb) -> Int {
+    let _ = fn() { cb() }
+    1
+}
+fn main() {
+    let _ = ignore_cb(spin)
+}
+";
+    let (_, with_labels) = check_with_labels(src);
+    assert!(with_labels.is_accepted(), "expected pass with labels accepted, got {:?}", with_labels);
+    let (_, labels_off) = check_labels_off(src);
+    assert!(labels_off.is_accepted(), "expected pass with labels off accepted, got {:?}", labels_off);
+}
+
+#[test]
+fn objects_to_written_plain_fn_param_called_in_total_fn() {
+    let src = "\
+total fn run(cb: () -> Int) -> Int {
+    cb()
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
+    assert_eq!(s.objections[0].owner_name, "run");
+    assert_eq!(s.objections[0].seed.kind, SeedKind::WrittenFn);
+    assert_eq!(s.objections[0].seed_line, 1);
+}
+
+#[test]
+fn objects_to_written_total_param_given_looping_fn() {
+    let src = "\
+fn spin() {
+    while false {}
+    1
+}
+fn need_total(cb: total () -> Int) -> Int {
+    cb()
+}
+fn caller() {
+    let _ = need_total(spin)
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
+    assert_eq!(s.objections[0].owner_name, "caller");
+    assert_eq!(s.objections[0].seed.kind, SeedKind::While);
+    assert_eq!(s.objections[0].seed_line, 2);
+}
+
+#[test]
+fn objects_only_to_inner_local_total_fn_not_enclosing_total_fn() {
+    let src = "\
+total fn outer() -> Int {
+    total fn inner() -> Int {
+        while false {}
+        1
+    }
+    inner()
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(s.objections.len(), 1, "expected only inner to object: {:?}", s.objections);
+    assert_eq!(s.objections[0].owner_name, "inner");
+    assert_eq!(s.objections[0].owner_line, 2);
+    assert_eq!(s.objections[0].seed.kind, SeedKind::While);
+    assert_eq!(s.objections[0].seed_line, 3);
+}
+
+#[test]
+fn accepts_open_local_total_fn_capturing_param_from_plain_fn() {
+    let src = "\
+fn spin() {
+    while false {}
+    1
+}
+fn outer(k) {
+    total fn step() {
+        k()
+    }
+    step()
+}
+fn main() {
+    let _ = outer(spin)
+}
+";
+    let (_, with_labels) = check_with_labels(src);
+    assert!(with_labels.is_accepted(), "expected pass with labels accepted, got {:?}", with_labels);
+    let (_, labels_off) = check_labels_off(src);
+    assert!(labels_off.is_accepted(), "expected pass with labels off accepted, got {:?}", labels_off);
+}
+
+#[test]
+fn objects_to_closed_local_total_fn_capturing_param() {
+    let src = "\
+fn spin() {
+    while false {}
+    1
+}
+fn outer(k) -> Int {
+    total fn step() -> Int {
+        k()
+    }
+    1
+}
+fn caller() {
+    let _ = outer(spin)
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
+    assert_eq!(s.objections[0].owner_name, "caller");
+    assert_eq!(s.objections[0].seed.kind, SeedKind::While);
+    assert_eq!(s.objections[0].seed_line, 2);
+}
+
+#[test]
+fn accepts_let_bound_lambda_reused_with_separate_qualifiers() {
+    let src = "\
+fn spin() {
+    while false {}
+    1
+}
+fn ok() {
+    1
+}
+total fn go() -> Int {
+    let ap = fn(k) { k() }
+    let _ = fn() { ap(spin) }
+    ap(ok)
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected pass with labels off accepted, got {:?}", s);
+}
+
+#[test]
+fn accepts_let_bound_fn_name_reused_with_separate_qualifiers() {
+    let src = "\
+fn spin() {
+    while false {}
+    1
+}
+fn ok() {
+    1
+}
+fn wrap(f) {
+    fn() { f() }
+}
+total fn go() -> Int {
+    let w = wrap
+    let _ = fn() { w(spin) }
+    w(ok)()
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected pass with labels off accepted, got {:?}", s);
+}
+
+#[test]
+fn accepts_generic_pair_selecting_finishing_component() {
+    let src = "\
+fn spin() {
+    while false {}
+    1
+}
+fn ok() {
+    1
+}
+fn first(a, b) {
+    let p = (a, b)
+    p.0
+}
+total fn go() -> Int {
+    let f = first(ok, spin)
+    f()
+}
+";
+    let (_, with_labels) = check_with_labels(src);
+    assert!(with_labels.is_accepted(), "expected pass with labels accepted, got {:?}", with_labels);
+    let (_, labels_off) = check_labels_off(src);
+    assert!(labels_off.is_accepted(), "expected pass with labels off accepted, got {:?}", labels_off);
+}
+
+#[test]
+fn objects_to_array_element_loop_indexed_in_total_fn() {
+    let src = "\
+fn spin() {
+    while false {}
+    1
+}
+total fn go() -> Int {
+    let fs = [fn() { 1 }, spin]
+    fs[0]()
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
+    assert_eq!(s.objections[0].owner_name, "go");
+    assert_eq!(s.objections[0].seed.kind, SeedKind::While);
+    assert_eq!(s.objections[0].seed_line, 2);
+}
+
+#[test]
+fn objects_to_tuple_projection_calling_looping_component() {
+    let src = "\
+fn spin() {
+    while false {}
+    1
+}
+total fn go() -> Int {
+    let pair = (fn() { 1 }, spin)
+    (pair.1)()
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
+    assert_eq!(s.objections[0].owner_name, "go");
+    assert_eq!(s.objections[0].seed.kind, SeedKind::While);
+    assert_eq!(s.objections[0].seed_line, 2);
+}
+
+#[test]
+fn objects_to_closure_escaping_recursive_group_in_tuple() {
+    let src = "\
+fn ping(n: Int) {
+    if n <= 0 {
+        (1, fn() { pong(n) })
+    } else {
+        let _ = pong(n - 1)
+        (2, fn() { 0 })
+    }
+}
+fn pong(n: Int) {
+    let p = ping(n)
+    p.0
+}
+total fn go() -> Int {
+    let p = ping(0)
+    (p.1)()
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
+    assert_eq!(s.objections[0].owner_name, "go");
+    assert_eq!(s.objections[0].seed.kind, SeedKind::Recursion);
+}
+
+#[test]
+fn honors_written_marks_through_type_aliases() {
+    let src = "\
+alias Task = () -> Int
+alias PureTask = total () -> Int
+total fn run_plain(t: Task) -> Int {
+    t()
+}
+total fn run_pure(t: PureTask) -> Int {
+    t()
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(s.objections.len(), 1, "expected only run_plain to object: {:?}", s.objections);
+    assert_eq!(s.objections[0].owner_name, "run_plain");
+    assert_eq!(s.objections[0].seed.kind, SeedKind::WrittenFn);
+}
+
+#[test]
+fn reports_unsupported_for_deferred_forms() {
+    let cases = [
+        ("fn f() { var x = 1; x = 2; x }", "var_stmt"),
+        ("struct Box { x: Int }\nfn f() { 1 }", "type_decl"),
+        ("fn f(x: Int) -> Int { match x { _ => 1 } }", "match_expr"),
+        ("effect Ping { ping() -> Int }\nfn f() { 1 }", "effect_decl"),
+        ("total fn f(x: Int) -> Int requires (x > 0) { x }", "contract"),
+    ];
+    for (src, expected_kind) in cases {
+        let (_, s) = check_labels_off(src);
+        assert!(
+            s.unsupported.iter().any(|u| u.kind == expected_kind),
+            "expected unsupported `{expected_kind}` for:\n{src}\ngot {:?}",
+            s
+        );
+    }
+}
+
+#[test]
+fn accepts_polymorphic_arithmetic_through_total_trait() {
+    let src = "\
+total fn sum_calls(f, g) {
+    f() + g()
+}
+fn main() {
+    let _ = sum_calls(fn() { 1 }, fn() { 2 })
+}
+";
+    let (_, with_labels) = check_with_labels(src);
+    assert!(with_labels.is_accepted(), "expected pass with labels accepted, got {:?}", with_labels);
+    let (_, labels_off) = check_labels_off(src);
+    assert!(labels_off.is_accepted(), "expected pass with labels off accepted, got {:?}", labels_off);
+}
+
+#[test]
+fn accepts_unused_written_row_callback_in_total_fn() {
+    let src = "\
+fn spin() {
+    while false {}
+    1
+}
+fn ignore_cb(cb: () -> Int ! e) -> Int ! e {
+    1
+}
+total fn go() -> Int {
+    ignore_cb(spin)
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected pass with labels off accepted, got {:?}", s);
+}
+
+#[test]
+fn accepts_two_written_row_callbacks_calling_only_finishing_one() {
+    let src = "\
+fn spin() {
+    while false {}
+    1
+}
+fn ok() {
+    1
+}
+fn call_second(a: () -> Int ! e, b: () -> Int ! e) -> Int ! e {
+    b()
+}
+total fn go() -> Int {
+    call_second(spin, ok)
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected pass with labels off accepted, got {:?}", s);
+}
+
+#[test]
+fn sub_reports_shape_mismatch_instead_of_dropping_flow() {
+    use ker::termination::graph::{EdgeWhy, Graph};
+    use ker::termination::qty::QTy;
+    use ker::termination::sub::sub;
+    use ker::span::Span;
+
+    let mut g = Graph::new();
+    let f = QTy::Fn { params: vec![], ret: Box::new(QTy::Plain), own: g.fresh() };
+    assert_eq!(sub(&f, &QTy::Plain, EdgeWhy::Ret(Span::DUMMY), &mut g), Err("sub_into_plain"));
+    let tup = QTy::Tuple(vec![QTy::Plain]);
+    assert_eq!(sub(&f, &tup, EdgeWhy::Ret(Span::DUMMY), &mut g), Err("sub_shape_mismatch"));
+}
+
+#[test]
+fn labels_off_leaves_no_diverge_in_typed() {
+    let src = "\
+pub fn pub_loop() -> Int {
+    while false {}
+    1
+}
+fn with_div(f: () -> Int ! {Diverge}) -> Int ! {Diverge} {
+    f()
+}
+";
+    let (checked, _) = check_labels_off(src);
+    assert!(
+        !termination::any_diverge_label_in_typed(&checked.typed),
+        "found leftover Diverge label in Typed under labels_off"
+    );
+}
+
+#[test]
+fn accepts_looping_argument_handed_inside_recursive_group() {
+    let src = "\
+fn spin() {
+    while false {}
+    1
+}
+total fn a(k) {
+    let u = fn() { b() }
+    k()
+}
+fn b() {
+    a(spin)
+}
+fn main() {
+    let _ = b()
+}
+";
+    let (_, with_labels) = check_with_labels(src);
+    assert!(with_labels.is_accepted(), "expected pass with labels accepted, got {:?}", with_labels);
+    let (_, labels_off) = check_labels_off(src);
+    assert!(labels_off.is_accepted(), "expected pass with labels off accepted, got {:?}", labels_off);
+}
+
+#[test]
+fn objects_to_local_total_fn_calling_group_member() {
+    let src = "\
+fn spin() {
+    while false {}
+    1
+}
+fn b() {
+    let _ = fn() { a() }
+    spin()
+}
+fn a() {
+    total fn step() {
+        b()
+    }
+    step()
+}
+";
+    let (_, res) = check_labels_off(src);
+    assert!(res.unsupported.is_empty(), "unexpected unsupported: {:?}", res.unsupported);
+    assert_eq!(owner_names(&res), vec!["step"]);
+}
+
+#[test]
+fn definition_order_gives_same_objection_and_owner() {
+    let a_first = "\
+total fn a() -> Int {
+    b()
+}
+total fn b() -> Int {
+    let u = fn() { a() }
+    while false {}
+    1
+}
+";
+    let b_first = "\
+total fn b() -> Int {
+    let u = fn() { a() }
+    while false {}
+    1
+}
+total fn a() -> Int {
+    b()
+}
+";
+    let (_, r1) = check_labels_off(a_first);
+    let (_, r2) = check_labels_off(b_first);
+    assert!(r1.unsupported.is_empty() && r2.unsupported.is_empty());
+    assert_eq!(owner_names(&r1), vec!["b"]);
+    assert_eq!(owner_names(&r2), vec!["b"]);
+}
+
+#[test]
+fn statement_order_gives_same_objection_and_owner() {
+    let late = "\
+fn spin() -> Int {
+    while false {}
+    1
+}
+fn outer() -> Int {
+    let fs = (fn(k) { k() }, 0)
+    total fn inner() -> Int {
+        (fs.0)(fn() { 1 })
+    }
+    let _ = (fs.0)(spin)
+    inner()
+}
+";
+    let early = "\
+fn spin() -> Int {
+    while false {}
+    1
+}
+fn outer() -> Int {
+    let fs = (fn(k) { k() }, 0)
+    let _ = (fs.0)(spin)
+    total fn inner() -> Int {
+        (fs.0)(fn() { 1 })
+    }
+    inner()
+}
+";
+    // Once as written, and once with no return type written on `inner`.
+    for inner_head in ["inner() -> Int", "inner()"] {
+        let late = late.replace("inner() -> Int", inner_head);
+        let early = early.replace("inner() -> Int", inner_head);
+        let (_, r1) = check_labels_off(&late);
+        let (_, r2) = check_labels_off(&early);
+        assert!(r1.unsupported.is_empty() && r2.unsupported.is_empty());
+        assert_eq!(owner_names(&r1), vec!["inner"], "late, `{inner_head}`");
+        assert_eq!(owner_names(&r2), vec!["inner"], "early, `{inner_head}`");
+    }
+}
+
+#[test]
+fn composes_total_and_diverge_on_written_function_types() {
+    let closed_div = "\
+fn outer(k: total () -> Int ! {Diverge}) {
+    1
+}
+";
+    let (_, r_closed) = check_labels_off(closed_div);
+    assert!(r_closed.unsupported.is_empty(), "unexpected unsupported: {:?}", r_closed.unsupported);
+    assert_eq!(owner_names(&r_closed), vec!["outer"]);
+
+    let open_div = "\
+fn outer(k: total () -> Int ! {Diverge | e}) {
+    1
+}
+";
+    let (_, r_open) = check_labels_off(open_div);
+    assert!(
+        r_open.unsupported.iter().any(|u| u.kind == "total_fn_type_open_row"),
+        "expected total_fn_type_open_row, got {:?}",
+        r_open
+    );
+}
+
+#[test]
+fn annotated_let_keeps_per_use_copies_and_judges_in_enclosing_fn() {
+    let reused = "\
+fn spin() {
+    while false {}
+    1
+}
+fn ok() {
+    1
+}
+total fn go() -> Int {
+    let ap: _ = fn(k) { k() }
+    let _ = fn() { ap(spin) }
+    ap(ok)
+}
+";
+    let (_, r_reused) = check_labels_off(reused);
+    assert!(r_reused.is_accepted(), "expected pass with labels off accepted, got {:?}", r_reused);
+
+    let broken = "\
+fn spin() -> Int {
+    while false {}
+    1
+}
+fn outer() {
+    let g: total () -> Int = spin
+    let _ = fn() { g() }
+    let _ = fn() { g() }
+}
+";
+    let (_, r_broken) = check_labels_off(broken);
+    assert!(r_broken.unsupported.is_empty(), "unexpected unsupported: {:?}", r_broken.unsupported);
+    assert_eq!(owner_names(&r_broken), vec!["outer"]);
+}
+
+#[test]
+fn refused_total_fn_suppresses_cascade_but_keeps_callers_own_mistake() {
+    let clean_caller = "\
+total fn bad(k) {
+    while false {}
+    k()
+}
+total fn go() {
+    bad(fn() { 1 })
+}
+";
+    let (_, r_clean) = check_labels_off(clean_caller);
+    assert!(r_clean.unsupported.is_empty(), "unexpected unsupported: {:?}", r_clean.unsupported);
+    assert_eq!(owner_names(&r_clean), vec!["bad"]);
+
+    let looping_caller = "\
+total fn bad(k) {
+    while false {}
+    k()
+}
+total fn go() {
+    bad(fn() { while false {}; 1 })
+}
+";
+    let (_, r_both) = check_labels_off(looping_caller);
+    assert!(r_both.unsupported.is_empty(), "unexpected unsupported: {:?}", r_both.unsupported);
+    assert_eq!(owner_names(&r_both), vec!["bad", "go"]);
+}
+
+#[test]
+fn lambda_with_local_total_fn_gives_same_answer_direct_let_and_tuple() {
+    let direct = "\
+fn spin() -> Int {
+    while false {}
+    1
+}
+fn outer() {
+    let _ = (fn(k) {
+        total fn step() -> Int { k() }
+        step()
+    })(spin)
+}
+";
+    let bound = "\
+fn spin() -> Int {
+    while false {}
+    1
+}
+fn outer() {
+    let g = fn(k) {
+        total fn step() -> Int { k() }
+        step()
+    }
+    let _ = g(spin)
+}
+";
+    let in_tuple = "\
+fn spin() -> Int {
+    while false {}
+    1
+}
+fn outer() {
+    let fs = (fn(k) {
+        total fn step() -> Int { k() }
+        step()
+    }, 0)
+    let _ = (fs.0)(spin)
+}
+";
+    let (_, r_direct) = check_labels_off(direct);
+    let (_, r_bound) = check_labels_off(bound);
+    let (_, r_tuple) = check_labels_off(in_tuple);
+    assert!(r_direct.unsupported.is_empty());
+    assert!(r_bound.unsupported.is_empty());
+    assert!(r_tuple.unsupported.is_empty());
+    assert_eq!(owner_names(&r_direct), vec!["outer"]);
+    assert_eq!(owner_names(&r_bound), vec!["outer"]);
+    assert_eq!(owner_names(&r_tuple), vec!["outer"]);
+}

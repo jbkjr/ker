@@ -55,6 +55,7 @@ pub mod stdlib;
 pub mod tco;
 pub mod tensor;
 pub mod tensor_attrs;
+pub mod termination;
 pub mod tools;
 pub mod totality;
 pub mod trace;
