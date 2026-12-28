@@ -4841,21 +4841,6 @@ fn operation_on_a_handle_that_never_arrives_is_reported_where_it_has_a_label() {
         assert_eq!(kinds, vec!["cap_op_without_handle"], "for:\n{src}");
     }
 
-    // Unwrapping a handle from a `Result` with `?` preserves the handle.
-    let (_, s_try_ok) = check_labels_off(
-        "effect Bin[a] { put(x: a) -> Int }\n\
-         fn wrap(x: a) -> Result[a, String] { Ok(x) }\n\
-         total fn go() -> Int ! Throw[String] { handle { let k = wrap(h)?; k.put(fn() { 1 }) } as h { put(x) => resume(x()) } }\n",
-    );
-    assert!(s_try_ok.is_accepted(), "{s_try_ok:?}");
-    let (_, s_try_loop) = check_labels_off(
-        "effect Bin[a] { put(x: a) -> Int }\n\
-         fn wrap(x: a) -> Result[a, String] { Ok(x) }\n\
-         total fn go() -> Int ! Throw[String] { handle { let k = wrap(h)?; k.put(fn() { while false {}; 1 }) } as h { put(x) => resume(x()) } }\n",
-    );
-    assert!(s_try_loop.unsupported.is_empty(), "{s_try_loop:?}");
-    assert_eq!(owner_names(&s_try_loop), vec!["go"]);
-
     // A handle that is plain because of a form reported earlier gets no second
     // report.
     let (_, s_after) = check_labels_off(
@@ -6000,7 +5985,7 @@ fn go() -> Int {
 ";
     assert!(check_labels_off(attempt_let_two_uses).1.is_accepted());
 
-    // `attempt` inside a handler clause and struct payload never run.
+    // `attempt` in a clause, resuming with its `Ok` value.
     assert!(
         check_labels_off(
             "\
@@ -6011,6 +5996,8 @@ total fn go() -> Int { handle { ask() } { ask() => match attempt(fn() { 1 }) { O
         .1
         .is_accepted()
     );
+
+    // A function in a thrown struct that is read and not called.
     assert!(
         check_labels_off(
             "\
@@ -6072,7 +6059,6 @@ fn try_expr_hands_out_ok_and_throws_err() {
     // `?` hands out the `Ok` part.
     assert_objection(
         "\
-fn mk() -> Result[total () -> Int, String] { Ok(fn() { 1 }) }
 total fn go() -> Int ! Throw[String] { let f = Ok(fn() { while false {}; 1 })?; f() }
 ",
         &["go"],
@@ -6107,7 +6093,22 @@ total fn go() -> Int ! Throw[String] { let f = Ok(fn() { while false {}; 1 })?; 
         .is_accepted()
     );
 
-    // `?` on a `Plain` (`Never`) operand yields a fresh value of its recorded type.
+    // A handle in the `Ok` part is handed out as that handle.
+    let (_, s_try_ok) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn wrap(x: a) -> Result[a, String] { Ok(x) }\n\
+         total fn go() -> Int ! Throw[String] { handle { let k = wrap(h)?; k.put(fn() { 1 }) } as h { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_try_ok.is_accepted(), "{s_try_ok:?}");
+    let (_, s_try_loop) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn wrap(x: a) -> Result[a, String] { Ok(x) }\n\
+         total fn go() -> Int ! Throw[String] { handle { let k = wrap(h)?; k.put(fn() { while false {}; 1 }) } as h { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_try_loop.unsupported.is_empty(), "{s_try_loop:?}");
+    assert_eq!(owner_names(&s_try_loop), vec!["go"]);
+
+    // An operand that never arrives is read through the type recorded for it.
     assert!(
         check_labels_off(
             "total fn go() -> Int ! Throw[String] { let f = (return 1)?; f() }\n"
@@ -6270,6 +6271,11 @@ fn unsupported_forms_report_their_kinds() {
         ("test \"p\" (x: Int) { x == x }\nfn go() -> Int { 1 }", "prop_decl"),
         ("fn go(x: a) -> Int where Index[a, Key = Int] { let _ = x[0]; 1 }", "index_trait"),
         ("fn go(x: a, y: a::Item) -> Int where Iterable[a] { let _ = (x, y); 1 }", "opaque_written_type"),
+        ("fn go() -> Int { let a = [fn() { 1 }] ++ [fn() { 2 }]; 1 }", "binary_trait_fn_type"),
+        ("fn go(f: () -> Int) -> () -> Int where Neg[() -> Int] { -f }", "unary_trait_fn_type"),
+        ("fn go(x: a) -> a where FromInt[a] { 1 }", "literal_trait_impl"),
+        ("fn go() -> Int { ?x }", "hole_expr"),
+        ("fn go(r: {f: (Int, () -> Int) -> Int}) -> Int { with r.f(x: 1); 2 }", "named_arg"),
     ];
     for (src, expected_kind) in cases {
         let (_, s) = check_labels_off(src);
