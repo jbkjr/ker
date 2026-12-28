@@ -477,7 +477,6 @@ total fn runs() -> Int ! {Stdout} {
 fn reports_unsupported_for_deferred_forms() {
     let cases = [
         ("trait Boxed[a] { fn id(self: a) -> Int }\nfn f() -> Int { 1 }", "trait_decl"),
-        ("fn f(xs: Array[Int]) -> Int { len(xs) }", "trait_method_value"),
         ("total fn f(x: Int) -> Int requires (x > 0) { x }", "contract"),
         ("type W = W(Int)\ntrait Show2[a] { fn s(self: a) -> Int }\nimpl Show2[W] { fn s(self: W) -> Int { 1 } }\nfn go() -> Int { 1 }", "impl_decl"),
         ("fn go(xs: Array[Int]) -> Int { xs.len() }", "dot_call"),
@@ -5738,7 +5737,7 @@ total fn go() -> Int { handle { let (n, t) = Bin::record(fn() { while false {}; 
 effect Bin[a] { put(x: a) -> Int }
 total fn go() -> Int { let f = handle { let (_, t) = Bin::record(fn() { put(fn() { while false {}; 1 }) }); if 0 < len(t) { match t[0] { (Bin::Call::Put(f), _) => f } } else { fn() { 1 } } } { put(x) => resume(1) }; f() }
 ";
-    assert!(check_labels_off(rec_read).1.unsupported.iter().any(|u| u.kind == "trait_method_value"));
+    assert!(check_labels_off(rec_read).1.unsupported.iter().any(|u| u.kind == "trait_fn_type"));
 }
 
 #[test]
@@ -6237,4 +6236,157 @@ fn unsupported_forms_report_their_kinds() {
             s
         );
     }
+}
+
+#[test]
+fn total_library_trait_methods_are_accepted_directly_as_values_and_through_bounds() {
+    for src in [
+        "total fn t(xs: Array[Int]) -> Int { len(xs) }\n",
+        "total fn t(xs: Array[Int]) -> Int { let f = len; f(xs) }\n",
+        "fn need(k: total (Array[Int]) -> Int) -> Int { k([1]) }\nfn u() -> Int { need(len) }\n",
+        "total fn t(xs: Array[Array[Int]]) -> Array[Int] { map(xs, len) }\n",
+        "total fn t(x: a) -> Int where Len[a] { len(x) }\n",
+        "total fn t(xs: Array[Int]) -> Int { xs |> len }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+    }
+}
+
+#[test]
+fn non_total_library_trait_method_next_seeds_trait_method_loops() {
+    assert_objection(
+        "total fn t(xs: Array[Int]) -> Int { match next(iter(xs)) { Some((x, _)) => x, None => 0 } }\n",
+        &["t"],
+        Some(SeedKind::TraitMethod),
+    );
+    assert_objection(
+        "total fn t(it: a) -> Int where Iterator[a] { let _ = next(it); 1 }\n",
+        &["t"],
+        Some(SeedKind::TraitMethod),
+    );
+    assert_objection(
+        "\
+fn need(k: total (Array[Int]) -> Int) -> Int { k([1]) }
+fn first(xs: Array[Int]) -> Int { match next(iter(xs)) { Some((x, _)) => x, None => 0 } }
+fn u() -> Int { need(first) }
+",
+        &["u"],
+        Some(SeedKind::TraitMethod),
+    );
+    assert_objection(
+        "total fn t(xs: Array[Array[Int]]) -> Int { let _ = map(map(xs, iter), next); 1 }\n",
+        &["t"],
+        Some(SeedKind::TraitMethod),
+    );
+    for src in [
+        "fn u(xs: Array[Int]) -> Int { match next(iter(xs)) { Some((x, _)) => x, None => 0 } }\n",
+        "total fn t(xs: Array[Int]) -> Int { let f = fn() { next(iter(xs)) }; 1 }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+    }
+}
+
+#[test]
+fn library_trait_methods_in_with_local_fn_and_choice() {
+    assert_objection(
+        "\
+fn run(k: () -> Int ! e) -> Int ! e { k() }
+total fn t(xs: Array[Int]) -> Int { with run; let _ = next(iter(xs)); 1 }
+",
+        &["t"],
+        Some(SeedKind::TraitMethod),
+    );
+    assert_objection(
+        "fn u(xs: Array[Int]) -> Int { total fn inner() -> Int { let _ = next(iter(xs)); 1 }; inner() }\n",
+        &["inner"],
+        Some(SeedKind::TraitMethod),
+    );
+    let choice_ok = "total fn t(c: Bool, s: String) -> Int { let f = if c { len } else { fn(x: String) { 1 } }; f(s) }\n";
+    assert!(check_labels_off(choice_ok).1.is_accepted());
+}
+
+#[test]
+fn trait_goals_carrying_qualifiers_report_trait_fn_type() {
+    let cases = [
+        // Direct call of a library trait method at a function type.
+        "fn u(xs: Array[() -> Int]) -> Int { len(xs) }\n",
+        // Method taken as a value at a function type.
+        "fn u(xs: Array[() -> Int]) -> Int { let f = len; f(xs) }\n",
+        // Method with an associated-type equation carrying a function type.
+        "fn u(xs: c) -> Int where Iterable[c, Item = () -> Int] { let _ = iter(xs); 1 }\n",
+        // Bound of a library function called at a type carrying a function.
+        "type Ph[a] = Ph(Int) derive(Eq, Ord)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> Array[Ph[() -> Int]] { sort([tag(fn() { 1 })]) }\n",
+        // Bound of a function from an earlier group.
+        "fn sz(x: a) -> Int where Len[a] { len(x) }\nfn u(xs: Array[() -> Int]) -> Int { sz(xs) }\n",
+        // Bound of a function in the same recursive group.
+        "fn a(n: Int, xs: t) -> Int where Len[t] { if n <= 0 { len(xs) } else { b(n - 1) } }\nfn b(n: Int) -> Int { a(n, [fn() { 1 }]) }\n",
+        // Data type parameterized by an effect row (no direct Fn type in its arguments).
+        "type Task[e] = Task(() -> Int ! e)\nfn u() -> Int { len([Task(fn() { 1 })]) }\n",
+    ];
+    for src in cases {
+        let (_, s) = check_labels_off(src);
+        assert!(
+            s.unsupported.iter().any(|u| u.kind == "trait_fn_type"),
+            "expected `trait_fn_type` for:\n{src}\ngot {:?}",
+            s
+        );
+    }
+}
+
+#[test]
+fn every_library_trait_method_has_declared_summary_and_only_next_may_loop() {
+    use ker::termination::summary::{build_method_summary, Summary};
+
+    let src = "\
+use std::arena
+use std::bigint
+use std::bytes
+use std::cli
+use std::csv
+use std::fs
+use std::json
+use std::process
+use std::regex
+use std::time
+fn main() -> Int { 0 }
+";
+    let (checked, _) = check_labels_off(src);
+    let (r, t) = (&checked.resolved, &checked.typed);
+    let may_loop = |summary: &Summary| -> bool {
+        let QTy::Fn { own, .. } = summary.interface else {
+            panic!("expected Fn interface, got {:?}", summary.interface);
+        };
+        if own == QId::FINISHES {
+            return false;
+        }
+        let own_slot = summary
+            .slots
+            .iter()
+            .position(|s| s.q == own)
+            .expect("non-FINISHES own qualifier has a slot");
+        summary.solved.from_may_loop.iter().any(|&(idx, seed)| {
+            idx == own_slot && seed.kind == SeedKind::TraitMethod
+        })
+    };
+
+    let mut count = 0usize;
+    let mut saw_next = false;
+    for tr in &r.traits {
+        for (i, m) in tr.methods.iter().enumerate() {
+            let summary = build_method_summary(r, t, tr.id, i as u32, 1)
+                .unwrap_or_else(|u| panic!("failed on {}.{}: {:?}", tr.name, m.name, u));
+            let loops = may_loop(&summary);
+            if tr.name == "Iterator" && m.name == "next" {
+                assert!(loops, "expected Iterator.next to carry a TraitMethod seed");
+                saw_next = true;
+            } else {
+                assert!(!loops, "expected {}.{} to finish", tr.name, m.name);
+            }
+            count += 1;
+        }
+    }
+    assert!(count > 10, "expected library trait methods, found {count}");
+    assert!(saw_next, "expected Iterator.next among library trait methods");
 }

@@ -38,6 +38,7 @@ pub enum SeedKind {
     WrittenDiverge,
     PubFn,
     LocalFn,
+    TraitMethod,
 }
 
 impl SeedKind {
@@ -63,6 +64,7 @@ impl SeedKind {
             SeedKind::WrittenDiverge => "written_diverge",
             SeedKind::PubFn => "pub_fn",
             SeedKind::LocalFn => "local_fn",
+            SeedKind::TraitMethod => "trait_method",
         }
     }
 }
