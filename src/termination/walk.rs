@@ -21,13 +21,13 @@ use crate::types::{field_label, Kind, Ty, TyCon};
 use super::graph::{EdgeWhy, Graph, HandlerPart, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, qualify_args, qualify_effect_row,
-    qualify_ty, qualify_type_args, zonk_ty, zonk_tys, Dir, ELabel, ERow, OpSlot, QArg, QArgs,
+    qualify_ty, zonk_ty, zonk_tys, Dir, ELabel, ERow, OpSlot, QArg, QArgs,
     QRow, QTy, QualCtx, UseArgs,
 };
 use super::sub::{link_effect_row, sub, sub_label_args, AmbientRow};
 use super::summary::{
-    allocate_copy, apply_summary, build_builtin_summary, build_ctor_summary, build_lib_fn_summary,
-    build_op_summary, collect_interface_slots, copy_with, instantiate_summary, Slot, Summary,
+    allocate_copy, build_builtin_summary, build_ctor_summary, build_lib_fn_summary,
+    build_op_summary, collect_interface_slots, instantiate_summary, Slot, Summary,
 };
 use super::{is_library_def, Unsupported};
 
@@ -124,9 +124,8 @@ impl GroupState {
 pub enum FnTarget {
     /// Callable with a finalized or declared summary (definition of an earlier
     /// group, library function, built-in, constructor, or effect operation).
-    /// When `cap_args` is `Some`, this is `h.op` on a named handler whose
-    /// capability type carries the handler's label arguments and instance.
-    PrevDef { target: ValueRef, val_expr_id: NodeId, cap_args: Option<QArgs> },
+    /// `handle` is the type of `h` if this is `h.op` on a named handler `h`.
+    PrevDef { target: ValueRef, val_expr_id: NodeId, handle: Option<QTy> },
     /// Callable in the current group (top-level peer, local `fn`, or `let`-lambda).
     Group { id: CallableId, val_expr_id: Option<NodeId>, is_local: bool },
 }
@@ -1126,14 +1125,11 @@ impl<'a> BodyWalker<'a> {
                     }
                 }
             }
-            let cap_args = match base_qty {
-                QTy::Con { con: TyCon::Cap(eff), args } if eff == expected_eff => args,
-                _ => {
-                    self.note_unsupported("cap_op_mismatch", value.span);
-                    return None;
-                }
-            };
-            return self.fn_of_value(op, value.id, value.span, Some(cap_args));
+            if !matches!(base_qty, QTy::Con { con: TyCon::Cap(eff), .. } if eff == expected_eff) {
+                self.note_unsupported("cap_op_mismatch", value.span);
+                return None;
+            }
+            return self.fn_of_value(op, value.id, value.span, Some(base_qty));
         }
         match self.r.res.get(&value.id).copied()? {
             Res::Value(v) => {
@@ -1164,13 +1160,14 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// The binding for a use at expression `id` of the function that `v` is.
+    /// The binding for a use at expression `id` of the function that `v` is, or
+    /// of `h.op` if `v` is an operation and `handle` the type of `h`.
     fn fn_of_value(
         &mut self,
         v: ValueRef,
         id: NodeId,
         span: Span,
-        cap_args: Option<QArgs>,
+        handle: Option<QTy>,
     ) -> Option<FnBinding> {
         let has_summary = match v {
             ValueRef::Def(_) if self.summaries.contains_key(&v) => true,
@@ -1192,7 +1189,7 @@ impl<'a> BodyWalker<'a> {
             ValueRef::Method(..) => false,
         };
         has_summary.then(|| FnBinding {
-            target: FnTarget::PrevDef { target: v, val_expr_id: id, cap_args },
+            target: FnTarget::PrevDef { target: v, val_expr_id: id, handle },
             anns: Vec::new(),
         })
     }
@@ -2004,93 +2001,18 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Instantiate an operation `h.op` on a named handler: take the effect's
-    /// parameters directly from `h`'s capability arguments (nodes and recorded
-    /// identities), qualify only the operation's own variables from `inst_args`,
-    /// link any effect-row parameter slots with `cap_args`, and clear the copy's
-    /// row since named labels live in no row.
-    fn inst_cap_op_summary(
-        &mut self,
-        summary: &Summary,
-        op: OpId,
-        cap_args: &QArgs,
-        inst_args: &[Ty],
-        use_sink: QId,
-        use_span: Span,
-    ) -> QTy {
-        let eff = self.r.op(op).effect;
-        let np = self.r.effect(eff).param_kinds.len();
-        if cap_args.nodes.len() != np || cap_args.tys.len() != np + 1 {
-            self.note_unsupported("malformed_cap_type", use_span);
-            return QTy::Plain;
-        }
-        if summary.params.len() < np || inst_args.len() < np {
-            self.note_unsupported("missing_inst_arg", use_span);
-            return QTy::Plain;
-        }
-        let line = self.line(use_span);
-        let mut ctx = QualCtx {
-            r: self.r,
-            t: self.t,
-            gen_map: &self.gen_map,
-            must_finish: use_sink,
-            source: self.source,
-            span: use_span,
-            line,
-            decl_args: None,
-        };
-        let mut use_args =
-            match qualify_type_args(&summary.params[np..], &inst_args[np..], &mut ctx, self.g) {
-                Ok(u) => u,
-                Err(u) => {
-                    self.unsupported.push(u);
-                    return QTy::Plain;
-                }
-            };
-        for i in 0..np {
-            let param_idx = summary.params[i].0;
-            use_args.tys.insert(param_idx, cap_args.tys[i].clone());
-            match &cap_args.nodes[i] {
-                QArg::Ty(_) | QArg::RecordRow(_) => {
-                    use_args.nodes.insert(param_idx, cap_args.nodes[i].clone());
-                }
-                QArg::EffectRow(_, row) => {
-                    use_args.rows.insert(param_idx, Rc::clone(row));
-                }
-            }
-        }
-        let (qty, fresh) = match copy_with(
-            &summary.interface,
-            &summary.slots,
-            &summary.params,
-            &use_args,
-            line,
-            self.g,
-        ) {
-            Ok(pair) => pair,
-            Err(u) => {
-                self.unsupported.push(u);
-                return QTy::Plain;
-            }
-        };
-        apply_summary(&summary.solved, &fresh, use_sink, use_span, self.g);
-        match qty {
+    /// `h.op`, given a copy of `op` and the type `handle` of `h`: a function that
+    /// passes the arguments of its label through `h` and not through a row. So
+    /// the label is handed to `h`, and the row is left without it.
+    fn op_at_handle(&mut self, op_copy: QTy, handle: &QTy, span: Span) -> QTy {
+        match op_copy {
             QTy::Fn { params, ret, own, row } => {
-                if np > 0 {
-                    if let Some(label) = row.labels.first() {
-                        if let Err(kind) = sub_label_args(
-                            &label.args,
-                            cap_args,
-                            &self.t.param_flow,
-                            EdgeWhy::Arg(use_span),
-                            self.g,
-                        ) {
-                            self.note_unsupported(kind, use_span);
-                        }
-                    }
+                for label in &row.labels {
+                    self.fit(&label_value(label.clone()), handle, EdgeWhy::Arg(span), span);
                 }
                 QTy::Fn { params, ret, own, row: Rc::new(ERow::default()) }
             }
+            // The copy could not be made, which is reported.
             other => other,
         }
     }
@@ -2102,7 +2024,7 @@ impl<'a> BodyWalker<'a> {
             .map(|a| a.let_sink)
             .unwrap_or(self.must_finish);
         let mut cur = match &binding.target {
-            FnTarget::PrevDef { target, val_expr_id, cap_args } => {
+            FnTarget::PrevDef { target, val_expr_id, handle } => {
                 let target = *target;
                 let val_expr_id = *val_expr_id;
                 let Some(summary) = self.summaries.get(&target).cloned() else {
@@ -2124,11 +2046,10 @@ impl<'a> BodyWalker<'a> {
                         .unwrap_or_default(),
                     _ => Vec::new(),
                 };
-                match (target, cap_args) {
-                    (ValueRef::Op(op), Some(cargs)) => {
-                        self.inst_cap_op_summary(&summary, op, cargs, &args, copy_sink, use_span)
-                    }
-                    _ => self.inst_summary(&summary, &args, copy_sink, use_span),
+                let copy = self.inst_summary(&summary, &args, copy_sink, use_span);
+                match handle {
+                    Some(handle) => self.op_at_handle(copy, handle, use_span),
+                    None => copy,
                 }
             }
             FnTarget::Group { id, val_expr_id, is_local } => {
@@ -3048,6 +2969,14 @@ impl<'a> BodyWalker<'a> {
         let _ = self.walk_block(body);
         QTy::Plain
     }
+}
+
+/// The arguments of an effect label as a value that can be handed over: a handle
+/// of the effect, without an instance. What holds them on both sides is linked in
+/// both directions, as where two rows meet, because a handle gives and takes
+/// what its effect's parameters stand for (`con_param_dir`).
+fn label_value(label: ELabel) -> QTy {
+    QTy::Con { con: TyCon::Cap(label.effect), args: label.args }
 }
 
 /// Match an operation scheme type against its concrete clause type to record

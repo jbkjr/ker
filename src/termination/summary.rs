@@ -14,7 +14,7 @@ use super::graph::{EdgeWhy, Graph, LoopReach, QId, Reached, Search, SeedInfo, Se
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, qualify_effect_row, qualify_ty,
     qualify_type_args, zonk_ty, zonk_tys, Dir, ELabel, ERow, OpSlot, QArg, QArgs, QRow, QTy,
-    QualCtx, UseArgs,
+    QualCtx,
 };
 use super::Unsupported;
 
@@ -259,26 +259,6 @@ pub fn solve_summary(
     Summary { interface, params, slots, solved }
 }
 
-/// Allocate fresh qualifier nodes for a use of a callable and instantiate its
-/// interface with already-prepared [`UseArgs`].
-pub fn copy_with(
-    interface: &QTy,
-    slots: &[Slot],
-    params: &[(u32, Kind)],
-    use_args: &UseArgs,
-    line: usize,
-    g: &mut Graph,
-) -> Result<(QTy, Vec<QId>), Unsupported> {
-    let fresh: Vec<QId> = slots.iter().map(|_| g.fresh()).collect();
-    let mut slot_map = HashMap::with_capacity(slots.len());
-    for (slot, &new_q) in slots.iter().zip(&fresh) {
-        slot_map.insert(slot.q, new_q);
-    }
-
-    let qty = interface.instantiate(&slot_map, use_args, params, line)?;
-    Ok((qty, fresh))
-}
-
 /// Allocate fresh qualifier nodes for a use of a callable, qualify its
 /// instantiation arguments once, and return `(instantiated_qty, fresh_slots)`.
 pub fn allocate_copy(
@@ -290,7 +270,10 @@ pub fn allocate_copy(
     g: &mut Graph,
 ) -> Result<(QTy, Vec<QId>), Unsupported> {
     let use_args = qualify_type_args(params, inst_args, ctx, g)?;
-    copy_with(interface, slots, params, &use_args, ctx.line, g)
+    let fresh: Vec<QId> = slots.iter().map(|_| g.fresh()).collect();
+    let slot_map: HashMap<QId, QId> = slots.iter().map(|s| s.q).zip(fresh.iter().copied()).collect();
+    let qty = interface.instantiate(&slot_map, &use_args, params, ctx.line)?;
+    Ok((qty, fresh))
 }
 
 /// Apply a callable's solved summary edges to a previously allocated copy.
