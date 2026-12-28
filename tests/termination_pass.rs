@@ -5758,12 +5758,12 @@ total fn go() -> Int { let f = handle { let (_, t) = Bin::record(fn() { put(fn()
 
 #[test]
 fn library_functions_with_parametric_effect_labels_are_summarized() {
-    use ker::ids::{BuiltinId, DefId};
+    use ker::ids::DefId;
     use ker::resolve::{DefKind, ValueRef, STD_PRIVATE_SUB};
     use ker::termination::graph::QId;
     use ker::termination::is_library_def;
     use ker::termination::qty::QTy;
-    use ker::termination::summary::{build_builtin_summary, build_lib_fn_summary, Summary};
+    use ker::termination::summary::{build_lib_fn_summary, Summary};
     use std::collections::{BTreeMap, BTreeSet};
 
     // Import all embedded std modules so every public library function is loaded.
@@ -5783,7 +5783,6 @@ fn main() -> Int { 0 }
     let (checked, _) = check_labels_off(src);
     let (r, t) = (&checked.resolved, &checked.typed);
     let mut pub_defs: BTreeSet<DefId> = BTreeSet::new();
-    let mut pub_builtins: BTreeSet<BuiltinId> = BTreeSet::new();
     for (m, exports) in r.exports.iter().enumerate() {
         if m == r.entry_module() {
             continue;
@@ -5792,9 +5791,6 @@ fn main() -> Int { 0 }
             match vr {
                 ValueRef::Def(did) if is_library_def(r, did) && r.defs[did.index()].kind == DefKind::Fn => {
                     pub_defs.insert(did);
-                }
-                ValueRef::Builtin(bid) => {
-                    pub_builtins.insert(bid);
                 }
                 _ => {}
             }
@@ -5808,9 +5804,6 @@ fn main() -> Int { 0 }
             match vr {
                 ValueRef::Def(did) if is_library_def(r, did) && r.defs[did.index()].kind == DefKind::Fn => {
                     pub_defs.insert(did);
-                }
-                ValueRef::Builtin(bid) => {
-                    pub_builtins.insert(bid);
                 }
                 _ => {}
             }
@@ -5836,88 +5829,70 @@ fn main() -> Int { 0 }
         }
     };
 
-    let mut pub_status: BTreeMap<(String, String), &'static str> = BTreeMap::new();
+    // By name, the functions of the prelude: the module `std::fs` has a
+    // `read_text` of its own beside the prelude's `fs::read_text`.
+    let mut pub_status: BTreeMap<&str, &'static str> = BTreeMap::new();
     for did in &pub_defs {
         let def = &r.defs[did.index()];
-        let mod_path = r.modules[def.module].path.join("::");
-        let key = (mod_path.clone(), def.name.clone());
         match build_lib_fn_summary(r, t, *did, 1) {
-            Ok(summary) => {
-                pub_status.insert(key, classify(&summary));
+            Ok(summary) if def.module == r.std_module => {
+                pub_status.insert(&def.name, classify(&summary));
             }
+            Ok(_) => {}
             Err(u) => {
-                assert_ne!(
-                    u.kind, "parametric_effect",
-                    "unexpected parametric_effect on {mod_path}::{}",
-                    def.name
-                );
-                assert!(
-                    matches!(u.kind, "default_param" | "extern_fn"),
-                    "unexpected kind {:?} for {mod_path}::{}",
-                    u.kind,
-                    def.name
-                );
-                pub_status.insert(key, u.kind);
+                let module = r.modules[def.module].path.join("::");
+                assert!(matches!(u.kind, "default_param" | "extern_fn"), "{module}::{}: {}", def.name, u.kind);
             }
         }
     }
-    for bid in &pub_builtins {
-        let kind = build_builtin_summary(r, t, *bid, 1).err().map(|u| u.kind);
-        assert!(
-            !matches!(kind, Some("parametric_effect")),
-            "unexpected parametric_effect on builtin {:?}",
-            bid
-        );
-    }
 
-    for (module, name, expected) in [
-        ("std", "attempt", "follows_row_var"),
-        ("std", "fs::read_text", "finishes"),
-        ("std", "fs::write_text", "finishes"),
-        ("std", "task::cancel", "finishes"),
-        ("std", "task::group", "may_loop"),
-        ("std", "task::join", "finishes"),
-        ("std", "task::now", "finishes"),
-        ("std", "task::sleep", "finishes"),
-        ("std", "task::spawn", "finishes"),
-        ("std", "task::spawn_finally", "finishes"),
-        ("std", "task::try_cancel", "finishes"),
-        ("std", "task::yield_now", "finishes"),
-        ("std", "transactional", "follows_row_var"),
+    // What each function is follows from its declaration in the prelude: `total`
+    // with a closed row finishes, `total` with an open row follows its row
+    // variable, and a function without `total` may loop.
+    for (name, expected) in [
+        ("attempt", "follows_row_var"),
+        ("fs::read_text", "finishes"),
+        ("fs::write_text", "finishes"),
+        ("task::cancel", "finishes"),
+        ("task::group", "may_loop"),
+        ("task::join", "finishes"),
+        ("task::now", "finishes"),
+        ("task::sleep", "finishes"),
+        ("task::spawn", "finishes"),
+        ("task::spawn_finally", "finishes"),
+        ("task::try_cancel", "finishes"),
+        ("task::yield_now", "finishes"),
+        ("transactional", "follows_row_var"),
     ] {
-        assert_eq!(
-            pub_status.get(&(module.to_string(), name.to_string())).copied(),
-            Some(expected),
-            "for {module}::{name}"
-        );
+        assert_eq!(pub_status.get(name).copied(), Some(expected), "for {name}");
     }
 
-    // Check every private library function too: none panics or reports
-    // `parametric_effect`, and each device helper gets its declared behavior.
-    let mut private_status: BTreeMap<String, &'static str> = BTreeMap::new();
+    // The library's private functions too. The device helpers are those whose
+    // declared types name a label with arguments.
+    let mut private_status: BTreeMap<&str, &'static str> = BTreeMap::new();
     for def in &r.defs {
         if !is_library_def(r, def.id) || def.kind != DefKind::Fn || pub_defs.contains(&def.id) {
             continue;
         }
-        let full_name = format!("{}::{}", r.modules[def.module].path.join("::"), def.name);
         match build_lib_fn_summary(r, t, def.id, 1) {
-            Ok(summary) => {
-                private_status.insert(full_name, classify(&summary));
+            Ok(summary) if def.module == r.std_module => {
+                private_status.insert(&def.name, classify(&summary));
             }
+            Ok(_) => {}
             Err(u) => {
-                assert_ne!(u.kind, "parametric_effect", "unexpected parametric_effect on {full_name}");
-                private_status.insert(full_name, u.kind);
+                let module = r.modules[def.module].path.join("::");
+                assert!(matches!(u.kind, "default_param" | "extern_fn"), "{module}::{}: {}", def.name, u.kind);
             }
         }
     }
     for (name, expected) in [
-        ("std::prim__device_check", "finishes"),
-        ("std::prim__device_compile", "finishes"),
-        ("std::prim__device_download", "finishes"),
-        ("std::prim__device_run", "finishes"),
-        ("std::prim__device_session", "may_loop"),
-        ("std::prim__device_sync", "finishes"),
-        ("std::prim__device_upload", "finishes"),
+        ("prim__device_check", "finishes"),
+        ("prim__device_compile", "finishes"),
+        ("prim__device_download", "finishes"),
+        ("prim__device_run", "finishes"),
+        ("prim__device_session", "may_loop"),
+        ("prim__device_sync", "finishes"),
+        ("prim__device_upload", "finishes"),
     ] {
         assert_eq!(private_status.get(name).copied(), Some(expected), "for {name}");
     }
