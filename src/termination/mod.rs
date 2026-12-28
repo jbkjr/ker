@@ -24,8 +24,8 @@ use judge::{judge_owner, Objection};
 use qty::{zonk_ty, zonk_tys, QTy};
 use summary::{apply_summary, solve_summary, solve_summary_edges, Summary};
 use walk::{
-    prepare_callable, BodyWalker, CallableId, CallableSpec, GroupState,
-    PreparedCallable,
+    prepare_callable, BodyWalker, CallableId, CallableSpec, GroupState, PreparedCallable, Returns,
+    SpecBody, SpecParam,
 };
 
 /// A language construct that the termination pass does not yet have a rule for.
@@ -267,18 +267,19 @@ fn analyze_scc(
             name: &f.name,
             name_span: f.name_span,
             source: di.source,
-            params: &f.params,
-            body: &f.body,
+            params: f.params.iter().map(SpecParam::Decl).collect(),
+            body: SpecBody::Block(&f.body),
             param_tys,
             ret_ty,
             ret_written: f.ret.as_ref().map(|te| (WrittenKey::FnRet(f.id), te.span())),
             row_written: f.row.as_ref().map(|rw| (WrittenKey::FnRow(f.id), rw.span)),
             is_total,
             implicit_seed,
-            loop_owner: LoopOwner::Def(d),
+            loop_owner: Some(LoopOwner::Def(d)),
             own_params,
             next_param_idx: sc.kinds.len() as u32,
             capture_mark: 2,
+            returns: Returns::Own,
         };
         let prep = match prepare_callable(
             &spec,
@@ -452,4 +453,5 @@ pub fn any_diverge_label_in_typed(t: &Typed) -> bool {
         || t.op_schemes.iter().any(|s| ty_has_div(&s.ty))
         || t.ctor_schemes.iter().any(|s| ty_has_div(&s.ty))
         || t.impl_heads.values().any(|s| ty_has_div(&s.ty))
+        || t.with_info.values().any(|(cb, ret)| ty_has_div(cb) || ty_has_div(ret))
 }
