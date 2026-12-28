@@ -4314,7 +4314,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let link = |entries: &[RowCoercion], g: &mut Graph| {
         link_effect_row(&callee, &ambient, entries, &identity, &[], EdgeWhy::Call(Span::DUMMY), g)
     };
-    assert_eq!(link(&[entry.clone()], &mut g), Ok(()));
+    assert_eq!(link(std::slice::from_ref(&entry), &mut g), Ok(()));
     assert_eq!(link(&[entry.clone(), entry], &mut g), Err("duplicate_row_coercion"));
 
     // 7. Target identity mismatch, missing ambient label, and unsettled Ty::Var ambiguity.

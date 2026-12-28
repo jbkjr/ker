@@ -271,7 +271,8 @@ pub fn allocate_copy(
 ) -> Result<(QTy, Vec<QId>), Unsupported> {
     let use_args = qualify_type_args(params, inst_args, ctx, g)?;
     let fresh: Vec<QId> = slots.iter().map(|_| g.fresh()).collect();
-    let slot_map: HashMap<QId, QId> = slots.iter().map(|s| s.q).zip(fresh.iter().copied()).collect();
+    let slot_map: HashMap<QId, QId> =
+        slots.iter().map(|s| s.q).zip(fresh.iter().copied()).collect();
     let qty = interface.instantiate(&slot_map, &use_args, params, ctx.line)?;
     Ok((qty, fresh))
 }

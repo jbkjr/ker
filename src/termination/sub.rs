@@ -298,8 +298,8 @@ impl<'c> CallTable<'c> {
             (l.effect, l.args.iter().chain(&l.instance).map(record_ty).collect())
         };
         let callee = NumberedLabels::of(entry.callee.iter().map(|(l, _)| identity(l)));
-        let targets =
-            callee.keys.iter().cloned().zip(entry.callee.iter().map(|(_, target)| target)).collect();
+        let landings = entry.callee.iter().map(|(_, target)| target);
+        let targets = callee.keys.iter().cloned().zip(landings).collect();
         Self { ambient: NumberedLabels::of(entry.amb.iter().map(identity)), callee, targets }
     }
 }
@@ -326,7 +326,6 @@ impl<'c> CallTable<'c> {
 /// without an entry. Of two entries for one effect neither can be trusted to say
 /// where a label lands: `duplicate_row_coercion`. An entry without any label
 /// names no effect and moves no label.
-#[allow(clippy::too_many_arguments)]
 pub fn link_effect_row(
     callee_row: &ERow,
     ambient: &AmbientRow,
@@ -376,7 +375,8 @@ pub fn link_effect_row(
         match ambient.get(&lands_on) {
             Some(amb_label) => sub_label_args(&label.args, &amb_label.args, param_flow, why, g)?,
             None => {
-                return Err(label_mismatch_kind(label, &[], ambient.row(), "effect_label_unmatched"));
+                let row = ambient.row();
+                return Err(label_mismatch_kind(label, &[], row, "effect_label_unmatched"));
             }
         }
     }

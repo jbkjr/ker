@@ -2321,7 +2321,8 @@ impl<'a> BodyWalker<'a> {
     fn clause_op_tys(&mut self, op: OpId, clause: &OpClause) -> Option<Vec<Ty>> {
         let scheme = self.op_scheme(op, clause.span)?;
         let effect_params = self.r.effect(self.r.op(op).effect).param_kinds.len();
-        let mut found: Vec<Option<Ty>> = vec![None; scheme.kinds.len().saturating_sub(effect_params)];
+        let own_count = scheme.kinds.len().saturating_sub(effect_params);
+        let mut found: Vec<Option<Ty>> = vec![None; own_count];
         if found.is_empty() {
             return Some(Vec::new());
         }
