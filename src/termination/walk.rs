@@ -986,6 +986,9 @@ impl<'a> BodyWalker<'a> {
     /// operation (`op`, or `h.op` on a named handler), a member of the current
     /// group, a local `fn`, or a `let` bound to one of these or to a lambda.
     /// Both a use of the name and a `let` that aliases it read this.
+    ///
+    /// For `h.op` the base `h` is walked here, once, so a caller that gets a
+    /// binding must not walk it again.
     fn fn_named_by(&mut self, value: &Expr) -> Option<FnBinding> {
         if let ExprKind::Field(base, ..) = &value.kind {
             let op = self.cap_op(value)?;
@@ -1993,10 +1996,9 @@ impl<'a> BodyWalker<'a> {
     }
 
     /// Shared tail of a call (direct call, pipe, `resume`, `with`, or the one
-    /// use of a handler clause): unwrap
-    /// a continuation value if needed, check arity, fit each argument into its
-    /// parameter, add the callee's own qualifier into the ambient, and return
-    /// the result type.
+    /// use of a handler clause): unwrap a continuation value if needed, check
+    /// arity, fit each argument into its parameter, add the callee's own
+    /// qualifier into the ambient, and return the result type.
     fn finish_call(&mut self, callee_qty: QTy, args: &[(QTy, Span)], call_span: Span) -> QTy {
         let callee_qty = match callee_qty {
             QTy::Con { con: TyCon::Cont, mut args } if args.len() == 1 => match args.pop() {
@@ -2187,7 +2189,7 @@ impl<'a> BodyWalker<'a> {
     /// That relies on three things:
     /// - A part's span covers its patterns, where a site can lie as well.
     /// - A site in a callable nested in the part has another owner. It is not
-    ///   looked at here, and counts once that callable is called.
+    ///   looked at here, and counts where that callable is called.
     /// - All parts of a `handle` that the compiler wrote may have one span, so
     ///   a site with exactly a part's span lies in it, and a site in several
     ///   parts seeds each.
