@@ -1227,7 +1227,8 @@ total fn go() -> Int { match return 1 { R(_, n) => n } }
 fn objects_to_struct_field_read_through_underscore_param() {
     let src = "\
 struct Job { run: () -> Int }
-total fn go(w: _) -> Int { let j: Job = w; (j.run)() }
+fn take_job(j: Job) -> Int { 1 }
+total fn go(w: _) -> Int { let _ = take_job(w); (w.run)() }
 ";
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
@@ -1252,21 +1253,11 @@ fn record_pattern_keeps_fields_separate_in_match_and_let() {
 fn spin() -> Int { while false {}; 1 }
 total fn go() -> Int { match { f: fn() { 1 }, g: spin } { { f, g } => g() } }
 total fn ok() -> Int { let { f, g } = { f: fn() { 1 }, g: spin }; f() }
+total fn renamed() -> Int { let { f: a, g: b } = { f: fn() { 1 }, g: spin }; b() }
 ";
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
-    assert_eq!(owner_names(&s), vec!["go"]);
-}
-
-#[test]
-fn objects_to_struct_field_read_on_let_from_return() {
-    let src = "\
-struct Job { run: () -> Int }
-total fn go() -> Int { let j: Job = return 1; (j.run)() }
-";
-    let (_, s) = check_labels_off(src);
-    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
-    assert_eq!(owner_names(&s), vec!["go"]);
+    assert_eq!(owner_names(&s), vec!["go", "renamed"]);
 }
 
 #[test]

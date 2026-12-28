@@ -382,7 +382,9 @@ impl QTy {
         })
     }
 
-    /// Whether `self` carries any qualifier (a function type or an effect-row argument).
+    /// Whether a function type or an effect-row argument appears in `self`.
+    /// An open record row answers for its named fields only; its tail may
+    /// bring more.
     pub fn contains_fn(&self) -> bool {
         match self {
             QTy::Plain | QTy::Param(_) => false,

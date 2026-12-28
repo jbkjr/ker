@@ -26,6 +26,9 @@ pub fn sub_q(a: QId, b: QId, dir: Dir, why: EdgeWhy, g: &mut Graph) {
 /// Record directed flow between `actual` and `expected` in direction `dir`:
 /// - `Fn`: own qualifier and result keep `dir`, parameters flip `dir`.
 /// - `Tuple` and `Array`: keep `dir` element by element.
+/// - `Con`: each argument in the direction its parameter is used.
+/// - `Record` and a record-row argument: label by label; the field sets and
+///   the tails must be equal.
 /// - `Plain` fits anything only under `Forward` on the actual side and `Back`
 ///   on the expected side; under `Both`, `Plain` against a non-plain type is
 ///   `sub_shape_mismatch`.

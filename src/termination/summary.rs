@@ -209,7 +209,8 @@ pub fn solve_summary(
 }
 
 /// Allocate fresh qualifier nodes for a use of a callable, qualify its
-/// `Kind::Type` arguments once, and return `(instantiated_qty, fresh_slots)`.
+/// `Kind::Type` and `Kind::RecordRow` arguments once, and return
+/// `(instantiated_qty, fresh_slots)`.
 pub fn allocate_copy(
     interface: &QTy,
     slots: &[Slot],
