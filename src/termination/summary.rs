@@ -3,14 +3,17 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::ids::CtorId;
-use crate::infer::{ParamFlow, Typed};
-use crate::resolve::{Resolved, ValueRef};
-use crate::span::Span;
+use crate::ids::{BuiltinId, CtorId, DefId};
+use crate::infer::{ParamFlow, Typed, WrittenKey, WrittenRow, WrittenTy};
+use crate::resolve::{BuiltinFn, Resolved, ValueRef, DEFAULT_PREFIX, STD_PRIVATE_SUB};
+use crate::span::{SourceId, Span};
 use crate::types::{Kind, Ty, TyCon};
 
-use super::graph::{BfsTree, EdgeWhy, Graph, QId, SeedInfo, StampBfs, SummaryOrigin};
-use super::qty::{declared_field, qualify_type_args, Dir, QArg, QRow, QTy, QualCtx};
+use super::graph::{BfsTree, EdgeWhy, Graph, QId, SeedInfo, SeedKind, StampBfs, SummaryOrigin};
+use super::qty::{
+    check_effect_row_ty, classify_written_mark, declared_field, qualify_ty, qualify_type_args,
+    zonk_ty, zonk_tys, Dir, QArg, QRow, QTy, QualCtx,
+};
 use super::Unsupported;
 
 /// One interface qualifier slot of a callable summary, recording whether the
@@ -260,6 +263,370 @@ pub fn apply_summary(
     changed
 }
 
+fn init_decl_params(param_kinds: &[Kind], cg: &mut Graph) -> (Vec<(u32, Kind)>, Vec<QArg>) {
+    let mut params = Vec::with_capacity(param_kinds.len());
+    let mut decl_args = Vec::with_capacity(param_kinds.len());
+    for (i, &kind) in param_kinds.iter().enumerate() {
+        params.push((i as u32, kind));
+        match kind {
+            Kind::Type => decl_args.push(QArg::Ty(QTy::Param(i as u32))),
+            Kind::EffectRow => decl_args.push(QArg::EffectRow(cg.fresh())),
+            Kind::RecordRow => decl_args.push(QArg::RecordRow(QRow {
+                fields: BTreeMap::new(),
+                tail: Some(i as u32),
+            })),
+        }
+    }
+    (params, decl_args)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_decl_summary(
+    origin: SummaryOrigin,
+    interface: QTy,
+    params: Vec<(u32, Kind)>,
+    own: QId,
+    is_total: bool,
+    sink: QId,
+    cg: &Graph,
+    param_flow: &[Vec<ParamFlow>],
+    seed_to_sink_kind: &'static str,
+    line: usize,
+) -> Result<Summary, Unsupported> {
+    let slots = collect_interface_slots(&interface, 2, param_flow);
+    let may_loop_bfs = cg.bfs_from(QId::MAY_LOOP);
+    let empty_handed = HashSet::new();
+    let mut scratch = StampBfs::new(cg.len() as usize);
+    let summary = solve_summary(
+        origin,
+        interface,
+        params,
+        slots,
+        own,
+        is_total,
+        &empty_handed,
+        &[sink],
+        2,
+        &may_loop_bfs,
+        None,
+        cg,
+        &mut scratch,
+    );
+    // Inference refuses a written `total` combined with `Diverge`, so report
+    // rather than assume if a seed reaches the declaration's sink.
+    if may_loop_bfs.first_seed_to(sink).is_some() {
+        return Err(Unsupported::new(seed_to_sink_kind, line));
+    }
+    Ok(summary)
+}
+
+struct FnDeclSpec<'a> {
+    origin: SummaryOrigin,
+    param_kinds: &'a [Kind],
+    param_tys: &'a [Ty],
+    param_spans: Vec<Span>,
+    ret_ty: &'a Ty,
+    ret_span: Span,
+    /// The effect row of the declared scheme.
+    row_ty: &'a Ty,
+    wparams: Vec<Option<&'a WrittenTy>>,
+    wret: Option<&'a WrittenTy>,
+    is_total: bool,
+    wrow: Option<&'a WrittenRow>,
+    row_span: Span,
+    gen_map: HashMap<Ty, u32>,
+    source: SourceId,
+    name_span: Span,
+}
+
+/// Build the solved summary of a bodyless function (a library function or a
+/// built-in) from its declared scheme and written marks.
+fn build_fn_decl_summary(
+    r: &Resolved,
+    t: &Typed,
+    spec: FnDeclSpec<'_>,
+    line: usize,
+) -> Result<Summary, Unsupported> {
+    let mut cg = Graph::new();
+    let sink = cg.fresh();
+    let (params, decl_args) = init_decl_params(spec.param_kinds, &mut cg);
+
+    let mut qparams = Vec::with_capacity(spec.param_tys.len());
+    for ((pt, wp), &pspan) in spec
+        .param_tys
+        .iter()
+        .zip(spec.wparams.iter())
+        .zip(spec.param_spans.iter())
+    {
+        let mut ctx = QualCtx {
+            r,
+            t,
+            gen_map: &spec.gen_map,
+            must_finish: sink,
+            source: spec.source,
+            span: pspan,
+            line,
+            decl_args: Some(&decl_args),
+        };
+        qparams.push(qualify_ty(pt, *wp, &mut ctx, &mut cg)?);
+    }
+
+    let qret = {
+        let mut ctx = QualCtx {
+            r,
+            t,
+            gen_map: &spec.gen_map,
+            must_finish: sink,
+            source: spec.source,
+            span: spec.ret_span,
+            line,
+            decl_args: Some(&decl_args),
+        };
+        qualify_ty(spec.ret_ty, spec.wret, &mut ctx, &mut cg)?
+    };
+
+    let own = {
+        let ctx = QualCtx {
+            r,
+            t,
+            gen_map: &spec.gen_map,
+            must_finish: sink,
+            source: spec.source,
+            span: spec.row_span,
+            line,
+            decl_args: Some(&decl_args),
+        };
+        // The declaration's whole row, written or inferred.
+        check_effect_row_ty(spec.row_ty, line)?;
+        let mark = classify_written_mark(spec.is_total, spec.wrow, true)
+            .map_err(|kind| Unsupported::new(kind, line))?;
+        if !spec.is_total {
+            let q = cg.fresh();
+            let (kind, span) = if spec.wrow.is_some_and(|wr| wr.has_diverge) {
+                (SeedKind::WrittenDiverge, spec.row_span)
+            } else {
+                (SeedKind::PubFn, spec.name_span)
+            };
+            cg.seed(q, SeedInfo { kind, source: spec.source, span });
+            q
+        } else if let Some(kind) = mark.seed {
+            let q = cg.fresh();
+            cg.seed(q, SeedInfo { kind, source: spec.source, span: spec.row_span });
+            if mark.must_finish {
+                cg.edge(q, sink, EdgeWhy::WrittenMark(spec.row_span));
+            }
+            q
+        } else if mark.is_open {
+            ctx.decl_effect_row(spec.wrow.and_then(|wr| wr.tail.as_ref()))?
+        } else if spec.wrow.is_some() {
+            QId::FINISHES
+        } else {
+            // No written row: the declaration has the row inference gave it.
+            // An open one ends in one of the declaration's own effect-row
+            // parameters, and the function runs what that parameter stands for.
+            match spec.row_ty.row_parts().1 {
+                Ty::RowEmpty => QId::FINISHES,
+                tail => ctx.decl_effect_row(Some(&tail))?,
+            }
+        }
+    };
+
+    let interface = QTy::Fn { params: qparams, ret: Box::new(qret), own };
+    finish_decl_summary(
+        spec.origin,
+        interface,
+        params,
+        own,
+        spec.is_total,
+        sink,
+        &cg,
+        &t.param_flow,
+        "decl_total_diverge",
+        line,
+    )
+}
+
+/// Build the solved summary of a library function from its declared signature
+/// without walking its body.
+pub fn build_lib_fn_summary(
+    r: &Resolved,
+    t: &Typed,
+    d: DefId,
+    line: usize,
+) -> Result<Summary, Unsupported> {
+    let di = r.def(d);
+    if di.name.starts_with(DEFAULT_PREFIX) {
+        return Err(Unsupported::new("default_param", line));
+    }
+    let Some(f) = r.fn_decl(d) else {
+        return Err(Unsupported::new("missing_fn_decl", line));
+    };
+    if f.ext.is_some() {
+        return Err(Unsupported::new("extern_fn", line));
+    }
+    for p in &f.params {
+        if p.default.is_some() {
+            return Err(Unsupported::new("default_param", line));
+        }
+    }
+    let Some(sc) = t.schemes.get(&d) else {
+        return Err(Unsupported::new("missing_scheme", line));
+    };
+    // `schemes` and `generic_vars` are not resolved at the end of inference.
+    let sc_ty = zonk_ty(t, &sc.ty);
+    let (param_tys, ret_ty, row_ty) = match &sc_ty {
+        Ty::Fn(ps, rt, row) => (ps.as_slice(), rt.as_ref(), row.as_ref()),
+        _ => return Err(Unsupported::new("non_fn_scheme", line)),
+    };
+    if f.params.len() != param_tys.len() {
+        return Err(Unsupported::new("callable_param_arity_mismatch", line));
+    }
+
+    let mut gen_map = HashMap::new();
+    if let Some(vs) = t.generic_vars.get(&d) {
+        for (i, v) in zonk_tys(t, vs).into_iter().enumerate() {
+            gen_map.insert(v, i as u32);
+        }
+    }
+
+    let mut wparams = Vec::with_capacity(f.params.len());
+    let mut param_spans = Vec::with_capacity(f.params.len());
+    for p in &f.params {
+        let wp = match &p.ty {
+            Some(_) => Some(
+                t.written_types
+                    .get(&WrittenKey::Param(p.id))
+                    .ok_or_else(|| Unsupported::new("missing_written_type", line))?,
+            ),
+            None => None,
+        };
+        wparams.push(wp);
+        param_spans.push(p.span);
+    }
+
+    let (wret, ret_span) = match &f.ret {
+        Some(te) => {
+            let wr = t
+                .written_types
+                .get(&WrittenKey::FnRet(f.id))
+                .ok_or_else(|| Unsupported::new("missing_written_type", line))?;
+            (Some(wr), te.span())
+        }
+        None => (None, f.name_span),
+    };
+
+    let (wrow, row_span) = match &f.row {
+        Some(rw) => {
+            let wr = t
+                .written_rows
+                .get(&WrittenKey::FnRow(f.id))
+                .ok_or_else(|| Unsupported::new("missing_written_row", line))?;
+            (Some(wr), rw.span)
+        }
+        None => (None, f.name_span),
+    };
+
+    let is_total = r.must_finish(f).is_some();
+    build_fn_decl_summary(
+        r,
+        t,
+        FnDeclSpec {
+            origin: SummaryOrigin::Def(d),
+            param_kinds: &sc.kinds,
+            param_tys,
+            param_spans,
+            ret_ty,
+            ret_span,
+            row_ty,
+            wparams,
+            wret,
+            is_total,
+            wrow,
+            row_span,
+            gen_map,
+            source: di.source,
+            name_span: f.name_span,
+        },
+        line,
+    )
+}
+
+/// Whether built-in `bf` is a specially checked scoped or domain-specific
+/// built-in whose termination rule is deferred (`callback_builtin`).
+pub fn is_special_builtin(bf: &BuiltinFn) -> bool {
+    matches!(
+        (bf.module, bf.name),
+        (Some("fs"), "open_read_dir" | "open_write_dir")
+            | (Some("device"), _)
+            | (Some("ad"), _)
+            | (Some("tensor"), "sized" | "refine_shape" | "window")
+            | (Some("ffi"), "close")
+    )
+}
+
+/// Build the solved summary of an ordinary built-in function from its
+/// recorded scheme (`Typed.builtin_schemes`) and written marks
+/// (`Typed.written_builtins`). Specially checked built-ins report
+/// `callback_builtin`.
+pub fn build_builtin_summary(
+    r: &Resolved,
+    t: &Typed,
+    b: BuiltinId,
+    line: usize,
+) -> Result<Summary, Unsupported> {
+    let Some(bf) = r.builtins.get(b.index()) else {
+        return Err(Unsupported::new("missing_builtin", line));
+    };
+    if is_special_builtin(bf) {
+        return Err(Unsupported::new("callback_builtin", line));
+    }
+    // A private built-in is the library's own plumbing: its declared type
+    // need not say where a value it is given ends up. Only the prelude can
+    // name it, because `std` does not export its module, and the library
+    // function in front of it carries the declaration.
+    if bf.module == Some(STD_PRIVATE_SUB) {
+        return Err(Unsupported::new("private_builtin", line));
+    }
+    let Some(wty) = t.written_builtins.get(b.index()) else {
+        return Err(Unsupported::new("missing_written_type", line));
+    };
+    let Some(sc) = t.builtin_schemes.get(b.index()) else {
+        return Err(Unsupported::new("missing_builtin_scheme", line));
+    };
+    let WrittenTy::Fn { params: wparams, ret: wret, is_total, row: wrow } = wty else {
+        return Err(Unsupported::new("builtin_non_fn", line));
+    };
+    let (param_tys, ret_ty, row_ty) = match &sc.ty {
+        Ty::Fn(ps, rt, row) => (ps.as_slice(), rt.as_ref(), row.as_ref()),
+        _ => return Err(Unsupported::new("builtin_non_fn", line)),
+    };
+    if wparams.len() != param_tys.len() {
+        return Err(Unsupported::new("callable_param_arity_mismatch", line));
+    }
+    build_fn_decl_summary(
+        r,
+        t,
+        FnDeclSpec {
+            origin: SummaryOrigin::Value(ValueRef::Builtin(b)),
+            param_kinds: &sc.kinds,
+            param_tys,
+            param_spans: vec![Span::DUMMY; param_tys.len()],
+            ret_ty,
+            ret_span: Span::DUMMY,
+            row_ty,
+            wparams: wparams.iter().map(Some).collect(),
+            wret: Some(wret.as_ref()),
+            is_total: *is_total,
+            wrow: wrow.as_ref(),
+            row_span: Span::DUMMY,
+            gen_map: HashMap::new(),
+            source: r.modules[r.std_module].source,
+            name_span: Span::DUMMY,
+        },
+        line,
+    )
+}
+
 /// Build the solved summary of a constructor with fields from its declared
 /// field types (`declared_field`).
 pub fn build_ctor_summary(
@@ -272,19 +639,7 @@ pub fn build_ctor_summary(
     let ti = r.ty(ci.type_id);
     let mut cg = Graph::new();
     let sink = cg.fresh();
-
-    let mut params = Vec::with_capacity(ti.param_kinds.len());
-    let mut decl_args = Vec::with_capacity(ti.param_kinds.len());
-    for (i, &kind) in ti.param_kinds.iter().enumerate() {
-        params.push((i as u32, kind));
-        match kind {
-            Kind::Type => decl_args.push(QArg::Ty(QTy::Param(i as u32))),
-            Kind::EffectRow => decl_args.push(QArg::EffectRow(cg.fresh())),
-            Kind::RecordRow => {
-                decl_args.push(QArg::RecordRow(QRow { fields: BTreeMap::new(), tail: Some(i as u32) }))
-            }
-        }
-    }
+    let (params, decl_args) = init_decl_params(&ti.param_kinds, &mut cg);
 
     let empty_gen = HashMap::new();
     let ctx = QualCtx {
@@ -307,31 +662,18 @@ pub fn build_ctor_summary(
         ret: Box::new(QTy::Con { con: TyCon::Adt(ci.type_id), args: decl_args }),
         own: QId::FINISHES,
     };
-    let slots = collect_interface_slots(&interface, 2, &t.param_flow);
-    let may_loop_bfs = cg.bfs_from(QId::MAY_LOOP);
-    let empty_handed = HashSet::new();
-    let mut scratch = StampBfs::new(cg.len() as usize);
-    let summary = solve_summary(
+    finish_decl_summary(
         SummaryOrigin::Value(ValueRef::Ctor(ctor)),
         interface,
         params,
-        slots,
         QId::FINISHES,
         true,
-        &empty_handed,
-        &[sink],
-        2,
-        &may_loop_bfs,
-        None,
+        sink,
         &cg,
-        &mut scratch,
-    );
-    // Inference refuses a field written both `total` and with `Diverge`, so
-    // report rather than assume if a seed reaches the declaration's sink.
-    if may_loop_bfs.first_seed_to(sink).is_some() {
-        return Err(Unsupported::new("ctor_decl_total_diverge", line));
-    }
-    Ok(summary)
+        &t.param_flow,
+        "ctor_decl_total_diverge",
+        line,
+    )
 }
 
 /// Instantiate a finalized [`Summary`] from an earlier group at a use site by

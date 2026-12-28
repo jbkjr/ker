@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::ItemKind;
 use crate::ids::DefId;
 use crate::infer::{LoopOwner, LoopSite, Typed, WrittenKey};
-use crate::resolve::{DefKind, Resolved, ValueRef, DEFAULT_PREFIX};
+use crate::resolve::{DefKind, LoadedModule, Resolved, ValueRef, DEFAULT_PREFIX, STD_MODULE};
 use crate::span::{SourceId, SourceMap};
 use crate::types::{Ty, DIVERGE};
 
@@ -58,6 +58,18 @@ impl CheckResult {
     }
 }
 
+/// Whether a loaded module belongs to the standard library (the prelude or one
+/// of the embedded `std` modules) and is read by declaration rather than
+/// walked.
+pub fn is_library_module(m: &LoadedModule) -> bool {
+    m.origin.package.as_deref() == Some(STD_MODULE) && !m.origin.is_dep
+}
+
+/// Whether top-level definition `d` belongs to a standard-library module.
+pub fn is_library_def(r: &Resolved, d: DefId) -> bool {
+    is_library_module(&r.modules[r.def(d).module])
+}
+
 /// Run the termination pass on a type-checked program.
 ///
 /// When `labels_off` is true, verifies that no `Diverge` label survives in
@@ -72,17 +84,17 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
 
     // Index recorded loop sites by innermost enclosing callable, rejecting any
     // seed-kind loop site in a user file that lacks an owner.
-    let std_sources: HashSet<SourceId> = r
+    let lib_sources: HashSet<SourceId> = r
         .modules
         .iter()
-        .filter(|m| m.is_std())
+        .filter(|m| is_library_module(m))
         .map(|m| m.source)
         .collect();
     let mut loop_sites_by_owner: HashMap<LoopOwner, Vec<&LoopSite>> = HashMap::new();
     let mut user_seed_sites: Vec<(LoopOwner, usize)> = Vec::new();
     for site in &t.loop_sites {
         let is_seed = SeedKind::from_loop_kind(site.kind).is_some();
-        let is_user = !std_sources.contains(&site.source);
+        let is_user = !lib_sources.contains(&site.source);
         match site.owner {
             Some(owner) => {
                 loop_sites_by_owner.entry(owner).or_default().push(site);
@@ -99,10 +111,10 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         }
     }
 
-    // Check every non-std top-level definition is handled.
+    // Check every non-library top-level definition is handled.
     let mut user_fns: HashSet<DefId> = HashSet::new();
     for def in &r.defs {
-        if def.is_std {
+        if is_library_module(&r.modules[def.module]) {
             continue;
         }
         let line = sources.get(def.source).line_col(def.span.start).line;

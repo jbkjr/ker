@@ -10,22 +10,23 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::*;
-use crate::ids::{CtorId, DefId, TypeId};
+use crate::ids::{BuiltinId, CtorId, DefId, TypeId};
 use crate::infer::{LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenTy};
-use crate::resolve::{BuiltinFn, LocalId, Res, Resolved, UseAt, ValueRef};
+use crate::resolve::{DefKind, LocalId, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{field_label, Kind, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
-    classify_written_mark, declared_field, qualify_ty, qualify_type_args, zonk_ty, zonk_tys, Dir,
-    QArg, QRow, QTy, QualCtx,
+    classify_written_mark, declared_field, qualify_ty, zonk_ty, zonk_tys, Dir, QArg, QRow, QTy,
+    QualCtx,
 };
 use super::sub::sub;
 use super::summary::{
-    allocate_copy, build_ctor_summary, collect_interface_slots, instantiate_summary, Slot, Summary,
+    allocate_copy, build_builtin_summary, build_ctor_summary, build_lib_fn_summary,
+    collect_interface_slots, instantiate_summary, Slot, Summary,
 };
-use super::Unsupported;
+use super::{is_library_def, Unsupported};
 
 /// Index of a callable record inside one SCC's [`GroupState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -689,11 +690,11 @@ impl<'a> BodyWalker<'a> {
                     }
                 }
                 PlaceSeg::Index(ix) => {
-                    let _ = self.walk_expr(ix);
+                    let ix_qty = self.walk_expr(ix);
                     if self.unsupported.len() > prev_unsup {
                         return;
                     }
-                    cur = self.step_place_index(&cur, ix.span);
+                    cur = self.step_index(&cur, Some((&ix_qty, ix.span)), ix.span, "index_set_trait");
                     if self.unsupported.len() > prev_unsup {
                         return;
                     }
@@ -746,11 +747,49 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    /// Build and cache the declared summary of a library function on first
+    /// use. Returns `false` if building it reported an `Unsupported`.
+    fn ensure_lib_fn_summary(&mut self, d: DefId, span: Span) -> bool {
+        let key = ValueRef::Def(d);
+        if self.summaries.contains_key(&key) {
+            return true;
+        }
+        match build_lib_fn_summary(self.r, self.t, d, self.line(span)) {
+            Ok(summary) => {
+                self.summaries.insert(key, summary);
+                true
+            }
+            Err(u) => {
+                self.unsupported.push(u);
+                false
+            }
+        }
+    }
+
+    /// Build and cache the declared summary of a built-in function on first
+    /// use. Returns `false` if building it reported an `Unsupported`.
+    fn ensure_builtin_summary(&mut self, b: BuiltinId, span: Span) -> bool {
+        let key = ValueRef::Builtin(b);
+        if self.summaries.contains_key(&key) {
+            return true;
+        }
+        match build_builtin_summary(self.r, self.t, b, self.line(span)) {
+            Ok(summary) => {
+                self.summaries.insert(key, summary);
+                true
+            }
+            Err(u) => {
+                self.unsupported.push(u);
+                false
+            }
+        }
+    }
+
     /// The function a name refers to, if it names one this pass has a summary
-    /// or a record for: a definition of an earlier group, a constructor with
-    /// fields, a member of the current group, a local `fn`, or a `let` bound
-    /// to one of these or to a lambda. Both a use of the name and a `let` that
-    /// aliases it read this.
+    /// or a record for: a definition of an earlier group, a library function,
+    /// an ordinary built-in, a constructor with fields, a member of the
+    /// current group, a local `fn`, or a `let` bound to one of these or to a
+    /// lambda. Both a use of the name and a `let` that aliases it read this.
     fn fn_named_by(&mut self, value: &Expr) -> Option<FnBinding> {
         let res = self.r.res.get(&value.id).copied()?;
         match res {
@@ -762,6 +801,15 @@ impl<'a> BodyWalker<'a> {
                             target: FnTarget::PrevDef { target: key, val_expr_id: value.id },
                             anns: Vec::new(),
                         });
+                    }
+                    if is_library_def(self.r, d) && self.r.def(d).kind == DefKind::Fn {
+                        if self.ensure_lib_fn_summary(d, value.span) {
+                            return Some(FnBinding {
+                                target: FnTarget::PrevDef { target: key, val_expr_id: value.id },
+                                anns: Vec::new(),
+                            });
+                        }
+                        return None;
                     }
                     if let Some(&id) = self.group.scc_defs.get(&d) {
                         return Some(FnBinding {
@@ -780,6 +828,19 @@ impl<'a> BodyWalker<'a> {
                         Some(FnBinding {
                             target: FnTarget::PrevDef {
                                 target: ValueRef::Ctor(c),
+                                val_expr_id: value.id,
+                            },
+                            anns: Vec::new(),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                ValueRef::Builtin(b) => {
+                    if self.ensure_builtin_summary(b, value.span) {
+                        Some(FnBinding {
+                            target: FnTarget::PrevDef {
+                                target: ValueRef::Builtin(b),
                                 val_expr_id: value.id,
                             },
                             anns: Vec::new(),
@@ -866,19 +927,62 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Step into an indexed place segment: array element or prelude `Dict`
-    /// value argument. Any other indexed type reports `index_set_trait`.
-    fn step_place_index(&mut self, base_qty: &QTy, span: Span) -> QTy {
+    /// Extract `(key_qty, val_qty)` from the arguments of a prelude `Dict[k, v]`,
+    /// reporting `malformed_dict_type` if they do not hold two type entries.
+    fn dict_key_val(&mut self, args: &[QArg], span: Span) -> Option<(QTy, QTy)> {
+        match (args.first(), args.get(1)) {
+            (Some(QArg::Ty(k)), Some(QArg::Ty(v))) => Some((k.clone(), v.clone())),
+            _ => {
+                self.note_unsupported("malformed_dict_type", span);
+                None
+            }
+        }
+    }
+
+    /// Extract `(key_qty, val_qty)` from a qualified prelude `Dict[k, v]`,
+    /// returning `None` if `qty` is not a prelude `Dict`.
+    fn dict_parts(&mut self, qty: &QTy, span: Span) -> Option<(QTy, QTy)> {
+        match qty {
+            QTy::Con { con: TyCon::Adt(tid), args } if is_prelude_dict(self.r, *tid) => {
+                self.dict_key_val(args, span)
+            }
+            QTy::Plain
+            | QTy::Param(_)
+            | QTy::Fn { .. }
+            | QTy::Tuple(_)
+            | QTy::Array(_)
+            | QTy::Record(_)
+            | QTy::Con { .. } => None,
+        }
+    }
+
+    /// Record flow of a stored key into a `Dict`'s key argument. Shared by
+    /// `Dict` literals and `Dict` place writes (`m[k] = v`).
+    fn fit_dict_key(&mut self, key_qty: &QTy, dict_key: &QTy, span: Span) {
+        self.fit(key_qty, dict_key, EdgeWhy::DictKey(span), span);
+    }
+
+    /// Step into an indexed container: array element or prelude `Dict` value
+    /// argument. When `stored_key` is `Some` (a place write), also fits the
+    /// key into the `Dict`'s key argument. Any other indexed type reports
+    /// `non_index_kind`.
+    fn step_index(
+        &mut self,
+        base_qty: &QTy,
+        stored_key: Option<(&QTy, Span)>,
+        span: Span,
+        non_index_kind: &'static str,
+    ) -> QTy {
         match base_qty {
             QTy::Array(elem) => (**elem).clone(),
             QTy::Con { con: TyCon::Adt(tid), args } if is_prelude_dict(self.r, *tid) => {
-                match args.get(1) {
-                    Some(QArg::Ty(val)) => val.clone(),
-                    _ => {
-                        self.note_unsupported("malformed_dict_type", span);
-                        QTy::Plain
-                    }
+                let Some((key, val)) = self.dict_key_val(args, span) else {
+                    return QTy::Plain;
+                };
+                if let Some((kq, kspan)) = stored_key {
+                    self.fit_dict_key(kq, &key, kspan);
                 }
+                val
             }
             QTy::Plain
             | QTy::Param(_)
@@ -886,7 +990,7 @@ impl<'a> BodyWalker<'a> {
             | QTy::Tuple(_)
             | QTy::Record(_)
             | QTy::Con { .. } => {
-                self.note_unsupported("index_set_trait", span);
+                self.note_unsupported(non_index_kind, span);
                 QTy::Plain
             }
         }
@@ -1204,19 +1308,70 @@ impl<'a> BodyWalker<'a> {
                 res
             }
             ExprKind::Index(base, idx) => {
-                let base_qty = self.walk_expr(base);
+                let prev_unsup = self.unsupported.len();
+                let mut base_qty = self.walk_expr(base);
                 let _ = self.walk_expr(idx);
+                if self.unsupported.len() > prev_unsup {
+                    return QTy::Plain;
+                }
                 if !self.t.part_reads.contains(&e.id) {
                     self.note_unsupported("index_trait", e.span);
                     return QTy::Plain;
                 }
-                match base_qty {
-                    QTy::Array(elem) => *elem,
-                    _ => {
-                        self.note_unsupported("index_non_array", e.span);
-                        QTy::Plain
+                if matches!(base_qty, QTy::Plain) {
+                    // A base with parts that never arrives (`(return 1)["k"]`,
+                    // `(return 1)[0]`) is read through the type recorded for it.
+                    let base_ty = self.t.expr_types.get(&base.id).cloned();
+                    let is_indexable = match &base_ty {
+                        Some(Ty::Con(TyCon::Array, _)) => true,
+                        Some(Ty::Con(TyCon::Adt(tid), _)) => is_prelude_dict(self.r, *tid),
+                        Some(
+                            Ty::Error
+                            | Ty::Var(_)
+                            | Ty::Rigid(_)
+                            | Ty::Gen(_)
+                            | Ty::Fn(..)
+                            | Ty::Tuple(_)
+                            | Ty::Record(_)
+                            | Ty::RowEmpty
+                            | Ty::RowExt(..)
+                            | Ty::Con(
+                                TyCon::Int
+                                | TyCon::Float
+                                | TyCon::I8
+                                | TyCon::I16
+                                | TyCon::I32
+                                | TyCon::F32
+                                | TyCon::U8
+                                | TyCon::U16
+                                | TyCon::U32
+                                | TyCon::U64
+                                | TyCon::Char
+                                | TyCon::Bytes
+                                | TyCon::Never
+                                | TyCon::Bool
+                                | TyCon::String
+                                | TyCon::Unit
+                                | TyCon::BF16
+                                | TyCon::F16
+                                | TyCon::Fin(_)
+                                | TyCon::Cont
+                                | TyCon::Cap(_)
+                                | TyCon::Tensor
+                                | TyCon::DynFin,
+                                _,
+                            ),
+                        )
+                        | None => false,
+                    };
+                    if let Some(bt) = base_ty.filter(|_| is_indexable) {
+                        base_qty = self.qualify(&bt, None, e.span);
+                        if self.unsupported.len() > prev_unsup {
+                            return QTy::Plain;
+                        }
                     }
                 }
+                self.step_index(&base_qty, None, e.span, "index_non_array")
             }
             ExprKind::Tuple(items) => {
                 if items.is_empty() {
@@ -1407,9 +1562,28 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("placeholder", e.span);
                 QTy::Plain
             }
-            ExprKind::Dict(_) => {
-                self.note_unsupported("dict_lit", e.span);
-                QTy::Plain
+            ExprKind::Dict(entries) => {
+                let Some(res_ty) = self.expr_ty(e.id, e.span) else {
+                    return QTy::Plain;
+                };
+                let prev_unsup = self.unsupported.len();
+                let res = self.qualify(&res_ty, None, e.span);
+                if self.unsupported.len() > prev_unsup {
+                    return QTy::Plain;
+                }
+                let Some((key_qty, val_qty)) = self.dict_parts(&res, e.span) else {
+                    if self.unsupported.len() == prev_unsup {
+                        self.note_unsupported("dict_lit_non_dict", e.span);
+                    }
+                    return QTy::Plain;
+                };
+                for (kx, vx) in entries {
+                    let kq = self.walk_expr(kx);
+                    let vq = self.walk_expr(vx);
+                    self.fit_dict_key(&kq, &key_qty, kx.span);
+                    self.fit(&vq, &val_qty, EdgeWhy::DictVal(vx.span), vx.span);
+                }
+                res
             }
             ExprKind::NamedArg { .. } => {
                 self.note_unsupported("named_arg", e.span);
@@ -1492,7 +1666,7 @@ impl<'a> BodyWalker<'a> {
                         .get(&val_expr_id)
                         .map(|i| i.args.clone())
                         .unwrap_or_default(),
-                    ValueRef::Ctor(_) => self
+                    ValueRef::Ctor(_) | ValueRef::Builtin(_) => self
                         .t
                         .extra_inst_args
                         .get(&val_expr_id)
@@ -1547,14 +1721,17 @@ impl<'a> BodyWalker<'a> {
         match self.value_ref_at(e, v) {
             ValueRef::Def(d) => {
                 let di = self.r.def(d);
-                if di.kind == crate::resolve::DefKind::Let {
+                if di.kind == DefKind::Let {
                     self.note_unsupported("top_level_let_use", e.span);
                 } else {
-                    self.note_unsupported("std_def", e.span);
+                    self.note_unsupported("def_without_summary", e.span);
                 }
                 QTy::Plain
             }
-            ValueRef::Builtin(b) => self.walk_builtin_ref(e, b),
+            ValueRef::Builtin(_) => {
+                self.note_unsupported("builtin_without_summary", e.span);
+                QTy::Plain
+            }
             ValueRef::Op(o) => {
                 let op = self.r.op(o);
                 let eff = self.r.effect(op.effect);
@@ -1604,106 +1781,6 @@ impl<'a> BodyWalker<'a> {
                 QTy::Plain
             }
         }
-    }
-
-    fn walk_builtin_ref(&mut self, e: &Expr, b: crate::ids::BuiltinId) -> QTy {
-        let bf: &BuiltinFn = &self.r.builtins[b.index()];
-        let is_special = matches!(
-            (bf.module, bf.name),
-            (Some("fs"), "open_read_dir" | "open_write_dir")
-                | (Some("device"), _)
-                | (Some("ad"), _)
-                | (Some("tensor"), "sized" | "refine_shape" | "window")
-                | (Some("ffi"), "close")
-        );
-        if is_special {
-            self.note_unsupported("callback_builtin", e.span);
-            return QTy::Plain;
-        }
-        let wty = &self.t.written_builtins[b.index()];
-        let sc = &self.t.builtin_schemes[b.index()];
-        let WrittenTy::Fn { params: wparams, ret: wret, is_total, row } = wty else {
-            self.note_unsupported("builtin_non_fn", e.span);
-            return QTy::Plain;
-        };
-        if wparams.iter().any(written_contains_fn) || written_contains_fn(wret) {
-            self.note_unsupported("ho_builtin", e.span);
-            return QTy::Plain;
-        }
-        let own = match classify_written_mark(*is_total, row.as_ref(), false) {
-            Ok(m) if m.seed.is_some() => {
-                self.note_unsupported("builtin_may_loop", e.span);
-                return QTy::Plain;
-            }
-            Ok(m) if m.must_finish => QId::FINISHES,
-            // Without a seed and without a promise, the row is open.
-            Ok(_) | Err(_) => {
-                self.note_unsupported("builtin_open_row", e.span);
-                return QTy::Plain;
-            }
-        };
-        let inst_args = self
-            .t
-            .extra_inst_args
-            .get(&e.id)
-            .map(|vs| zonk_tys(self.t, vs))
-            .unwrap_or_default();
-        let params: Vec<(u32, Kind)> = sc.kinds.iter().enumerate().map(|(i, &k)| (i as u32, k)).collect();
-        let line = self.line(e.span);
-        let mut arg_ctx = QualCtx {
-            r: self.r,
-            t: self.t,
-            gen_map: &self.gen_map,
-            must_finish: self.must_finish,
-            source: self.source,
-            span: e.span,
-            line,
-            decl_args: None,
-        };
-        let ty_args = match qualify_type_args(&params, &inst_args, &mut arg_ctx, self.g) {
-            Ok(m) => m,
-            Err(u) => {
-                self.unsupported.push(u);
-                return QTy::Plain;
-            }
-        };
-        let Ty::Fn(ps, rt, _) = &sc.ty else {
-            self.note_unsupported("builtin_non_fn", e.span);
-            return QTy::Plain;
-        };
-        let empty_gen = HashMap::new();
-        let mut ctx = QualCtx {
-            r: self.r,
-            t: self.t,
-            gen_map: &empty_gen,
-            must_finish: self.must_finish,
-            source: self.source,
-            span: e.span,
-            line,
-            decl_args: None,
-        };
-        let mut qps = Vec::with_capacity(ps.len());
-        for p in ps {
-            match qualify_ty(p, None, &mut ctx, self.g)
-                .and_then(|q| q.instantiate(&HashMap::new(), &ty_args, &params, line))
-            {
-                Ok(q) => qps.push(q),
-                Err(u) => {
-                    self.unsupported.push(u);
-                    qps.push(QTy::Plain);
-                }
-            }
-        }
-        let qrt = match qualify_ty(rt, None, &mut ctx, self.g)
-            .and_then(|q| q.instantiate(&HashMap::new(), &ty_args, &params, line))
-        {
-            Ok(q) => q,
-            Err(u) => {
-                self.unsupported.push(u);
-                QTy::Plain
-            }
-        };
-        QTy::Fn { params: qps, ret: Box::new(qrt), own }
     }
 
     fn walk_pipe(&mut self, e: &Expr, lhs: &Expr, rhs: &Expr) -> QTy {
