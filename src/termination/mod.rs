@@ -311,6 +311,7 @@ fn analyze_scc(
             must_finish: prep.must_finish,
             env: HashMap::new(),
             let_fn_bindings: HashMap::new(),
+            ctor_field_index: HashMap::new(),
             unsupported: &mut out.unsupported,
         };
         walker.walk_callable_body(cid, spec, prep);

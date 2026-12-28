@@ -471,7 +471,7 @@ total fn runs() -> Int ! {Stdout} {
 fn reports_unsupported_for_deferred_forms() {
     let cases = [
         ("fn f() { var x = 1; x = 2; x }", "var_stmt"),
-        ("struct Box { x: Int }\nfn f() -> Box { Box { x: 1 } }", "struct_lit"),
+        ("fn f() -> Dict[String, Int] { [\"a\": 1] }", "dict_lit"),
         ("fn f() { for x in [1, 2] { let _ = x } }", "for_loop"),
         ("effect Ping { ping() -> Int }\nfn f() { 1 }", "effect_decl"),
         ("total fn f(x: Int) -> Int requires (x > 0) { x }", "contract"),

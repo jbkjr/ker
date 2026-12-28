@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ast::*;
-use crate::ids::{CtorId, DefId};
+use crate::ids::{CtorId, DefId, TypeId};
 use crate::infer::{LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenTy};
 use crate::resolve::{BuiltinFn, LocalId, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
@@ -349,6 +349,7 @@ pub struct BodyWalker<'a> {
     pub must_finish: QId,
     pub env: HashMap<NodeId, QTy>,
     pub let_fn_bindings: HashMap<NodeId, FnBinding>,
+    pub ctor_field_index: HashMap<CtorId, HashMap<&'a str, usize>>,
     pub unsupported: &'a mut Vec<Unsupported>,
 }
 
@@ -727,6 +728,38 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    fn struct_field_index(&mut self, ctor: CtorId, name: &str) -> Option<usize> {
+        let map = self.ctor_field_index.entry(ctor).or_insert_with(|| {
+            self.r
+                .ctor(ctor)
+                .field_names
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (n.as_str(), i))
+                .collect()
+        });
+        map.get(name).copied()
+    }
+
+    fn open_struct_field(&mut self, tid: TypeId, args: &[QArg], name: &str, span: Span) -> QTy {
+        let [ctor] = self.r.ty(tid).ctors.as_slice() else {
+            self.note_unsupported("struct_field_multi_ctor", span);
+            return QTy::Plain;
+        };
+        let ctor = *ctor;
+        if self.r.ctor(ctor).field_names.is_none() {
+            self.note_unsupported("missing_ctor_field_names", span);
+            return QTy::Plain;
+        }
+        let Some(fi) = self.struct_field_index(ctor, name) else {
+            self.note_unsupported("missing_struct_field", span);
+            return QTy::Plain;
+        };
+        self.open_ctor_field(ctor, fi, args, span)
+    }
+
     fn open_ctor_field(&mut self, ctor: CtorId, field: usize, args: &[QArg], span: Span) -> QTy {
         let line = self.line(span);
         let ctx = QualCtx {
@@ -828,12 +861,12 @@ impl<'a> BodyWalker<'a> {
                     QTy::Con { con: TyCon::Adt(tid), args }
                         if *tid == self.r.ctor(ctor).type_id =>
                     {
-                        let Some(field_names) = self.r.ctor(ctor).field_names.as_deref() else {
+                        if self.r.ctor(ctor).field_names.is_none() {
                             self.note_unsupported("missing_ctor_field_names", pat.span);
                             return;
-                        };
+                        }
                         for (fname, sub_pat, binder_id) in fields {
-                            let Some(fi) = field_names.iter().position(|n| n == fname) else {
+                            let Some(fi) = self.struct_field_index(ctor, fname) else {
                                 self.note_unsupported("missing_struct_pat_field", pat.span);
                                 return;
                             };
@@ -1071,9 +1104,10 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 }
                 if let Ok(idx) = name.parse::<usize>() {
-                    if matches!(self.t.expr_types.get(&base.id), Some(Ty::Tuple(_))) {
+                    if let Some(Ty::Tuple(ts)) = self.t.expr_types.get(&base.id).cloned() {
                         return match base_qty {
                             QTy::Tuple(mut elems) if idx < elems.len() => elems.swap_remove(idx),
+                            QTy::Plain if idx < ts.len() => self.qualify(&ts[idx], None, e.span),
                             _ => {
                                 self.note_unsupported("tuple_field_mismatch", e.span);
                                 QTy::Plain
@@ -1092,6 +1126,9 @@ impl<'a> BodyWalker<'a> {
                             }
                         }
                     }
+                    QTy::Con { con: TyCon::Adt(tid), args } => {
+                        self.open_struct_field(tid, &args, name, e.span)
+                    }
                     QTy::Plain => {
                         let base_ty = self.t.expr_types.get(&base.id).cloned();
                         match base_ty {
@@ -1108,14 +1145,28 @@ impl<'a> BodyWalker<'a> {
                                     }
                                 }
                             }
+                            Some(base_ty @ Ty::Con(TyCon::Adt(_), _)) => {
+                                let qprev = self.unsupported.len();
+                                match self.qualify(&base_ty, None, e.span) {
+                                    QTy::Con { con: TyCon::Adt(tid), args } => {
+                                        self.open_struct_field(tid, &args, name, e.span)
+                                    }
+                                    _ => {
+                                        if self.unsupported.len() == qprev {
+                                            self.note_unsupported("field_access_mismatch", e.span);
+                                        }
+                                        QTy::Plain
+                                    }
+                                }
+                            }
                             _ => {
-                                self.note_unsupported("field_access", e.span);
+                                self.note_unsupported("field_access_mismatch", e.span);
                                 QTy::Plain
                             }
                         }
                     }
                     _ => {
-                        self.note_unsupported("field_access", e.span);
+                        self.note_unsupported("field_access_mismatch", e.span);
                         QTy::Plain
                     }
                 }
@@ -1230,9 +1281,54 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("placeholder", e.span);
                 QTy::Plain
             }
-            ExprKind::StructLit { .. } => {
-                self.note_unsupported("struct_lit", e.span);
-                QTy::Plain
+            ExprKind::StructLit { base, fields, .. } => {
+                let prev_unsup = self.unsupported.len();
+                let base_qty = base.as_deref().map(|b| (b.span, self.walk_expr(b)));
+                let field_qtys: Vec<(&str, Span, QTy)> = fields
+                    .iter()
+                    .map(|f| (f.name.as_str(), f.value.span, self.walk_expr(&f.value)))
+                    .collect();
+                if self.unsupported.len() > prev_unsup {
+                    return QTy::Plain;
+                }
+                let Some(&ctor) = self.r.struct_ctor.get(&e.id) else {
+                    self.note_unsupported("missing_struct_ctor", e.span);
+                    return QTy::Plain;
+                };
+                let Some(res_ty) = self.expr_ty(e.id, e.span) else {
+                    return QTy::Plain;
+                };
+                let res = self.qualify(&res_ty, None, e.span);
+                if self.unsupported.len() > prev_unsup {
+                    return QTy::Plain;
+                }
+                let args = match &res {
+                    QTy::Con { con: TyCon::Adt(tid), args }
+                        if *tid == self.r.ctor(ctor).type_id =>
+                    {
+                        args.clone()
+                    }
+                    _ => {
+                        self.note_unsupported("struct_lit_type_mismatch", e.span);
+                        return QTy::Plain;
+                    }
+                };
+                if let Some((bspan, bq)) = base_qty {
+                    self.fit(&bq, &res, EdgeWhy::StructUpdate(bspan), bspan);
+                }
+                if self.r.ctor(ctor).field_names.is_none() {
+                    self.note_unsupported("missing_ctor_field_names", e.span);
+                    return QTy::Plain;
+                }
+                for (fname, fspan, fq) in &field_qtys {
+                    let Some(fi) = self.struct_field_index(ctor, fname) else {
+                        self.note_unsupported("missing_struct_lit_field", *fspan);
+                        return QTy::Plain;
+                    };
+                    let declared = self.open_ctor_field(ctor, fi, &args, *fspan);
+                    self.fit(fq, &declared, EdgeWhy::FieldInit(*fspan), *fspan);
+                }
+                res
             }
             ExprKind::Dict(_) => {
                 self.note_unsupported("dict_lit", e.span);
