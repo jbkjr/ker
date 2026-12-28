@@ -327,6 +327,8 @@ struct FnDeclSpec<'a> {
     param_spans: Vec<Span>,
     ret_ty: &'a Ty,
     ret_span: Span,
+    /// The effect row of the declared scheme.
+    row_ty: &'a Ty,
     wparams: Vec<Option<&'a WrittenTy>>,
     wret: Option<&'a WrittenTy>,
     is_total: bool,
@@ -417,8 +419,16 @@ fn build_fn_decl_summary(
             q
         } else if mark.is_open {
             ctx.decl_effect_row(spec.wrow.and_then(|wr| wr.tail.as_ref()))?
-        } else {
+        } else if spec.wrow.is_some() {
             QId::FINISHES
+        } else {
+            // No written row: the declaration has the row inference gave it.
+            // An open one ends in one of the declaration's own effect-row
+            // parameters, and the function runs what that parameter stands for.
+            match spec.row_ty.row_parts().1 {
+                Ty::RowEmpty => QId::FINISHES,
+                tail => ctx.decl_effect_row(Some(&tail))?,
+            }
         }
     };
 
@@ -465,8 +475,8 @@ pub fn build_lib_fn_summary(
     };
     // `schemes` and `generic_vars` are not resolved at the end of inference.
     let sc_ty = zonk_ty(t, &sc.ty);
-    let (param_tys, ret_ty) = match &sc_ty {
-        Ty::Fn(ps, rt, _) => (ps.as_slice(), rt.as_ref()),
+    let (param_tys, ret_ty, row_ty) = match &sc_ty {
+        Ty::Fn(ps, rt, row) => (ps.as_slice(), rt.as_ref(), row.as_ref()),
         _ => return Err(Unsupported::new("non_fn_scheme", line)),
     };
     if f.params.len() != param_tys.len() {
@@ -528,6 +538,7 @@ pub fn build_lib_fn_summary(
             param_spans,
             ret_ty,
             ret_span,
+            row_ty,
             wparams,
             wret,
             is_total,
@@ -579,8 +590,8 @@ pub fn build_builtin_summary(
     let WrittenTy::Fn { params: wparams, ret: wret, is_total, row: wrow } = wty else {
         return Err(Unsupported::new("builtin_non_fn", line));
     };
-    let (param_tys, ret_ty) = match &sc.ty {
-        Ty::Fn(ps, rt, _) => (ps.as_slice(), rt.as_ref()),
+    let (param_tys, ret_ty, row_ty) = match &sc.ty {
+        Ty::Fn(ps, rt, row) => (ps.as_slice(), rt.as_ref(), row.as_ref()),
         _ => return Err(Unsupported::new("builtin_non_fn", line)),
     };
     if wparams.len() != param_tys.len() {
@@ -596,6 +607,7 @@ pub fn build_builtin_summary(
             param_spans: vec![Span::DUMMY; param_tys.len()],
             ret_ty,
             ret_span: Span::DUMMY,
+            row_ty,
             wparams: wparams.iter().map(Some).collect(),
             wret: Some(wret.as_ref()),
             is_total: *is_total,

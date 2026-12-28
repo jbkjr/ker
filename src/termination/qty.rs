@@ -541,6 +541,12 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
             }
             let qret = qualify_ty(ret, wret, ctx, g)?;
             let own = match wmark {
+                // A declaration read without its body has only what is
+                // written to go by, so a function type nobody wrote is
+                // reported rather than given a node nothing flows into.
+                None if ctx.decl_args.is_some() => {
+                    return Err(Unsupported::new("decl_fn_type_unwritten", ctx.line));
+                }
                 None => g.fresh(),
                 Some((is_total, wrow)) => {
                     if let Some(wr) = wrow {
