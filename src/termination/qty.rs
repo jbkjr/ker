@@ -499,6 +499,10 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
             }
             if let Some(&idx) = ctx.gen_map.get(ty) {
                 Ok(QTy::Param(idx))
+            } else if ctx.decl_args.is_some() {
+                // A declaration read without its body names every variable
+                // of its type: one it does not name is reported.
+                Err(Unsupported::new("decl_type_var_unnamed", ctx.line))
             } else {
                 // Unconstrained type variable (e.g. element type of `[]` or
                 // result of a `Never` expression): no function structure.
@@ -789,7 +793,11 @@ pub fn qualify_record_row(
                 Some(i)
             }
         }
-        Ty::Var(_) | Ty::Rigid(_) => ctx.gen_map.get(&tail).copied(),
+        Ty::Var(_) | Ty::Rigid(_) => match ctx.gen_map.get(&tail) {
+            Some(&idx) => Some(idx),
+            None if ctx.decl_args.is_some() => return Err(Unsupported::new("decl_type_var_unnamed", ctx.line)),
+            None => None,
+        },
         _ => return Err(Unsupported::new("malformed_record_row", ctx.line)),
     };
     Ok(QRow { fields, tail: qtail })
