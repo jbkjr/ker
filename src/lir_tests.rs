@@ -2041,4 +2041,11 @@ mod tests {
         });
         bad(&l_ovf32, "invalid layout 2");
     }
+
+    #[test]
+    fn the_float_parser_counts_as_allocating() {
+        // Text of 128 bytes or more is copied to the heap before it is
+        // parsed, so an `@fbip(0)` function cannot call the parser.
+        assert!(rt_op_spec(RtOp::ParseFloat).is_some_and(|s| s.may_allocate));
+    }
 }

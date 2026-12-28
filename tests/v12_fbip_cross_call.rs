@@ -1354,11 +1354,13 @@ fn main() ! Console {
         ),
         (
             "parse_float_reuse",
-            r#"use std::prim
-@fbip(0)
+            r#"@fbip(0)
 fn sneaky_parse(opt: Option[Float], s: String) -> Option[Float] {
   match opt {
-    Some(_) => prim::parse_float(s),
+    Some(_) => match str::parse_float(s) {
+      Ok(x) => Some(x),
+      Err(_) => None,
+    },
     None => None,
   }
 }

@@ -748,6 +748,11 @@ fn apply_use(r: &Resolved, importer: usize, u: &UseDecl, out: &mut Vec<Import>, 
             return;
         }
         let std_exports = &r.exports[r.std_module];
+        // A `std` sub-module that can be imported is one `std` exports.
+        let std_sub = |sub: &str| match std_exports.modules.get(sub) {
+            Some(ModRef::StdSub(i)) => Some(*i as usize),
+            _ => None,
+        };
         match path.len() {
             1 => {
                 // `use std` or `use std::{...}`
@@ -760,7 +765,7 @@ fn apply_use(r: &Resolved, importer: usize, u: &UseDecl, out: &mut Vec<Import>, 
             }
             2 => {
                 let sub = path[1].as_str();
-                if let Some(i) = r.std_subs.iter().position(|(n, _)| n == sub) {
+                if let Some(i) = std_sub(sub) {
                     if u.items.is_empty() {
                         out.push(Import { name: sub.to_string(), binding: Binding::Module(ModRef::StdSub(i as u32)), explicit: true, ext_pub: true, span: u.span });
                     } else {
@@ -784,7 +789,7 @@ fn apply_use(r: &Resolved, importer: usize, u: &UseDecl, out: &mut Vec<Import>, 
             3 if u.items.is_empty() => {
                 let sub = path[1].as_str();
                 let item = path[2].as_str();
-                if let Some(i) = r.std_subs.iter().position(|(n, _)| n == sub) {
+                if let Some(i) = std_sub(sub) {
                     let target = &r.std_subs[i].1;
                     if !import_from(target, Some(target), item, u.span, out) {
                         diags.push(Diagnostic::error("E_UNKNOWN_IMPORT", source, u.span, format!("`std::{}` has no public item named `{}`.", sub, item)));
