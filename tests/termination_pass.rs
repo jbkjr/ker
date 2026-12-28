@@ -9,9 +9,11 @@
 
 use ker::driver::{self, Checked};
 use ker::resolve::STD_PRIVATE_SUB;
-use ker::termination::graph::{Graph, SeedKind};
+use ker::termination::graph::{Graph, QId, SeedKind};
 use ker::termination::qty::{qualify_ty, QTy, QualCtx};
+use ker::termination::solve::NestedSinks;
 use ker::termination::summary::build_builtin_summary;
+use ker::termination::walk::CallableId;
 use ker::termination::{self, CheckResult};
 use ker::types::Ty;
 
@@ -2520,5 +2522,333 @@ fn go() -> Int {
             "expected unsupported `{expected_kind}` for:\n{src}\ngot {:?}",
             s
         );
+    }
+}
+
+fn objections_of(src: &str) -> Vec<(String, usize)> {
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}\nfor:\n{src}", s.unsupported);
+    s.objections.iter().map(|o| (o.owner_name.clone(), o.seed_line)).collect()
+}
+
+/// A `total fn go` whose body is `depth` nested `with`s around `innermost`.
+fn chain_of_withs(callee: &str, depth: usize, innermost: &str) -> String {
+    let withs: String = (0..depth).map(|i| format!("    with g{i} <- {callee}()\n")).collect();
+    format!("total fn go() -> Int {{\n{withs}    {innermost}\n}}\n")
+}
+
+#[test]
+fn loop_climbs_out_of_every_level_of_nested_withs() {
+    let runs = "total fn runs(k: (Int) -> Int ! e) -> Int ! e { k(1) }\n";
+    for depth in [1, 2, 5, 40] {
+        let looping = chain_of_withs("runs", depth, "while false {}; 1");
+        assert_eq!(
+            objections_of(&format!("{looping}{runs}")),
+            vec![("go".to_string(), depth + 2)],
+            "at depth {depth}"
+        );
+        let finishing = chain_of_withs("runs", depth, "g0");
+        assert_eq!(objections_of(&format!("{finishing}{runs}")), vec![], "at depth {depth}");
+    }
+}
+
+#[test]
+fn loop_in_value_bound_by_outermost_with_climbs_out_of_every_level() {
+    for depth in [1, 2, 5, 40] {
+        let go = chain_of_withs("give", depth, "g0()");
+        let finishing = format!("{go}total fn give(k) {{ k(fn() {{ 1 }}) }}\n");
+        assert_eq!(objections_of(&finishing), vec![], "at depth {depth}");
+        let looping = format!("{go}total fn give(k) {{ k(fn() {{ while false {{}}; 1 }}) }}\n");
+        assert_eq!(
+            objections_of(&looping),
+            vec![("go".to_string(), depth + 4)],
+            "at depth {depth}"
+        );
+    }
+}
+
+#[test]
+fn argument_reaches_mark_several_callables_deep() {
+    let program = |arg: &str| {
+        format!(
+            "\
+fn holds(c) {{
+    let outer = fn() {{
+        let middle = fn() {{
+            let marked: total () -> Int = c
+            marked()
+        }}
+        middle()
+    }}
+    outer()
+}}
+fn hands() {{ holds({arg}) }}
+"
+        )
+    };
+    assert_eq!(objections_of(&program("fn() { 1 }")), vec![]);
+    assert_eq!(
+        objections_of(&program("fn() { while false {}; 1 }")),
+        vec![("hands".to_string(), 11)]
+    );
+}
+
+#[test]
+fn nested_callable_recursive_with_its_enclosing_fn_passes_on_what_it_captures() {
+    let program = |arg: &str| {
+        format!(
+            "\
+fn go(n: Int, c) {{
+    let step = fn(m: Int) {{
+        let deeper = fn(l: Int) {{
+            let marked: total () -> Int = c
+            if l < 1 {{ marked() }} else {{ go(l - 1, c) }}
+        }}
+        deeper(m)
+    }}
+    step(n)
+}}
+fn hands() {{ go(2, {arg}) }}
+total fn runs() {{ go(2, fn() {{ 1 }}) }}
+"
+        )
+    };
+    // The recursion through `go` is itself something that may not finish.
+    assert_eq!(objections_of(&program("fn() { 1 }")), vec![("runs".to_string(), 5)]);
+    assert_eq!(
+        objections_of(&program("fn() { while false {}; 1 }")),
+        vec![("hands".to_string(), 11), ("runs".to_string(), 5)]
+    );
+}
+
+#[test]
+fn names_the_loop_that_is_fewest_callables_away() {
+    let program = |first: &str, second: &str| {
+        format!(
+            "\
+total fn go() -> Int {{
+    let deep = fn() {{ let inner = fn() {{ while false {{}}; 1 }}; inner() }}
+    let direct = fn() {{ while false {{}}; 2 }}
+    {first}() + {second}()
+}}
+"
+        )
+    };
+    for (first, second) in [("deep", "direct"), ("direct", "deep")] {
+        assert_eq!(objections_of(&program(first, second)), vec![("go".to_string(), 3)]);
+    }
+}
+
+#[test]
+fn names_the_first_defined_of_loops_that_are_equally_far_away() {
+    for tail in ["a() + b()", "b() + a()"] {
+        let src = format!(
+            "\
+total fn go() -> Int {{
+    let a = fn() {{ while false {{}}; 1 }}
+    let b = fn() {{ while false {{}}; 2 }}
+    {tail}
+}}
+"
+        );
+        assert_eq!(objections_of(&src), vec![("go".to_string(), 2)], "for tail {tail}");
+    }
+}
+
+#[test]
+fn names_the_nearer_loop_when_the_farther_callable_is_defined_first() {
+    let src = "\
+total fn go() -> Int {
+    let far = fn() { while false {}; 1 }
+    let calls_far = fn() { far() }
+    let near = fn() { while false {}; 2 }
+    calls_far() + near()
+}
+";
+    assert_eq!(objections_of(src), vec![("go".to_string(), 4)]);
+}
+
+#[test]
+fn names_a_loop_that_a_shorter_path_reaches_later() {
+    let src = "\
+fn again(n: Int, c) {
+    let next = fn() {
+        while false {}
+        c()
+    }
+    if n < 1 { c } else { again(n - 1, next) }
+}
+total fn asks() { again(1, fn() { 1 })() }
+";
+    assert_eq!(objections_of(src), vec![("asks".to_string(), 3)]);
+}
+
+#[test]
+fn names_the_same_loop_when_values_climb_out_and_come_back_through_a_group() {
+    let src = "\
+fn first(n: Int, c) {
+    third(n - 1, c)
+}
+fn second(n: Int, c) {
+    let binds = fn() {
+        with a <- give()
+        with b <- give()
+        third(n - 1, a)()
+    }
+    third(n - 1, binds)
+}
+fn third(n: Int, c) {
+    let outer = fn() {
+        let middle = fn() {
+            let marks = fn() {
+                let marked: total () -> Int = c
+                c()
+            }
+            let calls = fn() {
+                second(n - 1, c)()
+            }
+            marks()
+        }
+        middle()
+    }
+    if n < 1 { c } else { first(n - 1, outer) }
+}
+total fn give(k) {
+    k(fn() {
+        while false {}
+        1
+    })
+}
+";
+    assert_eq!(
+        objections_of(src),
+        vec![("second".to_string(), 26), ("<lambda>".to_string(), 30)]
+    );
+}
+
+#[test]
+fn loop_in_returned_closure_goes_round_a_recursive_group() {
+    let program = |closure: &str| {
+        format!(
+            "\
+fn marks() {{ let m: total () -> Int = c(1); m() }}
+fn a(n: Int) {{ if n < 1 {{ {closure} }} else {{ c(n - 1) }} }}
+fn b(n: Int) {{ a(n) }}
+fn c(n: Int) {{ b(n) }}
+"
+        )
+    };
+    assert_eq!(objections_of(&program("fn() { 1 }")), vec![]);
+    assert_eq!(
+        objections_of(&program("fn() { while false {}; 1 }")),
+        vec![("marks".to_string(), 2)]
+    );
+}
+
+#[test]
+fn argument_reaches_captured_variable_through_a_nested_callable() {
+    let program = |arg: &str| {
+        format!(
+            "\
+fn go() -> Int {{
+    var cell = fn() {{ 1 }}
+    let outer = fn(j) {{
+        let inner = fn(h) {{ cell = h }}
+        inner(j)
+    }}
+    outer({arg})
+    let marked: total () -> Int = cell
+    marked()
+}}
+"
+        )
+    };
+    assert_eq!(objections_of(&program("fn() { 2 }")), vec![]);
+    assert_eq!(
+        objections_of(&program("fn() { while false {}; 2 }")),
+        vec![("go".to_string(), 7)]
+    );
+}
+
+#[test]
+fn a_sink_shared_by_callables_counts_for_each_of_them() {
+    // Callable 0 holds 1 and 2, and 1 holds 3. Callables 0, 1 and 2 share one
+    // sink. Callable 4 stands beside them.
+    let (shared, inner, other) = (QId(2), QId(3), QId(4));
+    let top = None;
+    let nesting = [
+        (top, shared),
+        (Some(CallableId(0)), shared),
+        (Some(CallableId(0)), shared),
+        (Some(CallableId(1)), inner),
+        (top, other),
+    ];
+    let sinks = NestedSinks::new(&nesting, 5);
+    let nested = |c: usize, q: QId| sinks.is_nested(CallableId(c), q);
+
+    assert!(nested(0, shared) && nested(1, shared) && nested(2, shared));
+    assert!(!nested(3, shared) && !nested(4, shared));
+    assert!(nested(0, inner) && nested(1, inner) && nested(3, inner));
+    assert!(!nested(2, inner) && !nested(4, inner));
+    assert!(nested(4, other) && !nested(0, other));
+}
+
+#[test]
+fn an_input_run_through_a_captured_node_reaches_a_sink_from_outside_the_callable() {
+    use ker::ast::NodeId;
+    use ker::span::Span;
+    use ker::termination::graph::{EdgeWhy, LoopReach, SummaryOrigin};
+    use ker::termination::summary::{solve_summary_edges, Slot, SlotSearches};
+    use std::collections::HashSet;
+
+    // The callable has the sink of the callable around it. Both the sink and
+    // the cell were made before the callable, so it captures them. What comes
+    // in at its input goes to the cell, and from there to the sink.
+    let mut g = Graph::new();
+    let (sink, cell) = (g.fresh(), g.fresh());
+    let mark = g.len();
+    let (input, own) = (g.fresh(), g.fresh());
+    g.edge(input, cell, EdgeWhy::Call(Span::DUMMY));
+    g.edge(cell, sink, EdgeWhy::Call(Span::DUMMY));
+
+    let slots =
+        [Slot { q: input, gives: false, takes: true }, Slot { q: own, gives: true, takes: false }];
+    let mut loops = LoopReach::default();
+    loops.catch_up(&g);
+    let solved = solve_summary_edges(
+        SummaryOrigin::Local(NodeId(0)),
+        &slots,
+        own,
+        false,
+        &HashSet::new(),
+        |q| q == sink,
+        mark,
+        &loops,
+        &g,
+        &mut slots.iter().map(SlotSearches::new).collect::<Vec<_>>(),
+        |_, _, _| {},
+    );
+
+    assert_eq!(solved.to_must_finish, vec![0]);
+    assert_eq!(solved.to_captured, vec![(0, cell)]);
+    assert!(solved.edges.is_empty());
+}
+
+#[test]
+fn the_slots_that_follow_a_node_are_kept_once_each_however_many_they_are() {
+    use ker::termination::solve::Followers;
+
+    for slot_count in [1, 31, 32, 33, 64, 65, 1000] {
+        // Every third slot, the highest first.
+        let added: Vec<usize> = (0..slot_count).rev().step_by(3).collect();
+        let mut followers = Followers::default();
+        for (n, &slot) in added.iter().enumerate() {
+            followers.add(slot, slot_count);
+            let mut kept: Vec<usize> = followers.slots().collect();
+            kept.sort_unstable();
+            let mut expected = added[..=n].to_vec();
+            expected.sort_unstable();
+            assert_eq!(kept, expected, "{slot_count} slots, after adding {}", n + 1);
+        }
     }
 }

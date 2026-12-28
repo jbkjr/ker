@@ -6,6 +6,7 @@
 pub mod graph;
 pub mod judge;
 pub mod qty;
+pub mod solve;
 pub mod sub;
 pub mod summary;
 pub mod walk;
@@ -19,10 +20,11 @@ use crate::resolve::{DefKind, LoadedModule, Resolved, ValueRef, DEFAULT_PREFIX, 
 use crate::span::{SourceId, SourceMap};
 use crate::types::{Ty, DIVERGE};
 
-use graph::{Graph, QId, SeedInfo, SeedKind, StampBfs, SummaryOrigin};
+use graph::{Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use judge::{judge_owner, Objection};
 use qty::{zonk_ty, zonk_tys, QTy};
-use summary::{apply_summary, solve_summary, solve_summary_edges, Summary};
+use solve::{close_group, NestedSinks};
+use summary::{solve_summary, Summary};
 use walk::{
     prepare_callable, BodyWalker, CallableId, CallableSpec, GroupState, PreparedCallable, Returns,
     SpecBody, SpecParam,
@@ -333,59 +335,13 @@ fn analyze_scc(
         }
     }
 
-    // Precompute nested sinks per callable and uses indexed by callee.
-    let n_callables = group.callables.len();
-    let mut nested_sinks: Vec<Vec<QId>> = vec![Vec::new(); n_callables];
-    for rec in &group.callables {
-        let mut cur = Some(rec.id);
-        while let Some(cid) = cur {
-            nested_sinks[cid.0].push(rec.sink);
-            cur = group.callables[cid.0].parent;
-        }
-    }
-    let mut uses_by_callee: Vec<Vec<usize>> = vec![Vec::new(); n_callables];
-    for (idx, u) in group.uses.iter().enumerate() {
-        uses_by_callee[u.callee.0].push(idx);
-    }
-    let any_local_used = group.callables.iter().any(|c| c.has_use && c.mark > 2);
-
-    // Pass 3: iteratively recompute summaries and apply them to recorded uses
-    // until no new edge is added.
-    let mut scratch = StampBfs::new(g.len() as usize);
-    loop {
-        let may_loop_bfs = g.bfs_from(QId::MAY_LOOP);
-        let rev = any_local_used.then(|| g.reverse_adj());
-        let mut changed = false;
-        for rec in &group.callables {
-            if !rec.has_use {
-                continue;
-            }
-            let solved = solve_summary_edges(
-                rec.origin,
-                &rec.slots,
-                rec.own,
-                rec.is_total,
-                &rec.handed_in,
-                &nested_sinks[rec.id.0],
-                rec.mark,
-                &may_loop_bfs,
-                rev.as_deref(),
-                &g,
-                &mut scratch,
-            );
-            for &use_idx in &uses_by_callee[rec.id.0] {
-                let u = &group.uses[use_idx];
-                changed |= apply_summary(&solved, &u.fresh_slots, u.sink, u.span, &mut g);
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    // Pass 3: recompute summaries and apply them to the recorded uses until no
+    // edge is missing.
+    let sinks = NestedSinks::of_group(&group.callables, &g);
+    let loops = close_group(&group, &sinks, &mut g);
 
     // Pass 4: judge every callable once on the finished graph, then save the
     // finalized summaries of the top-level members for later groups.
-    let final_bfs = g.bfs_from(QId::MAY_LOOP);
     for rec in &group.callables {
         let targets: &[QId] = if rec.is_total {
             &[rec.own, rec.sink]
@@ -393,7 +349,7 @@ fn analyze_scc(
             &[rec.sink]
         };
         if let Some(obj) = judge_owner(
-            &final_bfs,
+            &loops,
             targets,
             &rec.name,
             rec.source,
@@ -414,12 +370,10 @@ fn analyze_scc(
             rec.own,
             rec.is_total,
             &rec.handed_in,
-            &nested_sinks[rec.id.0],
+            |q| sinks.is_nested(rec.id, q),
             rec.mark,
-            &final_bfs,
-            None,
+            &loops,
             &g,
-            &mut scratch,
         );
         summaries.insert(ValueRef::Def(d), summary);
     }
