@@ -6106,7 +6106,7 @@ fn to_error_is_declared_total_and_an_error_holds_one_string() {
 
 #[test]
 fn try_expr_reports_an_operand_that_is_no_result_and_a_library_without_throw() {
-    // Inference refuses such programs, so its tables are changed by hand.
+    // No checked program gets here, so the tables are changed by hand.
     let src = "total fn go() -> Int ! Throw[String] { let f: Int = (return 1)?; f }\n";
     let kinds = |checked: &Checked| -> Vec<&'static str> {
         let s = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
