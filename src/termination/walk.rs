@@ -561,12 +561,12 @@ impl<'a> BodyWalker<'a> {
     fn walk_stmt(&mut self, s: &Stmt) {
         match s {
             Stmt::Let { pat, ty, value, span } => self.walk_let(pat, ty.as_ref(), value, *span),
+            Stmt::Var { id, ty, value, span, .. } => self.walk_var_stmt(*id, ty.as_ref(), value, *span),
+            Stmt::Assign { target, op, value, span } => self.walk_assign(target, *op, value, *span),
             Stmt::Fn(f) => self.walk_local_fn(f),
             Stmt::Expr(x) => {
                 let _ = self.walk_expr(x);
             }
-            Stmt::Var { span, .. } => self.note_unsupported("var_stmt", *span),
-            Stmt::Assign { span, .. } => self.note_unsupported("assign_stmt", *span),
             Stmt::With { span, .. } => self.note_unsupported("with_stmt", *span),
         }
     }
@@ -638,6 +638,60 @@ impl<'a> BodyWalker<'a> {
             val_qty
         };
         self.bind_pat(pat, &bound_qty);
+    }
+
+    fn walk_var_stmt(&mut self, id: NodeId, ty: Option<&TypeExpr>, value: &Expr, span: Span) {
+        let prev_unsup = self.unsupported.len();
+        let val_qty = self.walk_expr(value);
+        if self.unsupported.len() > prev_unsup {
+            return;
+        }
+        let Some(binder_ty) = self.t.binder_types.get(&id).cloned() else {
+            self.note_unsupported("missing_binder_type", span);
+            return;
+        };
+        let cell_qty = if let Some(te) = ty {
+            let Some(written) = self.t.written_types.get(&WrittenKey::LocalVar(id)).cloned() else {
+                self.note_unsupported("missing_written_type", te.span());
+                return;
+            };
+            self.qualify(&binder_ty, Some(&written), te.span())
+        } else {
+            self.qualify(&binder_ty, None, span)
+        };
+        if self.unsupported.len() > prev_unsup {
+            return;
+        }
+        self.fit(&val_qty, &cell_qty, EdgeWhy::VarInit(span), span);
+        self.env.insert(id, cell_qty);
+    }
+
+    fn walk_assign(&mut self, target: &Place, op: Option<AssignOp>, value: &Expr, span: Span) {
+        if !target.segs.is_empty() {
+            self.note_unsupported("assign_place", span);
+            return;
+        }
+        if op.is_some() {
+            self.note_unsupported("assign_compound", span);
+            return;
+        }
+        let prev_unsup = self.unsupported.len();
+        let val_qty = self.walk_expr(value);
+        if self.unsupported.len() > prev_unsup {
+            return;
+        }
+        let root_binder = match self.r.res.get(&target.id).copied() {
+            Some(Res::Local(LocalId(b))) => b,
+            _ => {
+                self.note_unsupported("unresolved_assign_target", target.name_span);
+                return;
+            }
+        };
+        let Some(cell_qty) = self.env.get(&root_binder).cloned() else {
+            self.note_unsupported("unknown_local", target.name_span);
+            return;
+        };
+        self.fit(&val_qty, &cell_qty, EdgeWhy::Assign(span), span);
     }
 
     /// The value a name resolves to once inference has redirected it by the

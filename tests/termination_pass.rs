@@ -470,7 +470,7 @@ total fn runs() -> Int ! {Stdout} {
 #[test]
 fn reports_unsupported_for_deferred_forms() {
     let cases = [
-        ("fn f() { var x = 1; x = 2; x }", "var_stmt"),
+        ("trait Boxed[a] { fn id(self: a) -> Int }\nfn f() -> Int { 1 }", "trait_decl"),
         ("fn f() -> Dict[String, Int] { [\"a\": 1] }", "dict_lit"),
         ("fn f() { for x in [1, 2] { let _ = x } }", "for_loop"),
         ("effect Ping { ping() -> Int }\nfn f() { 1 }", "effect_decl"),

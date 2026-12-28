@@ -95,6 +95,8 @@ pub enum EdgeWhy {
     FieldInit(Span),
     RecordUpdate(Span),
     StructUpdate(Span),
+    VarInit(Span),
+    Assign(Span),
     Return(Span),
     WrittenMark(Span),
     ClosedOwner(Span),
