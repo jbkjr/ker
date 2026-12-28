@@ -1626,11 +1626,7 @@ fn put(d: Dict[String, total () -> Int]) -> Dict[String, total () -> Int] { var 
 fn put(d: SortedDict[String, Int]) -> Int { var m = d; m[\"k\"] = 1; 1 }
 ";
     let (_, s_sorted) = check_labels_off(sorted);
-    assert!(
-        s_sorted.unsupported.iter().any(|u| u.kind == "index_set_trait"),
-        "expected index_set_trait, got {:?}",
-        s_sorted
-    );
+    assert!(s_sorted.is_accepted(), "expected accepted, got {:?}", s_sorted);
 }
 
 #[test]
@@ -1970,44 +1966,20 @@ total fn go() -> Int {
 }
 
 #[test]
-fn dict_stored_keys_flow_into_key_arg_and_index_reads_do_not() {
-    let place_bad = "\
+fn dict_keys_carrying_qualifiers_report_trait_fn_type_on_literal_read_and_write() {
+    let cases = [
+        "\
 fn spin() -> Int { while false {}; 1 }
 type Ph[a] = Ph(Int) derive(Eq, Ord)
 fn tag(f: a) -> Ph[a] { Ph(1) }
 fn go(d: Dict[Ph[total () -> Int], Int]) -> Dict[Ph[total () -> Int], Int] { var m = d; m[tag(spin)] = 2; m }
-";
-    let (_, s1) = check_labels_off(place_bad);
-    assert!(s1.unsupported.is_empty(), "unexpected unsupported: {:?}", s1.unsupported);
-    assert_eq!(owner_names(&s1), vec!["go"]);
-
-    let place_ok = "\
-type Ph[a] = Ph(Int) derive(Eq, Ord)
-fn tag(f: a) -> Ph[a] { Ph(1) }
-fn go(d: Dict[Ph[total () -> Int], Int]) -> Dict[Ph[total () -> Int], Int] { var m = d; m[tag(fn() { 1 })] = 2; m }
-";
-    let (_, s2) = check_labels_off(place_ok);
-    assert!(s2.is_accepted(), "expected accepted, got {:?}", s2);
-
-    let lit_bad = "\
-fn spin() -> Int { while false {}; 1 }
-type Ph[a] = Ph(Int) derive(Eq, Ord)
-fn tag(f: a) -> Ph[a] { Ph(1) }
-fn go() -> Dict[Ph[total () -> Int], Int] { [tag(spin): 2] }
-";
-    let (_, s3) = check_labels_off(lit_bad);
-    assert!(s3.unsupported.is_empty(), "unexpected unsupported: {:?}", s3.unsupported);
-    assert_eq!(owner_names(&s3), vec!["go"]);
-
-    let lit_ok = "\
+",
+        "\
 type Ph[a] = Ph(Int) derive(Eq, Ord)
 fn tag(f: a) -> Ph[a] { Ph(1) }
 fn go() -> Dict[Ph[total () -> Int], Int] { [tag(fn() { 1 }): 2] }
-";
-    let (_, s4) = check_labels_off(lit_ok);
-    assert!(s4.is_accepted(), "expected accepted, got {:?}", s4);
-
-    let read_ok = "\
+",
+        "\
 fn spin() -> Int { while false {}; 1 }
 type Ph[a] = Ph(Int) derive(Eq, Ord)
 fn tag(f: a) -> Ph[a] { Ph(1) }
@@ -2015,9 +1987,16 @@ fn go(d: Dict[Ph[total () -> Int], Int]) -> (Int, Dict[Ph[total () -> Int], Int]
   let n = d[tag(spin)]
   (n, d)
 }
-";
-    let (_, s5) = check_labels_off(read_ok);
-    assert!(s5.is_accepted(), "expected accepted, got {:?}", s5);
+",
+    ];
+    for src in cases {
+        let (_, s) = check_labels_off(src);
+        assert!(
+            s.unsupported.iter().any(|u| u.kind == "trait_fn_type"),
+            "expected trait_fn_type for:\n{src}\ngot {:?}",
+            s
+        );
+    }
 }
 
 #[test]
@@ -2149,7 +2128,6 @@ total fn go() -> Int {
 fn deferred_library_and_dict_forms_report_unsupported() {
     let cases = [
         ("fn go() -> SortedDict[String, Int] { [\"a\": 1] }", "dict_lit_non_dict"),
-        ("fn go(d: SortedDict[String, Int]) -> Int { d[\"a\"] }", "index_non_array"),
         ("fn go() { let g = ad::grad(fn(x: Float) { x }); let _ = g(1.0) }", "callback_builtin"),
     ];
     for (src, expected_kind) in cases {
@@ -6219,7 +6197,6 @@ fn unsupported_forms_report_their_kinds() {
     let cases = [
         ("type W = W(Int)\ntrait S[a] { fn s(self: a) -> Int }\nimpl S[W] { fn s(self: W) -> Int { 1 } }\nfn go() -> Int { 1 }", "impl_method"),
         ("test \"p\" (x: Int) { x == x }\nfn go() -> Int { 1 }", "prop_decl"),
-        ("fn go(x: a) -> Int where Index[a, Key = Int] { let _ = x[0]; 1 }", "index_trait"),
         ("fn go(x: a, y: a::Item) -> Int where Iterable[a] { let _ = (x, y); 1 }", "opaque_written_type"),
         ("fn go() -> Int { ?x }", "hole_expr"),
         ("fn go(r: {f: (Int, () -> Int) -> Int}) -> Int { with r.f(x: 1); 2 }", "named_arg"),
@@ -6332,6 +6309,14 @@ fn trait_goals_carrying_qualifiers_report_trait_fn_type() {
         "type Ph[a] = Ph(Int) derive(Eq, Ord)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> Bool { tag(fn() { 1 }) < tag(fn() { 2 }) }\n",
         // String interpolation at a type carrying a function.
         "type Ph[a] = Ph(Int) derive(Show)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> String { \"{tag(fn() { 1 })}\" }\n",
+        // Trait indexing (`Index.index`) at a type carrying a function.
+        "fn u(d: SortedDict[String, () -> Int]) -> () -> Int { d[\"a\"] }\n",
+        // Trait index write (`IndexSet.set_at`) at a type carrying a function.
+        "fn u(d: SortedDict[String, () -> Int]) -> SortedDict[String, () -> Int] { var m = d; m[\"a\"] = fn() { 1 }; m }\n",
+        // `Dict` key carrying a qualifier on literal, read, and write.
+        "type Ph[a] = Ph(Int) derive(Eq, Ord)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> Dict[Ph[() -> Int], Int] { [tag(fn() { 1 }): 1] }\n",
+        "type Ph[a] = Ph(Int) derive(Eq, Ord)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u(d: Dict[Ph[() -> Int], Int]) -> Int { d[tag(fn() { 1 })] }\n",
+        "type Ph[a] = Ph(Int) derive(Eq, Ord)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u(d: Dict[Ph[() -> Int], Int]) -> Dict[Ph[() -> Int], Int] { var m = d; m[tag(fn() { 1 })] = 2; m }\n",
     ];
     for src in cases {
         let (_, s) = check_labels_off(src);
@@ -6440,6 +6425,30 @@ fn string_interpolation_runs_parts_and_calls_display() {
         "total fn t(k: () -> Int ! e) -> String ! e { \"n {k()}\" }\n",
         "fn spin() -> Int { while false {}; 1 }\ntotal fn t() -> Int { let f = fn() { \"n {spin()}\" }; 1 }\n",
         "total fn t(x: a) -> String where Display[a] { \"{x}\" }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+    }
+}
+
+#[test]
+fn trait_indexing_and_multi_step_places_route_through_index_methods() {
+    for (src, owner) in [
+        ("fn spin() -> Int { while false {}; 1 }\ntotal fn t() -> Int { var d = [1: 2]; d[1] = spin(); len(d) }\n", "t"),
+        ("fn spin() -> Int { while false {}; 1 }\ntotal fn t() -> Int { var d = [1: 2]; d[spin()] = 1; len(d) }\n", "t"),
+        ("fn spin() -> Int { while false {}; 1 }\nfn u(d: SortedDict[Int, SortedDict[Int, Int]]) -> Int { let r: total () -> Int = fn() { var m = d; m[0][1] = spin(); 1 }; r() }\n", "u"),
+        ("fn spin() -> Int { while false {}; 1 }\nfn u(d: SortedDict[Int, SortedDict[Int, Int]]) -> Int { let r: total () -> Int = fn() { var m = d; m[spin()][1] = 2; 1 }; r() }\n", "u"),
+        ("fn spin() -> Int { while false {}; 1 }\nfn u(d: SortedDict[Int, SortedDict[Int, Int]]) -> Int { let r: total () -> Int = fn() { var m = d; m[0][spin()] = 2; 1 }; r() }\n", "u"),
+    ] {
+        assert_objection(src, &[owner], Some(SeedKind::While));
+    }
+    for src in [
+        "total fn t() -> Int { var d = [1: 2]; d[1] = 3; len(d) }\n",
+        "fn u(x: Tensor[Float, Fin[2]]) -> Float { x[0] }\n",
+        "fn u(d: SortedDict[String, Int]) -> Int { d[\"a\"] }\n",
+        "fn u(d: SortedDict[Int, SortedDict[Int, Int]]) -> Int { let r: total () -> Int = fn() { var m = d; m[0][1] = 3; m[0][1] += 4; m[0][1] }; r() }\n",
+        "fn u(x: c, k: k) -> v where Index[c, Key = k, Val = v] { x[k] }\n",
+        "fn u(x: c, k: k, v: v) -> c where IndexSet[c, Key = k, Val = v] { var y = x; y[k] = v; y }\n",
     ] {
         let (_, s) = check_labels_off(src);
         assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);

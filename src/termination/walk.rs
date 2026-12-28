@@ -439,6 +439,21 @@ struct Goal {
     assoc: Vec<QTy>,
 }
 
+/// Pending `IndexSet.set_at` write-back for a place index segment that goes
+/// through a trait method rather than an array or `Dict`.
+struct IndexWriteBack {
+    container_qty: QTy,
+    container_ty: Ty,
+    key_qty: QTy,
+    key_ty: Ty,
+    key_span: Span,
+    val_ty: Ty,
+    /// Value returned by `Index.index` when further steps follow after this
+    /// segment; `None` when this segment is the last step of the place.
+    inner_qty: Option<QTy>,
+    span: Span,
+}
+
 /// Handler context stored per clause `resume_id` so each mention of `resume`
 /// builds its continuation function anew with the current function's sink.
 #[derive(Clone, Debug)]
@@ -985,30 +1000,112 @@ impl<'a> BodyWalker<'a> {
                 return;
             }
         };
-        let Some(mut cur) = self.env.get(&root_binder).cloned() else {
+        let Some(mut cur_qty) = self.env.get(&root_binder).cloned() else {
             self.note_unsupported("unknown_local", target.name_span);
             return;
         };
-        for seg in &target.segs {
+        let Some(mut cur_ty) = self.t.binder_types.get(&root_binder).cloned() else {
+            self.note_unsupported("missing_binder_type", target.name_span);
+            return;
+        };
+        let last = target.segs.len().saturating_sub(1);
+        let mut write_backs: Vec<IndexWriteBack> = Vec::new();
+        let mut last_was_method_index = false;
+        let mut place_span = target.name_span;
+
+        for (k, seg) in target.segs.iter().enumerate() {
             match seg {
                 PlaceSeg::Field(name, sp) => {
-                    cur = self.step_field(&cur, name, *sp);
+                    last_was_method_index = false;
+                    place_span = Span::new(place_span.start, sp.end);
+                    cur_qty = self.step_field(&cur_qty, name, *sp);
                     if self.unsupported.len() > prev_unsup {
                         return;
                     }
+                    let Some(next_ty) = self.place_field_ty(&cur_ty, name, *sp) else {
+                        return;
+                    };
+                    cur_ty = next_ty;
                 }
                 PlaceSeg::Index(ix) => {
                     let ix_qty = self.walk_expr(ix);
                     if self.unsupported.len() > prev_unsup {
                         return;
                     }
-                    cur = self.step_index(&cur, Some((&ix_qty, ix.span)), ix.span, "index_set_trait");
-                    if self.unsupported.len() > prev_unsup {
-                        return;
+                    let step_span = Span::new(place_span.start, ix.span.end);
+                    place_span = step_span;
+                    if self.is_direct_index_ty(&cur_ty) {
+                        last_was_method_index = false;
+                        if matches!(cur_qty, QTy::Plain) {
+                            cur_qty = self.qualify(&cur_ty, None, ix.span);
+                            if self.unsupported.len() > prev_unsup {
+                                return;
+                            }
+                        }
+                        cur_qty = self.step_direct_index(&cur_qty, (&ix_qty, ix.span), ix.span);
+                        if self.unsupported.len() > prev_unsup {
+                            return;
+                        }
+                        let Some(next_ty) = self.direct_index_elem_ty(&cur_ty, ix.span) else {
+                            return;
+                        };
+                        cur_ty = next_ty;
+                    } else {
+                        let Some(ix_ty) = self.expr_ty(ix.id, ix.span) else {
+                            return;
+                        };
+                        let val_ty = if k == last {
+                            let Some(t) = self.expr_ty(value.id, value.span) else {
+                                return;
+                            };
+                            t
+                        } else {
+                            let Some(t) = self.place_index_val_ty(&cur_ty, ix.span) else {
+                                return;
+                            };
+                            t
+                        };
+                        let needs_read = op.is_some() || k < last;
+                        let next_qty = if needs_read {
+                            let Some((tr, mi)) = self.std_method("Index", "index", step_span)
+                            else {
+                                return;
+                            };
+                            let q = self.call_method(
+                                tr,
+                                mi,
+                                &[cur_ty.clone(), ix_ty.clone(), val_ty.clone()],
+                                &[(cur_qty.clone(), step_span), (ix_qty.clone(), ix.span)],
+                                None,
+                                step_span,
+                            );
+                            if self.unsupported.len() > prev_unsup {
+                                return;
+                            }
+                            Some(q)
+                        } else {
+                            None
+                        };
+                        write_backs.push(IndexWriteBack {
+                            container_qty: cur_qty,
+                            container_ty: cur_ty,
+                            key_qty: ix_qty,
+                            key_ty: ix_ty,
+                            key_span: ix.span,
+                            val_ty: val_ty.clone(),
+                            inner_qty: (k < last).then(|| {
+                                next_qty.clone().expect("non-last step reads via Index.index")
+                            }),
+                            span: step_span,
+                        });
+                        cur_qty = next_qty.unwrap_or(QTy::Plain);
+                        cur_ty = val_ty;
+                        last_was_method_index = true;
                     }
                 }
             }
         }
+
         let val_qty = self.walk_expr(value);
         if self.unsupported.len() > prev_unsup {
             return;
@@ -1018,7 +1115,7 @@ impl<'a> BodyWalker<'a> {
             Some(AssignOp::Add | AssignOp::Sub | AssignOp::Mul | AssignOp::Div) => {
                 let res = self.call_inst_method(
                     target.id,
-                    &[(cur.clone(), target.span), (val_qty, value.span)],
+                    &[(cur_qty.clone(), target.span), (val_qty, value.span)],
                     span,
                 );
                 if self.unsupported.len() > prev_unsup {
@@ -1027,7 +1124,35 @@ impl<'a> BodyWalker<'a> {
                 res
             }
         };
-        self.fit(&rhs_qty, &cur, EdgeWhy::Assign(span), span);
+        if !last_was_method_index {
+            self.fit(&rhs_qty, &cur_qty, EdgeWhy::Assign(span), span);
+        }
+        let mut pending_rhs = last_was_method_index.then_some((rhs_qty, value.span));
+        for wb in write_backs.into_iter().rev() {
+            let (new_val_qty, new_val_span) = match wb.inner_qty {
+                Some(inner) => (inner, wb.span),
+                None => pending_rhs.take().expect("last method index step consumes rhs"),
+            };
+            let Some((tr, mi)) = self.std_method("IndexSet", "set_at", wb.span) else {
+                return;
+            };
+            let written = self.call_method(
+                tr,
+                mi,
+                &[wb.container_ty, wb.key_ty, wb.val_ty],
+                &[
+                    (wb.container_qty.clone(), wb.span),
+                    (wb.key_qty, wb.key_span),
+                    (new_val_qty, new_val_span),
+                ],
+                None,
+                wb.span,
+            );
+            if self.unsupported.len() > prev_unsup {
+                return;
+            }
+            self.fit(&written, &wb.container_qty, EdgeWhy::Assign(wb.span), wb.span);
+        }
     }
 
     /// The value a name resolves to once inference has redirected it by the
@@ -1274,32 +1399,120 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Record flow of a stored key into a `Dict`'s key argument. Shared by
-    /// `Dict` literals and `Dict` place writes (`m[k] = v`).
-    fn fit_dict_key(&mut self, key_qty: &QTy, dict_key: &QTy, span: Span) {
-        self.fit(key_qty, dict_key, EdgeWhy::DictKey(span), span);
+    /// Meet the `Ord` goal of a `Dict`'s key type and, when a key expression is
+    /// given (a literal entry, a lookup, or a write), fit it into the `Dict`'s
+    /// key argument.
+    fn fit_dict_key(&mut self, dict_key: &QTy, key: Option<(&QTy, Span)>, span: Span) {
+        if let Some((kq, kspan)) = key {
+            self.fit(kq, dict_key, EdgeWhy::DictKey(kspan), kspan);
+        }
+        self.meet_goals(&[Goal { at: dict_key.clone(), assoc: Vec::new() }], span);
     }
 
-    /// Step into an indexed container: array element or prelude `Dict` value
-    /// argument. When `stored_key` is `Some` (a place write), also fits the
-    /// key into the `Dict`'s key argument. Any other indexed type reports
-    /// `non_index_kind`.
-    fn step_index(
+    /// Whether `ty` is indexed directly by parts (`Array` or prelude `Dict`)
+    /// rather than through `Index` / `IndexSet` method calls.
+    fn is_direct_index_ty(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Con(TyCon::Array, _) => true,
+            Ty::Con(TyCon::Adt(tid), _) => is_prelude_dict(self.r, *tid),
+            _ => false,
+        }
+    }
+
+    /// Element or value type of a directly indexed container (`Array` or
+    /// prelude `Dict`).
+    fn direct_index_elem_ty(&mut self, base_ty: &Ty, span: Span) -> Option<Ty> {
+        match base_ty {
+            Ty::Con(TyCon::Array, args) if args.len() == 1 => Some(args[0].clone()),
+            Ty::Con(TyCon::Adt(tid), args) if is_prelude_dict(self.r, *tid) && args.len() == 2 => {
+                Some(args[1].clone())
+            }
+            _ => {
+                self.note_unsupported("malformed_dict_type", span);
+                None
+            }
+        }
+    }
+
+    /// The recorded type of field `name` on `base_ty` when walking a place.
+    fn place_field_ty(&mut self, base_ty: &Ty, name: &str, span: Span) -> Option<Ty> {
+        match base_ty {
+            Ty::Tuple(elems) => match name.parse::<usize>() {
+                Ok(idx) if idx < elems.len() => Some(elems[idx].clone()),
+                _ => {
+                    self.note_unsupported("tuple_field_mismatch", span);
+                    None
+                }
+            },
+            Ty::Record(row) => {
+                let label = field_label(name);
+                let (fields, _) = row.row_parts();
+                match fields.into_iter().find(|(l, _)| *l == label) {
+                    Some((_, mut args)) if args.len() == 1 => Some(args.remove(0)),
+                    _ => {
+                        self.note_unsupported("record_field_missing", span);
+                        None
+                    }
+                }
+            }
+            Ty::Con(TyCon::Adt(tid), args) => {
+                let [ctor] = self.r.ty(*tid).ctors.as_slice() else {
+                    self.note_unsupported("struct_field_multi_ctor", span);
+                    return None;
+                };
+                let ctor = *ctor;
+                let Some(fi) = self.struct_field_index(ctor, name) else {
+                    self.note_unsupported("missing_struct_field", span);
+                    return None;
+                };
+                let Some(sc) = self.t.ctor_schemes.get(ctor.index()) else {
+                    self.note_unsupported("missing_ctor_scheme", span);
+                    return None;
+                };
+                let Ty::Fn(fields, _, _) = &sc.ty else {
+                    self.note_unsupported("missing_ctor_field", span);
+                    return None;
+                };
+                let Some(fty) = fields.get(fi) else {
+                    self.note_unsupported("missing_ctor_field", span);
+                    return None;
+                };
+                Some(fty.instantiate(args))
+            }
+            _ => {
+                self.note_unsupported("field_access_mismatch", span);
+                None
+            }
+        }
+    }
+
+    /// The recorded element (`Val`) type of a non-array, non-`Dict` container
+    /// `base_ty` at an intermediate index segment of a multi-step place.
+    fn place_index_val_ty(&mut self, base_ty: &Ty, span: Span) -> Option<Ty> {
+        let (index_tr, _) = self.std_method("Index", "index", span)?;
+        if let Some(ty) = self.t.assoc_type(self.r, index_tr, "Val", base_ty) {
+            return Some(ty);
+        }
+        self.note_unsupported("place_index_val_unknown", span);
+        None
+    }
+
+    /// Step into a directly indexed container (`Array` element or prelude
+    /// `Dict` value). For a `Dict`, fits the lookup or written key into the
+    /// key argument and meets its `Ord` goal via [`Self::fit_dict_key`].
+    fn step_direct_index(
         &mut self,
         base_qty: &QTy,
-        stored_key: Option<(&QTy, Span)>,
+        key: (&QTy, Span),
         span: Span,
-        non_index_kind: &'static str,
     ) -> QTy {
         match base_qty {
             QTy::Array(elem) => (**elem).clone(),
             QTy::Con { con: TyCon::Adt(tid), args } if is_prelude_dict(self.r, *tid) => {
-                let Some((key, val)) = self.dict_key_val(args, span) else {
+                let Some((dict_key, val)) = self.dict_key_val(args, span) else {
                     return QTy::Plain;
                 };
-                if let Some((kq, kspan)) = stored_key {
-                    self.fit_dict_key(kq, &key, kspan);
-                }
+                self.fit_dict_key(&dict_key, Some(key), span);
                 val
             }
             QTy::Plain
@@ -1308,7 +1521,7 @@ impl<'a> BodyWalker<'a> {
             | QTy::Tuple(_)
             | QTy::Record(_)
             | QTy::Con { .. } => {
-                self.note_unsupported(non_index_kind, span);
+                self.note_unsupported("index_shape_mismatch", span);
                 QTy::Plain
             }
         }
@@ -1633,68 +1846,41 @@ impl<'a> BodyWalker<'a> {
             ExprKind::Index(base, idx) => {
                 let prev_unsup = self.unsupported.len();
                 let mut base_qty = self.walk_expr(base);
-                let _ = self.walk_expr(idx);
+                let idx_qty = self.walk_expr(idx);
                 if self.unsupported.len() > prev_unsup {
                     return QTy::Plain;
                 }
-                if !self.t.part_reads.contains(&e.id) {
-                    self.note_unsupported("index_trait", e.span);
+                let Some(base_ty) = self.expr_ty(base.id, base.span) else {
                     return QTy::Plain;
-                }
-                if matches!(base_qty, QTy::Plain) {
-                    // A base with parts that never arrives (`(return 1)["k"]`,
-                    // `(return 1)[0]`) is read through the type recorded for it.
-                    let base_ty = self.t.expr_types.get(&base.id).cloned();
-                    let is_indexable = match &base_ty {
-                        Some(Ty::Con(TyCon::Array, _)) => true,
-                        Some(Ty::Con(TyCon::Adt(tid), _)) => is_prelude_dict(self.r, *tid),
-                        Some(
-                            Ty::Error
-                            | Ty::Var(_)
-                            | Ty::Rigid(_)
-                            | Ty::Gen(_)
-                            | Ty::Fn(..)
-                            | Ty::Tuple(_)
-                            | Ty::Record(_)
-                            | Ty::RowEmpty
-                            | Ty::RowExt(..)
-                            | Ty::Con(
-                                TyCon::Int
-                                | TyCon::Float
-                                | TyCon::I8
-                                | TyCon::I16
-                                | TyCon::I32
-                                | TyCon::F32
-                                | TyCon::U8
-                                | TyCon::U16
-                                | TyCon::U32
-                                | TyCon::U64
-                                | TyCon::Char
-                                | TyCon::Bytes
-                                | TyCon::Never
-                                | TyCon::Bool
-                                | TyCon::String
-                                | TyCon::Unit
-                                | TyCon::BF16
-                                | TyCon::F16
-                                | TyCon::Fin(_)
-                                | TyCon::Cont
-                                | TyCon::Cap(_)
-                                | TyCon::Tensor
-                                | TyCon::DynFin,
-                                _,
-                            ),
-                        )
-                        | None => false,
-                    };
-                    if let Some(bt) = base_ty.filter(|_| is_indexable) {
-                        base_qty = self.qualify(&bt, None, e.span);
+                };
+                if self.is_direct_index_ty(&base_ty) {
+                    if matches!(base_qty, QTy::Plain) {
+                        // A base with parts that never arrives (`(return 1)["k"]`,
+                        // `(return 1)[0]`) is read through the type recorded for it.
+                        base_qty = self.qualify(&base_ty, None, e.span);
                         if self.unsupported.len() > prev_unsup {
                             return QTy::Plain;
                         }
                     }
+                    return self.step_direct_index(&base_qty, (&idx_qty, idx.span), e.span);
                 }
-                self.step_index(&base_qty, None, e.span, "index_non_array")
+                let Some(idx_ty) = self.expr_ty(idx.id, idx.span) else {
+                    return QTy::Plain;
+                };
+                let Some(res_ty) = self.expr_ty(e.id, e.span) else {
+                    return QTy::Plain;
+                };
+                let Some((tr, mi)) = self.std_method("Index", "index", e.span) else {
+                    return QTy::Plain;
+                };
+                self.call_method(
+                    tr,
+                    mi,
+                    &[base_ty, idx_ty, res_ty],
+                    &[(base_qty, base.span), (idx_qty, idx.span)],
+                    Some(e.id),
+                    e.span,
+                )
             }
             ExprKind::Tuple(items) => {
                 if items.is_empty() {
@@ -1911,10 +2097,13 @@ impl<'a> BodyWalker<'a> {
                     }
                     return QTy::Plain;
                 };
+                if entries.is_empty() {
+                    self.fit_dict_key(&key_qty, None, e.span);
+                }
                 for (kx, vx) in entries {
                     let kq = self.walk_expr(kx);
                     let vq = self.walk_expr(vx);
-                    self.fit_dict_key(&kq, &key_qty, kx.span);
+                    self.fit_dict_key(&key_qty, Some((&kq, kx.span)), kx.span);
                     self.fit(&vq, &val_qty, EdgeWhy::DictVal(vx.span), vx.span);
                 }
                 res
