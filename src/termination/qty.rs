@@ -431,8 +431,9 @@ pub struct QualCtx<'a> {
     pub source: SourceId,
     pub span: Span,
     pub line: usize,
-    /// Arguments of the enclosing type declaration when qualifying a declared
-    /// constructor field (`declared_field`).
+    /// Arguments of the enclosing declaration when qualifying a declaration
+    /// that is read without a body: a declared constructor field
+    /// (`declared_field`) or the signature of a library function or built-in.
     pub decl_args: Option<&'a [QArg]>,
 }
 

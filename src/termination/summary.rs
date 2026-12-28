@@ -11,8 +11,8 @@ use crate::types::{Kind, Ty, TyCon};
 
 use super::graph::{BfsTree, EdgeWhy, Graph, QId, SeedInfo, SeedKind, StampBfs, SummaryOrigin};
 use super::qty::{
-    classify_written_mark, declared_field, qualify_ty, qualify_type_args, zonk_ty, zonk_tys, Dir,
-    QArg, QRow, QTy, QualCtx,
+    check_effect_row_ty, classify_written_mark, declared_field, qualify_ty, qualify_type_args,
+    zonk_ty, zonk_tys, Dir, QArg, QRow, QTy, QualCtx,
 };
 use super::Unsupported;
 
@@ -396,9 +396,8 @@ fn build_fn_decl_summary(
             line,
             decl_args: Some(&decl_args),
         };
-        if let Some(wr) = spec.wrow {
-            ctx.check_written_row(wr)?;
-        }
+        // The declaration's whole row, written or inferred.
+        check_effect_row_ty(spec.row_ty, line)?;
         let mark = classify_written_mark(spec.is_total, spec.wrow, true)
             .map_err(|kind| Unsupported::new(kind, line))?;
         if !spec.is_total {
