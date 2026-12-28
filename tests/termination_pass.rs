@@ -10,7 +10,7 @@
 use ker::driver::{self, Checked};
 use ker::resolve::STD_PRIVATE_SUB;
 use ker::termination::graph::{Graph, QId, SeedKind};
-use ker::termination::qty::{qualify_ty, QTy, QualCtx};
+use ker::termination::qty::{qualify_ty, QArgs, QTy, QualCtx};
 use ker::termination::solve::NestedSinks;
 use ker::termination::summary::build_builtin_summary;
 use ker::termination::walk::CallableId;
@@ -2180,7 +2180,8 @@ fn a_declaration_read_without_its_body_reports_a_type_variable_it_does_not_name(
     let source = r.modules[r.entry_module()].source;
     let unnamed = Ty::Var(u32::MAX);
     let open_record = Ty::Record(Box::new(Ty::RowExt("x".into(), vec![Ty::int()], Box::new(unnamed.clone()))));
-    let mut ctx = QualCtx { r, t, gen_map: &gen_map, must_finish, source, span: ker::span::Span::DUMMY, line: 1, decl_args: Some(&[]) };
+    let empty_decl_args = QArgs::default();
+    let mut ctx = QualCtx { r, t, gen_map: &gen_map, must_finish, source, span: ker::span::Span::DUMMY, line: 1, decl_args: Some(&empty_decl_args) };
     for ty in [&unnamed, &open_record] {
         let kind = qualify_ty(ty, None, &mut ctx, &mut g).err().map(|u| u.kind);
         assert_eq!(kind, Some("decl_type_var_unnamed"), "{ty:?}");

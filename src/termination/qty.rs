@@ -9,7 +9,7 @@ use crate::ids::{CtorId, OpId};
 use crate::infer::{ParamFlow, Typed, WrittenArg, WrittenRow, WrittenTy};
 use crate::resolve::Resolved;
 use crate::span::{SourceId, Span};
-use crate::types::{field_label, Kind, Ty, TyCon, DIVERGE};
+use crate::types::{field_label, Kind, Ty, TyCon, DIVERGE, FIELD_PREFIX};
 
 use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind};
 use super::Unsupported;
@@ -42,15 +42,54 @@ pub fn check_effect_row_ty(r: &Resolved, ty: &Ty, line: usize) -> Result<(), Uns
     Ok(())
 }
 
-/// Qualify each `Kind::Type` and `Kind::RecordRow` instantiation argument once
-/// and map each parameter index to its qualified argument.
+/// What tells two labels of one effect apart: a type without its effects,
+/// with record fields in label order and `()` as `Unit`.
+pub fn identity(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::RowEmpty | Ty::Error => ty.clone(),
+        Ty::Tuple(ts) if ts.is_empty() => Ty::unit(),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(identity).collect()),
+        Ty::Con(c, a) => Ty::Con(*c, a.iter().map(identity).collect()),
+        Ty::Fn(p, r, _) => Ty::Fn(
+            p.iter().map(identity).collect(),
+            Box::new(identity(r)),
+            Box::new(Ty::RowEmpty),
+        ),
+        Ty::Record(row) => Ty::Record(Box::new(identity(row))),
+        Ty::RowExt(..) => {
+            // Of an effect row only the variable stays, of a record row the fields.
+            let (mut labels, tail) = ty.row_parts();
+            labels.retain(|(l, _)| l.starts_with(FIELD_PREFIX));
+            labels.sort_by(|a, b| a.0.cmp(&b.0));
+            Ty::row(
+                labels
+                    .into_iter()
+                    .map(|(l, a)| (l, a.iter().map(identity).collect()))
+                    .collect(),
+                tail,
+            )
+        }
+    }
+}
+
+/// What the parameters of a definition stand for at one use.
+#[derive(Default)]
+pub struct UseArgs {
+    /// Qualified nodes for `Kind::Type` and `Kind::RecordRow` parameters.
+    pub nodes: HashMap<u32, QArg>,
+    /// Recorded identity (`QualCtx::recorded`) for every parameter kind.
+    pub tys: HashMap<u32, Ty>,
+}
+
+/// Qualify each instantiation argument once and map each parameter index to its
+/// qualified argument and recorded type identity.
 pub fn qualify_type_args(
     params: &[(u32, Kind)],
     inst_args: &[Ty],
     ctx: &mut QualCtx<'_>,
     g: &mut Graph,
-) -> Result<HashMap<u32, QArg>, Unsupported> {
-    let mut ty_args: HashMap<u32, QArg> = HashMap::new();
+) -> Result<UseArgs, Unsupported> {
+    let mut use_args = UseArgs::default();
     for (i, &(param_idx, kind)) in params.iter().enumerate() {
         match kind {
             Kind::Type => {
@@ -58,11 +97,13 @@ pub fn qualify_type_args(
                     return Err(Unsupported::new("missing_inst_arg", ctx.line));
                 };
                 let q = qualify_ty(t, None, ctx, g)?;
-                ty_args.insert(param_idx, QArg::Ty(q));
+                use_args.nodes.insert(param_idx, QArg::Ty(q));
+                use_args.tys.insert(param_idx, ctx.recorded(t));
             }
             Kind::EffectRow => {
                 if let Some(t) = inst_args.get(i) {
                     check_effect_row_ty(ctx.r, t, ctx.line)?;
+                    use_args.tys.insert(param_idx, ctx.recorded(t));
                 }
             }
             Kind::RecordRow => {
@@ -70,11 +111,12 @@ pub fn qualify_type_args(
                     return Err(Unsupported::new("missing_inst_arg", ctx.line));
                 };
                 let row = qualify_record_row(t, None, false, ctx, g)?;
-                ty_args.insert(param_idx, QArg::RecordRow(row));
+                use_args.nodes.insert(param_idx, QArg::RecordRow(row));
+                use_args.tys.insert(param_idx, ctx.recorded(t));
             }
         }
     }
-    Ok(ty_args)
+    Ok(use_args)
 }
 
 /// Classification of a written function or declaration mark.
@@ -204,18 +246,18 @@ impl QRow {
     pub fn instantiate(
         &self,
         slot_map: &HashMap<QId, QId>,
-        ty_args: &HashMap<u32, QArg>,
+        use_args: &UseArgs,
         owned_params: &[(u32, Kind)],
         line: usize,
     ) -> Result<QRow, Unsupported> {
         let mut fields = BTreeMap::new();
         for (k, v) in &self.fields {
-            fields.insert(k.clone(), v.instantiate(slot_map, ty_args, owned_params, line)?);
+            fields.insert(k.clone(), v.instantiate(slot_map, use_args, owned_params, line)?);
         }
         let tail = match self.tail {
             None => None,
             Some(i) => {
-                if let Some(arg) = ty_args.get(&i) {
+                if let Some(arg) = use_args.nodes.get(&i) {
                     match arg {
                         QArg::RecordRow(extra) => {
                             for (k, v) in &extra.fields {
@@ -246,13 +288,101 @@ impl QRow {
     }
 }
 
-/// One argument of a qualified type constructor (`QTy::Con`), classified by
-/// parameter kind.
+/// One argument of a qualified type constructor (`QTy::Con`) or effect label,
+/// classified by parameter kind.
 #[derive(Clone, Debug)]
 pub enum QArg {
     Ty(QTy),
     EffectRow(QId),
     RecordRow(QRow),
+}
+
+/// Type arguments: a node for each, and the recorded type identity each was
+/// read from.
+#[derive(Clone, Debug)]
+pub struct QArgs {
+    pub nodes: Vec<QArg>,
+    /// `QualCtx::recorded` of each argument. For a `Cap` the last entry is the
+    /// handler instance, which has no node.
+    pub tys: Rc<[Ty]>,
+}
+
+impl Default for QArgs {
+    fn default() -> Self {
+        Self { nodes: Vec::new(), tys: Rc::from([]) }
+    }
+}
+
+impl QArgs {
+    /// Instantiate each node and replace owned `Gen(i)` in `tys` using
+    /// `use_args`, re-normalizing with [`identity`] when a substitution occurs.
+    /// Keeps the same `Rc` for `tys` when no owned `Gen` occurs.
+    pub fn instantiate(
+        &self,
+        slot_map: &HashMap<QId, QId>,
+        use_args: &UseArgs,
+        owned_params: &[(u32, Kind)],
+        line: usize,
+    ) -> Result<QArgs, Unsupported> {
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|a| match a {
+                QArg::Ty(t) => Ok(QArg::Ty(t.instantiate(slot_map, use_args, owned_params, line)?)),
+                QArg::EffectRow(q) => Ok(QArg::EffectRow(*slot_map.get(q).unwrap_or(q))),
+                QArg::RecordRow(row) => Ok(QArg::RecordRow(row.instantiate(
+                    slot_map,
+                    use_args,
+                    owned_params,
+                    line,
+                )?)),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let tys = instantiate_tys(&self.tys, use_args);
+        Ok(QArgs { nodes, tys })
+    }
+}
+
+fn instantiate_tys(tys: &Rc<[Ty]>, use_args: &UseArgs) -> Rc<[Ty]> {
+    if use_args.tys.is_empty() || tys.is_empty() {
+        return Rc::clone(tys);
+    }
+    let has_owned = tys.iter().any(|ty| {
+        let mut found = false;
+        ty.walk(&mut |x| {
+            if let Ty::Gen(i) = x {
+                if use_args.tys.contains_key(i) {
+                    found = true;
+                }
+            }
+        });
+        found
+    });
+    if !has_owned {
+        return Rc::clone(tys);
+    }
+    let new_tys: Vec<Ty> = tys
+        .iter()
+        .map(|ty| {
+            let mut changed = false;
+            let replaced = ty.map_vars(&mut |x| match x {
+                Ty::Gen(i) => {
+                    let rep = use_args.tys.get(i).cloned();
+                    if rep.is_some() {
+                        changed = true;
+                    }
+                    rep
+                }
+                _ => None,
+            });
+            if changed {
+                identity(&replaced)
+            } else {
+                ty.clone()
+            }
+        })
+        .collect();
+    Rc::from(new_tys)
 }
 
 /// Qualified mirror of a zonked [`Ty`].
@@ -280,7 +410,7 @@ pub enum QTy {
     /// `resume` as a function), or named handler of an effect (`Cap(id)`).
     Con {
         con: TyCon,
-        args: Vec<QArg>,
+        args: QArgs,
     },
     /// Structural record `{ f: T, ... [| s] }`.
     Record(Rc<QRow>),
@@ -307,7 +437,7 @@ impl QTy {
             }
             QTy::Array(elem) => elem.collect_slots(dir, param_flow, out),
             QTy::Con { con, args } => {
-                for (i, arg) in args.iter().enumerate() {
+                for (i, arg) in args.nodes.iter().enumerate() {
                     let arg_dir = dir.combine(con_param_dir(*con, i, param_flow));
                     match arg {
                         QArg::Ty(t) => t.collect_slots(arg_dir, param_flow, out),
@@ -321,21 +451,21 @@ impl QTy {
     }
 
     /// Replace every `QId` using `slot_map` (allocating fresh qualifiers for a
-    /// summary's interface), every `Param(i)` present in `ty_args`, and every
-    /// record tail present in `ty_args` (leaving any outer parameter not owned
+    /// summary's interface), every `Param(i)` present in `use_args`, and every
+    /// record tail present in `use_args` (leaving any outer parameter not owned
     /// by `owned_params` untouched). Returns an error if an owned `Kind::Type`
-    /// or `Kind::RecordRow` parameter has no argument in `ty_args`.
+    /// or `Kind::RecordRow` parameter has no argument in `use_args`.
     pub fn instantiate(
         &self,
         slot_map: &HashMap<QId, QId>,
-        ty_args: &HashMap<u32, QArg>,
+        use_args: &UseArgs,
         owned_params: &[(u32, Kind)],
         line: usize,
     ) -> Result<QTy, Unsupported> {
         Ok(match self {
             QTy::Plain => QTy::Plain,
             QTy::Param(i) => {
-                if let Some(arg) = ty_args.get(i) {
+                if let Some(arg) = use_args.nodes.get(i) {
                     match arg {
                         QArg::Ty(qt) => qt.clone(),
                         _ => return Err(Unsupported::new("type_param_arg_mismatch", line)),
@@ -349,46 +479,29 @@ impl QTy {
             QTy::Fn { params, ret, own } => QTy::Fn {
                 params: params
                     .iter()
-                    .map(|p| p.instantiate(slot_map, ty_args, owned_params, line))
+                    .map(|p| p.instantiate(slot_map, use_args, owned_params, line))
                     .collect::<Result<Vec<_>, _>>()?,
-                ret: Box::new(ret.instantiate(slot_map, ty_args, owned_params, line)?),
+                ret: Box::new(ret.instantiate(slot_map, use_args, owned_params, line)?),
                 own: *slot_map.get(own).unwrap_or(own),
             },
             QTy::Tuple(items) => QTy::Tuple(
                 items
                     .iter()
-                    .map(|it| it.instantiate(slot_map, ty_args, owned_params, line))
+                    .map(|it| it.instantiate(slot_map, use_args, owned_params, line))
                     .collect::<Result<Vec<_>, _>>()?,
             ),
             QTy::Array(elem) => QTy::Array(Box::new(elem.instantiate(
                 slot_map,
-                ty_args,
+                use_args,
                 owned_params,
                 line,
             )?)),
             QTy::Con { con, args } => QTy::Con {
                 con: *con,
-                args: args
-                    .iter()
-                    .map(|a| match a {
-                        QArg::Ty(t) => Ok(QArg::Ty(t.instantiate(
-                            slot_map,
-                            ty_args,
-                            owned_params,
-                            line,
-                        )?)),
-                        QArg::EffectRow(q) => Ok(QArg::EffectRow(*slot_map.get(q).unwrap_or(q))),
-                        QArg::RecordRow(row) => Ok(QArg::RecordRow(row.instantiate(
-                            slot_map,
-                            ty_args,
-                            owned_params,
-                            line,
-                        )?)),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
+                args: args.instantiate(slot_map, use_args, owned_params, line)?,
             },
             QTy::Record(row) => {
-                QTy::Record(Rc::new(row.instantiate(slot_map, ty_args, owned_params, line)?))
+                QTy::Record(Rc::new(row.instantiate(slot_map, use_args, owned_params, line)?))
             }
         })
     }
@@ -402,7 +515,7 @@ impl QTy {
             QTy::Fn { .. } => true,
             QTy::Tuple(items) => items.iter().any(QTy::contains_fn),
             QTy::Array(elem) => elem.contains_fn(),
-            QTy::Con { args, .. } => args.iter().any(|a| match a {
+            QTy::Con { args, .. } => args.nodes.iter().any(|a| match a {
                 QArg::Ty(t) => t.contains_fn(),
                 QArg::EffectRow(_) => true,
                 QArg::RecordRow(row) => row.contains_fn(),
@@ -418,7 +531,7 @@ impl QTy {
             QTy::Param(_) | QTy::Fn { .. } => false,
             QTy::Tuple(items) => items.iter().all(QTy::is_plain),
             QTy::Array(elem) => elem.is_plain(),
-            QTy::Con { args, .. } => args.iter().all(|a| match a {
+            QTy::Con { args, .. } => args.nodes.iter().all(|a| match a {
                 QArg::Ty(t) => t.is_plain(),
                 QArg::EffectRow(_) => false,
                 QArg::RecordRow(row) => row.is_plain(),
@@ -445,10 +558,25 @@ pub struct QualCtx<'a> {
     /// that is read without a body: a declared constructor field
     /// (`declared_field`), an operand or the result of an effect operation
     /// (`declared_op_type`), or the signature of a library function or built-in.
-    pub decl_args: Option<&'a [QArg]>,
+    pub decl_args: Option<&'a QArgs>,
 }
 
 impl<'a> QualCtx<'a> {
+    /// The identity of `ty` here: a variable of the surrounding definition is
+    /// its `Gen`, a parameter of a declaration read without a body is what it
+    /// stands for.
+    pub fn recorded(&self, ty: &Ty) -> Ty {
+        let arg = |i: u32| match self.decl_args {
+            None => Some(Ty::Gen(i)),
+            Some(d) => d.tys.get(i as usize).cloned(),
+        };
+        identity(&ty.map_vars(&mut |x| match x {
+            Ty::Var(_) | Ty::Rigid(_) => self.gen_map.get(x).and_then(|&i| arg(i)),
+            Ty::Gen(i) => arg(*i),
+            _ => None,
+        }))
+    }
+
     /// Check that a written row contains no parametric effect label arguments.
     /// The captured `var` effect has no exception here: no program can write it.
     pub fn check_written_row(&self, wr: &WrittenRow) -> Result<(), Unsupported> {
@@ -471,11 +599,72 @@ impl<'a> QualCtx<'a> {
             Some(t @ (Ty::Var(_) | Ty::Rigid(_))) => self.gen_map.get(t).copied(),
             _ => None,
         };
-        match idx.and_then(|k| decl_args.get(k as usize)) {
+        match idx.and_then(|k| decl_args.nodes.get(k as usize)) {
             Some(QArg::EffectRow(q)) => Ok(*q),
             _ => Err(Unsupported::new("decl_arg_mismatch", self.line)),
         }
     }
+}
+
+/// Qualify type arguments by the kinds of their parameters, keeping the
+/// recorded identity of every argument alongside its qualified node.
+pub fn qualify_args(
+    args: &[Ty],
+    kinds: &[Kind],
+    written: Option<&[WrittenArg]>,
+    ctx: &mut QualCtx<'_>,
+    g: &mut Graph,
+) -> Result<QArgs, Unsupported> {
+    let mut nodes = Vec::with_capacity(args.len());
+    let mut tys = Vec::with_capacity(args.len());
+    for (i, (arg_ty, &kind)) in args.iter().zip(kinds).enumerate() {
+        let warg = written.and_then(|ws| ws.get(i));
+        match kind {
+            Kind::Type => {
+                let w = match warg {
+                    None => None,
+                    Some(WrittenArg::Ty(wt)) => Some(wt),
+                    Some(WrittenArg::Row(_)) => {
+                        return Err(Unsupported::new("written_shape_mismatch", ctx.line));
+                    }
+                };
+                nodes.push(QArg::Ty(qualify_ty(arg_ty, w, ctx, g)?));
+            }
+            Kind::EffectRow => {
+                match warg {
+                    None | Some(WrittenArg::Row(_)) => {}
+                    Some(WrittenArg::Ty(_)) => {
+                        return Err(Unsupported::new("written_shape_mismatch", ctx.line));
+                    }
+                }
+                check_effect_row_ty(ctx.r, arg_ty, ctx.line)?;
+                let q = if ctx.decl_args.is_some() {
+                    let (labels, tail) = arg_ty.row_parts();
+                    let has_div = labels
+                        .iter()
+                        .any(|(l, _)| crate::types::label_base(l).0 == DIVERGE);
+                    if has_div {
+                        return Err(Unsupported::new("decl_arg_mismatch", ctx.line));
+                    }
+                    ctx.decl_effect_row(Some(&tail))?
+                } else {
+                    g.fresh()
+                };
+                nodes.push(QArg::EffectRow(q));
+            }
+            Kind::RecordRow => {
+                match warg {
+                    None | Some(WrittenArg::Row(_)) => {}
+                    Some(WrittenArg::Ty(_)) => {
+                        return Err(Unsupported::new("written_shape_mismatch", ctx.line));
+                    }
+                }
+                nodes.push(QArg::RecordRow(qualify_record_row(arg_ty, None, false, ctx, g)?));
+            }
+        }
+        tys.push(ctx.recorded(arg_ty));
+    }
+    Ok(QArgs { nodes, tys: Rc::from(tys) })
 }
 
 /// Build a [`QTy`] from a final [`Ty`] and its optional recorded [`WrittenTy`].
@@ -497,7 +686,7 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 return Err(Unsupported::new("written_shape_mismatch", ctx.line));
             }
             if let Some(decl_args) = ctx.decl_args {
-                match decl_args.get(*i as usize) {
+                match decl_args.nodes.get(*i as usize) {
                     Some(QArg::Ty(qt)) => Ok(qt.clone()),
                     _ => Err(Unsupported::new("decl_arg_mismatch", ctx.line)),
                 }
@@ -649,73 +838,20 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                     }
                     _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
                 };
-                let mut qargs = Vec::with_capacity(args.len());
-                for (i, (arg_ty, &kind)) in args.iter().zip(&ti.param_kinds).enumerate() {
-                    let warg = wargs.and_then(|ws| ws.get(i));
-                    match kind {
-                        Kind::Type => {
-                            let w = match warg {
-                                None => None,
-                                Some(WrittenArg::Ty(wt)) => Some(wt),
-                                Some(WrittenArg::Row(_)) => {
-                                    return Err(Unsupported::new("written_shape_mismatch", ctx.line));
-                                }
-                            };
-                            qargs.push(QArg::Ty(qualify_ty(arg_ty, w, ctx, g)?));
-                        }
-                        Kind::EffectRow => {
-                            match warg {
-                                None | Some(WrittenArg::Row(_)) => {}
-                                Some(WrittenArg::Ty(_)) => {
-                                    return Err(Unsupported::new("written_shape_mismatch", ctx.line));
-                                }
-                            }
-                            check_effect_row_ty(ctx.r, arg_ty, ctx.line)?;
-                            let q = if ctx.decl_args.is_some() {
-                                let (labels, tail) = arg_ty.row_parts();
-                                let has_div = labels
-                                    .iter()
-                                    .any(|(l, _)| crate::types::label_base(l).0 == DIVERGE);
-                                if has_div {
-                                    return Err(Unsupported::new("decl_arg_mismatch", ctx.line));
-                                }
-                                ctx.decl_effect_row(Some(&tail))?
-                            } else {
-                                g.fresh()
-                            };
-                            qargs.push(QArg::EffectRow(q));
-                        }
-                        Kind::RecordRow => {
-                            match warg {
-                                None | Some(WrittenArg::Row(_)) => {}
-                                Some(WrittenArg::Ty(_)) => {
-                                    return Err(Unsupported::new("written_shape_mismatch", ctx.line));
-                                }
-                            }
-                            qargs.push(QArg::RecordRow(qualify_record_row(
-                                arg_ty, None, false, ctx, g,
-                            )?));
-                        }
-                    }
-                }
+                let qargs = qualify_args(args, &ti.param_kinds, wargs, ctx, g)?;
                 Ok(QTy::Con { con: *con, args: qargs })
             }
             TyCon::Cont => {
                 if args.len() != 1 {
                     return Err(Unsupported::new("malformed_cont_type", ctx.line));
                 }
-                let inner_w = match written {
+                let wargs = match written {
                     None => None,
-                    Some(WrittenTy::Con(TyCon::Cont, wargs)) if wargs.len() == 1 => match &wargs[0] {
-                        WrittenArg::Ty(w) => Some(w),
-                        WrittenArg::Row(_) => {
-                            return Err(Unsupported::new("written_shape_mismatch", ctx.line));
-                        }
-                    },
+                    Some(WrittenTy::Con(TyCon::Cont, ws)) if ws.len() == 1 => Some(ws.as_slice()),
                     _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
                 };
-                let qinner = qualify_ty(&args[0], inner_w, ctx, g)?;
-                Ok(QTy::Con { con: TyCon::Cont, args: vec![QArg::Ty(qinner)] })
+                let qargs = qualify_args(args, &[Kind::Type], wargs, ctx, g)?;
+                Ok(QTy::Con { con: TyCon::Cont, args: qargs })
             }
             TyCon::Cap(eff) => {
                 if !ctx.r.effect(*eff).params.is_empty() {
@@ -724,7 +860,8 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 if written.is_some() {
                     return Err(Unsupported::new("written_shape_mismatch", ctx.line));
                 }
-                Ok(QTy::Con { con: TyCon::Cap(*eff), args: Vec::new() })
+                let tys: Rc<[Ty]> = args.iter().map(|a| ctx.recorded(a)).collect();
+                Ok(QTy::Con { con: TyCon::Cap(*eff), args: QArgs { nodes: Vec::new(), tys } })
             }
             TyCon::Tensor | TyCon::DynFin => {
                 let wargs = match written {
@@ -734,17 +871,8 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                     }
                     _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
                 };
-                let mut qargs = Vec::with_capacity(args.len());
-                for (i, arg_ty) in args.iter().enumerate() {
-                    let w = match wargs.and_then(|ws| ws.get(i)) {
-                        None => None,
-                        Some(WrittenArg::Ty(wt)) => Some(wt),
-                        Some(WrittenArg::Row(_)) => {
-                            return Err(Unsupported::new("written_shape_mismatch", ctx.line));
-                        }
-                    };
-                    qargs.push(QArg::Ty(qualify_ty(arg_ty, w, ctx, g)?));
-                }
+                let kinds = vec![Kind::Type; args.len()];
+                let qargs = qualify_args(args, &kinds, wargs, ctx, g)?;
                 Ok(QTy::Con { con: *con, args: qargs })
             }
         },
@@ -814,7 +942,7 @@ pub fn qualify_record_row(
         Ty::Error => return Err(Unsupported::new("error_type", ctx.line)),
         Ty::Gen(i) => {
             if let Some(decl_args) = ctx.decl_args {
-                match decl_args.get(i as usize) {
+                match decl_args.nodes.get(i as usize) {
                     Some(QArg::RecordRow(extra)) => {
                         for (k, v) in &extra.fields {
                             if fields.insert(k.clone(), v.clone()).is_some() {
@@ -848,7 +976,7 @@ pub fn qualify_record_row(
 pub fn declared_field(
     ctor: CtorId,
     field: usize,
-    args: &[QArg],
+    args: &QArgs,
     ctx: &QualCtx<'_>,
     g: &mut Graph,
 ) -> Result<QTy, Unsupported> {
@@ -902,7 +1030,7 @@ pub enum OpSlot {
 pub fn declared_op_type(
     op: OpId,
     slot: OpSlot,
-    args: &[QArg],
+    args: &QArgs,
     ctx: &QualCtx<'_>,
     g: &mut Graph,
 ) -> Result<QTy, Unsupported> {

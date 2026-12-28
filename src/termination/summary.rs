@@ -2,6 +2,7 @@
 //! lambdas.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::ids::{BuiltinId, CtorId, DefId, OpId};
 use crate::infer::{ParamFlow, Typed, WrittenKey, WrittenRow, WrittenTy};
@@ -12,7 +13,7 @@ use crate::types::{Kind, Ty, TyCon};
 use super::graph::{EdgeWhy, Graph, LoopReach, QId, Reached, Search, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
     check_effect_row_ty, classify_written_mark, declared_field, declared_op_type, qualify_ty,
-    qualify_type_args, zonk_ty, zonk_tys, Dir, OpSlot, QArg, QRow, QTy, QualCtx,
+    qualify_type_args, zonk_ty, zonk_tys, Dir, OpSlot, QArg, QArgs, QRow, QTy, QualCtx, UseArgs,
 };
 use super::Unsupported;
 
@@ -257,9 +258,28 @@ pub fn solve_summary(
     Summary { interface, params, slots, solved }
 }
 
+/// Allocate fresh qualifier nodes for a use of a callable and instantiate its
+/// interface with already-prepared [`UseArgs`].
+pub fn copy_with(
+    interface: &QTy,
+    slots: &[Slot],
+    params: &[(u32, Kind)],
+    use_args: &UseArgs,
+    line: usize,
+    g: &mut Graph,
+) -> Result<(QTy, Vec<QId>), Unsupported> {
+    let fresh: Vec<QId> = slots.iter().map(|_| g.fresh()).collect();
+    let mut slot_map = HashMap::with_capacity(slots.len());
+    for (slot, &new_q) in slots.iter().zip(&fresh) {
+        slot_map.insert(slot.q, new_q);
+    }
+
+    let qty = interface.instantiate(&slot_map, use_args, params, line)?;
+    Ok((qty, fresh))
+}
+
 /// Allocate fresh qualifier nodes for a use of a callable, qualify its
-/// `Kind::Type` and `Kind::RecordRow` arguments once, and return
-/// `(instantiated_qty, fresh_slots)`.
+/// instantiation arguments once, and return `(instantiated_qty, fresh_slots)`.
 pub fn allocate_copy(
     interface: &QTy,
     slots: &[Slot],
@@ -268,16 +288,8 @@ pub fn allocate_copy(
     ctx: &mut QualCtx<'_>,
     g: &mut Graph,
 ) -> Result<(QTy, Vec<QId>), Unsupported> {
-    let ty_args = qualify_type_args(params, inst_args, ctx, g)?;
-
-    let fresh: Vec<QId> = slots.iter().map(|_| g.fresh()).collect();
-    let mut slot_map = HashMap::with_capacity(slots.len());
-    for (slot, &new_q) in slots.iter().zip(&fresh) {
-        slot_map.insert(slot.q, new_q);
-    }
-
-    let qty = interface.instantiate(&slot_map, &ty_args, params, ctx.line)?;
-    Ok((qty, fresh))
+    let use_args = qualify_type_args(params, inst_args, ctx, g)?;
+    copy_with(interface, slots, params, &use_args, ctx.line, g)
 }
 
 /// Apply a callable's solved summary edges to a previously allocated copy.
@@ -306,21 +318,24 @@ pub fn apply_summary(
     }
 }
 
-fn init_decl_params(param_kinds: &[Kind], cg: &mut Graph) -> (Vec<(u32, Kind)>, Vec<QArg>) {
+fn init_decl_params(param_kinds: &[Kind], cg: &mut Graph) -> (Vec<(u32, Kind)>, QArgs) {
     let mut params = Vec::with_capacity(param_kinds.len());
-    let mut decl_args = Vec::with_capacity(param_kinds.len());
+    let mut nodes = Vec::with_capacity(param_kinds.len());
+    let mut tys = Vec::with_capacity(param_kinds.len());
     for (i, &kind) in param_kinds.iter().enumerate() {
-        params.push((i as u32, kind));
+        let idx = i as u32;
+        params.push((idx, kind));
+        tys.push(Ty::Gen(idx));
         match kind {
-            Kind::Type => decl_args.push(QArg::Ty(QTy::Param(i as u32))),
-            Kind::EffectRow => decl_args.push(QArg::EffectRow(cg.fresh())),
-            Kind::RecordRow => decl_args.push(QArg::RecordRow(QRow {
+            Kind::Type => nodes.push(QArg::Ty(QTy::Param(idx))),
+            Kind::EffectRow => nodes.push(QArg::EffectRow(cg.fresh())),
+            Kind::RecordRow => nodes.push(QArg::RecordRow(QRow {
                 fields: BTreeMap::new(),
-                tail: Some(i as u32),
+                tail: Some(idx),
             })),
         }
     }
-    (params, decl_args)
+    (params, QArgs { nodes, tys: Rc::from(tys) })
 }
 
 #[allow(clippy::too_many_arguments)]

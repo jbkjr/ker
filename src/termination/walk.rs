@@ -21,7 +21,7 @@ use crate::types::{field_label, Kind, Ty, TyCon};
 use super::graph::{EdgeWhy, Graph, HandlerPart, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, qualify_ty, zonk_ty, zonk_tys, Dir,
-    OpSlot, QArg, QRow, QTy, QualCtx,
+    OpSlot, QArg, QArgs, QRow, QTy, QualCtx,
 };
 use super::sub::sub;
 use super::summary::{
@@ -1068,7 +1068,7 @@ impl<'a> BodyWalker<'a> {
         map.get(name).copied()
     }
 
-    fn open_struct_field(&mut self, tid: TypeId, args: &[QArg], name: &str, span: Span) -> QTy {
+    fn open_struct_field(&mut self, tid: TypeId, args: &QArgs, name: &str, span: Span) -> QTy {
         let [ctor] = self.r.ty(tid).ctors.as_slice() else {
             self.note_unsupported("struct_field_multi_ctor", span);
             return QTy::Plain;
@@ -1115,8 +1115,8 @@ impl<'a> BodyWalker<'a> {
 
     /// Extract `(key_qty, val_qty)` from the arguments of a prelude `Dict[k, v]`,
     /// reporting `malformed_dict_type` if they do not hold two type entries.
-    fn dict_key_val(&mut self, args: &[QArg], span: Span) -> Option<(QTy, QTy)> {
-        match (args.first(), args.get(1)) {
+    fn dict_key_val(&mut self, args: &QArgs, span: Span) -> Option<(QTy, QTy)> {
+        match (args.nodes.first(), args.nodes.get(1)) {
             (Some(QArg::Ty(k)), Some(QArg::Ty(v))) => Some((k.clone(), v.clone())),
             _ => {
                 self.note_unsupported("malformed_dict_type", span);
@@ -1182,7 +1182,7 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    fn open_ctor_field(&mut self, ctor: CtorId, field: usize, args: &[QArg], span: Span) -> QTy {
+    fn open_ctor_field(&mut self, ctor: CtorId, field: usize, args: &QArgs, span: Span) -> QTy {
         let line = self.line(span);
         let ctx = QualCtx {
             r: self.r,
@@ -1798,7 +1798,26 @@ impl<'a> BodyWalker<'a> {
                 let Some(resume_fn) = self.build_resume_fn(b, e.span) else {
                     return QTy::Plain;
                 };
-                return QTy::Con { con: TyCon::Cont, args: vec![QArg::Ty(resume_fn)] };
+                let ctx = QualCtx {
+                    r: self.r,
+                    t: self.t,
+                    gen_map: &self.gen_map,
+                    must_finish: self.must_finish,
+                    source: self.source,
+                    span: e.span,
+                    line: self.line(e.span),
+                    decl_args: None,
+                };
+                let tys: Rc<[Ty]> = match self.t.expr_types.get(&e.id) {
+                    Some(Ty::Con(TyCon::Cont, inner)) => {
+                        inner.iter().map(|t| ctx.recorded(t)).collect()
+                    }
+                    _ => Rc::from([]),
+                };
+                return QTy::Con {
+                    con: TyCon::Cont,
+                    args: QArgs { nodes: vec![QArg::Ty(resume_fn)], tys },
+                };
             }
         }
         let prev_unsup = self.unsupported.len();
@@ -2001,13 +2020,15 @@ impl<'a> BodyWalker<'a> {
     /// qualifier into the ambient, and return the result type.
     fn finish_call(&mut self, callee_qty: QTy, args: &[(QTy, Span)], call_span: Span) -> QTy {
         let callee_qty = match callee_qty {
-            QTy::Con { con: TyCon::Cont, mut args } if args.len() == 1 => match args.pop() {
-                Some(QArg::Ty(inner)) => inner,
-                _ => {
-                    self.note_unsupported("malformed_cont_type", call_span);
-                    return QTy::Plain;
+            QTy::Con { con: TyCon::Cont, mut args } if args.nodes.len() == 1 => {
+                match args.nodes.pop() {
+                    Some(QArg::Ty(inner)) => inner,
+                    _ => {
+                        self.note_unsupported("malformed_cont_type", call_span);
+                        return QTy::Plain;
+                    }
                 }
-            },
+            }
             other => other,
         };
         match callee_qty {
@@ -2130,21 +2151,21 @@ impl<'a> BodyWalker<'a> {
         op: OpId,
         sink_for_row: Option<QId>,
         span: Span,
-    ) -> Option<Vec<QArg>> {
+    ) -> Option<QArgs> {
         let Some(sc) = self.t.op_schemes.get(op.index()) else {
             self.note_unsupported("missing_op_scheme", span);
             return None;
         };
-        let mut args = Vec::with_capacity(sc.kinds.len());
+        let mut nodes = Vec::with_capacity(sc.kinds.len());
         for &kind in &sc.kinds {
             match kind {
-                Kind::Type => args.push(QArg::Ty(QTy::Plain)),
+                Kind::Type => nodes.push(QArg::Ty(QTy::Plain)),
                 Kind::EffectRow => {
                     let q = self.g.fresh();
                     if let Some(sink) = sink_for_row {
                         self.g.edge(q, sink, EdgeWhy::WrittenMark(span));
                     }
-                    args.push(QArg::EffectRow(q));
+                    nodes.push(QArg::EffectRow(q));
                 }
                 Kind::RecordRow => {
                     self.note_unsupported("op_own_record_row", span);
@@ -2152,7 +2173,8 @@ impl<'a> BodyWalker<'a> {
                 }
             }
         }
-        Some(args)
+        let tys: Rc<[Ty]> = vec![Ty::unit(); sc.kinds.len()].into();
+        Some(QArgs { nodes, tys })
     }
 
     fn read_op_clause_params(&mut self, op: OpId, span: Span) -> Option<Vec<QTy>> {
@@ -2346,7 +2368,26 @@ impl<'a> BodyWalker<'a> {
         // used was settled when names were resolved, and each has an id of its
         // own, so all of them can stay bound from here on.
         if let (Some(eff), Some((as_id, _, _))) = (info.effect, &h.as_name) {
-            self.env.insert(*as_id, QTy::Con { con: TyCon::Cap(eff), args: Vec::new() });
+            let ctx = QualCtx {
+                r: self.r,
+                t: self.t,
+                gen_map: &self.gen_map,
+                must_finish: self.must_finish,
+                source: self.source,
+                span: e.span,
+                line: self.line(e.span),
+                decl_args: None,
+            };
+            let tys: Rc<[Ty]> = match self.t.binder_types.get(as_id) {
+                Some(Ty::Con(TyCon::Cap(_), cargs)) => {
+                    cargs.iter().map(|t| ctx.recorded(t)).collect()
+                }
+                _ => Rc::from([]),
+            };
+            self.env.insert(
+                *as_id,
+                QTy::Con { con: TyCon::Cap(eff), args: QArgs { nodes: Vec::new(), tys } },
+            );
         }
         if let Some((state_id, cell)) = state_cell {
             for c in &h.clauses {

@@ -77,8 +77,8 @@ pub fn sub(
         (
             QTy::Con { con: c1, args: a1 },
             QTy::Con { con: c2, args: a2 },
-        ) if c1 == c2 && a1.len() == a2.len() => {
-            for (i, (x, y)) in a1.iter().zip(a2.iter()).enumerate() {
+        ) if c1 == c2 && a1.nodes.len() == a2.nodes.len() => {
+            for (i, (x, y)) in a1.nodes.iter().zip(a2.nodes.iter()).enumerate() {
                 let arg_dir = dir.combine(con_param_dir(*c1, i, param_flow));
                 match (x, y) {
                     (QArg::Ty(tx), QArg::Ty(ty)) => sub(tx, ty, arg_dir, param_flow, why, g)?,
