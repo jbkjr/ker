@@ -1351,6 +1351,7 @@ impl<'a> BodyWalker<'a> {
                 let _ = self.walk_block(body);
                 QTy::Plain
             }
+            ExprKind::For { pat, iter, body } => self.walk_for(e, pat, iter, body),
             ExprKind::Return(val) => {
                 if let Some(x) = val {
                     let xq = self.walk_expr(x);
@@ -1396,10 +1397,6 @@ impl<'a> BodyWalker<'a> {
             }
             ExprKind::Interp(_) => {
                 self.note_unsupported("interp_expr", e.span);
-                QTy::Plain
-            }
-            ExprKind::For { .. } => {
-                self.note_unsupported("for_loop", e.span);
                 QTy::Plain
             }
             ExprKind::Try(_) => {
@@ -1845,11 +1842,109 @@ impl<'a> BodyWalker<'a> {
         };
         self.qualify(&res_ty, None, span)
     }
+
+    fn walk_for(&mut self, e: &Expr, pat: &Pat, iter: &Expr, body: &Block) -> QTy {
+        let prev_unsup = self.unsupported.len();
+        let mut iter_qty = self.walk_expr(iter);
+        if self.unsupported.len() > prev_unsup {
+            return QTy::Plain;
+        }
+        let Some(iter_ty) = self.expr_ty(iter.id, iter.span) else {
+            return QTy::Plain;
+        };
+        let elem_qty = match &iter_ty {
+            Ty::Error => {
+                self.note_unsupported("error_type", iter.span);
+                return QTy::Plain;
+            }
+            Ty::Con(TyCon::Array, _) => {
+                if matches!(iter_qty, QTy::Plain) {
+                    // An array value that never arrives (`for f in return 1 { .. }`)
+                    // is opened from the type recorded for the iterated expression.
+                    iter_qty = self.qualify(&iter_ty, None, iter.span);
+                    if self.unsupported.len() > prev_unsup {
+                        return QTy::Plain;
+                    }
+                }
+                match iter_qty {
+                    QTy::Array(el) => *el,
+                    _ => {
+                        self.note_unsupported("for_array_mismatch", iter.span);
+                        return QTy::Plain;
+                    }
+                }
+            }
+            Ty::Con(TyCon::Adt(tid), _) if is_prelude_finite_collection(self.r, *tid) => {
+                let Some(raw_item_ty) = self.t.for_items.get(&e.id) else {
+                    self.note_unsupported("missing_for_item", e.span);
+                    return QTy::Plain;
+                };
+                // `for_items` is not resolved at the end of inference.
+                let item_ty = zonk_ty(self.t, raw_item_ty);
+                let item_qty = self.qualify(&item_ty, None, e.span);
+                if self.unsupported.len() > prev_unsup {
+                    return QTy::Plain;
+                }
+                if !item_qty.is_plain() {
+                    self.note_unsupported("for_item", e.span);
+                    return QTy::Plain;
+                }
+                item_qty
+            }
+            Ty::Var(_)
+            | Ty::Rigid(_)
+            | Ty::Gen(_)
+            | Ty::Con(
+                TyCon::Int
+                | TyCon::Float
+                | TyCon::I8
+                | TyCon::I16
+                | TyCon::I32
+                | TyCon::F32
+                | TyCon::U8
+                | TyCon::U16
+                | TyCon::U32
+                | TyCon::U64
+                | TyCon::Char
+                | TyCon::Bytes
+                | TyCon::Never
+                | TyCon::Bool
+                | TyCon::String
+                | TyCon::Unit
+                | TyCon::BF16
+                | TyCon::F16
+                | TyCon::Fin(_)
+                | TyCon::Adt(_)
+                | TyCon::Cont
+                | TyCon::Cap(_)
+                | TyCon::Tensor
+                | TyCon::DynFin,
+                _,
+            )
+            | Ty::Fn(..)
+            | Ty::Tuple(_)
+            | Ty::Record(_)
+            | Ty::RowEmpty
+            | Ty::RowExt(..) => {
+                self.note_unsupported("for_item", e.span);
+                return QTy::Plain;
+            }
+        };
+        self.bind_pat(pat, &elem_qty);
+        let _ = self.walk_block(body);
+        QTy::Plain
+    }
 }
 
 fn is_prelude_dict(r: &Resolved, tid: TypeId) -> bool {
     let ti = r.ty(tid);
     r.modules[ti.module].is_std() && ti.name == "Dict"
+}
+
+fn is_prelude_finite_collection(r: &Resolved, tid: TypeId) -> bool {
+    let ti = r.ty(tid);
+    r.modules[ti.module].is_std()
+        && matches!(ti.name.as_str(), "Range" | "List" | "Dict" | "SortedDict" | "Set")
 }
 
 fn written_contains_fn(w: &WrittenTy) -> bool {
