@@ -91,6 +91,8 @@ pub enum EdgeWhy {
     Ret(Span),
     Choice(Span),
     ArrayElem(Span),
+    DictKey(Span),
+    DictVal(Span),
     TuplePart(Span),
     FieldInit(Span),
     RecordUpdate(Span),

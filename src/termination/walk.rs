@@ -690,11 +690,11 @@ impl<'a> BodyWalker<'a> {
                     }
                 }
                 PlaceSeg::Index(ix) => {
-                    let _ = self.walk_expr(ix);
+                    let ix_qty = self.walk_expr(ix);
                     if self.unsupported.len() > prev_unsup {
                         return;
                     }
-                    cur = self.step_place_index(&cur, ix.span);
+                    cur = self.step_index(&cur, Some((&ix_qty, ix.span)), ix.span, "index_set_trait");
                     if self.unsupported.len() > prev_unsup {
                         return;
                     }
@@ -927,19 +927,62 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Step into an indexed place segment: array element or prelude `Dict`
-    /// value argument. Any other indexed type reports `index_set_trait`.
-    fn step_place_index(&mut self, base_qty: &QTy, span: Span) -> QTy {
+    /// Extract `(key_qty, val_qty)` from the arguments of a prelude `Dict[k, v]`,
+    /// reporting `malformed_dict_type` if they do not hold two type entries.
+    fn dict_key_val(&mut self, args: &[QArg], span: Span) -> Option<(QTy, QTy)> {
+        match (args.first(), args.get(1)) {
+            (Some(QArg::Ty(k)), Some(QArg::Ty(v))) => Some((k.clone(), v.clone())),
+            _ => {
+                self.note_unsupported("malformed_dict_type", span);
+                None
+            }
+        }
+    }
+
+    /// Extract `(key_qty, val_qty)` from a qualified prelude `Dict[k, v]`,
+    /// returning `None` if `qty` is not a prelude `Dict`.
+    fn dict_parts(&mut self, qty: &QTy, span: Span) -> Option<(QTy, QTy)> {
+        match qty {
+            QTy::Con { con: TyCon::Adt(tid), args } if is_prelude_dict(self.r, *tid) => {
+                self.dict_key_val(args, span)
+            }
+            QTy::Plain
+            | QTy::Param(_)
+            | QTy::Fn { .. }
+            | QTy::Tuple(_)
+            | QTy::Array(_)
+            | QTy::Record(_)
+            | QTy::Con { .. } => None,
+        }
+    }
+
+    /// Record flow of a stored key into a `Dict`'s key argument. Shared by
+    /// `Dict` literals and `Dict` place writes (`m[k] = v`).
+    fn fit_dict_key(&mut self, key_qty: &QTy, dict_key: &QTy, span: Span) {
+        self.fit(key_qty, dict_key, EdgeWhy::DictKey(span), span);
+    }
+
+    /// Step into an indexed container: array element or prelude `Dict` value
+    /// argument. When `stored_key` is `Some` (a place write), also fits the
+    /// key into the `Dict`'s key argument. Any other indexed type reports
+    /// `non_index_kind`.
+    fn step_index(
+        &mut self,
+        base_qty: &QTy,
+        stored_key: Option<(&QTy, Span)>,
+        span: Span,
+        non_index_kind: &'static str,
+    ) -> QTy {
         match base_qty {
             QTy::Array(elem) => (**elem).clone(),
             QTy::Con { con: TyCon::Adt(tid), args } if is_prelude_dict(self.r, *tid) => {
-                match args.get(1) {
-                    Some(QArg::Ty(val)) => val.clone(),
-                    _ => {
-                        self.note_unsupported("malformed_dict_type", span);
-                        QTy::Plain
-                    }
+                let Some((key, val)) = self.dict_key_val(args, span) else {
+                    return QTy::Plain;
+                };
+                if let Some((kq, kspan)) = stored_key {
+                    self.fit_dict_key(kq, &key, kspan);
                 }
+                val
             }
             QTy::Plain
             | QTy::Param(_)
@@ -947,7 +990,7 @@ impl<'a> BodyWalker<'a> {
             | QTy::Tuple(_)
             | QTy::Record(_)
             | QTy::Con { .. } => {
-                self.note_unsupported("index_set_trait", span);
+                self.note_unsupported(non_index_kind, span);
                 QTy::Plain
             }
         }
@@ -1265,19 +1308,70 @@ impl<'a> BodyWalker<'a> {
                 res
             }
             ExprKind::Index(base, idx) => {
-                let base_qty = self.walk_expr(base);
+                let prev_unsup = self.unsupported.len();
+                let mut base_qty = self.walk_expr(base);
                 let _ = self.walk_expr(idx);
+                if self.unsupported.len() > prev_unsup {
+                    return QTy::Plain;
+                }
                 if !self.t.part_reads.contains(&e.id) {
                     self.note_unsupported("index_trait", e.span);
                     return QTy::Plain;
                 }
-                match base_qty {
-                    QTy::Array(elem) => *elem,
-                    _ => {
-                        self.note_unsupported("index_non_array", e.span);
-                        QTy::Plain
+                if matches!(base_qty, QTy::Plain) {
+                    // A base with parts that never arrives (`(return 1)["k"]`,
+                    // `(return 1)[0]`) is read through the type recorded for it.
+                    let base_ty = self.t.expr_types.get(&base.id).cloned();
+                    let is_indexable = match &base_ty {
+                        Some(Ty::Con(TyCon::Array, _)) => true,
+                        Some(Ty::Con(TyCon::Adt(tid), _)) => is_prelude_dict(self.r, *tid),
+                        Some(
+                            Ty::Error
+                            | Ty::Var(_)
+                            | Ty::Rigid(_)
+                            | Ty::Gen(_)
+                            | Ty::Fn(..)
+                            | Ty::Tuple(_)
+                            | Ty::Record(_)
+                            | Ty::RowEmpty
+                            | Ty::RowExt(..)
+                            | Ty::Con(
+                                TyCon::Int
+                                | TyCon::Float
+                                | TyCon::I8
+                                | TyCon::I16
+                                | TyCon::I32
+                                | TyCon::F32
+                                | TyCon::U8
+                                | TyCon::U16
+                                | TyCon::U32
+                                | TyCon::U64
+                                | TyCon::Char
+                                | TyCon::Bytes
+                                | TyCon::Never
+                                | TyCon::Bool
+                                | TyCon::String
+                                | TyCon::Unit
+                                | TyCon::BF16
+                                | TyCon::F16
+                                | TyCon::Fin(_)
+                                | TyCon::Cont
+                                | TyCon::Cap(_)
+                                | TyCon::Tensor
+                                | TyCon::DynFin,
+                                _,
+                            ),
+                        )
+                        | None => false,
+                    };
+                    if let Some(bt) = base_ty.filter(|_| is_indexable) {
+                        base_qty = self.qualify(&bt, None, e.span);
+                        if self.unsupported.len() > prev_unsup {
+                            return QTy::Plain;
+                        }
                     }
                 }
+                self.step_index(&base_qty, None, e.span, "index_non_array")
             }
             ExprKind::Tuple(items) => {
                 if items.is_empty() {
@@ -1468,9 +1562,28 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("placeholder", e.span);
                 QTy::Plain
             }
-            ExprKind::Dict(_) => {
-                self.note_unsupported("dict_lit", e.span);
-                QTy::Plain
+            ExprKind::Dict(entries) => {
+                let Some(res_ty) = self.expr_ty(e.id, e.span) else {
+                    return QTy::Plain;
+                };
+                let prev_unsup = self.unsupported.len();
+                let res = self.qualify(&res_ty, None, e.span);
+                if self.unsupported.len() > prev_unsup {
+                    return QTy::Plain;
+                }
+                let Some((key_qty, val_qty)) = self.dict_parts(&res, e.span) else {
+                    if self.unsupported.len() == prev_unsup {
+                        self.note_unsupported("dict_lit_non_dict", e.span);
+                    }
+                    return QTy::Plain;
+                };
+                for (kx, vx) in entries {
+                    let kq = self.walk_expr(kx);
+                    let vq = self.walk_expr(vx);
+                    self.fit_dict_key(&kq, &key_qty, kx.span);
+                    self.fit(&vq, &val_qty, EdgeWhy::DictVal(vx.span), vx.span);
+                }
+                res
             }
             ExprKind::NamedArg { .. } => {
                 self.note_unsupported("named_arg", e.span);
