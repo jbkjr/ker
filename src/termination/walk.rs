@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::*;
-use crate::ids::{BuiltinId, CtorId, DefId, OpId, TypeId};
+use crate::ids::{CtorId, DefId, OpId, TypeId};
 use crate::infer::{LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenTy};
 use crate::resolve::{DefKind, LocalId, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
@@ -998,73 +998,28 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Build and cache the declared summary of a constructor with fields on
-    /// first use. Returns `false` if building it reported an `Unsupported`.
-    fn ensure_ctor_summary(&mut self, ctor: CtorId, span: Span) -> bool {
-        let key = ValueRef::Ctor(ctor);
-        if self.summaries.contains_key(&key) {
+    /// Build and cache the declared summary of a library function, constructor
+    /// with fields, built-in, or effect operation on first use. Returns `false`
+    /// if building it reported an `Unsupported` or if `v` has no declared
+    /// summary to build here.
+    fn ensure_summary(&mut self, v: ValueRef, span: Span) -> bool {
+        if self.summaries.contains_key(&v) {
             return true;
         }
-        match build_ctor_summary(self.r, self.t, ctor, self.line(span)) {
+        let line = self.line(span);
+        let built = match v {
+            ValueRef::Def(d) if is_library_def(self.r, d) && self.r.def(d).kind == DefKind::Fn => {
+                build_lib_fn_summary(self.r, self.t, d, line)
+            }
+            ValueRef::Def(_) => return false,
+            ValueRef::Ctor(c) => build_ctor_summary(self.r, self.t, c, line),
+            ValueRef::Builtin(b) => build_builtin_summary(self.r, self.t, b, line),
+            ValueRef::Op(o) => build_op_summary(self.r, self.t, o, line),
+            ValueRef::Method(..) => return false,
+        };
+        match built {
             Ok(summary) => {
-                self.summaries.insert(key, summary);
-                true
-            }
-            Err(u) => {
-                self.unsupported.push(u);
-                false
-            }
-        }
-    }
-
-    /// Build and cache the declared summary of a library function on first
-    /// use. Returns `false` if building it reported an `Unsupported`.
-    fn ensure_lib_fn_summary(&mut self, d: DefId, span: Span) -> bool {
-        let key = ValueRef::Def(d);
-        if self.summaries.contains_key(&key) {
-            return true;
-        }
-        match build_lib_fn_summary(self.r, self.t, d, self.line(span)) {
-            Ok(summary) => {
-                self.summaries.insert(key, summary);
-                true
-            }
-            Err(u) => {
-                self.unsupported.push(u);
-                false
-            }
-        }
-    }
-
-    /// Build and cache the declared summary of a built-in function on first
-    /// use. Returns `false` if building it reported an `Unsupported`.
-    fn ensure_builtin_summary(&mut self, b: BuiltinId, span: Span) -> bool {
-        let key = ValueRef::Builtin(b);
-        if self.summaries.contains_key(&key) {
-            return true;
-        }
-        match build_builtin_summary(self.r, self.t, b, self.line(span)) {
-            Ok(summary) => {
-                self.summaries.insert(key, summary);
-                true
-            }
-            Err(u) => {
-                self.unsupported.push(u);
-                false
-            }
-        }
-    }
-
-    /// Build and cache the declared summary of an effect operation on first
-    /// use. Returns `false` if building it reported an `Unsupported`.
-    fn ensure_op_summary(&mut self, op: OpId, span: Span) -> bool {
-        let key = ValueRef::Op(op);
-        if self.summaries.contains_key(&key) {
-            return true;
-        }
-        match build_op_summary(self.r, self.t, op, self.line(span)) {
-            Ok(summary) => {
-                self.summaries.insert(key, summary);
+                self.summaries.insert(v, summary);
                 true
             }
             Err(u) => {
@@ -1170,24 +1125,17 @@ impl<'a> BodyWalker<'a> {
         span: Span,
         handle: Option<QTy>,
     ) -> Option<FnBinding> {
-        let has_summary = match v {
-            ValueRef::Def(_) if self.summaries.contains_key(&v) => true,
-            ValueRef::Def(d) if is_library_def(self.r, d) && self.r.def(d).kind == DefKind::Fn => {
-                self.ensure_lib_fn_summary(d, span)
-            }
-            ValueRef::Def(d) => {
-                let &callee = self.group.scc_defs.get(&d)?;
+        if let ValueRef::Def(d) = v {
+            if let Some(&callee) = self.group.scc_defs.get(&d) {
                 return Some(FnBinding {
                     target: FnTarget::Group { id: callee, val_expr_id: Some(id), is_local: false },
                     anns: Vec::new(),
                 });
             }
-            ValueRef::Ctor(c) => {
-                !self.r.ctor(c).fields.is_empty() && self.ensure_ctor_summary(c, span)
-            }
-            ValueRef::Builtin(b) => self.ensure_builtin_summary(b, span),
-            ValueRef::Op(o) => self.ensure_op_summary(o, span),
-            ValueRef::Method(..) => false,
+        }
+        let has_summary = match v {
+            ValueRef::Ctor(c) if self.r.ctor(c).fields.is_empty() => false,
+            _ => self.ensure_summary(v, span),
         };
         has_summary.then(|| FnBinding {
             target: FnTarget::PrevDef { target: v, val_expr_id: id, handle },
