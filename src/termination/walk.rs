@@ -1818,22 +1818,29 @@ impl<'a> BodyWalker<'a> {
             return QTy::Plain;
         }
         let callee_qty = self.walk_expr(callee);
-        let arg_qtys: Vec<QTy> = args.iter().map(|a| self.walk_expr(a)).collect();
+        let arg_qtys: Vec<(QTy, Span)> = args.iter().map(|a| (self.walk_expr(a), a.span)).collect();
+        self.finish_call(callee_qty, &arg_qtys, e.span)
+    }
+
+    /// Shared tail of a call (direct call, pipe, or `with`): check arity, fit
+    /// each argument into its parameter, add the callee's own qualifier into
+    /// the ambient, and return the result type.
+    fn finish_call(&mut self, callee_qty: QTy, args: &[(QTy, Span)], call_span: Span) -> QTy {
         match callee_qty {
             QTy::Fn { params, ret, own } => {
                 if args.len() != params.len() {
-                    self.note_unsupported("call_arity_mismatch", e.span);
+                    self.note_unsupported("call_arity_mismatch", call_span);
                     return QTy::Plain;
                 }
-                for ((arg_expr, aq), pq) in args.iter().zip(arg_qtys.iter()).zip(params.iter()) {
-                    self.fit(aq, pq, EdgeWhy::Arg(arg_expr.span), arg_expr.span);
+                for ((aq, arg_span), pq) in args.iter().zip(params.iter()) {
+                    self.fit(aq, pq, EdgeWhy::Arg(*arg_span), *arg_span);
                 }
-                self.g.edge(own, self.ambient, EdgeWhy::Call(e.span));
+                self.g.edge(own, self.ambient, EdgeWhy::Call(call_span));
                 *ret
             }
             _ => {
                 if self.unsupported.is_empty() {
-                    self.note_unsupported("indirect_call_shape", e.span);
+                    self.note_unsupported("indirect_call_shape", call_span);
                 }
                 QTy::Plain
             }
