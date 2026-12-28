@@ -471,8 +471,8 @@ total fn runs() -> Int ! {Stdout} {
 fn reports_unsupported_for_deferred_forms() {
     let cases = [
         ("fn f() { var x = 1; x = 2; x }", "var_stmt"),
-        ("struct Box { x: Int }\nfn f() -> Box { Box { x: 1 } }", "struct_lit"),
-        ("fn f() -> Int { let r = { x: 1 }; r.x }", "record_lit"),
+        ("fn f() -> Dict[String, Int] { [\"a\": 1] }", "dict_lit"),
+        ("fn f() { for x in [1, 2] { let _ = x } }", "for_loop"),
         ("effect Ping { ping() -> Int }\nfn f() { 1 }", "effect_decl"),
         ("total fn f(x: Int) -> Int requires (x > 0) { x }", "contract"),
     ];
@@ -1165,4 +1165,228 @@ total fn go(w: Work) -> Int { match w { Work(_) as whole => match pass(whole) { 
 ";
     let (_, s_total) = check_labels_off(total);
     assert!(s_total.is_accepted(), "expected accepted, got {:?}", s_total);
+}
+
+#[test]
+fn objects_when_two_struct_fields_share_effect_row_param() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+struct Job[e] { go: () -> Int ! e, alt: () -> Int ! e }
+total fn go() -> Int { let j = Job { go: fn() { 1 }, alt: spin }; (j.go)() }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["go"]);
+}
+
+#[test]
+fn objects_when_struct_update_replaces_looping_field() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+struct Box[a] { v: a, n: Int }
+total fn go() -> Int { let b = Box { v: spin, n: 1 }; (Box { ..b, v: fn() { 1 } }.v)() }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["go"]);
+}
+
+#[test]
+fn accepts_record_fields_with_separate_qualifiers() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { let r = { f: fn() { 1 }, g: spin }; (r.f)() }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected accepted, got {:?}", s);
+}
+
+#[test]
+fn objects_when_open_record_extra_field_loops() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+fn setn(r: { n: Int | s }) -> { n: Int | s } { { ..r, n: 2 } }
+total fn go() -> Int { (setn({ n: 1, f: spin }).f)() }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["go"]);
+}
+
+#[test]
+fn accepts_match_over_never_value_with_record_field() {
+    let src = "\
+type R = R({x: Int}, Int)
+total fn go() -> Int { match return 1 { R(_, n) => n } }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected accepted, got {:?}", s);
+}
+
+#[test]
+fn objects_to_struct_field_read_through_underscore_param() {
+    let src = "\
+struct Job { run: () -> Int }
+fn take_job(j: Job) -> Int { 1 }
+total fn go(w: _) -> Int { let _ = take_job(w); (w.run)() }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["go"]);
+}
+
+#[test]
+fn objects_to_builder_for_total_struct_field_mark() {
+    let src = "\
+struct Job { run: total () -> Int }
+fn spin() -> Int { while false {}; 1 }
+fn build() -> Job { Job { run: spin } }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["build"]);
+}
+
+#[test]
+fn record_pattern_keeps_fields_separate_in_match_and_let() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { match { f: fn() { 1 }, g: spin } { { f, g } => g() } }
+total fn ok() -> Int { let { f, g } = { f: fn() { 1 }, g: spin }; f() }
+total fn renamed() -> Int { let { f: a, g: b } = { f: fn() { 1 }, g: spin }; b() }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["go", "renamed"]);
+}
+
+#[test]
+fn accepts_record_field_read_directly_on_return() {
+    let src = "\
+struct Job { run: () -> Int }
+total fn go() -> Int { ((return 1).run)() }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected accepted, got {:?}", s);
+}
+
+#[test]
+fn record_update_flows_base_and_updated_fields() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+total fn from_base() -> Int {
+    let r = { f: spin, n: 1 }
+    let r2 = { ..r, f: fn() { 1 } }
+    (r2.f)()
+}
+total fn from_new() -> Int {
+    let r = { f: fn() { 1 }, n: 1 }
+    let r2 = { ..r, f: spin }
+    (r2.f)()
+}
+total fn untouched_ok() -> Int {
+    let r = { f: fn() { 1 }, g: spin, n: 1 }
+    let r2 = { ..r, n: 2 }
+    (r2.f)()
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["from_base", "from_new"]);
+}
+
+#[test]
+fn record_written_type_marks_and_underscore_row_alias() {
+    let src = "\
+alias Rec[s] = { n: Int | s }
+fn spin() -> Int { while false {}; 1 }
+total fn plain_field(r: { f: () -> Int }) -> Int { (r.f)() }
+fn build_total() -> { f: total () -> Int } { { f: spin } }
+total fn alias_ok() -> Int { let r: Rec[_] = { n: 1, f: fn() { 1 } }; (r.f)() }
+total fn alias_bad() -> Int { let r: Rec[_] = { n: 1, f: spin }; (r.f)() }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["plain_field", "build_total", "alias_bad"]);
+}
+
+#[test]
+fn open_record_row_in_struct_and_constructor_splices_extra_fields() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+struct Wrap[s] { rec: { n: Int | s } }
+type BoxRec[s] = BoxRec({ n: Int | s })
+struct SinkRec[s, e] { put: ({ n: Int | s }) -> Int ! e }
+total fn bad_struct() -> Int { let w = Wrap { rec: { n: 1, f: spin } }; (w.rec.f)() }
+total fn ok_struct() -> Int { let w = Wrap { rec: { n: 1, f: fn() { 1 } } }; (w.rec.f)() }
+total fn bad_ctor() -> Int { let b = BoxRec({ n: 1, f: spin }); match b { BoxRec(r) => (r.f)() } }
+total fn bad_contra() -> Int { let s = SinkRec { put: fn(r) { (r.f)() } }; (s.put)({ n: 1, f: spin }) }
+total fn ok_contra() -> Int { let s = SinkRec { put: fn(r) { r.n } }; (s.put)({ n: 1, f: spin }) }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["bad_struct", "bad_ctor", "bad_contra"]);
+}
+
+#[test]
+fn never_arriving_values_open_struct_and_record_parts() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+struct Job { run: () -> Int }
+struct Box[a] { v: a, n: Int }
+fn take_job(j: Job) -> Int { 1 }
+total fn unannotated_job() -> Int { let j = return 1; let _ = take_job(j); (j.run)() }
+total fn never_record_pat() -> Int { match return 1 { { j } => { let _ = take_job(j); (j.run)() } } }
+total fn never_record_update() -> Int { ({ ..return 1, f: spin }.f)() }
+total fn never_struct_update() -> Int { (Box { ..return 1, v: spin }.v)() }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(
+        owner_names(&s),
+        vec!["unannotated_job", "never_record_pat", "never_record_update", "never_struct_update"]
+    );
+}
+
+#[test]
+fn record_subtyping_flips_direction_for_contravariant_param() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+fn pass(f: ({ g: () -> Int ! e }) -> Int ! e) -> Int ! e { f({ g: spin }) }
+total fn bad() -> Int { pass(fn(r) { (r.g)() }) }
+total fn ok() -> Int { pass(fn(r) { 1 }) }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["bad"]);
+}
+
+#[test]
+fn user_type_record_row_arg_flows_through_subtyping_and_summaries() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+struct Wrap[s] { rec: { n: Int | s } }
+struct SinkRec[s, e] { put: ({ n: Int | s }) -> Int ! e }
+fn hand(s: SinkRec[_, _]) { (s.put)({ n: 1, f: spin }) }
+fn run_wrap(w: Wrap[_]) { (w.rec.f)() }
+total fn through_if(c: Bool) -> Int {
+    let w = if c { Wrap { rec: { n: 1, f: spin } } } else { Wrap { rec: { n: 2, f: fn() { 1 } } } }
+    (w.rec.f)()
+}
+total fn through_contra() -> Int {
+    hand(SinkRec { put: fn(r) { (r.f)() } })
+}
+total fn through_contra_ok() -> Int {
+    hand(SinkRec { put: fn(r) { r.n } })
+}
+total fn through_summary() -> Int {
+    run_wrap(Wrap { rec: { n: 1, f: spin } })
+}
+total fn through_summary_ok() -> Int {
+    run_wrap(Wrap { rec: { n: 1, f: fn() { 1 } } })
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["through_if", "through_contra", "through_summary"]);
 }
