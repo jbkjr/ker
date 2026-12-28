@@ -1112,28 +1112,27 @@ impl<'a> BodyWalker<'a> {
                 return None;
             };
             let prev_unsup = self.unsupported.len();
-            let mut base_qty = self.walk_expr(base);
+            let base_qty = self.walk_expr(base);
             if self.unsupported.len() > prev_unsup {
                 return None;
             }
             let expected_eff = self.r.op(op_id).effect;
-            if matches!(base_qty, QTy::Plain) {
-                if let Some(bt @ Ty::Con(TyCon::Cap(eff), _)) =
-                    self.t.expr_types.get(&base.id).cloned()
-                {
-                    if eff == expected_eff {
-                        base_qty = self.qualify(&bt, None, base.span);
-                        if self.unsupported.len() > prev_unsup {
-                            return None;
-                        }
-                    }
+            return match base_qty {
+                QTy::Con { con: TyCon::Cap(eff), .. } if eff == expected_eff => {
+                    self.fn_of_value(op, value.id, value.span, Some(base_qty))
                 }
-            }
-            if !matches!(base_qty, QTy::Con { con: TyCon::Cap(eff), .. } if eff == expected_eff) {
-                self.note_unsupported("cap_op_mismatch", value.span);
-                return None;
-            }
-            return self.fn_of_value(op, value.id, value.span, Some(base_qty));
+                // A value that never arrives carries nothing, whatever type a
+                // later use settles for it: `let k = { return 1 }; [h, k]; k.op(x)`.
+                // There is no handle to link the operation's label with.
+                QTy::Plain => {
+                    self.note_unsupported("cap_op_without_handle", value.span);
+                    None
+                }
+                _ => {
+                    self.note_unsupported("cap_op_mismatch", value.span);
+                    None
+                }
+            };
         }
         match self.r.res.get(&value.id).copied()? {
             Res::Value(v) => {

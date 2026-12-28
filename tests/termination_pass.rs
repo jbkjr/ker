@@ -4731,6 +4731,34 @@ fn named_parametric_handlers_and_unnamed_coexistence() {
 }
 
 #[test]
+fn operation_on_a_handle_that_never_arrives_reports_unsupported() {
+    // `k` has the type of a handle only because it stands beside `h`. Its value
+    // never arrives, so there is no handle whose clauses the operation reaches.
+    for body in [
+        "let f = fn() { let k = { return 2 }; let both = [h, k]; k.put(fn() { 1 }) }; f()",
+        "let f = fn() { let t = ({ return 2 }, 1); let both = [t, (h, 1)]; t.0.put(fn() { 1 }) }; f()",
+        "for i in [1, 2] { let k = { break }; let both = [h, k]; let _ = k.put(fn() { 1 }); }; 1",
+        "let k = throw(\"x\"); let both = [h, k]; k.put(fn() { 1 })",
+    ] {
+        let src = format!(
+            "effect Bin[a] {{ put(x: a) -> Int }}\n\
+             fn go() -> Int ! Throw[String] {{ handle {{ {body} }} as h {{ put(x) => resume(x()) }} }}\n"
+        );
+        let (_, s) = check_labels_off(&src);
+        let kinds: Vec<&str> = s.unsupported.iter().map(|u| u.kind).collect();
+        assert_eq!(kinds, vec!["cap_op_without_handle"], "for:\n{src}");
+    }
+
+    // A branch that never arrives leaves the handle of the other branch.
+    let (_, s_branch) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         total fn go(c: Bool) -> Int ! Throw[String] { handle { let k = if c { throw(\"x\") } else { h }; k.put(fn() { while false {}; 1 }) } as h { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_branch.unsupported.is_empty(), "{s_branch:?}");
+    assert_eq!(owner_names(&s_branch), vec!["go"]);
+}
+
+#[test]
 fn throw_operations_conversion_and_explicit_throw_handler() {
     let (_, s_quiet) = check_labels_off(
         "total fn f(c: Bool) -> Int ! Throw[String] { if c { throw(\"x\") } else { 1 } }\n",
