@@ -18,8 +18,8 @@ use crate::types::{field_label, Kind, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, HandlerPart, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
-    classify_written_mark, declared_field, declared_op_params, qualify_ty, zonk_ty, zonk_tys, Dir,
-    QArg, QRow, QTy, QualCtx,
+    classify_written_mark, declared_field, declared_op_params, declared_op_result, qualify_ty,
+    zonk_ty, zonk_tys, Dir, QArg, QRow, QTy, QualCtx,
 };
 use super::sub::sub;
 use super::summary::{
@@ -387,6 +387,16 @@ pub fn prepare_callable(
     })
 }
 
+/// Handler context stored per clause `resume_id` so each mention of `resume`
+/// builds its continuation function anew with the handler's `K` and `R` and
+/// the current function's sink.
+#[derive(Clone, Debug)]
+pub struct ResumeInfo {
+    pub k: QId,
+    pub ret: QTy,
+    pub op: OpId,
+}
+
 /// Walk the body of one definition (and any nested local `fn`s or lambdas)
 /// within the current SCC's graph.
 pub struct BodyWalker<'a> {
@@ -410,6 +420,7 @@ pub struct BodyWalker<'a> {
     pub must_finish: QId,
     pub env: HashMap<NodeId, QTy>,
     pub let_fn_bindings: HashMap<NodeId, FnBinding>,
+    pub resume_handlers: HashMap<NodeId, ResumeInfo>,
     pub ctor_field_index: HashMap<CtorId, HashMap<&'a str, usize>>,
     pub unsupported: &'a mut Vec<Unsupported>,
 }
@@ -1741,10 +1752,7 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("assert_expr", e.span);
                 QTy::Plain
             }
-            ExprKind::Resume(_) => {
-                self.note_unsupported("resume_expr", e.span);
-                QTy::Plain
-            }
+            ExprKind::Resume(args) => self.walk_resume(e, args),
             ExprKind::Interp(_) => {
                 self.note_unsupported("interp_expr", e.span);
                 QTy::Plain
@@ -1798,8 +1806,10 @@ impl<'a> BodyWalker<'a> {
         };
         if let Res::Local(LocalId(b)) = res {
             if self.r.clause_op.contains_key(&b) {
-                self.note_unsupported("resume_value", e.span);
-                return QTy::Plain;
+                let Some(resume_fn) = self.build_resume_fn(b, e.span) else {
+                    return QTy::Plain;
+                };
+                return QTy::Con { con: TyCon::Cont, args: vec![QArg::Ty(resume_fn)] };
             }
         }
         let prev_unsup = self.unsupported.len();
@@ -1996,10 +2006,21 @@ impl<'a> BodyWalker<'a> {
         self.finish_call(callee_qty, &arg_qtys, e.span)
     }
 
-    /// Shared tail of a call (direct call, pipe, or `with`): check arity, fit
-    /// each argument into its parameter, add the callee's own qualifier into
-    /// the ambient, and return the result type.
+    /// Shared tail of a call (direct call, pipe, `resume`, or `with`): unwrap
+    /// a continuation value if needed, check arity, fit each argument into its
+    /// parameter, add the callee's own qualifier into the ambient, and return
+    /// the result type.
     fn finish_call(&mut self, callee_qty: QTy, args: &[(QTy, Span)], call_span: Span) -> QTy {
+        let callee_qty = match callee_qty {
+            QTy::Con { con: TyCon::Cont, mut args } if args.len() == 1 => match args.pop() {
+                Some(QArg::Ty(inner)) => inner,
+                _ => {
+                    self.note_unsupported("malformed_cont_type", call_span);
+                    return QTy::Plain;
+                }
+            },
+            other => other,
+        };
         match callee_qty {
             QTy::Fn { params, ret, own } => {
                 if args.len() != params.len() {
@@ -2373,6 +2394,17 @@ impl<'a> BodyWalker<'a> {
             self.fit(&body_qty, &r_qty, EdgeWhy::Ret(body.span), body.span);
         }
 
+        // Register handler context for every clause's `resume` binder before
+        // walking the first clause.
+        let mut saved_resumes: Vec<(NodeId, Option<ResumeInfo>)> =
+            Vec::with_capacity(h.clauses.len());
+        for (c, &(op, _)) in h.clauses.iter().zip(clause_parts.iter()) {
+            let old = self
+                .resume_handlers
+                .insert(c.resume_id, ResumeInfo { k: k_node, ret: r_qty.clone(), op });
+            saved_resumes.push((c.resume_id, old));
+        }
+
         // Operation clauses as small callables used once each.
         for (c, &(op, cp)) in h.clauses.iter().zip(clause_parts.iter()) {
             let saved_state = state_cell
@@ -2416,6 +2448,17 @@ impl<'a> BodyWalker<'a> {
             }
         }
 
+        for (rid, old) in saved_resumes {
+            match old {
+                Some(info) => {
+                    self.resume_handlers.insert(rid, info);
+                }
+                None => {
+                    self.resume_handlers.remove(&rid);
+                }
+            }
+        }
+
         // Walk `finally` in place with `fin_part` as ambient and state bound.
         if let (Some(fin), Some(fp)) = (&h.finally, fin_part) {
             let saved_state = state_cell
@@ -2429,6 +2472,57 @@ impl<'a> BodyWalker<'a> {
         }
 
         r_qty
+    }
+
+    /// Build the function value of `resume` anew at one mention: parameter from
+    /// the operation's declared result type (marks held against the current
+    /// function's sink, own row variables directed into that sink), result `R`,
+    /// own qualifier `K`.
+    fn build_resume_fn(&mut self, resume_id: NodeId, span: Span) -> Option<QTy> {
+        let Some(info) = self.resume_handlers.get(&resume_id).cloned() else {
+            self.note_unsupported("unknown_resume", span);
+            return None;
+        };
+        let decl_args = self.op_clause_decl_args(info.op, Some(self.must_finish), span)?;
+        let line = self.line(span);
+        let ctx = QualCtx {
+            r: self.r,
+            t: self.t,
+            gen_map: &self.gen_map,
+            must_finish: self.must_finish,
+            source: self.source,
+            span,
+            line,
+            decl_args: None,
+        };
+        let res_param = match declared_op_result(info.op, &decl_args, &ctx, self.g) {
+            Ok(q) => q,
+            Err(u) => {
+                self.unsupported.push(u);
+                return None;
+            }
+        };
+        Some(QTy::Fn {
+            params: vec![res_param],
+            ret: Box::new(info.ret),
+            own: info.k,
+        })
+    }
+
+    fn walk_resume(&mut self, e: &Expr, args: &[Expr]) -> QTy {
+        let Some(&resume_id) = self.r.resume_of.get(&e.id) else {
+            self.note_unsupported("unknown_resume", e.span);
+            return QTy::Plain;
+        };
+        let Some(resume_fn) = self.build_resume_fn(resume_id, e.span) else {
+            return QTy::Plain;
+        };
+        let arg_qtys: Vec<(QTy, Span)> = if args.is_empty() {
+            vec![(QTy::Plain, e.span)]
+        } else {
+            args.iter().map(|a| (self.walk_expr(a), a.span)).collect()
+        };
+        self.finish_call(resume_fn, &arg_qtys, e.span)
     }
 
     fn walk_for(&mut self, e: &Expr, pat: &Pat, iter: &Expr, body: &Block) -> QTy {

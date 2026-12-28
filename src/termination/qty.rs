@@ -180,6 +180,7 @@ pub fn con_param_dir(con: TyCon, idx: usize, param_flow: &[Vec<ParamFlow>]) -> D
             .copied()
             .map(Dir::from_param_flow)
             .unwrap_or(Dir::Both),
+        TyCon::Cont => Dir::Forward,
         _ => Dir::Both,
     }
 }
@@ -696,7 +697,23 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 }
                 Ok(QTy::Con { con: *con, args: qargs })
             }
-            TyCon::Cont => Err(Unsupported::new("cont_type", ctx.line)),
+            TyCon::Cont => {
+                if args.len() != 1 {
+                    return Err(Unsupported::new("malformed_cont_type", ctx.line));
+                }
+                let inner_w = match written {
+                    None => None,
+                    Some(WrittenTy::Con(TyCon::Cont, wargs)) if wargs.len() == 1 => match &wargs[0] {
+                        WrittenArg::Ty(w) => Some(w),
+                        WrittenArg::Row(_) => {
+                            return Err(Unsupported::new("written_shape_mismatch", ctx.line));
+                        }
+                    },
+                    _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
+                };
+                let qinner = qualify_ty(&args[0], inner_w, ctx, g)?;
+                Ok(QTy::Con { con: TyCon::Cont, args: vec![QArg::Ty(qinner)] })
+            }
             TyCon::Cap(_) => Err(Unsupported::new("cap_type", ctx.line)),
             TyCon::Tensor | TyCon::DynFin => {
                 let wargs = match written {
