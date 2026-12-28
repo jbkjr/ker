@@ -2480,10 +2480,10 @@ fn go() -> Int { handle { with runs(); get() } { get() => resume(1) } }
         ),
         (
             "\
-fn silent(k: () -> Int ! {Stdout | e}) -> Int ! e {
-    handle { k() } { println(_s) => resume(()), print(_s) => resume(()) }
+fn catch_all(k) {
+    handle { k() } { throw(_e) => 0 }
 }
-fn go() -> Int { with silent(); 1 }
+fn go() -> Int { with catch_all(); 1 }
 ",
             "handle_expr",
         ),

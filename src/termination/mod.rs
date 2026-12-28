@@ -289,6 +289,8 @@ fn analyze_scc(
             next_param_idx: sc.kinds.len() as u32,
             capture_mark: 2,
             returns: Returns::Own,
+            shares_sink: None,
+            param_qtys: None,
         };
         let prep = match prepare_callable(
             &spec,
@@ -351,6 +353,9 @@ fn analyze_scc(
     // Pass 4: judge every callable once on the finished graph, then save the
     // finalized summaries of the top-level members for later groups.
     for rec in &group.callables {
+        if !rec.judge {
+            continue;
+        }
         let targets: &[QId] = if rec.is_total {
             &[rec.own, rec.sink]
         } else {
