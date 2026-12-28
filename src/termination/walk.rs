@@ -1989,7 +1989,8 @@ impl<'a> BodyWalker<'a> {
         self.finish_call(callee_qty, &arg_qtys, e.span)
     }
 
-    /// Shared tail of a call (direct call, pipe, `resume`, or `with`): unwrap
+    /// Shared tail of a call (direct call, pipe, `resume`, `with`, or the one
+    /// use of a handler clause): unwrap
     /// a continuation value if needed, check arity, fit each argument into its
     /// parameter, add the callee's own qualifier into the ambient, and return
     /// the result type.
@@ -2180,33 +2181,27 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    fn use_handler_callable(
+    /// Run `walk` with the node `part` of a `handle` as the ambient.
+    fn in_part<T>(&mut self, part: QId, walk: impl FnOnce(&mut Self) -> T) -> T {
+        let saved_ambient = std::mem::replace(&mut self.ambient, part);
+        let out = walk(self);
+        self.ambient = saved_ambient;
+        out
+    }
+
+    /// The one use of an operation clause or `return` clause: a call with
+    /// `args` that runs in `part` and gives the handler's result `r_qty`.
+    fn run_handler_callable(
         &mut self,
         cid: CallableId,
-        arg_qtys: &[QTy],
-        part_node: QId,
+        args: &[(QTy, Span)],
+        part: QId,
         r_qty: &QTy,
         span: Span,
     ) {
         let copy = self.use_group_callable(cid, &[], self.must_finish, span);
-        match copy {
-            QTy::Fn { params, ret, own } => {
-                if arg_qtys.len() != params.len() {
-                    self.note_unsupported("call_arity_mismatch", span);
-                    return;
-                }
-                for (aq, pq) in arg_qtys.iter().zip(params.iter()) {
-                    self.fit(aq, pq, EdgeWhy::Arg(span), span);
-                }
-                self.g.edge(own, part_node, EdgeWhy::Call(span));
-                self.fit(&ret, r_qty, EdgeWhy::Ret(span), span);
-            }
-            _ => {
-                if self.unsupported.is_empty() {
-                    self.note_unsupported("handler_callable_non_fn", span);
-                }
-            }
-        }
+        let value = self.in_part(part, |w| w.finish_call(copy, args, span));
+        self.fit(&value, r_qty, EdgeWhy::Ret(span), span);
     }
 
     fn restore_env(&mut self, saved: Option<(NodeId, Option<QTy>)>) {
@@ -2344,10 +2339,7 @@ impl<'a> BodyWalker<'a> {
             )),
             _ => None,
         };
-        let saved_ambient = self.ambient;
-        self.ambient = body_part;
-        let body_qty = self.walk_expr(body);
-        self.ambient = saved_ambient;
+        let body_qty = self.in_part(body_part, |w| w.walk_expr(body));
         self.restore_env(saved_cap);
 
         // `return` clause as a small callable used once, or fit body into `R`.
@@ -2379,7 +2371,7 @@ impl<'a> BodyWalker<'a> {
             let cid = self.analyze_local_callable(&spec, None);
             self.restore_env(saved_state);
             if let Some(cid) = cid {
-                self.use_handler_callable(cid, std::slice::from_ref(&body_qty), rp, &r_qty, ret_span);
+                self.run_handler_callable(cid, &[(body_qty, ret_span)], rp, &r_qty, ret_span);
             }
         } else {
             self.fit(&body_qty, &r_qty, EdgeWhy::Ret(body.span), body.span);
@@ -2396,7 +2388,15 @@ impl<'a> BodyWalker<'a> {
             saved_resumes.push((c.resume_id, old));
         }
 
-        // Operation clauses as small callables used once each.
+        // Each operation clause is a callable used once, here. It is a callable
+        // so that its operands are inputs, as a function's parameters are: what
+        // an operand carries is handed in to the functions nested in the clause.
+        // The use hands over nothing (`Plain` fits every operand). All that is
+        // known of an operand is what the operation declares, and that is
+        // already on the clause's own parameters, from where it reaches the
+        // clause's result, its own qualifier and whatever it captured. Handed
+        // over again, it would count as something the enclosing function passes
+        // to the marks inside the clause.
         for (c, &(op, cp)) in h.clauses.iter().zip(clause_parts.iter()) {
             let saved_state = state_cell
                 .as_ref()
@@ -2433,9 +2433,8 @@ impl<'a> BodyWalker<'a> {
             };
             self.restore_env(saved_state);
             if let Some(cid) = cid {
-                if let Some(handler_op_params) = self.read_op_clause_params(op, c.span) {
-                    self.use_handler_callable(cid, &handler_op_params, cp, &r_qty, c.span);
-                }
+                let args = vec![(QTy::Plain, c.span); c.params.len()];
+                self.run_handler_callable(cid, &args, cp, &r_qty, c.span);
             }
         }
 
@@ -2455,10 +2454,7 @@ impl<'a> BodyWalker<'a> {
             let saved_state = state_cell
                 .as_ref()
                 .map(|(sid, cell)| (*sid, self.env.insert(*sid, cell.clone())));
-            let saved_ambient = self.ambient;
-            self.ambient = fp;
-            let _ = self.walk_expr(&fin.body);
-            self.ambient = saved_ambient;
+            let _ = self.in_part(fp, |w| w.walk_expr(&fin.body));
             self.restore_env(saved_state);
         }
 
