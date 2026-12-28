@@ -186,7 +186,7 @@ pub struct StampBfs {
     stamp: Vec<u32>,
     gen: u32,
     queue: VecDeque<QId>,
-    visited: Vec<QId>,
+    stopped: Vec<QId>,
 }
 
 impl StampBfs {
@@ -195,7 +195,7 @@ impl StampBfs {
             stamp: vec![0; node_count],
             gen: 0,
             queue: VecDeque::new(),
-            visited: Vec::new(),
+            stopped: Vec::new(),
         }
     }
 
@@ -209,49 +209,72 @@ impl StampBfs {
             self.gen = 1;
         }
         self.queue.clear();
-        self.visited.clear();
+        self.stopped.clear();
     }
 
-    pub fn run_forward(&mut self, g: &Graph, start: QId) {
-        self.reset(g.edges.len());
+    fn drain<N, I, S>(&mut self, mut neighbors: N, mut stop: S)
+    where
+        N: FnMut(QId) -> I,
+        I: IntoIterator<Item = QId>,
+        S: FnMut(QId) -> bool,
+    {
         let mark = self.gen;
-        self.stamp[start.index()] = mark;
-        self.queue.push_back(start);
-        self.visited.push(start);
         while let Some(u) = self.queue.pop_front() {
-            for &(v, _) in &g.edges[u.index()] {
+            for v in neighbors(u) {
                 if self.stamp[v.index()] != mark {
                     self.stamp[v.index()] = mark;
-                    self.queue.push_back(v);
-                    self.visited.push(v);
+                    if stop(v) {
+                        self.stopped.push(v);
+                    } else {
+                        self.queue.push_back(v);
+                    }
                 }
             }
         }
     }
 
-    pub fn run_reverse(&mut self, rev: &[Vec<QId>], target: QId) {
-        self.reset(rev.len());
-        let mark = self.gen;
-        self.stamp[target.index()] = mark;
-        self.queue.push_back(target);
-        self.visited.push(target);
-        while let Some(u) = self.queue.pop_front() {
-            for &prev in &rev[u.index()] {
-                if self.stamp[prev.index()] != mark {
-                    self.stamp[prev.index()] = mark;
-                    self.queue.push_back(prev);
-                    self.visited.push(prev);
-                }
-            }
+    fn run_with<N, I, S>(&mut self, node_count: usize, start: QId, neighbors: N, stop: S)
+    where
+        N: FnMut(QId) -> I,
+        I: IntoIterator<Item = QId>,
+        S: FnMut(QId) -> bool,
+    {
+        self.reset(node_count);
+        self.stamp[start.index()] = self.gen;
+        self.queue.push_back(start);
+        self.drain(neighbors, stop);
+    }
+
+    /// Run a forward BFS from `start`, stopping at (and recording in
+    /// [`Self::stopped`]) any newly reached node for which `stop` returns `true`.
+    pub fn run_forward(&mut self, g: &Graph, start: QId, stop: impl FnMut(QId) -> bool) {
+        self.run_with(g.edges.len(), start, |u| g.edges[u.index()].iter().map(|&(v, _)| v), stop);
+    }
+
+    /// Resume the last forward BFS from its [`Self::stopped`] nodes without
+    /// stopping, extending [`Self::reached`] to full forward reachability while
+    /// leaving [`Self::stopped`] unchanged.
+    pub fn continue_forward(&mut self, g: &Graph) {
+        if self.stopped.is_empty() {
+            return;
         }
+        self.queue.extend(self.stopped.iter().copied());
+        self.drain(|u| g.edges[u.index()].iter().map(|&(v, _)| v), |_| false);
+    }
+
+    /// Run a reverse BFS from `target` over `rev`, stopping at (and recording in
+    /// [`Self::stopped`]) any newly reached node for which `stop` returns `true`.
+    pub fn run_reverse(&mut self, rev: &[Vec<QId>], target: QId, stop: impl FnMut(QId) -> bool) {
+        self.run_with(rev.len(), target, |u| rev[u.index()].iter().copied(), stop);
     }
 
     pub fn reached(&self, q: QId) -> bool {
         self.stamp.get(q.index()).copied() == Some(self.gen)
     }
 
-    pub fn visited(&self) -> &[QId] {
-        &self.visited
+    /// Nodes reached during the last search where the `stop` predicate returned `true`.
+    pub fn stopped(&self) -> &[QId] {
+        &self.stopped
     }
 }
 

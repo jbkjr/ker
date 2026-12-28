@@ -797,3 +797,38 @@ fn outer() {
     assert_eq!(owner_names(&r_bound), vec!["outer"]);
     assert_eq!(owner_names(&r_tuple), vec!["outer"]);
 }
+
+fn chained_tuple_closures_program(callee_def: &str, callee_name: &str) -> String {
+    use std::fmt::Write;
+    let mut src = String::new();
+    writeln!(src, "{callee_def}").unwrap();
+    writeln!(src, "fn o() -> Int {{").unwrap();
+    writeln!(src, "    let f0 = (fn(j) {{ j() }}, 0)").unwrap();
+    for i in 1..40 {
+        writeln!(src, "    let f{i} = (fn(j) {{ (f{prev}.0)(j) }}, 0)", prev = i - 1).unwrap();
+    }
+    writeln!(src, "    total fn t() -> Int {{ (f39.0)({callee_name}) }}").unwrap();
+    writeln!(src, "    t()").unwrap();
+    writeln!(src, "}}").unwrap();
+    src
+}
+
+#[test]
+fn objects_when_loop_reaches_closed_total_fn_through_chained_tuple_closures() {
+    let src = chained_tuple_closures_program("fn spin() -> Int { while true {}; 1 }", "spin");
+    let (_, res) = check_labels_off(&src);
+    assert!(res.unsupported.is_empty(), "unexpected unsupported: {:?}", res.unsupported);
+    assert_eq!(res.objections.len(), 1, "expected 1 objection: {:?}", res.objections);
+    assert_eq!(res.objections[0].owner_name, "t");
+    assert_eq!(res.objections[0].seed.kind, SeedKind::While);
+    assert_eq!(res.objections[0].seed_line, 1);
+}
+
+#[test]
+fn accepts_finishing_fn_passed_through_chained_tuple_closures() {
+    let src = chained_tuple_closures_program("fn one() -> Int { 1 }", "one");
+    let (_, with_labels) = check_with_labels(&src);
+    assert!(with_labels.is_accepted(), "expected pass with labels accepted, got {:?}", with_labels);
+    let (_, labels_off) = check_labels_off(&src);
+    assert!(labels_off.is_accepted(), "expected pass with labels off accepted, got {:?}", labels_off);
+}
