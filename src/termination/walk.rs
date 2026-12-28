@@ -1942,25 +1942,11 @@ impl<'a> BodyWalker<'a> {
                 let Some(resume_fn) = self.build_resume_fn(b, e.span) else {
                     return QTy::Plain;
                 };
-                let ctx = QualCtx {
-                    r: self.r,
-                    t: self.t,
-                    gen_map: &self.gen_map,
-                    must_finish: self.must_finish,
-                    source: self.source,
-                    span: e.span,
-                    line: self.line(e.span),
-                    decl_args: None,
-                };
-                let tys: Rc<[Ty]> = match self.t.expr_types.get(&e.id) {
-                    Some(Ty::Con(TyCon::Cont, inner)) => {
-                        inner.iter().map(|t| ctx.recorded(t)).collect()
-                    }
-                    _ => Rc::from([]),
-                };
+                // Without recorded identities: only those of effect labels and of
+                // the arguments of data types are ever read.
                 return QTy::Con {
                     con: TyCon::Cont,
-                    args: QArgs { nodes: vec![QArg::Ty(resume_fn)], tys },
+                    args: QArgs { nodes: vec![QArg::Ty(resume_fn)], tys: Rc::from([]) },
                 };
             }
         }

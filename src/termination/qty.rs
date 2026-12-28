@@ -356,7 +356,7 @@ impl QArg {
 pub struct QArgs {
     pub nodes: Vec<QArg>,
     /// `QualCtx::recorded` of each argument. In the type of a named handler the
-    /// last entry is the instance, which has no node.
+    /// last entry is the instance, which has no node. The value `resume` has none.
     pub tys: Rc<[Ty]>,
 }
 
