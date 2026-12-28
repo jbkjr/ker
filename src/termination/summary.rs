@@ -581,8 +581,9 @@ pub fn build_builtin_summary(
         return Err(Unsupported::new("callback_builtin", line));
     }
     // A private built-in is the library's own plumbing: its declared type
-    // need not say where a value it is given ends up, and no program can
-    // name it. The library function in front of it carries the declaration.
+    // need not say where a value it is given ends up. Only the prelude can
+    // name it, because `std` does not export its module, and the library
+    // function in front of it carries the declaration.
     if bf.module == Some(STD_PRIVATE_SUB) {
         return Err(Unsupported::new("private_builtin", line));
     }
