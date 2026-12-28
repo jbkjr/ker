@@ -7,6 +7,7 @@
 //! every unhandled construct reports an explicit `Unsupported`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::ast::*;
 use crate::ids::{CtorId, DefId, TypeId};
@@ -667,19 +668,7 @@ impl<'a> BodyWalker<'a> {
     }
 
     fn walk_assign(&mut self, target: &Place, op: Option<AssignOp>, value: &Expr, span: Span) {
-        if !target.segs.is_empty() {
-            self.note_unsupported("assign_place", span);
-            return;
-        }
-        if op.is_some() {
-            self.note_unsupported("assign_compound", span);
-            return;
-        }
         let prev_unsup = self.unsupported.len();
-        let val_qty = self.walk_expr(value);
-        if self.unsupported.len() > prev_unsup {
-            return;
-        }
         let root_binder = match self.r.res.get(&target.id).copied() {
             Some(Res::Local(LocalId(b))) => b,
             _ => {
@@ -687,11 +676,46 @@ impl<'a> BodyWalker<'a> {
                 return;
             }
         };
-        let Some(cell_qty) = self.env.get(&root_binder).cloned() else {
+        let Some(mut cur) = self.env.get(&root_binder).cloned() else {
             self.note_unsupported("unknown_local", target.name_span);
             return;
         };
-        self.fit(&val_qty, &cell_qty, EdgeWhy::Assign(span), span);
+        for seg in &target.segs {
+            match seg {
+                PlaceSeg::Field(name, sp) => {
+                    cur = self.step_field(&cur, name, *sp);
+                    if self.unsupported.len() > prev_unsup {
+                        return;
+                    }
+                }
+                PlaceSeg::Index(ix) => {
+                    let _ = self.walk_expr(ix);
+                    if self.unsupported.len() > prev_unsup {
+                        return;
+                    }
+                    cur = self.step_place_index(&cur, ix.span);
+                    if self.unsupported.len() > prev_unsup {
+                        return;
+                    }
+                }
+            }
+        }
+        let val_qty = self.walk_expr(value);
+        if self.unsupported.len() > prev_unsup {
+            return;
+        }
+        let rhs_qty = match op {
+            None => val_qty,
+            Some(AssignOp::Add | AssignOp::Sub | AssignOp::Mul | AssignOp::Div) => {
+                let res =
+                    self.walk_trait_op(target.id, span, &[&cur, &val_qty], "binary_trait_fn_type");
+                if self.unsupported.len() > prev_unsup {
+                    return;
+                }
+                res
+            }
+        };
+        self.fit(&rhs_qty, &cur, EdgeWhy::Assign(span), span);
     }
 
     /// The value a name resolves to once inference has redirected it by the
@@ -812,6 +836,60 @@ impl<'a> BodyWalker<'a> {
             return QTy::Plain;
         };
         self.open_ctor_field(ctor, fi, args, span)
+    }
+
+    /// Step into one field (tuple position, record field, or struct field) of
+    /// `base_qty`. Shared by field reads and place field segments.
+    fn step_field(&mut self, base_qty: &QTy, name: &str, span: Span) -> QTy {
+        match base_qty {
+            QTy::Tuple(elems) => match name.parse::<usize>() {
+                Ok(idx) if idx < elems.len() => elems[idx].clone(),
+                _ => {
+                    self.note_unsupported("tuple_field_mismatch", span);
+                    QTy::Plain
+                }
+            },
+            QTy::Record(row) => match row.fields.get(&field_label(name)) {
+                Some(ft) => ft.clone(),
+                None => {
+                    self.note_unsupported("record_field_missing", span);
+                    QTy::Plain
+                }
+            },
+            QTy::Con { con: TyCon::Adt(tid), args } => {
+                self.open_struct_field(*tid, args, name, span)
+            }
+            QTy::Plain | QTy::Param(_) | QTy::Fn { .. } | QTy::Array(_) | QTy::Con { .. } => {
+                self.note_unsupported("field_access_mismatch", span);
+                QTy::Plain
+            }
+        }
+    }
+
+    /// Step into an indexed place segment: array element or prelude `Dict`
+    /// value argument. Any other indexed type reports `index_set_trait`.
+    fn step_place_index(&mut self, base_qty: &QTy, span: Span) -> QTy {
+        match base_qty {
+            QTy::Array(elem) => (**elem).clone(),
+            QTy::Con { con: TyCon::Adt(tid), args } if is_prelude_dict(self.r, *tid) => {
+                match args.get(1) {
+                    Some(QArg::Ty(val)) => val.clone(),
+                    _ => {
+                        self.note_unsupported("malformed_dict_type", span);
+                        QTy::Plain
+                    }
+                }
+            }
+            QTy::Plain
+            | QTy::Param(_)
+            | QTy::Fn { .. }
+            | QTy::Tuple(_)
+            | QTy::Record(_)
+            | QTy::Con { .. } => {
+                self.note_unsupported("index_set_trait", span);
+                QTy::Plain
+            }
+        }
     }
 
     fn open_ctor_field(&mut self, ctor: CtorId, field: usize, args: &[QArg], span: Span) -> QTy {
@@ -1157,13 +1235,11 @@ impl<'a> BodyWalker<'a> {
                     self.note_unsupported("field_not_part_read", e.span);
                     return QTy::Plain;
                 }
-                let base_ty = self.t.expr_types.get(&base.id);
-                let tuple_base = matches!(base_ty, Some(Ty::Tuple(_)));
                 if matches!(base_qty, QTy::Plain) {
                     // A base with parts that never arrives (`(return 1).x`)
                     // is read through the type recorded for it.
                     let Some(base_ty @ (Ty::Tuple(_) | Ty::Record(_) | Ty::Con(TyCon::Adt(_), _))) =
-                        base_ty.cloned()
+                        self.t.expr_types.get(&base.id).cloned()
                     else {
                         self.note_unsupported("field_access_mismatch", e.span);
                         return QTy::Plain;
@@ -1173,33 +1249,7 @@ impl<'a> BodyWalker<'a> {
                         return QTy::Plain;
                     }
                 }
-                if tuple_base {
-                    if let Ok(idx) = name.parse::<usize>() {
-                        return match base_qty {
-                            QTy::Tuple(mut elems) if idx < elems.len() => elems.swap_remove(idx),
-                            _ => {
-                                self.note_unsupported("tuple_field_mismatch", e.span);
-                                QTy::Plain
-                            }
-                        };
-                    }
-                }
-                match base_qty {
-                    QTy::Record(mut row) => match row.fields.remove(&field_label(name)) {
-                        Some(ft) => ft,
-                        None => {
-                            self.note_unsupported("record_field_missing", e.span);
-                            QTy::Plain
-                        }
-                    },
-                    QTy::Con { con: TyCon::Adt(tid), args } => {
-                        self.open_struct_field(tid, &args, name, e.span)
-                    }
-                    _ => {
-                        self.note_unsupported("field_access_mismatch", e.span);
-                        QTy::Plain
-                    }
-                }
+                self.step_field(&base_qty, name, e.span)
             }
             ExprKind::Record(fields) => {
                 let mut map = BTreeMap::new();
@@ -1209,7 +1259,7 @@ impl<'a> BodyWalker<'a> {
                         self.note_unsupported("duplicate_record_field", f.name_span);
                     }
                 }
-                QTy::Record(QRow { fields: map, tail: None })
+                QTy::Record(Rc::new(QRow { fields: map, tail: None }))
             }
             ExprKind::RecordUpdate(base, fields) => {
                 let base_qty = self.walk_expr(base);
@@ -1735,7 +1785,7 @@ impl<'a> BodyWalker<'a> {
                 QTy::Plain
             }
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Concat => {
-                self.walk_trait_op(e, &[&lq, &rq], "binary_trait_fn_type")
+                self.walk_trait_op(e.id, e.span, &[&lq, &rq], "binary_trait_fn_type")
             }
             BinOp::MatMul => {
                 self.note_unsupported("matmul", e.span);
@@ -1749,21 +1799,31 @@ impl<'a> BodyWalker<'a> {
         let iq = self.walk_expr(inner);
         match op {
             UnOp::Not => QTy::Plain,
-            UnOp::Neg => self.walk_trait_op(e, &[&iq], "unary_trait_fn_type"),
+            UnOp::Neg => self.walk_trait_op(e.id, e.span, &[&iq], "unary_trait_fn_type"),
         }
     }
 
     /// Check an operator resolved through a trait method (arithmetic, `++`,
-    /// unary `-`): reject function-typed operands, missing or non-method
-    /// instances, and non-total trait methods, then return the qualified
-    /// result type.
-    fn walk_trait_op(&mut self, e: &Expr, operands: &[&QTy], fn_type_kind: &'static str) -> QTy {
+    /// unary `-`, or compound assignment `op=`): reject function-typed
+    /// operands, missing or non-method instances, and non-total trait methods,
+    /// then return the qualified result type from `insts[id]`.
+    fn walk_trait_op(
+        &mut self,
+        id: NodeId,
+        span: Span,
+        operands: &[&QTy],
+        fn_type_kind: &'static str,
+    ) -> QTy {
         if operands.iter().any(|q| q.contains_fn()) {
-            self.note_unsupported(fn_type_kind, e.span);
+            self.note_unsupported(fn_type_kind, span);
             return QTy::Plain;
         }
-        let Some(Target::Value(ValueRef::Method(tr, mi))) = self.t.insts.get(&e.id).map(|i| i.target) else {
-            self.note_unsupported("op_missing_trait_inst", e.span);
+        let Some(inst) = self.t.insts.get(&id) else {
+            self.note_unsupported("op_missing_trait_inst", span);
+            return QTy::Plain;
+        };
+        let Target::Value(ValueRef::Method(tr, mi)) = inst.target else {
+            self.note_unsupported("op_missing_trait_inst", span);
             return QTy::Plain;
         };
         let is_total = self
@@ -1773,14 +1833,23 @@ impl<'a> BodyWalker<'a> {
             .get(mi as usize)
             .is_some_and(|m| m.is_total);
         if !is_total {
-            self.note_unsupported("op_non_total_trait", e.span);
+            self.note_unsupported("op_non_total_trait", span);
             return QTy::Plain;
         }
-        let Some(res_ty) = self.expr_ty(e.id, e.span) else {
-            return QTy::Plain;
+        let res_ty = match &inst.ty {
+            Ty::Fn(_, ret, _) => (**ret).clone(),
+            _ => {
+                self.note_unsupported("op_non_fn_inst", span);
+                return QTy::Plain;
+            }
         };
-        self.qualify(&res_ty, None, e.span)
+        self.qualify(&res_ty, None, span)
     }
+}
+
+fn is_prelude_dict(r: &Resolved, tid: TypeId) -> bool {
+    let ti = r.ty(tid);
+    r.modules[ti.module].is_std() && ti.name == "Dict"
 }
 
 fn written_contains_fn(w: &WrittenTy) -> bool {
