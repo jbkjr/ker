@@ -5,11 +5,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use crate::ids::{CtorId, OpId};
+use crate::ids::{CtorId, EffectId, OpId};
 use crate::infer::{ParamFlow, Typed, WrittenArg, WrittenRow, WrittenTy};
 use crate::resolve::Resolved;
 use crate::span::{SourceId, Span};
-use crate::types::{field_label, Kind, Ty, TyCon, DIVERGE, FIELD_PREFIX};
+use crate::types::{field_label, label_base, Kind, Ty, TyCon, DIVERGE, FIELD_PREFIX, FOREIGN_UNSYNC};
 
 use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind};
 use super::Unsupported;
@@ -22,24 +22,6 @@ pub fn zonk_ty(t: &Typed, ty: &Ty) -> Ty {
 /// Resolve a slice of recorded types through `Typed.subst`.
 pub fn zonk_tys(t: &Typed, tys: &[Ty]) -> Vec<Ty> {
     tys.iter().map(|ty| zonk_ty(t, ty)).collect()
-}
-
-/// Whether `label` belongs to the internal effect used for a captured `var`
-/// (`Resolved.local_state_effect`).
-fn is_local_state_label(r: &Resolved, label: &str) -> bool {
-    r.effect_of_label(label) == Some(r.local_state_effect)
-}
-
-/// Reject any effect label carrying type/row arguments in an effect row type,
-/// passing over the captured `var` effect (`Resolved.local_state_effect`).
-pub fn check_effect_row_ty(r: &Resolved, ty: &Ty, line: usize) -> Result<(), Unsupported> {
-    let (labels, _tail) = ty.row_parts();
-    for (label, args) in &labels {
-        if !args.is_empty() && !is_local_state_label(r, label) {
-            return Err(Unsupported::new("parametric_effect", line));
-        }
-    }
-    Ok(())
 }
 
 /// What tells two labels of one effect apart: a type without its effects,
@@ -77,6 +59,8 @@ pub fn identity(ty: &Ty) -> Ty {
 pub struct UseArgs {
     /// Qualified nodes for `Kind::Type` and `Kind::RecordRow` parameters.
     pub nodes: HashMap<u32, QArg>,
+    /// Qualified effect rows for `Kind::EffectRow` parameters.
+    pub rows: HashMap<u32, Rc<ERow>>,
     /// Recorded identity (`QualCtx::recorded`) for every parameter kind.
     pub tys: HashMap<u32, Ty>,
 }
@@ -91,30 +75,27 @@ pub fn qualify_type_args(
 ) -> Result<UseArgs, Unsupported> {
     let mut use_args = UseArgs::default();
     for (i, &(param_idx, kind)) in params.iter().enumerate() {
+        let Some(t) = inst_args.get(i) else {
+            return Err(Unsupported::new("missing_inst_arg", ctx.line));
+        };
         match kind {
             Kind::Type => {
-                let Some(t) = inst_args.get(i) else {
-                    return Err(Unsupported::new("missing_inst_arg", ctx.line));
-                };
                 let q = qualify_ty(t, None, ctx, g)?;
                 use_args.nodes.insert(param_idx, QArg::Ty(q));
-                use_args.tys.insert(param_idx, ctx.recorded(t));
             }
             Kind::EffectRow => {
-                if let Some(t) = inst_args.get(i) {
-                    check_effect_row_ty(ctx.r, t, ctx.line)?;
-                    use_args.tys.insert(param_idx, ctx.recorded(t));
+                let row = qualify_effect_row(t, None, ctx, g)?;
+                if !row.labels.is_empty() {
+                    return Err(Unsupported::new("parametric_effect", ctx.line));
                 }
+                use_args.rows.insert(param_idx, Rc::new(row));
             }
             Kind::RecordRow => {
-                let Some(t) = inst_args.get(i) else {
-                    return Err(Unsupported::new("missing_inst_arg", ctx.line));
-                };
                 let row = qualify_record_row(t, None, false, ctx, g)?;
                 use_args.nodes.insert(param_idx, QArg::RecordRow(row));
-                use_args.tys.insert(param_idx, ctx.recorded(t));
             }
         }
+        use_args.tys.insert(param_idx, ctx.recorded(t));
     }
     Ok(use_args)
 }
@@ -288,13 +269,88 @@ impl QRow {
     }
 }
 
+/// An effect label with arguments (nodes and recorded type identities).
+#[derive(Clone, Debug)]
+pub struct ELabel {
+    pub effect: EffectId,
+    pub args: QArgs,
+}
+
+/// An effect row: its unnamed labels that carry arguments, innermost first,
+/// and its open row variable parameter index if any.
+#[derive(Clone, Debug, Default)]
+pub struct ERow {
+    pub labels: Vec<ELabel>,
+    pub tail: Option<u32>,
+}
+
+impl ERow {
+    /// Collect all qualifier slots inside the row's label arguments in order,
+    /// always with `Dir::Both` (given and taken).
+    pub fn collect_slots(&self, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
+        for label in &self.labels {
+            for arg in &label.args.nodes {
+                arg.collect_slots(Dir::Both, param_flow, out);
+            }
+        }
+    }
+
+    /// Instantiate each label's arguments and splice an owned tail variable
+    /// from `use_args.rows` behind the row's own labels, in order.
+    pub fn instantiate(
+        &self,
+        slot_map: &HashMap<QId, QId>,
+        use_args: &UseArgs,
+        owned_params: &[(u32, Kind)],
+        line: usize,
+    ) -> Result<ERow, Unsupported> {
+        let mut labels = Vec::with_capacity(self.labels.len());
+        for label in &self.labels {
+            labels.push(ELabel {
+                effect: label.effect,
+                args: label.args.instantiate(slot_map, use_args, owned_params, line)?,
+            });
+        }
+        let tail = match self.tail {
+            None => None,
+            Some(i) => {
+                if let Some(extra) = use_args.rows.get(&i) {
+                    labels.extend(extra.labels.iter().cloned());
+                    extra.tail
+                } else if owned_params.iter().any(|&(idx, k)| idx == i && k == Kind::EffectRow) {
+                    return Err(Unsupported::new("missing_inst_arg", line));
+                } else {
+                    Some(i)
+                }
+            }
+        };
+        Ok(ERow { labels, tail })
+    }
+}
+
 /// One argument of a qualified type constructor (`QTy::Con`) or effect label,
 /// classified by parameter kind.
 #[derive(Clone, Debug)]
 pub enum QArg {
     Ty(QTy),
-    EffectRow(QId),
+    EffectRow(QId, Rc<ERow>),
     RecordRow(QRow),
+}
+
+impl QArg {
+    /// Collect every qualifier slot occurring in `self` with flow direction
+    /// `dir`. Label arguments carried inside an effect-row argument are always
+    /// collected with `Dir::Both`.
+    pub fn collect_slots(&self, dir: Dir, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
+        match self {
+            QArg::Ty(t) => t.collect_slots(dir, param_flow, out),
+            QArg::EffectRow(q, row) => {
+                out.push((*q, dir));
+                row.collect_slots(param_flow, out);
+            }
+            QArg::RecordRow(row) => row.collect_slots(dir, param_flow, out),
+        }
+    }
 }
 
 /// Type arguments: a node for each, and the recorded type identity each was
@@ -329,7 +385,10 @@ impl QArgs {
             .iter()
             .map(|a| match a {
                 QArg::Ty(t) => Ok(QArg::Ty(t.instantiate(slot_map, use_args, owned_params, line)?)),
-                QArg::EffectRow(q) => Ok(QArg::EffectRow(*slot_map.get(q).unwrap_or(q))),
+                QArg::EffectRow(q, row) => Ok(QArg::EffectRow(
+                    *slot_map.get(q).unwrap_or(q),
+                    Rc::new(row.instantiate(slot_map, use_args, owned_params, line)?),
+                )),
                 QArg::RecordRow(row) => Ok(QArg::RecordRow(row.instantiate(
                     slot_map,
                     use_args,
@@ -395,11 +454,12 @@ pub enum QTy {
     Plain,
     /// Quantified type parameter (`Gen(idx)`) inside a generic body or summary.
     Param(u32),
-    /// Function type `(params) -> ret ! own`.
+    /// Function type `(params) -> ret ! own` with its effect row.
     Fn {
         params: Vec<QTy>,
         ret: Box<QTy>,
         own: QId,
+        row: Rc<ERow>,
     },
     /// Tuple `(T0, T1, ...)`.
     Tuple(Vec<QTy>),
@@ -422,12 +482,13 @@ impl QTy {
     pub fn collect_slots(&self, dir: Dir, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
         match self {
             QTy::Plain | QTy::Param(_) => {}
-            QTy::Fn { params, ret, own } => {
+            QTy::Fn { params, ret, own, row } => {
                 let pdir = dir.flip();
                 for p in params {
                     p.collect_slots(pdir, param_flow, out);
                 }
                 ret.collect_slots(dir, param_flow, out);
+                row.collect_slots(param_flow, out);
                 out.push((*own, dir));
             }
             QTy::Tuple(items) => {
@@ -439,11 +500,7 @@ impl QTy {
             QTy::Con { con, args } => {
                 for (i, arg) in args.nodes.iter().enumerate() {
                     let arg_dir = dir.combine(con_param_dir(*con, i, param_flow));
-                    match arg {
-                        QArg::Ty(t) => t.collect_slots(arg_dir, param_flow, out),
-                        QArg::EffectRow(q) => out.push((*q, arg_dir)),
-                        QArg::RecordRow(row) => row.collect_slots(arg_dir, param_flow, out),
-                    }
+                    arg.collect_slots(arg_dir, param_flow, out);
                 }
             }
             QTy::Record(row) => row.collect_slots(dir, param_flow, out),
@@ -476,13 +533,14 @@ impl QTy {
                     QTy::Param(*i)
                 }
             }
-            QTy::Fn { params, ret, own } => QTy::Fn {
+            QTy::Fn { params, ret, own, row } => QTy::Fn {
                 params: params
                     .iter()
                     .map(|p| p.instantiate(slot_map, use_args, owned_params, line))
                     .collect::<Result<Vec<_>, _>>()?,
                 ret: Box::new(ret.instantiate(slot_map, use_args, owned_params, line)?),
                 own: *slot_map.get(own).unwrap_or(own),
+                row: Rc::new(row.instantiate(slot_map, use_args, owned_params, line)?),
             },
             QTy::Tuple(items) => QTy::Tuple(
                 items
@@ -517,7 +575,7 @@ impl QTy {
             QTy::Array(elem) => elem.contains_fn(),
             QTy::Con { args, .. } => args.nodes.iter().any(|a| match a {
                 QArg::Ty(t) => t.contains_fn(),
-                QArg::EffectRow(_) => true,
+                QArg::EffectRow(_, _) => true,
                 QArg::RecordRow(row) => row.contains_fn(),
             }),
             QTy::Record(row) => row.contains_fn(),
@@ -533,7 +591,7 @@ impl QTy {
             QTy::Array(elem) => elem.is_plain(),
             QTy::Con { args, .. } => args.nodes.iter().all(|a| match a {
                 QArg::Ty(t) => t.is_plain(),
-                QArg::EffectRow(_) => false,
+                QArg::EffectRow(_, _) => false,
                 QArg::RecordRow(row) => row.is_plain(),
             }),
             QTy::Record(row) => row.is_plain(),
@@ -577,17 +635,6 @@ impl<'a> QualCtx<'a> {
         }))
     }
 
-    /// Check that a written row contains no parametric effect label arguments.
-    /// The captured `var` effect has no exception here: no program can write it.
-    pub fn check_written_row(&self, wr: &WrittenRow) -> Result<(), Unsupported> {
-        for (_, args) in &wr.labels {
-            if !args.is_empty() {
-                return Err(Unsupported::new("parametric_effect", self.line));
-            }
-        }
-        Ok(())
-    }
-
     /// Resolve an effect-row variable tail (`Gen(k)`, or a body variable in
     /// `gen_map`) to its shared qualifier node in `decl_args`.
     pub fn decl_effect_row(&self, tail: Option<&Ty>) -> Result<QId, Unsupported> {
@@ -600,10 +647,103 @@ impl<'a> QualCtx<'a> {
             _ => None,
         };
         match idx.and_then(|k| decl_args.nodes.get(k as usize)) {
-            Some(QArg::EffectRow(q)) => Ok(*q),
+            Some(QArg::EffectRow(q, _)) => Ok(*q),
             _ => Err(Unsupported::new("decl_arg_mismatch", self.line)),
         }
     }
+}
+
+/// Read an effect row into its unnamed labels with arguments and its row
+/// variable.
+///
+/// Drops internal labels nobody writes (`Diverge`, `Foreign~unsync`, and the
+/// captured `var` effect). When `written` is given, verifies that the written
+/// prefix matches the leading labels of `row` in name and arity (and that a
+/// closed written row has no extra labels) before reading marks onto the
+/// written prefix only; labels brought by a solved open tail are read without
+/// marks. Labels without arguments and instanced labels of named handlers are
+/// skipped.
+pub fn qualify_effect_row(
+    row: &Ty,
+    written: Option<&WrittenRow>,
+    ctx: &mut QualCtx<'_>,
+    g: &mut Graph,
+) -> Result<ERow, Unsupported> {
+    let (mut labels, tail) = row.row_parts();
+    let local_state_base = label_base(&ctx.r.effect(ctx.r.local_state_effect).label).0;
+    labels.retain(|(l, _)| {
+        let base = label_base(l).0;
+        base != DIVERGE && base != FOREIGN_UNSYNC && base != local_state_base
+    });
+
+    if let Some(wr) = written {
+        if labels.len() < wr.labels.len() {
+            return Err(Unsupported::new("written_shape_mismatch", ctx.line));
+        }
+        for ((l, args), (wl, wargs)) in labels.iter().zip(&wr.labels) {
+            if l != wl || args.len() != wargs.len() {
+                return Err(Unsupported::new("written_shape_mismatch", ctx.line));
+            }
+        }
+        if wr.tail.is_none() && labels.len() > wr.labels.len() {
+            return Err(Unsupported::new("written_shape_mismatch", ctx.line));
+        }
+    }
+
+    let mut elabels = Vec::new();
+    let mut saw_named_parametric = false;
+    for (idx, (l, args)) in labels.iter().enumerate() {
+        if args.is_empty() {
+            continue;
+        }
+        if label_base(l).1 {
+            saw_named_parametric = true;
+            continue;
+        }
+        let Some(effect) = ctx.r.effect_by_label(l) else {
+            return Err(Unsupported::new("unknown_effect_label", ctx.line));
+        };
+        let param_kinds = &ctx.r.effect(effect).param_kinds;
+        if args.len() != param_kinds.len() {
+            return Err(Unsupported::new("malformed_effect_label", ctx.line));
+        }
+        let marks = written.and_then(|wr| wr.labels.get(idx)).map(|(_, wa)| wa.as_slice());
+        let qargs = qualify_args(args, param_kinds, marks, ctx, g)?;
+        elabels.push(ELabel { effect, args: qargs });
+    }
+    if written.is_some() && (!elabels.is_empty() || saw_named_parametric) {
+        return Err(Unsupported::new("parametric_effect", ctx.line));
+    }
+
+    let qtail = match tail {
+        Ty::RowEmpty => None,
+        Ty::Error => return Err(Unsupported::new("error_type", ctx.line)),
+        Ty::Gen(i) => match ctx.decl_args {
+            None => Some(i),
+            Some(decl_args) => match decl_args.nodes.get(i as usize) {
+                Some(QArg::EffectRow(_, more)) => {
+                    elabels.extend(more.labels.iter().cloned());
+                    more.tail
+                }
+                _ => return Err(Unsupported::new("decl_arg_mismatch", ctx.line)),
+            },
+        },
+        Ty::Var(_) | Ty::Rigid(_) => match (ctx.gen_map.get(&tail).copied(), ctx.decl_args) {
+            (Some(i), None) => Some(i),
+            (Some(i), Some(decl_args)) => match decl_args.nodes.get(i as usize) {
+                Some(QArg::EffectRow(_, more)) => {
+                    elabels.extend(more.labels.iter().cloned());
+                    more.tail
+                }
+                _ => return Err(Unsupported::new("decl_arg_mismatch", ctx.line)),
+            },
+            (None, Some(_)) => return Err(Unsupported::new("decl_type_var_unnamed", ctx.line)),
+            (None, None) => None,
+        },
+        _ => return Err(Unsupported::new("malformed_effect_row", ctx.line)),
+    };
+
+    Ok(ERow { labels: elabels, tail: qtail })
 }
 
 /// Qualify type arguments by the kinds of their parameters, keeping the
@@ -637,12 +777,13 @@ pub fn qualify_args(
                         return Err(Unsupported::new("written_shape_mismatch", ctx.line));
                     }
                 }
-                check_effect_row_ty(ctx.r, arg_ty, ctx.line)?;
+                let erow = Rc::new(qualify_effect_row(arg_ty, None, ctx, g)?);
+                if !erow.labels.is_empty() {
+                    return Err(Unsupported::new("parametric_effect", ctx.line));
+                }
                 let q = if ctx.decl_args.is_some() {
                     let (labels, tail) = arg_ty.row_parts();
-                    let has_div = labels
-                        .iter()
-                        .any(|(l, _)| crate::types::label_base(l).0 == DIVERGE);
+                    let has_div = labels.iter().any(|(l, _)| label_base(l).0 == DIVERGE);
                     if has_div {
                         return Err(Unsupported::new("decl_arg_mismatch", ctx.line));
                     }
@@ -650,7 +791,7 @@ pub fn qualify_args(
                 } else {
                     g.fresh()
                 };
-                nodes.push(QArg::EffectRow(q));
+                nodes.push(QArg::EffectRow(q, erow));
             }
             Kind::RecordRow => {
                 match warg {
@@ -730,7 +871,7 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
             }
             Ok(QTy::Tuple(out))
         }
-        Ty::Fn(params, ret, _row) => {
+        Ty::Fn(params, ret, row) => {
             let (wparams, wret, wmark) = match written {
                 None => (None, None, None),
                 Some(WrittenTy::Fn { params: wp, ret: wr, is_total, row: wrw })
@@ -746,6 +887,8 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 qparams.push(qualify_ty(p, wp, ctx, g)?);
             }
             let qret = qualify_ty(ret, wret, ctx, g)?;
+            let wrow_opt = wmark.and_then(|(_, wrow)| wrow);
+            let qrow = Rc::new(qualify_effect_row(row, wrow_opt, ctx, g)?);
             let own = match wmark {
                 // A declaration read without its body has only what is
                 // written to go by, so a function type nobody wrote is
@@ -755,9 +898,6 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 }
                 None => g.fresh(),
                 Some((is_total, wrow)) => {
-                    if let Some(wr) = wrow {
-                        ctx.check_written_row(wr)?;
-                    }
                     let mark = classify_written_mark(is_total, wrow, false)
                         .map_err(|kind| Unsupported::new(kind, ctx.line))?;
                     if let (Some(_), true, None) = (ctx.decl_args, mark.is_open, mark.seed) {
@@ -776,7 +916,7 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                     }
                 }
             };
-            Ok(QTy::Fn { params: qparams, ret: Box::new(qret), own })
+            Ok(QTy::Fn { params: qparams, ret: Box::new(qret), own, row: qrow })
         }
         Ty::Con(con, args) => match con {
             TyCon::Unit => match written {

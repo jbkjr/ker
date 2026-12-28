@@ -8,12 +8,13 @@ use crate::ids::{BuiltinId, CtorId, DefId, OpId};
 use crate::infer::{ParamFlow, Typed, WrittenKey, WrittenRow, WrittenTy};
 use crate::resolve::{BuiltinFn, Resolved, ValueRef, DEFAULT_PREFIX, STD_PRIVATE_SUB};
 use crate::span::{SourceId, Span};
-use crate::types::{Kind, Ty, TyCon};
+use crate::types::{Kind, Ty, TyCon, FIELD_PREFIX};
 
 use super::graph::{EdgeWhy, Graph, LoopReach, QId, Reached, Search, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
-    check_effect_row_ty, classify_written_mark, declared_field, declared_op_type, qualify_ty,
-    qualify_type_args, zonk_ty, zonk_tys, Dir, OpSlot, QArg, QArgs, QRow, QTy, QualCtx, UseArgs,
+    classify_written_mark, declared_field, declared_op_type, qualify_effect_row, qualify_ty,
+    qualify_type_args, zonk_ty, zonk_tys, Dir, ELabel, ERow, OpSlot, QArg, QArgs, QRow, QTy,
+    QualCtx, UseArgs,
 };
 use super::Unsupported;
 
@@ -328,7 +329,10 @@ fn init_decl_params(param_kinds: &[Kind], cg: &mut Graph) -> (Vec<(u32, Kind)>, 
         tys.push(Ty::Gen(idx));
         match kind {
             Kind::Type => nodes.push(QArg::Ty(QTy::Param(idx))),
-            Kind::EffectRow => nodes.push(QArg::EffectRow(cg.fresh())),
+            Kind::EffectRow => nodes.push(QArg::EffectRow(
+                cg.fresh(),
+                Rc::new(ERow { labels: Vec::new(), tail: Some(idx) }),
+            )),
             Kind::RecordRow => nodes.push(QArg::RecordRow(QRow {
                 fields: BTreeMap::new(),
                 tail: Some(idx),
@@ -394,6 +398,19 @@ struct FnDeclSpec<'a> {
     name_span: Span,
 }
 
+/// Whether `ty` contains an effect label with arguments (excluding record fields).
+fn ty_has_parametric_effect(ty: &Ty) -> bool {
+    let mut found = false;
+    ty.walk(&mut |x| {
+        if let Ty::RowExt(l, args, _) = x {
+            if !args.is_empty() && !l.starts_with(FIELD_PREFIX) {
+                found = true;
+            }
+        }
+    });
+    found
+}
+
 /// Build the solved summary of a bodyless function (a library function or a
 /// built-in) from its declared scheme and written marks.
 fn build_fn_decl_summary(
@@ -402,6 +419,12 @@ fn build_fn_decl_summary(
     spec: FnDeclSpec<'_>,
     line: usize,
 ) -> Result<Summary, Unsupported> {
+    if spec.param_tys.iter().any(ty_has_parametric_effect)
+        || ty_has_parametric_effect(spec.ret_ty)
+        || ty_has_parametric_effect(spec.row_ty)
+    {
+        return Err(Unsupported::new("parametric_effect", line));
+    }
     let mut cg = Graph::new();
     let sink = cg.fresh();
     let (params, decl_args) = init_decl_params(spec.param_kinds, &mut cg);
@@ -440,8 +463,8 @@ fn build_fn_decl_summary(
         qualify_ty(spec.ret_ty, spec.wret, &mut ctx, &mut cg)?
     };
 
-    let own = {
-        let ctx = QualCtx {
+    let (own, qrow) = {
+        let mut ctx = QualCtx {
             r,
             t,
             gen_map: &spec.gen_map,
@@ -451,11 +474,10 @@ fn build_fn_decl_summary(
             line,
             decl_args: Some(&decl_args),
         };
-        // The declaration's whole row, written or inferred.
-        check_effect_row_ty(r, spec.row_ty, line)?;
+        let qrow = Rc::new(qualify_effect_row(spec.row_ty, spec.wrow, &mut ctx, &mut cg)?);
         let mark = classify_written_mark(spec.is_total, spec.wrow, true)
             .map_err(|kind| Unsupported::new(kind, line))?;
-        if !spec.is_total {
+        let own = if !spec.is_total {
             let q = cg.fresh();
             let (kind, span) = if spec.wrow.is_some_and(|wr| wr.has_diverge) {
                 (SeedKind::WrittenDiverge, spec.row_span)
@@ -483,10 +505,11 @@ fn build_fn_decl_summary(
                 Ty::RowEmpty => QId::FINISHES,
                 tail => ctx.decl_effect_row(Some(&tail))?,
             }
-        }
+        };
+        (own, qrow)
     };
 
-    let interface = QTy::Fn { params: qparams, ret: Box::new(qret), own };
+    let interface = QTy::Fn { params: qparams, ret: Box::new(qret), own, row: qrow };
     finish_decl_summary(
         spec.origin,
         interface,
@@ -716,6 +739,7 @@ pub fn build_ctor_summary(
         params: qfields,
         ret: Box::new(QTy::Con { con: TyCon::Adt(ci.type_id), args: decl_args }),
         own: QId::FINISHES,
+        row: Rc::new(ERow::default()),
     };
     finish_decl_summary(
         SummaryOrigin::Value(ValueRef::Ctor(ctor)),
@@ -773,10 +797,24 @@ pub fn build_op_summary(
     }
     let qret = declared_op_type(op, OpSlot::Result, &decl_args, &ctx, &mut cg)?;
 
+    let np = eff.param_kinds.len();
+    let row = if np == 0 {
+        Rc::new(ERow::default())
+    } else {
+        let label_args = QArgs {
+            nodes: decl_args.nodes[..np].to_vec(),
+            tys: Rc::from(&decl_args.tys[..np]),
+        };
+        Rc::new(ERow {
+            labels: vec![ELabel { effect: op_info.effect, args: label_args }],
+            tail: None,
+        })
+    };
     let interface = QTy::Fn {
         params: qparams,
         ret: Box::new(qret),
         own: QId::FINISHES,
+        row,
     };
     finish_decl_summary(
         SummaryOrigin::Value(ValueRef::Op(op)),

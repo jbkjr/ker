@@ -27,7 +27,7 @@ use solve::{close_group, NestedSinks};
 use summary::{solve_summary, Summary};
 use walk::{
     prepare_callable, BodyWalker, CallableId, CallableSpec, GroupState, PreparedCallable, Returns,
-    SpecBody, SpecParam,
+    SpecBody, SpecParam, SpecParamTypes, SpecRow,
 };
 
 /// A language construct that the termination pass does not yet have a rule for.
@@ -249,8 +249,8 @@ fn analyze_scc(
             .unwrap_or_default();
         let body_fty = if gvs.is_empty() { sc.ty.clone() } else { sc.ty.instantiate(&gvs) };
         let body_fty = zonk_ty(t, &body_fty);
-        let (param_tys, ret_ty) = match body_fty {
-            Ty::Fn(ps, rt, _) => (ps, *rt),
+        let (param_tys, ret_ty, row_ty) = match body_fty {
+            Ty::Fn(ps, rt, row) => (ps, *rt, *row),
             _ => {
                 let line = sources.get(di.source).line_col(f.name_span.start).line;
                 out.unsupported.push(Unsupported::new("non_fn_scheme", line));
@@ -279,8 +279,9 @@ fn analyze_scc(
             source: di.source,
             params: f.params.iter().map(SpecParam::Decl).collect(),
             body: SpecBody::Block(&f.body),
-            param_tys,
+            param_types: SpecParamTypes::Tys(param_tys),
             ret_ty,
+            row: SpecRow::Own(row_ty),
             ret_written: f.ret.as_ref().map(|te| (WrittenKey::FnRet(f.id), te.span())),
             row_written: f.row.as_ref().map(|rw| (WrittenKey::FnRow(f.id), rw.span)),
             is_total,
@@ -291,7 +292,6 @@ fn analyze_scc(
             capture_mark: 2,
             returns: Returns::Own,
             shares_sink: None,
-            param_qtys: None,
         };
         let prep = match prepare_callable(
             &spec,

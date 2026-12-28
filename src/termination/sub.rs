@@ -56,8 +56,8 @@ pub fn sub(
         },
         (QTy::Param(a), QTy::Param(b)) if a == b => Ok(()),
         (
-            QTy::Fn { params: p1, ret: r1, own: q1 },
-            QTy::Fn { params: p2, ret: r2, own: q2 },
+            QTy::Fn { params: p1, ret: r1, own: q1, row: _ },
+            QTy::Fn { params: p2, ret: r2, own: q2, row: _ },
         ) if p1.len() == p2.len() => {
             let pdir = dir.flip();
             for (a, b) in p1.iter().zip(p2.iter()) {
@@ -82,7 +82,9 @@ pub fn sub(
                 let arg_dir = dir.combine(con_param_dir(*c1, i, param_flow));
                 match (x, y) {
                     (QArg::Ty(tx), QArg::Ty(ty)) => sub(tx, ty, arg_dir, param_flow, why, g)?,
-                    (QArg::EffectRow(qx), QArg::EffectRow(qy)) => sub_q(*qx, *qy, arg_dir, why, g),
+                    (QArg::EffectRow(qx, _), QArg::EffectRow(qy, _)) => {
+                        sub_q(*qx, *qy, arg_dir, why, g);
+                    }
                     (QArg::RecordRow(rx), QArg::RecordRow(ry)) => {
                         sub_row(rx, ry, arg_dir, param_flow, why, g)?;
                     }

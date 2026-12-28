@@ -20,8 +20,8 @@ use crate::types::{field_label, Kind, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, HandlerPart, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
-    classify_written_mark, declared_field, declared_op_type, qualify_ty, zonk_ty, zonk_tys, Dir,
-    OpSlot, QArg, QArgs, QRow, QTy, QualCtx,
+    classify_written_mark, declared_field, declared_op_type, qualify_effect_row, qualify_ty,
+    zonk_ty, zonk_tys, Dir, ERow, OpSlot, QArg, QArgs, QRow, QTy, QualCtx,
 };
 use super::sub::sub;
 use super::summary::{
@@ -172,6 +172,22 @@ pub enum Returns {
     Enclosing,
 }
 
+/// Parameter types of a callable analyzed by [`prepare_callable`]: either
+/// recorded types (qualified against optional written marks) or types already
+/// qualified from an operation declaration.
+pub enum SpecParamTypes {
+    Tys(Vec<Ty>),
+    Qtys(Vec<QTy>),
+}
+
+/// Effect row of a callable analyzed by [`prepare_callable`]: either a recorded
+/// row type (qualified against an optional written row) or an already-built row
+/// shared with an enclosing scope (handler clauses and `return` clauses).
+pub enum SpecRow {
+    Own(Ty),
+    Of(Rc<ERow>),
+}
+
 /// Description of one callable (top-level `fn`, local `fn`, `let`-bound
 /// lambda, anonymous lambda, rest of a `with`, or operation or `return` clause
 /// of a `handle`) fed into the shared analysis pipeline.
@@ -182,9 +198,11 @@ pub struct CallableSpec<'a> {
     pub source: SourceId,
     pub params: Vec<SpecParam<'a>>,
     pub body: SpecBody<'a>,
-    /// Final parameter types and return type (in body variable space).
-    pub param_tys: Vec<Ty>,
+    /// Final parameter types (in body variable space) or pre-qualified
+    /// parameter types for operation clauses.
+    pub param_types: SpecParamTypes,
     pub ret_ty: Ty,
+    pub row: SpecRow,
     pub ret_written: Option<(WrittenKey, Span)>,
     pub row_written: Option<(WrittenKey, Span)>,
     pub is_total: bool,
@@ -204,9 +222,6 @@ pub struct CallableSpec<'a> {
     /// Shared sink of the enclosing function for handler clauses and `return`
     /// clauses (not judged on their own).
     pub shares_sink: Option<QId>,
-    /// Pre-qualified parameter types (for operation clauses, read from the
-    /// operation's declaration after `capture_mark` is taken).
-    pub param_qtys: Option<Vec<QTy>>,
 }
 
 /// Qualified interface and metadata prepared for one callable before walking
@@ -216,6 +231,7 @@ pub struct PreparedCallable {
     pub interface: QTy,
     pub params: Vec<QTy>,
     pub ret: QTy,
+    pub row: Rc<ERow>,
     pub own: QId,
     pub must_finish: QId,
     pub own_params: Vec<(u32, Kind)>,
@@ -269,46 +285,49 @@ pub fn prepare_callable(
         own_params.push((*idx, *kind));
     }
 
-    let qparams = if let Some(pqs) = &spec.param_qtys {
-        if spec.params.len() != pqs.len() {
-            return Err(Unsupported::new("callable_param_arity_mismatch", line_of(spec.name_span)));
+    let qparams = match &spec.param_types {
+        SpecParamTypes::Qtys(pqs) => {
+            if spec.params.len() != pqs.len() {
+                return Err(Unsupported::new("callable_param_arity_mismatch", line_of(spec.name_span)));
+            }
+            pqs.clone()
         }
-        pqs.clone()
-    } else {
-        if spec.params.len() != spec.param_tys.len() {
-            return Err(Unsupported::new("callable_param_arity_mismatch", line_of(spec.name_span)));
+        SpecParamTypes::Tys(param_tys) => {
+            if spec.params.len() != param_tys.len() {
+                return Err(Unsupported::new("callable_param_arity_mismatch", line_of(spec.name_span)));
+            }
+            let mut qparams = Vec::with_capacity(spec.params.len());
+            for (p, pt) in spec.params.iter().zip(param_tys.iter()) {
+                let (span, written) = match p {
+                    SpecParam::Decl(p) => {
+                        let w = match &p.ty {
+                            Some(te) => Some(
+                                t.written_types
+                                    .get(&WrittenKey::Param(p.id))
+                                    .ok_or_else(|| {
+                                        Unsupported::new("missing_written_type", line_of(te.span()))
+                                    })?,
+                            ),
+                            None => None,
+                        };
+                        (p.span, w)
+                    }
+                    SpecParam::Pat(pat) => (pat.span, None),
+                };
+                let mut ctx = QualCtx {
+                    r,
+                    t,
+                    gen_map: &gen_map,
+                    must_finish,
+                    source: spec.source,
+                    span,
+                    line: line_of(span),
+                    decl_args: None,
+                };
+                qparams.push(qualify_ty(pt, written, &mut ctx, g)?);
+            }
+            qparams
         }
-        let mut qparams = Vec::with_capacity(spec.params.len());
-        for (p, pt) in spec.params.iter().zip(spec.param_tys.iter()) {
-            let (span, written) = match p {
-                SpecParam::Decl(p) => {
-                    let w = match &p.ty {
-                        Some(te) => Some(
-                            t.written_types
-                                .get(&WrittenKey::Param(p.id))
-                                .ok_or_else(|| {
-                                    Unsupported::new("missing_written_type", line_of(te.span()))
-                                })?,
-                        ),
-                        None => None,
-                    };
-                    (p.span, w)
-                }
-                SpecParam::Pat(pat) => (pat.span, None),
-            };
-            let mut ctx = QualCtx {
-                r,
-                t,
-                gen_map: &gen_map,
-                must_finish,
-                source: spec.source,
-                span,
-                line: line_of(span),
-                decl_args: None,
-            };
-            qparams.push(qualify_ty(pt, written, &mut ctx, g)?);
-        }
-        qparams
     };
 
     let ret_written = match spec.ret_written {
@@ -337,29 +356,39 @@ pub fn prepare_callable(
     let qown = g.fresh();
     // Stays true without a written row: nothing is left open.
     let mut row_is_closed = true;
-    if let Some((key, rw_span)) = spec.row_written {
-        let wr = t
-            .written_rows
-            .get(&key)
-            .ok_or_else(|| Unsupported::new("missing_written_row", line_of(rw_span)))?;
-        let ctx = QualCtx {
-            r,
-            t,
-            gen_map: &gen_map,
-            must_finish,
-            source: spec.source,
-            span: rw_span,
-            line: line_of(rw_span),
-            decl_args: None,
-        };
-        ctx.check_written_row(wr)?;
-        let mark = classify_written_mark(spec.is_total, Some(wr), true)
-            .map_err(|kind| Unsupported::new(kind, line_of(rw_span)))?;
-        if let Some(kind) = mark.seed {
-            g.seed(qown, SeedInfo { kind, source: spec.source, span: rw_span });
+    let written_row = match spec.row_written {
+        Some((key, rw_span)) => {
+            let wr = t
+                .written_rows
+                .get(&key)
+                .ok_or_else(|| Unsupported::new("missing_written_row", line_of(rw_span)))?;
+            let mark = classify_written_mark(spec.is_total, Some(wr), true)
+                .map_err(|kind| Unsupported::new(kind, line_of(rw_span)))?;
+            if let Some(kind) = mark.seed {
+                g.seed(qown, SeedInfo { kind, source: spec.source, span: rw_span });
+            }
+            row_is_closed = !mark.is_open;
+            Some((wr, rw_span))
         }
-        row_is_closed = !mark.is_open;
-    }
+        None => None,
+    };
+    let qrow = match &spec.row {
+        SpecRow::Of(erow) => Rc::clone(erow),
+        SpecRow::Own(row_ty) => {
+            let row_span = written_row.map(|(_, sp)| sp).unwrap_or(spec.name_span);
+            let mut ctx = QualCtx {
+                r,
+                t,
+                gen_map: &gen_map,
+                must_finish,
+                source: spec.source,
+                span: row_span,
+                line: line_of(row_span),
+                decl_args: None,
+            };
+            Rc::new(qualify_effect_row(row_ty, written_row.map(|(wr, _)| wr), &mut ctx, g)?)
+        }
+    };
 
     if let Some(seed) = spec.implicit_seed {
         g.seed(qown, seed);
@@ -375,12 +404,18 @@ pub fn prepare_callable(
         g.edge(qown, must_finish, EdgeWhy::ClosedOwner(spec.name_span));
     }
 
-    let interface = QTy::Fn { params: qparams.clone(), ret: Box::new(qret.clone()), own: qown };
+    let interface = QTy::Fn {
+        params: qparams.clone(),
+        ret: Box::new(qret.clone()),
+        own: qown,
+        row: Rc::clone(&qrow),
+    };
     Ok(PreparedCallable {
         mark: spec.capture_mark,
         interface,
         params: qparams,
         ret: qret,
+        row: qrow,
         own: qown,
         must_finish,
         own_params,
@@ -710,8 +745,8 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("with_without_info", span);
             return QTy::Plain;
         };
-        let (param_tys, ret_ty) = match rest_ty {
-            Ty::Fn(ps, rt, _) => (ps, *rt),
+        let (param_tys, ret_ty, row_ty) = match rest_ty {
+            Ty::Fn(ps, rt, row) => (ps, *rt, *row),
             _ => {
                 self.note_unsupported("with_non_fn", span);
                 return QTy::Plain;
@@ -725,8 +760,9 @@ impl<'a> BodyWalker<'a> {
             source: self.source,
             params,
             body: SpecBody::Rest(block, rest),
-            param_tys,
+            param_types: SpecParamTypes::Tys(param_tys),
             ret_ty,
+            row: SpecRow::Own(row_ty),
             ret_written: None,
             row_written: None,
             is_total: false,
@@ -737,7 +773,6 @@ impl<'a> BodyWalker<'a> {
             capture_mark: self.g.len(),
             returns: Returns::Enclosing,
             shares_sink: None,
-            param_qtys: None,
         };
         let Some(cid) = self.analyze_local_callable(&spec, None) else {
             return QTy::Plain;
@@ -1334,8 +1369,8 @@ impl<'a> BodyWalker<'a> {
 
     fn walk_lambda_def(&mut self, lam_expr: &Expr, params: &[Param], body: &Block) -> Option<CallableId> {
         let lam_ty = self.expr_ty(lam_expr.id, lam_expr.span)?;
-        let (param_tys, ret_ty) = match lam_ty {
-            Ty::Fn(ps, rt, _) => (ps, *rt),
+        let (param_tys, ret_ty, row_ty) = match lam_ty {
+            Ty::Fn(ps, rt, row) => (ps, *rt, *row),
             _ => {
                 self.note_unsupported("lambda_non_fn", lam_expr.span);
                 return None;
@@ -1348,8 +1383,9 @@ impl<'a> BodyWalker<'a> {
             source: self.source,
             params: params.iter().map(SpecParam::Decl).collect(),
             body: SpecBody::Block(body),
-            param_tys,
+            param_types: SpecParamTypes::Tys(param_tys),
             ret_ty,
+            row: SpecRow::Own(row_ty),
             ret_written: None,
             row_written: None,
             is_total: false,
@@ -1360,7 +1396,6 @@ impl<'a> BodyWalker<'a> {
             capture_mark: self.g.len(),
             returns: Returns::Own,
             shares_sink: None,
-            param_qtys: None,
         };
         self.analyze_local_callable(&spec, None)
     }
@@ -1375,8 +1410,8 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("missing_binder_type", f.name_span);
             return;
         };
-        let (param_tys, ret_ty) = match bty {
-            Ty::Fn(ps, rt, _) => (ps, *rt),
+        let (param_tys, ret_ty, row_ty) = match bty {
+            Ty::Fn(ps, rt, row) => (ps, *rt, *row),
             _ => {
                 self.note_unsupported("local_fn_non_fn", f.name_span);
                 return;
@@ -1406,8 +1441,9 @@ impl<'a> BodyWalker<'a> {
             source: self.source,
             params: f.params.iter().map(SpecParam::Decl).collect(),
             body: SpecBody::Block(&f.body),
-            param_tys,
+            param_types: SpecParamTypes::Tys(param_tys),
             ret_ty,
+            row: SpecRow::Own(row_ty),
             ret_written: f.ret.as_ref().map(|t| (WrittenKey::FnRet(f.id), t.span())),
             row_written: f.row.as_ref().map(|rw| (WrittenKey::FnRow(f.id), rw.span)),
             is_total,
@@ -1418,7 +1454,6 @@ impl<'a> BodyWalker<'a> {
             capture_mark: self.g.len(),
             returns: Returns::Own,
             shares_sink: None,
-            param_qtys: None,
         };
         let _ = self.analyze_local_callable(&spec, Some(f.id));
     }
@@ -2032,7 +2067,7 @@ impl<'a> BodyWalker<'a> {
             other => other,
         };
         match callee_qty {
-            QTy::Fn { params, ret, own } => {
+            QTy::Fn { params, ret, own, row: _ } => {
                 if args.len() != params.len() {
                     self.note_unsupported("call_arity_mismatch", call_span);
                     return QTy::Plain;
@@ -2165,7 +2200,7 @@ impl<'a> BodyWalker<'a> {
                     if let Some(sink) = sink_for_row {
                         self.g.edge(q, sink, EdgeWhy::WrittenMark(span));
                     }
-                    nodes.push(QArg::EffectRow(q));
+                    nodes.push(QArg::EffectRow(q, Rc::new(ERow::default())));
                 }
                 Kind::RecordRow => {
                     self.note_unsupported("op_own_record_row", span);
@@ -2410,8 +2445,9 @@ impl<'a> BodyWalker<'a> {
                 source: self.source,
                 params: vec![SpecParam::Pat(pat)],
                 body: SpecBody::Expr(ret_expr),
-                param_tys: vec![info.body_ty.clone()],
+                param_types: SpecParamTypes::Tys(vec![info.body_ty.clone()]),
                 ret_ty: info.result_ty.clone(),
+                row: SpecRow::Of(Rc::new(ERow::default())),
                 ret_written: None,
                 row_written: None,
                 is_total: false,
@@ -2422,7 +2458,6 @@ impl<'a> BodyWalker<'a> {
                 capture_mark: self.g.len(),
                 returns: Returns::Enclosing,
                 shares_sink: Some(self.must_finish),
-                param_qtys: None,
             };
             let cid = self.analyze_local_callable(&spec, None);
             if let Some(cid) = cid {
@@ -2455,8 +2490,9 @@ impl<'a> BodyWalker<'a> {
                     source: self.source,
                     params: c.params.iter().map(SpecParam::Pat).collect(),
                     body: SpecBody::Expr(&c.body),
-                    param_tys: Vec::new(),
+                    param_types: SpecParamTypes::Qtys(pqs),
                     ret_ty: info.result_ty.clone(),
+                    row: SpecRow::Of(Rc::new(ERow::default())),
                     ret_written: None,
                     row_written: None,
                     is_total: false,
@@ -2467,7 +2503,6 @@ impl<'a> BodyWalker<'a> {
                     capture_mark,
                     returns: Returns::Enclosing,
                     shares_sink: Some(self.must_finish),
-                    param_qtys: Some(pqs),
                 };
                 self.analyze_local_callable(&spec, None)
             } else {
@@ -2521,6 +2556,7 @@ impl<'a> BodyWalker<'a> {
             params: vec![res_param],
             ret: Box::new(info.ret),
             own: info.k,
+            row: Rc::new(ERow::default()),
         })
     }
 

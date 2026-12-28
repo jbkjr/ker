@@ -549,12 +549,18 @@ total fn go() -> Int {
 #[test]
 fn sub_reports_shape_mismatch_instead_of_dropping_flow() {
     use ker::termination::graph::{EdgeWhy, Graph};
-    use ker::termination::qty::{Dir, QTy};
+    use ker::termination::qty::{Dir, ERow, QTy};
     use ker::termination::sub::sub;
     use ker::span::Span;
+    use std::rc::Rc;
 
     let mut g = Graph::new();
-    let f = QTy::Fn { params: vec![], ret: Box::new(QTy::Plain), own: g.fresh() };
+    let f = QTy::Fn {
+        params: vec![],
+        ret: Box::new(QTy::Plain),
+        own: g.fresh(),
+        row: Rc::new(ERow::default()),
+    };
     assert_eq!(
         sub(&f, &QTy::Plain, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
         Err("sub_into_plain")
