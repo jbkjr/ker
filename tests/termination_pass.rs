@@ -2792,3 +2792,44 @@ fn a_sink_shared_by_callables_counts_for_each_of_them() {
     assert!(!nested(2, inner) && !nested(4, inner));
     assert!(nested(4, other) && !nested(0, other));
 }
+
+#[test]
+fn an_input_run_through_a_captured_node_reaches_a_sink_from_outside_the_callable() {
+    use ker::ast::NodeId;
+    use ker::span::Span;
+    use ker::termination::graph::{EdgeWhy, LoopReach, SummaryOrigin};
+    use ker::termination::summary::{solve_summary_edges, Slot, SlotSearches};
+    use std::collections::HashSet;
+
+    // The callable has the sink of the callable around it. Both the sink and
+    // the cell were made before the callable, so it captures them. What comes
+    // in at its input goes to the cell, and from there to the sink.
+    let mut g = Graph::new();
+    let (sink, cell) = (g.fresh(), g.fresh());
+    let mark = g.len();
+    let (input, own) = (g.fresh(), g.fresh());
+    g.edge(input, cell, EdgeWhy::Call(Span::DUMMY));
+    g.edge(cell, sink, EdgeWhy::Call(Span::DUMMY));
+
+    let slots =
+        [Slot { q: input, gives: false, takes: true }, Slot { q: own, gives: true, takes: false }];
+    let mut loops = LoopReach::default();
+    loops.catch_up(&g);
+    let solved = solve_summary_edges(
+        SummaryOrigin::Local(NodeId(0)),
+        &slots,
+        own,
+        false,
+        &HashSet::new(),
+        |q| q == sink,
+        mark,
+        &loops,
+        &g,
+        &mut slots.iter().map(SlotSearches::new).collect::<Vec<_>>(),
+        |_, _, _| {},
+    );
+
+    assert_eq!(solved.to_must_finish, vec![0]);
+    assert_eq!(solved.to_captured, vec![(0, cell)]);
+    assert!(solved.edges.is_empty());
+}

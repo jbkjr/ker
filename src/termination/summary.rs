@@ -179,16 +179,14 @@ pub fn solve_summary_edges(
         let mut reaches_sink = false;
         for &q in &new.followed {
             followed(q, i, SearchKind::All);
-            // A captured node is neither a slot nor a sink of this callable.
-            if is_captured(q) {
-                continue;
-            }
+            // A sink may be a captured node: a callable can have the sink of
+            // the callable around it.
+            reaches_sink |= slot.takes && is_nested_sink(q);
             if first_slot <= q && q <= last_slot {
                 if let Some(j) = slots.iter().position(|s| s.q == q).filter(|&j| j != i) {
                     solved.edges.push((i, j));
                 }
             }
-            reaches_sink |= slot.takes && is_nested_sink(q);
         }
         if reaches_sink {
             solved.to_must_finish.push(i);
