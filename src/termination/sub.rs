@@ -2,10 +2,15 @@
 //! `sub(actual, expected, dir, ...)` records flow between `actual` and
 //! `expected` in one walk carrying `dir` (`Forward`, `Back`, or `Both`).
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::ids::EffectId;
 use crate::infer::ParamFlow;
+use crate::types::Ty;
 
 use super::graph::{EdgeWhy, Graph, QId};
-use super::qty::{con_param_dir, Dir, QArg, QRow, QTy};
+use super::qty::{con_param_dir, Dir, ELabel, ERow, QArg, QArgs, QRow, QTy};
 
 /// Add qualifier flow edge(s) between `a` and `b` according to `dir`.
 pub fn sub_q(a: QId, b: QId, dir: Dir, why: EdgeWhy, g: &mut Graph) {
@@ -24,7 +29,8 @@ pub fn sub_q(a: QId, b: QId, dir: Dir, why: EdgeWhy, g: &mut Graph) {
 }
 
 /// Record directed flow between `actual` and `expected` in direction `dir`:
-/// - `Fn`: own qualifier and result keep `dir`, parameters flip `dir`.
+/// - `Fn`: parameters flip `dir`, result and own qualifier keep `dir`, and
+///   effect rows match labels by identity (`sub_effect_row`).
 /// - `Tuple` and `Array`: keep `dir` element by element.
 /// - `Con`: each argument in the direction its parameter is used.
 /// - `Record` and a record-row argument: label by label; the field sets and
@@ -56,14 +62,15 @@ pub fn sub(
         },
         (QTy::Param(a), QTy::Param(b)) if a == b => Ok(()),
         (
-            QTy::Fn { params: p1, ret: r1, own: q1, row: _ },
-            QTy::Fn { params: p2, ret: r2, own: q2, row: _ },
+            QTy::Fn { params: p1, ret: r1, own: q1, row: row1 },
+            QTy::Fn { params: p2, ret: r2, own: q2, row: row2 },
         ) if p1.len() == p2.len() => {
             let pdir = dir.flip();
             for (a, b) in p1.iter().zip(p2.iter()) {
                 sub(a, b, pdir, param_flow, why, g)?;
             }
             sub(r1, r2, dir, param_flow, why, g)?;
+            sub_effect_row(row1, row2, dir, param_flow, why, g)?;
             sub_q(*q1, *q2, dir, why, g);
             Ok(())
         }
@@ -80,22 +87,183 @@ pub fn sub(
         ) if c1 == c2 && a1.nodes.len() == a2.nodes.len() => {
             for (i, (x, y)) in a1.nodes.iter().zip(a2.nodes.iter()).enumerate() {
                 let arg_dir = dir.combine(con_param_dir(*c1, i, param_flow));
-                match (x, y) {
-                    (QArg::Ty(tx), QArg::Ty(ty)) => sub(tx, ty, arg_dir, param_flow, why, g)?,
-                    (QArg::EffectRow(qx, _), QArg::EffectRow(qy, _)) => {
-                        sub_q(*qx, *qy, arg_dir, why, g);
-                    }
-                    (QArg::RecordRow(rx), QArg::RecordRow(ry)) => {
-                        sub_row(rx, ry, arg_dir, param_flow, why, g)?;
-                    }
-                    _ => return Err("sub_shape_mismatch"),
-                }
+                sub_qarg(x, y, arg_dir, param_flow, why, g)?;
             }
             Ok(())
         }
         (QTy::Record(rx), QTy::Record(ry)) => sub_row(rx, ry, dir, param_flow, why, g),
         _ => Err("sub_shape_mismatch"),
     }
+}
+
+/// Record directed flow between two qualified type/row arguments.
+fn sub_qarg(
+    x: &QArg,
+    y: &QArg,
+    dir: Dir,
+    param_flow: &[Vec<ParamFlow>],
+    why: EdgeWhy,
+    g: &mut Graph,
+) -> Result<(), &'static str> {
+    match (x, y) {
+        (QArg::Ty(tx), QArg::Ty(ty)) => sub(tx, ty, dir, param_flow, why, g),
+        (QArg::EffectRow(qx, rx), QArg::EffectRow(qy, ry)) => {
+            sub_q(*qx, *qy, dir, why, g);
+            sub_effect_row(rx, ry, dir, param_flow, why, g)
+        }
+        (QArg::RecordRow(rx), QArg::RecordRow(ry)) => sub_row(rx, ry, dir, param_flow, why, g),
+        _ => Err("sub_shape_mismatch"),
+    }
+}
+
+/// Link two effect label argument lists pairwise in both directions.
+pub fn sub_label_args(
+    a: &QArgs,
+    b: &QArgs,
+    param_flow: &[Vec<ParamFlow>],
+    why: EdgeWhy,
+    g: &mut Graph,
+) -> Result<(), &'static str> {
+    if a.nodes.len() != b.nodes.len() {
+        return Err("sub_shape_mismatch");
+    }
+    for (x, y) in a.nodes.iter().zip(b.nodes.iter()) {
+        sub_qarg(x, y, Dir::Both, param_flow, why, g)?;
+    }
+    Ok(())
+}
+
+/// Labels of an [`ERow`] indexed by `(effect, argument identities)`, keeping
+/// occurrences of each identity in innermost-first row order.
+#[derive(Default)]
+pub struct RowIndex {
+    by_key: HashMap<(EffectId, Rc<[Ty]>), Vec<usize>>,
+}
+
+impl RowIndex {
+    pub fn of(row: &ERow) -> Self {
+        let mut by_key: HashMap<(EffectId, Rc<[Ty]>), Vec<usize>> = HashMap::new();
+        for (i, label) in row.labels.iter().enumerate() {
+            by_key
+                .entry((label.effect, Rc::clone(&label.args.tys)))
+                .or_default()
+                .push(i);
+        }
+        Self { by_key }
+    }
+
+    /// The `nth` (0-based, innermost-first) label of `(effect, tys)` in `row`.
+    pub fn get<'a>(
+        &self,
+        row: &'a ERow,
+        effect: EffectId,
+        tys: &Rc<[Ty]>,
+        nth: usize,
+    ) -> Option<&'a ELabel> {
+        let &idx = self.by_key.get(&(effect, Rc::clone(tys)))?.get(nth)?;
+        row.labels.get(idx)
+    }
+}
+
+/// Whether `ty` contains an unsettled unification variable (`Ty::Var`).
+pub fn ty_has_unsettled_var(ty: &Ty) -> bool {
+    let mut found = false;
+    ty.walk(&mut |x| {
+        if matches!(x, Ty::Var(_)) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Choose `effect_label_ambiguous` instead of `fallback` whenever `tys`, any
+/// type in `extra`, or any label of `effect` in `other` still contains an
+/// unsettled variable (`Ty::Var`).
+pub fn label_mismatch_kind(
+    effect: EffectId,
+    tys: &[Ty],
+    extra: &[Ty],
+    other: &ERow,
+    fallback: &'static str,
+) -> &'static str {
+    let has_var = tys.iter().chain(extra).any(ty_has_unsettled_var)
+        || other
+            .labels
+            .iter()
+            .any(|l| l.effect == effect && l.args.tys.iter().any(ty_has_unsettled_var));
+    if has_var {
+        "effect_label_ambiguous"
+    } else {
+        fallback
+    }
+}
+
+/// Link the labels of two effect rows: the n-th label of one identity
+/// `(effect, tys)` with the n-th of that identity, linked in both directions.
+///
+/// Under `Forward`, every label of `actual` must have a partner in `expected`;
+/// under `Back`, every label of `expected` must have a partner in `actual`;
+/// under `Both`, every label on either side must have a partner. Row variables
+/// are not compared.
+pub fn sub_effect_row(
+    actual: &ERow,
+    expected: &ERow,
+    dir: Dir,
+    param_flow: &[Vec<ParamFlow>],
+    why: EdgeWhy,
+    g: &mut Graph,
+) -> Result<(), &'static str> {
+    if (actual.labels.is_empty() && expected.labels.is_empty())
+        || (actual.labels.is_empty() && dir == Dir::Forward)
+        || (expected.labels.is_empty() && dir == Dir::Back)
+    {
+        return Ok(());
+    }
+    let expected_idx = RowIndex::of(expected);
+    let mut seen: HashMap<(EffectId, Rc<[Ty]>), usize> = HashMap::new();
+    for a in &actual.labels {
+        let nth = {
+            let count = seen.entry((a.effect, Rc::clone(&a.args.tys))).or_default();
+            let n = *count;
+            *count += 1;
+            n
+        };
+        match expected_idx.get(expected, a.effect, &a.args.tys, nth) {
+            Some(b) => sub_label_args(&a.args, &b.args, param_flow, why, g)?,
+            None if dir == Dir::Back => {}
+            None => {
+                return Err(label_mismatch_kind(
+                    a.effect,
+                    &a.args.tys,
+                    &[],
+                    expected,
+                    "effect_label_mismatch",
+                ));
+            }
+        }
+    }
+    if dir != Dir::Forward {
+        let actual_idx = RowIndex::of(actual);
+        let mut seen_exp: HashMap<(EffectId, Rc<[Ty]>), usize> = HashMap::new();
+        for b in &expected.labels {
+            let nth = {
+                let count = seen_exp.entry((b.effect, Rc::clone(&b.args.tys))).or_default();
+                let n = *count;
+                *count += 1;
+                n
+            };
+            if actual_idx.get(actual, b.effect, &b.args.tys, nth).is_none() {
+                return Err(label_mismatch_kind(
+                    b.effect,
+                    &b.args.tys,
+                    &[],
+                    actual,
+                    "effect_label_mismatch",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Record directed flow between two qualified record rows label by label;
