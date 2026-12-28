@@ -399,46 +399,26 @@ impl QArgs {
     }
 }
 
+/// The recorded identities `tys` in a copy: each parameter the definition owns is
+/// replaced by what it stands for at the use, and `identity` is taken again,
+/// because a record row may have gained fields. A parameter of a definition
+/// around it stays. Without an owned parameter this is the same `Rc`.
 fn instantiate_tys(tys: &Rc<[Ty]>, use_args: &UseArgs) -> Rc<[Ty]> {
-    if use_args.tys.is_empty() || tys.is_empty() {
-        return Rc::clone(tys);
-    }
-    let has_owned = tys.iter().any(|ty| {
-        let mut found = false;
-        ty.walk(&mut |x| {
-            if let Ty::Gen(i) = x {
-                if use_args.tys.contains_key(i) {
-                    found = true;
-                }
-            }
-        });
-        found
-    });
-    if !has_owned {
-        return Rc::clone(tys);
-    }
-    let new_tys: Vec<Ty> = tys
+    let mut replaced = false;
+    let new_tys: Rc<[Ty]> = tys
         .iter()
         .map(|ty| {
-            let mut changed = false;
-            let replaced = ty.map_vars(&mut |x| match x {
-                Ty::Gen(i) => {
-                    let rep = use_args.tys.get(i).cloned();
-                    if rep.is_some() {
-                        changed = true;
-                    }
-                    rep
-                }
+            identity(&ty.map_vars(&mut |x| match x {
+                Ty::Gen(i) => use_args.tys.get(i).cloned().inspect(|_| replaced = true),
                 _ => None,
-            });
-            if changed {
-                identity(&replaced)
-            } else {
-                ty.clone()
-            }
+            }))
         })
         .collect();
-    Rc::from(new_tys)
+    if replaced {
+        new_tys
+    } else {
+        Rc::clone(tys)
+    }
 }
 
 /// Qualified mirror of a zonked [`Ty`].
@@ -625,26 +605,31 @@ impl<'a> QualCtx<'a> {
             None => Some(Ty::Gen(i)),
             Some(d) => d.tys.get(i as usize).cloned(),
         };
-        identity(&ty.map_vars(&mut |x| match x {
-            Ty::Var(_) | Ty::Rigid(_) => self.gen_map.get(x).and_then(|&i| arg(i)),
-            Ty::Gen(i) => arg(*i),
-            _ => None,
-        }))
+        identity(&ty.map_vars(&mut |x| self.param_index(x).and_then(arg)))
     }
 
-    /// Resolve an effect-row variable tail (`Gen(k)`, or a body variable in
-    /// `gen_map`) to its shared qualifier node in `decl_args`.
-    pub fn decl_effect_row(&self, tail: Option<&Ty>) -> Result<QId, Unsupported> {
-        let decl_args = self
-            .decl_args
-            .ok_or_else(|| Unsupported::new("decl_arg_mismatch", self.line))?;
-        let idx = match tail {
-            Some(Ty::Gen(k)) => Some(*k),
-            Some(t @ (Ty::Var(_) | Ty::Rigid(_))) => self.gen_map.get(t).copied(),
+    /// The parameter that `var` is here: `Gen(i)`, or a body variable that
+    /// `gen_map` maps to one. `None` for a variable nothing names and for a type
+    /// that is no variable.
+    fn param_index(&self, var: &Ty) -> Option<u32> {
+        match var {
+            Ty::Gen(i) => Some(*i),
+            Ty::Var(_) | Ty::Rigid(_) => self.gen_map.get(var).copied(),
             _ => None,
-        };
-        match idx.and_then(|k| decl_args.nodes.get(k as usize)) {
-            Some(QArg::EffectRow(q, _)) => Ok(*q),
+        }
+    }
+
+    /// What the variable `var` of an effect row stands for in a declaration read
+    /// without a body: the effect-row argument in `decl_args`, as the node that all
+    /// places of the variable share and the row it brings. A row that ends in no
+    /// variable has no such node: `decl_arg_mismatch`.
+    pub fn decl_effect_row(&self, var: &Ty) -> Result<(QId, Rc<ERow>), Unsupported> {
+        let index = self.param_index(var);
+        if index.is_none() && matches!(var, Ty::Var(_) | Ty::Rigid(_)) {
+            return Err(Unsupported::new("decl_type_var_unnamed", self.line));
+        }
+        match index.and_then(|i| self.decl_args?.nodes.get(i as usize)) {
+            Some(QArg::EffectRow(q, row)) => Ok((*q, Rc::clone(row))),
             _ => Err(Unsupported::new("decl_arg_mismatch", self.line)),
         }
     }
@@ -658,7 +643,9 @@ impl<'a> QualCtx<'a> {
 /// prefix matches the leading labels of `row` in name and arity (and that a
 /// closed written row has no extra labels) before reading marks onto the
 /// written prefix only; labels brought by a solved open tail are read without
-/// marks. Labels without arguments and instanced labels of named handlers are
+/// marks. In a declaration read without a body the row's variable brings the
+/// labels and the variable of the row it stands for (`decl_effect_row`).
+/// Labels without arguments and instanced labels of named handlers are
 /// skipped.
 pub fn qualify_effect_row(
     row: &Ty,
@@ -704,28 +691,12 @@ pub fn qualify_effect_row(
     let qtail = match tail {
         Ty::RowEmpty => None,
         Ty::Error => return Err(Unsupported::new("error_type", ctx.line)),
-        Ty::Gen(i) => match ctx.decl_args {
-            None => Some(i),
-            Some(decl_args) => match decl_args.nodes.get(i as usize) {
-                Some(QArg::EffectRow(_, more)) => {
-                    elabels.extend(more.labels.iter().cloned());
-                    more.tail
-                }
-                _ => return Err(Unsupported::new("decl_arg_mismatch", ctx.line)),
-            },
-        },
-        Ty::Var(_) | Ty::Rigid(_) => match (ctx.gen_map.get(&tail).copied(), ctx.decl_args) {
-            (Some(i), None) => Some(i),
-            (Some(i), Some(decl_args)) => match decl_args.nodes.get(i as usize) {
-                Some(QArg::EffectRow(_, more)) => {
-                    elabels.extend(more.labels.iter().cloned());
-                    more.tail
-                }
-                _ => return Err(Unsupported::new("decl_arg_mismatch", ctx.line)),
-            },
-            (None, Some(_)) => return Err(Unsupported::new("decl_type_var_unnamed", ctx.line)),
-            (None, None) => None,
-        },
+        Ty::Gen(_) | Ty::Var(_) | Ty::Rigid(_) if ctx.decl_args.is_some() => {
+            let (_, brought) = ctx.decl_effect_row(&tail)?;
+            elabels.extend(brought.labels.iter().cloned());
+            brought.tail
+        }
+        Ty::Gen(_) | Ty::Var(_) | Ty::Rigid(_) => ctx.param_index(&tail),
         _ => return Err(Unsupported::new("malformed_effect_row", ctx.line)),
     };
 
@@ -804,7 +775,7 @@ pub fn qualify_args(
                     if has_div {
                         return Err(Unsupported::new("decl_arg_mismatch", ctx.line));
                     }
-                    ctx.decl_effect_row(Some(&tail))?
+                    ctx.decl_effect_row(&tail)?.0
                 } else {
                     g.fresh()
                 };
@@ -918,10 +889,11 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 Some((is_total, wrow)) => {
                     let mark = classify_written_mark(is_total, wrow, false)
                         .map_err(|kind| Unsupported::new(kind, ctx.line))?;
-                    if let (Some(_), true, None) = (ctx.decl_args, mark.is_open, mark.seed) {
+                    let tail = wrow.and_then(|wr| wr.tail.as_ref());
+                    if let (Some(_), Some(tail), None) = (ctx.decl_args, tail, mark.seed) {
                         // An open row in a declaration ends in one of the
                         // declaration's own effect-row parameters.
-                        ctx.decl_effect_row(wrow.and_then(|wr| wr.tail.as_ref()))?
+                        ctx.decl_effect_row(tail)?.0
                     } else {
                         let q = g.fresh();
                         if let Some(kind) = mark.seed {

@@ -476,8 +476,8 @@ fn build_fn_decl_summary(
                 cg.edge(q, sink, EdgeWhy::WrittenMark(spec.row_span));
             }
             q
-        } else if mark.is_open {
-            ctx.decl_effect_row(spec.wrow.and_then(|wr| wr.tail.as_ref()))?
+        } else if let Some(tail) = spec.wrow.and_then(|wr| wr.tail.as_ref()) {
+            ctx.decl_effect_row(tail)?.0
         } else if spec.wrow.is_some() {
             QId::FINISHES
         } else {
@@ -486,7 +486,7 @@ fn build_fn_decl_summary(
             // parameters, and the function runs what that parameter stands for.
             match spec.row_ty.row_parts().1 {
                 Ty::RowEmpty => QId::FINISHES,
-                tail => ctx.decl_effect_row(Some(&tail))?,
+                tail => ctx.decl_effect_row(&tail)?.0,
             }
         };
         (own, qrow)
