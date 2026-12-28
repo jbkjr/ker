@@ -16,7 +16,7 @@ use crate::ids::{BuiltinId, CtorId, DefId, OpId, TypeId};
 use crate::infer::{LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenTy};
 use crate::resolve::{DefKind, LocalId, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
-use crate::types::{field_label, Kind, Ty, TyCon};
+use crate::types::{field_label, Kind, Scheme, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, HandlerPart, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
@@ -2301,30 +2301,55 @@ impl<'a> BodyWalker<'a> {
         self.qualify(&res_ty, None, span)
     }
 
-    /// Recorded identities of an operation's own quantified variables in one
-    /// handler clause, found by matching `op_schemes[op]` against the clause's
-    /// pattern types and `resume`'s parameter type. Any variable not met stands
-    /// in no label and gets `Unit`.
-    fn clause_op_tys(&self, op: OpId, clause: &OpClause, span: Span) -> Vec<Ty> {
-        let Some(sc) = self.t.op_schemes.get(op.index()) else {
-            return Vec::new();
-        };
-        let eff_params = self.r.effect(self.r.op(op).effect).param_kinds.len();
-        let own_count = sc.kinds.len().saturating_sub(eff_params);
-        if own_count == 0 {
-            return Vec::new();
+    /// The declared scheme of `op`, or a report that there is none.
+    fn op_scheme(&mut self, op: OpId, span: Span) -> Option<&'a Scheme> {
+        let scheme = self.t.op_schemes.get(op.index());
+        if scheme.is_none() {
+            self.note_unsupported("missing_op_scheme", span);
         }
-        let mut found: Vec<Option<Ty>> = vec![None; own_count];
-        if let Ty::Fn(param_tys, ret_ty, _) = &sc.ty {
-            for (scheme_p, pat) in param_tys.iter().zip(&clause.params) {
-                if let Some(actual_p) = self.t.pat_types.get(&pat.id) {
-                    match_gen_tys(scheme_p, actual_p, eff_params, &mut found);
-                }
-            }
-            if let Some(Ty::Fn(rparams, _, _)) = self.t.binder_types.get(&clause.resume_id) {
-                if let Some(actual_ret) = rparams.first() {
-                    match_gen_tys(ret_ty, actual_ret, eff_params, &mut found);
-                }
+        scheme
+    }
+
+    /// What each type variable that `op` has of its own stands for in one clause,
+    /// as a recorded identity, in the order of the scheme.
+    ///
+    /// They are found by walking the declared operand and result types beside the
+    /// types recorded for the clause's patterns and for the parameter of `resume`
+    /// (`match_own_vars`). A variable met in none of them is in no label that the
+    /// clause reads, so nothing asks what it stands for, and it gets `Unit`.
+    /// Returns `None` if this reported an `Unsupported`.
+    fn clause_op_tys(&mut self, op: OpId, clause: &OpClause) -> Option<Vec<Ty>> {
+        let scheme = self.op_scheme(op, clause.span)?;
+        let effect_params = self.r.effect(self.r.op(op).effect).param_kinds.len();
+        let mut found: Vec<Option<Ty>> = vec![None; scheme.kinds.len().saturating_sub(effect_params)];
+        if found.is_empty() {
+            return Some(Vec::new());
+        }
+        let Ty::Fn(operands, result, _) = &scheme.ty else {
+            self.note_unsupported("malformed_op_scheme", clause.span);
+            return None;
+        };
+        let mut pairs: Vec<(&Ty, &Ty)> = Vec::with_capacity(operands.len() + 1);
+        for (declared, pat) in operands.iter().zip(&clause.params) {
+            let Some(recorded) = self.t.pat_types.get(&pat.id) else {
+                self.note_unsupported("missing_pat_type", pat.span);
+                return None;
+            };
+            pairs.push((declared, recorded));
+        }
+        let resumed_with = match self.t.binder_types.get(&clause.resume_id) {
+            Some(Ty::Fn(params, _, _)) => params.first(),
+            _ => None,
+        };
+        let Some(recorded) = resumed_with else {
+            self.note_unsupported("missing_binder_type", clause.span);
+            return None;
+        };
+        pairs.push((result.as_ref(), recorded));
+        for (declared, recorded) in pairs {
+            if let Err(kind) = match_own_vars(declared, recorded, effect_params, &mut found) {
+                self.note_unsupported(kind, clause.span);
+                return None;
             }
         }
         let ctx = QualCtx {
@@ -2333,21 +2358,19 @@ impl<'a> BodyWalker<'a> {
             gen_map: &self.gen_map,
             must_finish: self.must_finish,
             source: self.source,
-            span,
-            line: self.line(span),
+            span: clause.span,
+            line: self.line(clause.span),
             decl_args: None,
         };
-        found
-            .into_iter()
-            .map(|opt| opt.map(|ty| ctx.recorded(&ty)).unwrap_or_else(Ty::unit))
-            .collect()
+        Some(found.into_iter().map(|ty| ty.map_or_else(Ty::unit, |ty| ctx.recorded(&ty))).collect())
     }
 
     /// Build declaration arguments for an operation's scheme as seen from a
     /// handler clause or a `resume` mention: the effect's parameters come from
     /// `label_args`, and the operation's own variables get `Plain` (for types)
     /// or fresh row nodes (unseeded in an operand, directed into the holding
-    /// function's sink in a `resume` result) paired with `op_own_tys`.
+    /// function's sink in a `resume` result) paired with `op_own_tys`, which has
+    /// one type for each of them (`clause_op_tys`).
     fn op_clause_decl_args(
         &mut self,
         op: OpId,
@@ -2356,17 +2379,10 @@ impl<'a> BodyWalker<'a> {
         sink_for_row: Option<QId>,
         span: Span,
     ) -> Option<QArgs> {
-        let Some(sc) = self.t.op_schemes.get(op.index()) else {
-            self.note_unsupported("missing_op_scheme", span);
-            return None;
-        };
-        let np = self.r.effect(self.r.op(op).effect).param_kinds.len();
-        let mut nodes = Vec::with_capacity(sc.kinds.len());
-        nodes.extend(label_args.nodes.iter().cloned());
-        let mut tys = Vec::with_capacity(sc.kinds.len());
-        tys.extend(label_args.tys.iter().cloned());
-        for (j, &kind) in sc.kinds.iter().skip(np).enumerate() {
-            tys.push(op_own_tys.get(j).cloned().unwrap_or_else(Ty::unit));
+        let scheme = self.op_scheme(op, span)?;
+        let tys = label_args.tys.iter().chain(op_own_tys).cloned().collect();
+        let mut nodes = label_args.nodes.clone();
+        for &kind in scheme.kinds.iter().skip(label_args.nodes.len()) {
             match kind {
                 Kind::Type => nodes.push(QArg::Ty(QTy::Plain)),
                 Kind::EffectRow => {
@@ -2382,7 +2398,7 @@ impl<'a> BodyWalker<'a> {
                 }
             }
         }
-        Some(QArgs { nodes, tys: Rc::from(tys) })
+        Some(QArgs { nodes, tys })
     }
 
     /// The types of the operands of `op` as its clause sees them: the declared
@@ -2610,13 +2626,11 @@ impl<'a> BodyWalker<'a> {
             self.env.insert(state_id, cell);
         }
         let outer_row = Rc::clone(self.ambient_row.row());
-        let clause_own_tys: Vec<Vec<Ty>> = h
-            .clauses
-            .iter()
-            .zip(&clause_ops)
-            .map(|(c, &op)| self.clause_op_tys(op, c, c.span))
-            .collect();
-        for (c, own_tys) in h.clauses.iter().zip(&clause_own_tys) {
+        let mut clause_own_tys: Vec<Vec<Ty>> = Vec::with_capacity(h.clauses.len());
+        for (c, &op) in h.clauses.iter().zip(&clause_ops) {
+            let Some(own_tys) = self.clause_op_tys(op, c) else {
+                return QTy::Plain;
+            };
             self.resume_handlers.insert(
                 c.resume_id,
                 ResumeInfo {
@@ -2627,6 +2641,7 @@ impl<'a> BodyWalker<'a> {
                     op_own_tys: own_tys.clone(),
                 },
             );
+            clause_own_tys.push(own_tys);
         }
 
         let body_row = match info.effect {
@@ -2906,57 +2921,54 @@ fn label_value(label: ELabel) -> QTy {
     QTy::Con { con: TyCon::Cap(label.effect), args: label.args }
 }
 
-/// Match an operation scheme type against its concrete clause type to record
-/// what each of the operation's own quantified variables (`Gen(i)` with
-/// `i >= eff_params`) stands for in that clause.
-fn match_gen_tys(scheme: &Ty, actual: &Ty, eff_params: usize, out: &mut [Option<Ty>]) {
-    match (scheme, actual) {
+/// Walk the type `declared` in the scheme of an operation beside the type
+/// `recorded` for the same place in a clause, and note in `found` what each
+/// variable of the operation's own (`Gen(i)` with `i >= effect_params`) stands for.
+///
+/// The two have one shape, label by label in the same order, because the recorded
+/// type is the declared one with something put in for its variables: the effect's
+/// arguments, and for the operation's own variables one rigid variable each in the
+/// whole clause. So every place of a variable shows the same type, and the first
+/// is as good as any. Where the shapes differ and `declared` has a variable of the
+/// operation there, it would be lost: `clause_type_mismatch`.
+pub fn match_own_vars(
+    declared: &Ty,
+    recorded: &Ty,
+    effect_params: usize,
+    found: &mut [Option<Ty>],
+) -> Result<(), &'static str> {
+    let own = |i: u32| (i as usize).checked_sub(effect_params);
+    let mut all = |ds: &[Ty], rs: &[Ty]| {
+        ds.iter().zip(rs).try_for_each(|(d, r)| match_own_vars(d, r, effect_params, found))
+    };
+    match (declared, recorded) {
         (Ty::Gen(i), _) => {
-            if let Some(slot) = (*i as usize).checked_sub(eff_params).and_then(|j| out.get_mut(j)) {
-                if slot.is_none() {
-                    *slot = Some(actual.clone());
-                }
+            if let Some(place) = own(*i).and_then(|j| found.get_mut(j)) {
+                place.get_or_insert_with(|| recorded.clone());
+            }
+            Ok(())
+        }
+        (Ty::Tuple(ds), Ty::Tuple(rs)) if ds.len() == rs.len() => all(ds, rs),
+        (Ty::Con(dc, ds), Ty::Con(rc, rs)) if dc == rc && ds.len() == rs.len() => all(ds, rs),
+        (Ty::Fn(dp, dr, de), Ty::Fn(rp, rr, re)) if dp.len() == rp.len() => {
+            all(dp, rp)?;
+            match_own_vars(dr, rr, effect_params, found)?;
+            match_own_vars(de, re, effect_params, found)
+        }
+        (Ty::Record(d), Ty::Record(r)) => match_own_vars(d, r, effect_params, found),
+        (Ty::RowExt(dl, ds, dr), Ty::RowExt(rl, rs, rr)) if dl == rl && ds.len() == rs.len() => {
+            all(ds, rs)?;
+            match_own_vars(dr, rr, effect_params, found)
+        }
+        _ => {
+            let mut loses_own = false;
+            declared.walk(&mut |t| loses_own |= matches!(t, Ty::Gen(i) if own(*i).is_some()));
+            if loses_own {
+                Err("clause_type_mismatch")
+            } else {
+                Ok(())
             }
         }
-        (Ty::Tuple(ss), Ty::Tuple(aa)) if ss.len() == aa.len() => {
-            for (s, a) in ss.iter().zip(aa) {
-                match_gen_tys(s, a, eff_params, out);
-            }
-        }
-        (Ty::Con(sc, sa), Ty::Con(ac, aa)) if sc == ac && sa.len() == aa.len() => {
-            for (s, a) in sa.iter().zip(aa) {
-                match_gen_tys(s, a, eff_params, out);
-            }
-        }
-        (Ty::Fn(sp, sr, srow), Ty::Fn(ap, ar, arow)) if sp.len() == ap.len() => {
-            for (s, a) in sp.iter().zip(ap) {
-                match_gen_tys(s, a, eff_params, out);
-            }
-            match_gen_tys(sr, ar, eff_params, out);
-            match_gen_tys(srow, arow, eff_params, out);
-        }
-        (Ty::Record(sr), Ty::Record(ar)) => match_gen_tys(sr, ar, eff_params, out),
-        (Ty::RowExt(..), Ty::RowExt(..))
-        | (Ty::RowExt(..), Ty::RowEmpty)
-        | (Ty::RowEmpty, Ty::RowExt(..)) => {
-            let (slabels, stail) = scheme.row_parts();
-            let (alabels, atail) = actual.row_parts();
-            let mut used = vec![false; alabels.len()];
-            for (sl, sargs) in &slabels {
-                if let Some((idx, (_, aargs))) = alabels
-                    .iter()
-                    .enumerate()
-                    .find(|(idx, (al, aa))| !used[*idx] && al == sl && aa.len() == sargs.len())
-                {
-                    used[idx] = true;
-                    for (s, a) in sargs.iter().zip(aargs) {
-                        match_gen_tys(s, a, eff_params, out);
-                    }
-                }
-            }
-            match_gen_tys(&stail, &atail, eff_params, out);
-        }
-        _ => {}
     }
 }
 
