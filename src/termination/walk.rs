@@ -158,7 +158,7 @@ pub struct FnBinding {
 pub enum SpecParam<'a> {
     Decl(&'a Param),
     Pat(&'a Pat),
-    Label(Span),
+    Label,
 }
 
 /// Body walked for a callable: a whole block, the remainder of a block
@@ -317,7 +317,7 @@ pub fn prepare_callable(
                         (p.span, w)
                     }
                     SpecParam::Pat(pat) => (pat.span, None),
-                    SpecParam::Label(span) => (*span, None),
+                    SpecParam::Label => (spec.name_span, None),
                 };
                 let mut ctx = QualCtx {
                     r,
@@ -610,7 +610,7 @@ impl<'a> BodyWalker<'a> {
                 SpecParam::Pat(pat) => {
                     self.bind_pat(pat, pq);
                 }
-                SpecParam::Label(_) => {}
+                SpecParam::Label => {}
             }
         }
 
@@ -1123,17 +1123,9 @@ impl<'a> BodyWalker<'a> {
                 }
                 // A value that never arrives carries nothing, whatever type a
                 // later use settles for it: `let k = { return 1 }; [h, k]; k.op(x)`.
-                // An effect without parameters has no label to hand to a handle,
-                // so its operation needs none and is read as `op`.
-                QTy::Plain if self.r.effect(expected_eff).param_kinds.is_empty() => {
-                    self.fn_of_value(op, value.id, value.span, None)
-                }
-                // With parameters there is no handle to link the operation's
-                // label with.
-                QTy::Plain => {
-                    self.note_unsupported("cap_op_without_handle", value.span);
-                    None
-                }
+                // Whether the operation needs a handle is settled where its
+                // label is handed over (`op_at_handle`).
+                QTy::Plain => self.fn_of_value(op, value.id, value.span, Some(base_qty)),
                 _ => {
                     self.note_unsupported("cap_op_mismatch", value.span);
                     None
@@ -1999,8 +1991,19 @@ impl<'a> BodyWalker<'a> {
     /// `h.op`, given a copy of `op` and the type `handle` of `h`: a function that
     /// passes the arguments of its label through `h` and not through a row. So
     /// the label is handed to `h`, and the row is left without it.
+    ///
+    /// An operation of an effect without parameters has no label to hand over
+    /// and asks nothing of `h`. One that has a label needs a handle to take it:
+    /// a plain `handle` (a value that never arrives) has none, which is reported
+    /// unless an earlier report already explains why the value is plain.
     fn op_at_handle(&mut self, op_copy: QTy, handle: &QTy, span: Span) -> QTy {
         match op_copy {
+            QTy::Fn { row, .. } if !row.labels.is_empty() && matches!(handle, QTy::Plain) => {
+                if self.unsupported.is_empty() {
+                    self.note_unsupported("cap_op_without_handle", span);
+                }
+                QTy::Plain
+            }
             QTy::Fn { params, ret, own, row } => {
                 for label in &row.labels {
                     self.fit(&label_value(label.clone()), handle, EdgeWhy::Arg(span), span);
@@ -2723,7 +2726,7 @@ impl<'a> BodyWalker<'a> {
             let effect = self.r.op(op).effect;
             let mut params: Vec<SpecParam<'_>> = c.params.iter().map(SpecParam::Pat).collect();
             let mut args = vec![(QTy::Plain, c.span); c.params.len()];
-            params.push(SpecParam::Label(c.span));
+            params.push(SpecParam::Label);
             param_qtys.push(label_value(ELabel { effect, args: label_args }));
             args.push((label_value(ELabel { effect, args: handler_label_args.clone() }), c.span));
             let spec = CallableSpec {

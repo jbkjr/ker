@@ -216,7 +216,7 @@ impl AmbientRow {
 }
 
 /// Whether `ty` contains an unsettled unification variable (`Ty::Var`).
-pub fn ty_has_unsettled_var(ty: &Ty) -> bool {
+fn ty_has_unsettled_var(ty: &Ty) -> bool {
     let mut found = false;
     ty.walk(&mut |x| {
         if matches!(x, Ty::Var(_)) {

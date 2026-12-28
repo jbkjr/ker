@@ -367,9 +367,7 @@ impl Default for QArgs {
 }
 
 impl QArgs {
-    /// Instantiate each node and replace owned `Gen(i)` in `tys` using
-    /// `use_args`, re-normalizing with [`identity`] when a substitution occurs.
-    /// Keeps the same `Rc` for `tys` when no owned `Gen` occurs.
+    /// Instantiate each node, and the identities with [`instantiate_tys`].
     pub fn instantiate(
         &self,
         slot_map: &HashMap<QId, QId>,

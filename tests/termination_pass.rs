@@ -4877,6 +4877,16 @@ fn operation_on_a_handle_that_never_arrives_is_reported_where_it_has_a_label() {
         assert_eq!(kinds, vec!["cap_op_without_handle"], "for:\n{src}");
     }
 
+    // A handle that is plain because of a form reported earlier gets no second
+    // report.
+    let (_, s_after) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn wrap(x: a) -> Result[a, String] { Ok(x) }\n\
+         fn go() -> Int ! Throw[String] { handle { let k = wrap(h)?; k.put(fn() { 1 }) } as h { put(x) => resume(x()) } }\n",
+    );
+    let kinds_after: Vec<&str> = s_after.unsupported.iter().map(|u| u.kind).collect();
+    assert_eq!(kinds_after, vec!["try_expr"]);
+
     // An effect without parameters has no label to hand to a handle, so its
     // operation is read as the bare one: the clause's loop counts where the
     // `handle` stands.
