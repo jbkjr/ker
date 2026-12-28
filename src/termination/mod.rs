@@ -12,6 +12,7 @@ pub mod summary;
 pub mod walk;
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::ast::ItemKind;
 use crate::ids::DefId;
@@ -22,7 +23,7 @@ use crate::types::{Ty, DIVERGE};
 
 use graph::{Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use judge::{judge_owner, Objection};
-use qty::{zonk_ty, zonk_tys, QTy};
+use qty::{zonk_ty, zonk_tys, ERow, QTy};
 use solve::{close_group, NestedSinks};
 use summary::{solve_summary, Summary};
 use walk::{
@@ -333,6 +334,8 @@ fn analyze_scc(
             gen_map: HashMap::new(),
             next_param_idx: 0,
             ambient: QId::FINISHES,
+            ambient_row: Rc::new(ERow::default()),
+            ambient_row_index: None,
             ret_target: QTy::Plain,
             must_finish: prep.must_finish,
             env: HashMap::new(),
@@ -429,5 +432,11 @@ pub fn any_diverge_label_in_typed(t: &Typed) -> bool {
                 || ty_has_div(&h.body_ty)
                 || ty_has_div(&h.result_ty)
                 || ty_has_div(&h.outer_row)
+        })
+        || t.coercions.values().flatten().any(|c| {
+            c.amb
+                .iter()
+                .chain(c.callee.iter().map(|(l, _)| l))
+                .any(|l| l.args.iter().any(ty_has_div) || l.instance.as_ref().is_some_and(ty_has_div))
         })
 }

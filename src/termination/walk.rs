@@ -23,7 +23,7 @@ use super::qty::{
     classify_written_mark, declared_field, declared_op_type, qualify_effect_row, qualify_ty,
     zonk_ty, zonk_tys, Dir, ERow, OpSlot, QArg, QArgs, QRow, QTy, QualCtx,
 };
-use super::sub::sub;
+use super::sub::{link_effect_row, sub, RowIndex};
 use super::summary::{
     allocate_copy, build_builtin_summary, build_ctor_summary, build_lib_fn_summary,
     build_op_summary, collect_interface_slots, instantiate_summary, Slot, Summary,
@@ -432,6 +432,8 @@ pub struct ResumeInfo {
     pub k: QId,
     /// Result of the `handle`.
     pub ret: QTy,
+    /// Outer effect row of the `handle`, shared with the clauses' `ambient_row`.
+    pub outer_row: Rc<ERow>,
 }
 
 /// Walk the body of one definition (and any nested local `fn`s or lambdas)
@@ -453,6 +455,8 @@ pub struct BodyWalker<'a> {
     pub gen_map: HashMap<Ty, u32>,
     pub next_param_idx: u32,
     pub ambient: QId,
+    pub ambient_row: Rc<ERow>,
+    pub ambient_row_index: Option<RowIndex>,
     pub ret_target: QTy,
     pub must_finish: QId,
     pub env: HashMap<NodeId, QTy>,
@@ -469,6 +473,53 @@ impl<'a> BodyWalker<'a> {
 
     fn note_unsupported(&mut self, kind: &'static str, span: Span) {
         self.unsupported.push(Unsupported::new(kind, self.line(span)));
+    }
+
+    fn set_ambient_row(&mut self, row: Rc<ERow>) -> (Rc<ERow>, Option<RowIndex>) {
+        let prev_row = std::mem::replace(&mut self.ambient_row, row);
+        let prev_idx = self.ambient_row_index.take();
+        (prev_row, prev_idx)
+    }
+
+    fn restore_ambient_row(&mut self, saved: (Rc<ERow>, Option<RowIndex>)) {
+        self.ambient_row = saved.0;
+        self.ambient_row_index = saved.1;
+    }
+
+    fn link_row(&mut self, call_id: Option<NodeId>, callee_row: &ERow, span: Span) {
+        if callee_row.labels.is_empty() {
+            return;
+        }
+        let coercions = call_id
+            .and_then(|id| self.t.coercions.get(&id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let amb_idx = self
+            .ambient_row_index
+            .get_or_insert_with(|| RowIndex::of(&self.ambient_row));
+        let line = self.sources.get(self.source).line_col(span.start).line;
+        let ctx = QualCtx {
+            r: self.r,
+            t: self.t,
+            gen_map: &self.gen_map,
+            must_finish: self.must_finish,
+            source: self.source,
+            span,
+            line,
+            decl_args: None,
+        };
+        if let Err(kind) = link_effect_row(
+            callee_row,
+            &self.ambient_row,
+            amb_idx,
+            coercions,
+            &|ty| ctx.recorded(ty),
+            &self.t.param_flow,
+            EdgeWhy::Call(span),
+            self.g,
+        ) {
+            self.note_unsupported(kind, span);
+        }
     }
 
     fn fit(&mut self, actual: &QTy, expected: &QTy, why: EdgeWhy, span: Span) {
@@ -520,6 +571,7 @@ impl<'a> BodyWalker<'a> {
         let saved_owner = self.current_owner;
         let saved_handed_in = self.current_handed_in.clone();
         let saved_ambient = self.ambient;
+        let saved_ambient_row = self.set_ambient_row(Rc::clone(&prep.row));
         let saved_ret = match spec.returns {
             Returns::Own => Some(std::mem::replace(&mut self.ret_target, prep.ret.clone())),
             Returns::Enclosing => None,
@@ -577,6 +629,7 @@ impl<'a> BodyWalker<'a> {
         self.current_owner = saved_owner;
         self.current_handed_in = saved_handed_in;
         self.ambient = saved_ambient;
+        self.restore_ambient_row(saved_ambient_row);
         if let Some(ret) = saved_ret {
             self.ret_target = ret;
         }
@@ -779,7 +832,7 @@ impl<'a> BodyWalker<'a> {
         };
         let rest_qty = self.use_group_callable(cid, &[], self.must_finish, span);
         arg_qtys.push((rest_qty, span));
-        self.finish_call(callee_qty, &arg_qtys, expr.span)
+        self.finish_call(Some(expr.id), callee_qty, &arg_qtys, expr.span)
     }
 
     fn walk_let(&mut self, pat: &Pat, ty: Option<&TypeExpr>, value: &Expr, span: Span) {
@@ -2046,14 +2099,21 @@ impl<'a> BodyWalker<'a> {
         }
         let callee_qty = self.walk_expr(callee);
         let arg_qtys: Vec<(QTy, Span)> = args.iter().map(|a| (self.walk_expr(a), a.span)).collect();
-        self.finish_call(callee_qty, &arg_qtys, e.span)
+        self.finish_call(Some(e.id), callee_qty, &arg_qtys, e.span)
     }
 
     /// Shared tail of a call (direct call, pipe, `resume`, `with`, or the one
     /// use of a handler clause): unwrap a continuation value if needed, check
-    /// arity, fit each argument into its parameter, add the callee's own
-    /// qualifier into the ambient, and return the result type.
-    fn finish_call(&mut self, callee_qty: QTy, args: &[(QTy, Span)], call_span: Span) -> QTy {
+    /// arity, fit each argument into its parameter, link the callee's effect
+    /// row with the ambient row, add the callee's own qualifier into the
+    /// ambient, and return the result type.
+    fn finish_call(
+        &mut self,
+        call_id: Option<NodeId>,
+        callee_qty: QTy,
+        args: &[(QTy, Span)],
+        call_span: Span,
+    ) -> QTy {
         let callee_qty = match callee_qty {
             QTy::Con { con: TyCon::Cont, mut args } if args.nodes.len() == 1 => {
                 match args.nodes.pop() {
@@ -2067,7 +2127,7 @@ impl<'a> BodyWalker<'a> {
             other => other,
         };
         match callee_qty {
-            QTy::Fn { params, ret, own, row: _ } => {
+            QTy::Fn { params, ret, own, row } => {
                 if args.len() != params.len() {
                     self.note_unsupported("call_arity_mismatch", call_span);
                     return QTy::Plain;
@@ -2075,6 +2135,7 @@ impl<'a> BodyWalker<'a> {
                 for ((aq, arg_span), pq) in args.iter().zip(params.iter()) {
                     self.fit(aq, pq, EdgeWhy::Arg(*arg_span), *arg_span);
                 }
+                self.link_row(call_id, &row, call_span);
                 self.g.edge(own, self.ambient, EdgeWhy::Call(call_span));
                 *ret
             }
@@ -2297,7 +2358,7 @@ impl<'a> BodyWalker<'a> {
         span: Span,
     ) {
         let copy = self.use_group_callable(cid, &[], self.must_finish, span);
-        let value = self.in_part(part, |w| w.finish_call(copy, args, span));
+        let value = self.in_part(part, |w| w.finish_call(None, copy, args, span));
         self.fit(&value, r_qty, EdgeWhy::Ret(span), span);
     }
 
@@ -2430,8 +2491,12 @@ impl<'a> BodyWalker<'a> {
             }
             self.env.insert(state_id, cell);
         }
+        let outer_row = Rc::clone(&self.ambient_row);
         for c in &h.clauses {
-            self.resume_handlers.insert(c.resume_id, ResumeInfo { k: k_node, ret: r_qty.clone() });
+            self.resume_handlers.insert(
+                c.resume_id,
+                ResumeInfo { k: k_node, ret: r_qty.clone(), outer_row: Rc::clone(&outer_row) },
+            );
         }
 
         let body_qty = self.in_part(parts[&HandlerPart::Body], |w| w.walk_expr(body));
@@ -2447,7 +2512,7 @@ impl<'a> BodyWalker<'a> {
                 body: SpecBody::Expr(ret_expr),
                 param_types: SpecParamTypes::Tys(vec![info.body_ty.clone()]),
                 ret_ty: info.result_ty.clone(),
-                row: SpecRow::Of(Rc::new(ERow::default())),
+                row: SpecRow::Of(Rc::clone(&outer_row)),
                 ret_written: None,
                 row_written: None,
                 is_total: false,
@@ -2492,7 +2557,7 @@ impl<'a> BodyWalker<'a> {
                     body: SpecBody::Expr(&c.body),
                     param_types: SpecParamTypes::Qtys(pqs),
                     ret_ty: info.result_ty.clone(),
-                    row: SpecRow::Of(Rc::new(ERow::default())),
+                    row: SpecRow::Of(Rc::clone(&outer_row)),
                     ret_written: None,
                     row_written: None,
                     is_total: false,
@@ -2556,7 +2621,7 @@ impl<'a> BodyWalker<'a> {
             params: vec![res_param],
             ret: Box::new(info.ret),
             own: info.k,
-            row: Rc::new(ERow::default()),
+            row: info.outer_row,
         })
     }
 
@@ -2573,7 +2638,7 @@ impl<'a> BodyWalker<'a> {
         } else {
             args.iter().map(|a| (self.walk_expr(a), a.span)).collect()
         };
-        self.finish_call(resume_fn, &arg_qtys, e.span)
+        self.finish_call(Some(e.id), resume_fn, &arg_qtys, e.span)
     }
 
     fn walk_for(&mut self, e: &Expr, pat: &Pat, iter: &Expr, body: &Block) -> QTy {
