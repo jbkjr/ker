@@ -352,6 +352,12 @@ pub fn link_effect_row(
         let lands_on = match tables.get(&label.effect) {
             None => key,
             Some(table) => match table.targets.get(&key) {
+                // A converted error runs `ToError::to_error` to produce a new
+                // value rather than passing the original error through. Every
+                // library instance finishes, and any user `impl` already makes
+                // the program unsupported (`impl_decl`), so passing over
+                // `Converted` misses no loop here; reading trait `impl`s must
+                // take this up.
                 Some(CoercionTarget::Converted(_)) => continue,
                 Some(CoercionTarget::Amb(j)) => match table.ambient.keys.get(*j) {
                     Some(target) if target.identity == key.identity => target.clone(),
