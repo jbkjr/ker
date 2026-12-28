@@ -3746,8 +3746,9 @@ fn capability_type_with_effect_parameters_keeps_args_and_instance() {
 
 #[test]
 fn malformed_types_and_rows_are_reported_by_what_is_malformed() {
-    use ker::termination::qty::qualify_effect_row;
+    use ker::termination::qty::{qualify_effect_row, QArg};
     use ker::types::TyCon;
+    use std::rc::Rc;
 
     let (checked, _) = check_labels_off(
         "effect Bin[a] { put(x: a) -> Int }\ntype Box[a] = Box(a)\nfn main() -> Int { 0 }\n",
@@ -3786,6 +3787,20 @@ fn malformed_types_and_rows_are_reported_by_what_is_malformed() {
     ] {
         let got = qualify_effect_row(&row, None, &mut ctx, &mut g).err().map(|u| u.kind);
         assert_eq!(got, Some(kind), "{row:?}");
+    }
+
+    // In a declaration read without a body, the variable a row ends in stands for
+    // one of the arguments given, and that one is an effect row.
+    let no_args = QArgs::default();
+    let type_arg = QArgs { nodes: vec![QArg::Ty(QTy::Plain)], tys: Rc::from([Ty::int()]) };
+    for (args, tail, kind) in [
+        (&no_args, Ty::Gen(0), "decl_arg_mismatch"),
+        (&type_arg, Ty::Gen(0), "decl_arg_mismatch"),
+        (&no_args, Ty::Rigid(0), "decl_type_var_unnamed"),
+    ] {
+        ctx.decl_args = Some(args);
+        let got = qualify_effect_row(&tail, None, &mut ctx, &mut g).err().map(|u| u.kind);
+        assert_eq!(got, Some(kind), "{tail:?}");
     }
 }
 
@@ -5683,6 +5698,10 @@ fn go() -> Int { handle { 1 } { run(f, n) => 2 } }
     };
     assert_eq!(kinds_after(&|_| {}), Vec::<&str>::new());
     assert_eq!(kinds_after(&|t| t.op_schemes.clear()), vec!["missing_op_scheme"]);
+    let int_for_op = |t: &mut ker::infer::Typed| {
+        t.op_schemes.iter_mut().for_each(|scheme| scheme.ty = Ty::int());
+    };
+    assert_eq!(kinds_after(&int_for_op), vec!["malformed_op_scheme"]);
     assert_eq!(kinds_after(&|t| t.pat_types.clear()), vec!["missing_pat_type"]);
     assert_eq!(kinds_after(&|t| t.binder_types.clear()), vec!["missing_binder_type"]);
     let int_for_fn = |t: &mut ker::infer::Typed| {
