@@ -1873,8 +1873,22 @@ impl<'a> BodyWalker<'a> {
                 QTy::Plain
             }
             ExprKind::Resume(args) => self.walk_resume(e, args),
-            ExprKind::Interp(_) => {
-                self.note_unsupported("interp_expr", e.span);
+            ExprKind::Interp(parts) => {
+                for part in parts {
+                    match part {
+                        InterpPart::Lit(_) => {}
+                        InterpPart::Expr { expr: x, .. } => {
+                            let xq = self.walk_expr(x);
+                            let Some(x_ty) = self.expr_ty(x.id, x.span) else {
+                                continue;
+                            };
+                            if let Some((tr, mi)) = self.std_method("Display", "display", x.span) {
+                                let _ =
+                                    self.call_method(tr, mi, &[x_ty], &[(xq, x.span)], None, x.span);
+                            }
+                        }
+                    }
+                }
                 QTy::Plain
             }
             ExprKind::Try(x) => self.walk_try(e, x),

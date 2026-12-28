@@ -481,7 +481,6 @@ fn reports_unsupported_for_deferred_forms() {
         ("type W = W(Int)\ntrait Show2[a] { fn s(self: a) -> Int }\nimpl Show2[W] { fn s(self: W) -> Int { 1 } }\nfn go() -> Int { 1 }", "impl_decl"),
         ("fn go(xs: Array[Int]) -> Int { xs.len() }", "dot_call"),
         ("effect E { op(x: Int, y: Int) -> Int }\nfn go() -> Int { handle { h.op(y: 2, x: 1) } as h { op(x, y) => resume(x + y) } }", "default_or_named_args"),
-        ("fn go(x: Int) -> String { \"v={x}\" }", "interp_expr"),
         ("let top = 1\nfn go() -> Int { 1 }", "top_level_let"),
         ("test \"t\" { () }\nfn go() -> Int { 1 }", "test_decl"),
     ];
@@ -6331,6 +6330,8 @@ fn trait_goals_carrying_qualifiers_report_trait_fn_type() {
         "type Ph[a] = Ph(Int) derive(Eq, Ord)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> Bool { tag(fn() { 1 }) == tag(fn() { 2 }) }\n",
         // Ordering comparison at a type carrying a function.
         "type Ph[a] = Ph(Int) derive(Eq, Ord)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> Bool { tag(fn() { 1 }) < tag(fn() { 2 }) }\n",
+        // String interpolation at a type carrying a function.
+        "type Ph[a] = Ph(Int) derive(Show)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> String { \"{tag(fn() { 1 })}\" }\n",
     ];
     for src in cases {
         let (_, s) = check_labels_off(src);
@@ -6414,6 +6415,31 @@ total fn t(x: a) -> a where Add[a], FromInt[a] { let _ = spin(); x + 1 }
         "total fn t(x: a) -> a where Mul[a], FromFloat[a] { x * 0.5 }\n",
         "total fn t(x: a, y: a) -> Bool where Eq[a] { x == y }\n",
         "total fn t(x: a, y: a) -> Bool where Ord[a] { x < y }\n",
+        "total fn t(x: a, y: a) -> String where Ord[a] { if x < y { \"{len(\"a\")}\" } else { \"b\" } }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+    }
+}
+
+#[test]
+fn string_interpolation_runs_parts_and_calls_display() {
+    for (src, owner) in [
+        ("fn spin() -> Int { while false {}; 1 }\ntotal fn t() -> String { \"n {spin()}\" }\n", "t"),
+        ("fn spin() -> Int { while false {}; 1 }\ntotal fn t(x: Int) -> String { \"{x} {x + spin()}\" }\n", "t"),
+        ("fn spin() -> Int { while false {}; 1 }\ntotal fn t(x: Int) -> String { \"a{\"b{x + spin()}\"}\" }\n", "t"),
+        ("fn spin() -> Int { while false {}; 1 }\ntotal fn t(k: () -> Int ! e) -> String ! e { \"n {k()}\" }\ntotal fn g() -> String { t(spin) }\n", "g"),
+        ("fn spin() -> Int { while false {}; 1 }\ntotal fn t() -> String { let f = fn() { \"n {spin()}\" }; f() }\n", "t"),
+        ("fn spin() -> Int { while false {}; 1 }\neffect Ask { ask(n: String) -> Int }\ntotal fn go() -> Int { handle { ask(\"a\") } { ask(n) => resume(len(\"{n}{spin()}\")) } }\n", "go"),
+    ] {
+        assert_objection(src, &[owner], Some(SeedKind::While));
+    }
+    for src in [
+        "total fn t(x: Int) -> String { \"n {x}\" }\n",
+        "total fn t(x: Float) -> String { \"{x:.2}\" }\n",
+        "total fn t(k: () -> Int ! e) -> String ! e { \"n {k()}\" }\n",
+        "fn spin() -> Int { while false {}; 1 }\ntotal fn t() -> Int { let f = fn() { \"n {spin()}\" }; 1 }\n",
+        "total fn t(x: a) -> String where Display[a] { \"{x}\" }\n",
     ] {
         let (_, s) = check_labels_off(src);
         assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
