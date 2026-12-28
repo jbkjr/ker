@@ -755,10 +755,10 @@ pub fn build_ctor_summary(
     )
 }
 
-/// Build the solved summary of an effect operation without effect parameters
-/// from its declared scheme (`Typed.op_schemes`) and written marks
-/// (`Typed.written_ops`). Its own qualifier finishes: performing adds no loop
-/// to the performer.
+/// Build the solved summary of an effect operation from its declared scheme
+/// (`Typed.op_schemes`) and written marks (`Typed.written_ops`). Its own
+/// qualifier finishes: performing adds no loop to the performer. Its effect row
+/// carries one label for the effect when the effect has parameters.
 pub fn build_op_summary(
     r: &Resolved,
     t: &Typed,
@@ -767,9 +767,6 @@ pub fn build_op_summary(
 ) -> Result<Summary, Unsupported> {
     let op_info = r.op(op);
     let eff = r.effect(op_info.effect);
-    if !eff.params.is_empty() {
-        return Err(Unsupported::new("effect_op", line));
-    }
     if op_info.sig.defaults.iter().any(Option::is_some) {
         return Err(Unsupported::new("default_param", line));
     }

@@ -153,15 +153,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
                     out.unsupported.push(Unsupported::new("type_invariant", line));
                 }
             }
-            DefKind::Effect => {
-                // Without an `effect_id` nothing says that it has no parameters.
-                let may_have_params = def
-                    .effect_id
-                    .is_none_or(|eid| !r.effect(eid).params.is_empty());
-                if may_have_params {
-                    out.unsupported.push(Unsupported::new("effect_decl", line));
-                }
-            }
+            DefKind::Effect => {}
             DefKind::Trait => out.unsupported.push(Unsupported::new("trait_decl", line)),
             DefKind::Impl => out.unsupported.push(Unsupported::new("impl_decl", line)),
             DefKind::ImplMethod => out.unsupported.push(Unsupported::new("impl_method", line)),

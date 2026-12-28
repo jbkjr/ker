@@ -85,9 +85,6 @@ pub fn qualify_type_args(
             }
             Kind::EffectRow => {
                 let row = qualify_effect_row(t, None, ctx, g)?;
-                if !row.labels.is_empty() {
-                    return Err(Unsupported::new("parametric_effect", ctx.line));
-                }
                 use_args.rows.insert(param_idx, Rc::new(row));
             }
             Kind::RecordRow => {
@@ -691,13 +688,8 @@ pub fn qualify_effect_row(
     }
 
     let mut elabels = Vec::new();
-    let mut saw_named_parametric = false;
     for (idx, (l, args)) in labels.iter().enumerate() {
-        if args.is_empty() {
-            continue;
-        }
-        if label_base(l).1 {
-            saw_named_parametric = true;
+        if args.is_empty() || label_base(l).1 {
             continue;
         }
         let Some(effect) = ctx.r.effect_by_label(l) else {
@@ -710,9 +702,6 @@ pub fn qualify_effect_row(
         let marks = written.and_then(|wr| wr.labels.get(idx)).map(|(_, wa)| wa.as_slice());
         let qargs = qualify_args(args, param_kinds, marks, ctx, g)?;
         elabels.push(ELabel { effect, args: qargs });
-    }
-    if written.is_some() && (!elabels.is_empty() || saw_named_parametric) {
-        return Err(Unsupported::new("parametric_effect", ctx.line));
     }
 
     let qtail = match tail {
@@ -778,9 +767,6 @@ pub fn qualify_args(
                     }
                 }
                 let erow = Rc::new(qualify_effect_row(arg_ty, None, ctx, g)?);
-                if !erow.labels.is_empty() {
-                    return Err(Unsupported::new("parametric_effect", ctx.line));
-                }
                 let q = if ctx.decl_args.is_some() {
                     let (labels, tail) = arg_ty.row_parts();
                     let has_div = labels.iter().any(|(l, _)| label_base(l).0 == DIVERGE);
@@ -994,9 +980,6 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 Ok(QTy::Con { con: TyCon::Cont, args: qargs })
             }
             TyCon::Cap(eff) => {
-                if !ctx.r.effect(*eff).params.is_empty() {
-                    return Err(Unsupported::new("cap_type", ctx.line));
-                }
                 if written.is_some() {
                     return Err(Unsupported::new("written_shape_mismatch", ctx.line));
                 }

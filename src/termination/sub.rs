@@ -177,8 +177,8 @@ pub fn ty_has_unsettled_var(ty: &Ty) -> bool {
 }
 
 /// Choose `effect_label_ambiguous` instead of `fallback` whenever `tys`, any
-/// type in `extra`, or any label of `effect` in `other` still contains an
-/// unsettled variable (`Ty::Var`).
+/// type in `extra`, or any label of `effect` in `other` contains an unsettled
+/// variable (`Ty::Var`).
 pub fn label_mismatch_kind(
     effect: EffectId,
     tys: &[Ty],

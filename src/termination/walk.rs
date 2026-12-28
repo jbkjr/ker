@@ -2627,10 +2627,6 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("handler_without_info", e.span);
             return QTy::Plain;
         };
-        if info.effect.is_some_and(|eff| !self.r.effect(eff).params.is_empty()) {
-            self.note_unsupported("handle_expr", e.span);
-            return QTy::Plain;
-        }
 
         let prev_unsup = self.unsupported.len();
         // The state's initial expression runs outside the handler, under the
