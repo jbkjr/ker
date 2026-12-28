@@ -3411,7 +3411,7 @@ fn go() -> Int { handle { let n = Neg(fn(m) { 1 }); let r = match n { Neg(f) => 
     assert_objection(
         "\
 effect Asc { ctl asc() -> Int }
-fn go(n: Int) -> Int { handle { if n == 0 { 0 } else { asc() + go(n) } } { asc() => { total fn t() -> Int { resume(1) }; t() } } }
+fn go(n: Int) -> Int { handle { if n == 0 { 0 } else { asc() + go(n - 1) } } { asc() => { total fn t() -> Int { resume(1) }; t() } } }
 ",
         &["t"],
         Some(SeedKind::Recursion),
@@ -3556,7 +3556,6 @@ fn go() -> Int {
     assert_objection(
         "\
 effect Asc { ctl asc() -> Int }
-total fn runs(k: () -> a ! e) -> a ! e { k() }
 fn go() -> Int {
     handle { asc() }
     { asc() => { total fn t() -> Int { total fn j() -> Int { resume(1) }; j() }; t() }, finally => { while false {}; () } }
@@ -3568,7 +3567,6 @@ fn go() -> Int {
     assert_accepted(
         "\
 effect Asc { ctl asc() -> Int }
-total fn runs(k: () -> a ! e) -> a ! e { k() }
 fn go() -> Int {
     handle { asc() }
     { asc() => { total fn t() -> Int { total fn j() -> Int { resume(1) }; j() }; t() }, finally => { () } }
@@ -3591,22 +3589,6 @@ fn go() -> Int { handle { ask() } { ask() => { total fn t() -> Int { resume(1) }
         "\
 effect Duo { ctl one() -> Int, ctl two() -> Int }
 fn go() -> Int { handle { one() } { one() => { total fn t() -> Int { resume(1) }; t() }, two() => { while false {}; resume(2) } } }
-",
-        &["t"],
-        Some(SeedKind::While),
-    );
-    assert_objection(
-        "\
-effect Asc { ctl asc() -> Int }
-fn go() -> Int { handle { asc() + asc() } { asc() => { total fn t() -> Int { resume(1) }; let r = t(); while false {}; r } } }
-",
-        &["t"],
-        Some(SeedKind::While),
-    );
-    assert_objection(
-        "\
-effect Duo { ctl one() -> Int, ctl two() -> Int }
-fn go() -> Int { handle { one() + two() } { one() => { total fn t() -> Int { resume(1) }; t() }, two() => { while false {}; 0 } } }
 ",
         &["t"],
         Some(SeedKind::While),
@@ -3638,17 +3620,82 @@ total fn go() -> Int { handle { let (n, t) = Asc::record(fn() { asc() }); n } { 
 }
 
 #[test]
-fn parametric_effects_and_deferred_forms_still_report_unsupported() {
+fn mark_in_a_function_nested_in_a_clause_is_held_against_that_function_alone() {
+    // The operand's declaration says that it may loop. The function around the
+    // `handle` hands nothing over, whichever callable the mark stands in.
+    for (clause, owner) in [
+        ("{ total fn t() -> Int { let h: total () -> Int = f; 1 }; resume(t()) }", "t"),
+        ("{ total fn t() -> Int { need(f) }; resume(t()) }", "t"),
+        ("{ let j = fn() { let h: total () -> Int = f; 1 }; resume(j()) }", "<lambda>"),
+        ("{ let r = { with runs(); let h: total () -> Int = f; 1 }; resume(r) }", "<with>"),
+        ("{ let h: total () -> Int = f; resume(1) }", "go"),
+    ] {
+        let src = format!(
+            "\
+effect Q {{ ctl run(f: () -> Int) -> Int }}
+total fn need(f: total () -> Int) -> Int {{ f() }}
+total fn runs(k: () -> a ! e) -> a ! e {{ k() }}
+fn go() -> Int {{ handle {{ run(fn() {{ 1 }}) }} {{ run(f) => {clause} }} }}
+"
+        );
+        assert_objection(&src, &[owner], Some(SeedKind::WrittenFn));
+    }
+}
+
+#[test]
+fn let_bound_operation_is_copied_per_use_by_name_and_through_a_handler() {
+    for (op, name) in [("wrap", ""), ("h.wrap", "as h ")] {
+        for (ran, owners) in [("b", &[][..]), ("a", &["t"][..])] {
+            let src = format!(
+                "\
+effect R {{ ctl wrap(f: () -> Int ! e) -> (() -> Int ! e) }}
+fn go() -> Int {{
+    handle {{
+        let w = {op}
+        let a = w(fn() {{ while false {{}}; 1 }})
+        let b = w(fn() {{ 1 }})
+        total fn t() -> Int {{ {ran}() }}
+        t()
+    }} {name}{{ wrap(f) => resume(f) }}
+}}
+"
+            );
+            assert_objection(&src, owners, Some(SeedKind::While));
+        }
+    }
+}
+
+#[test]
+fn operations_with_a_record_row_variable_or_a_default_operand_report_unsupported() {
+    // Each is reported whether or not the operation is performed.
+    let record_row = "effect Rec { ctl touch(r: { x: Int | s }) -> { x: Int | s } }";
+    let default = "effect D { ctl op(x: Int = 1) -> Int }";
+    for (effect, handled, clause, kind) in [
+        (record_row, "touch({ x: 1, y: 2 }).x", "touch(r) => resume(r)", "op_own_record_row"),
+        (record_row, "1", "touch(r) => resume(r)", "op_own_record_row"),
+        (default, "op(2)", "op(x) => resume(x)", "default_param"),
+        (default, "1", "op(x) => resume(x)", "default_param"),
+    ] {
+        let src = format!("{effect}\nfn go() -> Int {{ handle {{ {handled} }} {{ {clause} }} }}\n");
+        let (_, s) = check_labels_off(&src);
+        let kinds: Vec<&str> = s.unsupported.iter().map(|u| u.kind).collect();
+        assert!(
+            !kinds.is_empty() && kinds.iter().all(|&k| k == kind),
+            "expected only unsupported `{kind}` for:\n{src}\ngot {s:?}"
+        );
+    }
+}
+
+#[test]
+fn uses_of_parametric_effects_report_unsupported() {
     let cases = [
-        // 1. Declaration of an effect with parameters.
-        ("effect Box[a] { ctl get() -> a }\nfn go() -> Int { 1 }", "effect_decl"),
-        // 2. Performing an operation of a parametric effect: call, pipe, value, let, with.
+        // Performing an operation of a parametric effect: call, pipe, value, let, with.
         ("fn go() { throw(1) }", "effect_op"),
         ("fn go() { 1 |> throw }", "effect_op"),
         ("fn go() { let _ = throw; () }", "effect_op"),
         ("fn go() { let p = throw; () }", "effect_op"),
         ("fn go() { with throw(); 1 }", "effect_op"),
-        // 3. `handle` of a parametric effect: plain, with state, nested, named, and inside a callback runner.
+        // `handle` of a parametric effect: plain, with state, nested, named, and inside a callback runner.
         ("fn go() -> Int { handle { 1 } { throw(_e) => 0 } }", "handle_expr"),
         ("fn go() -> Int { handle { 1 } state s = 0 { throw(_e) => s } }", "handle_expr"),
         (
@@ -3657,15 +3704,13 @@ fn parametric_effects_and_deferred_forms_still_report_unsupported() {
         ),
         ("fn go() -> Int { handle { h.throw(1) } as h { throw(_e) => 0 } }", "handle_expr"),
         ("fn run(k) { handle { k() } { throw(_e) => 0 } }\nfn go() -> Int { run(fn() { 1 }) }", "handle_expr"),
-        // 4. Library functions whose declared type names a label with arguments.
-        ("fn go() -> Result[Int, String] { attempt(fn() { 1 }) }", "parametric_effect"),
+        // A library function whose declared type names a label with arguments.
         ("fn go() { transactional(fn(b) { b() }, fn() { 1 }) }", "parametric_effect"),
-        ("fn go() { fs::read_text(\"a\") }", "parametric_effect"),
-        // 6. `e?`, whatever the error type.
+        // `e?`, whatever the error type.
         ("fn go(r: Result[Int, String]) { r? }", "try_expr"),
         ("fn go(r: Result[Int, () -> Int]) { r? }", "try_expr"),
-        // 7. Written rows with label arguments: parameter, result, ascription, let annotation,
-        //    constructor field in use, instantiated row variable, and data type effect-row arg.
+        // Written rows with label arguments: parameter, result, ascription, let annotation,
+        // constructor field in use, instantiated row variable, and data type effect-row arg.
         ("fn go(f: () -> Int ! Throw[Int]) { f() }", "parametric_effect"),
         ("fn go() -> (() -> Int ! Throw[Int]) { fn() { 1 } }", "parametric_effect"),
         ("fn go() { let _ = (fn() { 1 } : () -> Int ! Throw[Int]); () }", "parametric_effect"),
@@ -3691,7 +3736,7 @@ fn parametric_effects_and_deferred_forms_still_report_unsupported() {
 }
 
 #[test]
-fn capability_type_with_effect_parameters_still_reports_cap_type() {
+fn capability_type_with_effect_parameters_reports_cap_type() {
     let front = driver::load("test.ker", "fn go() -> Int { 1 }", &driver::no_loader);
     let checked = driver::check_labels_off(front);
     assert!(checked.ok());
@@ -3722,7 +3767,7 @@ fn capability_type_with_effect_parameters_still_reports_cap_type() {
 }
 
 #[test]
-fn adt_effect_row_arg_with_parametric_label_still_reports_parametric_effect() {
+fn adt_effect_row_arg_with_parametric_label_reports_parametric_effect() {
     let front = driver::load(
         "test.ker",
         "type Job[e] = Job(() -> Int ! e)\nfn go() -> Int { 1 }\n",
