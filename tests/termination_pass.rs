@@ -478,7 +478,7 @@ fn reports_unsupported_for_deferred_forms() {
     let cases = [
         ("trait Boxed[a] { fn id(self: a) -> Int }\nfn f() -> Int { 1 }", "trait_decl"),
         ("fn f(xs: Array[Int]) -> Int { len(xs) }", "trait_method_value"),
-        ("effect Ping { ping() -> Int }\nfn f() { 1 }", "effect_decl"),
+        ("effect Box[a] { get() -> a }\nfn f() { 1 }", "effect_decl"),
         ("total fn f(x: Int) -> Int requires (x > 0) { x }", "contract"),
     ];
     for (src, expected_kind) in cases {
@@ -2472,9 +2472,9 @@ fn with_over_deferred_effects_handlers_and_special_builtins_reports_unsupported(
     let cases = [
         (
             "\
-effect Ping { ctl ping() -> Int }
+effect Box[a] { ctl get() -> a }
 total fn runs(k: () -> a ! e) -> a ! e { k() }
-fn go() -> Int { handle { with runs(); ping() } { ping() => resume(1) } }
+fn go() -> Int { handle { with runs(); get() } { get() => resume(1) } }
 ",
             "effect_decl",
         ),

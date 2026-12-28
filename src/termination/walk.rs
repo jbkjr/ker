@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::*;
-use crate::ids::{BuiltinId, CtorId, DefId, TypeId};
+use crate::ids::{BuiltinId, CtorId, DefId, OpId, TypeId};
 use crate::infer::{LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenTy};
 use crate::resolve::{DefKind, LocalId, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
@@ -24,7 +24,7 @@ use super::qty::{
 use super::sub::sub;
 use super::summary::{
     allocate_copy, build_builtin_summary, build_ctor_summary, build_lib_fn_summary,
-    collect_interface_slots, instantiate_summary, Slot, Summary,
+    build_op_summary, collect_interface_slots, instantiate_summary, Slot, Summary,
 };
 use super::{is_library_def, Unsupported};
 
@@ -916,6 +916,25 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    /// Build and cache the declared summary of an effect operation on first
+    /// use. Returns `false` if building it reported an `Unsupported`.
+    fn ensure_op_summary(&mut self, op: OpId, span: Span) -> bool {
+        let key = ValueRef::Op(op);
+        if self.summaries.contains_key(&key) {
+            return true;
+        }
+        match build_op_summary(self.r, self.t, op, self.line(span)) {
+            Ok(summary) => {
+                self.summaries.insert(key, summary);
+                true
+            }
+            Err(u) => {
+                self.unsupported.push(u);
+                false
+            }
+        }
+    }
+
     /// The function a name refers to, if it names one this pass has a summary
     /// or a record for: a definition of an earlier group, a library function,
     /// an ordinary built-in, a constructor with fields, a member of the
@@ -972,6 +991,19 @@ impl<'a> BodyWalker<'a> {
                         Some(FnBinding {
                             target: FnTarget::PrevDef {
                                 target: ValueRef::Builtin(b),
+                                val_expr_id: value.id,
+                            },
+                            anns: Vec::new(),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                ValueRef::Op(o) => {
+                    if self.ensure_op_summary(o, value.span) {
+                        Some(FnBinding {
+                            target: FnTarget::PrevDef {
+                                target: ValueRef::Op(o),
                                 val_expr_id: value.id,
                             },
                             anns: Vec::new(),
@@ -1793,7 +1825,7 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 };
                 let args: Vec<Ty> = match target {
-                    ValueRef::Def(_) => self
+                    ValueRef::Def(_) | ValueRef::Op(_) => self
                         .t
                         .insts
                         .get(&val_expr_id)
@@ -1865,29 +1897,8 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("builtin_without_summary", e.span);
                 QTy::Plain
             }
-            ValueRef::Op(o) => {
-                let op = self.r.op(o);
-                let eff = self.r.effect(op.effect);
-                // First-order host effect ops (e.g. `Stdout::println`, `print`)
-                // have no user handler and no function values. `written_ops`
-                // records only parameter and return types (operation
-                // declarations have no written effect row), so a parameterless
-                // host effect op's own qualifier is `FINISHES`.
-                if eff.host && eff.params.is_empty() {
-                    let written_plain = self.t.written_ops.get(o.index()).is_some_and(|(wps, wrt)| {
-                        !wps.iter().any(written_contains_fn) && !written_contains_fn(wrt)
-                    });
-                    if written_plain {
-                        if let Some(Ty::Fn(ps, rt, _)) = self.t.insts.get(&e.id).map(|i| &i.ty) {
-                            let qps: Vec<QTy> = ps.iter().map(|p| self.qualify(p, None, e.span)).collect();
-                            let qrt = self.qualify(rt, None, e.span);
-                            if qps.iter().all(QTy::is_plain) && qrt.is_plain() {
-                                return QTy::Fn { params: qps, ret: Box::new(qrt), own: QId::FINISHES };
-                            }
-                        }
-                    }
-                }
-                self.note_unsupported("effect_op", e.span);
+            ValueRef::Op(_) => {
+                self.note_unsupported("op_without_summary", e.span);
                 QTy::Plain
             }
             ValueRef::Ctor(c) => {
@@ -2175,17 +2186,4 @@ fn is_prelude_finite_collection(r: &Resolved, tid: TypeId) -> bool {
     let ti = r.ty(tid);
     r.modules[ti.module].is_std()
         && matches!(ti.name.as_str(), "Range" | "List" | "Dict" | "SortedDict" | "Set")
-}
-
-fn written_contains_fn(w: &WrittenTy) -> bool {
-    match w {
-        WrittenTy::Fn { .. } => true,
-        WrittenTy::Tuple(items) => items.iter().any(written_contains_fn),
-        WrittenTy::Record { fields, .. } => fields.iter().any(|(_, f)| written_contains_fn(f)),
-        WrittenTy::Con(_, args) => args.iter().any(|a| match a {
-            crate::infer::WrittenArg::Ty(t) => written_contains_fn(t),
-            crate::infer::WrittenArg::Row(_) => false,
-        }),
-        WrittenTy::Var(_) | WrittenTy::Infer | WrittenTy::Opaque(_) => false,
-    }
 }

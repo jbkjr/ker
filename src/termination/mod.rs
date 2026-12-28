@@ -152,7 +152,14 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
                     out.unsupported.push(Unsupported::new("type_invariant", line));
                 }
             }
-            DefKind::Effect => out.unsupported.push(Unsupported::new("effect_decl", line)),
+            DefKind::Effect => {
+                let has_params = def
+                    .effect_id
+                    .is_none_or(|eid| !r.effect(eid).params.is_empty());
+                if has_params {
+                    out.unsupported.push(Unsupported::new("effect_decl", line));
+                }
+            }
             DefKind::Trait => out.unsupported.push(Unsupported::new("trait_decl", line)),
             DefKind::Impl => out.unsupported.push(Unsupported::new("impl_decl", line)),
             DefKind::ImplMethod => out.unsupported.push(Unsupported::new("impl_method", line)),
@@ -408,4 +415,11 @@ pub fn any_diverge_label_in_typed(t: &Typed) -> bool {
         || t.ctor_schemes.iter().any(|s| ty_has_div(&s.ty))
         || t.impl_heads.values().any(|s| ty_has_div(&s.ty))
         || t.with_info.values().any(|(cb, ret)| ty_has_div(cb) || ty_has_div(ret))
+        || t.handlers.values().any(|h| {
+            h.effect_args.iter().any(ty_has_div)
+                || h.state_ty.as_ref().is_some_and(ty_has_div)
+                || ty_has_div(&h.body_ty)
+                || ty_has_div(&h.result_ty)
+                || ty_has_div(&h.outer_row)
+        })
 }
