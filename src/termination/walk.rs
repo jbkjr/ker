@@ -1016,8 +1016,12 @@ impl<'a> BodyWalker<'a> {
         let rhs_qty = match op {
             None => val_qty,
             Some(AssignOp::Add | AssignOp::Sub | AssignOp::Mul | AssignOp::Div) => {
-                let res =
-                    self.walk_trait_op(target.id, span, &[&cur, &val_qty], "binary_trait_fn_type");
+                let res = self.walk_trait_op(
+                    target.id,
+                    span,
+                    &[(cur.clone(), target.span), (val_qty, value.span)],
+                    "binary_trait_fn_type",
+                );
                 if self.unsupported.len() > prev_unsup {
                     return;
                 }
@@ -2378,9 +2382,13 @@ impl<'a> BodyWalker<'a> {
                 }
                 QTy::Plain
             }
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Concat => {
-                self.walk_trait_op(e.id, e.span, &[&lq, &rq], "binary_trait_fn_type")
-            }
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Concat => self
+                .walk_trait_op(
+                    e.id,
+                    e.span,
+                    &[(lq, lhs.span), (rq, rhs.span)],
+                    "binary_trait_fn_type",
+                ),
             BinOp::MatMul => {
                 self.note_unsupported("matmul", e.span);
                 QTy::Plain
@@ -2393,22 +2401,52 @@ impl<'a> BodyWalker<'a> {
         let iq = self.walk_expr(inner);
         match op {
             UnOp::Not => QTy::Plain,
-            UnOp::Neg => self.walk_trait_op(e.id, e.span, &[&iq], "unary_trait_fn_type"),
+            UnOp::Neg => {
+                self.walk_trait_op(e.id, e.span, &[(iq, inner.span)], "unary_trait_fn_type")
+            }
         }
     }
 
+    /// A call of method `mi` of `tr` that the program spells as an operator, a
+    /// literal, an index, a comparison, or an interpolation: a copy of the
+    /// method's declared summary at `args`, its goals met, then the shared tail
+    /// of any call.
+    fn call_method(
+        &mut self,
+        tr: TraitId,
+        mi: u32,
+        args: &[Ty],
+        operands: &[(QTy, Span)],
+        call_id: Option<NodeId>,
+        span: Span,
+    ) -> QTy {
+        let v = ValueRef::Method(tr, mi);
+        if !self.ensure_summary(v, span) {
+            return QTy::Plain;
+        }
+        let Some(summary) = self.summaries.get(&v).cloned() else {
+            self.note_unsupported("method_without_summary", span);
+            return QTy::Plain;
+        };
+        let prev_unsup = self.unsupported.len();
+        let callee = self.inst_summary(v, &summary, args, self.must_finish, span);
+        if self.unsupported.len() > prev_unsup {
+            return QTy::Plain;
+        }
+        self.finish_call(call_id, callee, operands, span)
+    }
+
     /// Check an operator resolved through a trait method (arithmetic, `++`,
-    /// unary `-`, or compound assignment `op=`): reject function-typed
-    /// operands, missing or non-method instances, and non-total trait methods,
-    /// then return the qualified result type from `insts[id]`.
+    /// unary `-`, or compound assignment `op=`) and route it through
+    /// [`Self::call_method`].
     fn walk_trait_op(
         &mut self,
         id: NodeId,
         span: Span,
-        operands: &[&QTy],
+        operands: &[(QTy, Span)],
         fn_type_kind: &'static str,
     ) -> QTy {
-        if operands.iter().any(|q| q.contains_fn()) {
+        if operands.iter().any(|(q, _)| q.contains_fn()) {
             self.note_unsupported(fn_type_kind, span);
             return QTy::Plain;
         }
@@ -2430,22 +2468,8 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("op_non_total_trait", span);
             return QTy::Plain;
         }
-        let res_ty = match &inst.ty {
-            Ty::Fn(_, ret, _) => (**ret).clone(),
-            Ty::Var(_)
-            | Ty::Rigid(_)
-            | Ty::Gen(_)
-            | Ty::Con(..)
-            | Ty::Tuple(_)
-            | Ty::Record(_)
-            | Ty::RowEmpty
-            | Ty::RowExt(..)
-            | Ty::Error => {
-                self.note_unsupported("op_non_fn_inst", span);
-                return QTy::Plain;
-            }
-        };
-        self.qualify(&res_ty, None, span)
+        let args = inst.args.clone();
+        self.call_method(tr, mi, &args, operands, Some(id), span)
     }
 
     /// The declared scheme of `op`, or a report that there is none.
