@@ -1,8 +1,8 @@
 //! AST walk and shared callable analysis for the termination pass.
 //!
-//! All four callable forms (top-level `fn`, local `fn`, `let`-bound lambda,
-//! and anonymous lambda) go through the same preparation, body walk, and
-//! group-level summary closure and judging pipeline. Every match over
+//! Top-level `fn`, local `fn`, `let`-bound lambda, anonymous lambda, and the
+//! rest of a `with` statement all go through the same preparation, body walk,
+//! and group-level summary closure and judging pipeline. Every match over
 //! `ExprKind`, `Stmt`, and `PatKind` is exhaustive with no wildcard arm so
 //! every unhandled construct reports an explicit `Unsupported`.
 
@@ -142,15 +142,38 @@ pub struct FnBinding {
     pub anns: Vec<LetAnn>,
 }
 
+/// One parameter of a callable analyzed by [`prepare_callable`]: either a
+/// declared parameter (with optional written type and default) or a plain
+/// pattern (as in `with p <- ...`).
+pub enum SpecParam<'a> {
+    Decl(&'a Param),
+    Pat(&'a Pat),
+}
+
+/// Body walked for a callable: either a whole block or the remainder of a
+/// block starting after a `with` statement.
+pub enum SpecBody<'a> {
+    Block(&'a Block),
+    Rest(&'a Block, usize),
+}
+
+/// Where `return` statements inside a callable's body send their value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Returns {
+    Own,
+    Enclosing,
+}
+
 /// Description of one callable (top-level `fn`, local `fn`, `let`-bound
-/// lambda, or anonymous lambda) fed into the shared analysis pipeline.
+/// lambda, anonymous lambda, or `with` continuation) fed into the shared
+/// analysis pipeline.
 pub struct CallableSpec<'a> {
     pub origin: SummaryOrigin,
     pub name: &'a str,
     pub name_span: Span,
     pub source: SourceId,
-    pub params: &'a [Param],
-    pub body: &'a Block,
+    pub params: Vec<SpecParam<'a>>,
+    pub body: SpecBody<'a>,
     /// Final parameter types and return type (in body variable space).
     pub param_tys: Vec<Ty>,
     pub ret_ty: Ty,
@@ -160,13 +183,16 @@ pub struct CallableSpec<'a> {
     /// Unconditional seed on the callable's own qualifier (e.g. an unmarked
     /// `pub fn` or unmarked local `fn`).
     pub implicit_seed: Option<SeedInfo>,
-    pub loop_owner: LoopOwner,
+    pub loop_owner: Option<LoopOwner>,
     /// Quantified variables owned by this callable: `(body_var, param_idx, kind)`.
     pub own_params: Vec<(Option<Ty>, u32, Kind)>,
     pub next_param_idx: u32,
     /// Watermark below which nodes are captured outer nodes (`2` for top-level
     /// definitions, `g.len()` before preparation for local callables).
     pub capture_mark: u32,
+    /// Whether `return` leaves this callable (`Own`) or the enclosing function
+    /// (`Enclosing`, as in the rest of a `with`).
+    pub returns: Returns,
 }
 
 /// Qualified interface and metadata prepared for one callable before walking
@@ -211,11 +237,15 @@ pub fn prepare_callable(
     visited_owners: &mut HashSet<LoopOwner>,
     g: &mut Graph,
 ) -> Result<PreparedCallable, Unsupported> {
-    visited_owners.insert(spec.loop_owner);
+    if let Some(owner) = spec.loop_owner {
+        visited_owners.insert(owner);
+    }
     let line_of = |span: Span| sources.get(spec.source).line_col(span.start).line;
-    for p in spec.params {
-        if p.default.is_some() {
-            return Err(Unsupported::new("default_param", line_of(p.span)));
+    for p in &spec.params {
+        if let SpecParam::Decl(p) = p {
+            if p.default.is_some() {
+                return Err(Unsupported::new("default_param", line_of(p.span)));
+            }
         }
     }
     if spec.params.len() != spec.param_tys.len() {
@@ -234,13 +264,19 @@ pub fn prepare_callable(
 
     let mut qparams = Vec::with_capacity(spec.params.len());
     for (p, pt) in spec.params.iter().zip(spec.param_tys.iter()) {
-        let written = match &p.ty {
-            Some(te) => Some(
-                t.written_types
-                    .get(&WrittenKey::Param(p.id))
-                    .ok_or_else(|| Unsupported::new("missing_written_type", line_of(te.span())))?,
-            ),
-            None => None,
+        let (span, written) = match p {
+            SpecParam::Decl(p) => {
+                let w = match &p.ty {
+                    Some(te) => Some(
+                        t.written_types
+                            .get(&WrittenKey::Param(p.id))
+                            .ok_or_else(|| Unsupported::new("missing_written_type", line_of(te.span())))?,
+                    ),
+                    None => None,
+                };
+                (p.span, w)
+            }
+            SpecParam::Pat(pat) => (pat.span, None),
         };
         let mut ctx = QualCtx {
             r,
@@ -248,8 +284,8 @@ pub fn prepare_callable(
             gen_map: &gen_map,
             must_finish,
             source: spec.source,
-            span: p.span,
-            line: line_of(p.span),
+            span,
+            line: line_of(span),
             decl_args: None,
         };
         qparams.push(qualify_ty(pt, written, &mut ctx, g)?);
@@ -308,7 +344,9 @@ pub fn prepare_callable(
     if let Some(seed) = spec.implicit_seed {
         g.seed(qown, seed);
     }
-    seed_loop_sites(loop_sites_by_owner, spec.loop_owner, qown, g);
+    if let Some(owner) = spec.loop_owner {
+        seed_loop_sites(loop_sites_by_owner, owner, qown, g);
+    }
     // A closed must-finish owner: `total`, a written return type, and no open
     // `! e` row tail.
     if spec.is_total && spec.ret_written.is_some() && row_is_closed {
@@ -412,7 +450,10 @@ impl<'a> BodyWalker<'a> {
         let saved_callable = self.current_callable;
         let saved_handed_in = self.current_handed_in.clone();
         let saved_ambient = self.ambient;
-        let saved_ret = std::mem::replace(&mut self.ret_target, prep.ret.clone());
+        let saved_ret = match spec.returns {
+            Returns::Own => Some(std::mem::replace(&mut self.ret_target, prep.ret.clone())),
+            Returns::Enclosing => None,
+        };
         let saved_must_finish = self.must_finish;
         let saved_gen_map = std::mem::replace(&mut self.gen_map, prep.gen_map.clone());
         let saved_next_param = self.next_param_idx;
@@ -429,14 +470,24 @@ impl<'a> BodyWalker<'a> {
 
         let mut saved_params = Vec::with_capacity(spec.params.len());
         for (p, pq) in spec.params.iter().zip(prep.params.iter()) {
-            saved_params.push((p.id, self.env.insert(p.id, pq.clone())));
-            if let Some(pat) = &p.pat {
-                self.bind_pat(pat, pq);
+            match p {
+                SpecParam::Decl(p) => {
+                    saved_params.push((p.id, self.env.insert(p.id, pq.clone())));
+                    if let Some(pat) = &p.pat {
+                        self.bind_pat(pat, pq);
+                    }
+                }
+                SpecParam::Pat(pat) => {
+                    self.bind_pat(pat, pq);
+                }
             }
         }
 
-        let body_qty = self.walk_block(spec.body);
-        self.fit(&body_qty, &prep.ret, EdgeWhy::Ret(spec.body.span), spec.body.span);
+        let (body_qty, body_span) = match spec.body {
+            SpecBody::Block(b) => (self.walk_block(b), b.span),
+            SpecBody::Rest(b, start) => (self.walk_block_from(b, start), b.span),
+        };
+        self.fit(&body_qty, &prep.ret, EdgeWhy::Ret(body_span), body_span);
 
         for (id, old) in saved_params {
             match old {
@@ -451,7 +502,9 @@ impl<'a> BodyWalker<'a> {
         self.current_callable = saved_callable;
         self.current_handed_in = saved_handed_in;
         self.ambient = saved_ambient;
-        self.ret_target = saved_ret;
+        if let Some(ret) = saved_ret {
+            self.ret_target = ret;
+        }
         self.must_finish = saved_must_finish;
         self.gen_map = saved_gen_map;
         self.next_param_idx = saved_next_param;
@@ -551,8 +604,27 @@ impl<'a> BodyWalker<'a> {
     }
 
     pub fn walk_block(&mut self, b: &Block) -> QTy {
-        for s in &b.stmts {
-            self.walk_stmt(s);
+        self.walk_block_from(b, 0)
+    }
+
+    pub fn walk_block_from(&mut self, b: &Block, start: usize) -> QTy {
+        for (i, s) in b.stmts.iter().enumerate().skip(start) {
+            match s {
+                Stmt::Let { pat, ty, value, span } => self.walk_let(pat, ty.as_ref(), value, *span),
+                Stmt::Var { id, ty, value, span, .. } => {
+                    self.walk_var_stmt(*id, ty.as_ref(), value, *span)
+                }
+                Stmt::Assign { target, op, value, span } => {
+                    self.walk_assign(target, *op, value, *span)
+                }
+                Stmt::Fn(f) => self.walk_local_fn(f),
+                Stmt::Expr(x) => {
+                    let _ = self.walk_expr(x);
+                }
+                Stmt::With { pat, expr, span } => {
+                    return self.walk_with(pat.as_ref(), expr, *span, b, i + 1);
+                }
+            }
         }
         match &b.tail {
             Some(tail) => self.walk_expr(tail),
@@ -560,17 +632,76 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    fn walk_stmt(&mut self, s: &Stmt) {
-        match s {
-            Stmt::Let { pat, ty, value, span } => self.walk_let(pat, ty.as_ref(), value, *span),
-            Stmt::Var { id, ty, value, span, .. } => self.walk_var_stmt(*id, ty.as_ref(), value, *span),
-            Stmt::Assign { target, op, value, span } => self.walk_assign(target, *op, value, *span),
-            Stmt::Fn(f) => self.walk_local_fn(f),
-            Stmt::Expr(x) => {
-                let _ = self.walk_expr(x);
-            }
-            Stmt::With { span, .. } => self.note_unsupported("with_stmt", *span),
+    /// Analyze `with [pat <-] expr; rest` as the call `callee(args..., fn([pat]) { rest })`.
+    /// The rest of the block is its own callable (`<with>`) whose `return` leaves the
+    /// enclosing function and whose value is one copy fitted into the callee's last parameter.
+    fn walk_with(
+        &mut self,
+        pat: Option<&Pat>,
+        expr: &Expr,
+        span: Span,
+        block: &Block,
+        rest: usize,
+    ) -> QTy {
+        if self.t.dot_calls.contains_key(&expr.id) {
+            self.note_unsupported("dot_call", expr.span);
+            return QTy::Plain;
         }
+        if self.t.dot_args.contains_key(&expr.id) {
+            self.note_unsupported("default_or_named_args", expr.span);
+            return QTy::Plain;
+        }
+        let (callee, args): (&Expr, &[Expr]) = if let ExprKind::Call(f, a) = &expr.kind {
+            (f, a.as_slice())
+        } else {
+            (expr, &[])
+        };
+        let prev_unsup = self.unsupported.len();
+        let callee_qty = self.walk_expr(callee);
+        let mut arg_qtys: Vec<(QTy, Span)> = Vec::with_capacity(args.len() + 1);
+        for a in args {
+            arg_qtys.push((self.walk_expr(a), a.span));
+        }
+        if self.unsupported.len() > prev_unsup {
+            return QTy::Plain;
+        }
+        let Some((rest_ty, _)) = self.t.with_info.get(&expr.id).cloned() else {
+            self.note_unsupported("with_without_info", span);
+            return QTy::Plain;
+        };
+        let (param_tys, ret_ty) = match rest_ty {
+            Ty::Fn(ps, rt, _) => (ps, *rt),
+            _ => {
+                self.note_unsupported("with_non_fn", span);
+                return QTy::Plain;
+            }
+        };
+        let params: Vec<SpecParam<'_>> = pat.into_iter().map(SpecParam::Pat).collect();
+        let spec = CallableSpec {
+            origin: SummaryOrigin::Local(expr.id),
+            name: "<with>",
+            name_span: span,
+            source: self.source,
+            params,
+            body: SpecBody::Rest(block, rest),
+            param_tys,
+            ret_ty,
+            ret_written: None,
+            row_written: None,
+            is_total: false,
+            implicit_seed: None,
+            loop_owner: Some(LoopOwner::With(expr.id)),
+            own_params: Vec::new(),
+            next_param_idx: self.next_param_idx,
+            capture_mark: self.g.len(),
+            returns: Returns::Enclosing,
+        };
+        let Some(cid) = self.analyze_local_callable(&spec, None) else {
+            return QTy::Plain;
+        };
+        let rest_qty = self.use_group_callable(cid, &[], self.must_finish, span);
+        arg_qtys.push((rest_qty, span));
+        self.finish_call(callee_qty, &arg_qtys, expr.span)
     }
 
     fn walk_let(&mut self, pat: &Pat, ty: Option<&TypeExpr>, value: &Expr, span: Span) {
@@ -1160,18 +1291,19 @@ impl<'a> BodyWalker<'a> {
             name: "<lambda>",
             name_span: lam_expr.span,
             source: self.source,
-            params,
-            body,
+            params: params.iter().map(SpecParam::Decl).collect(),
+            body: SpecBody::Block(body),
             param_tys,
             ret_ty,
             ret_written: None,
             row_written: None,
             is_total: false,
             implicit_seed: None,
-            loop_owner: LoopOwner::Lambda(lam_expr.id),
+            loop_owner: Some(LoopOwner::Lambda(lam_expr.id)),
             own_params: Vec::new(),
             next_param_idx: self.next_param_idx,
             capture_mark: self.g.len(),
+            returns: Returns::Own,
         };
         self.analyze_local_callable(&spec, None)
     }
@@ -1215,18 +1347,19 @@ impl<'a> BodyWalker<'a> {
             name: &f.name,
             name_span: f.name_span,
             source: self.source,
-            params: &f.params,
-            body: &f.body,
+            params: f.params.iter().map(SpecParam::Decl).collect(),
+            body: SpecBody::Block(&f.body),
             param_tys,
             ret_ty,
             ret_written: f.ret.as_ref().map(|t| (WrittenKey::FnRet(f.id), t.span())),
             row_written: f.row.as_ref().map(|rw| (WrittenKey::FnRow(f.id), rw.span)),
             is_total,
             implicit_seed,
-            loop_owner: LoopOwner::LocalFn(f.id),
+            loop_owner: Some(LoopOwner::LocalFn(f.id)),
             own_params,
             next_param_idx,
             capture_mark: self.g.len(),
+            returns: Returns::Own,
         };
         let _ = self.analyze_local_callable(&spec, Some(f.id));
     }
