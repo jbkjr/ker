@@ -446,6 +446,23 @@ impl<'a> QualCtx<'a> {
         }
         Ok(())
     }
+
+    /// Resolve an effect-row variable tail (`Gen(k)`, or a body variable in
+    /// `gen_map`) to its shared qualifier node in `decl_args`.
+    pub fn decl_effect_row(&self, tail: Option<&Ty>) -> Result<QId, Unsupported> {
+        let decl_args = self
+            .decl_args
+            .ok_or_else(|| Unsupported::new("decl_arg_mismatch", self.line))?;
+        let idx = match tail {
+            Some(Ty::Gen(k)) => Some(*k),
+            Some(t @ (Ty::Var(_) | Ty::Rigid(_))) => self.gen_map.get(t).copied(),
+            _ => None,
+        };
+        match idx.and_then(|k| decl_args.get(k as usize)) {
+            Some(QArg::EffectRow(q)) => Ok(*q),
+            _ => Err(Unsupported::new("decl_arg_mismatch", self.line)),
+        }
+    }
 }
 
 /// Build a [`QTy`] from a final [`Ty`] and its optional recorded [`WrittenTy`].
@@ -531,17 +548,10 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                     }
                     let mark = classify_written_mark(is_total, wrow, false)
                         .map_err(|kind| Unsupported::new(kind, ctx.line))?;
-                    if let (Some(decl_args), true, None) = (ctx.decl_args, mark.is_open, mark.seed) {
+                    if let (Some(_), true, None) = (ctx.decl_args, mark.is_open, mark.seed) {
                         // An open row in a declaration ends in one of the
-                        // type's own effect-row parameters.
-                        let arg = match wrow.and_then(|wr| wr.tail.as_ref()) {
-                            Some(Ty::Gen(k)) => decl_args.get(*k as usize),
-                            _ => None,
-                        };
-                        match arg {
-                            Some(QArg::EffectRow(q)) => *q,
-                            _ => return Err(Unsupported::new("decl_arg_mismatch", ctx.line)),
-                        }
+                        // declaration's own effect-row parameters.
+                        ctx.decl_effect_row(wrow.and_then(|wr| wr.tail.as_ref()))?
                     } else {
                         let q = g.fresh();
                         if let Some(kind) = mark.seed {
@@ -638,19 +648,15 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                                 }
                             }
                             check_effect_row_ty(arg_ty, ctx.line)?;
-                            let q = if let Some(decl_args) = ctx.decl_args {
+                            let q = if ctx.decl_args.is_some() {
                                 let (labels, tail) = arg_ty.row_parts();
                                 let has_div = labels
                                     .iter()
                                     .any(|(l, _)| crate::types::label_base(l).0 == DIVERGE);
-                                let arg = match tail {
-                                    Ty::Gen(k) if !has_div => decl_args.get(k as usize),
-                                    _ => None,
-                                };
-                                match arg {
-                                    Some(QArg::EffectRow(q)) => *q,
-                                    _ => return Err(Unsupported::new("decl_arg_mismatch", ctx.line)),
+                                if has_div {
+                                    return Err(Unsupported::new("decl_arg_mismatch", ctx.line));
                                 }
+                                ctx.decl_effect_row(Some(&tail))?
                             } else {
                                 g.fresh()
                             };

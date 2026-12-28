@@ -12,7 +12,7 @@ use std::rc::Rc;
 use crate::ast::*;
 use crate::ids::{CtorId, DefId, TypeId};
 use crate::infer::{LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenTy};
-use crate::resolve::{BuiltinFn, LocalId, Res, Resolved, UseAt, ValueRef};
+use crate::resolve::{BuiltinFn, DefKind, LocalId, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{field_label, Kind, Ty, TyCon};
 
@@ -23,9 +23,10 @@ use super::qty::{
 };
 use super::sub::sub;
 use super::summary::{
-    allocate_copy, build_ctor_summary, collect_interface_slots, instantiate_summary, Slot, Summary,
+    allocate_copy, build_ctor_summary, build_lib_fn_summary, collect_interface_slots,
+    instantiate_summary, Slot, Summary,
 };
-use super::Unsupported;
+use super::{is_library_def, Unsupported};
 
 /// Index of a callable record inside one SCC's [`GroupState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -746,11 +747,30 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    /// Build and cache the declared summary of a library function on first
+    /// use. Returns `false` if building it reported an `Unsupported`.
+    fn ensure_lib_fn_summary(&mut self, d: DefId, span: Span) -> bool {
+        let key = ValueRef::Def(d);
+        if self.summaries.contains_key(&key) {
+            return true;
+        }
+        match build_lib_fn_summary(self.r, self.t, d, self.line(span)) {
+            Ok(summary) => {
+                self.summaries.insert(key, summary);
+                true
+            }
+            Err(u) => {
+                self.unsupported.push(u);
+                false
+            }
+        }
+    }
+
     /// The function a name refers to, if it names one this pass has a summary
-    /// or a record for: a definition of an earlier group, a constructor with
-    /// fields, a member of the current group, a local `fn`, or a `let` bound
-    /// to one of these or to a lambda. Both a use of the name and a `let` that
-    /// aliases it read this.
+    /// or a record for: a definition of an earlier group, a library function,
+    /// a constructor with fields, a member of the current group, a local `fn`,
+    /// or a `let` bound to one of these or to a lambda. Both a use of the name
+    /// and a `let` that aliases it read this.
     fn fn_named_by(&mut self, value: &Expr) -> Option<FnBinding> {
         let res = self.r.res.get(&value.id).copied()?;
         match res {
@@ -762,6 +782,15 @@ impl<'a> BodyWalker<'a> {
                             target: FnTarget::PrevDef { target: key, val_expr_id: value.id },
                             anns: Vec::new(),
                         });
+                    }
+                    if is_library_def(self.r, d) && self.r.def(d).kind == DefKind::Fn {
+                        if self.ensure_lib_fn_summary(d, value.span) {
+                            return Some(FnBinding {
+                                target: FnTarget::PrevDef { target: key, val_expr_id: value.id },
+                                anns: Vec::new(),
+                            });
+                        }
+                        return None;
                     }
                     if let Some(&id) = self.group.scc_defs.get(&d) {
                         return Some(FnBinding {
@@ -1547,10 +1576,10 @@ impl<'a> BodyWalker<'a> {
         match self.value_ref_at(e, v) {
             ValueRef::Def(d) => {
                 let di = self.r.def(d);
-                if di.kind == crate::resolve::DefKind::Let {
+                if di.kind == DefKind::Let {
                     self.note_unsupported("top_level_let_use", e.span);
                 } else {
-                    self.note_unsupported("std_def", e.span);
+                    self.note_unsupported("def_without_summary", e.span);
                 }
                 QTy::Plain
             }
