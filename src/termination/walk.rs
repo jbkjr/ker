@@ -22,9 +22,9 @@ use super::graph::{EdgeWhy, Graph, HandlerPart, QId, SeedInfo, SeedKind, Summary
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, qualify_args, qualify_effect_row,
     qualify_ty, zonk_ty, zonk_tys, ArgsOf, Dir, ELabel, ERow, OpSlot, QArg, QArgs,
-    QRow, QTy, QualCtx, UseArgs,
+    QRow, QTy, QualCtx,
 };
-use super::sub::{link_effect_row, sub, sub_label_args, AmbientRow};
+use super::sub::{link_effect_row, sub, AmbientRow};
 use super::summary::{
     allocate_copy, build_builtin_summary, build_ctor_summary, build_lib_fn_summary,
     build_op_summary, collect_interface_slots, instantiate_summary, Slot, Summary,
@@ -151,12 +151,14 @@ pub struct FnBinding {
     pub anns: Vec<LetAnn>,
 }
 
-/// One parameter of a callable analyzed by [`prepare_callable`]: either a
-/// declared parameter (with optional written type and default) or a plain
-/// pattern (as in `with p <- ...`).
+/// One parameter of a callable analyzed by [`prepare_callable`]: a declared
+/// parameter (with optional written type and default), a plain pattern (as in
+/// `with p <- ...`), or the label an operation clause is handed by its handler
+/// (`label_value`), which has no name in the program and binds nothing.
 pub enum SpecParam<'a> {
     Decl(&'a Param),
     Pat(&'a Pat),
+    Label(Span),
 }
 
 /// Body walked for a callable: a whole block, the remainder of a block
@@ -315,6 +317,7 @@ pub fn prepare_callable(
                         (p.span, w)
                     }
                     SpecParam::Pat(pat) => (pat.span, None),
+                    SpecParam::Label(span) => (*span, None),
                 };
                 let mut ctx = QualCtx {
                     r,
@@ -607,6 +610,7 @@ impl<'a> BodyWalker<'a> {
                 SpecParam::Pat(pat) => {
                     self.bind_pat(pat, pq);
                 }
+                SpecParam::Label(_) => {}
             }
         }
 
@@ -2396,6 +2400,11 @@ impl<'a> BodyWalker<'a> {
         Some(QArgs { nodes, tys: Rc::from(tys) })
     }
 
+    /// The types of the operands of `op` as its clause sees them: the declared
+    /// ones, at the clause's own `label_args` for the effect's parameters and at
+    /// `op_own_tys` for the operation's own variables. This is the only place a
+    /// clause's operand types are read. Returns `None` if that reported an
+    /// `Unsupported`.
     fn read_op_clause_params(
         &mut self,
         op: OpId,
@@ -2478,45 +2487,15 @@ impl<'a> BodyWalker<'a> {
 
     /// The one use of an operation clause or `return` clause: a call with
     /// `args` that runs in `part` and gives the handler's result `r_qty`.
-    /// When `label_link` is given, links the handler's own label argument nodes
-    /// both ways with the copy's corresponding nodes from the clause's fresh
-    /// label arguments (carrying what performers pass without re-reading the
-    /// operation's declaration).
-    #[allow(clippy::too_many_arguments)]
     fn run_handler_callable(
         &mut self,
         cid: CallableId,
         args: &[(QTy, Span)],
-        label_link: Option<(&QArgs, &QArgs)>,
         part: QId,
         r_qty: &QTy,
         span: Span,
     ) {
         let copy = self.use_group_callable(cid, &[], self.must_finish, span);
-        if let Some((handler_args, clause_args)) = label_link {
-            if let Some(use_rec) = self.group.uses.last().filter(|u| u.callee == cid) {
-                let rec = &self.group.callables[cid.0];
-                let mut slot_map = HashMap::with_capacity(rec.slots.len());
-                for (slot, &fresh_q) in rec.slots.iter().zip(&use_rec.fresh_slots) {
-                    slot_map.insert(slot.q, fresh_q);
-                }
-                match clause_args.instantiate(&slot_map, &UseArgs::default(), &[], self.line(span))
-                {
-                    Ok(copy_args) => {
-                        if let Err(kind) = sub_label_args(
-                            handler_args,
-                            &copy_args,
-                            &self.t.param_flow,
-                            EdgeWhy::Arg(span),
-                            self.g,
-                        ) {
-                            self.note_unsupported(kind, span);
-                        }
-                    }
-                    Err(u) => self.unsupported.push(u),
-                }
-            }
-        }
         let value = self.in_part(part, |w| w.finish_call(None, copy, args, span));
         self.fit(&value, r_qty, EdgeWhy::Ret(span), span);
     }
@@ -2703,14 +2682,7 @@ impl<'a> BodyWalker<'a> {
             let cid = self.analyze_local_callable(&spec, None);
             if let Some(cid) = cid {
                 let part = parts[&HandlerPart::Return];
-                self.run_handler_callable(
-                    cid,
-                    &[(body_qty, ret_span)],
-                    None,
-                    part,
-                    &r_qty,
-                    ret_span,
-                );
+                self.run_handler_callable(cid, &[(body_qty, ret_span)], part, &r_qty, ret_span);
             }
         } else {
             self.fit(&body_qty, &r_qty, EdgeWhy::Ret(body.span), body.span);
@@ -2719,59 +2691,58 @@ impl<'a> BodyWalker<'a> {
         // Each operation clause is a callable used once, here. It is a callable
         // so that its operands are inputs, as a function's parameters are: what
         // an operand carries is handed in to the functions nested in the clause.
-        // The use hands over nothing (`Plain` fits every operand) because the
-        // declaration is read once for the clause's own parameters. What a
-        // performer passes through the effect's arguments arrives by linking the
-        // handler's label argument nodes with the copy's nodes for the clause's
-        // fresh label arguments.
+        //
+        // The use hands over nothing for an operand the program names (`Plain`
+        // fits every one), because the declaration is read once, for the clause's
+        // own parameters, and says all there is to know about them. Only what the
+        // effect's parameters stand for can bring something new: what performers
+        // pass through them is in the arguments of the handler's label. The
+        // clause's operand types are read at label arguments of its own, and the
+        // handler's label is handed over as one more operand, so that this too
+        // reaches the clause as an input, by the same rule as every argument of a
+        // call.
         for ((c, &op), own_tys) in h.clauses.iter().zip(&clause_ops).zip(&clause_own_tys) {
-            // Take `capture_mark` before qualifying the clause's label arguments
-            // and reading its operand types so they count as the clause's own
-            // inputs rather than captured outer nodes.
+            // Taken before the clause's label arguments are made, so that they
+            // count as the clause's own inputs and not as captured nodes.
             let capture_mark = self.g.len();
-            let clause_label_args = match info.effect {
-                Some(eff)
-                    if !handler_label_args.nodes.is_empty()
-                        && !self.r.op(op).sig.params.is_empty() =>
-                {
-                    let param_kinds = &self.r.effect(eff).param_kinds;
-                    self.qualify_label_args(&info.effect_args, param_kinds, c.span)
-                }
-                _ => None,
+            let Some(label_args) = self.qualify_label_args(&info.effect_args, param_kinds, c.span)
+            else {
+                continue;
             };
-            let op_label_args = clause_label_args.as_ref().unwrap_or(&handler_label_args);
-            let clause_param_qtys = self.read_op_clause_params(op, op_label_args, own_tys, c.span);
-            let cid = if let Some(pqs) = clause_param_qtys {
-                let spec = CallableSpec {
-                    origin: SummaryOrigin::Local(c.resume_id),
-                    name: &self.r.op(op).name,
-                    name_span: c.span,
-                    source: self.source,
-                    params: c.params.iter().map(SpecParam::Pat).collect(),
-                    body: SpecBody::Expr(&c.body),
-                    param_types: SpecParamTypes::Qtys(pqs),
-                    ret_ty: info.result_ty.clone(),
-                    row: SpecRow::Of(Rc::clone(&outer_row)),
-                    ret_written: None,
-                    row_written: None,
-                    is_total: false,
-                    implicit_seed: None,
-                    loop_owner: None,
-                    own_params: Vec::new(),
-                    next_param_idx: self.next_param_idx,
-                    capture_mark,
-                    returns: Returns::Enclosing,
-                    shares_sink: Some(self.must_finish),
-                };
-                self.analyze_local_callable(&spec, None)
-            } else {
-                None
+            let Some(mut param_qtys) = self.read_op_clause_params(op, &label_args, own_tys, c.span)
+            else {
+                continue;
             };
-            if let Some(cid) = cid {
-                let args = vec![(QTy::Plain, c.span); c.params.len()];
+            let effect = self.r.op(op).effect;
+            let mut params: Vec<SpecParam<'_>> = c.params.iter().map(SpecParam::Pat).collect();
+            let mut args = vec![(QTy::Plain, c.span); c.params.len()];
+            params.push(SpecParam::Label(c.span));
+            param_qtys.push(label_value(ELabel { effect, args: label_args }));
+            args.push((label_value(ELabel { effect, args: handler_label_args.clone() }), c.span));
+            let spec = CallableSpec {
+                origin: SummaryOrigin::Local(c.resume_id),
+                name: &self.r.op(op).name,
+                name_span: c.span,
+                source: self.source,
+                params,
+                body: SpecBody::Expr(&c.body),
+                param_types: SpecParamTypes::Qtys(param_qtys),
+                ret_ty: info.result_ty.clone(),
+                row: SpecRow::Of(Rc::clone(&outer_row)),
+                ret_written: None,
+                row_written: None,
+                is_total: false,
+                implicit_seed: None,
+                loop_owner: None,
+                own_params: Vec::new(),
+                next_param_idx: self.next_param_idx,
+                capture_mark,
+                returns: Returns::Enclosing,
+                shares_sink: Some(self.must_finish),
+            };
+            if let Some(cid) = self.analyze_local_callable(&spec, None) {
                 let part = parts[&HandlerPart::Clause(op)];
-                let label_link = clause_label_args.as_ref().map(|ca| (&handler_label_args, ca));
-                self.run_handler_callable(cid, &args, label_link, part, &r_qty, c.span);
+                self.run_handler_callable(cid, &args, part, &r_qty, c.span);
             }
         }
 
@@ -2940,10 +2911,12 @@ impl<'a> BodyWalker<'a> {
     }
 }
 
-/// The arguments of an effect label as a value that can be handed over: a handle
-/// of the effect, without an instance. What holds them on both sides is linked in
-/// both directions, as where two rows meet, because a handle gives and takes
-/// what its effect's parameters stand for (`con_param_dir`).
+/// An effect label as a value: a handle of the effect, without an instance.
+///
+/// A handler's label is handed to `h`, to each clause, and by `h.op` to `h`. As a
+/// value it is fitted like any argument. A handle both gives and takes what the
+/// effect's parameters stand for (`con_param_dir`), so the arguments of the two
+/// labels are linked in both directions, as where two rows meet.
 fn label_value(label: ELabel) -> QTy {
     QTy::Con { con: TyCon::Cap(label.effect), args: label.args }
 }

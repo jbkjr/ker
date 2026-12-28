@@ -118,7 +118,7 @@ fn sub_qarg(
 }
 
 /// Link two effect label argument lists pairwise in both directions.
-pub fn sub_label_args(
+fn sub_label_args(
     a: &QArgs,
     b: &QArgs,
     param_flow: &[Vec<ParamFlow>],
