@@ -111,15 +111,18 @@ pub fn close_group(group: &GroupState, sinks: &NestedSinks, g: &mut Graph) -> Lo
             }
         }
     }
-    // For each node, the searches that follow the edges leaving it, and those
-    // that follow the edges entering it.
-    let mut forward: Vec<Vec<SearchId>> = vec![Vec::new(); g.len() as usize];
-    let mut backward: Vec<Vec<SearchId>> = vec![Vec::new(); g.len() as usize];
+    // For each kind of search and each node, the slots whose search of that
+    // kind follows the node's edges: those leaving it for the two kinds that go
+    // forward, those entering it for the kind that goes backward.
+    let slot_count = searches.by_slot.len();
+    let mut followers: [Vec<Followers>; 3] =
+        std::array::from_fn(|_| vec![Followers::default(); g.len() as usize]);
 
     let mut loops = LoopReach::default();
     loop {
         for (from, to) in g.edges_since(loops.edges_read()) {
-            searches.announce(&backward[to.index()], from, &mut waiting);
+            let at = &followers[SearchKind::FromCaptured as usize][to.index()];
+            searches.announce(at, SearchKind::FromCaptured, from, &mut waiting);
         }
         waiting.extend(loops.catch_up(g).iter().filter_map(|q| owner_of_output.get(q)));
         if waiting.is_empty() {
@@ -143,33 +146,74 @@ pub fn close_group(group: &GroupState, sinks: &NestedSinks, g: &mut Graph) -> Lo
                 &loops,
                 g,
                 &mut searches.by_slot[first..first + rec.slots.len()],
-                |q, slot, kind| {
-                    let at = match kind {
-                        SearchKind::All | SearchKind::ToCaptured => &mut forward,
-                        SearchKind::FromCaptured => &mut backward,
-                    };
-                    at[q.index()].push(SearchId::new(first + slot, kind));
-                },
+                |q, slot, kind| followers[kind as usize][q.index()].add(first + slot, slot_count),
             );
             let known = g.edge_count();
             for u in &uses_of[c] {
                 apply_summary(&solved, &u.fresh_slots, u.sink, u.span, g);
             }
             for (from, to) in g.edges_since(known) {
-                searches.announce(&forward[from.index()], to, &mut waiting);
+                for kind in [SearchKind::All, SearchKind::ToCaptured] {
+                    let at = &followers[kind as usize][from.index()];
+                    searches.announce(at, kind, to, &mut waiting);
+                }
             }
         }
     }
 }
 
-/// Names one of a group's searches: three times the place of its slot, plus its
-/// kind. A search is named at every node it follows, so names are kept small.
-#[derive(Clone, Copy)]
-struct SearchId(u32);
+/// The slots whose search of one kind follows one node. A search follows a node
+/// once, so no slot is added twice.
+///
+/// Many searches can follow one node, and one search many nodes. The slots are
+/// kept by number while that takes less room than one bit for every slot of
+/// the group, and as those bits from then on.
+#[derive(Clone, Debug)]
+pub enum Followers {
+    Numbers(Vec<u32>),
+    Bits(Box<[u64]>),
+}
 
-impl SearchId {
-    fn new(slot: usize, kind: SearchKind) -> Self {
-        Self(u32::try_from(3 * slot + kind as usize).expect("too many searches in one group"))
+impl Default for Followers {
+    fn default() -> Self {
+        Self::Numbers(Vec::new())
+    }
+}
+
+impl Followers {
+    /// Add `slot`, one of the `slot_count` slots of the group.
+    pub fn add(&mut self, slot: usize, slot_count: usize) {
+        match self {
+            Self::Bits(bits) => bits[slot / 64] |= 1 << (slot % 64),
+            Self::Numbers(numbers) => {
+                numbers.push(u32::try_from(slot).expect("too many slots in one group"));
+                // A number takes 32 bits.
+                if numbers.len() * 32 > slot_count {
+                    let mut bits = vec![0u64; slot_count.div_ceil(64)].into_boxed_slice();
+                    for &slot in numbers.iter() {
+                        bits[slot as usize / 64] |= 1 << (slot % 64);
+                    }
+                    *self = Self::Bits(bits);
+                }
+            }
+        }
+    }
+
+    /// The slots, in no particular order.
+    pub fn slots(&self) -> impl Iterator<Item = usize> + '_ {
+        let (numbers, bits): (&[u32], &[u64]) = match self {
+            Self::Numbers(numbers) => (numbers, &[]),
+            Self::Bits(bits) => (&[], bits),
+        };
+        let from_bits = bits.iter().enumerate().flat_map(|(word, &bits)| {
+            let mut left = bits;
+            std::iter::from_fn(move || {
+                let bit = left.checked_ilog2()? as usize;
+                left &= !(1 << bit);
+                Some(word * 64 + bit)
+            })
+        });
+        numbers.iter().map(|&slot| slot as usize).chain(from_bits)
     }
 }
 
@@ -179,12 +223,12 @@ struct Searches {
 }
 
 impl Searches {
-    /// Tell the searches in `at` of an edge between the node they followed and
-    /// `q`, and let the callables of those it takes further wait for a solve.
-    fn announce(&mut self, at: &[SearchId], q: QId, waiting: &mut BTreeSet<usize>) {
-        for &SearchId(id) in at {
-            let (slot, kind) = (id as usize / 3, id as usize % 3);
-            if self.by_slot[slot].by_kind[kind].extend_to(q) {
+    /// Tell the searches of `kind` of the slots in `at` of an edge between the
+    /// node they followed and `q`, and let the callables of those it takes
+    /// further wait for a solve.
+    fn announce(&mut self, at: &Followers, kind: SearchKind, q: QId, waiting: &mut BTreeSet<usize>) {
+        for slot in at.slots() {
+            if self.by_slot[slot].by_kind[kind as usize].extend_to(q) {
                 waiting.insert(self.callable_of_slot[slot]);
             }
         }

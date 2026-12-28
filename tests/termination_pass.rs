@@ -2833,3 +2833,22 @@ fn an_input_run_through_a_captured_node_reaches_a_sink_from_outside_the_callable
     assert_eq!(solved.to_captured, vec![(0, cell)]);
     assert!(solved.edges.is_empty());
 }
+
+#[test]
+fn the_slots_that_follow_a_node_are_kept_once_each_however_many_they_are() {
+    use ker::termination::solve::Followers;
+
+    for slot_count in [1, 31, 32, 33, 64, 65, 1000] {
+        // Every third slot, the highest first.
+        let added: Vec<usize> = (0..slot_count).rev().step_by(3).collect();
+        let mut followers = Followers::default();
+        for (n, &slot) in added.iter().enumerate() {
+            followers.add(slot, slot_count);
+            let mut kept: Vec<usize> = followers.slots().collect();
+            kept.sort_unstable();
+            let mut expected = added[..=n].to_vec();
+            expected.sort_unstable();
+            assert_eq!(kept, expected, "{slot_count} slots, after adding {}", n + 1);
+        }
+    }
+}
