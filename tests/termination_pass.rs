@@ -2852,3 +2852,915 @@ fn the_slots_that_follow_a_node_are_kept_once_each_however_many_they_are() {
         }
     }
 }
+
+fn assert_accepted(src: &str) {
+    let (_, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+}
+
+fn assert_objection(src: &str, expected_owners: &[&str], expected_seed: Option<SeedKind>) {
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported for:\n{src}\ngot {:?}", s);
+    let mut got: Vec<&str> = s.objections.iter().map(|o| o.owner_name.as_str()).collect();
+    got.sort_unstable();
+    let mut want: Vec<&str> = expected_owners.to_vec();
+    want.sort_unstable();
+    assert_eq!(got, want, "wrong owners for:\n{src}\ngot {:?}", s.objections);
+    if let Some(kind) = expected_seed {
+        assert!(
+            s.objections.iter().all(|o| o.seed.kind == kind),
+            "expected seed {:?} for:\n{src}\ngot {:?}",
+            kind,
+            s.objections
+        );
+    }
+}
+
+#[test]
+fn total_fn_holding_handle_is_held_to_every_part() {
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn go() -> Int { handle { asc() } { asc() => { while false {}; resume(1) } } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn go() -> Int { handle { while false {}; asc() } { asc() => resume(1) } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn go() -> Int { handle { asc() } { asc() => resume(1), return(x) => { while false {}; x } } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn go() -> Int { handle { asc() } { asc() => resume(1), finally => { while false {}; () } } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Fail { fail(x: Int) -> Never }
+total fn go() -> Int { handle { fail(1) } { fail(x) => { while false {}; x } } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_accepted(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn go() -> Int { handle { asc() } { asc() => resume(1), return(x) => x + 1, finally => () } }
+",
+    );
+}
+
+#[test]
+fn total_fn_resuming_is_held_to_each_part_and_nothing_outside() {
+    for src in [
+        "effect Asc { ctl asc() -> Int }\nfn go() -> Int { handle { while false {}; asc() } { asc() => { total fn t() -> Int { resume(1) }; t() } } }",
+        "effect Asc { ctl asc() -> Int }\nfn go() -> Int { handle { asc() } { asc() => { while false {}; total fn t() -> Int { resume(1) }; t() } } }",
+        "effect Duo { ctl one() -> Int, ctl two() -> Int }\nfn go() -> Int { handle { one() + two() } { one() => { total fn t() -> Int { resume(1) }; t() }, two() => { while false {}; resume(2) } } }",
+        "effect Asc { ctl asc() -> Int }\nfn go() -> Int { handle { asc() } { asc() => { total fn t() -> Int { resume(1) }; t() }, return(x) => { while false {}; x } } }",
+        "effect Asc { ctl asc() -> Int }\nfn go() -> Int { handle { asc() } { asc() => { total fn t() -> Int { resume(1) }; t() }, finally => { while false {}; () } } }",
+        // Exact span equality: `finally` body is `while false {}` directly without braces.
+        "effect Asc { ctl asc() -> Int }\nfn go() -> Int { handle { asc() } { asc() => { total fn t() -> Int { resume(1) }; t() }, finally => while false {} } }",
+    ] {
+        assert_objection(src, &["t"], Some(SeedKind::While));
+    }
+
+    for src in [
+        "effect Asc { ctl asc() -> Int }\nfn go() -> Int { handle { asc() } { asc() => { total fn t() -> Int { resume(1) }; t() } } }",
+        "effect Asc { ctl asc() -> Int }\nfn go() -> Int { while false {}; let r = handle { asc() } { asc() => { total fn t() -> Int { resume(1) }; t() } }; while false {}; r }",
+        "effect Asc { ctl asc() -> Int }\nfn go() -> Int { handle { asc() } state s = { while false {}; 1 } { asc() => { total fn t() -> Int { resume(s) }; t() } } }",
+        "effect Ask { ask() -> Int }\nfn go() -> Int { let r = handle { ask() } { ask() => resume(1) }; total fn t() -> Int { r }; while false {}; t() }",
+    ] {
+        assert_accepted(src);
+    }
+
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+fn go() -> Int { let f = fn() { while false {}; 1 }; handle { asc() + f() } { asc() => { total fn t() -> Int { resume(1) }; t() } } }
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_accepted(
+        "\
+effect Asc { ctl asc() -> Int }
+fn go() -> Int { handle { let f = fn() { while false {}; 1 }; let _ = f; asc() } { asc() => { total fn t() -> Int { resume(1) }; t() } } }
+",
+    );
+}
+
+#[test]
+fn separate_and_nested_handles_keep_parts_scoped() {
+    assert_accepted(
+        "\
+effect Asc { ctl asc() -> Int }
+fn go() -> Int {
+    let a = handle { while false {}; asc() } { asc() => resume(1) }
+    let b = handle { asc() } { asc() => { total fn t() -> Int { resume(1) }; t() } }
+    a + b
+}
+",
+    );
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+effect Two { ctl two() -> Int }
+fn go() -> Int {
+    handle { handle { two() + asc() } { two() => { while false {}; resume(1) } } }
+    { asc() => { total fn t() -> Int { resume(1) }; t() } }
+}
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_accepted(
+        "\
+effect Asc { ctl asc() -> Int }
+effect Two { ctl two() -> Int }
+fn go() -> Int {
+    handle { handle { two() + asc() } { two() => { total fn t() -> Int ! Asc { resume(1) }; t() } } }
+    { asc() => { while false {}; resume(1) } }
+}
+",
+    );
+}
+
+#[test]
+fn handler_in_generic_runner_propagates_body_loops_only_when_called_from_total() {
+    assert_accepted(
+        "\
+effect Asc { ctl asc() -> Int }
+fn run(f: () -> Int ! {Asc | e}) -> Int ! e where OneShot[e] {
+    handle { f() } { asc() => { total fn t() -> Int ! e { resume(1) }; t() } }
+}
+fn go() -> Int { run(fn() { asc() }) }
+",
+    );
+    assert_accepted(
+        "\
+effect Asc { ctl asc() -> Int }
+fn run(f: () -> Int ! {Asc | e}) -> Int ! e where OneShot[e] {
+    handle { f() } { asc() => { total fn t() -> Int ! e { resume(1) }; t() } }
+}
+fn go() -> Int { run(fn() { while false {}; asc() }) }
+",
+    );
+    assert_accepted(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn run(f: () -> Int ! {Asc | e}) -> Int ! e { handle { f() } { asc() => resume(1) } }
+total fn go() -> Int { run(fn() { asc() }) }
+",
+    );
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn run(f: () -> Int ! {Asc | e}) -> Int ! e { handle { f() } { asc() => resume(1) } }
+total fn go() -> Int { run(fn() { while false {}; asc() }) }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_accepted(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn run(f: () -> Int ! {Asc | e}) -> Int ! e { handle { f() } { asc() => resume(1) } }
+fn go() -> Int { run(fn() { while false {}; asc() }) }
+",
+    );
+}
+
+#[test]
+fn performing_adds_no_loop_to_performer() {
+    assert_accepted(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn t() -> Int ! Asc { asc() }
+",
+    );
+    assert_accepted(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn t() -> Int ! Asc { asc() }
+fn go() -> Int { handle { t() } { asc() => { while false {}; resume(1) } } }
+",
+    );
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn t() -> Int ! Asc { asc() }
+total fn go() -> Int { handle { t() } { asc() => { while false {}; resume(1) } } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+}
+
+#[test]
+fn oneshot_and_multi_resume_closures_follow_recorded_sites() {
+    for (src, owner) in [
+        ("effect Asc { ctl asc() -> Int }\ntotal fn go() -> Int { handle { asc() } { asc() => { let j = fn() { resume(1) }; j() } } }", "go"),
+        ("effect Asc { ctl asc() -> Int }\nfn go() -> Int { handle { asc() } { asc() => { let j = fn() { resume(1) }; total fn t() -> Int { j() }; t() } } }", "t"),
+        ("effect Asc { ctl asc() -> Int }\ntotal fn runs(k: () -> a ! e) -> a ! e { k() }\ntotal fn go() -> Int { handle { asc() } { asc() => { runs(fn() { resume(1) }) } } }", "go"),
+        ("effect Asc { ctl asc() -> Int }\ntotal fn app(k: total (Int) -> Int) -> Int { k(1) }\nfn go() -> Int { handle { asc() } { asc() => app(fn(x) { resume(x) }) } }", "go"),
+        ("effect Ask { ctl ask() -> Int }\ntotal fn go() -> Int { let f = handle { let x = ask(); fn(s) { s + x } } { ask() => fn(s) { resume(s)(s) } }; f(3) }", "go"),
+        ("effect Asc { ctl asc() -> Int }\ntotal fn runt(k: total () -> Int) -> Int { k() }\nfn go() -> Int { handle { asc() } { asc() => runt(fn() { resume(1) }) } }", "go"),
+    ] {
+        assert_objection(src, &[owner], Some(SeedKind::OneShotClosure));
+    }
+
+    for src in [
+        "effect Ask { multi ask() -> Int }\ntotal fn go() -> Int { handle { ask() } { ask() => { let j = fn() { resume(1) }; j() } } }",
+        "effect Ask { multi ask() -> Int }\ntotal fn app(k: total (Int) -> Int) -> Int { k(1) }\ntotal fn go() -> Int { handle { ask() } { ask() => app(fn(x) { resume(x) }) } }",
+        "effect Ask { multi ask() -> Int }\ntotal fn go() -> Int { let f = handle { let x = ask(); fn(s) { s + x } } { ask() => fn(s) { resume(s)(s) } }; f(3) }",
+    ] {
+        assert_accepted(src);
+    }
+
+    assert_objection(
+        "\
+effect Ask { multi ask() -> Int }
+total fn app(k: total (Int) -> Int) -> Int { k(1) }
+fn go() -> Int { handle { while false {}; ask() } { ask() => app(fn(x) { resume(x) }) } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+
+    for src in [
+        "effect Asc { ctl asc() -> Int }\ntotal fn go() -> Int { handle { asc() } { asc() => { total fn j() -> Int { resume(1) }; j() } } }",
+        "effect Asc { ctl asc() -> Int }\ntotal fn runs(k: () -> a ! e) -> a ! e { k() }\ntotal fn go() -> Int { handle { asc() } { asc() => { with runs(); resume(1) } } }",
+        "effect Asc { ctl asc() -> Int }\ntotal fn runs(k: () -> a ! e) -> a ! e { k() }\nfn go() -> Int { handle { asc() } { asc() => { let r = { with runs(); let k = resume; k(1) }; r } } }",
+        "effect Asc { ctl asc() -> Int }\ntotal fn runt(k: total () -> Int) -> Int { k() }\nfn go() -> Int { handle { asc() } { asc() => { with runt(); resume(1) } } }",
+    ] {
+        assert_accepted(src);
+    }
+}
+
+#[test]
+fn resume_as_first_class_value_keeps_qualifier_through_containers_and_pipes() {
+    for src in [
+        "effect Ask { multi ask() -> Int }\ntotal fn go() -> Int { handle { ask() } { ask() => { let p = (resume, 1); let k = p.0; k(p.1) } } }",
+        "effect Ask { multi ask() -> Int }\ntotal fn go() -> Int { handle { ask() } { ask() => 1 |> resume } }",
+        "effect Ask { multi ask() -> Int }\nfn keep(k) { k }\ntotal fn go() -> Int { handle { ask() } { ask() => { let k = keep(resume); k(1) } } }",
+    ] {
+        assert_accepted(src);
+    }
+
+    for src in [
+        "effect Ask { multi ask() -> Int }\nfn keep(k) { k }\nfn go() -> Int { handle { while false {}; ask() } { ask() => { let k = keep(resume); total fn t() -> Int { k(1) }; t() } } }",
+        "effect Ask { multi ask() -> Int }\nfn go() -> Int { handle { while false {}; ask() } { ask() => { let ks = [resume, resume]; total fn t() -> Int { ks[0](1) }; t() } } }",
+        "effect Ask { multi ask() -> Int }\nfn go() -> Int { handle { while false {}; ask() } { ask() => { var k = resume; total fn t() -> Int { k(1) }; t() } } }",
+    ] {
+        assert_objection(src, &["t"], Some(SeedKind::While));
+    }
+}
+
+#[test]
+fn operation_declaration_marks_judge_operand_at_perform_and_result_at_resume() {
+    assert_objection(
+        "\
+effect Q { ctl run(f: () -> Int) -> Int }
+total fn go() -> Int { handle { run(fn() { 1 }) } { run(f) => resume(f()) } }
+",
+        &["go"],
+        Some(SeedKind::WrittenFn),
+    );
+    assert_accepted(
+        "\
+effect Q { ctl run(f: () -> Int) -> Int }
+total fn go() -> Int { handle { run(fn() { while false {}; 1 }) } { run(f) => resume(1) } }
+",
+    );
+    assert_accepted(
+        "\
+effect Q { ctl run(f: total () -> Int) -> Int }
+total fn go() -> Int { handle { run(fn() { 1 }) } { run(f) => resume(f()) } }
+",
+    );
+    assert_objection(
+        "\
+effect Q { ctl run(f: total () -> Int) -> Int }
+fn go() -> Int { handle { run(fn() { while false {}; 1 }) } { run(f) => resume(1) } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Q { ctl run(f: total () -> Int) -> Int }
+fn hand(g) -> Int ! Q { run(g) }
+total fn hand2(g: () -> Int) -> Int ! Q { run(g) }
+",
+        &["hand2"],
+        Some(SeedKind::WrittenFn),
+    );
+    assert_objection(
+        "\
+effect G { ctl get() -> (() -> Int) }
+fn use_it() -> Int ! G { let g = get(); total fn t() -> Int { g() }; t() }
+",
+        &["t"],
+        Some(SeedKind::WrittenFn),
+    );
+    assert_objection(
+        "\
+effect G { ctl get() -> (() -> Int) }
+total fn use_it() -> Int ! G { get()() }
+",
+        &["use_it"],
+        Some(SeedKind::WrittenFn),
+    );
+    assert_accepted(
+        "\
+effect G { ctl get() -> (total () -> Int) }
+total fn use_it() -> Int ! G { get()() }
+",
+    );
+    assert_objection(
+        "\
+effect G { ctl get() -> (total () -> Int) }
+fn go() -> Int { handle { get()() } { get() => resume(fn() { while false {}; 1 }) } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect G { ctl get() -> (total () -> Int) }
+total fn go() -> Int { handle { get()() } { get() => resume(fn() { while false {}; 1 }) } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Q { ctl run(f: Option[() -> Int]) -> Int }
+total fn go() -> Int { handle { run(Some(fn() { 1 })) } { run(f) => match f { Some(g) => resume(g()), None => resume(0) } } }
+",
+        &["go"],
+        Some(SeedKind::WrittenFn),
+    );
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn use_f(f: total () -> Int ! Asc) -> Int ! Asc { f() }
+fn go() -> Int { handle { use_f(fn() { while false {}; asc() }) } { asc() => resume(1) } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_accepted(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn use_f(f: total () -> Int ! Asc) -> Int ! Asc { f() }
+total fn go() -> Int { handle { use_f(fn() { asc() }) } { asc() => resume(1) } }
+",
+    );
+    assert_objection(
+        "\
+effect G { ctl get() -> (total () -> Int) }
+fn go() -> Int { handle { get()() } { get() => { total fn t() -> Int { resume(fn() { while false {}; 1 }) }; t() } } }
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Q { ctl run(f: total () -> Int) -> Int }
+fn go() -> Int { handle { total fn t() -> Int ! Q { run(fn() { while false {}; 1 }) }; t() } { run(f) => resume(1) } }
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+}
+
+#[test]
+fn operation_own_type_and_row_variables_tie_performer_and_check_resume() {
+    assert_accepted(
+        "\
+effect S { ctl swap(x: a) -> a }
+total fn go() -> Int { handle { swap(fn() { 1 })() } { swap(x) => resume(x) } }
+",
+    );
+    assert_objection(
+        "\
+effect S { ctl swap(x: a) -> a }
+fn go() -> Int { handle { let g = swap(fn() { while false {}; 1 }); total fn t() -> Int { g() }; t() } { swap(x) => resume(x) } }
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_accepted(
+        "\
+effect R { ctl run(f: () -> Int ! e) -> Int }
+fn go() -> Int { handle { run(fn() { 1 }) } { run(f) => resume(1) } }
+",
+    );
+    assert_objection(
+        "\
+effect R { ctl wrap(f: () -> Int ! e) -> (() -> Int ! e) }
+fn go() -> Int { handle { let g = wrap(fn() { while false {}; 1 }); total fn t() -> Int { g() }; t() } { wrap(f) => resume(f) } }
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect R { ctl wrap(f: () -> Int ! e) -> (() -> Int ! e) }
+total fn t() -> Int ! R { let g = wrap(fn() { 1 }); g() }
+fn go() -> Int { handle { t() } { wrap(f) => resume(fn() { while false {}; f() }) } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_accepted(
+        "\
+effect R { ctl wrap(f: () -> Int ! e) -> (() -> Int ! e) }
+total fn t() -> Int ! R { let g = wrap(fn() { 1 }); g() }
+fn go() -> Int { handle { t() } { wrap(f) => resume(fn() { f() }) } }
+",
+    );
+}
+
+#[test]
+fn open_local_total_fn_treats_return_value_as_handed_in_but_not_resume_or_state() {
+    assert_accepted(
+        "\
+effect Ask { ask() -> Int }
+fn go() -> Int { handle { let x = ask(); fn() { while false {}; x } } { ask() => resume(1), return(k) => { total fn t() { k() }; t() } } }
+",
+    );
+    assert_objection(
+        "\
+effect Ask { multi ask() -> Int }
+fn go() -> Int { handle { while false {}; ask() } { ask() => { total fn t() { resume(1) }; t() } } }
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Ask { multi ask() -> Int }
+fn go() -> Int { handle { ask() } state s = fn() { while false {}; 1 } { ask() => { total fn t() { s() }; resume(t()) } } }
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+}
+
+#[test]
+fn handler_state_is_one_shared_cell_across_clauses_return_and_finally() {
+    for src in [
+        "effect Ask { multi ask() -> Int }\ntotal fn go() -> Int { handle { ask() + ask() } state s = fn() { 1 } { ask() => { let z = s; s = fn() { while false {}; 1 }; resume(z()) } } }",
+        "effect Ask { ask() -> Int }\ntotal fn go() -> Int { handle { ask() } state s = fn() { while false {}; 1 } { ask() => resume(1), return(x) => s() + x } }",
+        "effect Ask { ask() -> Int }\ntotal fn go() -> Int { handle { ask() } state s = fn() { while false {}; 1 } { ask() => resume(1), finally => { let _ = s(); () } } }",
+        "effect Ask { multi ask() -> Int }\ntotal fn go() -> Int { handle { ask() } state s = fn() { while false {}; 1 } { ask() => { let f = fn() { s() }; resume(f()) } } }",
+    ] {
+        assert_objection(src, &["go"], Some(SeedKind::While));
+    }
+    assert_accepted(
+        "\
+effect Ask { ask() -> Int }
+total fn go() -> Int { handle { ask() } state s = fn() { 1 } { ask() => resume(s()) } }
+",
+    );
+}
+
+#[test]
+fn handler_result_connects_body_clauses_return_and_resume() {
+    for src in [
+        "effect Fail { fail(x: Int) -> Never }\ntotal fn go() -> Int { let f = handle { fail(1) } { fail(x) => fn() { while false {}; x } }; f() }",
+        "effect Ask { ctl ask() -> Int }\ntotal fn go() -> Int { let f = handle { let x = ask(); fn() { while false {}; x } } { ask() => { let k = resume(1); let _ = k(); k } }; 1 }",
+        "effect Asc { ctl asc() -> Int }\ntotal fn go() -> Int { let f = handle { let x = asc(); fn() { x } } { asc() => { let _ = resume(1); fn() { while false {}; 2 } } }; f() }",
+        "effect Asc { ctl asc() -> Int }\ntotal fn go() -> Int { let f = handle { asc() } { asc() => { let k = resume(1); let n = k(); fn() { n } }, return(x) => fn() { while false {}; x } }; 1 }",
+    ] {
+        assert_objection(src, &["go"], Some(SeedKind::While));
+    }
+}
+
+#[test]
+fn handle_without_clauses_host_effects_and_parameterless_library_handlers() {
+    assert_objection(
+        "total fn go() -> Int { handle { 1 } { return(x) => { while false {}; x } } }",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_accepted("total fn go() -> Int { handle { 1 } { finally => () } }");
+    assert_accepted(
+        "total fn go() -> Int { handle { println(\"a\"); 1 } { println(s) => resume(), print(s) => resume() } }",
+    );
+    assert_objection(
+        "total fn go() -> Int { handle { println(\"a\"); 1 } { println(s) => { while false {}; resume() }, print(s) => resume() } }",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "total fn go() -> Int ! Clock { match with_timeout(5, fn() { while false {}; checkpoint(); 1 }) { Ok(x) => x, Err(e) => 0 } }",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_accepted(
+        "total fn go() -> Int ! Clock { match with_timeout(5, fn() { checkpoint(); 1 }) { Ok(x) => x, Err(e) => 0 } }",
+    );
+}
+
+#[test]
+fn non_while_seeds_on_handle_and_parts_reach_owner_and_resume() {
+    assert_objection(
+        "\
+effect Src { ctl next() -> (() -> Int ! Src) }
+total fn go() -> Int { handle { 1 } { next() => resume(fn() { 2 }) } }
+",
+        &["go"],
+        Some(SeedKind::SelfRefEffect),
+    );
+    assert_objection(
+        "\
+effect Src { ctl next() -> (() -> Int ! Src) }
+fn go() -> Int { handle { let f = next(); f() } { next() => { total fn t() -> Int { resume(fn() { 2 }) }; t() } } }
+",
+        &["t"],
+        Some(SeedKind::SelfRefEffect),
+    );
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+type Neg = Neg((Neg) -> Int)
+fn go() -> Int { handle { let n = Neg(fn(m) { 1 }); let r = match n { Neg(f) => f(n) }; asc() + r } { asc() => { total fn t() -> Int { resume(1) }; t() } } }
+",
+        &["t"],
+        Some(SeedKind::NegativeType),
+    );
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+fn go(n: Int) -> Int { handle { if n == 0 { 0 } else { asc() + go(n) } } { asc() => { total fn t() -> Int { resume(1) }; t() } } }
+",
+        &["t"],
+        Some(SeedKind::Recursion),
+    );
+    assert_accepted(
+        "\
+effect Asc { ctl asc() -> Int }
+type L = E | C(L)
+total fn size(l: L) -> Int { match l { E => 0, C(t) => handle { asc() + size(t) } { asc() => resume(1) } } }
+",
+    );
+}
+
+#[test]
+fn negative_type_sites_on_clause_and_return_patterns_reach_resume() {
+    assert_objection(
+        "\
+type Knot = Knot((Knot) -> Int)
+effect Inspect { ctl inspect(x: Knot) -> Int }
+fn run() {
+    handle { inspect(Knot(fn(k) { 0 })) }
+    { inspect(Knot(f)) => { total fn finish() -> Int { resume(1) }; finish() } }
+}
+",
+        &["finish"],
+        Some(SeedKind::NegativeType),
+    );
+    assert_objection(
+        "\
+type Knot = Knot((Knot) -> Int)
+effect Gate { ctl gate() -> Int }
+fn run() {
+    handle { let _ = gate(); Knot(fn(k) { 0 }) }
+    { gate() => { total fn finish() -> Int { resume(1) }; finish() }, return(Knot(f)) => 0 }
+}
+",
+        &["finish"],
+        Some(SeedKind::NegativeType),
+    );
+}
+
+#[test]
+fn marks_in_clause_and_body_belong_to_enclosing_fn_and_unmarked_local_fn_seeds() {
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+fn go() -> Int { handle { asc() } { asc() => { let b: total () -> Int = fn() { while false {}; 1 }; resume(b()) } } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+fn go() -> Int { handle { let b: total () -> Int = fn() { while false {}; 1 }; asc() + b() } { asc() => resume(1) } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+fn go() -> Int { handle { asc() } { asc() => { fn k() -> Int { 1 }; total fn t() -> Int { k() }; resume(t()) } } }
+",
+        &["t"],
+        Some(SeedKind::LocalFn),
+    );
+}
+
+#[test]
+fn named_handlers_and_operations_combined_with_with_statements() {
+    assert_accepted(
+        "\
+effect Get { get() -> Int }
+total fn go() -> Int { handle { h.get() } as h { get() => resume(7) } }
+",
+    );
+    assert_accepted(
+        "\
+effect W { ctl wrap(k: () -> Int) -> Int }
+total fn go() -> Int { handle { let r = { with h.wrap(); 1 }; r } as h { wrap(k) => resume(1) } }
+",
+    );
+    assert_accepted(
+        "\
+effect S { ctl sub(k: total (Int) -> Int) -> Int }
+total fn go() -> Int { handle { let r = { with n <- sub(); n + 1 }; r } { sub(k) => resume(k(3)) } }
+",
+    );
+    assert_objection(
+        "\
+effect S { ctl sub(k: total (Int) -> Int) -> Int }
+total fn go() -> Int { handle { let r = { with n <- sub(); while false {}; n + 1 }; r } { sub(k) => resume(k(3)) } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+fn go() -> Int { handle { with runs(); while false {}; asc() } { asc() => { total fn t() -> Int { resume(1) }; t() } } }
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+fn go() -> Int { with runs(); handle { while false {}; asc() } { asc() => { total fn t() -> Int { resume(1) }; t() } } }
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+}
+
+#[test]
+fn resume_loop_propagation_holds_in_with_and_nested_local_fn_forms() {
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+fn go() -> Int {
+    handle { asc() }
+    { asc() => { total fn t() -> Int { with runs(); resume(1) }; t() }, finally => { while false {}; () } }
+}
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_accepted(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+fn go() -> Int {
+    handle { asc() }
+    { asc() => { total fn t() -> Int { with runs(); resume(1) }; t() }, finally => { () } }
+}
+",
+    );
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+fn go() -> Int {
+    handle { asc() }
+    { asc() => { total fn t() -> Int { total fn j() -> Int { resume(1) }; j() }; t() }, finally => { while false {}; () } }
+}
+",
+        &["j"],
+        Some(SeedKind::While),
+    );
+    assert_accepted(
+        "\
+effect Asc { ctl asc() -> Int }
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+fn go() -> Int {
+    handle { asc() }
+    { asc() => { total fn t() -> Int { total fn j() -> Int { resume(1) }; j() }; t() }, finally => { () } }
+}
+",
+    );
+}
+
+#[test]
+fn any_clause_loop_reaches_resume_across_clauses() {
+    assert_objection(
+        "\
+effect Ask { multi ask() -> Int }
+fn go() -> Int { handle { ask() } { ask() => { total fn t() -> Int { resume(1) }; let r = t(); while false {}; r } } }
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Duo { ctl one() -> Int, ctl two() -> Int }
+fn go() -> Int { handle { one() } { one() => { total fn t() -> Int { resume(1) }; t() }, two() => { while false {}; resume(2) } } }
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Asc { ctl asc() -> Int }
+fn go() -> Int { handle { asc() + asc() } { asc() => { total fn t() -> Int { resume(1) }; let r = t(); while false {}; r } } }
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Duo { ctl one() -> Int, ctl two() -> Int }
+fn go() -> Int { handle { one() + two() } { one() => { total fn t() -> Int { resume(1) }; t() }, two() => { while false {}; 0 } } }
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Duo { ctl one() -> Int, ctl two() -> Int }
+fn go() -> Int { handle { one() + two() } { one() => { total fn t() -> Int { resume(1) }; t() }, two() => { total fn u() -> Int { resume(1) }; while false {}; u() } } }
+",
+        &["t", "u"],
+        Some(SeedKind::While),
+    );
+}
+
+#[test]
+fn effect_recorder_reports_unsupported_for_synthesized_assert() {
+    // Naming `Asc::record` also synthesizes `Asc::replay` and `Asc::replay_mismatch`,
+    // which contains an `assert` expression.
+    let src = "\
+effect Asc { ctl asc() -> Int }
+total fn go() -> Int { handle { let (n, t) = Asc::record(fn() { asc() }); n } { asc() => resume(1) } }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(
+        s.unsupported.iter().any(|u| u.kind == "assert_expr"),
+        "expected unsupported `assert_expr`, got {:?}",
+        s
+    );
+}
+
+#[test]
+fn parametric_effects_and_deferred_forms_still_report_unsupported() {
+    let cases = [
+        // 1. Declaration of an effect with parameters.
+        ("effect Box[a] { ctl get() -> a }\nfn go() -> Int { 1 }", "effect_decl"),
+        // 2. Performing an operation of a parametric effect: call, pipe, value, let, with.
+        ("fn go() { throw(1) }", "effect_op"),
+        ("fn go() { 1 |> throw }", "effect_op"),
+        ("fn go() { let _ = throw; () }", "effect_op"),
+        ("fn go() { let p = throw; () }", "effect_op"),
+        ("fn go() { with throw(); 1 }", "effect_op"),
+        // 3. `handle` of a parametric effect: plain, with state, nested, named, and inside a callback runner.
+        ("fn go() -> Int { handle { 1 } { throw(_e) => 0 } }", "handle_expr"),
+        ("fn go() -> Int { handle { 1 } state s = 0 { throw(_e) => s } }", "handle_expr"),
+        (
+            "effect Asc { ctl asc() -> Int }\nfn go() -> Int { handle { handle { asc() } { throw(_e) => 0 } } { asc() => resume(1) } }",
+            "handle_expr",
+        ),
+        ("fn go() -> Int { handle { h.throw(1) } as h { throw(_e) => 0 } }", "handle_expr"),
+        ("fn run(k) { handle { k() } { throw(_e) => 0 } }\nfn go() -> Int { run(fn() { 1 }) }", "handle_expr"),
+        // 4. Library functions whose declared type names a label with arguments.
+        ("fn go() -> Result[Int, String] { attempt(fn() { 1 }) }", "parametric_effect"),
+        ("fn go() { transactional(fn(b) { b() }, fn() { 1 }) }", "parametric_effect"),
+        ("fn go() { fs::read_text(\"a\") }", "parametric_effect"),
+        // 6. `e?`, whatever the error type.
+        ("fn go(r: Result[Int, String]) { r? }", "try_expr"),
+        ("fn go(r: Result[Int, () -> Int]) { r? }", "try_expr"),
+        // 7. Written rows with label arguments: parameter, result, ascription, let annotation,
+        //    constructor field in use, instantiated row variable, and data type effect-row arg.
+        ("fn go(f: () -> Int ! Throw[Int]) { f() }", "parametric_effect"),
+        ("fn go() -> (() -> Int ! Throw[Int]) { fn() { 1 } }", "parametric_effect"),
+        ("fn go() { let _ = (fn() { 1 } : () -> Int ! Throw[Int]); () }", "parametric_effect"),
+        ("fn go() { let f: () -> Int ! Throw[Int] = fn() { 1 }; () }", "parametric_effect"),
+        ("type W = W(() -> Int ! Throw[Int])\nfn go() { let _ = W(fn() { 1 }); () }", "parametric_effect"),
+        (
+            "fn id(f: () -> Int ! e) -> (() -> Int ! e) { f }\nfn go() { let _ = id(fn() { throw(1) }); () }",
+            "parametric_effect",
+        ),
+        (
+            "type Job[e] = Job(() -> Int ! e)\nfn go() { let _ = if true { Job(fn() { throw(1) }) } else { Job(fn() { 1 }) }; () }",
+            "parametric_effect",
+        ),
+    ];
+    for (src, expected_kind) in cases {
+        let (_, s) = check_labels_off(src);
+        assert!(
+            s.unsupported.iter().any(|u| u.kind == expected_kind),
+            "expected unsupported `{expected_kind}` for:\n{src}\ngot {:?}",
+            s
+        );
+    }
+}
+
+#[test]
+fn capability_type_with_effect_parameters_still_reports_cap_type() {
+    let front = driver::load("test.ker", "fn go() -> Int { 1 }", &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok());
+    let throw_eff = checked
+        .resolved
+        .effects
+        .iter()
+        .find(|e| !e.params.is_empty())
+        .expect("prelude has a parametric effect")
+        .id;
+    let cap_ty = Ty::Con(ker::types::TyCon::Cap(throw_eff), vec![Ty::int(), Ty::Rigid(0)]);
+    let mut g = Graph::new();
+    let sink = g.fresh();
+    let empty_gen = std::collections::HashMap::new();
+    let mut ctx = QualCtx {
+        r: &checked.resolved,
+        t: &checked.typed,
+        gen_map: &empty_gen,
+        must_finish: sink,
+        source: checked.resolved.modules[checked.resolved.entry_module()].source,
+        span: ker::span::Span::DUMMY,
+        line: 1,
+        decl_args: None,
+    };
+    let err = qualify_ty(&cap_ty, None, &mut ctx, &mut g)
+        .expect_err("expected cap_type for parametric effect capability");
+    assert_eq!(err.kind, "cap_type");
+}
+
+#[test]
+fn adt_effect_row_arg_with_parametric_label_still_reports_parametric_effect() {
+    let front = driver::load(
+        "test.ker",
+        "type Job[e] = Job(() -> Int ! e)\nfn go() -> Int { 1 }\n",
+        &driver::no_loader,
+    );
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok());
+    let job_tid = checked
+        .resolved
+        .types
+        .iter()
+        .find(|t| t.name == "Job")
+        .expect("Job type exists")
+        .id;
+    let throw_label = checked
+        .resolved
+        .effects
+        .iter()
+        .find(|e| !e.params.is_empty())
+        .expect("prelude has a parametric effect")
+        .label
+        .clone();
+    let row = Ty::RowExt(throw_label, vec![Ty::int()], Box::new(Ty::RowEmpty));
+    let job_ty = Ty::Con(ker::types::TyCon::Adt(job_tid), vec![row]);
+    let mut g = Graph::new();
+    let sink = g.fresh();
+    let empty_gen = std::collections::HashMap::new();
+    let mut ctx = QualCtx {
+        r: &checked.resolved,
+        t: &checked.typed,
+        gen_map: &empty_gen,
+        must_finish: sink,
+        source: checked.resolved.modules[checked.resolved.entry_module()].source,
+        span: ker::span::Span::DUMMY,
+        line: 1,
+        decl_args: None,
+    };
+    let err = qualify_ty(&job_ty, None, &mut ctx, &mut g)
+        .expect_err("expected parametric_effect for data type effect-row arg");
+    assert_eq!(err.kind, "parametric_effect");
+}
