@@ -434,6 +434,7 @@ pub fn any_diverge_label_in_typed(t: &Typed) -> bool {
         || t.insts.values().any(|i| ty_has_div(&i.ty) || i.args.iter().any(ty_has_div))
         || t.extra_inst_args.values().any(|args| args.iter().any(|a| ty_has_div(&zonk_ty(t, a))))
         || t.local_insts.values().any(|args| args.iter().any(|a| ty_has_div(&zonk_ty(t, a))))
+        || t.for_items.values().any(|ty| ty_has_div(&zonk_ty(t, ty)))
         || t.method_schemes.values().any(|s| ty_has_div(&s.ty))
         || t.builtin_schemes.iter().any(|s| ty_has_div(&s.ty))
         || t.op_schemes.iter().any(|s| ty_has_div(&s.ty))

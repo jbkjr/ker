@@ -7,6 +7,7 @@
 //! every unhandled construct reports an explicit `Unsupported`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::ast::*;
 use crate::ids::{CtorId, DefId, TypeId};
@@ -561,12 +562,12 @@ impl<'a> BodyWalker<'a> {
     fn walk_stmt(&mut self, s: &Stmt) {
         match s {
             Stmt::Let { pat, ty, value, span } => self.walk_let(pat, ty.as_ref(), value, *span),
+            Stmt::Var { id, ty, value, span, .. } => self.walk_var_stmt(*id, ty.as_ref(), value, *span),
+            Stmt::Assign { target, op, value, span } => self.walk_assign(target, *op, value, *span),
             Stmt::Fn(f) => self.walk_local_fn(f),
             Stmt::Expr(x) => {
                 let _ = self.walk_expr(x);
             }
-            Stmt::Var { span, .. } => self.note_unsupported("var_stmt", *span),
-            Stmt::Assign { span, .. } => self.note_unsupported("assign_stmt", *span),
             Stmt::With { span, .. } => self.note_unsupported("with_stmt", *span),
         }
     }
@@ -638,6 +639,83 @@ impl<'a> BodyWalker<'a> {
             val_qty
         };
         self.bind_pat(pat, &bound_qty);
+    }
+
+    fn walk_var_stmt(&mut self, id: NodeId, ty: Option<&TypeExpr>, value: &Expr, span: Span) {
+        let prev_unsup = self.unsupported.len();
+        let val_qty = self.walk_expr(value);
+        if self.unsupported.len() > prev_unsup {
+            return;
+        }
+        let Some(binder_ty) = self.t.binder_types.get(&id).cloned() else {
+            self.note_unsupported("missing_binder_type", span);
+            return;
+        };
+        let cell_qty = if let Some(te) = ty {
+            let Some(written) = self.t.written_types.get(&WrittenKey::LocalVar(id)).cloned() else {
+                self.note_unsupported("missing_written_type", te.span());
+                return;
+            };
+            self.qualify(&binder_ty, Some(&written), te.span())
+        } else {
+            self.qualify(&binder_ty, None, span)
+        };
+        if self.unsupported.len() > prev_unsup {
+            return;
+        }
+        self.fit(&val_qty, &cell_qty, EdgeWhy::VarInit(span), span);
+        self.env.insert(id, cell_qty);
+    }
+
+    fn walk_assign(&mut self, target: &Place, op: Option<AssignOp>, value: &Expr, span: Span) {
+        let prev_unsup = self.unsupported.len();
+        let root_binder = match self.r.res.get(&target.id).copied() {
+            Some(Res::Local(LocalId(b))) => b,
+            _ => {
+                self.note_unsupported("unresolved_assign_target", target.name_span);
+                return;
+            }
+        };
+        let Some(mut cur) = self.env.get(&root_binder).cloned() else {
+            self.note_unsupported("unknown_local", target.name_span);
+            return;
+        };
+        for seg in &target.segs {
+            match seg {
+                PlaceSeg::Field(name, sp) => {
+                    cur = self.step_field(&cur, name, *sp);
+                    if self.unsupported.len() > prev_unsup {
+                        return;
+                    }
+                }
+                PlaceSeg::Index(ix) => {
+                    let _ = self.walk_expr(ix);
+                    if self.unsupported.len() > prev_unsup {
+                        return;
+                    }
+                    cur = self.step_place_index(&cur, ix.span);
+                    if self.unsupported.len() > prev_unsup {
+                        return;
+                    }
+                }
+            }
+        }
+        let val_qty = self.walk_expr(value);
+        if self.unsupported.len() > prev_unsup {
+            return;
+        }
+        let rhs_qty = match op {
+            None => val_qty,
+            Some(AssignOp::Add | AssignOp::Sub | AssignOp::Mul | AssignOp::Div) => {
+                let res =
+                    self.walk_trait_op(target.id, span, &[&cur, &val_qty], "binary_trait_fn_type");
+                if self.unsupported.len() > prev_unsup {
+                    return;
+                }
+                res
+            }
+        };
+        self.fit(&rhs_qty, &cur, EdgeWhy::Assign(span), span);
     }
 
     /// The value a name resolves to once inference has redirected it by the
@@ -758,6 +836,60 @@ impl<'a> BodyWalker<'a> {
             return QTy::Plain;
         };
         self.open_ctor_field(ctor, fi, args, span)
+    }
+
+    /// Step into one field (tuple position, record field, or struct field) of
+    /// `base_qty`. Shared by field reads and place field segments.
+    fn step_field(&mut self, base_qty: &QTy, name: &str, span: Span) -> QTy {
+        match base_qty {
+            QTy::Tuple(elems) => match name.parse::<usize>() {
+                Ok(idx) if idx < elems.len() => elems[idx].clone(),
+                _ => {
+                    self.note_unsupported("tuple_field_mismatch", span);
+                    QTy::Plain
+                }
+            },
+            QTy::Record(row) => match row.fields.get(&field_label(name)) {
+                Some(ft) => ft.clone(),
+                None => {
+                    self.note_unsupported("record_field_missing", span);
+                    QTy::Plain
+                }
+            },
+            QTy::Con { con: TyCon::Adt(tid), args } => {
+                self.open_struct_field(*tid, args, name, span)
+            }
+            QTy::Plain | QTy::Param(_) | QTy::Fn { .. } | QTy::Array(_) | QTy::Con { .. } => {
+                self.note_unsupported("field_access_mismatch", span);
+                QTy::Plain
+            }
+        }
+    }
+
+    /// Step into an indexed place segment: array element or prelude `Dict`
+    /// value argument. Any other indexed type reports `index_set_trait`.
+    fn step_place_index(&mut self, base_qty: &QTy, span: Span) -> QTy {
+        match base_qty {
+            QTy::Array(elem) => (**elem).clone(),
+            QTy::Con { con: TyCon::Adt(tid), args } if is_prelude_dict(self.r, *tid) => {
+                match args.get(1) {
+                    Some(QArg::Ty(val)) => val.clone(),
+                    _ => {
+                        self.note_unsupported("malformed_dict_type", span);
+                        QTy::Plain
+                    }
+                }
+            }
+            QTy::Plain
+            | QTy::Param(_)
+            | QTy::Fn { .. }
+            | QTy::Tuple(_)
+            | QTy::Record(_)
+            | QTy::Con { .. } => {
+                self.note_unsupported("index_set_trait", span);
+                QTy::Plain
+            }
+        }
     }
 
     fn open_ctor_field(&mut self, ctor: CtorId, field: usize, args: &[QArg], span: Span) -> QTy {
@@ -1103,13 +1235,11 @@ impl<'a> BodyWalker<'a> {
                     self.note_unsupported("field_not_part_read", e.span);
                     return QTy::Plain;
                 }
-                let base_ty = self.t.expr_types.get(&base.id);
-                let tuple_base = matches!(base_ty, Some(Ty::Tuple(_)));
                 if matches!(base_qty, QTy::Plain) {
                     // A base with parts that never arrives (`(return 1).x`)
                     // is read through the type recorded for it.
                     let Some(base_ty @ (Ty::Tuple(_) | Ty::Record(_) | Ty::Con(TyCon::Adt(_), _))) =
-                        base_ty.cloned()
+                        self.t.expr_types.get(&base.id).cloned()
                     else {
                         self.note_unsupported("field_access_mismatch", e.span);
                         return QTy::Plain;
@@ -1119,33 +1249,7 @@ impl<'a> BodyWalker<'a> {
                         return QTy::Plain;
                     }
                 }
-                if tuple_base {
-                    if let Ok(idx) = name.parse::<usize>() {
-                        return match base_qty {
-                            QTy::Tuple(mut elems) if idx < elems.len() => elems.swap_remove(idx),
-                            _ => {
-                                self.note_unsupported("tuple_field_mismatch", e.span);
-                                QTy::Plain
-                            }
-                        };
-                    }
-                }
-                match base_qty {
-                    QTy::Record(mut row) => match row.fields.remove(&field_label(name)) {
-                        Some(ft) => ft,
-                        None => {
-                            self.note_unsupported("record_field_missing", e.span);
-                            QTy::Plain
-                        }
-                    },
-                    QTy::Con { con: TyCon::Adt(tid), args } => {
-                        self.open_struct_field(tid, &args, name, e.span)
-                    }
-                    _ => {
-                        self.note_unsupported("field_access_mismatch", e.span);
-                        QTy::Plain
-                    }
-                }
+                self.step_field(&base_qty, name, e.span)
             }
             ExprKind::Record(fields) => {
                 let mut map = BTreeMap::new();
@@ -1155,7 +1259,7 @@ impl<'a> BodyWalker<'a> {
                         self.note_unsupported("duplicate_record_field", f.name_span);
                     }
                 }
-                QTy::Record(QRow { fields: map, tail: None })
+                QTy::Record(Rc::new(QRow { fields: map, tail: None }))
             }
             ExprKind::RecordUpdate(base, fields) => {
                 let base_qty = self.walk_expr(base);
@@ -1247,6 +1351,7 @@ impl<'a> BodyWalker<'a> {
                 let _ = self.walk_block(body);
                 QTy::Plain
             }
+            ExprKind::For { pat, iter, body } => self.walk_for(e, pat, iter, body),
             ExprKind::Return(val) => {
                 if let Some(x) = val {
                     let xq = self.walk_expr(x);
@@ -1292,10 +1397,6 @@ impl<'a> BodyWalker<'a> {
             }
             ExprKind::Interp(_) => {
                 self.note_unsupported("interp_expr", e.span);
-                QTy::Plain
-            }
-            ExprKind::For { .. } => {
-                self.note_unsupported("for_loop", e.span);
                 QTy::Plain
             }
             ExprKind::Try(_) => {
@@ -1681,7 +1782,7 @@ impl<'a> BodyWalker<'a> {
                 QTy::Plain
             }
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Concat => {
-                self.walk_trait_op(e, &[&lq, &rq], "binary_trait_fn_type")
+                self.walk_trait_op(e.id, e.span, &[&lq, &rq], "binary_trait_fn_type")
             }
             BinOp::MatMul => {
                 self.note_unsupported("matmul", e.span);
@@ -1695,21 +1796,31 @@ impl<'a> BodyWalker<'a> {
         let iq = self.walk_expr(inner);
         match op {
             UnOp::Not => QTy::Plain,
-            UnOp::Neg => self.walk_trait_op(e, &[&iq], "unary_trait_fn_type"),
+            UnOp::Neg => self.walk_trait_op(e.id, e.span, &[&iq], "unary_trait_fn_type"),
         }
     }
 
     /// Check an operator resolved through a trait method (arithmetic, `++`,
-    /// unary `-`): reject function-typed operands, missing or non-method
-    /// instances, and non-total trait methods, then return the qualified
-    /// result type.
-    fn walk_trait_op(&mut self, e: &Expr, operands: &[&QTy], fn_type_kind: &'static str) -> QTy {
+    /// unary `-`, or compound assignment `op=`): reject function-typed
+    /// operands, missing or non-method instances, and non-total trait methods,
+    /// then return the qualified result type from `insts[id]`.
+    fn walk_trait_op(
+        &mut self,
+        id: NodeId,
+        span: Span,
+        operands: &[&QTy],
+        fn_type_kind: &'static str,
+    ) -> QTy {
         if operands.iter().any(|q| q.contains_fn()) {
-            self.note_unsupported(fn_type_kind, e.span);
+            self.note_unsupported(fn_type_kind, span);
             return QTy::Plain;
         }
-        let Some(Target::Value(ValueRef::Method(tr, mi))) = self.t.insts.get(&e.id).map(|i| i.target) else {
-            self.note_unsupported("op_missing_trait_inst", e.span);
+        let Some(inst) = self.t.insts.get(&id) else {
+            self.note_unsupported("op_missing_trait_inst", span);
+            return QTy::Plain;
+        };
+        let Target::Value(ValueRef::Method(tr, mi)) = inst.target else {
+            self.note_unsupported("op_missing_trait_inst", span);
             return QTy::Plain;
         };
         let is_total = self
@@ -1719,14 +1830,134 @@ impl<'a> BodyWalker<'a> {
             .get(mi as usize)
             .is_some_and(|m| m.is_total);
         if !is_total {
-            self.note_unsupported("op_non_total_trait", e.span);
+            self.note_unsupported("op_non_total_trait", span);
             return QTy::Plain;
         }
-        let Some(res_ty) = self.expr_ty(e.id, e.span) else {
+        let res_ty = match &inst.ty {
+            Ty::Fn(_, ret, _) => (**ret).clone(),
+            Ty::Var(_)
+            | Ty::Rigid(_)
+            | Ty::Gen(_)
+            | Ty::Con(..)
+            | Ty::Tuple(_)
+            | Ty::Record(_)
+            | Ty::RowEmpty
+            | Ty::RowExt(..)
+            | Ty::Error => {
+                self.note_unsupported("op_non_fn_inst", span);
+                return QTy::Plain;
+            }
+        };
+        self.qualify(&res_ty, None, span)
+    }
+
+    fn walk_for(&mut self, e: &Expr, pat: &Pat, iter: &Expr, body: &Block) -> QTy {
+        let prev_unsup = self.unsupported.len();
+        let mut iter_qty = self.walk_expr(iter);
+        if self.unsupported.len() > prev_unsup {
+            return QTy::Plain;
+        }
+        let Some(iter_ty) = self.expr_ty(iter.id, iter.span) else {
             return QTy::Plain;
         };
-        self.qualify(&res_ty, None, e.span)
+        let elem_qty = match &iter_ty {
+            Ty::Error => {
+                self.note_unsupported("error_type", iter.span);
+                return QTy::Plain;
+            }
+            Ty::Con(TyCon::Array, _) => {
+                if matches!(iter_qty, QTy::Plain) {
+                    // An array value that never arrives (`for f in return 1 { .. }`)
+                    // is opened from the type recorded for the iterated expression.
+                    iter_qty = self.qualify(&iter_ty, None, iter.span);
+                    if self.unsupported.len() > prev_unsup {
+                        return QTy::Plain;
+                    }
+                }
+                match iter_qty {
+                    QTy::Array(el) => *el,
+                    QTy::Plain
+                    | QTy::Param(_)
+                    | QTy::Fn { .. }
+                    | QTy::Tuple(_)
+                    | QTy::Con { .. }
+                    | QTy::Record(_) => {
+                        self.note_unsupported("for_array_mismatch", iter.span);
+                        return QTy::Plain;
+                    }
+                }
+            }
+            Ty::Con(TyCon::Adt(tid), _) if is_prelude_finite_collection(self.r, *tid) => {
+                let Some(raw_item_ty) = self.t.for_items.get(&e.id) else {
+                    self.note_unsupported("missing_for_item", e.span);
+                    return QTy::Plain;
+                };
+                // `for_items` is not resolved at the end of inference.
+                let item_ty = zonk_ty(self.t, raw_item_ty);
+                let item_qty = self.qualify(&item_ty, None, e.span);
+                if self.unsupported.len() > prev_unsup {
+                    return QTy::Plain;
+                }
+                if !item_qty.is_plain() {
+                    self.note_unsupported("for_item", e.span);
+                    return QTy::Plain;
+                }
+                item_qty
+            }
+            Ty::Var(_)
+            | Ty::Rigid(_)
+            | Ty::Gen(_)
+            | Ty::Con(
+                TyCon::Int
+                | TyCon::Float
+                | TyCon::I8
+                | TyCon::I16
+                | TyCon::I32
+                | TyCon::F32
+                | TyCon::U8
+                | TyCon::U16
+                | TyCon::U32
+                | TyCon::U64
+                | TyCon::Char
+                | TyCon::Bytes
+                | TyCon::Never
+                | TyCon::Bool
+                | TyCon::String
+                | TyCon::Unit
+                | TyCon::BF16
+                | TyCon::F16
+                | TyCon::Fin(_)
+                | TyCon::Adt(_)
+                | TyCon::Cont
+                | TyCon::Cap(_)
+                | TyCon::Tensor
+                | TyCon::DynFin,
+                _,
+            )
+            | Ty::Fn(..)
+            | Ty::Tuple(_)
+            | Ty::Record(_)
+            | Ty::RowEmpty
+            | Ty::RowExt(..) => {
+                self.note_unsupported("for_item", e.span);
+                return QTy::Plain;
+            }
+        };
+        self.bind_pat(pat, &elem_qty);
+        let _ = self.walk_block(body);
+        QTy::Plain
     }
+}
+
+fn is_prelude_dict(r: &Resolved, tid: TypeId) -> bool {
+    let ti = r.ty(tid);
+    r.modules[ti.module].is_std() && ti.name == "Dict"
+}
+
+fn is_prelude_finite_collection(r: &Resolved, tid: TypeId) -> bool {
+    let ti = r.ty(tid);
+    r.modules[ti.module].is_std()
+        && matches!(ti.name.as_str(), "Range" | "List" | "Dict" | "SortedDict" | "Set")
 }
 
 fn written_contains_fn(w: &WrittenTy) -> bool {

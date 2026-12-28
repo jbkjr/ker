@@ -3,6 +3,7 @@
 //! recorded during inference (`Typed.written_*`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use crate::ids::CtorId;
 use crate::infer::{ParamFlow, Typed, WrittenArg, WrittenRow, WrittenTy};
@@ -272,7 +273,7 @@ pub enum QTy {
         args: Vec<QArg>,
     },
     /// Structural record `{ f: T, ... [| s] }`.
-    Record(QRow),
+    Record(Rc<QRow>),
 }
 
 impl QTy {
@@ -377,7 +378,7 @@ impl QTy {
                     .collect::<Result<Vec<_>, _>>()?,
             },
             QTy::Record(row) => {
-                QTy::Record(row.instantiate(slot_map, ty_args, owned_params, line)?)
+                QTy::Record(Rc::new(row.instantiate(slot_map, ty_args, owned_params, line)?))
             }
         })
     }
@@ -702,7 +703,7 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 }
                 _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
             };
-            Ok(QTy::Record(qualify_record_row(row, wfields, whas_rest, ctx, g)?))
+            Ok(QTy::Record(Rc::new(qualify_record_row(row, wfields, whas_rest, ctx, g)?)))
         }
         Ty::RowEmpty | Ty::RowExt(..) => Err(Unsupported::new("row_in_value_position", ctx.line)),
     }

@@ -470,9 +470,8 @@ total fn runs() -> Int ! {Stdout} {
 #[test]
 fn reports_unsupported_for_deferred_forms() {
     let cases = [
-        ("fn f() { var x = 1; x = 2; x }", "var_stmt"),
+        ("trait Boxed[a] { fn id(self: a) -> Int }\nfn f() -> Int { 1 }", "trait_decl"),
         ("fn f() -> Dict[String, Int] { [\"a\": 1] }", "dict_lit"),
-        ("fn f() { for x in [1, 2] { let _ = x } }", "for_loop"),
         ("effect Ping { ping() -> Int }\nfn f() { 1 }", "effect_decl"),
         ("total fn f(x: Int) -> Int requires (x > 0) { x }", "contract"),
     ];
@@ -1389,4 +1388,410 @@ total fn through_summary_ok() -> Int {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(owner_names(&s), vec!["through_if", "through_contra", "through_summary"]);
+}
+
+#[test]
+fn var_read_before_write_still_reaches_read() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { var x = fn() { 1 }; let a = x(); x = spin; a }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["go"]);
+}
+
+#[test]
+fn var_written_mark_judged_in_declaring_fn_on_nested_write() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+fn outer() -> Int { var x: total () -> Int = fn() { 1 }; let w = fn() { x = spin }; 1 }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["outer"]);
+}
+
+#[test]
+fn var_record_place_assignment_reaches_read() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { var r = { f: fn() { 1 }, n: 1 }; r.f = spin; (r.f)() }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["go"]);
+}
+
+#[test]
+fn var_accepts_finishing_initial_and_written_values() {
+    let conditional = "\
+total fn go(c: Bool, k) { var g = k; if c { g = fn() { 1 } }; g() }
+fn main() -> Int { go(true, fn() { 2 }) }
+";
+    let (_, s1) = check_labels_off(conditional);
+    assert!(s1.is_accepted(), "expected accepted, got {:?}", s1);
+
+    let two_clean = "\
+total fn go() -> Int { var x = fn() { 1 }; x = fn() { 2 }; x() }
+";
+    let (_, s2) = check_labels_off(two_clean);
+    assert!(s2.is_accepted(), "expected accepted, got {:?}", s2);
+}
+
+#[test]
+fn var_captured_writes_in_closures_and_local_total_fn_reach_reads() {
+    let uncalled_write = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { var x = fn() { 1 }; let w = fn() { x = fn() { spin() } }; x() }
+";
+    let (_, s1) = check_labels_off(uncalled_write);
+    assert!(s1.unsupported.is_empty(), "unexpected unsupported: {:?}", s1.unsupported);
+    assert_eq!(owner_names(&s1), vec!["go"]);
+
+    let two_closures = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { var x = fn() { 1 }; let w = fn() { x = fn() { spin() } }; let r = fn() { x() }; r() }
+";
+    let (_, s2) = check_labels_off(two_closures);
+    assert!(s2.unsupported.is_empty(), "unexpected unsupported: {:?}", s2.unsupported);
+    assert_eq!(owner_names(&s2), vec!["go"]);
+
+    let place_in_closure = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { var r = { f: fn() { 1 } }; let w = fn() { r.f = fn() { spin() } }; (r.f)() }
+";
+    let (_, s3) = check_labels_off(place_in_closure);
+    assert!(s3.unsupported.is_empty(), "unexpected unsupported: {:?}", s3.unsupported);
+    assert_eq!(owner_names(&s3), vec!["go"]);
+
+    let local_total_write = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { var x = fn() { 1 }; total fn w() -> Int { x = fn() { spin() }; 0 }; let _ = w(); x() }
+";
+    let (_, s4) = check_labels_off(local_total_write);
+    assert!(s4.unsupported.is_empty(), "unexpected unsupported: {:?}", s4.unsupported);
+    assert_eq!(owner_names(&s4), vec!["go"]);
+}
+
+#[test]
+fn closure_writing_its_parameter_into_a_captured_var_reaches_the_read() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { var x = fn() { 1 }; let w = fn(k) { x = k }; w(fn() { 2 }); w(fn() { spin() }); x() }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["go"]);
+}
+
+#[test]
+fn var_is_not_copied_per_use() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+fn wrap(f) { fn() { f() } }
+total fn go() -> Int { var w = wrap; let _ = w(spin); w(fn() { 1 })() }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["go"]);
+}
+
+#[test]
+fn var_compound_assignment_handles_total_trait_op_and_rhs_loops() {
+    let ok = "\
+total fn plain_var() -> Int { var n = 0; n += 1; n }
+total fn place_var() -> Int { var r = { n: 0 }; r.n += 2; r.n }
+";
+    let (_, s_ok) = check_labels_off(ok);
+    assert!(s_ok.is_accepted(), "expected accepted, got {:?}", s_ok);
+
+    let bad = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { var r = { n: 0 }; r.n += spin(); r.n }
+";
+    let (_, s_bad) = check_labels_off(bad);
+    assert!(s_bad.unsupported.is_empty(), "unexpected unsupported: {:?}", s_bad.unsupported);
+    assert_eq!(owner_names(&s_bad), vec!["go"]);
+}
+
+#[test]
+fn var_array_index_place_assignment_and_index_expression() {
+    let elem = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { var fs = [fn() { 1 }]; fs[0] = spin; (fs[0])() }
+";
+    let (_, s1) = check_labels_off(elem);
+    assert!(s1.unsupported.is_empty(), "unexpected unsupported: {:?}", s1.unsupported);
+    assert_eq!(owner_names(&s1), vec!["go"]);
+
+    let idx_loop = "\
+fn bad_idx() -> Int { while false {}; 0 }
+fn mk() -> Int { var xs = [1]; xs[bad_idx()] = 2; xs[0] }
+total fn go() -> Int { mk() }
+";
+    let (_, s2) = check_labels_off(idx_loop);
+    assert!(s2.unsupported.is_empty(), "unexpected unsupported: {:?}", s2.unsupported);
+    assert_eq!(owner_names(&s2), vec!["go"]);
+}
+
+#[test]
+fn var_struct_place_assignment_flows_through_declared_field() {
+    let bad = "\
+fn spin() -> Int { while false {}; 1 }
+struct Box[a] { v: a }
+total fn go() -> Int { var b = Box { v: fn() { 1 } }; b.v = spin; (b.v)() }
+";
+    let (_, s_bad) = check_labels_off(bad);
+    assert!(s_bad.unsupported.is_empty(), "unexpected unsupported: {:?}", s_bad.unsupported);
+    assert_eq!(owner_names(&s_bad), vec!["go"]);
+
+    let ok = "\
+struct Box[a] { v: a }
+total fn go() -> Int { var b = Box { v: fn() { 1 } }; (b.v)() }
+";
+    let (_, s_ok) = check_labels_off(ok);
+    assert!(s_ok.is_accepted(), "expected accepted, got {:?}", s_ok);
+}
+
+#[test]
+fn var_struct_place_assignment_judges_the_field_mark_where_it_is_written() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+struct In { v: total () -> Int }
+fn go(o: In) -> Int { var b = o; total fn w() { b.v = fn() { spin() }; 1 }; 1 }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["w"]);
+}
+
+#[test]
+fn var_tuple_and_chained_place_assignments_flow_into_target_part() {
+    let tuple_bad = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { var t = (fn() { 1 }, 2); t.0 = spin; (t.0)() }
+";
+    let (_, s1) = check_labels_off(tuple_bad);
+    assert!(s1.unsupported.is_empty(), "unexpected unsupported: {:?}", s1.unsupported);
+    assert_eq!(owner_names(&s1), vec!["go"]);
+
+    let chained_bad = "\
+fn spin() -> Int { while false {}; 1 }
+fn mk() -> Int { var xs: Array[{ f: total () -> Int }] = [{ f: fn() { 1 } }]; xs[0].f = spin; 1 }
+";
+    let (_, s2) = check_labels_off(chained_bad);
+    assert!(s2.unsupported.is_empty(), "unexpected unsupported: {:?}", s2.unsupported);
+    assert_eq!(owner_names(&s2), vec!["mk"]);
+
+    let chained_ok = "\
+fn mk() -> Int { var xs: Array[{ f: total () -> Int }] = [{ f: fn() { 1 } }]; xs[0].f = fn() { 2 }; 1 }
+";
+    let (_, s3) = check_labels_off(chained_ok);
+    assert!(s3.is_accepted(), "expected accepted, got {:?}", s3);
+}
+
+#[test]
+fn var_dict_place_flows_value_and_other_index_set_reports_unsupported() {
+    let bad = "\
+fn spin() -> Int { while false {}; 1 }
+fn put(d: Dict[String, total () -> Int]) -> Dict[String, total () -> Int] { var m = d; m[\"k\"] = spin; m }
+";
+    let (_, s_bad) = check_labels_off(bad);
+    assert!(s_bad.unsupported.is_empty(), "unexpected unsupported: {:?}", s_bad.unsupported);
+    assert_eq!(owner_names(&s_bad), vec!["put"]);
+
+    let ok = "\
+fn put(d: Dict[String, total () -> Int]) -> Dict[String, total () -> Int] { var m = d; m[\"k\"] = fn() { 1 }; m }
+";
+    let (_, s_ok) = check_labels_off(ok);
+    assert!(s_ok.is_accepted(), "expected accepted, got {:?}", s_ok);
+
+    let sorted = "\
+fn put(d: SortedDict[String, Int]) -> Int { var m = d; m[\"k\"] = 1; 1 }
+";
+    let (_, s_sorted) = check_labels_off(sorted);
+    assert!(
+        s_sorted.unsupported.iter().any(|u| u.kind == "index_set_trait"),
+        "expected index_set_trait, got {:?}",
+        s_sorted
+    );
+}
+
+#[test]
+fn var_annotations_check_total_marks_and_seed_unmarked_fn_types() {
+    let ok = "\
+total fn go() -> Int { var x: total () -> Int = fn() { 1 }; x() }
+";
+    let (_, s_ok) = check_labels_off(ok);
+    assert!(s_ok.is_accepted(), "expected accepted, got {:?}", s_ok);
+
+    let bad_total = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { var x: total () -> Int = fn() { 1 }; x = spin; x() }
+";
+    let (_, s_bad) = check_labels_off(bad_total);
+    assert!(s_bad.unsupported.is_empty(), "unexpected unsupported: {:?}", s_bad.unsupported);
+    assert_eq!(owner_names(&s_bad), vec!["go"]);
+
+    let never_unmarked = "\
+total fn go() -> Int { var x: () -> Int = return 1; x() }
+";
+    let (_, s_never) = check_labels_off(never_unmarked);
+    assert!(s_never.unsupported.is_empty(), "unexpected unsupported: {:?}", s_never.unsupported);
+    assert_eq!(owner_names(&s_never), vec!["go"]);
+    assert_eq!(s_never.objections[0].seed.kind, SeedKind::WrittenFn);
+}
+
+#[test]
+fn var_from_underscore_param_and_never_arriving_place() {
+    let alone = "\
+total fn go(w: _) -> Int { var x = w; x() }
+";
+    let (_, s_alone) = check_labels_off(alone);
+    assert!(s_alone.is_accepted(), "expected accepted, got {:?}", s_alone);
+
+    let called = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go(w: _) -> Int { var x = w; x() }
+fn bad() -> Int { go(spin) }
+";
+    let (_, s_called) = check_labels_off(called);
+    assert!(s_called.unsupported.is_empty(), "unexpected unsupported: {:?}", s_called.unsupported);
+    assert_eq!(owner_names(&s_called), vec!["bad"]);
+
+    let never_place = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { var r = return 1; r.f = spin; (r.f)() }
+";
+    let (_, s_place) = check_labels_off(never_place);
+    assert!(s_place.unsupported.is_empty(), "unexpected unsupported: {:?}", s_place.unsupported);
+    assert_eq!(owner_names(&s_place), vec!["go"]);
+}
+
+#[test]
+fn for_over_array_binds_elements_and_tuple_patterns() {
+    let direct = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { var n = 0; for f in [spin] { n += f() }; n }
+";
+    let (_, s1) = check_labels_off(direct);
+    assert!(s1.unsupported.is_empty(), "unexpected unsupported: {:?}", s1.unsupported);
+    assert_eq!(owner_names(&s1), vec!["go"]);
+
+    let tuple_ok = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { var n = 0; for (f, k) in [(spin, 1)] { n += k }; n }
+";
+    let (_, s2) = check_labels_off(tuple_ok);
+    assert!(s2.is_accepted(), "expected accepted, got {:?}", s2);
+
+    let tuple_bad = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { var n = 0; for (f, k) in [(spin, 1)] { n += f() }; n }
+";
+    let (_, s3) = check_labels_off(tuple_bad);
+    assert!(s3.unsupported.is_empty(), "unexpected unsupported: {:?}", s3.unsupported);
+    assert_eq!(owner_names(&s3), vec!["go"]);
+}
+
+#[test]
+fn for_over_array_handles_underscore_param_and_never_arriving_iter() {
+    let under_alone = "\
+fn take_arr(a: Array[a]) -> Int { 1 }
+total fn go(xs: _) -> Int { let _ = take_arr(xs); for f in xs { let _ = f() }; 1 }
+";
+    let (_, s_alone) = check_labels_off(under_alone);
+    assert!(s_alone.is_accepted(), "expected accepted, got {:?}", s_alone);
+
+    let under_called = "\
+fn spin() -> Int { while false {}; 1 }
+fn take_arr(a: Array[a]) -> Int { 1 }
+total fn go(xs: _) -> Int { let _ = take_arr(xs); for f in xs { let _ = f() }; 1 }
+fn bad() -> Int { go([spin]) }
+";
+    let (_, s_called) = check_labels_off(under_called);
+    assert!(s_called.unsupported.is_empty(), "unexpected unsupported: {:?}", s_called.unsupported);
+    assert_eq!(owner_names(&s_called), vec!["bad"]);
+
+    let never_arr = "\
+type Work = Work(() -> Int)
+fn take_arr(xs: Array[Work]) -> Int { 1 }
+total fn go() -> Int { let xs = return 1; let _ = take_arr(xs); for w in xs { match w { Work(k) => k() } }; 1 }
+";
+    let (_, s_never) = check_labels_off(never_arr);
+    assert!(s_never.unsupported.is_empty(), "unexpected unsupported: {:?}", s_never.unsupported);
+    assert_eq!(owner_names(&s_never), vec!["go"]);
+}
+
+#[test]
+fn for_over_prelude_collections_and_for_item_cases() {
+    let list_int = "\
+total fn go(xs: list::List[Int]) -> Int { var n = 0; for x in xs { n += x }; n }
+";
+    let (_, s1) = check_labels_off(list_int);
+    assert!(s1.is_accepted(), "expected accepted, got {:?}", s1);
+
+    let all_plain = "\
+total fn go(r: Range, d: Dict[String, Int], s: Set[Int], sd: SortedDict[String, Int]) -> Int {
+    var n = 0
+    for i in r { n += i }
+    for (k, v) in d { n += v }
+    for x in s { n += x }
+    for (k, v) in sd { n += v }
+    n
+}
+";
+    let (_, s2) = check_labels_off(all_plain);
+    assert!(s2.is_accepted(), "expected accepted, got {:?}", s2);
+
+    let list_fn = "\
+total fn go(xs: list::List[() -> Int]) -> Int { for f in xs { }; 1 }
+";
+    let (_, s3) = check_labels_off(list_fn);
+    assert!(
+        s3.unsupported.iter().any(|u| u.kind == "for_item"),
+        "expected for_item, got {:?}",
+        s3
+    );
+
+    let list_generic = "\
+fn each(xs: list::List[a]) { for x in xs { } }
+";
+    let (_, s4) = check_labels_off(list_generic);
+    assert!(
+        s4.unsupported.iter().any(|u| u.kind == "for_item"),
+        "expected for_item, got {:?}",
+        s4
+    );
+
+    let dict_fn = "\
+total fn go(d: Dict[String, () -> Int]) -> Int { for (k, f) in d { }; 1 }
+";
+    let (_, s5) = check_labels_off(dict_fn);
+    assert!(
+        s5.unsupported.iter().any(|u| u.kind == "for_item"),
+        "expected for_item, got {:?}",
+        s5
+    );
+
+    let generic_iter = "\
+fn each(xs) { for x in xs { } }
+";
+    let (_, s6) = check_labels_off(generic_iter);
+    assert!(
+        s6.unsupported.iter().any(|u| u.kind == "for_item"),
+        "expected for_item, got {:?}",
+        s6
+    );
+
+    let generic_plain_item = "\
+total fn each_int(xs: a) -> Int where Iterable[a, Item = Int] { var n = 0; for x in xs { n += x }; n }
+";
+    let (_, s7) = check_labels_off(generic_plain_item);
+    assert!(
+        s7.unsupported.iter().any(|u| u.kind == "for_item"),
+        "expected for_item, got {:?}",
+        s7
+    );
 }
