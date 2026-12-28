@@ -10,7 +10,7 @@
 use ker::driver::{self, Checked};
 use ker::resolve::STD_PRIVATE_SUB;
 use ker::termination::graph::{Graph, QId, SeedKind};
-use ker::termination::qty::{qualify_ty, QTy, QualCtx};
+use ker::termination::qty::{qualify_ty, QArgs, QTy, QualCtx};
 use ker::termination::solve::NestedSinks;
 use ker::termination::summary::build_builtin_summary;
 use ker::termination::walk::CallableId;
@@ -478,8 +478,13 @@ fn reports_unsupported_for_deferred_forms() {
     let cases = [
         ("trait Boxed[a] { fn id(self: a) -> Int }\nfn f() -> Int { 1 }", "trait_decl"),
         ("fn f(xs: Array[Int]) -> Int { len(xs) }", "trait_method_value"),
-        ("effect Box[a] { get() -> a }\nfn f() { 1 }", "effect_decl"),
         ("total fn f(x: Int) -> Int requires (x > 0) { x }", "contract"),
+        ("type W = W(Int)\ntrait Show2[a] { fn s(self: a) -> Int }\nimpl Show2[W] { fn s(self: W) -> Int { 1 } }\nfn go() -> Int { 1 }", "impl_decl"),
+        ("fn go(xs: Array[Int]) -> Int { xs.len() }", "dot_call"),
+        ("effect E { op(x: Int, y: Int) -> Int }\nfn go() -> Int { handle { h.op(y: 2, x: 1) } as h { op(x, y) => resume(x + y) } }", "default_or_named_args"),
+        ("fn go(x: Int) -> String { \"v={x}\" }", "interp_expr"),
+        ("let top = 1\nfn go() -> Int { 1 }", "top_level_let"),
+        ("test \"t\" { () }\nfn go() -> Int { 1 }", "test_decl"),
     ];
     for (src, expected_kind) in cases {
         let (_, s) = check_labels_off(src);
@@ -549,12 +554,18 @@ total fn go() -> Int {
 #[test]
 fn sub_reports_shape_mismatch_instead_of_dropping_flow() {
     use ker::termination::graph::{EdgeWhy, Graph};
-    use ker::termination::qty::{Dir, QTy};
+    use ker::termination::qty::{Dir, ERow, QTy};
     use ker::termination::sub::sub;
     use ker::span::Span;
+    use std::rc::Rc;
 
     let mut g = Graph::new();
-    let f = QTy::Fn { params: vec![], ret: Box::new(QTy::Plain), own: g.fresh() };
+    let f = QTy::Fn {
+        params: vec![],
+        ret: Box::new(QTy::Plain),
+        own: g.fresh(),
+        row: Rc::new(ERow::default()),
+    };
     assert_eq!(
         sub(&f, &QTy::Plain, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
         Err("sub_into_plain")
@@ -2180,7 +2191,8 @@ fn a_declaration_read_without_its_body_reports_a_type_variable_it_does_not_name(
     let source = r.modules[r.entry_module()].source;
     let unnamed = Ty::Var(u32::MAX);
     let open_record = Ty::Record(Box::new(Ty::RowExt("x".into(), vec![Ty::int()], Box::new(unnamed.clone()))));
-    let mut ctx = QualCtx { r, t, gen_map: &gen_map, must_finish, source, span: ker::span::Span::DUMMY, line: 1, decl_args: Some(&[]) };
+    let empty_decl_args = QArgs::default();
+    let mut ctx = QualCtx { r, t, gen_map: &gen_map, must_finish, source, span: ker::span::Span::DUMMY, line: 1, decl_args: Some(&empty_decl_args) };
     for ty in [&unnamed, &open_record] {
         let kind = qualify_ty(ty, None, &mut ctx, &mut g).err().map(|u| u.kind);
         assert_eq!(kind, Some("decl_type_var_unnamed"), "{ty:?}");
@@ -2468,25 +2480,8 @@ fn main() ! Console { println(\"x\") }
 }
 
 #[test]
-fn with_over_deferred_effects_handlers_and_special_builtins_reports_unsupported() {
+fn with_over_deferred_library_effects_and_special_builtins_reports_unsupported() {
     let cases = [
-        (
-            "\
-effect Box[a] { ctl get() -> a }
-total fn runs(k: () -> a ! e) -> a ! e { k() }
-fn go() -> Int { handle { with runs(); get() } { get() => resume(1) } }
-",
-            "effect_decl",
-        ),
-        (
-            "\
-fn catch_all(k) {
-    handle { k() } { throw(_e) => 0 }
-}
-fn go() -> Int { with catch_all(); 1 }
-",
-            "handle_expr",
-        ),
         (
             "\
 total fn go() -> Int {
@@ -3687,43 +3682,19 @@ fn operations_with_a_record_row_variable_or_a_default_operand_report_unsupported
 }
 
 #[test]
-fn uses_of_parametric_effects_report_unsupported() {
+fn deferred_try_and_parametric_library_fns_report_unsupported() {
     let cases = [
-        // Performing an operation of a parametric effect: call, pipe, value, let, with.
-        ("fn go() { throw(1) }", "effect_op"),
-        ("fn go() { 1 |> throw }", "effect_op"),
-        ("fn go() { let _ = throw; () }", "effect_op"),
-        ("fn go() { let p = throw; () }", "effect_op"),
-        ("fn go() { with throw(); 1 }", "effect_op"),
-        // `handle` of a parametric effect: plain, with state, nested, named, and inside a callback runner.
-        ("fn go() -> Int { handle { 1 } { throw(_e) => 0 } }", "handle_expr"),
-        ("fn go() -> Int { handle { 1 } state s = 0 { throw(_e) => s } }", "handle_expr"),
-        (
-            "effect Asc { ctl asc() -> Int }\nfn go() -> Int { handle { handle { asc() } { throw(_e) => 0 } } { asc() => resume(1) } }",
-            "handle_expr",
-        ),
-        ("fn go() -> Int { handle { h.throw(1) } as h { throw(_e) => 0 } }", "handle_expr"),
-        ("fn run(k) { handle { k() } { throw(_e) => 0 } }\nfn go() -> Int { run(fn() { 1 }) }", "handle_expr"),
-        // A library function whose declared type names a label with arguments.
-        ("fn go() { transactional(fn(b) { b() }, fn() { 1 }) }", "parametric_effect"),
         // `e?`, whatever the error type.
         ("fn go(r: Result[Int, String]) { r? }", "try_expr"),
         ("fn go(r: Result[Int, () -> Int]) { r? }", "try_expr"),
-        // Written rows with label arguments: parameter, result, ascription, let annotation,
-        // constructor field in use, instantiated row variable, and data type effect-row arg.
-        ("fn go(f: () -> Int ! Throw[Int]) { f() }", "parametric_effect"),
-        ("fn go() -> (() -> Int ! Throw[Int]) { fn() { 1 } }", "parametric_effect"),
-        ("fn go() { let _ = (fn() { 1 } : () -> Int ! Throw[Int]); () }", "parametric_effect"),
-        ("fn go() { let f: () -> Int ! Throw[Int] = fn() { 1 }; () }", "parametric_effect"),
-        ("type W = W(() -> Int ! Throw[Int])\nfn go() { let _ = W(fn() { 1 }); () }", "parametric_effect"),
-        (
-            "fn id(f: () -> Int ! e) -> (() -> Int ! e) { f }\nfn go() { let _ = id(fn() { throw(1) }); () }",
-            "parametric_effect",
-        ),
-        (
-            "type Job[e] = Job(() -> Int ! e)\nfn go() { let _ = if true { Job(fn() { throw(1) }) } else { Job(fn() { 1 }) }; () }",
-            "parametric_effect",
-        ),
+        // Library functions whose declared type names a label with arguments:
+        // called, passed as a value, bound by `let`, or after `with`.
+        ("fn go() -> Result[Int, String] { attempt(fn() { 1 }) }", "parametric_effect"),
+        ("fn app(f, g) { f(g) }\nfn go() -> Result[Int, String] { app(attempt, fn() { 1 }) }", "parametric_effect"),
+        ("fn go() -> Result[Int, String] { let a = attempt; a(fn() { 1 }) }", "parametric_effect"),
+        ("fn go() -> Result[Int, String] { with attempt(); 1 }", "parametric_effect"),
+        ("fn go() { transactional(fn(b) { b() }, fn() { 1 }) }", "parametric_effect"),
+        ("fn go() { fs::read_text(\"a\") }", "parametric_effect"),
     ];
     for (src, expected_kind) in cases {
         let (_, s) = check_labels_off(src);
@@ -3736,7 +3707,7 @@ fn uses_of_parametric_effects_report_unsupported() {
 }
 
 #[test]
-fn capability_type_with_effect_parameters_reports_cap_type() {
+fn capability_type_with_effect_parameters_keeps_args_and_instance() {
     let front = driver::load("test.ker", "fn go() -> Int { 1 }", &driver::no_loader);
     let checked = driver::check_labels_off(front);
     assert!(checked.ok());
@@ -3761,13 +3732,129 @@ fn capability_type_with_effect_parameters_reports_cap_type() {
         line: 1,
         decl_args: None,
     };
-    let err = qualify_ty(&cap_ty, None, &mut ctx, &mut g)
-        .expect_err("expected cap_type for parametric effect capability");
-    assert_eq!(err.kind, "cap_type");
+    let q = qualify_ty(&cap_ty, None, &mut ctx, &mut g)
+        .expect("expected Cap with parametric effect to qualify");
+    match q {
+        QTy::Con { con, args } => {
+            assert_eq!(con, ker::types::TyCon::Cap(throw_eff));
+            assert_eq!(args.nodes.len(), 1);
+            assert_eq!(args.tys.as_ref(), &[Ty::int(), Ty::Rigid(0)]);
+        }
+        other => panic!("expected QTy::Con, got {other:?}"),
+    }
 }
 
 #[test]
-fn adt_effect_row_arg_with_parametric_label_reports_parametric_effect() {
+fn malformed_types_and_rows_are_reported_by_what_is_malformed() {
+    use ker::termination::qty::{qualify_effect_row, QArg};
+    use ker::types::TyCon;
+    use std::rc::Rc;
+
+    let (checked, _) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\ntype Box[a] = Box(a)\nfn main() -> Int { 0 }\n",
+    );
+    let (r, t) = (&checked.resolved, &checked.typed);
+    let bin = r.effects.iter().find(|e| e.name == "Bin").unwrap();
+    let boxed = r.types.iter().find(|ty| ty.name == "Box").unwrap().id;
+    let gen_map = std::collections::HashMap::new();
+    let mut g = Graph::new();
+    let must_finish = g.fresh();
+    let source = r.modules[r.entry_module()].source;
+    let span = ker::span::Span::DUMMY;
+    let mut ctx = QualCtx { r, t, gen_map: &gen_map, must_finish, source, span, line: 1, decl_args: None };
+
+    // One argument too few and one too many. A handle has its instance beside them.
+    let (int, instance) = (Ty::int(), Ty::Rigid(0));
+    for (con, args, kind) in [
+        (TyCon::Adt(boxed), vec![], "malformed_adt_type"),
+        (TyCon::Adt(boxed), vec![int.clone(), int.clone()], "malformed_adt_type"),
+        (TyCon::Cap(bin.id), vec![instance.clone()], "malformed_cap_type"),
+        (TyCon::Cap(bin.id), vec![int.clone(), int.clone(), instance], "malformed_cap_type"),
+        (TyCon::Cont, vec![], "malformed_cont_type"),
+        (TyCon::Cont, vec![int.clone(), int.clone()], "malformed_cont_type"),
+    ] {
+        let ty = Ty::Con(con, args);
+        let got = qualify_ty(&ty, None, &mut ctx, &mut g).err().map(|u| u.kind);
+        assert_eq!(got, Some(kind), "{ty:?}");
+    }
+
+    let label = |name: &str, args: Vec<Ty>, tail: Ty| Ty::RowExt(name.into(), args, Box::new(tail));
+    for (row, kind) in [
+        (label(&bin.label, vec![int.clone(), int.clone()], Ty::RowEmpty), "malformed_effect_label"),
+        (label("NoSuchEffect", vec![int.clone()], Ty::RowEmpty), "unknown_effect_label"),
+        (label(&bin.label, vec![int.clone()], int.clone()), "malformed_effect_row"),
+        (int, "malformed_effect_row"),
+    ] {
+        let got = qualify_effect_row(&row, None, &mut ctx, &mut g).err().map(|u| u.kind);
+        assert_eq!(got, Some(kind), "{row:?}");
+    }
+
+    // In a declaration read without a body, the variable a row ends in stands for
+    // one of the arguments given, and that one is an effect row.
+    let no_args = QArgs::default();
+    let type_arg = QArgs { nodes: vec![QArg::Ty(QTy::Plain)], tys: Rc::from([Ty::int()]) };
+    for (args, tail, kind) in [
+        (&no_args, Ty::Gen(0), "decl_arg_mismatch"),
+        (&type_arg, Ty::Gen(0), "decl_arg_mismatch"),
+        (&no_args, Ty::Rigid(0), "decl_type_var_unnamed"),
+    ] {
+        ctx.decl_args = Some(args);
+        let got = qualify_effect_row(&tail, None, &mut ctx, &mut g).err().map(|u| u.kind);
+        assert_eq!(got, Some(kind), "{tail:?}");
+    }
+}
+
+#[test]
+fn handler_records_that_disagree_with_its_effect_report_unsupported() {
+    use ker::infer::{Target, Typed};
+    use ker::resolve::{Resolved, ValueRef};
+
+    let src = "\
+effect Bin[a] { put(x: a) -> Int }
+effect Ask { ask() -> Int }
+fn go() -> Int { handle { h.put(1) } as h { put(x) => resume(x) } }
+";
+    let kinds_after = |change: &dyn Fn(&Resolved, &mut Typed)| -> Vec<&'static str> {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let mut checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        change(&checked.resolved, &mut checked.typed);
+        termination::check(&checked.resolved, &checked.typed, &checked.sources, true)
+            .unsupported
+            .iter()
+            .map(|u| u.kind)
+            .collect()
+    };
+    assert_eq!(kinds_after(&|_, _| {}), Vec::<&str>::new());
+
+    // The label at the `handle` without its argument.
+    let no_args = |_: &Resolved, t: &mut Typed| t.handlers.values_mut().for_each(|h| h.effect_args.clear());
+    assert_eq!(kinds_after(&no_args), vec!["malformed_effect_label"]);
+
+    // No type for `h`, or one that is no handle.
+    let is_cap = |ty: &Ty| matches!(ty, Ty::Con(ker::types::TyCon::Cap(_), _));
+    let no_type = |_: &Resolved, t: &mut Typed| t.binder_types.retain(|_, ty| !is_cap(ty));
+    assert_eq!(kinds_after(&no_type), vec!["missing_binder_type"]);
+    let plain_type = |_: &Resolved, t: &mut Typed| {
+        t.binder_types.values_mut().filter(|ty| is_cap(ty)).for_each(|ty| *ty = Ty::int());
+    };
+    assert!(kinds_after(&plain_type).contains(&"sub_into_plain"));
+
+    // `h.put` recorded as an operation of another effect than that of `h`.
+    let other_op = |r: &Resolved, t: &mut Typed| {
+        let ask = r.effects.iter().find(|e| e.name == "Ask").unwrap().ops[0];
+        t.insts
+            .values_mut()
+            .filter(|inst| matches!(inst.target, Target::Value(ValueRef::Op(_))))
+            .for_each(|inst| inst.target = Target::Value(ValueRef::Op(ask)));
+    };
+    assert!(kinds_after(&other_op).contains(&"cap_op_mismatch"));
+}
+
+#[test]
+fn adt_effect_row_arg_with_parametric_label_keeps_row_labels() {
+    use ker::termination::qty::QArg;
+
     let front = driver::load(
         "test.ker",
         "type Job[e] = Job(() -> Int ! e)\nfn go() -> Int { 1 }\n",
@@ -3782,14 +3869,14 @@ fn adt_effect_row_arg_with_parametric_label_reports_parametric_effect() {
         .find(|t| t.name == "Job")
         .expect("Job type exists")
         .id;
-    let throw_label = checked
+    let throw_eff = checked
         .resolved
         .effects
         .iter()
         .find(|e| !e.params.is_empty())
-        .expect("prelude has a parametric effect")
-        .label
-        .clone();
+        .expect("prelude has a parametric effect");
+    let throw_id = throw_eff.id;
+    let throw_label = throw_eff.label.clone();
     let row = Ty::RowExt(throw_label, vec![Ty::int()], Box::new(Ty::RowEmpty));
     let job_ty = Ty::Con(ker::types::TyCon::Adt(job_tid), vec![row]);
     let mut g = Graph::new();
@@ -3805,7 +3892,2015 @@ fn adt_effect_row_arg_with_parametric_label_reports_parametric_effect() {
         line: 1,
         decl_args: None,
     };
-    let err = qualify_ty(&job_ty, None, &mut ctx, &mut g)
-        .expect_err("expected parametric_effect for data type effect-row arg");
-    assert_eq!(err.kind, "parametric_effect");
+    let q = qualify_ty(&job_ty, None, &mut ctx, &mut g)
+        .expect("expected data type effect-row arg with parametric label to qualify");
+    match q {
+        QTy::Con { args, .. } => match args.nodes.as_slice() {
+            [QArg::EffectRow(_, erow)] => {
+                assert_eq!(erow.labels.len(), 1);
+                assert_eq!(erow.labels[0].effect, throw_id);
+                assert_eq!(erow.labels[0].args.tys.as_ref(), &[Ty::int()]);
+            }
+            other => panic!("expected one EffectRow arg, got {other:?}"),
+        },
+        other => panic!("expected QTy::Con, got {other:?}"),
+    }
+}
+
+
+#[test]
+fn identity_normalizes_rows_records_unit_and_effects() {
+    use ker::ids::TypeId;
+    use ker::termination::qty::identity;
+    use ker::types::{field_label, TyCon};
+
+    // Record fields in two orders have one identity.
+    let rec_ab = Ty::Record(Box::new(Ty::RowExt(
+        field_label("a"),
+        vec![Ty::int()],
+        Box::new(Ty::RowExt(field_label("b"), vec![Ty::string()], Box::new(Ty::RowEmpty))),
+    )));
+    let rec_ba = Ty::Record(Box::new(Ty::RowExt(
+        field_label("b"),
+        vec![Ty::string()],
+        Box::new(Ty::RowExt(field_label("a"), vec![Ty::int()], Box::new(Ty::RowEmpty))),
+    )));
+    assert_eq!(identity(&rec_ab), identity(&rec_ba));
+
+    // `()` and empty tuple have one identity.
+    assert_eq!(identity(&Ty::unit()), identity(&Ty::Tuple(vec![])));
+
+    // Function types differing only in effects have one identity.
+    let f1 = Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty));
+    let f2 = Ty::Fn(
+        vec![],
+        Box::new(Ty::int()),
+        Box::new(Ty::RowExt("Tick".into(), vec![], Box::new(Ty::Gen(0)))),
+    );
+    assert_eq!(identity(&f1), identity(&f2));
+
+    // Data types differing only in effect-row argument labels have one identity.
+    let job = TyCon::Adt(TypeId(0));
+    let j1 = Ty::Con(job, vec![Ty::RowExt("Bin".into(), vec![Ty::int()], Box::new(Ty::Gen(0)))]);
+    let j2 = Ty::Con(job, vec![Ty::RowExt("Tag".into(), vec![Ty::string()], Box::new(Ty::Gen(0)))]);
+    assert_eq!(identity(&j1), identity(&j2));
+
+    // Distinct types, type parameters, and row variables stay distinct.
+    assert_ne!(identity(&Ty::int()), identity(&Ty::string()));
+    assert_ne!(identity(&Ty::Gen(0)), identity(&Ty::Gen(1)));
+    assert_ne!(
+        identity(&Ty::Con(job, vec![Ty::Gen(0)])),
+        identity(&Ty::Con(job, vec![Ty::Gen(1)]))
+    );
+}
+
+#[test]
+fn sub_effect_row_matches_by_identity_direction_and_ambiguity() {
+    use ker::ids::EffectId;
+    use ker::span::Span;
+    use ker::termination::graph::{EdgeWhy, LoopReach, SeedInfo, SeedKind};
+    use ker::termination::qty::{Dir, ELabel, ERow, QArg, QArgs, QTy};
+    use ker::termination::sub::sub_effect_row;
+    use std::rc::Rc;
+
+    let eff = EffectId(10);
+    let make_fn_label = |g: &mut Graph, tag: Ty| -> (QId, ELabel) {
+        let q = g.fresh();
+        let f = QTy::Fn {
+            params: vec![],
+            ret: Box::new(QTy::Plain),
+            own: q,
+            row: Rc::new(ERow::default()),
+        };
+        let label = ELabel {
+            effect: eff,
+            args: QArgs {
+                nodes: vec![QArg::Ty(QTy::Plain), QArg::Ty(f)],
+                tys: Rc::from([tag, Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty))]),
+            },
+        };
+        (q, label)
+    };
+
+    // Another order: partners match by identity, not position, and link both ways.
+    let mut g = Graph::new();
+    let (a_int, la_int) = make_fn_label(&mut g, Ty::int());
+    let (_a_str, la_str) = make_fn_label(&mut g, Ty::string());
+    let (b_str, lb_str) = make_fn_label(&mut g, Ty::string());
+    let (b_int, lb_int) = make_fn_label(&mut g, Ty::int());
+    let row_a = ERow { labels: vec![la_int, la_str], tail: None };
+    let row_b = ERow { labels: vec![lb_str, lb_int], tail: None };
+    assert_eq!(
+        sub_effect_row(&row_a, &row_b, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
+        Ok(())
+    );
+    let seed = SeedInfo { kind: SeedKind::While, source: ker::span::SourceId(0), span: Span::DUMMY };
+    g.seed(a_int, seed);
+    let reach = LoopReach::of(&g);
+    assert!(reach.first_seed_to(b_int).is_some());
+    assert!(reach.first_seed_to(b_str).is_none());
+
+    // Two labels of one identity pair in order (0 with 0, 1 with 1).
+    let mut g2 = Graph::new();
+    let (_x0, lx0) = make_fn_label(&mut g2, Ty::int());
+    let (x1, lx1) = make_fn_label(&mut g2, Ty::int());
+    let (y0, ly0) = make_fn_label(&mut g2, Ty::int());
+    let (y1, ly1) = make_fn_label(&mut g2, Ty::int());
+    let rx = ERow { labels: vec![lx0, lx1], tail: None };
+    let ry = ERow { labels: vec![ly0, ly1], tail: None };
+    assert_eq!(
+        sub_effect_row(&rx, &ry, Dir::Both, &[], EdgeWhy::Ret(Span::DUMMY), &mut g2),
+        Ok(())
+    );
+    g2.seed(x1, seed);
+    let r2 = LoopReach::of(&g2);
+    assert!(r2.first_seed_to(y1).is_some());
+    assert!(r2.first_seed_to(y0).is_none());
+
+    // Missing label on each side in each of the three directions.
+    let mut g3 = Graph::new();
+    let (_, l_int) = make_fn_label(&mut g3, Ty::int());
+    let (_, l_str) = make_fn_label(&mut g3, Ty::string());
+    let one = ERow { labels: vec![l_int.clone()], tail: None };
+    let two = ERow { labels: vec![l_int, l_str], tail: None };
+    assert_eq!(
+        sub_effect_row(&one, &two, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g3),
+        Ok(())
+    );
+    assert_eq!(
+        sub_effect_row(&two, &one, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g3),
+        Err("effect_label_mismatch")
+    );
+    assert_eq!(
+        sub_effect_row(&two, &one, Dir::Back, &[], EdgeWhy::Ret(Span::DUMMY), &mut g3),
+        Ok(())
+    );
+    assert_eq!(
+        sub_effect_row(&one, &two, Dir::Back, &[], EdgeWhy::Ret(Span::DUMMY), &mut g3),
+        Err("effect_label_mismatch")
+    );
+    assert_eq!(
+        sub_effect_row(&one, &two, Dir::Both, &[], EdgeWhy::Ret(Span::DUMMY), &mut g3),
+        Err("effect_label_mismatch")
+    );
+    assert_eq!(
+        sub_effect_row(&two, &one, Dir::Both, &[], EdgeWhy::Ret(Span::DUMMY), &mut g3),
+        Err("effect_label_mismatch")
+    );
+
+    // Unsettled Ty::Var gives effect_label_ambiguous instead of effect_label_mismatch.
+    let mut g4 = Graph::new();
+    let (_, l_var) = make_fn_label(&mut g4, Ty::Var(99));
+    let (_, l_concrete) = make_fn_label(&mut g4, Ty::int());
+    let r_var = ERow { labels: vec![l_var], tail: None };
+    let r_conc = ERow { labels: vec![l_concrete], tail: None };
+    assert_eq!(
+        sub_effect_row(&r_var, &r_conc, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g4),
+        Err("effect_label_ambiguous")
+    );
+    assert_eq!(
+        sub_effect_row(&r_conc, &r_var, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g4),
+        Err("effect_label_ambiguous")
+    );
+}
+
+#[test]
+fn qualify_effect_row_checks_written_prefix_and_reads_solved_tail_without_marks() {
+    use ker::infer::{WrittenArg, WrittenRow, WrittenTy};
+    use ker::termination::graph::{LoopReach, SeedInfo, SeedKind};
+    use ker::termination::qty::{qualify_effect_row, QArg};
+
+    let (checked, _) = check_labels_off("effect Bin[a] { put(x: a) -> Int }\neffect Tag[a] { tag(x: a) -> Int }\nfn main() -> Int { 0 }\n");
+    let (r, t) = (&checked.resolved, &checked.typed);
+    let bin_label = r.effects.iter().find(|e| e.name == "Bin").unwrap().label.clone();
+    let tag_label = r.effects.iter().find(|e| e.name == "Tag").unwrap().label.clone();
+    let source = r.modules[r.entry_module()].source;
+    let empty_gen = std::collections::HashMap::new();
+    let mut g = Graph::new();
+    let sink = g.fresh();
+    let mut ctx = QualCtx {
+        r,
+        t,
+        gen_map: &empty_gen,
+        must_finish: sink,
+        source,
+        span: ker::span::Span::DUMMY,
+        line: 1,
+        decl_args: None,
+    };
+
+    let row_bin = Ty::RowExt(bin_label.clone(), vec![Ty::int()], Box::new(Ty::RowEmpty));
+
+    // Prefix with another name -> written_shape_mismatch.
+    let wr_wrong_name = WrittenRow {
+        labels: vec![(tag_label.clone(), vec![WrittenArg::Ty(WrittenTy::Infer)])],
+        has_diverge: false,
+        tail: None,
+    };
+    assert_eq!(
+        qualify_effect_row(&row_bin, Some(&wr_wrong_name), &mut ctx, &mut g).unwrap_err().kind,
+        "written_shape_mismatch"
+    );
+
+    // Type has fewer labels than written prefix -> written_shape_mismatch.
+    let wr_too_many = WrittenRow {
+        labels: vec![
+            (bin_label.clone(), vec![WrittenArg::Ty(WrittenTy::Infer)]),
+            (tag_label.clone(), vec![WrittenArg::Ty(WrittenTy::Infer)]),
+        ],
+        has_diverge: false,
+        tail: None,
+    };
+    assert_eq!(
+        qualify_effect_row(&row_bin, Some(&wr_too_many), &mut ctx, &mut g).unwrap_err().kind,
+        "written_shape_mismatch"
+    );
+
+    // Prefix with another number of arguments -> written_shape_mismatch.
+    let wr_wrong_arity = WrittenRow {
+        labels: vec![(bin_label.clone(), vec![])],
+        has_diverge: false,
+        tail: None,
+    };
+    assert_eq!(
+        qualify_effect_row(&row_bin, Some(&wr_wrong_arity), &mut ctx, &mut g).unwrap_err().kind,
+        "written_shape_mismatch"
+    );
+
+    // Closed written row where type has one label more -> written_shape_mismatch.
+    let fn_ty = Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty));
+    let row_two = Ty::RowExt(
+        bin_label.clone(),
+        vec![fn_ty.clone()],
+        Box::new(Ty::RowExt(tag_label.clone(), vec![fn_ty.clone()], Box::new(Ty::RowEmpty))),
+    );
+    let wr_closed = WrittenRow {
+        labels: vec![(bin_label.clone(), vec![WrittenArg::Ty(WrittenTy::Infer)])],
+        has_diverge: false,
+        tail: None,
+    };
+    assert_eq!(
+        qualify_effect_row(&row_two, Some(&wr_closed), &mut ctx, &mut g).unwrap_err().kind,
+        "written_shape_mismatch"
+    );
+
+    // Open written row where tail gained a label: mark applies to prefix only.
+    let wr_open = WrittenRow {
+        labels: vec![(
+            bin_label,
+            vec![WrittenArg::Ty(WrittenTy::Fn {
+                params: vec![],
+                ret: Box::new(WrittenTy::Con(ker::types::TyCon::Int, vec![])),
+                is_total: true,
+                row: None,
+            })],
+        )],
+        has_diverge: false,
+        tail: Some(Ty::RowEmpty),
+    };
+    let erow = qualify_effect_row(&row_two, Some(&wr_open), &mut ctx, &mut g).unwrap();
+    assert_eq!(erow.labels.len(), 2);
+    let QArg::Ty(QTy::Fn { own: prefix_q, .. }) = erow.labels[0].args.nodes[0] else {
+        panic!("expected fn in prefix label");
+    };
+    let QArg::Ty(QTy::Fn { own: tail_q, .. }) = erow.labels[1].args.nodes[0] else {
+        panic!("expected fn in tail label");
+    };
+    // Prefix label carries the `total` mark into `sink`; tail label has no mark.
+    let seed = SeedInfo { kind: SeedKind::While, source, span: ker::span::Span::DUMMY };
+    g.seed(tail_q, seed);
+    assert!(LoopReach::of(&g).first_seed_to(sink).is_none());
+    g.seed(prefix_q, seed);
+    assert!(LoopReach::of(&g).first_seed_to(sink).is_some());
+}
+
+#[test]
+fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
+    use ker::ids::EffectId;
+    use ker::span::Span;
+    use ker::termination::graph::{EdgeWhy, LoopReach, SeedInfo, SeedKind};
+    use ker::termination::qty::{identity, ELabel, ERow, QArg, QArgs, QTy};
+    use ker::termination::sub::{link_effect_row, AmbientRow};
+    use ker::types::{CoercionTarget, EffectLabel, RowCoercion};
+    use std::rc::Rc;
+
+    let eff = EffectId(7);
+    let seed = SeedInfo { kind: SeedKind::While, source: ker::span::SourceId(0), span: Span::DUMMY };
+    let fn_id = Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty));
+    let mk_label = |g: &mut Graph, tag: Ty| -> (QId, ELabel) {
+        let q = g.fresh();
+        let f = QTy::Fn {
+            params: vec![],
+            ret: Box::new(QTy::Plain),
+            own: q,
+            row: Rc::new(ERow::default()),
+        };
+        let label = ELabel {
+            effect: eff,
+            args: QArgs {
+                nodes: vec![QArg::Ty(QTy::Plain), QArg::Ty(f)],
+                tys: Rc::from([tag, fn_id.clone()]),
+            },
+        };
+        (q, label)
+    };
+    let mk_el = |tag: Ty| EffectLabel { effect: eff, args: vec![tag, fn_id.clone()], instance: None };
+
+    // 1. No coercion entry: m-th of identity links with m-th ambient of that identity.
+    let mut g = Graph::new();
+    let (c0, lc0) = mk_label(&mut g, Ty::int());
+    let (a_str, la_str) = mk_label(&mut g, Ty::string());
+    let (a_int, la_int) = mk_label(&mut g, Ty::int());
+    let callee = ERow { labels: vec![lc0], tail: None };
+    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str, la_int], tail: None }));
+    assert_eq!(
+        link_effect_row(&callee, &ambient, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
+        Ok(())
+    );
+    g.seed(c0, seed);
+    let reach = LoopReach::of(&g);
+    assert!(reach.first_seed_to(a_int).is_some());
+    assert!(reach.first_seed_to(a_str).is_none());
+
+    // 2. Entry with Amb(j) targeting the 2nd Int label, with ambient_row in another order than c.amb.
+    let mut g = Graph::new();
+    let (c0, lc0) = mk_label(&mut g, Ty::int());
+    let (a_str, la_str) = mk_label(&mut g, Ty::string());
+    let (a_int0, la_int0) = mk_label(&mut g, Ty::int());
+    let (a_int1, la_int1) = mk_label(&mut g, Ty::int());
+    // c.amb lists [Int#0, String, Int#1], whereas ambient_row lists [String, Int#0, Int#1].
+    let coercion = RowCoercion {
+        amb: vec![mk_el(Ty::int()), mk_el(Ty::string()), mk_el(Ty::int())],
+        callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(2))],
+        has_tail: false,
+    };
+    let callee = ERow { labels: vec![lc0], tail: None };
+    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str, la_int0, la_int1], tail: None }));
+    assert_eq!(
+        link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
+        Ok(())
+    );
+    g.seed(c0, seed);
+    let reach = LoopReach::of(&g);
+    assert!(reach.first_seed_to(a_int1).is_some());
+    assert!(reach.first_seed_to(a_int0).is_none());
+    assert!(reach.first_seed_to(a_str).is_none());
+
+    // 3. Entry with Converted(_): no link.
+    let mut g = Graph::new();
+    let (c0, lc0) = mk_label(&mut g, Ty::int());
+    let (a0, la0) = mk_label(&mut g, Ty::int());
+    let coercion = RowCoercion {
+        amb: vec![mk_el(Ty::string())],
+        callee: vec![(mk_el(Ty::int()), CoercionTarget::Converted(0))],
+        has_tail: false,
+    };
+    let callee = ERow { labels: vec![lc0], tail: None };
+    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la0], tail: None }));
+    assert_eq!(
+        link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
+        Ok(())
+    );
+    g.seed(c0, seed);
+    assert!(LoopReach::of(&g).first_seed_to(a0).is_none());
+
+    // 4. Tail label (m >= p): lands on q + m - p among labels of that identity.
+    // Two callee Int labels contract onto Amb(0) (p = 2, q = 1), so a third callee Int label (m = 2)
+    // lands on ambient Int number 1 + 2 - 2 = 1.
+    let mut g = Graph::new();
+    let (c0, lc0) = mk_label(&mut g, Ty::int());
+    let (c1, lc1) = mk_label(&mut g, Ty::int());
+    let (c2, lc2) = mk_label(&mut g, Ty::int());
+    let (a_str, la_str) = mk_label(&mut g, Ty::string());
+    let (a_int0, la_int0) = mk_label(&mut g, Ty::int());
+    let (a_int1, la_int1) = mk_label(&mut g, Ty::int());
+    let coercion = RowCoercion {
+        amb: vec![mk_el(Ty::int()), mk_el(Ty::string())],
+        callee: vec![
+            (mk_el(Ty::int()), CoercionTarget::Amb(0)),
+            (mk_el(Ty::int()), CoercionTarget::Amb(0)),
+        ],
+        has_tail: true,
+    };
+    let callee = ERow { labels: vec![lc0, lc1, lc2], tail: None };
+    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str, la_int0, la_int1], tail: None }));
+    assert_eq!(
+        link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
+        Ok(())
+    );
+    g.seed(c2, seed);
+    let reach = LoopReach::of(&g);
+    assert!(reach.first_seed_to(a_int1).is_some());
+    assert!(reach.first_seed_to(a_int0).is_none());
+    assert!(reach.first_seed_to(a_str).is_none());
+    let _ = (c0, c1);
+
+    // 5. A named handler's label in the entry has an instance and is no label of the unnamed
+    // identity: Amb(1) is the first unnamed Int label, with the named one in front of it.
+    let mut g = Graph::new();
+    let (c0, lc0) = mk_label(&mut g, Ty::int());
+    let (a_int, la_int) = mk_label(&mut g, Ty::int());
+    let named = EffectLabel { instance: Some(Ty::Rigid(3)), ..mk_el(Ty::int()) };
+    let coercion = RowCoercion {
+        amb: vec![named, mk_el(Ty::int())],
+        callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(1))],
+        has_tail: false,
+    };
+    let callee = ERow { labels: vec![lc0], tail: None };
+    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_int], tail: None }));
+    assert_eq!(
+        link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
+        Ok(())
+    );
+    g.seed(c0, seed);
+    assert!(LoopReach::of(&g).first_seed_to(a_int).is_some());
+
+    // 6. Two entries for the effect of a label: neither is taken.
+    let mut g = Graph::new();
+    let (_, lc0) = mk_label(&mut g, Ty::int());
+    let (_, la0) = mk_label(&mut g, Ty::int());
+    let entry = RowCoercion {
+        amb: vec![mk_el(Ty::int())],
+        callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(0))],
+        has_tail: false,
+    };
+    let callee = ERow { labels: vec![lc0], tail: None };
+    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la0], tail: None }));
+    let link = |entries: &[RowCoercion], g: &mut Graph| {
+        link_effect_row(&callee, &ambient, entries, &identity, &[], EdgeWhy::Call(Span::DUMMY), g)
+    };
+    assert_eq!(link(std::slice::from_ref(&entry), &mut g), Ok(()));
+    assert_eq!(link(&[entry.clone(), entry], &mut g), Err("duplicate_row_coercion"));
+
+    // 7. Target identity mismatch, missing ambient label, and unsettled Ty::Var ambiguity.
+    let mut g = Graph::new();
+    let (_, lc_int) = mk_label(&mut g, Ty::int());
+    let (_, la_str) = mk_label(&mut g, Ty::string());
+    let bad_coercion = RowCoercion {
+        amb: vec![mk_el(Ty::string())],
+        callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(0))],
+        has_tail: false,
+    };
+    let callee = ERow { labels: vec![lc_int.clone()], tail: None };
+    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str], tail: None }));
+    assert_eq!(
+        link_effect_row(&callee, &ambient, &[bad_coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
+        Err("effect_label_mismatch")
+    );
+    assert_eq!(
+        link_effect_row(&callee, &ambient, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
+        Err("effect_label_unmatched")
+    );
+    let (_, lc_var) = mk_label(&mut g, Ty::Var(42));
+    let callee_var = ERow { labels: vec![lc_var], tail: None };
+    assert_eq!(
+        link_effect_row(&callee_var, &ambient, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
+        Err("effect_label_ambiguous")
+    );
+}
+
+#[test]
+fn instantiate_copy_replaces_owned_gen_and_splices_row_tail() {
+    use ker::ids::EffectId;
+    use ker::termination::qty::{ELabel, ERow, QArg, QArgs, QTy, UseArgs};
+    use ker::types::Kind;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    let mut g = Graph::new();
+    let own_old = g.fresh();
+    let own_new = g.fresh();
+    let mut slot_map = HashMap::new();
+    slot_map.insert(own_old, own_new);
+
+    // Owned Gen(0) (Type) and Gen(1) (EffectRow); foreign Gen(5) belongs to an enclosing def.
+    let eff = EffectId(1);
+    let f_qty = QTy::Fn {
+        params: vec![],
+        ret: Box::new(QTy::Plain),
+        own: own_old,
+        row: Rc::new(ERow {
+            labels: vec![ELabel {
+                effect: eff,
+                args: QArgs {
+                    nodes: vec![QArg::Ty(QTy::Param(0)), QArg::Ty(QTy::Param(5))],
+                    tys: Rc::from([Ty::Gen(0), Ty::Gen(5)]),
+                },
+            }],
+            tail: Some(1),
+        }),
+    };
+
+    let extra_row = Rc::new(ERow {
+        labels: vec![
+            ELabel {
+                effect: EffectId(2),
+                args: QArgs { nodes: vec![QArg::Ty(QTy::Plain)], tys: Rc::from([Ty::int()]) },
+            },
+            ELabel {
+                effect: EffectId(3),
+                args: QArgs { nodes: vec![QArg::Ty(QTy::Plain)], tys: Rc::from([Ty::string()]) },
+            },
+        ],
+        tail: Some(9),
+    });
+    let mut use_args = UseArgs::default();
+    use_args.nodes.insert(0, QArg::Ty(QTy::Plain));
+    use_args.rows.insert(1, extra_row);
+    use_args.tys.insert(0, Ty::string());
+    use_args.tys.insert(1, Ty::Gen(9));
+
+    let owned_params = vec![(0, Kind::Type), (1, Kind::EffectRow)];
+    let copy = f_qty.instantiate(&slot_map, &use_args, &owned_params, 1).unwrap();
+    let QTy::Fn { own, row, .. } = copy else { panic!("expected Fn") };
+    assert_eq!(own, own_new);
+    assert_eq!(row.tail, Some(9));
+    assert_eq!(row.labels.len(), 3);
+    // Owned Gen(0) became String; foreign Gen(5) stayed Gen(5).
+    assert_eq!(row.labels[0].args.tys.as_ref(), &[Ty::string(), Ty::Gen(5)]);
+    assert_eq!(row.labels[1].effect, EffectId(2));
+    assert_eq!(row.labels[2].effect, EffectId(3));
+}
+
+
+#[test]
+fn parametric_label_flows_given_returned_and_with_captured_var() {
+    // Function given through label: loops vs finishes vs dropped.
+    let (_, s_loops) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         total fn go() -> Int { handle { put(fn() { while false {}; 1 }) } { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_loops.unsupported.is_empty());
+    assert_eq!(owner_names(&s_loops), vec!["go"]);
+    assert_eq!(s_loops.objections[0].seed.kind, SeedKind::While);
+
+    let (_, s_quiet) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         total fn go() -> Int { handle { put(fn() { 1 }) } { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_quiet.is_accepted(), "{s_quiet:?}");
+
+    let (_, s_dropped) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         total fn go() -> Int { handle { put(fn() { while false {}; 1 }) } { put(x) => resume(1) } }\n",
+    );
+    assert!(s_dropped.is_accepted(), "{s_dropped:?}");
+
+    // Function returned through label.
+    let (_, s_ret_loops) = check_labels_off(
+        "effect Cell[a] { take() -> a }\n\
+         fn getf() -> a ! Cell[a] { take() }\n\
+         total fn go() -> Int { let g = handle { getf() } { take() => resume(fn() { while false {}; 1 }) }; g() }\n",
+    );
+    assert!(s_ret_loops.unsupported.is_empty());
+    assert_eq!(owner_names(&s_ret_loops), vec!["go"]);
+
+    let (_, s_ret_quiet) = check_labels_off(
+        "effect Cell[a] { take() -> a }\n\
+         fn getf() -> a ! Cell[a] { take() }\n\
+         total fn go() -> Int { let g = handle { getf() } { take() => resume(fn() { 1 }) }; g() }\n",
+    );
+    assert!(s_ret_quiet.is_accepted(), "{s_ret_quiet:?}");
+
+    // Both directions (State effect).
+    let (_, s_state_loops) = check_labels_off(
+        "effect State[s] { get() -> s, set(x: s) -> Unit }\n\
+         total fn go() -> Int { let g = handle { set(fn() { while false {}; 1 }); get() } state s = fn() { 1 } { get() => resume(s), set(x) => { s = x; resume() } }; g() }\n",
+    );
+    assert!(s_state_loops.unsupported.is_empty());
+    assert_eq!(owner_names(&s_state_loops), vec!["go"]);
+
+    let (_, s_state_quiet) = check_labels_off(
+        "effect State[s] { get() -> s, set(x: s) -> Unit }\n\
+         total fn go() -> Int { let g = handle { set(fn() { 2 }); get() } state s = fn() { 1 } { get() => resume(s), set(x) => { s = x; resume() } }; g() }\n",
+    );
+    assert!(s_state_quiet.is_accepted(), "{s_state_quiet:?}");
+
+    // Beside a captured `var`.
+    let (_, s_var) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn h(f) { f() }\n\
+         total fn go() -> Int { handle { var x = 1; h(fn() { x = put(fn() { while false {}; 1 }) }); x } { put(f) => resume(f()) } }\n",
+    );
+    assert!(s_var.unsupported.is_empty());
+    assert_eq!(owner_names(&s_var), vec!["go"]);
+}
+
+#[test]
+fn parametric_label_flows_through_functions_row_vars_closures_and_data() {
+    // Through a function.
+    let (_, s_fn_loops) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn p(f) { put(f) }\n\
+         total fn go() -> Int { handle { p(fn() { while false {}; 1 }) } { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_fn_loops.unsupported.is_empty());
+    assert_eq!(owner_names(&s_fn_loops), vec!["go"]);
+
+    let (_, s_fn_quiet) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn p(f) { put(f) }\n\
+         total fn go() -> Int { handle { p(fn() { 1 }) } { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_fn_quiet.is_accepted(), "{s_fn_quiet:?}");
+
+    // Through a row variable.
+    let (_, s_row_loops) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn call(f: () -> a ! e) -> a ! e { f() }\n\
+         total fn go() -> Int { handle { call(fn() { put(fn() { while false {}; 1 }) }) } { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_row_loops.unsupported.is_empty());
+    assert_eq!(owner_names(&s_row_loops), vec!["go"]);
+
+    let (_, s_row_quiet) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn call(f: () -> a ! e) -> a ! e { f() }\n\
+         total fn go() -> Int { handle { call(fn() { put(fn() { 1 }) }) } { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_row_quiet.is_accepted(), "{s_row_quiet:?}");
+
+    // Polymorphic state runner over open row tail.
+    let (_, s_poly_loops) = check_labels_off(
+        "effect State[s] { get() -> s, set(x: s) -> Unit }\n\
+         total fn run_state(init: s, f: () -> a ! {State[s] | e}) -> a ! e { handle { f() } state s = init { get() => resume(s), set(x) => { s = x; resume() } } }\n\
+         total fn go() -> Int { let g = run_state(fn() { 1 }, fn() { set(fn() { while false {}; 1 }); get() }); g() }\n",
+    );
+    assert!(s_poly_loops.unsupported.is_empty());
+    assert_eq!(owner_names(&s_poly_loops), vec!["go"]);
+
+    let (_, s_poly_quiet) = check_labels_off(
+        "effect State[s] { get() -> s, set(x: s) -> Unit }\n\
+         total fn run_state(init: s, f: () -> a ! {State[s] | e}) -> a ! e { handle { f() } state s = init { get() => resume(s), set(x) => { s = x; resume() } } }\n\
+         total fn go() -> Int { let g = run_state(fn() { 1 }, fn() { set(fn() { 2 }); get() }); g() }\n",
+    );
+    assert!(s_poly_quiet.is_accepted(), "{s_poly_quiet:?}");
+
+    // Two uses of polymorphic runner stay apart.
+    let (_, s_reg) = check_labels_off(
+        "effect Reg[k] { add(f: k) -> Unit, last() -> k }\n\
+         total fn with_reg(init: k, body: () -> r ! {Reg[k] | e}) -> r ! e { handle { body() } state cur = init { add(f) => { cur = f; resume() }, last() => resume(cur) } }\n\
+         total fn go() -> Int { let g = with_reg(fn() { 1 }, fn() { add(fn() { while false {}; 2 }); last() }); g() }\n\
+         total fn ok() -> Int { let g = with_reg(fn() { 1 }, fn() { add(fn() { 2 }); last() }); g() }\n",
+    );
+    assert!(s_reg.unsupported.is_empty());
+    assert_eq!(owner_names(&s_reg), vec!["go"]);
+
+    // Stored closure and data type carrying row variable.
+    let (_, s_stored) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         total fn go() -> Int { let f = fn() { put(fn() { while false {}; 1 }) }; handle { f() } { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_stored.unsupported.is_empty());
+    assert_eq!(owner_names(&s_stored), vec!["go"]);
+
+    let (_, s_data) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         type Work[e] = Work(() -> Int ! e)\n\
+         fn doit(w: Work[e]) -> Int ! e { match w { Work(f) => f() } }\n\
+         total fn go() -> Int { handle { doit(Work(fn() { put(fn() { while false {}; 1 }) })) } { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_data.unsupported.is_empty());
+    assert_eq!(owner_names(&s_data), vec!["go"]);
+}
+
+#[test]
+fn written_marks_inside_effect_labels_are_enforced() {
+    let (_, s_total_label) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn p(f) -> Int ! Bin[total () -> Int] { put(f) }\n\
+         fn go() -> Int { handle { p(fn() { while false {}; 1 }) } { put(x) => { total fn t() -> Int { x() }; resume(t()) } } }\n",
+    );
+    assert!(s_total_label.unsupported.is_empty());
+    assert_eq!(owner_names(&s_total_label), vec!["go"]);
+
+    let (_, s_plain_label) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn p(f: () -> Int) -> Int ! Bin[() -> Int] { put(f) }\n\
+         total fn go() -> Int { handle { p(fn() { 1 }) } { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_plain_label.unsupported.is_empty());
+    assert_eq!(owner_names(&s_plain_label), vec!["go"]);
+    assert_eq!(s_plain_label.objections[0].seed.kind, SeedKind::WrittenFn);
+
+    let (_, s_own_label_plain) = check_labels_off(
+        "effect Cell[a] { take() -> a }\n\
+         total fn t() -> Int ! Cell[() -> Int] { take()() }\n",
+    );
+    assert!(s_own_label_plain.unsupported.is_empty());
+    assert_eq!(owner_names(&s_own_label_plain), vec!["t"]);
+    assert_eq!(s_own_label_plain.objections[0].seed.kind, SeedKind::WrittenFn);
+
+    let (_, s_resume_breaks) = check_labels_off(
+        "effect Cell[a] { take() -> a }\n\
+         total fn t() -> Int ! Cell[total () -> Int] { take()() }\n\
+         fn go() -> Int { let g = handle { t() } { take() => resume(fn() { while false {}; 1 }) }; g }\n",
+    );
+    assert!(s_resume_breaks.unsupported.is_empty());
+    assert_eq!(owner_names(&s_resume_breaks), vec!["go"]);
+
+    let (_, s_resume_ok) = check_labels_off(
+        "effect Cell[a] { take() -> a }\n\
+         total fn t() -> Int ! Cell[total () -> Int] { take()() }\n\
+         total fn go() -> Int { handle { t() } { take() => resume(fn() { 1 }) } }\n",
+    );
+    assert!(s_resume_ok.is_accepted(), "{s_resume_ok:?}");
+
+    let (_, s_two_perf) = check_labels_off(
+        "effect Cell[a] { take() -> a, give(x: a) -> Unit }\n\
+         fn a() -> Unit ! Cell[() -> Int] { give(fn() { 1 }) }\n\
+         fn w() ! Cell[() -> Int] { let f = take(); let _ = f }\n\
+         total fn go() -> Int { var s = 0; handle { a(); w(); 1 } { take() => resume(fn() { 1 }), give(x) => { let _ = x(); resume() } } }\n",
+    );
+    assert!(s_two_perf.unsupported.is_empty());
+    assert_eq!(owner_names(&s_two_perf), vec!["go"]);
+    assert_eq!(s_two_perf.objections[0].seed.kind, SeedKind::WrittenFn);
+
+    let (_, s_struct_field) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         struct Job { run: total () -> Int ! Bin[total () -> Int] }\n\
+         total fn go() -> Int { let j = Job { run: fn() { put(fn() { while false {}; 1 }) } }; handle { let r = j.run; r() } { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_struct_field.unsupported.is_empty());
+    assert_eq!(owner_names(&s_struct_field), vec!["go"]);
+
+    let (_, s_param_loops) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         total fn run(f: () -> Int ! {Bin[total () -> Int] | e}) -> Int ! e { handle { f() } { put(x) => resume(x()) } }\n\
+         total fn go() -> Int { run(fn() { put(fn() { while false {}; 1 }) }) }\n",
+    );
+    assert!(s_param_loops.unsupported.is_empty());
+    assert_eq!(owner_names(&s_param_loops), vec!["go"]);
+
+    let (_, s_param_quiet) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         total fn run(f: () -> Int ! {Bin[total () -> Int] | e}) -> Int ! e { handle { f() } { put(x) => resume(x()) } }\n\
+         total fn go() -> Int { run(fn() { put(fn() { 1 }) }) }\n",
+    );
+    assert!(s_param_quiet.is_accepted(), "{s_param_quiet:?}");
+}
+
+#[test]
+fn nested_and_separate_parametric_handlers_stay_isolated() {
+    let (_, s_nested) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         total fn go() -> Int { handle { handle { put(fn() { 1 }) } { put(x) => resume(x()) } + put(fn() { while false {}; 1 }) } { put(g) => resume(1) } }\n",
+    );
+    assert!(s_nested.is_accepted(), "{s_nested:?}");
+
+    let (_, s_mask_ok) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn shield(f: () -> Int ! e) -> Int ! e { handle { f() + put(fn() { 1 }) } { put(x) => resume(x()) } }\n\
+         total fn go() -> Int { handle { shield(fn() { put(fn() { while false {}; 1 }) }) } { put(x) => resume(1) } }\n",
+    );
+    assert!(s_mask_ok.is_accepted(), "{s_mask_ok:?}");
+
+    let (_, s_mask_loops) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn shield(f: () -> Int ! e) -> Int ! e { handle { f() + put(fn() { 1 }) } { put(x) => resume(1) } }\n\
+         total fn go() -> Int { handle { shield(fn() { put(fn() { while false {}; 1 }) }) } { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_mask_loops.unsupported.is_empty());
+    assert_eq!(owner_names(&s_mask_loops), vec!["go"]);
+
+    let (_, s_behind) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn inner(f: () -> Int ! {Bin[() -> Int] | e}) -> Int ! e { handle { f() } { put(x) => resume(1) } }\n\
+         total fn go() -> Int { handle { inner(fn() { put(fn() { while false {}; 1 }) }) + put(fn() { 1 }) } { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_behind.is_accepted(), "{s_behind:?}");
+
+    // `swap2` passes two labels of one effect on in the other order: what is put as a
+    // function reaches the handler that takes functions, which runs it or does not.
+    let swapped = "\
+effect Bin[a] { put(x: a) -> Int }
+fn swap2(f: () -> Int ! {Bin[b], Bin[a] | e}) -> Int ! {Bin[a], Bin[b] | e} { f() }
+fn ints(f: () -> Int ! {Bin[Int] | e}) -> Int ! e { handle { f() } { put(x) => resume(x) } }
+fn fns(f: () -> Int ! {Bin[() -> Int]}) -> Int { handle { f() } { put(x) => resume(x()) } }
+total fn go() -> Int { fns(fn() { ints(fn() { swap2(fn() { put(fn() { while false {}; 1 }) + put(1) }) }) }) }
+";
+    let (_, s_swap_runs) = check_labels_off(swapped);
+    assert!(s_swap_runs.unsupported.is_empty(), "{s_swap_runs:?}");
+    assert_eq!(owner_names(&s_swap_runs), vec!["go"]);
+    let (_, s_swap_drops) = check_labels_off(&swapped.replace("resume(x())", "resume(1)"));
+    assert!(s_swap_drops.is_accepted(), "{s_swap_drops:?}");
+
+    // Two uses, two handlers, and two performers stay separate.
+    let (_, s_two_uses) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         total fn runp(f: () -> Int ! {Bin[() -> Int ! e] | e}) -> Int ! e where OneShot[e] { handle { f() } { put(x) => resume(x()) } }\n\
+         fn a() -> Int { runp(fn() { put(fn() { while false {}; 1 }) }) }\n\
+         total fn b() -> Int { runp(fn() { put(fn() { 1 }) }) }\n",
+    );
+    assert!(s_two_uses.is_accepted(), "{s_two_uses:?}");
+
+    let (_, s_two_handles) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn go() -> Int { let p = handle { put(fn() { while false {}; 1 }) } { put(x) => resume(x()) }; total fn t() -> Int { handle { put(fn() { 1 }) } { put(x) => resume(x()) } }; p + t() }\n",
+    );
+    assert!(s_two_handles.is_accepted(), "{s_two_handles:?}");
+
+    let (_, s_two_perfs) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn p(f) { put(f) }\n\
+         fn go() -> Int { let q = handle { p(fn() { while false {}; 1 }) } { put(x) => resume(x()) }; total fn t() -> Int { handle { p(fn() { 1 }) } { put(x) => resume(x()) } }; q + t() }\n",
+    );
+    assert!(s_two_perfs.is_accepted(), "{s_two_perfs:?}");
+}
+
+#[test]
+fn parametric_operation_as_value_under_with_and_in_callbacks() {
+    for src in [
+        "effect Bin[a] { put(x: a) -> Int }\nfn app(k, v) { k(v) }\ntotal fn go() -> Int { handle { app(put, fn() { while false {}; 1 }) } { put(x) => resume(x()) } }\n",
+        "effect Bin[a] { put(x: a) -> Int }\ntotal fn go() -> Int { handle { let p = put; p(fn() { while false {}; 1 }) } { put(x) => resume(x()) } }\n",
+        "effect Bin[a] { put(x: a) -> Int }\ntotal fn runs(k: () -> a ! e) -> a ! e { k() }\ntotal fn go() -> Int { handle { with runs(); put(fn() { while false {}; 1 }) } { put(x) => resume(x()) } }\n",
+        "effect Bin[a] { put(x: a) -> Int }\ntotal fn go() -> Int { handle { let p = fn(f) { put(f) }; p(fn() { while false {}; 1 }) } { put(x) => resume(x()) } }\n",
+        "effect Bin[a] { put(x: a) -> Int }\ntotal fn go() -> Int { handle { let ys = map([1, 2], fn(n) { put(fn() { while false {}; n }) }); 1 } { put(x) => resume(x()) } }\n",
+        "effect Bin[a] { put(x: a) -> Int }\ntotal fn go() -> Int { handle { for n in [1, 2] { let _ = put(fn() { while false {}; n }) }; 1 } { put(x) => resume(x()) } }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.unsupported.is_empty(), "unexpected unsupported for {src}: {:?}", s.unsupported);
+        assert_eq!(owner_names(&s), vec!["go"], "wrong owners for {src}");
+    }
+}
+
+#[test]
+fn parametric_label_with_type_params_rows_tuples_and_shared_params() {
+    let (_, s_generic_arg) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn p(f: a) -> Int ! Bin[a] { put(f) }\n\
+         total fn go() -> Int { handle { p(fn() { while false {}; 1 }) } { put(x) => resume(x()) } }\n",
+    );
+    assert_eq!(owner_names(&s_generic_arg), vec!["go"]);
+
+    let (_, s_generic_ret) = check_labels_off(
+        "effect Cell[a] { take() -> a }\n\
+         total fn t() -> a ! Cell[a] { take() }\n\
+         total fn go() -> Int { let g = handle { t() } { take() => resume(fn() { while false {}; 1 }) }; g() }\n",
+    );
+    assert_eq!(owner_names(&s_generic_ret), vec!["go"]);
+
+    // Effect parameterized by an effect row.
+    let (_, s_row_param) = check_labels_off(
+        "effect R[e] { ctl wrap(f: () -> Int ! e) -> (() -> Int ! e) }\n\
+         fn go() -> Int { handle { let g = wrap(fn() { 1 }); total fn t() -> Int { g() }; t() } { wrap(f) => resume(fn() { while false {}; f() }) } }\n",
+    );
+    assert_eq!(owner_names(&s_row_param), vec!["t"]);
+
+    // Record inside tuple in label argument.
+    let (_, s_rec_tup) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         total fn go() -> Int { handle { put((1, {f: fn() { while false {}; 1 }})) } { put(x) => { let (n, r) = x; let g = r.f; resume(g()) } } }\n",
+    );
+    assert_eq!(owner_names(&s_rec_tup), vec!["go"]);
+
+    // What two type parameters stand for stays apart, unless a clause passes a
+    // value of the one on as the other.
+    let (_, s_two_ok) = check_labels_off(
+        "effect Two[a, b] { ctl put(x: a) -> b }\n\
+         total fn go() -> Int { let g = handle { let r = put(fn() { while false {}; 1 }); r } { put(x) => resume(fn() { 1 }) }; g() }\n",
+    );
+    assert!(s_two_ok.is_accepted(), "{s_two_ok:?}");
+
+    let (_, s_two_same) = check_labels_off(
+        "effect Two[a, b] { ctl put(x: a) -> b }\n\
+         total fn go() -> Int { let g = handle { let r = put(fn() { while false {}; 1 }); r } { put(x) => resume(x) }; g() }\n",
+    );
+    assert!(s_two_same.unsupported.is_empty(), "{s_two_same:?}");
+    assert_eq!(owner_names(&s_two_same), vec!["go"]);
+
+    // One type parameter shared across two values merges their qualifiers.
+    let (_, s_shared_pair) = check_labels_off(
+        "effect Pr[a] { put(x: (a, a)) -> Int }\n\
+         total fn go() -> Int { handle { put((fn() { while false {}; 1 }, fn() { 2 })) } { put((p, q)) => resume(q()) } }\n",
+    );
+    assert_eq!(owner_names(&s_shared_pair), vec!["go"]);
+
+    let (_, s_shared_pick) = check_labels_off(
+        "effect Pick[a] { multi pick(x: a, y: a) -> a }\n\
+         total fn go() -> Int { let g = handle { pick(fn() { 1 }, fn() { while false {}; 2 }) } { pick(x, y) => { let _ = resume(x); resume(x) } }; g() }\n",
+    );
+    assert_eq!(owner_names(&s_shared_pick), vec!["go"]);
+}
+
+#[test]
+fn parametric_clause_operands_under_open_and_closed_local_owners_and_storage() {
+    // Open local total fn over parametric operand counts operand as handed in.
+    for src in [
+        "effect Bin[a] { put(x: a) -> Int }\nfn go() -> Int { handle { put(fn() { while false {}; 1 }) } { put(x) => { total fn t() { x() }; resume(t()) } } }\n",
+        "effect Bin[a] { put(x: a) -> Int }\nfn p() { put(fn() { while false {}; 1 }) }\nfn go() -> Int { handle { p() } { put(x) => { total fn t() { x() }; resume(t()) } } }\n",
+        "effect Bin[a] { put(x: a) -> Int }\nfn p(n, f) { if n == 0 { put(f) } else { q(n - 1, f) } }\nfn q(n, f) { p(n, f) }\nfn go() -> Int { handle { p(1, fn() { while false {}; 1 }) } { put(x) => { total fn t() { x() }; resume(t()) } } }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    // Closed local total fn blames the function holding the handle.
+    let (_, s_closed) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn go() -> Int { handle { put(fn() { while false {}; 1 }) } { put(x) => { total fn t() -> Int { x() }; resume(t()) } } }\n",
+    );
+    assert_eq!(owner_names(&s_closed), vec!["go"]);
+
+    // Operand stored in outer var or returned from handle.
+    let (_, s_var) = check_labels_off(
+        "effect Bin[a] { ctl put(x: a) -> Int }\n\
+         fn spin() -> Int { while false {}; 1 }\n\
+         fn go() -> Int { var g = fn() { 1 }; let n = handle { put(spin) } { put(x) => { g = x; resume(1) } }; let h = g; total fn t() -> Int { h() }; t() }\n",
+    );
+    assert_eq!(owner_names(&s_var), vec!["t"]);
+
+    let (_, s_ret) = check_labels_off(
+        "effect Bin[a] { ctl put(x: a) -> Int }\n\
+         total fn go() -> Int { let g = handle { let _ = put(fn() { while false {}; 1 }); fn() { 1 } } { put(x) => { let _ = resume(1); x } }; g() }\n",
+    );
+    assert_eq!(owner_names(&s_ret), vec!["go"]);
+}
+
+#[test]
+fn named_parametric_handlers_and_unnamed_coexistence() {
+    let (_, s_ok) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         total fn go() -> Int { handle { h.put(fn() { while false {}; 1 }) } as h { put(x) => resume(1) } }\n",
+    );
+    assert!(s_ok.is_accepted(), "{s_ok:?}");
+
+    let (_, s_loops) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         total fn go() -> Int { handle { h.put(fn() { while false {}; 1 }) } as h { put(x) => resume(x()) } }\n",
+    );
+    assert_eq!(owner_names(&s_loops), vec!["go"]);
+
+    let (_, s_cap_closure) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn app(f) { f() }\n\
+         total fn go() -> Int { handle { app(fn() { h.put(fn() { while false {}; 1 }) }) } as h { put(x) => resume(x()) } }\n",
+    );
+    assert_eq!(owner_names(&s_cap_closure), vec!["go"]);
+
+    let (_, s_cap_ret) = check_labels_off(
+        "effect Cell[a] { take() -> a }\n\
+         total fn go() -> Int { let g = handle { h.take() } as h { take() => resume(fn() { while false {}; 1 }) }; g() }\n",
+    );
+    assert_eq!(owner_names(&s_cap_ret), vec!["go"]);
+
+    // Named handler does not enter the effect row, so unnamed operations pass around it.
+    let (_, s_coexist_ok) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         total fn go() -> Int { handle { handle { h.put(1) + put(fn() { while false {}; 1 }) } as h { put(x) => resume(x) } } { put(x) => resume(1) } }\n",
+    );
+    assert!(s_coexist_ok.is_accepted(), "{s_coexist_ok:?}");
+
+    let (_, s_coexist_loops) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         total fn go() -> Int { handle { handle { h.put(1) + put(fn() { while false {}; 1 }) } as h { put(x) => resume(x) } } { put(x) => resume(x()) } }\n",
+    );
+    assert_eq!(owner_names(&s_coexist_loops), vec!["go"]);
+}
+
+#[test]
+fn operation_on_a_handle_that_never_arrives_is_reported_where_it_has_a_label() {
+    // `k` has the type of a handle only because it stands beside `h`. Its value
+    // never arrives, so there is no handle whose clauses the operation reaches.
+    for body in [
+        "let f = fn() { let k = { return 2 }; let both = [h, k]; k.put(fn() { 1 }) }; f()",
+        "let f = fn() { let t = ({ return 2 }, 1); let both = [t, (h, 1)]; t.0.put(fn() { 1 }) }; f()",
+        "for i in [1, 2] { let k = { break }; let both = [h, k]; let _ = k.put(fn() { 1 }); }; 1",
+        "let k = throw(\"x\"); let both = [h, k]; k.put(fn() { 1 })",
+    ] {
+        let src = format!(
+            "effect Bin[a] {{ put(x: a) -> Int }}\n\
+             fn go() -> Int ! Throw[String] {{ handle {{ {body} }} as h {{ put(x) => resume(x()) }} }}\n"
+        );
+        let (_, s) = check_labels_off(&src);
+        let kinds: Vec<&str> = s.unsupported.iter().map(|u| u.kind).collect();
+        assert_eq!(kinds, vec!["cap_op_without_handle"], "for:\n{src}");
+    }
+
+    // A handle that is plain because of a form reported earlier gets no second
+    // report.
+    let (_, s_after) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn wrap(x: a) -> Result[a, String] { Ok(x) }\n\
+         fn go() -> Int ! Throw[String] { handle { let k = wrap(h)?; k.put(fn() { 1 }) } as h { put(x) => resume(x()) } }\n",
+    );
+    let kinds_after: Vec<&str> = s_after.unsupported.iter().map(|u| u.kind).collect();
+    assert_eq!(kinds_after, vec!["try_expr"]);
+
+    // An effect without parameters has no label to hand to a handle, so its
+    // operation is read as the bare one: the clause's loop counts where the
+    // `handle` stands.
+    for (clause, owners) in [("resume(1)", vec![]), ("{ while false {}; resume(1) }", vec!["go"])] {
+        let src = format!(
+            "effect Tick {{ ctl tick() -> Int }}\n\
+             total fn go() -> Int {{ handle {{ let f = fn() {{ let k = {{ return 2 }}; let both = [h, k]; k.tick() }}; f() }} as h {{ tick() => {clause} }} }}\n"
+        );
+        let (_, s) = check_labels_off(&src);
+        assert!(s.unsupported.is_empty(), "{s:?}");
+        assert_eq!(owner_names(&s), owners, "for:\n{src}");
+    }
+
+    // A branch that never arrives leaves the handle of the other branch.
+    let (_, s_branch) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         total fn go(c: Bool) -> Int ! Throw[String] { handle { let k = if c { throw(\"x\") } else { h }; k.put(fn() { while false {}; 1 }) } as h { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_branch.unsupported.is_empty(), "{s_branch:?}");
+    assert_eq!(owner_names(&s_branch), vec!["go"]);
+}
+
+#[test]
+fn throw_operations_conversion_and_explicit_throw_handler() {
+    let (_, s_quiet) = check_labels_off(
+        "total fn f(c: Bool) -> Int ! Throw[String] { if c { throw(\"x\") } else { 1 } }\n",
+    );
+    assert!(s_quiet.is_accepted(), "{s_quiet:?}");
+
+    let (_, s_converted) = check_labels_off(
+        "total fn go() -> Int ! Throw[Error] { throw(\"x\") }\n",
+    );
+    assert!(s_converted.is_accepted(), "{s_converted:?}");
+
+    let (_, s_handled) = check_labels_off(
+        "total fn go() -> Int { handle { throw(fn() { while false {}; 1 }) } { throw(e) => e() } }\n",
+    );
+    assert!(s_handled.unsupported.is_empty());
+    assert_eq!(owner_names(&s_handled), vec!["go"]);
+}
+
+#[test]
+fn clauses_return_and_finally_perform_outer_parametric_effects() {
+    for src in [
+        "effect Bin[a] { put(x: a) -> Int }\neffect Asc { ctl asc() -> Int }\ntotal fn go() -> Int { handle { handle { asc() } { asc() => resume(put(fn() { while false {}; 1 })) } } { put(x) => resume(x()) } }\n",
+        "effect Bin[a] { put(x: a) -> Int }\neffect Asc { ctl asc() -> Int }\ntotal fn go() -> Int { handle { handle { asc() } { asc() => resume(1), return(x) => put(fn() { while false {}; x }) } } { put(x) => resume(x()) } }\n",
+        "effect Bin[a] { put(x: a) -> Int }\neffect Asc { ctl asc() -> Int }\ntotal fn go() -> Int { handle { handle { asc() } { asc() => resume(1), finally => { let _ = put(fn() { while false {}; 1 }); () } } } { put(x) => resume(x()) } }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.unsupported.is_empty(), "unexpected unsupported for {src}: {:?}", s.unsupported);
+        assert_eq!(owner_names(&s), vec!["go"]);
+    }
+}
+
+#[test]
+fn user_effect_shadowing_throw_is_handled_as_user_effect() {
+    let (_, s) = check_labels_off(
+        "effect Throw[e] { throw(err: e) -> Never }\n\
+         total fn go() -> Int { handle { throw(fn() { while false {}; 1 }) } { throw(e) => e() } }\n",
+    );
+    assert!(s.unsupported.is_empty());
+    assert_eq!(owner_names(&s), vec!["go"]);
+}
+
+
+#[test]
+fn reordered_function_value_labels_match_by_identity() {
+    let prelude = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn int_out(f: () -> Int ! {Slot[Int, a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn text_drop(f: () -> a ! {Slot[String, b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+";
+    // Reordered value vs same-order control, looping vs finishing.
+    let turn_val = format!(
+        "{prelude}\
+fn turn(f: () -> Int ! {{Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}}) -> Int ! {{Slot[String, () -> Int ! e], Slot[Int, () -> Int ! e]}} {{ let g: () -> Int ! {{Slot[String, () -> Int ! e], Slot[Int, () -> Int ! e]}} = f; g() }}
+total fn go() -> Int {{ let k = text_drop(fn() {{ int_out(fn() {{ turn(fn() {{ put(0, loops) + put(\"s\", quiet) }}) }}, quiet) }}); k() }}
+"
+    );
+    assert_eq!(owner_names(&check_labels_off(&turn_val).1), vec!["go"]);
+
+    let turn_val_ok = format!(
+        "{prelude}\
+fn turn(f: () -> Int ! {{Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}}) -> Int ! {{Slot[String, () -> Int ! e], Slot[Int, () -> Int ! e]}} {{ let g: () -> Int ! {{Slot[String, () -> Int ! e], Slot[Int, () -> Int ! e]}} = f; g() }}
+total fn go() -> Int {{ let k = text_drop(fn() {{ int_out(fn() {{ turn(fn() {{ put(0, quiet) + put(\"s\", loops) }}) }}, quiet) }}); k() }}
+"
+    );
+    assert!(check_labels_off(&turn_val_ok).1.is_accepted());
+
+    let same_val = format!(
+        "{prelude}\
+fn turn(f: () -> Int ! {{Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}}) -> Int ! {{Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}} {{ let g = f; g() }}
+total fn go() -> Int {{ let k = text_drop(fn() {{ int_out(fn() {{ turn(fn() {{ put(0, loops) + put(\"s\", quiet) }}) }}, quiet) }}); k() }}
+"
+    );
+    assert_eq!(owner_names(&check_labels_off(&same_val).1), vec!["go"]);
+
+    let same_val_ok = format!(
+        "{prelude}\
+fn turn(f: () -> Int ! {{Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}}) -> Int ! {{Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}} {{ let g = f; g() }}
+total fn go() -> Int {{ let k = text_drop(fn() {{ int_out(fn() {{ turn(fn() {{ put(0, quiet) + put(\"s\", loops) }}) }}, quiet) }}); k() }}
+"
+    );
+    assert!(check_labels_off(&same_val_ok).1.is_accepted());
+
+    // Reordered at a parameter position.
+    let turn_param = format!(
+        "{prelude}\
+fn turn(f: () -> Int ! {{Slot[String, () -> Int ! e], Slot[Int, () -> Int ! e]}}) -> Int ! {{Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}} {{ f() }}
+fn hand(f: () -> Int ! {{Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}}) -> Int ! {{Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}} {{ turn(f) }}
+total fn go() -> Int {{ let k = text_drop(fn() {{ int_out(fn() {{ hand(fn() {{ put(0, loops) + put(\"s\", quiet) }}) }}, quiet) }}); k() }}
+"
+    );
+    assert_eq!(owner_names(&check_labels_off(&turn_param).1), vec!["go"]);
+
+    let turn_param_ok = format!(
+        "{prelude}\
+fn turn(f: () -> Int ! {{Slot[String, () -> Int ! e], Slot[Int, () -> Int ! e]}}) -> Int ! {{Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}} {{ f() }}
+fn hand(f: () -> Int ! {{Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}}) -> Int ! {{Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}} {{ turn(f) }}
+total fn go() -> Int {{ let k = text_drop(fn() {{ int_out(fn() {{ hand(fn() {{ put(0, quiet) + put(\"s\", loops) }}) }}, quiet) }}); k() }}
+"
+    );
+    assert!(check_labels_off(&turn_param_ok).1.is_accepted());
+
+    // Reordered over distinct type-parameter constructors.
+    let turn_heads = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn turn(f: () -> Int ! {Slot[Array[a], () -> Int ! e], Slot[(a, b), () -> Int ! e]}) -> Int ! {Slot[(a, b), () -> Int ! e], Slot[Array[a], () -> Int ! e]} { let g: () -> Int ! {Slot[(a, b), () -> Int ! e], Slot[Array[a], () -> Int ! e]} = f; g() }
+fn arr_out(f: () -> Int ! {Slot[Array[Int], a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn pair_drop(f: () -> a ! {Slot[(Int, Int), b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+total fn go() -> Int { let k = pair_drop(fn() { arr_out(fn() { turn(fn() { put([1], loops) + put((1, 2), quiet) }) }, quiet) }); k() }
+";
+    assert_eq!(owner_names(&check_labels_off(turn_heads).1), vec!["go"]);
+}
+
+#[test]
+fn repeated_identical_labels_preserve_relative_order() {
+    let outer_runs = "\
+effect Bin[a] { put(x: a) -> Int }
+fn keep(f: () -> Int ! {Bin[() -> Int ! e], Bin[() -> Int ! e]}) -> Int ! {Bin[() -> Int ! e], Bin[() -> Int ! e]} { let g: () -> Int ! {Bin[() -> Int ! e], Bin[() -> Int ! e]} = f; g() }
+total fn go() -> Int { handle { handle { keep(fn() { put(fn() { while false {}; 1 }) }) } { put(x) => resume(1) } } { put(x) => resume(x()) } }
+";
+    assert!(check_labels_off(outer_runs).1.is_accepted());
+
+    let inner_runs = "\
+effect Bin[a] { put(x: a) -> Int }
+fn keep(f: () -> Int ! {Bin[() -> Int ! e], Bin[() -> Int ! e]}) -> Int ! {Bin[() -> Int ! e], Bin[() -> Int ! e]} { let g: () -> Int ! {Bin[() -> Int ! e], Bin[() -> Int ! e]} = f; g() }
+total fn go() -> Int { handle { handle { keep(fn() { put(fn() { while false {}; 1 }) }) } { put(x) => resume(x()) } } { put(x) => resume(1) } }
+";
+    assert_eq!(owner_names(&check_labels_off(inner_runs).1), vec!["go"]);
+
+    // Second of two equal labels stays second through a function value.
+    let second_loops = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn late(n: Int, k: () -> Int ! e) -> Int ! {Slot[Int, () -> Int ! e], Slot[Int, () -> Int ! e]} { let g: () -> Int ! {Slot[_, () -> Int ! e], Slot[Int, () -> Int ! e]} = fn() { put(n, k) }; g() }
+fn keep(f: () -> Int ! {Slot[Int, () -> Int ! e], Slot[Int, () -> Int ! e]}) -> Int ! {Slot[Int, () -> Int ! e], Slot[Int, () -> Int ! e]} { let g: () -> Int ! {Slot[Int, () -> Int ! e], Slot[Int, () -> Int ! e]} = f; g() }
+total fn go() -> Int { let k = handle { handle { let _ = keep(fn() { late(1, loops) }); quiet } { put(t, x) => quiet } } { put(t, x) => x }; k() }
+";
+    assert_eq!(owner_names(&check_labels_off(second_loops).1), vec!["go"]);
+
+    let second_ok = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn late(n: Int, k: () -> Int ! e) -> Int ! {Slot[Int, () -> Int ! e], Slot[Int, () -> Int ! e]} { let g: () -> Int ! {Slot[_, () -> Int ! e], Slot[Int, () -> Int ! e]} = fn() { put(n, k) }; g() }
+fn keep(f: () -> Int ! {Slot[Int, () -> Int ! e], Slot[Int, () -> Int ! e]}) -> Int ! {Slot[Int, () -> Int ! e], Slot[Int, () -> Int ! e]} { let g: () -> Int ! {Slot[Int, () -> Int ! e], Slot[Int, () -> Int ! e]} = f; g() }
+total fn go() -> Int { let k = handle { handle { let _ = keep(fn() { late(1, loops) }); quiet } { put(t, x) => x } } { put(t, x) => quiet }; k() }
+";
+    assert!(check_labels_off(second_ok).1.is_accepted());
+}
+
+#[test]
+fn extra_label_on_wider_row_stays_free() {
+    let free_ok = "\
+effect Bin[a] { put(x: a) -> Int }
+effect Tag[a] { tag(x: a) -> Int }
+fn one() { put(fn() { while false {}; 1 }) }
+fn wide(f: () -> Int ! {Tag[() -> Int ! e], Bin[() -> Int ! e]}) -> Int ! {Tag[() -> Int ! e], Bin[() -> Int ! e]} { f() }
+total fn go() -> Int { handle { handle { wide(one) } { tag(x) => resume(x()) } } { put(x) => resume(1) } }
+";
+    assert!(check_labels_off(free_ok).1.is_accepted());
+
+    let free_loops = "\
+effect Bin[a] { put(x: a) -> Int }
+effect Tag[a] { tag(x: a) -> Int }
+fn one() { put(fn() { while false {}; 1 }) }
+fn wide(f: () -> Int ! {Tag[() -> Int ! e], Bin[() -> Int ! e]}) -> Int ! {Tag[() -> Int ! e], Bin[() -> Int ! e]} { f() }
+total fn go() -> Int { handle { handle { wide(one) } { tag(x) => resume(1) } } { put(x) => resume(x()) } }
+";
+    assert_eq!(owner_names(&check_labels_off(free_loops).1), vec!["go"]);
+}
+
+#[test]
+fn open_written_row_gaining_labels_keeps_marks_on_written_prefix() {
+    let tail_quiet = "\
+effect Bin[a] { put(x: a) -> Int }
+fn run1(like: () -> Int ! e) { let f: () -> Int ! e = fn() { put(fn() { 1 }) }; f() }
+total fn go() -> Int { handle { run1(fn() { 0 }) } { put(x) => resume(x()) } }
+";
+    assert!(check_labels_off(tail_quiet).1.is_accepted());
+
+    let tail_loops = "\
+effect Bin[a] { put(x: a) -> Int }
+fn run1(like: () -> Int ! e) { let f: () -> Int ! e = fn() { put(fn() { while false {}; 1 }) }; f() }
+total fn go() -> Int { handle { run1(fn() { 0 }) } { put(x) => resume(x()) } }
+";
+    assert_eq!(owner_names(&check_labels_off(tail_loops).1), vec!["go"]);
+
+    let prefix_mark = "\
+effect Bin[a] { put(x: a) -> Int }
+effect Tag[a] { tag(x: a) -> Int }
+fn run1(like: () -> Int ! e, k, m) { let f: () -> Int ! {Bin[total () -> Int] | e} = fn() { put(k) + tag(m) }; f() }
+fn go() -> Int { handle { handle { run1(fn() { 0 }, fn() { while false {}; 1 }, fn() { 1 }) } { put(x) => resume(1) } } { tag(x) => resume(1) } }
+";
+    assert_eq!(owner_names(&check_labels_off(prefix_mark).1), vec!["go"]);
+
+    let tail_unmarked = "\
+effect Bin[a] { put(x: a) -> Int }
+effect Tag[a] { tag(x: a) -> Int }
+fn run1(like: () -> Int ! e, k, m) { let f: () -> Int ! {Bin[total () -> Int] | e} = fn() { put(k) + tag(m) }; f() }
+total fn go() -> Int { handle { handle { run1(fn() { 0 }, fn() { 1 }, fn() { while false {}; 1 }) } { put(x) => resume(x()) } } { tag(x) => resume(1) } }
+";
+    assert!(check_labels_off(tail_unmarked).1.is_accepted());
+
+    // Prefix and solved tail share one effect at different types.
+    let same_eff_loops = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn text_do(f: () -> Int ! {Slot[String, () -> Int ! e] | e}) -> Int ! e { handle { f() } { put(t, x) => resume(x()) } }
+fn int_do(f: () -> Int ! {Slot[Int, () -> Int ! e] | e}) -> Int ! e { handle { f() } { put(t, x) => resume(0) } }
+fn run1(like: () -> Int ! e, k: () -> Int ! d, m) { let f: () -> Int ! {Slot[Int, () -> Int ! d] | e} = fn() { put(0, k) + put(\"s\", m) }; f() }
+total fn go() -> Int { int_do(fn() { text_do(fn() { run1(fn() { 0 }, quiet, loops) }) }) }
+";
+    assert_eq!(owner_names(&check_labels_off(same_eff_loops).1), vec!["go"]);
+
+    let same_eff_quiet = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn text_do(f: () -> Int ! {Slot[String, () -> Int ! e] | e}) -> Int ! e { handle { f() } { put(t, x) => resume(x()) } }
+fn int_do(f: () -> Int ! {Slot[Int, () -> Int ! e] | e}) -> Int ! e { handle { f() } { put(t, x) => resume(0) } }
+fn run1(like: () -> Int ! e, k: () -> Int ! d, m) { let f: () -> Int ! {Slot[Int, () -> Int ! d] | e} = fn() { put(0, k) + put(\"s\", m) }; f() }
+total fn go() -> Int { int_do(fn() { text_do(fn() { run1(fn() { 0 }, loops, quiet) }) }) }
+";
+    assert!(check_labels_off(same_eff_quiet).1.is_accepted());
+}
+
+#[test]
+fn row_aliases_unused_closed_labels_and_captured_var_prefix() {
+    let alias_loops = "\
+effect Bin[a] { put(x: a) -> Int }
+effect Tag[a] { tag(x: a) -> Int }
+alias Both[e] = {Tag[() -> Int ! e], Bin[total () -> Int]}
+total fn run1(f: () -> Int ! {Both[e]}) -> Int ! {Both[e]} { f() }
+fn go() -> Int { handle { handle { run1(fn() { put(fn() { while false {}; 1 }) + tag(fn() { 1 }) }) } { put(x) => resume(1) } } { tag(x) => resume(1) } }
+";
+    assert_eq!(owner_names(&check_labels_off(alias_loops).1), vec!["go"]);
+
+    let alias_other = "\
+effect Bin[a] { put(x: a) -> Int }
+effect Tag[a] { tag(x: a) -> Int }
+alias Both[e] = {Tag[() -> Int ! e], Bin[total () -> Int]}
+total fn run1(f: () -> Int ! {Both[e]}) -> Int ! {Both[e]} { f() }
+fn go() -> Int { handle { handle { run1(fn() { put(fn() { 1 }) + tag(fn() { while false {}; 1 }) }) } { put(x) => resume(1) } } { tag(x) => resume(1) } }
+";
+    assert!(check_labels_off(alias_other).1.is_accepted());
+
+    let alias_open = "\
+effect Bin[a] { put(x: a) -> Int }
+alias Put[e] = {Bin[total () -> Int] | e}
+total fn run1(f: () -> Int ! {Put[e]}) -> Int ! e { handle { f() } { put(x) => resume(1) } }
+fn go() -> Int { run1(fn() { put(fn() { while false {}; 1 }) }) }
+";
+    assert_eq!(owner_names(&check_labels_off(alias_open).1), vec!["go"]);
+
+    let alias_dup = "\
+effect Bin[a] { put(x: a) -> Int }
+effect Tag[a] { tag(x: a) -> Int }
+alias Both[e] = {Tag[() -> Int ! e], Bin[() -> Int ! e]}
+total fn run1(f: () -> Int ! {Both[e], Bin[() -> Int ! e]}) -> Int ! {Both[e]} { handle { f() } { put(x) => resume(1) } }
+total fn go() -> Int { handle { handle { run1(fn() { put(fn() { while false {}; 1 }) + tag(fn() { 1 }) }) } { put(x) => resume(x()) } } { tag(x) => resume(x()) } }
+";
+    assert!(check_labels_off(alias_dup).1.is_accepted());
+
+    let idle_closed = "\
+effect Bin[a] { put(x: a) -> Int }
+total fn idle() -> Int ! Bin[total () -> Int] { 1 }
+total fn go() -> Int { handle { idle() } { put(x) => resume(x()) } }
+";
+    assert!(check_labels_off(idle_closed).1.is_accepted());
+
+    let captured_var_ok = "\
+effect Bin[a] { put(x: a) -> Int }
+total fn go() -> Int { var n = 0; total fn step(k) -> Int ! {Bin[total () -> Int]} { n = n + 1; put(k) }; handle { step(fn() { 1 }) } { put(x) => resume(x()) } }
+";
+    assert!(check_labels_off(captured_var_ok).1.is_accepted());
+
+    let captured_var_loops = "\
+effect Bin[a] { put(x: a) -> Int }
+fn go() -> Int { var n = 0; total fn step(k) -> Int ! {Bin[total () -> Int]} { n = n + 1; put(k) }; handle { step(fn() { while false {}; 1 }) } { put(x) => resume(1) } }
+";
+    assert_eq!(owner_names(&check_labels_off(captured_var_loops).1), vec!["go"]);
+}
+
+#[test]
+fn marks_in_result_field_operand_var_ascription_and_lambda_rows() {
+    let result_row = "\
+effect Bin[a] { put(x: a) -> Int }
+fn make(k) -> (() -> Int ! {Bin[total () -> Int]}) { fn() { put(k) } }
+fn go() -> Int { let g = make(fn() { while false {}; 1 }); handle { g() } { put(x) => resume(1) } }
+";
+    assert_eq!(owner_names(&check_labels_off(result_row).1), vec!["go"]);
+
+    let field_tail_ok = "\
+effect Bin[a] { put(x: a) -> Int }
+effect Tag[a] { tag(x: a) -> Int }
+struct Job[e] { run: () -> Int ! {Bin[total () -> Int] | e} }
+total fn go() -> Int { let j = Job { run: fn() { put(fn() { 1 }) + tag(fn() { while false {}; 1 }) } }; handle { handle { let r = j.run; r() } { put(x) => resume(x()) } } { tag(x) => resume(1) } }
+";
+    assert!(check_labels_off(field_tail_ok).1.is_accepted());
+
+    let field_tail_loops = "\
+effect Bin[a] { put(x: a) -> Int }
+effect Tag[a] { tag(x: a) -> Int }
+struct Job[e] { run: () -> Int ! {Bin[total () -> Int] | e} }
+total fn go() -> Int { let j = Job { run: fn() { put(fn() { 1 }) + tag(fn() { while false {}; 1 }) } }; handle { handle { let r = j.run; r() } { put(x) => resume(x()) } } { tag(x) => resume(x()) } }
+";
+    assert_eq!(owner_names(&check_labels_off(field_tail_loops).1), vec!["go"]);
+
+    let op_row = "\
+effect Bin[a] { put(x: a) -> Int }
+effect Q { ctl run(f: () -> Int ! {Bin[total () -> Int]}) -> Int }
+fn go() -> Int { handle { handle { run(fn() { put(fn() { while false {}; 1 }) }) } { run(f) => resume(1) } } { put(x) => resume(1) } }
+";
+    assert_eq!(owner_names(&check_labels_off(op_row).1), vec!["go"]);
+
+    let var_ascribe = "\
+effect Bin[a] { put(x: a) -> Int }
+fn go() -> Int { var f: () -> Int ! {Bin[total () -> Int]} = fn() { put(fn() { 1 }) }; f = (fn() { put(fn() { while false {}; 1 }) } : () -> Int ! {Bin[() -> Int]}); let g = f; handle { g() } { put(x) => resume(1) } }
+";
+    let (_, s_va) = check_labels_off(var_ascribe);
+    assert_eq!(owner_names(&s_va), vec!["go"]);
+
+    let lam_param = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn int_out(f: () -> Int ! {Slot[Int, a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn text_drop(f: () -> a ! {Slot[String, b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+fn feed(run: (() -> Int ! {Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}) -> Int ! {Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}, i: () -> Int ! e, s: () -> Int ! e) -> Int ! {Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]} { run(fn() { put(0, i) + put(\"s\", s) }) }
+fn go() -> Int { let k = text_drop(fn() { int_out(fn() { feed(fn(f: () -> Int ! {Slot[String, _], Slot[Int, total () -> Int]}) { f() }, quiet, loops) }, quiet) }); k() }
+";
+    assert!(check_labels_off(lam_param).1.is_accepted());
+
+    let wildcard_label = "\
+effect Bin[a] { put(x: a) -> Int }
+total fn go() -> Int { let g: () -> Int ! {Bin[_]} = fn() { put(fn() { while false {}; 1 }) }; handle { g() } { put(x) => resume(x()) } }
+";
+    assert_eq!(owner_names(&check_labels_off(wildcard_label).1), vec!["go"]);
+
+    // Mark broken where the value is made: both maker and user are named.
+    let broken_at_maker = "\
+effect Bin[a] { put(x: a) -> Int }
+fn make() -> (() -> Int ! {Bin[total () -> Int]}) { fn() { put(fn() { while false {}; 1 }) } }
+fn go() -> Int { let g = make(); handle { g() } { put(x) => resume(1) } }
+";
+    let mut owners = owner_names(&check_labels_off(broken_at_maker).1);
+    owners.sort();
+    assert_eq!(owners, vec!["go", "make"]);
+}
+
+#[test]
+fn label_identity_normalizes_records_inner_rows_aliases_and_unit() {
+    let rec_order = "\
+effect Bin[a] { put(x: a) -> Int }
+fn keep(f: () -> Int ! {Bin[{n: Int, run: () -> Int ! e}]}) -> Int ! {Bin[{run: () -> Int ! e, n: Int}]} { let g: () -> Int ! {Bin[{run: () -> Int ! e, n: Int}]} = f; g() }
+total fn go() -> Int { handle { keep(fn() { put({ n: 1, run: fn() { while false {}; 1 } }) }) } { put(x) => resume((x.run)()) } }
+";
+    assert_eq!(owner_names(&check_labels_off(rec_order).1), vec!["go"]);
+
+    let inner_row_order = "\
+effect Bin[a] { put(x: a) -> Int }
+effect Tick { tick() -> Int }
+effect Tock { tock() -> Int }
+fn keep(f: () -> Int ! {Bin[() -> Int ! {Tick, Tock | e}]}) -> Int ! {Bin[() -> Int ! {Tock, Tick | e}]} { let g: () -> Int ! {Bin[() -> Int ! {Tock, Tick | e}]} = f; g() }
+total fn go() -> Int { handle { handle { handle { keep(fn() { put(fn() { while false {}; tick() + tock() }) }) } { put(x) => resume(x()) } } { tick() => resume(1) } } { tock() => resume(1) } }
+";
+    assert_eq!(owner_names(&check_labels_off(inner_row_order).1), vec!["go"]);
+
+    let inner_labels_loops = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+effect Bin[a] { multi give(x: a) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn int_out(f: () -> Int ! {Slot[Int, a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn text_drop(f: () -> a ! {Slot[String, b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+fn keep(f: () -> Int ! {Bin[() -> Int ! {Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}]}) -> Int ! {Bin[() -> Int ! {Slot[String, () -> Int ! e], Slot[Int, () -> Int ! e]}]} { let g: () -> Int ! {Bin[() -> Int ! {Slot[String, () -> Int ! e], Slot[Int, () -> Int ! e]}]} = f; g() }
+total fn go() -> Int { let k = text_drop(fn() { int_out(fn() { handle { keep(fn() { give(fn() { put(0, loops) + put(\"s\", quiet) }) }) } { give(x) => resume(x()) } }, quiet) }); k() }
+";
+    assert_eq!(owner_names(&check_labels_off(inner_labels_loops).1), vec!["go"]);
+
+    let inner_labels_ok = inner_labels_loops.replace("put(0, loops) + put(\"s\", quiet)", "put(0, quiet) + put(\"s\", loops)");
+    assert!(check_labels_off(&inner_labels_ok).1.is_accepted());
+
+    let alias_in_label = "\
+effect Bin[a] { put(x: a) -> Int }
+alias Thunk[e] = () -> Int ! e
+fn keep(f: () -> Int ! {Bin[Thunk[e]]}) -> Int ! {Bin[() -> Int ! e]} { let g: () -> Int ! {Bin[() -> Int ! e]} = f; g() }
+total fn go() -> Int { handle { keep(fn() { put(fn() { while false {}; 1 }) }) } { put(x) => resume(x()) } }
+";
+    assert_eq!(owner_names(&check_labels_off(alias_in_label).1), vec!["go"]);
+
+    let row_var_and_tail_loops = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn turn(f: () -> Int ! {Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e] | e}) -> Int ! {Slot[String, () -> Int ! e], Slot[Int, () -> Int ! e] | e} { let g: () -> Int ! {Slot[String, () -> Int ! e], Slot[Int, () -> Int ! e] | e} = f; g() }
+fn int_out(f: () -> Int ! {Slot[Int, a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn text_drop(f: () -> a ! {Slot[String, b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+total fn go() -> Int { let k = text_drop(fn() { int_out(fn() { turn(fn() { put(0, loops) + put(\"s\", quiet) }) }, quiet) }); k() }
+";
+    assert_eq!(owner_names(&check_labels_off(row_var_and_tail_loops).1), vec!["go"]);
+
+    let row_var_and_tail_ok = row_var_and_tail_loops.replace("put(0, loops) + put(\"s\", quiet)", "put(0, quiet) + put(\"s\", loops)");
+    assert!(check_labels_off(&row_var_and_tail_ok).1.is_accepted());
+
+    let unit_tuple_loops = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn turn(f: () -> Int ! {Slot[(), () -> Int ! e], Slot[(Int, ()), () -> Int ! e]}) -> Int ! {Slot[(Int, ()), () -> Int ! e], Slot[(), () -> Int ! e]} { let g: () -> Int ! {Slot[(Int, ()), () -> Int ! e], Slot[(), () -> Int ! e]} = f; g() }
+fn unit_out(f: () -> Int ! {Slot[(), a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn pair_drop(f: () -> a ! {Slot[(Int, ()), b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+total fn go() -> Int { let k = pair_drop(fn() { unit_out(fn() { turn(fn() { put((), loops) + put((1, ()), quiet) }) }, quiet) }); k() }
+";
+    assert_eq!(owner_names(&check_labels_off(unit_tuple_loops).1), vec!["go"]);
+
+    let unit_tuple_ok = unit_tuple_loops.replace("put((), loops) + put((1, ()), quiet)", "put((), quiet) + put((1, ()), loops)");
+    assert!(check_labels_off(&unit_tuple_ok).1.is_accepted());
+
+    let data_row_arg_loops = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+effect Bin[a] { multi give(x: a) -> Int }
+type Job[e] = Job(() -> Int ! e)
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn int_out(f: () -> Int ! {Slot[Int, a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn text_drop(f: () -> a ! {Slot[String, b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+fn pick(n: Int, a: c, b: c) -> c { if n == 0 { a } else { b } }
+total fn go() -> Int { let k = text_drop(fn() { int_out(fn() { let j1 = Job(fn() { put(0, loops) + put(\"s\", quiet) }); let j2 = Job(fn() { put(\"s\", quiet) + put(0, loops) }); let _ = pick(0, j1, j2); let f1 = fn() { give(j1) }; let f2 = fn() { give(j2) }; let g = pick(0, f1, f2); handle { g() } { give(j) => { let Job(f) = j; resume(f()) } } }, quiet) }); k() }
+";
+    assert_eq!(owner_names(&check_labels_off(data_row_arg_loops).1), vec!["go"]);
+
+    let data_row_arg_ok = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+effect Bin[a] { multi give(x: a) -> Int }
+type Job[e] = Job(() -> Int ! e)
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn int_out(f: () -> Int ! {Slot[Int, a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn text_drop(f: () -> a ! {Slot[String, b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+fn pick(n: Int, a: c, b: c) -> c { if n == 0 { a } else { b } }
+total fn go() -> Int { let k = text_drop(fn() { int_out(fn() { let j1 = Job(fn() { put(0, quiet) + put(\"s\", loops) }); let j2 = Job(fn() { put(\"s\", loops) + put(0, quiet) }); let _ = pick(0, j1, j2); let f1 = fn() { give(j1) }; let f2 = fn() { give(j2) }; let g = pick(0, f1, f2); handle { g() } { give(j) => { let Job(f) = j; resume(f()) } } }, quiet) }); k() }
+";
+    assert!(check_labels_off(data_row_arg_ok).1.is_accepted());
+}
+
+#[test]
+fn summary_copies_preserve_links_and_instantiate_label_identities() {
+    // Labels that become one type at a use preserve the definition's own links.
+    let become_one_loops = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn swap2(f: () -> Int ! {Slot[a, () -> Int ! e], Slot[Int, () -> Int ! e]}) -> Int ! {Slot[Int, () -> Int ! e], Slot[a, () -> Int ! e]} { f() }
+total fn go() -> Int { let k = handle { handle { let _ = swap2(fn() { put(0, loops) }); quiet } { put(t, x) => quiet } } { put(t, x) => x }; k() }
+";
+    assert_eq!(owner_names(&check_labels_off(become_one_loops).1), vec!["go"]);
+
+    let become_one_ok = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn swap2(f: () -> Int ! {Slot[a, () -> Int ! e], Slot[Int, () -> Int ! e]}) -> Int ! {Slot[Int, () -> Int ! e], Slot[a, () -> Int ! e]} { f() }
+total fn go() -> Int { let k = handle { handle { let _ = swap2(fn() { put(0, loops) }); quiet } { put(t, x) => x } } { put(t, x) => quiet }; k() }
+";
+    assert!(check_labels_off(become_one_ok).1.is_accepted());
+
+    // Copy at one type twice preserves order.
+    let same_twice_ok = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn hold(f: () -> Int ! {Slot[a, () -> Int ! e], Slot[b, () -> Int ! e]}) -> (() -> Int ! {Slot[a, () -> Int ! e], Slot[b, () -> Int ! e]}) { let g: () -> Int ! {Slot[a, () -> Int ! e], Slot[b, () -> Int ! e]} = f; g }
+fn both(f: () -> Int ! {Slot[Int, () -> Int ! e], Slot[Int, () -> Int ! e]}) -> Int ! {Slot[Int, () -> Int ! e], Slot[Int, () -> Int ! e]} { let g: () -> Int ! {Slot[Int, () -> Int ! e], Slot[Int, () -> Int ! e]} = hold(f); g() }
+total fn go() -> Int { let k = handle { handle { let _ = both(fn() { put(0, loops) }); quiet } { put(t, x) => quiet } } { put(t, x) => x }; k() }
+";
+    assert!(check_labels_off(same_twice_ok).1.is_accepted());
+
+    let same_twice_loops = same_twice_ok.replace("{ put(t, x) => quiet } } { put(t, x) => x }", "{ put(t, x) => x } } { put(t, x) => quiet }");
+    assert_eq!(owner_names(&check_labels_off(&same_twice_loops).1), vec!["go"]);
+
+    // Copy whose label types are told apart at the use.
+    let apart_loops = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn hold(f: () -> Int ! {Slot[a, () -> Int ! e], Slot[b, () -> Int ! e]}) -> (() -> Int ! {Slot[a, () -> Int ! e], Slot[b, () -> Int ! e]}) { let g: () -> Int ! {Slot[a, () -> Int ! e], Slot[b, () -> Int ! e]} = f; g }
+fn int_out(f: () -> Int ! {Slot[Int, a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn text_drop(f: () -> a ! {Slot[String, b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+fn turn(f: () -> Int ! {Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}) -> Int ! {Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]} { let g: () -> Int ! {Slot[String, () -> Int ! e], Slot[Int, () -> Int ! e]} = hold(f); g() }
+total fn go() -> Int { let k = text_drop(fn() { int_out(fn() { turn(fn() { put(0, loops) + put(\"s\", quiet) }) }, quiet) }); k() }
+";
+    assert_eq!(owner_names(&check_labels_off(apart_loops).1), vec!["go"]);
+
+    let apart_ok = apart_loops.replace("put(0, loops) + put(\"s\", quiet)", "put(0, quiet) + put(\"s\", loops)");
+    assert!(check_labels_off(&apart_ok).1.is_accepted());
+
+    // Local generic function copy keeps enclosing Gen and replaces own Gen.
+    let local_loops = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn int_out(f: () -> Int ! {Slot[Int, a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn text_drop(f: () -> a ! {Slot[String, b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+fn turn(f: () -> Int ! {Slot[Int, () -> Int ! e], Slot[c, () -> Int ! e]}, c0: c) -> Int ! {Slot[Int, () -> Int ! e], Slot[c, () -> Int ! e]} { total fn hold(h: () -> Int ! {Slot[a, () -> Int ! e], Slot[c, () -> Int ! e]}, w: a) -> Int ! {Slot[a, () -> Int ! e], Slot[c, () -> Int ! e]} { h() }; hold(f, 1) }
+total fn go() -> Int { let k = text_drop(fn() { int_out(fn() { turn(fn() { put(0, loops) + put(\"s\", quiet) }, \"c\") }, quiet) }); k() }
+";
+    assert_eq!(owner_names(&check_labels_off(local_loops).1), vec!["go"]);
+
+    let local_ok = local_loops.replace("put(0, loops) + put(\"s\", quiet)", "put(0, quiet) + put(\"s\", loops)");
+    assert!(check_labels_off(&local_ok).1.is_accepted());
+
+    // Mutual recursive group without written types.
+    let group_loops = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn int_out(f: () -> Int ! {Slot[Int, a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn text_drop(f: () -> a ! {Slot[String, b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+fn ping(n, w, k) { if n == 0 { put(w, k) } else { pong(n - 1, w, k) } }
+fn pong(n, w, k) { ping(n - 1, w, k) }
+fn go() -> Int { let k = text_drop(fn() { int_out(fn() { ping(3, 1, loops) + ping(3, \"s\", quiet) }, quiet) }); total fn t1() -> Int { k() }; t1() }
+";
+    assert_eq!(owner_names(&check_labels_off(group_loops).1), vec!["t1"]);
+
+    let group_ok = group_loops.replace("ping(3, 1, loops) + ping(3, \"s\", quiet)", "ping(3, 1, quiet) + ping(3, \"s\", loops)");
+    assert!(check_labels_off(&group_ok).1.is_accepted());
+}
+
+#[test]
+fn call_coercions_route_reordered_contracted_and_late_settled_labels() {
+    let reorder_loops = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn swap2(f: () -> Int ! {Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}) -> Int ! {Slot[String, () -> Int ! e], Slot[Int, () -> Int ! e]} { f() }
+fn int_out(f: () -> Int ! {Slot[Int, a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn text_drop(f: () -> a ! {Slot[String, b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+total fn go() -> Int { let k = text_drop(fn() { int_out(fn() { swap2(fn() { put(0, loops) + put(\"s\", quiet) }) }, quiet) }); k() }
+";
+    assert_eq!(owner_names(&check_labels_off(reorder_loops).1), vec!["go"]);
+
+    let reorder_ok = reorder_loops.replace("put(0, loops) + put(\"s\", quiet)", "put(0, quiet) + put(\"s\", loops)");
+    assert!(check_labels_off(&reorder_ok).1.is_accepted());
+
+    // Two callee labels contracted onto one ambient label.
+    let contract = "\
+effect Bin[a] { multi put(x: a) -> Int }
+fn extra(f: () -> Int ! e) -> Int ! {Bin[() -> Int ! d] | e} { put(fn() { 1 }) + f() }
+fn run1(f: () -> Int ! {Bin[() -> Int ! e] | e}) -> Int ! e { handle { f() } { put(x) => resume(x()) } }
+total fn go() -> Int { run1(fn() { extra(fn() { put(fn() { while false {}; 1 }) }) }) }
+";
+    assert_eq!(owner_names(&check_labels_off(contract).1), vec!["go"]);
+
+    // Two callee labels contracted onto one ambient label, plus a tail label behind them.
+    let contract_tail = "\
+effect Bin[a] { put(x: a) -> Int }
+fn extra(f: () -> Int ! e) -> Int ! {Bin[() -> Int ! d] | e} { put(fn() { 1 }) + f() }
+fn drop1(f: () -> Int ! {Bin[a] | e}) -> Int ! e { handle { f() } { put(x) => resume(1) } }
+total fn go() -> Int { handle { drop1(fn() { extra(fn() { put(fn() { while false {}; 1 }) }) }) } { put(x) => resume(x()) } }
+";
+    assert!(check_labels_off(contract_tail).1.is_accepted());
+
+    // Type settled after the call: both labels end as one type, table picks the second.
+    let late_loops = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn late(n: Int, k: () -> Int ! e) -> Int ! {Slot[Int, () -> Int ! e], Slot[Int, () -> Int ! e]} { let g: () -> Int ! {Slot[_, () -> Int ! e], Slot[Int, () -> Int ! e]} = fn() { put(n, k) }; g() }
+total fn go() -> Int { let k = handle { handle { let _ = late(1, loops); quiet } { put(t, x) => quiet } } { put(t, x) => x }; k() }
+";
+    assert_eq!(owner_names(&check_labels_off(late_loops).1), vec!["go"]);
+
+    let late_ok = late_loops.replace("{ put(t, x) => quiet } } { put(t, x) => x }", "{ put(t, x) => x } } { put(t, x) => quiet }");
+    assert!(check_labels_off(&late_ok).1.is_accepted());
+}
+
+#[test]
+fn rows_reordered_after_call_recording_link_by_identity() {
+    let closure_reordered = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn int_out(f: () -> Int ! {Slot[Int, a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn text_drop(f: () -> a ! {Slot[String, b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+fn pick(n: Int, a: c, b: c) -> c { if n == 0 { a } else { b } }
+total fn go() -> Int { let k = text_drop(fn() { int_out(fn() { let j1 = fn() { put(0, loops) + put(\"s\", quiet) }; let j2 = fn() { put(\"s\", quiet) + put(0, quiet) }; let g = pick(0, j1, j2); g() }, quiet) }); k() }
+";
+    assert_eq!(owner_names(&check_labels_off(closure_reordered).1), vec!["go"]);
+
+    let closure_reordered_ok = closure_reordered.replace("put(0, loops) + put(\"s\", quiet)", "put(0, quiet) + put(\"s\", loops)");
+    assert!(check_labels_off(&closure_reordered_ok).1.is_accepted());
+
+    let callee_reordered = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn int_out(f: () -> Int ! {Slot[Int, a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn text_drop(f: () -> a ! {Slot[String, b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+fn pick(n: Int, a: c, b: c) -> c { if n == 0 { a } else { b } }
+total fn go() -> Int { let k = text_drop(fn() { int_out(fn() { let j1 = fn() { put(0, loops) + put(\"s\", quiet) }; let j2 = fn() { put(\"s\", quiet) + put(0, quiet) }; let n = j1(); let _ = pick(0, j1, j2); n }, quiet) }); k() }
+";
+    assert_eq!(owner_names(&check_labels_off(callee_reordered).1), vec!["go"]);
+
+    let callee_reordered_ok = callee_reordered.replace("put(0, loops) + put(\"s\", quiet)", "put(0, quiet) + put(\"s\", loops)");
+    assert!(check_labels_off(&callee_reordered_ok).1.is_accepted());
+
+    let param_reordered = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn int_out(f: () -> Int ! {Slot[Int, a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn text_drop(f: () -> a ! {Slot[String, b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+fn pick(n: Int, a: c, b: c) -> c { if n == 0 { a } else { b } }
+fn run1(f: () -> Int ! {Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}) -> Int ! {Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]} { let h = fn() { put(\"s\", quiet) + put(0, quiet) }; let _ = pick(0, h, f); let _ = pick(0, f, h); f() }
+total fn go() -> Int { let k = text_drop(fn() { int_out(fn() { run1(fn() { put(0, loops) + put(\"s\", quiet) }) }, quiet) }); k() }
+";
+    assert_eq!(owner_names(&check_labels_off(param_reordered).1), vec!["go"]);
+
+    let param_reordered_ok = param_reordered.replace("put(0, loops) + put(\"s\", quiet)", "put(0, quiet) + put(\"s\", loops)");
+    assert!(check_labels_off(&param_reordered_ok).1.is_accepted());
+
+    let mark_reordered = "\
+effect Bin[a] { put(x: a) -> Int }
+effect Tag[a] { tag(x: a) -> Int }
+fn pick(n: Int, a: c, b: c) -> c { if n == 0 { a } else { b } }
+fn run1(f: () -> Int ! {Bin[total () -> Int], Tag[() -> Int ! e]}) -> Int ! {Bin[total () -> Int], Tag[() -> Int ! e]} { let h = fn() { tag(fn() { 1 }) + put(fn() { 1 }) }; let _ = pick(0, h, f); let _ = pick(0, f, h); f() }
+fn go() -> Int { handle { handle { run1(fn() { put(fn() { while false {}; 1 }) + tag(fn() { 1 }) }) } { put(x) => resume(1) } } { tag(x) => resume(1) } }
+";
+    assert_eq!(owner_names(&check_labels_off(mark_reordered).1), vec!["go"]);
+
+    let mark_reordered_ok = mark_reordered.replace("put(fn() { while false {}; 1 }) + tag(fn() { 1 })", "put(fn() { 1 }) + tag(fn() { while false {}; 1 })");
+    assert!(check_labels_off(&mark_reordered_ok).1.is_accepted());
+}
+
+#[test]
+fn named_parametric_handles_stay_separate_from_unnamed_rows() {
+    let two_ok = "\
+effect Bin[a] { put(x: a) -> Int }
+total fn go() -> Int { handle { handle { a.put(fn() { while false {}; 1 }) + b.put(fn() { 1 }) } as a { put(x) => resume(1) } } as b { put(x) => resume(x()) } }
+";
+    assert!(check_labels_off(two_ok).1.is_accepted());
+
+    let two_loops = "\
+effect Bin[a] { put(x: a) -> Int }
+total fn go() -> Int { handle { handle { a.put(fn() { 1 }) + b.put(fn() { while false {}; 1 }) } as a { put(x) => resume(1) } } as b { put(x) => resume(x()) } }
+";
+    assert_eq!(owner_names(&check_labels_off(two_loops).1), vec!["go"]);
+
+    let passed_ok = "\
+effect Bin[a] { put(x: a) -> Int }
+fn use2(k: c, f: (c) -> Int ! e) -> Int ! e { f(k) }
+total fn go() -> Int { handle { use2(h, fn(k) { k.put(fn() { while false {}; 1 }) }) } as h { put(x) => resume(1) } }
+";
+    assert!(check_labels_off(passed_ok).1.is_accepted());
+
+    let passed_loops = passed_ok.replace("resume(1)", "resume(x())");
+    assert_eq!(owner_names(&check_labels_off(&passed_loops).1), vec!["go"]);
+
+    let beside_unnamed_ok = "\
+effect Bin[a] { put(x: a) -> Int }
+fn turn(f: () -> Int ! {Bin[() -> Int ! e]@s, Bin[() -> Int ! e]}) -> Int ! {Bin[() -> Int ! e], Bin[() -> Int ! e]@s} { let g: () -> Int ! {Bin[() -> Int ! e], Bin[() -> Int ! e]@s} = f; g() }
+total fn go() -> Int { handle { handle { turn(fn() { h.put(fn() { 1 }) + put(fn() { while false {}; 1 }) }) } as h { put(x) => resume(x()) } } { put(x) => resume(1) } }
+";
+    assert!(check_labels_off(beside_unnamed_ok).1.is_accepted());
+
+    let beside_unnamed_loops = beside_unnamed_ok.replace("{ put(x) => resume(x()) } } { put(x) => resume(1) }", "{ put(x) => resume(1) } } { put(x) => resume(x()) }");
+    assert_eq!(owner_names(&check_labels_off(&beside_unnamed_loops).1), vec!["go"]);
+
+    // Named handler of an effect parameterized by an effect row links the row qualifier.
+    let named_row_param = "\
+effect R[e] { ctl run(f: () -> Int ! e) -> Int }
+total fn go() -> Int { handle { h.run(fn() { while false {}; 1 }) } as h { run(f) => resume(f()) } }
+";
+    assert_eq!(owner_names(&check_labels_off(named_row_param).1), vec!["go"]);
+}
+
+#[test]
+fn declaration_labels_instantiate_type_and_operation_variables() {
+    // Field label parameterized by struct type argument (separate row params vs shared row param).
+    let field_loops = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn int_out(f: () -> Int ! {Slot[Int, a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn text_drop(f: () -> a ! {Slot[String, b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+struct Job[t, d, e] { run: () -> Int ! {Slot[t, () -> Int ! d], Slot[String, () -> Int ! e]} }
+fn turn(j: Job[Int, d, e]) -> Int ! {Slot[Int, () -> Int ! d], Slot[String, () -> Int ! e]} { let g: () -> Int ! {Slot[String, () -> Int ! e], Slot[Int, () -> Int ! d]} = j.run; g() }
+total fn go() -> Int { let k = text_drop(fn() { int_out(fn() { turn(Job { run: fn() { put(0, loops) + put(\"s\", quiet) } }) }, quiet) }); k() }
+";
+    assert_eq!(owner_names(&check_labels_off(field_loops).1), vec!["go"]);
+
+    let field_ok = field_loops.replace("put(0, loops) + put(\"s\", quiet)", "put(0, quiet) + put(\"s\", loops)");
+    assert!(check_labels_off(&field_ok).1.is_accepted());
+
+    // Data type row argument reordered after unpacking.
+    let row_arg_loops = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn int_out(f: () -> Int ! {Slot[Int, a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn text_drop(f: () -> a ! {Slot[String, b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+type Work[e] = Work(() -> Int ! e)
+fn open1(w: Work[e]) -> (() -> Int ! e) { match w { Work(f) => f } }
+fn turn(f: () -> Int ! {Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]}) -> Int ! {Slot[Int, () -> Int ! e], Slot[String, () -> Int ! e]} { let g: () -> Int ! {Slot[String, () -> Int ! e], Slot[Int, () -> Int ! e]} = open1(Work(f)); g() }
+total fn go() -> Int { let k = text_drop(fn() { int_out(fn() { turn(fn() { put(0, loops) + put(\"s\", quiet) }) }, quiet) }); k() }
+";
+    assert_eq!(owner_names(&check_labels_off(row_arg_loops).1), vec!["go"]);
+
+    let row_arg_ok = row_arg_loops.replace("put(0, loops) + put(\"s\", quiet)", "put(0, quiet) + put(\"s\", loops)");
+    assert!(check_labels_off(&row_arg_ok).1.is_accepted());
+
+    // Operand label parameterized by effect's own type argument (separate row params).
+    let op_param_loops = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+effect Q[t, d, e] { multi run(f: () -> Int ! {Slot[t, () -> Int ! d], Slot[String, () -> Int ! e]}) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+fn int_out(f: () -> Int ! {Slot[Int, a] | e}, other: a) -> a ! e { handle { let _ = f(); other } { put(t, x) => x } }
+fn text_drop(f: () -> a ! {Slot[String, b] | e}) -> a ! e { handle { f() } { put(t, x) => resume(0) } }
+total fn go() -> Int { let k = text_drop(fn() { int_out(fn() { handle { run(fn() { put(0, loops) + put(\"s\", quiet) }) } { run(f) => { let g: () -> Int ! {Slot[String, _], Slot[Int, _]} = f; resume(g()) } } }, quiet) }); k() }
+";
+    assert_eq!(owner_names(&check_labels_off(op_param_loops).1), vec!["go"]);
+
+    let op_param_ok = op_param_loops.replace("put(0, loops) + put(\"s\", quiet)", "put(0, quiet) + put(\"s\", loops)");
+    assert!(check_labels_off(&op_param_ok).1.is_accepted());
+
+    // Operand label over operation's own quantified type variable.
+    let op_own_var = "\
+effect Bin[a] { put(x: a) -> Int }
+effect Q { multi run(f: () -> Int ! {Bin[b]}, w: b) -> Int }
+total fn go() -> Int { handle { run(fn() { put(fn() { while false {}; 1 }) }, fn() { 1 }) } { run(f, w) => { let g = f; resume(1) } } }
+";
+    assert!(check_labels_off(op_own_var).1.is_accepted());
+
+    let op_own_var_turned = "\
+effect Slot[t, f] { multi put(tag: t, x: f) -> Int }
+effect Q[e] { multi run(f: () -> Int ! {Slot[Array[b], () -> Int ! e], Slot[(b, Int), () -> Int ! e]}, w: b) -> Int }
+fn loops() { while false {}; 1 }
+fn quiet() { 1 }
+total fn go() -> Int { handle { run(fn() { put([1], quiet) + put((1, 2), loops) }, 3) } { run(f, w) => { let g: () -> Int ! {Slot[(_, Int), _], Slot[Array[_], _]} = f; resume(1) } } }
+";
+    assert!(check_labels_off(op_own_var_turned).1.is_accepted());
+
+    // Two labels of one effect over two variables of the operation's own.
+    let op_two_own_vars = "\
+effect Bin[a] { put(x: a) -> Int }
+effect Q { multi run(f: () -> Int ! {Bin[b], Bin[c]}, w: b, v: c) -> Int }
+total fn go() -> Int { handle { run(fn() { put(fn() { while false {}; 1 }) }, fn() { 1 }, 2) } { run(f, w, v) => { let g = f; resume(1) } } }
+";
+    assert!(check_labels_off(op_two_own_vars).1.is_accepted());
+}
+
+#[test]
+fn own_variables_of_an_operation_are_found_place_by_place() {
+    use ker::termination::walk::match_own_vars;
+
+    let int_fn = |row: Ty| Ty::Fn(vec![], Box::new(Ty::int()), Box::new(row));
+    let bin = |arg: Ty, rest: Ty| Ty::RowExt("Bin".into(), vec![arg], Box::new(rest));
+    let tag = |arg: Ty, rest: Ty| Ty::RowExt("Tag".into(), vec![arg], Box::new(rest));
+
+    // `Gen(0)` is the effect's parameter, `Gen(1)` and `Gen(2)` are the operation's.
+    let declared = int_fn(bin(Ty::Gen(2), bin(Ty::Gen(1), Ty::Gen(0))));
+    let recorded = int_fn(bin(Ty::Rigid(7), bin(Ty::Rigid(8), tag(Ty::int(), Ty::RowEmpty))));
+    let mut found = vec![None, None];
+    assert_eq!(match_own_vars(&declared, &recorded, 1, &mut found), Ok(()));
+    assert_eq!(found, vec![Some(Ty::Rigid(8)), Some(Ty::Rigid(7))]);
+
+    // Another label in the place of one that holds a variable of the operation, a
+    // row that ends before it, and another form of type.
+    for other in [
+        int_fn(tag(Ty::int(), bin(Ty::Rigid(8), Ty::RowEmpty))),
+        int_fn(bin(Ty::Rigid(7), Ty::RowEmpty)),
+        Ty::int(),
+    ] {
+        assert_eq!(
+            match_own_vars(&declared, &other, 1, &mut [None, None]),
+            Err("clause_type_mismatch"),
+            "for {other:?}"
+        );
+    }
+
+    // Nothing is lost where the declared type has only the effect's parameter.
+    let effect_only = int_fn(bin(Ty::Gen(0), Ty::RowEmpty));
+    assert_eq!(match_own_vars(&effect_only, &Ty::int(), 1, &mut [None]), Ok(()));
+}
+
+#[test]
+fn clause_whose_recorded_types_are_missing_or_of_another_shape_reports_unsupported() {
+    let src = "\
+effect Q { ctl run(f: () -> b, n: Int) -> b }
+fn go() -> Int { handle { 1 } { run(f, n) => 2 } }
+";
+    let kinds_after = |change: &dyn Fn(&mut ker::infer::Typed)| -> Vec<&'static str> {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let mut checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        change(&mut checked.typed);
+        termination::check(&checked.resolved, &checked.typed, &checked.sources, true)
+            .unsupported
+            .iter()
+            .map(|u| u.kind)
+            .collect()
+    };
+    assert_eq!(kinds_after(&|_| {}), Vec::<&str>::new());
+    assert_eq!(kinds_after(&|t| t.op_schemes.clear()), vec!["missing_op_scheme"]);
+    let int_for_op = |t: &mut ker::infer::Typed| {
+        t.op_schemes.iter_mut().for_each(|scheme| scheme.ty = Ty::int());
+    };
+    assert_eq!(kinds_after(&int_for_op), vec!["malformed_op_scheme"]);
+    assert_eq!(kinds_after(&|t| t.pat_types.clear()), vec!["missing_pat_type"]);
+    assert_eq!(kinds_after(&|t| t.binder_types.clear()), vec!["missing_binder_type"]);
+    let int_for_fn = |t: &mut ker::infer::Typed| {
+        t.pat_types.values_mut().filter(|ty| matches!(ty, Ty::Fn(..))).for_each(|ty| *ty = Ty::int());
+    };
+    assert_eq!(kinds_after(&int_for_fn), vec!["clause_type_mismatch"]);
+}
+
+#[test]
+fn inference_refuses_ambiguous_effect_label_reorders() {
+    let cases = [
+        "effect Bin[a] { put(x: a) -> Int }\nfn turn(f: () -> Int ! {Bin[a], Bin[b]}) -> Int ! {Bin[b], Bin[a]} { let g: () -> Int ! {Bin[b], Bin[a]} = f; g() }\n",
+        "effect Bin[a] { put(x: a) -> Int }\nfn turn(f: () -> Int ! {Bin[a], Bin[Int]}) -> Int ! {Bin[Int], Bin[a]} { let g: () -> Int ! {Bin[Int], Bin[a]} = f; g() }\n",
+        "effect Bin[a] { put(x: a) -> Int }\neffect Tick { tick() -> Int }\nfn turn(f: () -> Int ! {Bin[() -> Int], Bin[() -> Int ! Tick]}) -> Int ! {Bin[() -> Int ! Tick], Bin[() -> Int]} { let g: () -> Int ! {Bin[() -> Int ! Tick], Bin[() -> Int]} = f; g() }\n",
+        "effect Slot[t, f] { multi put(tag: t, x: f) -> Int }\nfn late(n: Int, k: () -> Int ! e) -> Int ! {Slot[Int, () -> Int ! e], Slot[Int, () -> Int ! e]} { let g: () -> Int ! {Slot[_, () -> Int ! e], Slot[Int, () -> Int ! e]} = fn() { put(n, k) }; let h: () -> Int ! {Slot[Int, () -> Int ! e], Slot[Int, () -> Int ! e]} = g; h() }\n",
+        "effect Bin[a] { put(x: a) -> Int }\nfn drop2(f: () -> Int ! {Bin[Int], Bin[Int]}) -> Int ! {Bin[Int]} { let g: () -> Int ! {Bin[Int]} = f; g() }\n",
+        "effect Bin[a] { put(x: a) -> Int }\neffect Tick { tick() -> Int }\neffect Tock { tock() -> Int }\ntotal fn t1() -> Int ! Tock { tock() }\nfn one() { put(t1) }\nfn wide(f: () -> Int ! {Bin[() -> Int ! Tick], Bin[() -> Int ! Tock]}) -> Int ! {Bin[() -> Int ! Tick], Bin[() -> Int ! Tock]} { f() }\nfn go() { wide(one) }\n",
+        "effect Bin[a] { put(x: a) -> Int }\ntype Job[e] = Job(() -> Int ! e)\nfn turn(f: () -> Int ! {Bin[Job[d]], Bin[Job[e]]}) -> Int ! {Bin[Job[e]], Bin[Job[d]]} { let g: () -> Int ! {Bin[Job[e]], Bin[Job[d]]} = f; g() }\n",
+        "effect Bin[a] { put(x: a) -> Int }\nfn turn(f: () -> Int ! {Bin[() -> Int ! e]@s, Bin[() -> Int ! e]@t}) -> Int ! {Bin[() -> Int ! e]@t, Bin[() -> Int ! e]@s} { let g: () -> Int ! {Bin[() -> Int ! e]@t, Bin[() -> Int ! e]@s} = f; g() }\n",
+    ];
+    for src in cases {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(
+            !checked.ok() && checked.errors().any(|d| d.code == "E_EFFECT_MISMATCH"),
+            "expected E_EFFECT_MISMATCH for:\n{src}\ngot:\n{}",
+            checked.render()
+        );
+    }
+}
+
+#[test]
+fn synthesized_effect_recorder_for_parametric_effect_reports_deferred_forms() {
+    let rec_runs = "\
+effect Bin[a] { put(x: a) -> Int }
+total fn go() -> Int { handle { let (n, t) = Bin::record(fn() { put(fn() { while false {}; 1 }) }); n } { put(x) => resume(x()) } }
+";
+    assert!(check_labels_off(rec_runs).1.unsupported.iter().any(|u| u.kind == "assert_expr"));
+
+    let rec_dropped = "\
+effect Bin[a] { put(x: a) -> Int }
+total fn go() -> Int { handle { let (n, t) = Bin::record(fn() { while false {}; 1 }); n } { put(x) => resume(1) } }
+";
+    assert!(check_labels_off(rec_dropped).1.unsupported.iter().any(|u| u.kind == "assert_expr"));
+
+    let rec_read = "\
+effect Bin[a] { put(x: a) -> Int }
+total fn go() -> Int { let f = handle { let (_, t) = Bin::record(fn() { put(fn() { while false {}; 1 }) }); if 0 < len(t) { match t[0] { (Bin::Call::Put(f), _) => f } } else { fn() { 1 } } } { put(x) => resume(1) }; f() }
+";
+    assert!(check_labels_off(rec_read).1.unsupported.iter().any(|u| u.kind == "trait_method_value"));
+}
+
+#[test]
+fn library_functions_with_parametric_effect_labels_report_parametric_effect() {
+    use ker::ids::{BuiltinId, DefId};
+    use ker::resolve::{DefKind, ValueRef, STD_PRIVATE_SUB};
+    use ker::termination::is_library_def;
+    use ker::termination::summary::{build_builtin_summary, build_lib_fn_summary};
+    use std::collections::BTreeSet;
+
+    // Import all embedded std modules so every public library function is loaded.
+    let src = "\
+use std::arena
+use std::bigint
+use std::bytes
+use std::cli
+use std::csv
+use std::fs
+use std::json
+use std::process
+use std::regex
+use std::time
+fn main() -> Int { 0 }
+";
+    let (checked, _) = check_labels_off(src);
+    let (r, t) = (&checked.resolved, &checked.typed);
+    let mut pub_defs: BTreeSet<DefId> = BTreeSet::new();
+    let mut pub_builtins: BTreeSet<BuiltinId> = BTreeSet::new();
+    for (m, exports) in r.exports.iter().enumerate() {
+        if m == r.entry_module() {
+            continue;
+        }
+        for &vr in exports.values.values() {
+            match vr {
+                ValueRef::Def(did) if is_library_def(r, did) && r.defs[did.index()].kind == DefKind::Fn => {
+                    pub_defs.insert(did);
+                }
+                ValueRef::Builtin(bid) => {
+                    pub_builtins.insert(bid);
+                }
+                _ => {}
+            }
+        }
+    }
+    for (sub, scope) in &r.std_subs {
+        if sub == STD_PRIVATE_SUB {
+            continue;
+        }
+        for &vr in scope.values.values() {
+            match vr {
+                ValueRef::Def(did) if is_library_def(r, did) && r.defs[did.index()].kind == DefKind::Fn => {
+                    pub_defs.insert(did);
+                }
+                ValueRef::Builtin(bid) => {
+                    pub_builtins.insert(bid);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut pub_parametric = Vec::new();
+    for did in &pub_defs {
+        let def = &r.defs[did.index()];
+        let kind = build_lib_fn_summary(r, t, *did, 1).err().map(|u| u.kind);
+        if kind == Some("parametric_effect") {
+            let mod_path = r.modules[def.module].path.join("::");
+            pub_parametric.push(format!("{mod_path}::{}", def.name));
+        } else {
+            assert!(
+                matches!(kind, None | Some("default_param" | "extern_fn")),
+                "unexpected kind {kind:?} for {}::{}",
+                r.modules[def.module].path.join("::"),
+                def.name
+            );
+        }
+    }
+    for bid in &pub_builtins {
+        let kind = build_builtin_summary(r, t, *bid, 1).err().map(|u| u.kind);
+        assert!(
+            !matches!(kind, Some("parametric_effect")),
+            "unexpected parametric_effect on builtin {:?}",
+            bid
+        );
+    }
+    pub_parametric.sort();
+    assert_eq!(
+        pub_parametric,
+        vec![
+            "std::attempt",
+            "std::fs::read_text",
+            "std::fs::write_text",
+            "std::task::cancel",
+            "std::task::group",
+            "std::task::join",
+            "std::task::now",
+            "std::task::sleep",
+            "std::task::spawn",
+            "std::task::spawn_finally",
+            "std::task::try_cancel",
+            "std::task::yield_now",
+            "std::transactional",
+        ]
+    );
+
+    // Beside these, only helpers that no program can name have such a type.
+    let mut private_parametric: Vec<String> = r
+        .defs
+        .iter()
+        .filter(|def| is_library_def(r, def.id) && def.kind == DefKind::Fn && !pub_defs.contains(&def.id))
+        .filter(|def| {
+            build_lib_fn_summary(r, t, def.id, 1).is_err_and(|u| u.kind == "parametric_effect")
+        })
+        .map(|def| format!("{}::{}", r.modules[def.module].path.join("::"), def.name))
+        .collect();
+    private_parametric.sort();
+    assert_eq!(
+        private_parametric,
+        vec![
+            "std::prim__device_check",
+            "std::prim__device_compile",
+            "std::prim__device_download",
+            "std::prim__device_run",
+            "std::prim__device_session",
+            "std::prim__device_sync",
+            "std::prim__device_upload",
+        ]
+    );
 }

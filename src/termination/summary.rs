@@ -2,17 +2,19 @@
 //! lambdas.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::ids::{BuiltinId, CtorId, DefId, OpId};
 use crate::infer::{ParamFlow, Typed, WrittenKey, WrittenRow, WrittenTy};
 use crate::resolve::{BuiltinFn, Resolved, ValueRef, DEFAULT_PREFIX, STD_PRIVATE_SUB};
 use crate::span::{SourceId, Span};
-use crate::types::{Kind, Ty, TyCon};
+use crate::types::{Kind, Ty, TyCon, FIELD_PREFIX};
 
 use super::graph::{EdgeWhy, Graph, LoopReach, QId, Reached, Search, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
-    check_effect_row_ty, classify_written_mark, declared_field, declared_op_type, qualify_ty,
-    qualify_type_args, zonk_ty, zonk_tys, Dir, OpSlot, QArg, QRow, QTy, QualCtx,
+    classify_written_mark, declared_field, declared_op_type, qualify_effect_row, qualify_ty,
+    qualify_type_args, zonk_ty, zonk_tys, Dir, ELabel, ERow, OpSlot, QArg, QArgs, QRow, QTy,
+    QualCtx,
 };
 use super::Unsupported;
 
@@ -258,8 +260,7 @@ pub fn solve_summary(
 }
 
 /// Allocate fresh qualifier nodes for a use of a callable, qualify its
-/// `Kind::Type` and `Kind::RecordRow` arguments once, and return
-/// `(instantiated_qty, fresh_slots)`.
+/// instantiation arguments once, and return `(instantiated_qty, fresh_slots)`.
 pub fn allocate_copy(
     interface: &QTy,
     slots: &[Slot],
@@ -268,15 +269,11 @@ pub fn allocate_copy(
     ctx: &mut QualCtx<'_>,
     g: &mut Graph,
 ) -> Result<(QTy, Vec<QId>), Unsupported> {
-    let ty_args = qualify_type_args(params, inst_args, ctx, g)?;
-
+    let use_args = qualify_type_args(params, inst_args, ctx, g)?;
     let fresh: Vec<QId> = slots.iter().map(|_| g.fresh()).collect();
-    let mut slot_map = HashMap::with_capacity(slots.len());
-    for (slot, &new_q) in slots.iter().zip(&fresh) {
-        slot_map.insert(slot.q, new_q);
-    }
-
-    let qty = interface.instantiate(&slot_map, &ty_args, params, ctx.line)?;
+    let slot_map: HashMap<QId, QId> =
+        slots.iter().map(|s| s.q).zip(fresh.iter().copied()).collect();
+    let qty = interface.instantiate(&slot_map, &use_args, params, ctx.line)?;
     Ok((qty, fresh))
 }
 
@@ -306,21 +303,27 @@ pub fn apply_summary(
     }
 }
 
-fn init_decl_params(param_kinds: &[Kind], cg: &mut Graph) -> (Vec<(u32, Kind)>, Vec<QArg>) {
+fn init_decl_params(param_kinds: &[Kind], cg: &mut Graph) -> (Vec<(u32, Kind)>, QArgs) {
     let mut params = Vec::with_capacity(param_kinds.len());
-    let mut decl_args = Vec::with_capacity(param_kinds.len());
+    let mut nodes = Vec::with_capacity(param_kinds.len());
+    let mut tys = Vec::with_capacity(param_kinds.len());
     for (i, &kind) in param_kinds.iter().enumerate() {
-        params.push((i as u32, kind));
+        let idx = i as u32;
+        params.push((idx, kind));
+        tys.push(Ty::Gen(idx));
         match kind {
-            Kind::Type => decl_args.push(QArg::Ty(QTy::Param(i as u32))),
-            Kind::EffectRow => decl_args.push(QArg::EffectRow(cg.fresh())),
-            Kind::RecordRow => decl_args.push(QArg::RecordRow(QRow {
+            Kind::Type => nodes.push(QArg::Ty(QTy::Param(idx))),
+            Kind::EffectRow => nodes.push(QArg::EffectRow(
+                cg.fresh(),
+                Rc::new(ERow { labels: Vec::new(), tail: Some(idx) }),
+            )),
+            Kind::RecordRow => nodes.push(QArg::RecordRow(QRow {
                 fields: BTreeMap::new(),
-                tail: Some(i as u32),
+                tail: Some(idx),
             })),
         }
     }
-    (params, decl_args)
+    (params, QArgs { nodes, tys: Rc::from(tys) })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -379,6 +382,19 @@ struct FnDeclSpec<'a> {
     name_span: Span,
 }
 
+/// Whether `ty` contains an effect label with arguments (excluding record fields).
+fn ty_has_parametric_effect(ty: &Ty) -> bool {
+    let mut found = false;
+    ty.walk(&mut |x| {
+        if let Ty::RowExt(l, args, _) = x {
+            if !args.is_empty() && !l.starts_with(FIELD_PREFIX) {
+                found = true;
+            }
+        }
+    });
+    found
+}
+
 /// Build the solved summary of a bodyless function (a library function or a
 /// built-in) from its declared scheme and written marks.
 fn build_fn_decl_summary(
@@ -387,6 +403,12 @@ fn build_fn_decl_summary(
     spec: FnDeclSpec<'_>,
     line: usize,
 ) -> Result<Summary, Unsupported> {
+    if spec.param_tys.iter().any(ty_has_parametric_effect)
+        || ty_has_parametric_effect(spec.ret_ty)
+        || ty_has_parametric_effect(spec.row_ty)
+    {
+        return Err(Unsupported::new("parametric_effect", line));
+    }
     let mut cg = Graph::new();
     let sink = cg.fresh();
     let (params, decl_args) = init_decl_params(spec.param_kinds, &mut cg);
@@ -425,8 +447,8 @@ fn build_fn_decl_summary(
         qualify_ty(spec.ret_ty, spec.wret, &mut ctx, &mut cg)?
     };
 
-    let own = {
-        let ctx = QualCtx {
+    let (own, qrow) = {
+        let mut ctx = QualCtx {
             r,
             t,
             gen_map: &spec.gen_map,
@@ -436,11 +458,10 @@ fn build_fn_decl_summary(
             line,
             decl_args: Some(&decl_args),
         };
-        // The declaration's whole row, written or inferred.
-        check_effect_row_ty(r, spec.row_ty, line)?;
+        let qrow = Rc::new(qualify_effect_row(spec.row_ty, spec.wrow, &mut ctx, &mut cg)?);
         let mark = classify_written_mark(spec.is_total, spec.wrow, true)
             .map_err(|kind| Unsupported::new(kind, line))?;
-        if !spec.is_total {
+        let own = if !spec.is_total {
             let q = cg.fresh();
             let (kind, span) = if spec.wrow.is_some_and(|wr| wr.has_diverge) {
                 (SeedKind::WrittenDiverge, spec.row_span)
@@ -456,8 +477,8 @@ fn build_fn_decl_summary(
                 cg.edge(q, sink, EdgeWhy::WrittenMark(spec.row_span));
             }
             q
-        } else if mark.is_open {
-            ctx.decl_effect_row(spec.wrow.and_then(|wr| wr.tail.as_ref()))?
+        } else if let Some(tail) = spec.wrow.and_then(|wr| wr.tail.as_ref()) {
+            ctx.decl_effect_row(tail)?.0
         } else if spec.wrow.is_some() {
             QId::FINISHES
         } else {
@@ -466,12 +487,13 @@ fn build_fn_decl_summary(
             // parameters, and the function runs what that parameter stands for.
             match spec.row_ty.row_parts().1 {
                 Ty::RowEmpty => QId::FINISHES,
-                tail => ctx.decl_effect_row(Some(&tail))?,
+                tail => ctx.decl_effect_row(&tail)?.0,
             }
-        }
+        };
+        (own, qrow)
     };
 
-    let interface = QTy::Fn { params: qparams, ret: Box::new(qret), own };
+    let interface = QTy::Fn { params: qparams, ret: Box::new(qret), own, row: qrow };
     finish_decl_summary(
         spec.origin,
         interface,
@@ -701,6 +723,7 @@ pub fn build_ctor_summary(
         params: qfields,
         ret: Box::new(QTy::Con { con: TyCon::Adt(ci.type_id), args: decl_args }),
         own: QId::FINISHES,
+        row: Rc::new(ERow::default()),
     };
     finish_decl_summary(
         SummaryOrigin::Value(ValueRef::Ctor(ctor)),
@@ -716,10 +739,10 @@ pub fn build_ctor_summary(
     )
 }
 
-/// Build the solved summary of an effect operation without effect parameters
-/// from its declared scheme (`Typed.op_schemes`) and written marks
-/// (`Typed.written_ops`). Its own qualifier finishes: performing adds no loop
-/// to the performer.
+/// Build the solved summary of an effect operation from its declared scheme
+/// (`Typed.op_schemes`) and written marks (`Typed.written_ops`). Its own
+/// qualifier finishes: performing adds no loop to the performer. Its effect row
+/// carries one label for the effect when the effect has parameters.
 pub fn build_op_summary(
     r: &Resolved,
     t: &Typed,
@@ -728,9 +751,6 @@ pub fn build_op_summary(
 ) -> Result<Summary, Unsupported> {
     let op_info = r.op(op);
     let eff = r.effect(op_info.effect);
-    if !eff.params.is_empty() {
-        return Err(Unsupported::new("effect_op", line));
-    }
     if op_info.sig.defaults.iter().any(Option::is_some) {
         return Err(Unsupported::new("default_param", line));
     }
@@ -758,10 +778,24 @@ pub fn build_op_summary(
     }
     let qret = declared_op_type(op, OpSlot::Result, &decl_args, &ctx, &mut cg)?;
 
+    let np = eff.param_kinds.len();
+    let row = if np == 0 {
+        Rc::new(ERow::default())
+    } else {
+        let label_args = QArgs {
+            nodes: decl_args.nodes[..np].to_vec(),
+            tys: Rc::from(&decl_args.tys[..np]),
+        };
+        Rc::new(ERow {
+            labels: vec![ELabel { effect: op_info.effect, args: label_args }],
+            tail: None,
+        })
+    };
     let interface = QTy::Fn {
         params: qparams,
         ret: Box::new(qret),
         own: QId::FINISHES,
+        row,
     };
     finish_decl_summary(
         SummaryOrigin::Value(ValueRef::Op(op)),

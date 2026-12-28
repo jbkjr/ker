@@ -24,10 +24,11 @@ use graph::{Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use judge::{judge_owner, Objection};
 use qty::{zonk_ty, zonk_tys, QTy};
 use solve::{close_group, NestedSinks};
+use sub::AmbientRow;
 use summary::{solve_summary, Summary};
 use walk::{
     prepare_callable, BodyWalker, CallableId, CallableSpec, GroupState, PreparedCallable, Returns,
-    SpecBody, SpecParam,
+    SpecBody, SpecParam, SpecParamTypes, SpecRow,
 };
 
 /// A language construct that the termination pass does not yet have a rule for.
@@ -152,15 +153,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
                     out.unsupported.push(Unsupported::new("type_invariant", line));
                 }
             }
-            DefKind::Effect => {
-                // Without an `effect_id` nothing says that it has no parameters.
-                let may_have_params = def
-                    .effect_id
-                    .is_none_or(|eid| !r.effect(eid).params.is_empty());
-                if may_have_params {
-                    out.unsupported.push(Unsupported::new("effect_decl", line));
-                }
-            }
+            DefKind::Effect => {}
             DefKind::Trait => out.unsupported.push(Unsupported::new("trait_decl", line)),
             DefKind::Impl => out.unsupported.push(Unsupported::new("impl_decl", line)),
             DefKind::ImplMethod => out.unsupported.push(Unsupported::new("impl_method", line)),
@@ -249,8 +242,8 @@ fn analyze_scc(
             .unwrap_or_default();
         let body_fty = if gvs.is_empty() { sc.ty.clone() } else { sc.ty.instantiate(&gvs) };
         let body_fty = zonk_ty(t, &body_fty);
-        let (param_tys, ret_ty) = match body_fty {
-            Ty::Fn(ps, rt, _) => (ps, *rt),
+        let (param_tys, ret_ty, row_ty) = match body_fty {
+            Ty::Fn(ps, rt, row) => (ps, *rt, *row),
             _ => {
                 let line = sources.get(di.source).line_col(f.name_span.start).line;
                 out.unsupported.push(Unsupported::new("non_fn_scheme", line));
@@ -279,8 +272,9 @@ fn analyze_scc(
             source: di.source,
             params: f.params.iter().map(SpecParam::Decl).collect(),
             body: SpecBody::Block(&f.body),
-            param_tys,
+            param_types: SpecParamTypes::Tys(param_tys),
             ret_ty,
+            row: SpecRow::Own(row_ty),
             ret_written: f.ret.as_ref().map(|te| (WrittenKey::FnRet(f.id), te.span())),
             row_written: f.row.as_ref().map(|rw| (WrittenKey::FnRow(f.id), rw.span)),
             is_total,
@@ -291,7 +285,6 @@ fn analyze_scc(
             capture_mark: 2,
             returns: Returns::Own,
             shares_sink: None,
-            param_qtys: None,
         };
         let prep = match prepare_callable(
             &spec,
@@ -333,6 +326,7 @@ fn analyze_scc(
             gen_map: HashMap::new(),
             next_param_idx: 0,
             ambient: QId::FINISHES,
+            ambient_row: AmbientRow::default(),
             ret_target: QTy::Plain,
             must_finish: prep.must_finish,
             env: HashMap::new(),
@@ -429,5 +423,11 @@ pub fn any_diverge_label_in_typed(t: &Typed) -> bool {
                 || ty_has_div(&h.body_ty)
                 || ty_has_div(&h.result_ty)
                 || ty_has_div(&h.outer_row)
+        })
+        || t.coercions.values().flatten().any(|c| {
+            c.amb
+                .iter()
+                .chain(c.callee.iter().map(|(l, _)| l))
+                .any(|l| l.args.iter().any(ty_has_div) || l.instance.as_ref().is_some_and(ty_has_div))
         })
 }

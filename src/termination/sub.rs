@@ -2,10 +2,16 @@
 //! `sub(actual, expected, dir, ...)` records flow between `actual` and
 //! `expected` in one walk carrying `dir` (`Forward`, `Back`, or `Both`).
 
+use std::cell::OnceCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::ids::EffectId;
 use crate::infer::ParamFlow;
+use crate::types::{CoercionTarget, EffectLabel, RowCoercion, Ty};
 
 use super::graph::{EdgeWhy, Graph, QId};
-use super::qty::{con_param_dir, Dir, QArg, QRow, QTy};
+use super::qty::{con_param_dir, Dir, ELabel, ERow, QArg, QArgs, QRow, QTy};
 
 /// Add qualifier flow edge(s) between `a` and `b` according to `dir`.
 pub fn sub_q(a: QId, b: QId, dir: Dir, why: EdgeWhy, g: &mut Graph) {
@@ -24,7 +30,8 @@ pub fn sub_q(a: QId, b: QId, dir: Dir, why: EdgeWhy, g: &mut Graph) {
 }
 
 /// Record directed flow between `actual` and `expected` in direction `dir`:
-/// - `Fn`: own qualifier and result keep `dir`, parameters flip `dir`.
+/// - `Fn`: parameters flip `dir`, result and own qualifier keep `dir`, and
+///   effect rows match labels by identity (`sub_effect_row`).
 /// - `Tuple` and `Array`: keep `dir` element by element.
 /// - `Con`: each argument in the direction its parameter is used.
 /// - `Record` and a record-row argument: label by label; the field sets and
@@ -56,14 +63,15 @@ pub fn sub(
         },
         (QTy::Param(a), QTy::Param(b)) if a == b => Ok(()),
         (
-            QTy::Fn { params: p1, ret: r1, own: q1 },
-            QTy::Fn { params: p2, ret: r2, own: q2 },
+            QTy::Fn { params: p1, ret: r1, own: q1, row: row1 },
+            QTy::Fn { params: p2, ret: r2, own: q2, row: row2 },
         ) if p1.len() == p2.len() => {
             let pdir = dir.flip();
             for (a, b) in p1.iter().zip(p2.iter()) {
                 sub(a, b, pdir, param_flow, why, g)?;
             }
             sub(r1, r2, dir, param_flow, why, g)?;
+            sub_effect_row(row1, row2, dir, param_flow, why, g)?;
             sub_q(*q1, *q2, dir, why, g);
             Ok(())
         }
@@ -77,23 +85,302 @@ pub fn sub(
         (
             QTy::Con { con: c1, args: a1 },
             QTy::Con { con: c2, args: a2 },
-        ) if c1 == c2 && a1.len() == a2.len() => {
-            for (i, (x, y)) in a1.iter().zip(a2.iter()).enumerate() {
+        ) if c1 == c2 && a1.nodes.len() == a2.nodes.len() => {
+            for (i, (x, y)) in a1.nodes.iter().zip(a2.nodes.iter()).enumerate() {
                 let arg_dir = dir.combine(con_param_dir(*c1, i, param_flow));
-                match (x, y) {
-                    (QArg::Ty(tx), QArg::Ty(ty)) => sub(tx, ty, arg_dir, param_flow, why, g)?,
-                    (QArg::EffectRow(qx), QArg::EffectRow(qy)) => sub_q(*qx, *qy, arg_dir, why, g),
-                    (QArg::RecordRow(rx), QArg::RecordRow(ry)) => {
-                        sub_row(rx, ry, arg_dir, param_flow, why, g)?;
-                    }
-                    _ => return Err("sub_shape_mismatch"),
-                }
+                sub_qarg(x, y, arg_dir, param_flow, why, g)?;
             }
             Ok(())
         }
         (QTy::Record(rx), QTy::Record(ry)) => sub_row(rx, ry, dir, param_flow, why, g),
         _ => Err("sub_shape_mismatch"),
     }
+}
+
+/// Record directed flow between two qualified type/row arguments.
+fn sub_qarg(
+    x: &QArg,
+    y: &QArg,
+    dir: Dir,
+    param_flow: &[Vec<ParamFlow>],
+    why: EdgeWhy,
+    g: &mut Graph,
+) -> Result<(), &'static str> {
+    match (x, y) {
+        (QArg::Ty(tx), QArg::Ty(ty)) => sub(tx, ty, dir, param_flow, why, g),
+        (QArg::EffectRow(qx, rx), QArg::EffectRow(qy, ry)) => {
+            sub_q(*qx, *qy, dir, why, g);
+            sub_effect_row(rx, ry, dir, param_flow, why, g)
+        }
+        (QArg::RecordRow(rx), QArg::RecordRow(ry)) => sub_row(rx, ry, dir, param_flow, why, g),
+        _ => Err("sub_shape_mismatch"),
+    }
+}
+
+/// Link two effect label argument lists pairwise in both directions.
+fn sub_label_args(
+    a: &QArgs,
+    b: &QArgs,
+    param_flow: &[Vec<ParamFlow>],
+    why: EdgeWhy,
+    g: &mut Graph,
+) -> Result<(), &'static str> {
+    if a.nodes.len() != b.nodes.len() {
+        return Err("sub_shape_mismatch");
+    }
+    for (x, y) in a.nodes.iter().zip(b.nodes.iter()) {
+        sub_qarg(x, y, Dir::Both, param_flow, why, g)?;
+    }
+    Ok(())
+}
+
+/// What two labels share when they are the same label: the effect and the
+/// identities of the arguments. For the label of a named handler the instance
+/// comes last among them, so it never equals a label without one.
+type LabelIdentity = (EffectId, Rc<[Ty]>);
+
+/// Which label of a row a label is: its identity, and its number among the
+/// row's labels of that identity, counted from 0 at the innermost.
+///
+/// This is the one rule for labels that meet, whether a function value is
+/// fitted into another or a call lands on the row around it: a label meets the
+/// label with its key, and never one that merely has the same place in a row.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LabelKey {
+    identity: LabelIdentity,
+    nth: usize,
+}
+
+/// The labels of a row by [`LabelKey`].
+struct NumberedLabels {
+    /// The key of each label, in the order of the row.
+    keys: Vec<LabelKey>,
+    /// How many labels of the row have each identity.
+    counts: HashMap<LabelIdentity, usize>,
+}
+
+impl NumberedLabels {
+    /// Number `labels`, given innermost first.
+    fn of(labels: impl Iterator<Item = LabelIdentity>) -> Self {
+        let mut counts: HashMap<LabelIdentity, usize> = HashMap::new();
+        let keys = labels
+            .map(|identity| {
+                let count = counts.entry(identity.clone()).or_default();
+                let nth = *count;
+                *count += 1;
+                LabelKey { identity, nth }
+            })
+            .collect();
+        Self { keys, counts }
+    }
+
+    fn of_row(row: &ERow) -> Self {
+        Self::of(row.labels.iter().map(|l| (l.effect, Rc::clone(&l.args.tys))))
+    }
+
+    fn count(&self, identity: &LabelIdentity) -> usize {
+        self.counts.get(identity).copied().unwrap_or(0)
+    }
+
+    /// The place in the row of the label with each key.
+    fn places(self) -> HashMap<LabelKey, usize> {
+        self.keys.into_iter().enumerate().map(|(i, key)| (key, i)).collect()
+    }
+}
+
+/// The effect row that calls land on: that of the function or the handled body
+/// around them. The row and the index over its labels are one value, so that
+/// whoever puts another row in its place and later puts this one back cannot
+/// leave one with the other's index.
+#[derive(Default)]
+pub struct AmbientRow {
+    row: Rc<ERow>,
+    /// Made by the first call that needs it.
+    places: OnceCell<HashMap<LabelKey, usize>>,
+}
+
+impl AmbientRow {
+    /// `row` as the ambient row, not indexed yet.
+    pub fn of(row: Rc<ERow>) -> Self {
+        Self { row, places: OnceCell::new() }
+    }
+
+    pub fn row(&self) -> &Rc<ERow> {
+        &self.row
+    }
+
+    fn get(&self, key: &LabelKey) -> Option<&ELabel> {
+        let places = self.places.get_or_init(|| NumberedLabels::of_row(&self.row).places());
+        places.get(key).map(|&i| &self.row.labels[i])
+    }
+}
+
+/// Whether `ty` contains an unsettled unification variable (`Ty::Var`).
+fn ty_has_unsettled_var(ty: &Ty) -> bool {
+    let mut found = false;
+    ty.walk(&mut |x| {
+        if matches!(x, Ty::Var(_)) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// The kind to report for `label`, which has no partner in `other`: `fallback`,
+/// or `effect_label_ambiguous` if an argument of `label`, a type in `extra`, or
+/// an argument of a label of the same effect in `other` contains an unsettled
+/// variable (`Ty::Var`).
+fn label_mismatch_kind(
+    label: &ELabel,
+    extra: &[Ty],
+    other: &ERow,
+    fallback: &'static str,
+) -> &'static str {
+    let has_var = label.args.tys.iter().chain(extra).any(ty_has_unsettled_var)
+        || other
+            .labels
+            .iter()
+            .any(|l| l.effect == label.effect && l.args.tys.iter().any(ty_has_unsettled_var));
+    if has_var {
+        "effect_label_ambiguous"
+    } else {
+        fallback
+    }
+}
+
+/// Link the labels of two effect rows: each with the label of the same
+/// [`LabelKey`], in both directions.
+///
+/// Under `Forward`, every label of `actual` must have a partner in `expected`;
+/// under `Back`, every label of `expected` must have a partner in `actual`;
+/// under `Both`, every label on either side must have a partner. Row variables
+/// are not compared.
+pub fn sub_effect_row(
+    actual: &ERow,
+    expected: &ERow,
+    dir: Dir,
+    param_flow: &[Vec<ParamFlow>],
+    why: EdgeWhy,
+    g: &mut Graph,
+) -> Result<(), &'static str> {
+    let places = NumberedLabels::of_row(expected).places();
+    let mut met = vec![false; expected.labels.len()];
+    for (a, key) in actual.labels.iter().zip(&NumberedLabels::of_row(actual).keys) {
+        match places.get(key) {
+            Some(&i) => {
+                met[i] = true;
+                sub_label_args(&a.args, &expected.labels[i].args, param_flow, why, g)?;
+            }
+            None if dir == Dir::Back => {}
+            None => return Err(label_mismatch_kind(a, &[], expected, "effect_label_mismatch")),
+        }
+    }
+    if dir == Dir::Forward {
+        return Ok(());
+    }
+    match expected.labels.iter().zip(met).find(|&(_, met)| !met) {
+        Some((b, _)) => Err(label_mismatch_kind(b, &[], actual, "effect_label_mismatch")),
+        None => Ok(()),
+    }
+}
+
+/// What inference recorded about the labels of one effect at a call, by the
+/// keys of the labels as they stood in the recorded entry.
+struct CallTable<'c> {
+    ambient: NumberedLabels,
+    callee: NumberedLabels,
+    targets: HashMap<LabelKey, &'c CoercionTarget>,
+}
+
+impl<'c> CallTable<'c> {
+    fn of(entry: &'c RowCoercion, record_ty: &impl Fn(&Ty) -> Ty) -> Self {
+        let identity = |l: &EffectLabel| -> LabelIdentity {
+            (l.effect, l.args.iter().chain(&l.instance).map(record_ty).collect())
+        };
+        let callee = NumberedLabels::of(entry.callee.iter().map(|(l, _)| identity(l)));
+        let landings = entry.callee.iter().map(|(_, target)| target);
+        let targets = callee.keys.iter().cloned().zip(landings).collect();
+        Self { ambient: NumberedLabels::of(entry.amb.iter().map(identity)), callee, targets }
+    }
+}
+
+/// Link each label of `callee_row` with the label of the ambient row it lands
+/// on at a call, in both directions.
+///
+/// Take a label of the callee with number `m` in its identity. Where it lands is
+/// a [`LabelKey`] again, always of the same identity:
+/// - `coercions` has no entry for its effect: number `m`.
+/// - The entry has a target for it, `Amb(j)`: the number that label `j` has among
+///   the entry's ambient labels.
+/// - The target is `Converted(_)`: nowhere, since `ToError` makes a new value.
+/// - The entry has no target for it, because it lists only `p <= m` callee labels
+///   of this identity: number `q + m - p`, where `q` counts the entry's ambient
+///   labels of it.
+///
+/// `coercions` lists the labels in the order the rows had when the call was
+/// recorded, which can differ from the order of the two rows given here. Keys are
+/// the same in both.
+///
+/// It has at most one entry for an effect, and none where every label of the
+/// effect lands on the one with its own number, which is why number `m` is right
+/// without an entry. Of two entries for one effect neither can be trusted to say
+/// where a label lands: `duplicate_row_coercion`. An entry without any label
+/// names no effect and moves no label.
+pub fn link_effect_row(
+    callee_row: &ERow,
+    ambient: &AmbientRow,
+    coercions: &[RowCoercion],
+    record_ty: &impl Fn(&Ty) -> Ty,
+    param_flow: &[Vec<ParamFlow>],
+    why: EdgeWhy,
+    g: &mut Graph,
+) -> Result<(), &'static str> {
+    if callee_row.labels.is_empty() {
+        return Ok(());
+    }
+    let mut tables: HashMap<EffectId, CallTable<'_>> = HashMap::new();
+    for entry in coercions {
+        let labels = entry.amb.iter().chain(entry.callee.iter().map(|(l, _)| l));
+        let Some(effect) = labels.map(|l| l.effect).next() else { continue };
+        if callee_row.labels.iter().any(|l| l.effect == effect)
+            && tables.insert(effect, CallTable::of(entry, record_ty)).is_some()
+        {
+            return Err("duplicate_row_coercion");
+        }
+    }
+    for (label, key) in callee_row.labels.iter().zip(NumberedLabels::of_row(callee_row).keys) {
+        let lands_on = match tables.get(&label.effect) {
+            None => key,
+            Some(table) => match table.targets.get(&key) {
+                Some(CoercionTarget::Converted(_)) => continue,
+                Some(CoercionTarget::Amb(j)) => match table.ambient.keys.get(*j) {
+                    Some(target) if target.identity == key.identity => target.clone(),
+                    target => {
+                        let tys = target.map_or(&[][..], |t| &t.identity.1);
+                        return Err(label_mismatch_kind(
+                            label,
+                            tys,
+                            ambient.row(),
+                            "effect_label_mismatch",
+                        ));
+                    }
+                },
+                None => {
+                    let (q, p) =
+                        (table.ambient.count(&key.identity), table.callee.count(&key.identity));
+                    LabelKey { nth: q + key.nth - p, ..key }
+                }
+            },
+        };
+        match ambient.get(&lands_on) {
+            Some(amb_label) => sub_label_args(&label.args, &amb_label.args, param_flow, why, g)?,
+            None => {
+                let row = ambient.row();
+                return Err(label_mismatch_kind(label, &[], row, "effect_label_unmatched"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Record directed flow between two qualified record rows label by label;
