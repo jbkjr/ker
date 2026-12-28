@@ -758,7 +758,9 @@ impl<'a> BodyWalker<'a> {
                         anns: Vec::new(),
                     }
                 }),
-                ExprKind::Var(_) | ExprKind::Ctor(_) => self.fn_named_by(value),
+                ExprKind::Var(_) | ExprKind::Ctor(_) | ExprKind::Field(..) => {
+                    self.fn_named_by(value)
+                }
                 _ => None,
             };
             if fn_binding.is_none() && self.unsupported.len() > prev_unsup {
@@ -975,85 +977,24 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// The function a name refers to, if it names one this pass has a summary
-    /// or a record for: a definition of an earlier group, a library function,
-    /// an ordinary built-in, a constructor with fields, a member of the
-    /// current group, a local `fn`, or a `let` bound to one of these or to a
-    /// lambda. Both a use of the name and a `let` that aliases it read this.
+    /// The function an expression names, if it names one this pass has a
+    /// summary or a record for: a definition of an earlier group, a library
+    /// function, an ordinary built-in, a constructor with fields, an effect
+    /// operation (`op`, or `h.op` on a named handler), a member of the current
+    /// group, a local `fn`, or a `let` bound to one of these or to a lambda.
+    /// Both a use of the name and a `let` that aliases it read this.
     fn fn_named_by(&mut self, value: &Expr) -> Option<FnBinding> {
-        let res = self.r.res.get(&value.id).copied()?;
-        match res {
-            Res::Value(v) => match self.value_ref_at(value, v) {
-                ValueRef::Def(d) => {
-                    let key = ValueRef::Def(d);
-                    if self.summaries.contains_key(&key) {
-                        return Some(FnBinding {
-                            target: FnTarget::PrevDef { target: key, val_expr_id: value.id },
-                            anns: Vec::new(),
-                        });
-                    }
-                    if is_library_def(self.r, d) && self.r.def(d).kind == DefKind::Fn {
-                        if self.ensure_lib_fn_summary(d, value.span) {
-                            return Some(FnBinding {
-                                target: FnTarget::PrevDef { target: key, val_expr_id: value.id },
-                                anns: Vec::new(),
-                            });
-                        }
-                        return None;
-                    }
-                    if let Some(&id) = self.group.scc_defs.get(&d) {
-                        return Some(FnBinding {
-                            target: FnTarget::Group {
-                                id,
-                                val_expr_id: Some(value.id),
-                                is_local: false,
-                            },
-                            anns: Vec::new(),
-                        });
-                    }
-                    None
-                }
-                ValueRef::Ctor(c) if !self.r.ctor(c).fields.is_empty() => {
-                    if self.ensure_ctor_summary(c, value.span) {
-                        Some(FnBinding {
-                            target: FnTarget::PrevDef {
-                                target: ValueRef::Ctor(c),
-                                val_expr_id: value.id,
-                            },
-                            anns: Vec::new(),
-                        })
-                    } else {
-                        None
-                    }
-                }
-                ValueRef::Builtin(b) => {
-                    if self.ensure_builtin_summary(b, value.span) {
-                        Some(FnBinding {
-                            target: FnTarget::PrevDef {
-                                target: ValueRef::Builtin(b),
-                                val_expr_id: value.id,
-                            },
-                            anns: Vec::new(),
-                        })
-                    } else {
-                        None
-                    }
-                }
-                ValueRef::Op(o) => {
-                    if self.ensure_op_summary(o, value.span) {
-                        Some(FnBinding {
-                            target: FnTarget::PrevDef {
-                                target: ValueRef::Op(o),
-                                val_expr_id: value.id,
-                            },
-                            anns: Vec::new(),
-                        })
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            },
+        if let ExprKind::Field(base, ..) = &value.kind {
+            let op = self.cap_op(value)?;
+            let prev_unsup = self.unsupported.len();
+            let _ = self.walk_expr(base);
+            if self.unsupported.len() > prev_unsup {
+                return None;
+            }
+            return self.fn_of_value(op, value.id, value.span);
+        }
+        match self.r.res.get(&value.id).copied()? {
+            Res::Value(v) => self.fn_of_value(self.value_ref_at(value, v), value.id, value.span),
             Res::Local(LocalId(b)) => {
                 if let Some(&id) = self.group.local_fns.get(&b) {
                     return Some(FnBinding {
@@ -1068,6 +1009,42 @@ impl<'a> BodyWalker<'a> {
                 self.let_fn_bindings.get(&b).cloned()
             }
         }
+    }
+
+    /// The operation that the field expression `e` names, if it is `h.op` on a
+    /// named handler `h`.
+    fn cap_op(&self, e: &Expr) -> Option<ValueRef> {
+        match self.t.insts.get(&e.id)?.target {
+            Target::Value(v @ ValueRef::Op(_)) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The binding for a use at expression `id` of the function that `v` is.
+    fn fn_of_value(&mut self, v: ValueRef, id: NodeId, span: Span) -> Option<FnBinding> {
+        let has_summary = match v {
+            ValueRef::Def(_) if self.summaries.contains_key(&v) => true,
+            ValueRef::Def(d) if is_library_def(self.r, d) && self.r.def(d).kind == DefKind::Fn => {
+                self.ensure_lib_fn_summary(d, span)
+            }
+            ValueRef::Def(d) => {
+                let &callee = self.group.scc_defs.get(&d)?;
+                return Some(FnBinding {
+                    target: FnTarget::Group { id: callee, val_expr_id: Some(id), is_local: false },
+                    anns: Vec::new(),
+                });
+            }
+            ValueRef::Ctor(c) => {
+                !self.r.ctor(c).fields.is_empty() && self.ensure_ctor_summary(c, span)
+            }
+            ValueRef::Builtin(b) => self.ensure_builtin_summary(b, span),
+            ValueRef::Op(o) => self.ensure_op_summary(o, span),
+            ValueRef::Method(..) => false,
+        };
+        has_summary.then(|| FnBinding {
+            target: FnTarget::PrevDef { target: v, val_expr_id: id },
+            anns: Vec::new(),
+        })
     }
 
     fn struct_field_index(&mut self, ctor: CtorId, name: &str) -> Option<usize> {
@@ -1591,19 +1568,15 @@ impl<'a> BodyWalker<'a> {
             }
             ExprKind::Field(base, name, _nspan) => {
                 let prev_unsup = self.unsupported.len();
-                let mut base_qty = self.walk_expr(base);
+                if let Some(binding) = self.fn_named_by(e) {
+                    return self.instantiate_fn_binding(&binding, e.span);
+                }
                 if self.unsupported.len() > prev_unsup {
                     return QTy::Plain;
                 }
-                if let Some(inst) = self.t.insts.get(&e.id) {
-                    if let Target::Value(ValueRef::Op(op)) = inst.target {
-                        let args = inst.args.clone();
-                        if !self.ensure_op_summary(op, e.span) {
-                            return QTy::Plain;
-                        }
-                        let summary = self.summaries[&ValueRef::Op(op)].clone();
-                        return self.inst_summary(&summary, &args, self.must_finish, e.span);
-                    }
+                let mut base_qty = self.walk_expr(base);
+                if self.unsupported.len() > prev_unsup {
+                    return QTy::Plain;
                 }
                 if !self.t.part_reads.contains(&e.id) {
                     self.note_unsupported("field_not_part_read", e.span);
