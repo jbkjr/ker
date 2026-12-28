@@ -8,7 +8,7 @@ use crate::ids::{BuiltinId, CtorId, DefId, OpId};
 use crate::infer::{ParamFlow, Typed, WrittenKey, WrittenRow, WrittenTy};
 use crate::resolve::{BuiltinFn, Resolved, ValueRef, DEFAULT_PREFIX, STD_PRIVATE_SUB};
 use crate::span::{SourceId, Span};
-use crate::types::{Kind, Ty, TyCon, FIELD_PREFIX};
+use crate::types::{Kind, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, LoopReach, QId, Reached, Search, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
@@ -382,19 +382,6 @@ struct FnDeclSpec<'a> {
     name_span: Span,
 }
 
-/// Whether `ty` contains an effect label with arguments (excluding record fields).
-fn ty_has_parametric_effect(ty: &Ty) -> bool {
-    let mut found = false;
-    ty.walk(&mut |x| {
-        if let Ty::RowExt(l, args, _) = x {
-            if !args.is_empty() && !l.starts_with(FIELD_PREFIX) {
-                found = true;
-            }
-        }
-    });
-    found
-}
-
 /// Build the solved summary of a bodyless function (a library function or a
 /// built-in) from its declared scheme and written marks.
 fn build_fn_decl_summary(
@@ -403,12 +390,6 @@ fn build_fn_decl_summary(
     spec: FnDeclSpec<'_>,
     line: usize,
 ) -> Result<Summary, Unsupported> {
-    if spec.param_tys.iter().any(ty_has_parametric_effect)
-        || ty_has_parametric_effect(spec.ret_ty)
-        || ty_has_parametric_effect(spec.row_ty)
-    {
-        return Err(Unsupported::new("parametric_effect", line));
-    }
     let mut cg = Graph::new();
     let sink = cg.fresh();
     let (params, decl_args) = init_decl_params(spec.param_kinds, &mut cg);
