@@ -10,21 +10,21 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::*;
-use crate::ids::{CtorId, DefId, TypeId};
+use crate::ids::{BuiltinId, CtorId, DefId, TypeId};
 use crate::infer::{LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenTy};
-use crate::resolve::{BuiltinFn, DefKind, LocalId, Res, Resolved, UseAt, ValueRef};
+use crate::resolve::{DefKind, LocalId, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{field_label, Kind, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
-    classify_written_mark, declared_field, qualify_ty, qualify_type_args, zonk_ty, zonk_tys, Dir,
-    QArg, QRow, QTy, QualCtx,
+    classify_written_mark, declared_field, qualify_ty, zonk_ty, zonk_tys, Dir, QArg, QRow, QTy,
+    QualCtx,
 };
 use super::sub::sub;
 use super::summary::{
-    allocate_copy, build_ctor_summary, build_lib_fn_summary, collect_interface_slots,
-    instantiate_summary, Slot, Summary,
+    allocate_copy, build_builtin_summary, build_ctor_summary, build_lib_fn_summary,
+    collect_interface_slots, instantiate_summary, Slot, Summary,
 };
 use super::{is_library_def, Unsupported};
 
@@ -766,11 +766,30 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    /// Build and cache the declared summary of a built-in function on first
+    /// use. Returns `false` if building it reported an `Unsupported`.
+    fn ensure_builtin_summary(&mut self, b: BuiltinId, span: Span) -> bool {
+        let key = ValueRef::Builtin(b);
+        if self.summaries.contains_key(&key) {
+            return true;
+        }
+        match build_builtin_summary(self.r, self.t, b, self.line(span)) {
+            Ok(summary) => {
+                self.summaries.insert(key, summary);
+                true
+            }
+            Err(u) => {
+                self.unsupported.push(u);
+                false
+            }
+        }
+    }
+
     /// The function a name refers to, if it names one this pass has a summary
     /// or a record for: a definition of an earlier group, a library function,
-    /// a constructor with fields, a member of the current group, a local `fn`,
-    /// or a `let` bound to one of these or to a lambda. Both a use of the name
-    /// and a `let` that aliases it read this.
+    /// an ordinary built-in, a constructor with fields, a member of the
+    /// current group, a local `fn`, or a `let` bound to one of these or to a
+    /// lambda. Both a use of the name and a `let` that aliases it read this.
     fn fn_named_by(&mut self, value: &Expr) -> Option<FnBinding> {
         let res = self.r.res.get(&value.id).copied()?;
         match res {
@@ -809,6 +828,19 @@ impl<'a> BodyWalker<'a> {
                         Some(FnBinding {
                             target: FnTarget::PrevDef {
                                 target: ValueRef::Ctor(c),
+                                val_expr_id: value.id,
+                            },
+                            anns: Vec::new(),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                ValueRef::Builtin(b) => {
+                    if self.ensure_builtin_summary(b, value.span) {
+                        Some(FnBinding {
+                            target: FnTarget::PrevDef {
+                                target: ValueRef::Builtin(b),
                                 val_expr_id: value.id,
                             },
                             anns: Vec::new(),
@@ -1521,7 +1553,7 @@ impl<'a> BodyWalker<'a> {
                         .get(&val_expr_id)
                         .map(|i| i.args.clone())
                         .unwrap_or_default(),
-                    ValueRef::Ctor(_) => self
+                    ValueRef::Ctor(_) | ValueRef::Builtin(_) => self
                         .t
                         .extra_inst_args
                         .get(&val_expr_id)
@@ -1583,7 +1615,10 @@ impl<'a> BodyWalker<'a> {
                 }
                 QTy::Plain
             }
-            ValueRef::Builtin(b) => self.walk_builtin_ref(e, b),
+            ValueRef::Builtin(_) => {
+                self.note_unsupported("builtin_without_summary", e.span);
+                QTy::Plain
+            }
             ValueRef::Op(o) => {
                 let op = self.r.op(o);
                 let eff = self.r.effect(op.effect);
@@ -1633,106 +1668,6 @@ impl<'a> BodyWalker<'a> {
                 QTy::Plain
             }
         }
-    }
-
-    fn walk_builtin_ref(&mut self, e: &Expr, b: crate::ids::BuiltinId) -> QTy {
-        let bf: &BuiltinFn = &self.r.builtins[b.index()];
-        let is_special = matches!(
-            (bf.module, bf.name),
-            (Some("fs"), "open_read_dir" | "open_write_dir")
-                | (Some("device"), _)
-                | (Some("ad"), _)
-                | (Some("tensor"), "sized" | "refine_shape" | "window")
-                | (Some("ffi"), "close")
-        );
-        if is_special {
-            self.note_unsupported("callback_builtin", e.span);
-            return QTy::Plain;
-        }
-        let wty = &self.t.written_builtins[b.index()];
-        let sc = &self.t.builtin_schemes[b.index()];
-        let WrittenTy::Fn { params: wparams, ret: wret, is_total, row } = wty else {
-            self.note_unsupported("builtin_non_fn", e.span);
-            return QTy::Plain;
-        };
-        if wparams.iter().any(written_contains_fn) || written_contains_fn(wret) {
-            self.note_unsupported("ho_builtin", e.span);
-            return QTy::Plain;
-        }
-        let own = match classify_written_mark(*is_total, row.as_ref(), false) {
-            Ok(m) if m.seed.is_some() => {
-                self.note_unsupported("builtin_may_loop", e.span);
-                return QTy::Plain;
-            }
-            Ok(m) if m.must_finish => QId::FINISHES,
-            // Without a seed and without a promise, the row is open.
-            Ok(_) | Err(_) => {
-                self.note_unsupported("builtin_open_row", e.span);
-                return QTy::Plain;
-            }
-        };
-        let inst_args = self
-            .t
-            .extra_inst_args
-            .get(&e.id)
-            .map(|vs| zonk_tys(self.t, vs))
-            .unwrap_or_default();
-        let params: Vec<(u32, Kind)> = sc.kinds.iter().enumerate().map(|(i, &k)| (i as u32, k)).collect();
-        let line = self.line(e.span);
-        let mut arg_ctx = QualCtx {
-            r: self.r,
-            t: self.t,
-            gen_map: &self.gen_map,
-            must_finish: self.must_finish,
-            source: self.source,
-            span: e.span,
-            line,
-            decl_args: None,
-        };
-        let ty_args = match qualify_type_args(&params, &inst_args, &mut arg_ctx, self.g) {
-            Ok(m) => m,
-            Err(u) => {
-                self.unsupported.push(u);
-                return QTy::Plain;
-            }
-        };
-        let Ty::Fn(ps, rt, _) = &sc.ty else {
-            self.note_unsupported("builtin_non_fn", e.span);
-            return QTy::Plain;
-        };
-        let empty_gen = HashMap::new();
-        let mut ctx = QualCtx {
-            r: self.r,
-            t: self.t,
-            gen_map: &empty_gen,
-            must_finish: self.must_finish,
-            source: self.source,
-            span: e.span,
-            line,
-            decl_args: None,
-        };
-        let mut qps = Vec::with_capacity(ps.len());
-        for p in ps {
-            match qualify_ty(p, None, &mut ctx, self.g)
-                .and_then(|q| q.instantiate(&HashMap::new(), &ty_args, &params, line))
-            {
-                Ok(q) => qps.push(q),
-                Err(u) => {
-                    self.unsupported.push(u);
-                    qps.push(QTy::Plain);
-                }
-            }
-        }
-        let qrt = match qualify_ty(rt, None, &mut ctx, self.g)
-            .and_then(|q| q.instantiate(&HashMap::new(), &ty_args, &params, line))
-        {
-            Ok(q) => q,
-            Err(u) => {
-                self.unsupported.push(u);
-                QTy::Plain
-            }
-        };
-        QTy::Fn { params: qps, ret: Box::new(qrt), own }
     }
 
     fn walk_pipe(&mut self, e: &Expr, lhs: &Expr, rhs: &Expr) -> QTy {

@@ -3,9 +3,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::ids::{CtorId, DefId};
+use crate::ids::{BuiltinId, CtorId, DefId};
 use crate::infer::{ParamFlow, Typed, WrittenKey, WrittenRow, WrittenTy};
-use crate::resolve::{Resolved, ValueRef, DEFAULT_PREFIX};
+use crate::resolve::{BuiltinFn, Resolved, ValueRef, DEFAULT_PREFIX};
 use crate::span::{SourceId, Span};
 use crate::types::{Kind, Ty, TyCon};
 
@@ -536,6 +536,74 @@ pub fn build_lib_fn_summary(
             gen_map,
             source: di.source,
             name_span: f.name_span,
+        },
+        line,
+    )
+}
+
+/// Whether built-in `bf` is a specially checked scoped or domain-specific
+/// built-in whose termination rule is deferred (`callback_builtin`).
+pub fn is_special_builtin(bf: &BuiltinFn) -> bool {
+    matches!(
+        (bf.module, bf.name),
+        (Some("fs"), "open_read_dir" | "open_write_dir")
+            | (Some("device"), _)
+            | (Some("ad"), _)
+            | (Some("tensor"), "sized" | "refine_shape" | "window")
+            | (Some("ffi"), "close")
+    )
+}
+
+/// Build the solved summary of an ordinary built-in function from its
+/// recorded scheme (`Typed.builtin_schemes`) and written marks
+/// (`Typed.written_builtins`). Specially checked built-ins report
+/// `callback_builtin`.
+pub fn build_builtin_summary(
+    r: &Resolved,
+    t: &Typed,
+    b: BuiltinId,
+    line: usize,
+) -> Result<Summary, Unsupported> {
+    let Some(bf) = r.builtins.get(b.index()) else {
+        return Err(Unsupported::new("missing_builtin", line));
+    };
+    if is_special_builtin(bf) {
+        return Err(Unsupported::new("callback_builtin", line));
+    }
+    let Some(wty) = t.written_builtins.get(b.index()) else {
+        return Err(Unsupported::new("missing_written_type", line));
+    };
+    let Some(sc) = t.builtin_schemes.get(b.index()) else {
+        return Err(Unsupported::new("missing_builtin_scheme", line));
+    };
+    let WrittenTy::Fn { params: wparams, ret: wret, is_total, row: wrow } = wty else {
+        return Err(Unsupported::new("builtin_non_fn", line));
+    };
+    let (param_tys, ret_ty) = match &sc.ty {
+        Ty::Fn(ps, rt, _) => (ps.as_slice(), rt.as_ref()),
+        _ => return Err(Unsupported::new("builtin_non_fn", line)),
+    };
+    if wparams.len() != param_tys.len() {
+        return Err(Unsupported::new("callable_param_arity_mismatch", line));
+    }
+    build_fn_decl_summary(
+        r,
+        t,
+        FnDeclSpec {
+            origin: SummaryOrigin::Value(ValueRef::Builtin(b)),
+            param_kinds: &sc.kinds,
+            param_tys,
+            param_spans: vec![Span::DUMMY; param_tys.len()],
+            ret_ty,
+            ret_span: Span::DUMMY,
+            wparams: wparams.iter().map(Some).collect(),
+            wret: Some(wret.as_ref()),
+            is_total: *is_total,
+            wrow: wrow.as_ref(),
+            row_span: Span::DUMMY,
+            gen_map: HashMap::new(),
+            source: r.modules[r.std_module].source,
+            name_span: Span::DUMMY,
         },
         line,
     )
