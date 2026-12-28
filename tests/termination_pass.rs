@@ -5743,15 +5743,14 @@ total fn go() -> Int { let f = handle { let (_, t) = Bin::record(fn() { put(fn()
 
 #[test]
 fn library_functions_with_parametric_effect_labels_are_summarized() {
-    use ker::ids::DefId;
-    use ker::resolve::{DefKind, ValueRef, STD_PRIVATE_SUB};
+    use ker::resolve::DefKind;
     use ker::termination::graph::QId;
     use ker::termination::is_library_def;
     use ker::termination::qty::QTy;
     use ker::termination::summary::{build_lib_fn_summary, Summary};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
-    // Import all embedded std modules so every public library function is loaded.
+    // Import every module of the library, so that each of its functions is loaded.
     let src = "\
 use std::arena
 use std::bigint
@@ -5767,34 +5766,6 @@ fn main() -> Int { 0 }
 ";
     let (checked, _) = check_labels_off(src);
     let (r, t) = (&checked.resolved, &checked.typed);
-    let mut pub_defs: BTreeSet<DefId> = BTreeSet::new();
-    for (m, exports) in r.exports.iter().enumerate() {
-        if m == r.entry_module() {
-            continue;
-        }
-        for &vr in exports.values.values() {
-            match vr {
-                ValueRef::Def(did) if is_library_def(r, did) && r.defs[did.index()].kind == DefKind::Fn => {
-                    pub_defs.insert(did);
-                }
-                _ => {}
-            }
-        }
-    }
-    for (sub, scope) in &r.std_subs {
-        if sub == STD_PRIVATE_SUB {
-            continue;
-        }
-        for &vr in scope.values.values() {
-            match vr {
-                ValueRef::Def(did) if is_library_def(r, did) && r.defs[did.index()].kind == DefKind::Fn => {
-                    pub_defs.insert(did);
-                }
-                _ => {}
-            }
-        }
-    }
-
     let classify = |summary: &Summary| -> &'static str {
         let QTy::Fn { own, .. } = summary.interface else {
             return "non_fn";
@@ -5816,12 +5787,14 @@ fn main() -> Int { 0 }
 
     // By name, the functions of the prelude: the module `std::fs` has a
     // `read_text` of its own beside the prelude's `fs::read_text`.
-    let mut pub_status: BTreeMap<&str, &'static str> = BTreeMap::new();
-    for did in &pub_defs {
-        let def = &r.defs[did.index()];
-        match build_lib_fn_summary(r, t, *did, 1) {
+    let mut status: BTreeMap<&str, &'static str> = BTreeMap::new();
+    for def in &r.defs {
+        if !is_library_def(r, def.id) || def.kind != DefKind::Fn {
+            continue;
+        }
+        match build_lib_fn_summary(r, t, def.id, 1) {
             Ok(summary) if def.module == r.std_module => {
-                pub_status.insert(&def.name, classify(&summary));
+                status.insert(&def.name, classify(&summary));
             }
             Ok(_) => {}
             Err(u) => {
@@ -5831,13 +5804,22 @@ fn main() -> Int { 0 }
         }
     }
 
-    // What each function is follows from its declaration in the prelude: `total`
-    // with a closed row finishes, `total` with an open row follows its row
-    // variable, and a function without `total` may loop.
+    // The functions whose declared types name a label with arguments. What each
+    // one is follows from its declaration in the prelude (`fs::read_text` is
+    // written `fs__read_text` there): `total` with a closed row finishes, `total`
+    // with an open row follows its row variable, and a function without `total`
+    // may loop.
     for (name, expected) in [
         ("attempt", "follows_row_var"),
         ("fs::read_text", "finishes"),
         ("fs::write_text", "finishes"),
+        ("prim__device_check", "finishes"),
+        ("prim__device_compile", "finishes"),
+        ("prim__device_download", "finishes"),
+        ("prim__device_run", "finishes"),
+        ("prim__device_session", "may_loop"),
+        ("prim__device_sync", "finishes"),
+        ("prim__device_upload", "finishes"),
         ("task::cancel", "finishes"),
         ("task::group", "may_loop"),
         ("task::join", "finishes"),
@@ -5849,37 +5831,7 @@ fn main() -> Int { 0 }
         ("task::yield_now", "finishes"),
         ("transactional", "follows_row_var"),
     ] {
-        assert_eq!(pub_status.get(name).copied(), Some(expected), "for {name}");
-    }
-
-    // The library's private functions too. The device helpers are those whose
-    // declared types name a label with arguments.
-    let mut private_status: BTreeMap<&str, &'static str> = BTreeMap::new();
-    for def in &r.defs {
-        if !is_library_def(r, def.id) || def.kind != DefKind::Fn || pub_defs.contains(&def.id) {
-            continue;
-        }
-        match build_lib_fn_summary(r, t, def.id, 1) {
-            Ok(summary) if def.module == r.std_module => {
-                private_status.insert(&def.name, classify(&summary));
-            }
-            Ok(_) => {}
-            Err(u) => {
-                let module = r.modules[def.module].path.join("::");
-                assert!(matches!(u.kind, "default_param" | "extern_fn"), "{module}::{}: {}", def.name, u.kind);
-            }
-        }
-    }
-    for (name, expected) in [
-        ("prim__device_check", "finishes"),
-        ("prim__device_compile", "finishes"),
-        ("prim__device_download", "finishes"),
-        ("prim__device_run", "finishes"),
-        ("prim__device_session", "may_loop"),
-        ("prim__device_sync", "finishes"),
-        ("prim__device_upload", "finishes"),
-    ] {
-        assert_eq!(private_status.get(name).copied(), Some(expected), "for {name}");
+        assert_eq!(status.get(name).copied(), Some(expected), "for {name}");
     }
 }
 
