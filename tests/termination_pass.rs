@@ -479,6 +479,12 @@ fn reports_unsupported_for_deferred_forms() {
         ("trait Boxed[a] { fn id(self: a) -> Int }\nfn f() -> Int { 1 }", "trait_decl"),
         ("fn f(xs: Array[Int]) -> Int { len(xs) }", "trait_method_value"),
         ("total fn f(x: Int) -> Int requires (x > 0) { x }", "contract"),
+        ("type W = W(Int)\ntrait Show2[a] { fn s(self: a) -> Int }\nimpl Show2[W] { fn s(self: W) -> Int { 1 } }\nfn go() -> Int { 1 }", "impl_decl"),
+        ("fn go(xs: Array[Int]) -> Int { xs.len() }", "dot_call"),
+        ("effect E { op(x: Int, y: Int) -> Int }\nfn go() -> Int { handle { h.op(y: 2, x: 1) } as h { op(x, y) => resume(x + y) } }", "default_or_named_args"),
+        ("fn go(x: Int) -> String { \"v={x}\" }", "interp_expr"),
+        ("let top = 1\nfn go() -> Int { 1 }", "top_level_let"),
+        ("test \"t\" { () }\nfn go() -> Int { 1 }", "test_decl"),
     ];
     for (src, expected_kind) in cases {
         let (_, s) = check_labels_off(src);
@@ -3689,18 +3695,6 @@ fn deferred_try_and_parametric_library_fns_report_unsupported() {
         ("fn go() -> Result[Int, String] { with attempt(); 1 }", "parametric_effect"),
         ("fn go() { transactional(fn(b) { b() }, fn() { 1 }) }", "parametric_effect"),
         ("fn go() { fs::read_text(\"a\") }", "parametric_effect"),
-        // Remaining deferred forms across traits, defaults, owners, and literals.
-        ("trait Boxed[a] { fn id(self: a) -> Int }\nfn go() -> Int { 1 }", "trait_decl"),
-        ("type W = W(Int)\ntrait Show2[a] { fn s(self: a) -> Int }\nimpl Show2[W] { fn s(self: W) -> Int { 1 } }\nfn go() -> Int { 1 }", "trait_decl"),
-        ("fn go(xs: Array[Int]) -> Int { xs.len() }", "dot_call"),
-        ("fn f(x: Int = 1) -> Int { x }\nfn go() -> Int { f() }", "default_param"),
-        ("effect E { op(x: Int, y: Int) -> Int }\nfn go() -> Int { handle { h.op(y: 2, x: 1) } as h { op(x, y) => resume(x + y) } }", "default_or_named_args"),
-        ("fn go(x: Int) -> String { \"v={x}\" }", "interp_expr"),
-        ("total fn go() -> Int { assert(true); 1 }", "assert_expr"),
-        ("let top = 1\nfn go() -> Int { 1 }", "top_level_let"),
-        ("test \"t\" { () }\nfn go() -> Int { 1 }", "test_decl"),
-        ("opaque struct Pos { n: Int } invariant n > 0\nfn go() -> Int { 1 }", "type_invariant"),
-        ("fn go(f: total () -> Int ! e) -> Int ! e { f() }", "total_fn_type_open_row"),
     ];
     for (src, expected_kind) in cases {
         let (_, s) = check_labels_off(src);
@@ -3748,6 +3742,98 @@ fn capability_type_with_effect_parameters_keeps_args_and_instance() {
         }
         other => panic!("expected QTy::Con, got {other:?}"),
     }
+}
+
+#[test]
+fn malformed_types_and_rows_are_reported_by_what_is_malformed() {
+    use ker::termination::qty::qualify_effect_row;
+    use ker::types::TyCon;
+
+    let (checked, _) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\ntype Box[a] = Box(a)\nfn main() -> Int { 0 }\n",
+    );
+    let (r, t) = (&checked.resolved, &checked.typed);
+    let bin = r.effects.iter().find(|e| e.name == "Bin").unwrap();
+    let boxed = r.types.iter().find(|ty| ty.name == "Box").unwrap().id;
+    let gen_map = std::collections::HashMap::new();
+    let mut g = Graph::new();
+    let must_finish = g.fresh();
+    let source = r.modules[r.entry_module()].source;
+    let span = ker::span::Span::DUMMY;
+    let mut ctx = QualCtx { r, t, gen_map: &gen_map, must_finish, source, span, line: 1, decl_args: None };
+
+    // One argument too few and one too many. A handle has its instance beside them.
+    let (int, instance) = (Ty::int(), Ty::Rigid(0));
+    for (con, args, kind) in [
+        (TyCon::Adt(boxed), vec![], "malformed_adt_type"),
+        (TyCon::Adt(boxed), vec![int.clone(), int.clone()], "malformed_adt_type"),
+        (TyCon::Cap(bin.id), vec![instance.clone()], "malformed_cap_type"),
+        (TyCon::Cap(bin.id), vec![int.clone(), int.clone(), instance], "malformed_cap_type"),
+        (TyCon::Cont, vec![], "malformed_cont_type"),
+        (TyCon::Cont, vec![int.clone(), int.clone()], "malformed_cont_type"),
+    ] {
+        let ty = Ty::Con(con, args);
+        let got = qualify_ty(&ty, None, &mut ctx, &mut g).err().map(|u| u.kind);
+        assert_eq!(got, Some(kind), "{ty:?}");
+    }
+
+    let label = |name: &str, args: Vec<Ty>, tail: Ty| Ty::RowExt(name.into(), args, Box::new(tail));
+    for (row, kind) in [
+        (label(&bin.label, vec![int.clone(), int.clone()], Ty::RowEmpty), "malformed_effect_label"),
+        (label("NoSuchEffect", vec![int.clone()], Ty::RowEmpty), "unknown_effect_label"),
+        (label(&bin.label, vec![int.clone()], int.clone()), "malformed_effect_row"),
+        (int, "malformed_effect_row"),
+    ] {
+        let got = qualify_effect_row(&row, None, &mut ctx, &mut g).err().map(|u| u.kind);
+        assert_eq!(got, Some(kind), "{row:?}");
+    }
+}
+
+#[test]
+fn handler_records_that_disagree_with_its_effect_report_unsupported() {
+    use ker::infer::{Target, Typed};
+    use ker::resolve::{Resolved, ValueRef};
+
+    let src = "\
+effect Bin[a] { put(x: a) -> Int }
+effect Ask { ask() -> Int }
+fn go() -> Int { handle { h.put(1) } as h { put(x) => resume(x) } }
+";
+    let kinds_after = |change: &dyn Fn(&Resolved, &mut Typed)| -> Vec<&'static str> {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let mut checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        change(&checked.resolved, &mut checked.typed);
+        termination::check(&checked.resolved, &checked.typed, &checked.sources, true)
+            .unsupported
+            .iter()
+            .map(|u| u.kind)
+            .collect()
+    };
+    assert_eq!(kinds_after(&|_, _| {}), Vec::<&str>::new());
+
+    // The label at the `handle` without its argument.
+    let no_args = |_: &Resolved, t: &mut Typed| t.handlers.values_mut().for_each(|h| h.effect_args.clear());
+    assert_eq!(kinds_after(&no_args), vec!["malformed_effect_label"]);
+
+    // No type for `h`, or one that is no handle.
+    let is_cap = |ty: &Ty| matches!(ty, Ty::Con(ker::types::TyCon::Cap(_), _));
+    let no_type = |_: &Resolved, t: &mut Typed| t.binder_types.retain(|_, ty| !is_cap(ty));
+    assert_eq!(kinds_after(&no_type), vec!["missing_binder_type"]);
+    let plain_type = |_: &Resolved, t: &mut Typed| {
+        t.binder_types.values_mut().filter(|ty| is_cap(ty)).for_each(|ty| *ty = Ty::int());
+    };
+    assert!(kinds_after(&plain_type).contains(&"sub_into_plain"));
+
+    // `h.put` recorded as an operation of another effect than that of `h`.
+    let other_op = |r: &Resolved, t: &mut Typed| {
+        let ask = r.effects.iter().find(|e| e.name == "Ask").unwrap().ops[0];
+        t.insts
+            .values_mut()
+            .filter(|inst| matches!(inst.target, Target::Value(ValueRef::Op(_))))
+            .for_each(|inst| inst.target = Target::Value(ValueRef::Op(ask)));
+    };
+    assert!(kinds_after(&other_op).contains(&"cap_op_mismatch"));
 }
 
 #[test]
@@ -4569,12 +4655,20 @@ fn nested_and_separate_parametric_handlers_stay_isolated() {
     );
     assert!(s_behind.is_accepted(), "{s_behind:?}");
 
-    let (_, s_reindex) = check_labels_off(
-        "effect Bin[a] { put(x: a) -> Int }\n\
-         fn swap2(f: () -> Int ! {Bin[b], Bin[a] | e}) -> Int ! {Bin[a], Bin[b] | e} { f() }\n\
-         fn go() -> Int { 1 }\n",
-    );
-    assert!(s_reindex.is_accepted(), "{s_reindex:?}");
+    // `swap2` passes two labels of one effect on in the other order: what is put as a
+    // function reaches the handler that takes functions, which runs it or does not.
+    let swapped = "\
+effect Bin[a] { put(x: a) -> Int }
+fn swap2(f: () -> Int ! {Bin[b], Bin[a] | e}) -> Int ! {Bin[a], Bin[b] | e} { f() }
+fn ints(f: () -> Int ! {Bin[Int] | e}) -> Int ! e { handle { f() } { put(x) => resume(x) } }
+fn fns(f: () -> Int ! {Bin[() -> Int]}) -> Int { handle { f() } { put(x) => resume(x()) } }
+total fn go() -> Int { fns(fn() { ints(fn() { swap2(fn() { put(fn() { while false {}; 1 }) + put(1) }) }) }) }
+";
+    let (_, s_swap_runs) = check_labels_off(swapped);
+    assert!(s_swap_runs.unsupported.is_empty(), "{s_swap_runs:?}");
+    assert_eq!(owner_names(&s_swap_runs), vec!["go"]);
+    let (_, s_swap_drops) = check_labels_off(&swapped.replace("resume(x())", "resume(1)"));
+    assert!(s_swap_drops.is_accepted(), "{s_swap_drops:?}");
 
     // Two uses, two handlers, and two performers stay separate.
     let (_, s_two_uses) = check_labels_off(
@@ -4645,7 +4739,8 @@ fn parametric_label_with_type_params_rows_tuples_and_shared_params() {
     );
     assert_eq!(owner_names(&s_rec_tup), vec!["go"]);
 
-    // Two distinct type parameters stay apart; unifying them connects them.
+    // What two type parameters stand for stays apart, unless a clause passes a
+    // value of the one on as the other.
     let (_, s_two_ok) = check_labels_off(
         "effect Two[a, b] { ctl put(x: a) -> b }\n\
          total fn go() -> Int { let g = handle { let r = put(fn() { while false {}; 1 }); r } { put(x) => resume(fn() { 1 }) }; g() }\n",
@@ -4654,9 +4749,10 @@ fn parametric_label_with_type_params_rows_tuples_and_shared_params() {
 
     let (_, s_two_same) = check_labels_off(
         "effect Two[a, b] { ctl put(x: a) -> b }\n\
-         total fn go() -> Int { let g = handle { let r = put(fn() { 1 }); r } { put(x) => resume(x) }; g() }\n",
+         total fn go() -> Int { let g = handle { let r = put(fn() { while false {}; 1 }); r } { put(x) => resume(x) }; g() }\n",
     );
-    assert!(s_two_same.is_accepted(), "{s_two_same:?}");
+    assert!(s_two_same.unsupported.is_empty(), "{s_two_same:?}");
+    assert_eq!(owner_names(&s_two_same), vec!["go"]);
 
     // One type parameter shared across two values merges their qualifiers.
     let (_, s_shared_pair) = check_labels_off(
@@ -5742,25 +5838,27 @@ fn main() -> Int { 0 }
         ]
     );
 
-    // Every library function across prelude and embedded `std::*` modules:
-    // the same 20 prelude functions (13 user-nameable + 7 `prim__device_*` helpers)
-    // report `parametric_effect`, and no other library function does.
-    let mut all_parametric = Vec::new();
-    let mut prelude_fn_count = 0usize;
-    for def in &r.defs {
-        if !is_library_def(r, def.id) || def.kind != DefKind::Fn {
-            continue;
-        }
-        if def.module == r.std_module {
-            prelude_fn_count += 1;
-        }
-        let kind = build_lib_fn_summary(r, t, def.id, 1).err().map(|u| u.kind);
-        if kind == Some("parametric_effect") {
-            let mod_path = r.modules[def.module].path.join("::");
-            all_parametric.push(format!("{mod_path}::{}", def.name));
-        }
-    }
-    all_parametric.sort();
-    assert_eq!(prelude_fn_count, 202);
-    assert_eq!(all_parametric.len(), 20, "got {all_parametric:?}");
+    // Beside these, only helpers that no program can name have such a type.
+    let mut private_parametric: Vec<String> = r
+        .defs
+        .iter()
+        .filter(|def| is_library_def(r, def.id) && def.kind == DefKind::Fn && !pub_defs.contains(&def.id))
+        .filter(|def| {
+            build_lib_fn_summary(r, t, def.id, 1).is_err_and(|u| u.kind == "parametric_effect")
+        })
+        .map(|def| format!("{}::{}", r.modules[def.module].path.join("::"), def.name))
+        .collect();
+    private_parametric.sort();
+    assert_eq!(
+        private_parametric,
+        vec![
+            "std::prim__device_check",
+            "std::prim__device_compile",
+            "std::prim__device_download",
+            "std::prim__device_run",
+            "std::prim__device_session",
+            "std::prim__device_sync",
+            "std::prim__device_upload",
+        ]
+    );
 }
