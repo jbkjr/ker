@@ -436,6 +436,38 @@ total fn run_pure(t: PureTask) -> Int {
 }
 
 #[test]
+fn reads_underscore_row_argument_as_open_row() {
+    // `_` for an alias's row parameter writes no promise: the row is open.
+    let src = "\
+alias Cb[e] = () -> Int ! e
+alias Out[e] = {Stdout | e}
+fn spin() -> Int {
+    while false {}
+    1
+}
+total fn keep(k: Cb[_]) -> Int {
+    1
+}
+total fn run(k: Cb[_]) -> Int ! {Out[_]} {
+    k()
+}
+total fn keeps() -> Int {
+    keep(spin)
+}
+fn plain() -> Int ! {Stdout} {
+    run(spin)
+}
+total fn runs() -> Int ! {Stdout} {
+    run(spin)
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), ["runs"], "expected only runs to object: {:?}", s.objections);
+    assert_eq!(s.objections[0].seed.kind, SeedKind::While);
+}
+
+#[test]
 fn reports_unsupported_for_deferred_forms() {
     let cases = [
         ("fn f() { var x = 1; x = 2; x }", "var_stmt"),

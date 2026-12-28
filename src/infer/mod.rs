@@ -200,16 +200,17 @@ impl WrittenTy {
 #[derive(Clone, Debug)]
 pub enum WrittenArg {
     Ty(WrittenTy),
-    /// A row-kinded argument (`e` in `Job[e]`, or `None` for `_`).
-    Row(Option<Ty>),
+    /// A row-kinded argument: the row variable written (`e` in `Job[e]`), or
+    /// the variable that stands for a written `_`. Either way the row it is
+    /// used in is open.
+    Row(Ty),
 }
 
 impl WrittenArg {
     pub(super) fn zonk(&mut self, z: &mut impl FnMut(&Ty) -> Ty) {
         match self {
             WrittenArg::Ty(wt) => wt.zonk(z),
-            WrittenArg::Row(Some(t)) => *t = z(t),
-            WrittenArg::Row(None) => {}
+            WrittenArg::Row(t) => *t = z(t),
         }
     }
 }
