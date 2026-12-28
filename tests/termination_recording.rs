@@ -5,7 +5,7 @@
 
 use ker::ast::{ExprKind, ItemKind, Stmt};
 use ker::driver;
-use ker::infer::{LoopKind, LoopOwner, Typed, WrittenArg, WrittenKey, WrittenTy};
+use ker::infer::{LoopKind, LoopOwner, ParamFlow, Typed, WrittenArg, WrittenKey, WrittenTy};
 use ker::types::{Ty, TyCon, DIVERGE};
 
 fn parse_one(src: &str) -> driver::Frontend {
@@ -227,4 +227,58 @@ fn main() -> Int { spin() }
         off.typed.loop_sites.iter().any(|s| s.kind == LoopKind::While),
         "labels-off check must still record the while loop site"
     );
+}
+
+#[test]
+fn param_flow_records_type_parameter_directions() {
+    let src = r#"
+type Box[a] = Box(a)
+type Sink[a] = Sink((a) -> Int)
+type Both[a] = Both(a, (a) -> Int)
+type K[a] = K(((a) -> Int) -> Int)
+type Tag[a] = Tag(Int)
+type Chain[a] = End | Link(Chain[a])
+type GiveChain[a] = GiveChain(a, Chain[a])
+struct Hold[a] { cell: Shared[a] }
+effect Eff[a] { op(x: a) -> Int }
+type RowArg[a] = RowArg(() -> Int ! {Eff[a]})
+type L[a] = Nil | Cons(a, L[a])
+type A[a] = MkA(B[a]) | StopA
+type B[a] = MkB(A[a], (a) -> Int)
+"#;
+    let checked = driver::check(parse_one(src));
+    assert!(
+        !checked.diagnostics.iter().any(|d| d.is_error()),
+        "unexpected errors: {:?}",
+        checked.diagnostics
+    );
+
+    let flow_of = |name: &str, std_only: bool| -> &[ParamFlow] {
+        let ti = checked
+            .resolved
+            .types
+            .iter()
+            .find(|t| t.name == name && checked.resolved.modules[t.module].is_std() == std_only)
+            .unwrap_or_else(|| panic!("missing type {name} (std={std_only})"));
+        &checked.typed.param_flow[ti.id.index()]
+    };
+
+    let gives = ParamFlow { gives: true, takes: false };
+    let takes = ParamFlow { gives: false, takes: true };
+    let both = ParamFlow { gives: true, takes: true };
+
+    assert_eq!(flow_of("Box", false), &[gives]);
+    assert_eq!(flow_of("Sink", false), &[takes]);
+    assert_eq!(flow_of("Both", false), &[both]);
+    assert_eq!(flow_of("K", false), &[gives]);
+    assert_eq!(flow_of("Tag", false), &[both]);
+    assert_eq!(flow_of("Chain", false), &[both]);
+    assert_eq!(flow_of("GiveChain", false), &[both]);
+    assert_eq!(flow_of("Hold", false), &[both]);
+    assert_eq!(flow_of("RowArg", false), &[both]);
+    assert_eq!(flow_of("L", false), &[gives]);
+    assert_eq!(flow_of("A", false), &[takes]);
+    assert_eq!(flow_of("B", false), &[takes]);
+    assert_eq!(flow_of("Dict", true), &[gives, gives]);
+    assert_eq!(flow_of("Shared", true), &[both]);
 }

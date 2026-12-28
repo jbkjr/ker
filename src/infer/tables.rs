@@ -666,6 +666,7 @@ impl<'r> Infer<'r> {
         (self.out.nested_types, self.out.recursive_types) = payload::classify(r, &self.out.ctor_schemes);
         let ops = &self.out.op_schemes;
         let polarity = super::polarity::Polarities::new(r, &self.out.ctor_schemes, ops);
+        self.out.param_flow = super::polarity::param_flow(r, &self.out.ctor_schemes, ops);
         let contains = super::polarity::Contains::new(r, &self.out.ctor_schemes, ops, &polarity);
         let negative: Vec<TypeId> = r.types.iter().filter(|t| t.builtin.is_none() && contains.negatively_recursive(t.id)).map(|t| t.id).collect();
         let self_ref: Vec<EffectId> =
