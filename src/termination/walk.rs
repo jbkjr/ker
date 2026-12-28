@@ -1370,8 +1370,9 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Extract `(key_qty, val_qty)` from the arguments of a prelude `Dict[k, v]`,
-    /// reporting `malformed_dict_type` if they do not hold two type entries.
+    /// Extract `(key_qty, val_qty)` from the arguments of a map type (`Dict` or
+    /// `SortedDict`), reporting `malformed_dict_type` if they do not hold two
+    /// type entries.
     fn dict_key_val(&mut self, args: &QArgs, span: Span) -> Option<(QTy, QTy)> {
         match (args.nodes.first(), args.nodes.get(1)) {
             (Some(QArg::Ty(k)), Some(QArg::Ty(v))) => Some((k.clone(), v.clone())),
@@ -1379,23 +1380,6 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("malformed_dict_type", span);
                 None
             }
-        }
-    }
-
-    /// Extract `(key_qty, val_qty)` from a qualified prelude `Dict[k, v]`,
-    /// returning `None` if `qty` is not a prelude `Dict`.
-    fn dict_parts(&mut self, qty: &QTy, span: Span) -> Option<(QTy, QTy)> {
-        match qty {
-            QTy::Con { con: TyCon::Adt(tid), args } if is_prelude_dict(self.r, *tid) => {
-                self.dict_key_val(args, span)
-            }
-            QTy::Plain
-            | QTy::Param(_)
-            | QTy::Fn { .. }
-            | QTy::Tuple(_)
-            | QTy::Array(_)
-            | QTy::Record(_)
-            | QTy::Con { .. } => None,
         }
     }
 
@@ -2091,10 +2075,19 @@ impl<'a> BodyWalker<'a> {
                 if self.unsupported.len() > prev_unsup {
                     return QTy::Plain;
                 }
-                let Some((key_qty, val_qty)) = self.dict_parts(&res, e.span) else {
-                    if self.unsupported.len() == prev_unsup {
-                        self.note_unsupported("dict_lit_non_dict", e.span);
+                let Some((key_qty, val_qty)) = (match &res {
+                    QTy::Con { con: TyCon::Adt(_), args } => self.dict_key_val(args, e.span),
+                    QTy::Plain
+                    | QTy::Param(_)
+                    | QTy::Fn { .. }
+                    | QTy::Tuple(_)
+                    | QTy::Array(_)
+                    | QTy::Record(_)
+                    | QTy::Con { .. } => {
+                        self.note_unsupported("malformed_dict_type", e.span);
+                        None
                     }
+                }) else {
                     return QTy::Plain;
                 };
                 if entries.is_empty() {

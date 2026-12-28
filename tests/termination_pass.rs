@@ -2127,7 +2127,6 @@ total fn go() -> Int {
 #[test]
 fn deferred_library_and_dict_forms_report_unsupported() {
     let cases = [
-        ("fn go() -> SortedDict[String, Int] { [\"a\": 1] }", "dict_lit_non_dict"),
         ("fn go() { let g = ad::grad(fn(x: Float) { x }); let _ = g(1.0) }", "callback_builtin"),
     ];
     for (src, expected_kind) in cases {
@@ -6453,4 +6452,32 @@ fn trait_indexing_and_multi_step_places_route_through_index_methods() {
         let (_, s) = check_labels_off(src);
         assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
     }
+}
+
+#[test]
+fn dict_literal_typed_as_sorted_dict_checks_entries_and_keys() {
+    assert_objection(
+        "\
+fn spin() -> Int { while false {}; 1 }
+total fn t() -> Int { let d: SortedDict[Int, Int] = [1: spin()]; len(d) }
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+fn spin() -> Int { while false {}; 1 }
+fn u() -> SortedDict[Int, total () -> Int] { [1: spin] }
+",
+        &["u"],
+        Some(SeedKind::While),
+    );
+    let ok = "fn u() -> Int { let d: SortedDict[Int, Int] = [1: 2]; len(d) }\n";
+    assert!(check_labels_off(ok).1.is_accepted());
+    let key_fn = "\
+type Ph[a] = Ph(Int) derive(Eq, Ord)
+fn tag(f: a) -> Ph[a] { Ph(1) }
+fn u() -> SortedDict[Ph[() -> Int], Int] { [tag(fn() { 1 }): 1] }
+";
+    assert!(check_labels_off(key_fn).1.unsupported.iter().any(|u| u.kind == "trait_fn_type"));
 }
