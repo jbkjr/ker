@@ -638,15 +638,17 @@ impl<'a> QualCtx<'a> {
 /// Read an effect row into its unnamed labels with arguments and its row
 /// variable.
 ///
-/// Drops internal labels nobody writes (`Diverge`, `Foreign~unsync`, and the
-/// captured `var` effect). When `written` is given, verifies that the written
-/// prefix matches the leading labels of `row` in name and arity (and that a
-/// closed written row has no extra labels) before reading marks onto the
-/// written prefix only; labels brought by a solved open tail are read without
-/// marks. In a declaration read without a body the row's variable brings the
-/// labels and the variable of the row it stands for (`decl_effect_row`).
-/// Labels without arguments and instanced labels of named handlers are
-/// skipped.
+/// Drops the labels that a written row does not list: `Foreign~unsync` and the
+/// captured `var` effect, which nobody writes, and `Diverge`, which can be
+/// written but is kept apart (`WrittenRow::has_diverge`). Labels without
+/// arguments and instanced labels of named handlers are skipped.
+///
+/// When `written` is given, verifies that the written prefix matches the leading
+/// labels of `row` in name and arity (and that a closed written row has no extra
+/// labels) before reading marks onto the written prefix only; labels brought by a
+/// solved open tail are read without marks. In a declaration read without a body
+/// the row's variable brings the labels and the variable of the row it stands for
+/// (`decl_effect_row`).
 pub fn qualify_effect_row(
     row: &Ty,
     written: Option<&WrittenRow>,

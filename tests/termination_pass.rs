@@ -4214,7 +4214,24 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     g.seed(c0, seed);
     assert!(LoopReach::of(&g).first_seed_to(a_int).is_some());
 
-    // 6. Target identity mismatch, missing ambient label, and unsettled Ty::Var ambiguity.
+    // 6. Two entries for the effect of a label: neither is taken.
+    let mut g = Graph::new();
+    let (_, lc0) = mk_label(&mut g, Ty::int());
+    let (_, la0) = mk_label(&mut g, Ty::int());
+    let entry = RowCoercion {
+        amb: vec![mk_el(Ty::int())],
+        callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(0))],
+        has_tail: false,
+    };
+    let callee = ERow { labels: vec![lc0], tail: None };
+    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la0], tail: None }));
+    let link = |entries: &[RowCoercion], g: &mut Graph| {
+        link_effect_row(&callee, &ambient, entries, &identity, &[], EdgeWhy::Call(Span::DUMMY), g)
+    };
+    assert_eq!(link(&[entry.clone()], &mut g), Ok(()));
+    assert_eq!(link(&[entry.clone(), entry], &mut g), Err("duplicate_row_coercion"));
+
+    // 7. Target identity mismatch, missing ambient label, and unsettled Ty::Var ambiguity.
     let mut g = Graph::new();
     let (_, lc_int) = mk_label(&mut g, Ty::int());
     let (_, la_str) = mk_label(&mut g, Ty::string());
