@@ -247,19 +247,33 @@ impl<'r> Infer<'r> {
 
     /// A `total` function's own effects never hold `Diverge`: `total` says
     /// that it finishes, `Diverge` that it may not. `own` is what its
-    /// declaration (or a function type) in module `m` says they are, and
-    /// `at` is where. `Diverge@s` is `Diverge` here too.
+    /// declaration in module `m` says they are, and `at` is where.
+    /// `Diverge@s` is `Diverge` here too.
     pub(super) fn check_total_effects(&mut self, m: usize, own: &Ty, at: Span) {
         if self.labels_off() {
             return;
         }
         if own.row_parts().0.iter().any(|(l, _)| label_base(l).0 == DIVERGE) {
-            let msg = "`total` says that this function always finishes, but `Diverge` among its effects says that it may run forever. The two can't stand together.";
-            let d = self.error_in(m, "E_NOT_TOTAL", at, msg);
-            d.hint = Some("Drop `Diverge` from the effects if the function always finishes, or drop `total` if it may run forever.".into());
-            let row = (d.source, at);
-            self.refused_rows.push(row);
+            self.refuse_total_with_diverge(m, at);
         }
+    }
+
+    /// The same for a function type and for what a trait method declares,
+    /// whatever any implementation of it does, from the row as written:
+    /// `written` records a `Diverge` whether or not the row's type keeps the
+    /// label, so this holds with labels off too.
+    pub(super) fn check_total_written(&mut self, m: usize, written: &super::WrittenRow, at: Span) {
+        if written.has_diverge {
+            self.refuse_total_with_diverge(m, at);
+        }
+    }
+
+    fn refuse_total_with_diverge(&mut self, m: usize, at: Span) {
+        let msg = "`total` says that this function always finishes, but `Diverge` among its effects says that it may run forever. The two can't stand together.";
+        let d = self.error_in(m, "E_NOT_TOTAL", at, msg);
+        d.hint = Some("Drop `Diverge` from the effects if the function always finishes, or drop `total` if it may run forever.".into());
+        let row = (d.source, at);
+        self.refused_rows.push(row);
     }
 
     /// The innermost callable enclosing the current expression.

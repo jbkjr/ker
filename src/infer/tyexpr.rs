@@ -400,8 +400,8 @@ impl<'r> Infer<'r> {
                 if budget.stopped {
                     return (Ty::Error, WrittenTy::Opaque(Ty::Error));
                 }
-                if let (true, Some(rw)) = (*is_total, written) {
-                    self.check_total_effects(m, &row, rw.span);
+                if let (true, Some(rw), Some(wrw)) = (*is_total, written, &wrow) {
+                    self.check_total_written(m, wrw, rw.span);
                 }
                 let row = if *is_total || written.is_some() || self.labels_off() { row } else { Ty::RowExt(DIVERGE.into(), vec![], Box::new(row)) };
                 (Ty::Fn(p, Box::new(r), Box::new(row)), WrittenTy::Fn { params: wp, ret: Box::new(wr), is_total: *is_total, row: wrow })

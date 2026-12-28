@@ -584,10 +584,10 @@ impl<'r> Infer<'r> {
                     }
                     None => (Ty::RowEmpty, None),
                 };
-                self.out.written_methods.insert((t.id, i as u32), super::WrittenMethod { params: wparams, ret: wret, row: wrow, is_total: m.is_total });
-                if let (true, Some(rw)) = (m.is_total, &m.row) {
-                    self.check_total_effects(t.module, &row, rw.span);
+                if let (true, Some(rw), Some(wrw)) = (m.is_total, &m.row, &wrow) {
+                    self.check_total_written(t.module, wrw, rw.span);
                 }
+                self.out.written_methods.insert((t.id, i as u32), super::WrittenMethod { params: wparams, ret: wret, row: wrow, is_total: m.is_total });
                 // Hidden `Diverge` (PLAN_V1 §1.3): an unmarked trait method
                 // may diverge; `total fn` promises termination.
                 if !m.is_total && !self.labels_off() {
