@@ -1,7 +1,7 @@
 //! Solved function summaries for top-level definitions, local `fn`s, and
 //! lambdas.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ids::CtorId;
 use crate::infer::{ParamFlow, Typed};
@@ -10,7 +10,7 @@ use crate::span::Span;
 use crate::types::{Kind, Ty, TyCon};
 
 use super::graph::{BfsTree, EdgeWhy, Graph, QId, SeedInfo, StampBfs, SummaryOrigin};
-use super::qty::{declared_field, qualify_type_args, Dir, QArg, QTy, QualCtx};
+use super::qty::{declared_field, qualify_type_args, Dir, QArg, QRow, QTy, QualCtx};
 use super::Unsupported;
 
 /// One interface qualifier slot of a callable summary, recording whether the
@@ -279,7 +279,9 @@ pub fn build_ctor_summary(
         match kind {
             Kind::Type => decl_args.push(QArg::Ty(QTy::Param(i as u32))),
             Kind::EffectRow => decl_args.push(QArg::EffectRow(cg.fresh())),
-            Kind::RecordRow => return Err(Unsupported::new("record_type", line)),
+            Kind::RecordRow => {
+                decl_args.push(QArg::RecordRow(QRow { fields: BTreeMap::new(), tail: Some(i as u32) }))
+            }
         }
     }
 
