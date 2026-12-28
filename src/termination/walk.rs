@@ -18,8 +18,8 @@ use crate::types::{field_label, Kind, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, HandlerPart, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
-    classify_written_mark, declared_field, declared_op_params, declared_op_result, qualify_ty,
-    zonk_ty, zonk_tys, Dir, QArg, QRow, QTy, QualCtx,
+    classify_written_mark, declared_field, declared_op_type, qualify_ty, zonk_ty, zonk_tys, Dir,
+    OpSlot, QArg, QRow, QTy, QualCtx,
 };
 use super::sub::sub;
 use super::summary::{
@@ -2195,7 +2195,10 @@ impl<'a> BodyWalker<'a> {
             line,
             decl_args: None,
         };
-        match declared_op_params(op, &decl_args, &ctx, self.g) {
+        let params = (0..self.r.op(op).sig.params.len())
+            .map(|i| declared_op_type(op, OpSlot::Operand(i), &decl_args, &ctx, self.g))
+            .collect();
+        match params {
             Ok(ps) => Some(ps),
             Err(u) => {
                 self.unsupported.push(u);
@@ -2510,7 +2513,7 @@ impl<'a> BodyWalker<'a> {
             line,
             decl_args: None,
         };
-        let res_param = match declared_op_result(info.op, &decl_args, &ctx, self.g) {
+        let res_param = match declared_op_type(info.op, OpSlot::Result, &decl_args, &ctx, self.g) {
             Ok(q) => q,
             Err(u) => {
                 self.unsupported.push(u);

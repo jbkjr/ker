@@ -882,59 +882,23 @@ pub fn declared_field(
     qualify_ty(field_ty, Some(wfield), &mut field_ctx, g)
 }
 
-/// Qualify the declared operand types of effect operation `op` at `args`.
-///
-/// Seeds written in the operation's declaration are reported at the parameter's
-/// declaration span; written marks are held against `ctx.must_finish`;
-/// unsupported forms are reported at `ctx.line`.
-pub fn declared_op_params(
-    op: OpId,
-    args: &[QArg],
-    ctx: &QualCtx<'_>,
-    g: &mut Graph,
-) -> Result<Vec<QTy>, Unsupported> {
-    let sc = ctx
-        .t
-        .op_schemes
-        .get(op.index())
-        .ok_or_else(|| Unsupported::new("missing_op_scheme", ctx.line))?;
-    let param_tys = match &sc.ty {
-        Ty::Fn(ps, _, _) => ps,
-        _ => return Err(Unsupported::new("malformed_op_scheme", ctx.line)),
-    };
-    let (wparams, _) = ctx
-        .t
-        .written_ops
-        .get(op.index())
-        .ok_or_else(|| Unsupported::new("missing_written_type", ctx.line))?;
-    if param_tys.len() != wparams.len() {
-        return Err(Unsupported::new("written_shape_mismatch", ctx.line));
-    }
-    let op_info = ctx.r.op(op);
-    let eff = ctx.r.effect(op_info.effect);
-    let source = ctx.r.modules[eff.module].source;
-    let empty_gen = HashMap::new();
-    let mut out = Vec::with_capacity(param_tys.len());
-    for (i, (pt, wp)) in param_tys.iter().zip(wparams.iter()).enumerate() {
-        let span = op_info.sig.params.get(i).map(|(_, te)| te.span()).unwrap_or(op_info.sig.span);
-        let mut op_ctx = QualCtx {
-            r: ctx.r,
-            t: ctx.t,
-            gen_map: &empty_gen,
-            must_finish: ctx.must_finish,
-            source,
-            span,
-            line: ctx.line,
-            decl_args: Some(args),
-        };
-        out.push(qualify_ty(pt, Some(wp), &mut op_ctx, g)?);
-    }
-    Ok(out)
+/// One place in the declaration of an effect operation that holds a type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpSlot {
+    /// The operand at this index.
+    Operand(usize),
+    Result,
 }
 
-/// Qualify the declared result type of effect operation `op` at `args`.
-pub fn declared_op_result(
+/// Qualify the type declared at `slot` of effect operation `op`, at the
+/// arguments `args` for the variables of its scheme.
+///
+/// Seeds written in the type are reported where the type is written; written
+/// marks are held against `ctx.must_finish`; unsupported forms are reported at
+/// `ctx.line`.
+pub fn declared_op_type(
     op: OpId,
+    slot: OpSlot,
     args: &[QArg],
     ctx: &QualCtx<'_>,
     g: &mut Graph,
@@ -944,40 +908,32 @@ pub fn declared_op_result(
         .op_schemes
         .get(op.index())
         .ok_or_else(|| Unsupported::new("missing_op_scheme", ctx.line))?;
-    let ret_ty = match &sc.ty {
-        Ty::Fn(_, rt, _) => rt.as_ref(),
-        _ => return Err(Unsupported::new("malformed_op_scheme", ctx.line)),
+    let Ty::Fn(params, ret, _) = &sc.ty else {
+        return Err(Unsupported::new("malformed_op_scheme", ctx.line));
     };
-    let (_, wret) = ctx
+    let (wparams, wret) = ctx
         .t
         .written_ops
         .get(op.index())
         .ok_or_else(|| Unsupported::new("missing_written_type", ctx.line))?;
-    let op_info = ctx.r.op(op);
-    let eff = ctx.r.effect(op_info.effect);
+    let oi = ctx.r.op(op);
+    let (ty, written, span) = match slot {
+        OpSlot::Operand(i) => match (params.get(i), wparams.get(i), oi.sig.params.get(i)) {
+            (Some(ty), Some(written), Some((_, te))) => (ty, written, te.span()),
+            _ => return Err(Unsupported::new("missing_op_operand", ctx.line)),
+        },
+        OpSlot::Result => (ret.as_ref(), wret, oi.sig.ret.span()),
+    };
     let empty_gen = HashMap::new();
-    let mut op_ctx = QualCtx {
+    let mut slot_ctx = QualCtx {
         r: ctx.r,
         t: ctx.t,
         gen_map: &empty_gen,
         must_finish: ctx.must_finish,
-        source: ctx.r.modules[eff.module].source,
-        span: op_info.sig.ret.span(),
+        source: ctx.r.modules[ctx.r.effect(oi.effect).module].source,
+        span,
         line: ctx.line,
         decl_args: Some(args),
     };
-    qualify_ty(ret_ty, Some(wret), &mut op_ctx, g)
-}
-
-/// Qualify both the declared operand types and result type of effect operation
-/// `op` at `args`.
-pub fn declared_op_types(
-    op: OpId,
-    args: &[QArg],
-    ctx: &QualCtx<'_>,
-    g: &mut Graph,
-) -> Result<(Vec<QTy>, QTy), Unsupported> {
-    let params = declared_op_params(op, args, ctx, g)?;
-    let ret = declared_op_result(op, args, ctx, g)?;
-    Ok((params, ret))
+    qualify_ty(ty, Some(written), &mut slot_ctx, g)
 }

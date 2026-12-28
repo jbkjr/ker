@@ -11,8 +11,8 @@ use crate::types::{Kind, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, LoopReach, QId, Reached, Search, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
-    check_effect_row_ty, classify_written_mark, declared_field, declared_op_types, qualify_ty,
-    qualify_type_args, zonk_ty, zonk_tys, Dir, QArg, QRow, QTy, QualCtx,
+    check_effect_row_ty, classify_written_mark, declared_field, declared_op_type, qualify_ty,
+    qualify_type_args, zonk_ty, zonk_tys, Dir, OpSlot, QArg, QRow, QTy, QualCtx,
 };
 use super::Unsupported;
 
@@ -752,7 +752,11 @@ pub fn build_op_summary(
         line,
         decl_args: None,
     };
-    let (qparams, qret) = declared_op_types(op, &decl_args, &ctx, &mut cg)?;
+    let mut qparams = Vec::with_capacity(op_info.sig.params.len());
+    for i in 0..op_info.sig.params.len() {
+        qparams.push(declared_op_type(op, OpSlot::Operand(i), &decl_args, &ctx, &mut cg)?);
+    }
+    let qret = declared_op_type(op, OpSlot::Result, &decl_args, &ctx, &mut cg)?;
 
     let interface = QTy::Fn {
         params: qparams,
