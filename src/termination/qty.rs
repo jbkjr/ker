@@ -445,11 +445,11 @@ pub struct QualCtx<'a> {
 }
 
 impl<'a> QualCtx<'a> {
-    /// Check that a written row contains no parametric effect label arguments,
-    /// passing over the captured `var` effect.
+    /// Check that a written row contains no parametric effect label arguments.
+    /// The captured `var` effect has no exception here: no program can write it.
     pub fn check_written_row(&self, wr: &WrittenRow) -> Result<(), Unsupported> {
-        for (label, args) in &wr.labels {
-            if !args.is_empty() && !is_local_state_label(self.r, label) {
+        for (_, args) in &wr.labels {
+            if !args.is_empty() {
                 return Err(Unsupported::new("parametric_effect", self.line));
             }
         }
