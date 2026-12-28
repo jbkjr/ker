@@ -6327,6 +6327,10 @@ fn trait_goals_carrying_qualifiers_report_trait_fn_type() {
         "fn u(f: () -> Int) -> () -> Int where Neg[() -> Int] { -f }\n",
         // Compound assignment `+=` at a function type.
         "fn u(f: () -> Int) -> () -> Int where Add[() -> Int] { var x = f; x += f; x }\n",
+        // Equality comparison at a type carrying a function.
+        "type Ph[a] = Ph(Int) derive(Eq, Ord)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> Bool { tag(fn() { 1 }) == tag(fn() { 2 }) }\n",
+        // Ordering comparison at a type carrying a function.
+        "type Ph[a] = Ph(Int) derive(Eq, Ord)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> Bool { tag(fn() { 1 }) < tag(fn() { 2 }) }\n",
     ];
     for src in cases {
         let (_, s) = check_labels_off(src);
@@ -6408,6 +6412,8 @@ total fn t(x: a) -> a where Add[a], FromInt[a] { let _ = spin(); x + 1 }
         "total fn t(x: a) -> a where Neg[a], Real[a] { -(x * x) }\n",
         "total fn t(x: a) -> a where Add[a], FromInt[a] { x + 1 }\n",
         "total fn t(x: a) -> a where Mul[a], FromFloat[a] { x * 0.5 }\n",
+        "total fn t(x: a, y: a) -> Bool where Eq[a] { x == y }\n",
+        "total fn t(x: a, y: a) -> Bool where Ord[a] { x < y }\n",
     ] {
         let (_, s) = check_labels_off(src);
         assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);

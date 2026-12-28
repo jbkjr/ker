@@ -2366,17 +2366,31 @@ impl<'a> BodyWalker<'a> {
         let lq = self.walk_expr(lhs);
         let rq = self.walk_expr(rhs);
         match op {
-            BinOp::And | BinOp::Or => QTy::Plain,
+            BinOp::And | BinOp::Or | BinOp::Mod => QTy::Plain,
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                if lq.contains_fn() || rq.contains_fn() {
-                    self.note_unsupported("binary_non_plain", e.span);
+                let is_compare = self
+                    .t
+                    .insts
+                    .get(&e.id)
+                    .is_some_and(|inst| matches!(inst.target, Target::Compare(_)));
+                if !is_compare {
+                    self.note_unsupported("compare_missing_inst", e.span);
+                    return QTy::Plain;
                 }
-                QTy::Plain
-            }
-            BinOp::Mod => {
-                // Floored `%` is a primitive `Int` operator (no trait instance).
-                if lq.contains_fn() || rq.contains_fn() {
-                    self.note_unsupported("binary_non_plain", e.span);
+                let Some(lhs_ty) = self.expr_ty(lhs.id, lhs.span) else {
+                    return QTy::Plain;
+                };
+                let (tr_name, m_name) =
+                    if matches!(op, BinOp::Eq | BinOp::Ne) { ("Eq", "eq") } else { ("Ord", "cmp") };
+                if let Some((tr, mi)) = self.std_method(tr_name, m_name, e.span) {
+                    let _ = self.call_method(
+                        tr,
+                        mi,
+                        &[lhs_ty],
+                        &[(lq, lhs.span), (rq, rhs.span)],
+                        Some(e.id),
+                        e.span,
+                    );
                 }
                 QTy::Plain
             }
@@ -2388,6 +2402,35 @@ impl<'a> BodyWalker<'a> {
                 QTy::Plain
             }
             BinOp::Pipe => unreachable!("handled in walk_expr"),
+        }
+    }
+
+    /// Look up a standard-library trait by name in the prelude scope.
+    fn std_trait(&mut self, name: &str, span: Span) -> Option<TraitId> {
+        match self.r.scopes[self.r.std_module].traits.get(name).copied() {
+            Some(tr) => Some(tr),
+            None => {
+                self.note_unsupported("missing_std_trait", span);
+                None
+            }
+        }
+    }
+
+    /// Look up a method of a standard-library trait by name in the prelude
+    /// scope.
+    fn std_method(
+        &mut self,
+        trait_name: &str,
+        method_name: &str,
+        span: Span,
+    ) -> Option<(TraitId, u32)> {
+        let tr = self.std_trait(trait_name, span)?;
+        match self.r.trait_(tr).methods.iter().position(|m| m.name == method_name) {
+            Some(mi) => Some((tr, mi as u32)),
+            None => {
+                self.note_unsupported("missing_trait_method", span);
+                None
+            }
         }
     }
 
