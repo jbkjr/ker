@@ -493,6 +493,8 @@ impl<'a> BodyWalker<'a> {
         self.ambient_row_index = saved.1;
     }
 
+    /// Link `callee_row`'s labels into the current ambient row at a call,
+    /// indexing `self.ambient_row` lazily and applying any recorded coercions.
     fn link_row(&mut self, call_id: Option<NodeId>, callee_row: &ERow, span: Span) {
         if callee_row.labels.is_empty() {
             return;
@@ -1075,15 +1077,8 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// The function an expression names, if it names one this pass has a
-    /// summary or a record for: a definition of an earlier group, a library
-    /// function, an ordinary built-in, a constructor with fields, an effect
-    /// operation (`op`, or `h.op` on a named handler), a member of the current
-    /// group, a local `fn`, or a `let` bound to one of these or to a lambda.
-    /// Both a use of the name and a `let` that aliases it read this.
-    ///
-    /// For `h.op` the base `h` is walked here, once, so a caller that gets a
-    /// binding must not walk it again.
+    /// Qualify an effect's type/row arguments in the current scope, recording
+    /// any unsupported error and returning empty arguments on failure.
     fn qualify_effect_args(&mut self, args: &[Ty], kinds: &[Kind], span: Span) -> QArgs {
         let line = self.line(span);
         let mut ctx = QualCtx {
@@ -1105,6 +1100,15 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    /// The function an expression names, if it names one this pass has a
+    /// summary or a record for: a definition of an earlier group, a library
+    /// function, an ordinary built-in, a constructor with fields, an effect
+    /// operation (`op`, or `h.op` on a named handler), a member of the current
+    /// group, a local `fn`, or a `let` bound to one of these or to a lambda.
+    /// Both a use of the name and a `let` that aliases it read this.
+    ///
+    /// For `h.op` the base `h` is walked here, once, so a caller that gets a
+    /// binding must not walk it again.
     fn fn_named_by(&mut self, value: &Expr) -> Option<FnBinding> {
         if let ExprKind::Field(base, ..) = &value.kind {
             let op @ ValueRef::Op(op_id) = self.cap_op(value)? else {
@@ -3053,6 +3057,9 @@ impl<'a> BodyWalker<'a> {
     }
 }
 
+/// Match an operation scheme type against its concrete clause type to record
+/// what each of the operation's own quantified variables (`Gen(i)` with
+/// `i >= eff_params`) stands for in that clause.
 fn match_gen_tys(scheme: &Ty, actual: &Ty, eff_params: usize, out: &mut [Option<Ty>]) {
     match (scheme, actual) {
         (Ty::Gen(i), _) => {
