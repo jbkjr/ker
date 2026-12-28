@@ -2094,6 +2094,9 @@ impl<'a> BodyWalker<'a> {
             ValueRef::Def(d) => {
                 let di = self.r.def(d);
                 if di.kind == DefKind::Let {
+                    // No program gets here: a `let` of its own is reported
+                    // before any body is walked (`top_level_let`), and the
+                    // library has none.
                     self.note_unsupported("top_level_let_use", e.span);
                 } else {
                     self.note_unsupported("def_without_summary", e.span);
