@@ -324,6 +324,7 @@ fn analyze_scc(
             visited_owners,
             g: &mut g,
             current_callable: None,
+            current_owner: None,
             current_handed_in: HashSet::new(),
             active_local_fns: HashMap::new(),
             gen_map: HashMap::new(),

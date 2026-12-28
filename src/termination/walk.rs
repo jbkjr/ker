@@ -16,7 +16,7 @@ use crate::resolve::{DefKind, LocalId, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{field_label, Kind, Ty, TyCon};
 
-use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
+use super::graph::{EdgeWhy, Graph, HandlerPart, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
     classify_written_mark, declared_field, qualify_ty, zonk_ty, zonk_tys, Dir, QArg, QRow, QTy,
     QualCtx,
@@ -380,6 +380,7 @@ pub struct BodyWalker<'a> {
     pub visited_owners: &'a mut HashSet<LoopOwner>,
     pub g: &'a mut Graph,
     pub current_callable: Option<CallableId>,
+    pub current_owner: Option<LoopOwner>,
     pub current_handed_in: HashSet<QId>,
     pub active_local_fns: HashMap<CallableId, NodeId>,
     pub gen_map: HashMap<Ty, u32>,
@@ -448,6 +449,7 @@ impl<'a> BodyWalker<'a> {
         prep: &PreparedCallable,
     ) {
         let saved_callable = self.current_callable;
+        let saved_owner = self.current_owner;
         let saved_handed_in = self.current_handed_in.clone();
         let saved_ambient = self.ambient;
         let saved_ret = match spec.returns {
@@ -459,6 +461,9 @@ impl<'a> BodyWalker<'a> {
         let saved_next_param = self.next_param_idx;
 
         self.current_callable = Some(cid);
+        if let Some(owner) = spec.loop_owner {
+            self.current_owner = Some(owner);
+        }
         for slot in &self.group.callables[cid.0].slots {
             if slot.takes {
                 self.current_handed_in.insert(slot.q);
@@ -500,6 +505,7 @@ impl<'a> BodyWalker<'a> {
             }
         }
         self.current_callable = saved_callable;
+        self.current_owner = saved_owner;
         self.current_handed_in = saved_handed_in;
         self.ambient = saved_ambient;
         if let Some(ret) = saved_ret {
@@ -1703,10 +1709,7 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("hole_expr", e.span);
                 QTy::Plain
             }
-            ExprKind::Handle(..) => {
-                self.note_unsupported("handle_expr", e.span);
-                QTy::Plain
-            }
+            ExprKind::Handle(body, h) => self.walk_handle(e, body, h),
             ExprKind::Assert(_) => {
                 self.note_unsupported("assert_expr", e.span);
                 QTy::Plain
@@ -2079,6 +2082,132 @@ impl<'a> BodyWalker<'a> {
         self.qualify(&res_ty, None, span)
     }
 
+    fn walk_handle(&mut self, e: &Expr, body: &Expr, h: &Handler) -> QTy {
+        let Some(info) = self.t.handlers.get(&e.id).cloned() else {
+            self.note_unsupported("handler_without_info", e.span);
+            return QTy::Plain;
+        };
+        if info.effect.is_some_and(|eff| !self.r.effect(eff).params.is_empty())
+            || !info.effect_args.is_empty()
+        {
+            self.note_unsupported("handle_expr", e.span);
+            return QTy::Plain;
+        }
+        if h.as_name.is_some() {
+            self.note_unsupported("cap_type", e.span);
+            return QTy::Plain;
+        }
+        if !h.clauses.is_empty() || h.ret.is_some() {
+            self.note_unsupported("handle_expr", e.span);
+            return QTy::Plain;
+        }
+
+        let prev_unsup = self.unsupported.len();
+        // The state's initial expression runs outside the handler, under the
+        // enclosing ambient.
+        let state_init = if let Some((state_id, _, init)) = &h.state {
+            let init_qty = self.walk_expr(init);
+            if self.unsupported.len() > prev_unsup {
+                return QTy::Plain;
+            }
+            Some((*state_id, init.span, init_qty))
+        } else {
+            None
+        };
+
+        let h_node = self.g.fresh();
+        self.g.edge(h_node, self.ambient, EdgeWhy::Handle(e.span));
+        let k_node = self.g.fresh();
+        self.g.edge(h_node, k_node, EdgeWhy::Resume(e.span));
+        let r_qty = self.qualify(&info.result_ty, None, e.span);
+
+        let state_cell = if let Some((state_id, init_span, init_qty)) = state_init {
+            let Some(state_ty) = info.state_ty.as_ref() else {
+                self.note_unsupported("missing_handler_state_type", init_span);
+                return QTy::Plain;
+            };
+            let cell = self.qualify(state_ty, None, init_span);
+            if self.unsupported.len() > prev_unsup {
+                return QTy::Plain;
+            }
+            self.fit(&init_qty, &cell, EdgeWhy::VarInit(init_span), init_span);
+            Some((state_id, cell))
+        } else {
+            None
+        };
+
+        let body_part = self.g.fresh();
+        self.g.edge(body_part, h_node, EdgeWhy::HandlerPart(HandlerPart::Body, body.span));
+        let mut part_spans: Vec<(QId, Span)> = vec![(body_part, body.span)];
+
+        let fin_part = h.finally.as_ref().map(|fin| {
+            let part = self.g.fresh();
+            self.g.edge(part, h_node, EdgeWhy::HandlerPart(HandlerPart::Finally, fin.span));
+            part_spans.push((part, fin.span));
+            part
+        });
+
+        if self.unsupported.len() > prev_unsup {
+            return QTy::Plain;
+        }
+
+        // Seed `H` from a `SelfRefEffect` site on this `handle`, and seed each
+        // part node from any recorded loop site of the enclosing owner whose
+        // span lies inside (not strictly) that part's span.
+        if let Some(owner) = self.current_owner {
+            if let Some(sites) = self.loop_sites_by_owner.get(&owner) {
+                for site in sites {
+                    if site.source != self.source {
+                        continue;
+                    }
+                    let Some(kind) = SeedKind::from_loop_kind(site.kind) else {
+                        continue;
+                    };
+                    let seed = SeedInfo { kind, source: site.source, span: site.span };
+                    if kind == SeedKind::SelfRefEffect && site.span == e.span {
+                        self.g.seed(h_node, seed);
+                        continue;
+                    }
+                    for &(part_node, part_span) in &part_spans {
+                        if span_contains(part_span, site.span) {
+                            self.g.seed(part_node, seed);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Walk the handled body in place with `body_part` as ambient.
+        let saved_ambient = self.ambient;
+        self.ambient = body_part;
+        let body_qty = self.walk_expr(body);
+        self.ambient = saved_ambient;
+        self.fit(&body_qty, &r_qty, EdgeWhy::Ret(body.span), body.span);
+
+        // Walk `finally` in place with `fin_part` as ambient and state bound.
+        if let (Some(fin), Some(fp)) = (&h.finally, fin_part) {
+            let saved_state = state_cell
+                .as_ref()
+                .map(|(sid, cell)| (*sid, self.env.insert(*sid, cell.clone())));
+            let saved_ambient = self.ambient;
+            self.ambient = fp;
+            let _ = self.walk_expr(&fin.body);
+            self.ambient = saved_ambient;
+            if let Some((sid, old)) = saved_state {
+                match old {
+                    Some(q) => {
+                        self.env.insert(sid, q);
+                    }
+                    None => {
+                        self.env.remove(&sid);
+                    }
+                }
+            }
+        }
+
+        r_qty
+    }
+
     fn walk_for(&mut self, e: &Expr, pat: &Pat, iter: &Expr, body: &Block) -> QTy {
         let prev_unsup = self.unsupported.len();
         let mut iter_qty = self.walk_expr(iter);
@@ -2175,6 +2304,10 @@ impl<'a> BodyWalker<'a> {
         let _ = self.walk_block(body);
         QTy::Plain
     }
+}
+
+fn span_contains(outer: Span, inner: Span) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
 }
 
 fn is_prelude_dict(r: &Resolved, tid: TypeId) -> bool {

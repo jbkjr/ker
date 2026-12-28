@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use crate::ast::NodeId;
-use crate::ids::DefId;
+use crate::ids::{DefId, OpId};
 use crate::infer::LoopKind;
 use crate::resolve::ValueRef;
 use crate::span::{SourceId, Span};
@@ -83,6 +83,15 @@ pub enum SummaryOrigin {
     Value(ValueRef),
 }
 
+/// Which part of a `handle` expression an edge originates from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HandlerPart {
+    Body,
+    Clause(OpId),
+    Return,
+    Finally,
+}
+
 /// Why a directed flow edge `from -> to` was added to the graph.
 #[derive(Clone, Copy, Debug)]
 pub enum EdgeWhy {
@@ -103,6 +112,9 @@ pub enum EdgeWhy {
     Return(Span),
     WrittenMark(Span),
     ClosedOwner(Span),
+    Handle(Span),
+    HandlerPart(HandlerPart, Span),
+    Resume(Span),
     Summary(SummaryOrigin, Span),
 }
 
