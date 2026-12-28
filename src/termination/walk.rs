@@ -492,8 +492,8 @@ impl<'a> BodyWalker<'a> {
         out
     }
 
-    /// Link `callee_row`'s labels into the current ambient row at a call, as the
-    /// table recorded for the call says (`link_effect_row`).
+    /// Link `callee_row`'s labels into the current ambient row at a call or
+    /// `?`, as the table recorded for the expression says (`link_effect_row`).
     fn link_row(&mut self, call_id: Option<NodeId>, callee_row: &ERow, span: Span) {
         if callee_row.labels.is_empty() {
             return;
@@ -1888,10 +1888,7 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("interp_expr", e.span);
                 QTy::Plain
             }
-            ExprKind::Try(_) => {
-                self.note_unsupported("try_expr", e.span);
-                QTy::Plain
-            }
+            ExprKind::Try(x) => self.walk_try(e, x),
             ExprKind::Placeholder => {
                 self.note_unsupported("placeholder", e.span);
                 QTy::Plain
@@ -2097,6 +2094,9 @@ impl<'a> BodyWalker<'a> {
             ValueRef::Def(d) => {
                 let di = self.r.def(d);
                 if di.kind == DefKind::Let {
+                    // No program gets here: a `let` of its own is reported
+                    // before any body is walked (`top_level_let`), and the
+                    // library has none.
                     self.note_unsupported("top_level_let_use", e.span);
                 } else {
                     self.note_unsupported("def_without_summary", e.span);
@@ -2821,6 +2821,52 @@ impl<'a> BodyWalker<'a> {
             args.iter().map(|a| (self.walk_expr(a), a.span)).collect()
         };
         self.finish_call(Some(e.id), resume_fn, &arg_qtys, e.span)
+    }
+
+    /// `x?`: the value is the `Ok` part of the `Result`. The `Err` part is
+    /// thrown, as by a call whose row is the one label `Throw[err]`, so it goes
+    /// where the table recorded for the `?` says (`link_row`) and nowhere else.
+    fn walk_try(&mut self, e: &Expr, x: &Expr) -> QTy {
+        let prev_unsup = self.unsupported.len();
+        let mut operand = self.walk_expr(x);
+        if matches!(operand, QTy::Plain) && self.unsupported.len() == prev_unsup {
+            // A `Result` that never arrives (`(return 1)?`) is read through the
+            // type recorded for it.
+            let Some(operand_ty) = self.expr_ty(x.id, x.span) else {
+                return QTy::Plain;
+            };
+            operand = self.qualify(&operand_ty, None, x.span);
+        }
+        if self.unsupported.len() > prev_unsup {
+            return QTy::Plain;
+        }
+        let parts = match &operand {
+            QTy::Con { con: TyCon::Adt(tid), args } if self.r.std_type("Result") == Some(*tid) => {
+                match (&args.nodes[..], &args.tys[..]) {
+                    ([QArg::Ty(ok), err @ QArg::Ty(_)], [_, err_ty]) => Some((ok, err, err_ty)),
+                    _ => None,
+                }
+            }
+            QTy::Plain
+            | QTy::Param(_)
+            | QTy::Fn { .. }
+            | QTy::Tuple(_)
+            | QTy::Array(_)
+            | QTy::Con { .. }
+            | QTy::Record(_) => None,
+        };
+        let Some((ok, err, err_ty)) = parts else {
+            self.note_unsupported("try_non_result", e.span);
+            return QTy::Plain;
+        };
+        let Some(&effect) = self.r.scopes[self.r.std_module].effects.get("Throw") else {
+            self.note_unsupported("missing_throw_effect", e.span);
+            return QTy::Plain;
+        };
+        let thrown = QArgs { nodes: vec![err.clone()], tys: Rc::from([err_ty.clone()]) };
+        let row = ERow { labels: vec![ELabel { effect, args: thrown }], tail: None };
+        self.link_row(Some(e.id), &row, e.span);
+        ok.clone()
     }
 
     fn walk_for(&mut self, e: &Expr, pat: &Pat, iter: &Expr, body: &Block) -> QTy {

@@ -15,7 +15,7 @@ use ker::termination::solve::NestedSinks;
 use ker::termination::summary::build_builtin_summary;
 use ker::termination::walk::CallableId;
 use ker::termination::{self, CheckResult};
-use ker::types::Ty;
+use ker::types::{Ty, TyCon};
 
 fn check_labels_off(src: &str) -> (Checked, CheckResult) {
     let front = driver::load("test.ker", src, &driver::no_loader);
@@ -2150,8 +2150,6 @@ total fn go() -> Int {
 #[test]
 fn deferred_library_and_dict_forms_report_unsupported() {
     let cases = [
-        ("fn go() -> Result[Int, String] { attempt(fn() { 1 }) }", "parametric_effect"),
-        ("fn go() { fs::read_text(\"a\") }", "parametric_effect"),
         ("fn go() -> SortedDict[String, Int] { [\"a\": 1] }", "dict_lit_non_dict"),
         ("fn go(d: SortedDict[String, Int]) -> Int { d[\"a\"] }", "index_non_array"),
         ("fn go() { let g = ad::grad(fn(x: Float) { x }); let _ = g(1.0) }", "callback_builtin"),
@@ -2480,17 +2478,8 @@ fn main() ! Console { println(\"x\") }
 }
 
 #[test]
-fn with_over_deferred_library_effects_and_special_builtins_reports_unsupported() {
+fn with_over_special_builtins_reports_unsupported() {
     let cases = [
-        (
-            "\
-total fn go() -> Int {
-    let r = { with attempt(); throw(\"x\"); 1 }
-    match r { Ok(x) => x, Err(_) => 0 }
-}
-",
-            "parametric_effect",
-        ),
         (
             "\
 fn go() {
@@ -3682,31 +3671,6 @@ fn operations_with_a_record_row_variable_or_a_default_operand_report_unsupported
 }
 
 #[test]
-fn deferred_try_and_parametric_library_fns_report_unsupported() {
-    let cases = [
-        // `e?`, whatever the error type.
-        ("fn go(r: Result[Int, String]) { r? }", "try_expr"),
-        ("fn go(r: Result[Int, () -> Int]) { r? }", "try_expr"),
-        // Library functions whose declared type names a label with arguments:
-        // called, passed as a value, bound by `let`, or after `with`.
-        ("fn go() -> Result[Int, String] { attempt(fn() { 1 }) }", "parametric_effect"),
-        ("fn app(f, g) { f(g) }\nfn go() -> Result[Int, String] { app(attempt, fn() { 1 }) }", "parametric_effect"),
-        ("fn go() -> Result[Int, String] { let a = attempt; a(fn() { 1 }) }", "parametric_effect"),
-        ("fn go() -> Result[Int, String] { with attempt(); 1 }", "parametric_effect"),
-        ("fn go() { transactional(fn(b) { b() }, fn() { 1 }) }", "parametric_effect"),
-        ("fn go() { fs::read_text(\"a\") }", "parametric_effect"),
-    ];
-    for (src, expected_kind) in cases {
-        let (_, s) = check_labels_off(src);
-        assert!(
-            s.unsupported.iter().any(|u| u.kind == expected_kind),
-            "expected unsupported `{expected_kind}` for:\n{src}\ngot {:?}",
-            s
-        );
-    }
-}
-
-#[test]
 fn capability_type_with_effect_parameters_keeps_args_and_instance() {
     let front = driver::load("test.ker", "fn go() -> Int { 1 }", &driver::no_loader);
     let checked = driver::check_labels_off(front);
@@ -4881,11 +4845,11 @@ fn operation_on_a_handle_that_never_arrives_is_reported_where_it_has_a_label() {
     // report.
     let (_, s_after) = check_labels_off(
         "effect Bin[a] { put(x: a) -> Int }\n\
-         fn wrap(x: a) -> Result[a, String] { Ok(x) }\n\
-         fn go() -> Int ! Throw[String] { handle { let k = wrap(h)?; k.put(fn() { 1 }) } as h { put(x) => resume(x()) } }\n",
+         effect Pass { pass(x: a, y: Int) -> a }\n\
+         fn go() -> Int { handle { handle { let k = p.pass(y: 1, x: h); k.put(fn() { 1 }) } as p { pass(x, y) => resume(x) } } as h { put(x) => resume(x()) } }\n",
     );
     let kinds_after: Vec<&str> = s_after.unsupported.iter().map(|u| u.kind).collect();
-    assert_eq!(kinds_after, vec!["try_expr"]);
+    assert_eq!(kinds_after, vec!["default_or_named_args"]);
 
     // An effect without parameters has no label to hand to a handle, so its
     // operation is read as the bare one: the clause's loop counts where the
@@ -5778,14 +5742,15 @@ total fn go() -> Int { let f = handle { let (_, t) = Bin::record(fn() { put(fn()
 }
 
 #[test]
-fn library_functions_with_parametric_effect_labels_report_parametric_effect() {
-    use ker::ids::{BuiltinId, DefId};
-    use ker::resolve::{DefKind, ValueRef, STD_PRIVATE_SUB};
+fn library_functions_with_parametric_effect_labels_are_summarized() {
+    use ker::resolve::DefKind;
+    use ker::termination::graph::QId;
     use ker::termination::is_library_def;
-    use ker::termination::summary::{build_builtin_summary, build_lib_fn_summary};
-    use std::collections::BTreeSet;
+    use ker::termination::qty::QTy;
+    use ker::termination::summary::{build_lib_fn_summary, Summary};
+    use std::collections::BTreeMap;
 
-    // Import all embedded std modules so every public library function is loaded.
+    // Import every module of the library, so that each of its functions is loaded.
     let src = "\
 use std::arena
 use std::bigint
@@ -5801,106 +5766,475 @@ fn main() -> Int { 0 }
 ";
     let (checked, _) = check_labels_off(src);
     let (r, t) = (&checked.resolved, &checked.typed);
-    let mut pub_defs: BTreeSet<DefId> = BTreeSet::new();
-    let mut pub_builtins: BTreeSet<BuiltinId> = BTreeSet::new();
-    for (m, exports) in r.exports.iter().enumerate() {
-        if m == r.entry_module() {
+    let classify = |summary: &Summary| -> &'static str {
+        let QTy::Fn { own, .. } = summary.interface else {
+            return "non_fn";
+        };
+        if own == QId::FINISHES {
+            return "finishes";
+        }
+        let Some(own_slot) = summary.slots.iter().position(|s| s.q == own) else {
+            return "unslotted";
+        };
+        if summary.solved.from_may_loop.iter().any(|&(idx, _)| idx == own_slot) {
+            "may_loop"
+        } else if summary.slots[own_slot].takes {
+            "follows_row_var"
+        } else {
+            "finishes"
+        }
+    };
+
+    // By name, the functions of the prelude: the module `std::fs` has a
+    // `read_text` of its own beside the prelude's `fs::read_text`.
+    let mut status: BTreeMap<&str, &'static str> = BTreeMap::new();
+    for def in &r.defs {
+        if !is_library_def(r, def.id) || def.kind != DefKind::Fn {
             continue;
         }
-        for &vr in exports.values.values() {
-            match vr {
-                ValueRef::Def(did) if is_library_def(r, did) && r.defs[did.index()].kind == DefKind::Fn => {
-                    pub_defs.insert(did);
-                }
-                ValueRef::Builtin(bid) => {
-                    pub_builtins.insert(bid);
-                }
-                _ => {}
+        match build_lib_fn_summary(r, t, def.id, 1) {
+            Ok(summary) if def.module == r.std_module => {
+                status.insert(&def.name, classify(&summary));
             }
-        }
-    }
-    for (sub, scope) in &r.std_subs {
-        if sub == STD_PRIVATE_SUB {
-            continue;
-        }
-        for &vr in scope.values.values() {
-            match vr {
-                ValueRef::Def(did) if is_library_def(r, did) && r.defs[did.index()].kind == DefKind::Fn => {
-                    pub_defs.insert(did);
-                }
-                ValueRef::Builtin(bid) => {
-                    pub_builtins.insert(bid);
-                }
-                _ => {}
+            Ok(_) => {}
+            Err(u) => {
+                let module = r.modules[def.module].path.join("::");
+                assert!(matches!(u.kind, "default_param" | "extern_fn"), "{module}::{}: {}", def.name, u.kind);
             }
         }
     }
 
-    let mut pub_parametric = Vec::new();
-    for did in &pub_defs {
-        let def = &r.defs[did.index()];
-        let kind = build_lib_fn_summary(r, t, *did, 1).err().map(|u| u.kind);
-        if kind == Some("parametric_effect") {
-            let mod_path = r.modules[def.module].path.join("::");
-            pub_parametric.push(format!("{mod_path}::{}", def.name));
-        } else {
-            assert!(
-                matches!(kind, None | Some("default_param" | "extern_fn")),
-                "unexpected kind {kind:?} for {}::{}",
-                r.modules[def.module].path.join("::"),
-                def.name
-            );
-        }
+    // The functions whose declared types name a label with arguments. What each
+    // one is follows from its declaration in the prelude (`fs::read_text` is
+    // written `fs__read_text` there): `total` with a closed row finishes, `total`
+    // with an open row follows its row variable, and a function without `total`
+    // may loop.
+    for (name, expected) in [
+        ("attempt", "follows_row_var"),
+        ("fs::read_text", "finishes"),
+        ("fs::write_text", "finishes"),
+        ("prim__device_check", "finishes"),
+        ("prim__device_compile", "finishes"),
+        ("prim__device_download", "finishes"),
+        ("prim__device_run", "finishes"),
+        ("prim__device_session", "may_loop"),
+        ("prim__device_sync", "finishes"),
+        ("prim__device_upload", "finishes"),
+        ("task::cancel", "finishes"),
+        ("task::group", "may_loop"),
+        ("task::join", "finishes"),
+        ("task::now", "finishes"),
+        ("task::sleep", "finishes"),
+        ("task::spawn", "finishes"),
+        ("task::spawn_finally", "finishes"),
+        ("task::try_cancel", "finishes"),
+        ("task::yield_now", "finishes"),
+        ("transactional", "follows_row_var"),
+    ] {
+        assert_eq!(status.get(name).copied(), Some(expected), "for {name}");
     }
-    for bid in &pub_builtins {
-        let kind = build_builtin_summary(r, t, *bid, 1).err().map(|u| u.kind);
-        assert!(
-            !matches!(kind, Some("parametric_effect")),
-            "unexpected parametric_effect on builtin {:?}",
-            bid
-        );
-    }
-    pub_parametric.sort();
-    assert_eq!(
-        pub_parametric,
-        vec![
-            "std::attempt",
-            "std::fs::read_text",
-            "std::fs::write_text",
-            "std::task::cancel",
-            "std::task::group",
-            "std::task::join",
-            "std::task::now",
-            "std::task::sleep",
-            "std::task::spawn",
-            "std::task::spawn_finally",
-            "std::task::try_cancel",
-            "std::task::yield_now",
-            "std::transactional",
-        ]
+}
+
+#[test]
+fn attempt_and_throw_propagate_loops_and_respect_row_labels() {
+    // Thrown looping function run vs dropped.
+    let throw_run = "\
+fn f() { throw(fn() { while false {}; 1 }) }
+total fn go() -> Int { match attempt(fn() { let x: Int = f(); x }) { Ok(x) => x, Err(g) => g() } }
+";
+    assert_objection(throw_run, &["go"], Some(SeedKind::While));
+
+    let throw_dropped = "\
+fn f() { throw(fn() { while false {}; 1 }) }
+total fn go() -> Int { match attempt(fn() { let x: Int = f(); x }) { Ok(x) => x, Err(g) => 0 } }
+";
+    assert!(check_labels_off(throw_dropped).1.is_accepted());
+
+    // `attempt` runs its body and returns its `Ok` value.
+    assert_objection(
+        "total fn go() -> Int { match attempt(fn() { while false {}; throw(\"a\"); 1 }) { Ok(x) => x, Err(g) => 0 } }\n",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "total fn go() -> Int { match attempt(fn() { fn() { while false {}; 1 } }) { Ok(g) => g(), Err(e) => 0 } }\n",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert!(
+        check_labels_off(
+            "total fn go() -> Int { match attempt(fn() { 1 }) { Ok(x) => x, Err(e) => { let _: String = e; 0 } } }\n"
+        )
+        .1
+        .is_accepted()
     );
 
-    // Beside these, only helpers that no program can name have such a type.
-    let mut private_parametric: Vec<String> = r
+    // `with attempt()` finishing vs throwing a looping function that is run.
+    assert!(
+        check_labels_off(
+            "total fn go() -> Int { let r = { with attempt(); throw(\"x\"); 1 }; match r { Ok(x) => x, Err(e) => 0 } }\n"
+        )
+        .1
+        .is_accepted()
+    );
+    assert_objection(
+        "total fn go() -> Int { let r = { with attempt(); throw(fn() { while false {}; 1 }); 1 }; match r { Ok(x) => x, Err(g) => g() } }\n",
+        &["go"],
+        Some(SeedKind::While),
+    );
+
+    // Second label beside `Throw` in `attempt`'s body.
+    assert_objection(
+        "\
+effect Bin[a] { put(x: a) -> Int }
+total fn go() -> Int { handle { match attempt(fn() { let _ = put(fn() { while false {}; 1 }); throw(\"a\"); 1 }) { Ok(x) => x, Err(e) => 0 } } { put(x) => resume(x()) } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+
+    // Throwing in the rest of a `with` inside `attempt`.
+    assert_objection(
+        "\
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+total fn go() -> Int { match attempt(fn() { with runs(); throw(fn() { while false {}; 1 }); 1 }) { Ok(x) => x, Err(g) => g() } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+
+    // Thrown looping function passes an inner `attempt` of another error type.
+    assert_objection(
+        "\
+fn guard2(f: () -> Int ! e) -> Int ! e { match attempt(fn() { let x = f(); if x == 0 { throw(\"z\") }; x }) { Ok(x) => x, Err(e) => 0 } }
+total fn go() -> Int { match attempt(fn() { guard2(fn() { throw(fn() { while false {}; 1 }); 1 }) }) { Ok(x) => x, Err(g) => g() } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+
+    // `attempt` passed as a value, bound by `let`, and copied once per use.
+    assert_objection(
+        "\
+fn app(f, g) { f(g) }
+total fn go() -> Int { match app(attempt, fn() { throw(fn() { while false {}; 1 }); 1 }) { Ok(x) => x, Err(g) => g() } }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "total fn go() -> Int { let a = attempt; match a(fn() { throw(fn() { while false {}; 1 }); 1 }) { Ok(x) => x, Err(g) => g() } }\n",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    let attempt_let_two_uses = "\
+fn go() -> Int {
+    let a = attempt
+    let _ = a(fn() { while false {}; throw(\"a\"); 1 })
+    total fn t() -> Int { match a(fn() { throw(\"b\"); 1 }) { Ok(x) => x, Err(_) => 0 } }
+    t()
+}
+";
+    assert!(check_labels_off(attempt_let_two_uses).1.is_accepted());
+
+    // `attempt` in a clause, resuming with its `Ok` value.
+    assert!(
+        check_labels_off(
+            "\
+effect Ask { ctl ask() -> Int }
+total fn go() -> Int { handle { ask() } { ask() => match attempt(fn() { 1 }) { Ok(x) => resume(x), Err(e) => { let _: String = e; 0 } } } }
+"
+        )
+        .1
+        .is_accepted()
+    );
+
+    // A function in a thrown struct that is read and not called.
+    assert!(
+        check_labels_off(
+            "\
+struct Boom { run: () -> Int }
+fn f(b: Boom) -> Int ! Throw[Boom] { throw(b) }
+total fn go() -> Int { match attempt(fn() { f(Boom { run: fn() { 1 } }) }) { Ok(x) => x, Err(b) => { let r = b.run; 1 } } }
+"
+        )
+        .1
+        .is_accepted()
+    );
+}
+
+#[test]
+fn transactional_runs_callbacks_and_copies_per_use() {
+    let prelude = "\
+effect Bank { credit(n: Int) -> Unit }
+total fn mem(b: () -> a ! {Bank | e}) -> a ! e { handle { b() } { credit(n) => resume() } }
+";
+    assert!(
+        check_labels_off(&format!(
+            "{prelude}total fn go() -> Int {{ match transactional(fn(b) {{ mem(b) }}, fn() {{ credit(1); throw(\"no\"); 1 }}) {{ Ok(x) => x, Err(e) => 0 }} }}\n"
+        ))
+        .1
+        .is_accepted()
+    );
+    assert_objection(
+        &format!(
+            "{prelude}total fn go() -> Int {{ match transactional(fn(b) {{ mem(b) }}, fn() {{ credit(1); while false {{}}; 1 }}) {{ Ok(x) => x, Err(e) => {{ let _: String = e; 0 }} }} }}\n"
+        ),
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        &format!(
+            "{prelude}\
+fn app2(f, x, y) {{ f(x, y) }}
+total fn go() -> Int {{ match app2(transactional, fn(b) {{ mem(b) }}, fn() {{ credit(1); while false {{}}; 1 }}) {{ Ok(x) => x, Err(e) => {{ let _: String = e; 0 }} }} }}
+"
+        ),
+        &["go"],
+        Some(SeedKind::While),
+    );
+    let transactional_let_two_uses = format!(
+        "{prelude}\
+fn go() -> Int {{
+    let tr = transactional
+    let _ = tr(fn(b) {{ mem(b) }}, fn() {{ credit(1); while false {{}}; throw(\"a\"); 1 }})
+    total fn t() -> Int {{ match tr(fn(b) {{ mem(b) }}, fn() {{ credit(1); throw(\"b\"); 1 }}) {{ Ok(x) => x, Err(_) => 0 }} }}
+    t()
+}}
+"
+    );
+    assert!(check_labels_off(&transactional_let_two_uses).1.is_accepted());
+}
+
+#[test]
+fn try_expr_hands_out_ok_and_throws_err() {
+    // `?` hands out the `Ok` part.
+    assert_objection(
+        "\
+total fn go() -> Int ! Throw[String] { let f = Ok(fn() { while false {}; 1 })?; f() }
+",
+        &["go"],
+        Some(SeedKind::While),
+    );
+
+    // `?` throws the `Err` part inside `attempt`: looping vs finishing.
+    assert_objection(
+        "total fn go() -> Int { match attempt(fn() { let x: Int = Err(fn() { while false {}; 1 })?; x }) { Ok(x) => x, Err(g) => g() } }\n",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert!(
+        check_labels_off(
+            "total fn go() -> Int { match attempt(fn() { let x: Int = Err(fn() { 1 })?; x }) { Ok(x) => x, Err(g) => g() } }\n"
+        )
+        .1
+        .is_accepted()
+    );
+
+    // `?` with an explicit `handle` of `Throw`: looping error run vs dropped.
+    assert_objection(
+        "total fn go() -> Int { handle { let x: Int = Err(fn() { while false {}; 1 })?; x } { throw(e) => e() } }\n",
+        &["go"],
+        Some(SeedKind::While),
+    );
+    assert!(
+        check_labels_off(
+            "total fn go() -> Int { handle { let x: Int = Err(fn() { while false {}; 1 })?; x } { throw(e) => 0 } }\n"
+        )
+        .1
+        .is_accepted()
+    );
+
+    // A handle in the `Ok` part is handed out as that handle.
+    let (_, s_try_ok) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn wrap(x: a) -> Result[a, String] { Ok(x) }\n\
+         total fn go() -> Int ! Throw[String] { handle { let k = wrap(h)?; k.put(fn() { 1 }) } as h { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_try_ok.is_accepted(), "{s_try_ok:?}");
+    let (_, s_try_loop) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         fn wrap(x: a) -> Result[a, String] { Ok(x) }\n\
+         total fn go() -> Int ! Throw[String] { handle { let k = wrap(h)?; k.put(fn() { while false {}; 1 }) } as h { put(x) => resume(x()) } }\n",
+    );
+    assert!(s_try_loop.unsupported.is_empty(), "{s_try_loop:?}");
+    assert_eq!(owner_names(&s_try_loop), vec!["go"]);
+
+    // An operand that never arrives is read through the type recorded for it.
+    assert!(
+        check_labels_off(
+            "total fn go() -> Int ! Throw[String] { let f = (return 1)?; f() }\n"
+        )
+        .1
+        .is_accepted()
+    );
+}
+
+#[test]
+fn an_error_converted_by_the_library_adds_no_loop_and_an_impl_of_the_program_is_reported() {
+    for err in ["Error", "String", "IoError", "DeviceError"] {
+        let src = format!("total fn go(r: Result[Int, {err}]) -> Int ! Throw[Error] {{ r? }}\n");
+        let (_, s) = check_labels_off(&src);
+        assert!(s.is_accepted(), "for:\n{src}\ngot {s:?}");
+    }
+
+    let (_, s_impl) = check_labels_off(
+        "type W = W(Int)\n\
+         impl ToError[W] { fn to_error(x) { error::new(\"w\") } }\n\
+         total fn go(r: Result[Int, W]) -> Int ! Throw[Error] { r? }\n",
+    );
+    assert!(s_impl.unsupported.iter().any(|u| u.kind == "impl_decl"), "{s_impl:?}");
+}
+
+#[test]
+fn to_error_is_declared_total_and_an_error_holds_one_string() {
+    let (checked, _) = check_labels_off("fn main() -> Int { 0 }\n");
+    let (r, t) = (&checked.resolved, &checked.typed);
+
+    let to_error = r.trait_(r.trait_named("ToError").expect("the library has `ToError`"));
+    let methods: Vec<(&str, bool)> =
+        to_error.methods.iter().map(|m| (m.name.as_str(), m.is_total)).collect();
+    assert_eq!(methods, [("to_error", true)]);
+
+    let error = r.std_type("Error").expect("the library has `Error`");
+    let [ctor] = r.ty(error).ctors[..] else { panic!("`Error` has one constructor") };
+    let Ty::Fn(fields, _, _) = &t.ctor_schemes[ctor.index()].ty else {
+        panic!("the constructor of `Error` takes arguments");
+    };
+    assert!(matches!(fields[..], [Ty::Con(TyCon::String, _)]), "{fields:?}");
+}
+
+#[test]
+fn try_expr_reports_an_operand_that_is_no_result_and_a_library_without_throw() {
+    // No checked program gets here, so the tables are changed by hand.
+    let src = "total fn go() -> Int ! Throw[String] { let f: Int = (return 1)?; f }\n";
+    let kinds = |checked: &Checked| -> Vec<&'static str> {
+        let s = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+        s.unsupported.iter().map(|u| u.kind).collect()
+    };
+
+    let (mut no_result, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "{s:?}");
+    let result = no_result.resolved.std_type("Result").expect("the library has `Result`");
+    for ty in no_result.typed.expr_types.values_mut() {
+        if matches!(ty, Ty::Con(TyCon::Adt(tid), _) if *tid == result) {
+            *ty = Ty::int();
+        }
+    }
+    assert_eq!(kinds(&no_result), ["try_non_result"]);
+
+    let (mut no_throw, _) = check_labels_off(src);
+    let std_module = no_throw.resolved.std_module;
+    no_throw.resolved.scopes[std_module].effects.remove("Throw").expect("the library has `Throw`");
+    assert_eq!(kinds(&no_throw), ["missing_throw_effect"]);
+}
+
+#[test]
+fn try_expr_two_error_types_conversion_beside_fn_error_and_repeated_attempt() {
+    // Two error types in one row: looping function error run vs dropped.
+    let two_errs_run = "\
+fn part(r, s) -> Int ! {Throw[() -> Int ! e], Throw[String]} { r? + s? }
+total fn go() -> Int { match attempt(fn() { attempt(fn() { part(Err(fn() { while false {}; 1 }), Ok(1)) }) }) { Ok(Ok(n)) => n, Ok(Err(e)) => e(), Err(s) => { let _: String = s; 0 } } }
+";
+    assert_objection(two_errs_run, &["go"], Some(SeedKind::While));
+
+    let two_errs_drop = "\
+fn part(r, s) -> Int ! {Throw[() -> Int ! e], Throw[String]} { r? + s? }
+total fn go() -> Int { match attempt(fn() { attempt(fn() { part(Err(fn() { while false {}; 1 }), Ok(1)) }) }) { Ok(Ok(n)) => n, Ok(Err(e)) => 0, Err(s) => { let _: String = s; 0 } } }
+";
+    assert!(check_labels_off(two_errs_drop).1.is_accepted());
+
+    // Conversion beside a function error.
+    let conv_beside_fn = "\
+fn part(r: Result[Int, String], s) -> Int ! {Throw[() -> Int ! e], Throw[Error]} { r? + s? }
+total fn go() -> Int { match attempt(fn() { attempt(fn() { part(Ok(1), Err(fn() { while false {}; 1 })) }) }) { Ok(Ok(n)) => n, Ok(Err(e)) => e(), Err(s) => { let _: Error = s; 0 } } }
+";
+    assert_objection(conv_beside_fn, &["go"], Some(SeedKind::While));
+
+    // Library function used twice with nested `Throw` labels.
+    let nested_attempt = "\
+total fn go() -> Int { match attempt(fn() { attempt(fn() { throw(fn() { while false {}; 1 }); 1 }) }) { Ok(Ok(n)) => n, Ok(Err(e)) => e(), Err(s) => { let _: String = s; 0 } } }
+";
+    assert_objection(nested_attempt, &["go"], Some(SeedKind::While));
+}
+
+#[test]
+fn library_functions_with_parametric_effect_labels_carry_row_labels() {
+    use ker::termination::qty::QTy;
+    use ker::termination::summary::build_lib_fn_summary;
+
+    // `fs::read_text` and `task::group`/`spawn`/`join` in plain functions.
+    assert!(
+        check_labels_off("fn go() -> String ! {ReadFS, Throw[IoError]} { fs::read_text(\"a\") }\n")
+            .1
+            .is_accepted()
+    );
+    assert!(
+        check_labels_off(
+            "fn go() -> Int { let (x, outs) = task::group(fn() { let t = task::spawn(fn() { 1 }); let _ = task::join(t); 2 }); x }\n"
+        )
+        .1
+        .is_accepted()
+    );
+
+    // `task::group` is not `total`, so using it under a `total` function type
+    // objects with `PubFn`.
+    assert_objection(
+        "fn go() -> Int { let f: total () -> Int = fn() { let (x, _) = task::group(fn() { 1 }); x }; f() }\n",
+        &["go"],
+        Some(SeedKind::PubFn),
+    );
+
+    // `task::spawn`'s own row (`Async[a]`) links its argument into the ambient
+    // `Async` label.
+    assert_objection(
+        "total fn go() -> Int ! Async[total () -> Int] { let _ = task::spawn(fn() { fn() { while false {}; 1 } }); 0 }\n",
+        &["go"],
+        Some(SeedKind::While),
+    );
+
+    // A declaration whose result type is a function with a parametric effect
+    // label preserves that label when summarized by declaration.
+    let (checked, _) = check_labels_off(
+        "total fn mk(x: a) -> (() -> Int ! {Throw[a] | e}) ! e { fn() { throw(x); 1 } }\n",
+    );
+    let (r, t) = (&checked.resolved, &checked.typed);
+    let mk_def = r
         .defs
         .iter()
-        .filter(|def| is_library_def(r, def.id) && def.kind == DefKind::Fn && !pub_defs.contains(&def.id))
-        .filter(|def| {
-            build_lib_fn_summary(r, t, def.id, 1).is_err_and(|u| u.kind == "parametric_effect")
-        })
-        .map(|def| format!("{}::{}", r.modules[def.module].path.join("::"), def.name))
-        .collect();
-    private_parametric.sort();
-    assert_eq!(
-        private_parametric,
-        vec![
-            "std::prim__device_check",
-            "std::prim__device_compile",
-            "std::prim__device_download",
-            "std::prim__device_run",
-            "std::prim__device_session",
-            "std::prim__device_sync",
-            "std::prim__device_upload",
-        ]
-    );
+        .find(|d| d.name == "mk")
+        .expect("mk definition exists")
+        .id;
+    let summary = build_lib_fn_summary(r, t, mk_def, 1).expect("declaration summary built");
+    let QTy::Fn { ret, .. } = &summary.interface else {
+        panic!("expected Fn interface, got {:?}", summary.interface);
+    };
+    let QTy::Fn { row, .. } = ret.as_ref() else {
+        panic!("expected Fn return type, got {:?}", ret);
+    };
+    assert_eq!(row.labels.len(), 1, "expected Throw[a] label in result row, got {:?}", row);
+    assert!(row.tail.is_some(), "expected open tail in result row, got {:?}", row);
+}
+
+#[test]
+fn unsupported_forms_report_their_kinds() {
+    let cases = [
+        ("type W = W(Int)\ntrait S[a] { fn s(self: a) -> Int }\nimpl S[W] { fn s(self: W) -> Int { 1 } }\nfn go() -> Int { 1 }", "impl_method"),
+        ("test \"p\" (x: Int) { x == x }\nfn go() -> Int { 1 }", "prop_decl"),
+        ("fn go(x: a) -> Int where Index[a, Key = Int] { let _ = x[0]; 1 }", "index_trait"),
+        ("fn go(x: a, y: a::Item) -> Int where Iterable[a] { let _ = (x, y); 1 }", "opaque_written_type"),
+        ("fn go() -> Int { let a = [fn() { 1 }] ++ [fn() { 2 }]; 1 }", "binary_trait_fn_type"),
+        ("fn go(f: () -> Int) -> () -> Int where Neg[() -> Int] { -f }", "unary_trait_fn_type"),
+        ("fn go(x: a) -> a where FromInt[a] { 1 }", "literal_trait_impl"),
+        ("fn go() -> Int { ?x }", "hole_expr"),
+        ("fn go(r: {f: (Int, () -> Int) -> Int}) -> Int { with r.f(x: 1); 2 }", "named_arg"),
+    ];
+    for (src, expected_kind) in cases {
+        let (_, s) = check_labels_off(src);
+        assert!(
+            s.unsupported.iter().any(|u| u.kind == expected_kind),
+            "expected unsupported `{expected_kind}` for:\n{src}\ngot {:?}",
+            s
+        );
+    }
 }
