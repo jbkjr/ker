@@ -3511,6 +3511,33 @@ fn main() -> Bool {
     let c_priv = check("use std::dict__insert\nfn main() -> Int { 1 }\n");
     assert!(!c_priv.ok(), "use std::dict__insert must be rejected");
     assert!(c_priv.render().contains("`std` has no public module or item named `dict__insert`"), "{}", c_priv.render());
+
+    // A `std` sub-module is imported when `std` exports it, and `std::prim`
+    // is the prelude's own: no `use` form brings it or one of its items in.
+    let c_sub_ok = check("use std::str\nuse std::str::{trim}\nuse std::list::map\nfn main() -> Int { 1 }\n");
+    assert!(c_sub_ok.ok(), "public std sub-module imports must check:\n{}", c_sub_ok.render());
+    for sub in ker::resolve::STD_SUBS {
+        let c = check(&format!("use std::{sub}\nfn main() -> Int {{ 1 }}\n"));
+        assert!(c.ok(), "`use std::{sub}` must check:\n{}", c.render());
+    }
+    for (import, message) in [
+        ("use std::prim", "`std` has no public module or item named `prim`"),
+        ("use std::{prim}", "`std` has no public item named `prim`"),
+        ("use std::prim::{parse_int}", "I don't know the module `std::prim`"),
+        ("use std::prim::parse_int", "I don't know the module `std::prim::parse_int`"),
+        ("pub use std::prim", "`std` has no public module or item named `prim`"),
+    ] {
+        let c = check(&format!("{import}\nfn main() -> Int {{ 1 }}\n"));
+        assert!(!c.ok(), "`{import}` must be rejected");
+        assert!(c.render().contains(message), "`{import}`:\n{}", c.render());
+    }
+    for src in [
+        "fn main() -> Option[Int] { prim::parse_int(\"1\") }\n",
+        "fn main() -> Option[Int] { std::prim::parse_int(\"1\") }\n",
+    ] {
+        let c = check(src);
+        assert!(!c.ok() && c.render().contains("UNBOUND"), "{src}\n{}", c.render());
+    }
 }
 
 #[test]
