@@ -165,6 +165,9 @@ pub fn solve_summary_edges(
     let is_captured = |u: QId| u.0 >= 2 && u.0 < mark;
     let first_slot = slots.iter().map(|s| s.q).min().unwrap_or(QId::FINISHES);
     let last_slot = slots.iter().map(|s| s.q).max().unwrap_or(QId::FINISHES);
+    // The slots in the order of their nodes, made when a search first reaches a
+    // node that may be one. Of slots at one node the first is kept.
+    let mut slots_by_node: Option<Vec<(QId, usize)>> = None;
     let mut new = Reached::default();
     for (i, (slot, searches)) in slots.iter().zip(searches).enumerate() {
         let is_total_own = is_total && slot.q == own;
@@ -182,8 +185,18 @@ pub fn solve_summary_edges(
             // A sink may be a captured node: a callable can have the sink of
             // the callable around it.
             reaches_sink |= slot.takes && is_nested_sink(q);
-            if first_slot <= q && q <= last_slot {
-                if let Some(j) = slots.iter().position(|s| s.q == q).filter(|&j| j != i) {
+            if q < first_slot || last_slot < q {
+                continue;
+            }
+            let by_node = slots_by_node.get_or_insert_with(|| {
+                let mut by_node: Vec<_> = slots.iter().enumerate().map(|(j, s)| (s.q, j)).collect();
+                by_node.sort_unstable();
+                by_node.dedup_by_key(|&mut (q, _)| q);
+                by_node
+            });
+            if let Ok(at) = by_node.binary_search_by_key(&q, |&(q, _)| q) {
+                let j = by_node[at].1;
+                if j != i {
                     solved.edges.push((i, j));
                 }
             }
