@@ -220,19 +220,16 @@ pub struct PreparedCallable {
     pub next_param_idx: u32,
 }
 
-/// Seed `own` from any recorded `LoopSite` whose innermost callable is `owner`.
-fn seed_loop_sites(
-    loop_sites_by_owner: &HashMap<LoopOwner, Vec<&LoopSite>>,
+/// The seeds of the loop sites recorded for the innermost callable `owner`, in
+/// the order they were recorded.
+fn recorded_seeds<'s>(
+    loop_sites_by_owner: &'s HashMap<LoopOwner, Vec<&LoopSite>>,
     owner: LoopOwner,
-    own: QId,
-    g: &mut Graph,
-) {
-    let Some(sites) = loop_sites_by_owner.get(&owner) else { return };
-    for site in sites {
-        if let Some(kind) = SeedKind::from_loop_kind(site.kind) {
-            g.seed(own, SeedInfo { kind, source: site.source, span: site.span });
-        }
-    }
+) -> impl Iterator<Item = SeedInfo> + 's {
+    loop_sites_by_owner.get(&owner).into_iter().flatten().filter_map(|site| {
+        let kind = SeedKind::from_loop_kind(site.kind)?;
+        Some(SeedInfo { kind, source: site.source, span: site.span })
+    })
 }
 
 /// Prepare a callable's qualified interface, `must_finish` sink, own
@@ -365,7 +362,9 @@ pub fn prepare_callable(
         g.seed(qown, seed);
     }
     if let Some(owner) = spec.loop_owner {
-        seed_loop_sites(loop_sites_by_owner, owner, qown, g);
+        for seed in recorded_seeds(loop_sites_by_owner, owner) {
+            g.seed(qown, seed);
+        }
     }
     // A closed must-finish owner: `total`, a written return type, and no open
     // `! e` row tail.
@@ -2181,6 +2180,47 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    /// Make one node for each of `parts`, meaning "running this part of the
+    /// `handle` may loop", with an edge into the `handle`'s own node `handler`
+    /// and a seed for each loop site recorded inside the part's span.
+    ///
+    /// Inference records a loop site under the callable around it and says
+    /// nothing about handlers, so the site's span decides which part it is in.
+    /// That relies on three things:
+    /// - A part's span covers its patterns, where a site can lie as well.
+    /// - A site in a callable nested in the part has another owner. It is not
+    ///   looked at here, and counts once that callable is called.
+    /// - All parts of a `handle` that the compiler wrote may have one span, so
+    ///   a site with exactly a part's span lies in it, and a site in several
+    ///   parts seeds each.
+    ///
+    /// The sites are taken in the order they were recorded, whatever part they
+    /// are in: of loops equally far away, the first one seeded is reported.
+    fn handler_parts(
+        &mut self,
+        handler: QId,
+        parts: &[(HandlerPart, Span)],
+    ) -> HashMap<HandlerPart, QId> {
+        let nodes: Vec<QId> = parts
+            .iter()
+            .map(|&(part, span)| {
+                let node = self.g.fresh();
+                self.g.edge(node, handler, EdgeWhy::HandlerPart(part, span));
+                node
+            })
+            .collect();
+        if let Some(owner) = self.current_owner {
+            for seed in recorded_seeds(self.loop_sites_by_owner, owner) {
+                for (&node, &(_, span)) in nodes.iter().zip(parts) {
+                    if span_contains(span, seed.span) {
+                        self.g.seed(node, seed);
+                    }
+                }
+            }
+        }
+        parts.iter().map(|&(part, _)| part).zip(nodes).collect()
+    }
+
     /// Run `walk` with the node `part` of a `handle` as the ambient.
     fn in_part<T>(&mut self, part: QId, walk: impl FnOnce(&mut Self) -> T) -> T {
         let saved_ambient = std::mem::replace(&mut self.ambient, part);
@@ -2217,6 +2257,21 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    /// Analyze `handle body { clauses }`.
+    ///
+    /// Running a `handle` may loop if running any part of it may: the handled
+    /// body, an operation clause, `return`, or `finally`. So the `handle` has a
+    /// node of its own (`h_node`) with an edge into the ambient, and each part
+    /// has a node with an edge into that one.
+    ///
+    /// `resume` runs the rest of the handled body, from which every part can be
+    /// reached: a later operation runs its clause, and the end runs `return` and
+    /// `finally`. So the own qualifier of `resume` (`k_node`) may loop if the
+    /// `handle` may. That is one edge from `h_node`, and nothing else says so.
+    ///
+    /// The body (or `return`), every clause, and every `resume` give one result,
+    /// `r_qty`, which is the value of the `handle`. The state is one cell that
+    /// all clauses, `return`, and `finally` share.
     fn walk_handle(&mut self, e: &Expr, body: &Expr, h: &Handler) -> QTy {
         let Some(info) = self.t.handlers.get(&e.id).cloned() else {
             self.note_unsupported("handler_without_info", e.span);
@@ -2242,9 +2297,8 @@ impl<'a> BodyWalker<'a> {
             None
         };
 
-        // Allocate all handler-level nodes (H, K, R, the state cell, and every
-        // part node) before the first clause is prepared so every clause sees
-        // them as captured outer nodes.
+        // All nodes of the `handle` itself are made before the first clause is
+        // prepared, so that every clause sees them as captured outer nodes.
         let h_node = self.g.fresh();
         self.g.edge(h_node, self.ambient, EdgeWhy::Handle(e.span));
         let k_node = self.g.fresh();
@@ -2266,71 +2320,43 @@ impl<'a> BodyWalker<'a> {
             None
         };
 
-        let body_part = self.g.fresh();
-        self.g.edge(body_part, h_node, EdgeWhy::HandlerPart(HandlerPart::Body, body.span));
-        let mut part_spans: Vec<(QId, Span)> = vec![(body_part, body.span)];
-
-        let mut clause_parts: Vec<(OpId, QId)> = Vec::with_capacity(h.clauses.len());
+        let mut clause_ops: Vec<OpId> = Vec::with_capacity(h.clauses.len());
         for c in &h.clauses {
             let Some(&op) = self.r.clause_op.get(&c.resume_id) else {
                 self.note_unsupported("missing_clause_op", c.span);
                 return QTy::Plain;
             };
-            let part = self.g.fresh();
-            self.g.edge(part, h_node, EdgeWhy::HandlerPart(HandlerPart::Clause(op), c.span));
-            part_spans.push((part, c.span));
-            clause_parts.push((op, part));
+            clause_ops.push(op);
         }
-
-        let ret_part = h.ret.as_ref().map(|(pat, ret_expr)| {
-            let ret_span = Span::new(
+        let ret_span = h.ret.as_ref().map(|(pat, ret_expr)| {
+            Span::new(
                 pat.span.start.min(ret_expr.span.start),
                 pat.span.end.max(ret_expr.span.end),
-            );
-            let part = self.g.fresh();
-            self.g.edge(part, h_node, EdgeWhy::HandlerPart(HandlerPart::Return, ret_span));
-            part_spans.push((part, ret_span));
-            (part, ret_span)
+            )
         });
-
-        let fin_part = h.finally.as_ref().map(|fin| {
-            let part = self.g.fresh();
-            self.g.edge(part, h_node, EdgeWhy::HandlerPart(HandlerPart::Finally, fin.span));
-            part_spans.push((part, fin.span));
-            part
-        });
+        let mut parts = vec![(HandlerPart::Body, body.span)];
+        parts.extend(
+            h.clauses.iter().zip(&clause_ops).map(|(c, &op)| (HandlerPart::Clause(op), c.span)),
+        );
+        parts.extend(ret_span.map(|span| (HandlerPart::Return, span)));
+        parts.extend(h.finally.as_ref().map(|fin| (HandlerPart::Finally, fin.span)));
+        let parts = self.handler_parts(h_node, &parts);
 
         if self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
 
-        // Seed `H` from a `SelfRefEffect` site on this `handle`, and seed each
-        // part node from any recorded loop site of the enclosing owner whose
-        // span lies inside (not strictly) that part's span.
+        // Handling an effect that can carry itself is recorded as a loop of the
+        // whole `handle`.
         if let Some(owner) = self.current_owner {
-            if let Some(sites) = self.loop_sites_by_owner.get(&owner) {
-                for site in sites {
-                    if site.source != self.source {
-                        continue;
-                    }
-                    let Some(kind) = SeedKind::from_loop_kind(site.kind) else {
-                        continue;
-                    };
-                    let seed = SeedInfo { kind, source: site.source, span: site.span };
-                    if kind == SeedKind::SelfRefEffect && site.span == e.span {
-                        self.g.seed(h_node, seed);
-                        continue;
-                    }
-                    for &(part_node, part_span) in &part_spans {
-                        if span_contains(part_span, site.span) {
-                            self.g.seed(part_node, seed);
-                        }
-                    }
+            for seed in recorded_seeds(self.loop_sites_by_owner, owner) {
+                if seed.kind == SeedKind::SelfRefEffect && seed.span == e.span {
+                    self.g.seed(h_node, seed);
                 }
             }
         }
 
-        // Walk the handled body in place with `body_part` as ambient and the
+        // Walk the handled body in place with its part as the ambient and the
         // capability binder (if named) bound in the body only.
         let saved_cap = match (info.effect, &h.as_name) {
             (Some(eff), Some((as_id, _, _))) => Some((
@@ -2339,11 +2365,11 @@ impl<'a> BodyWalker<'a> {
             )),
             _ => None,
         };
-        let body_qty = self.in_part(body_part, |w| w.walk_expr(body));
+        let body_qty = self.in_part(parts[&HandlerPart::Body], |w| w.walk_expr(body));
         self.restore_env(saved_cap);
 
         // `return` clause as a small callable used once, or fit body into `R`.
-        if let (Some((pat, ret_expr)), Some((rp, ret_span))) = (&h.ret, ret_part) {
+        if let (Some((pat, ret_expr)), Some(ret_span)) = (&h.ret, ret_span) {
             let saved_state = state_cell
                 .as_ref()
                 .map(|(sid, cell)| (*sid, self.env.insert(*sid, cell.clone())));
@@ -2371,7 +2397,8 @@ impl<'a> BodyWalker<'a> {
             let cid = self.analyze_local_callable(&spec, None);
             self.restore_env(saved_state);
             if let Some(cid) = cid {
-                self.run_handler_callable(cid, &[(body_qty, ret_span)], rp, &r_qty, ret_span);
+                let part = parts[&HandlerPart::Return];
+                self.run_handler_callable(cid, &[(body_qty, ret_span)], part, &r_qty, ret_span);
             }
         } else {
             self.fit(&body_qty, &r_qty, EdgeWhy::Ret(body.span), body.span);
@@ -2381,7 +2408,7 @@ impl<'a> BodyWalker<'a> {
         // walking the first clause.
         let mut saved_resumes: Vec<(NodeId, Option<ResumeInfo>)> =
             Vec::with_capacity(h.clauses.len());
-        for (c, &(op, _)) in h.clauses.iter().zip(clause_parts.iter()) {
+        for (c, &op) in h.clauses.iter().zip(&clause_ops) {
             let old = self
                 .resume_handlers
                 .insert(c.resume_id, ResumeInfo { k: k_node, ret: r_qty.clone(), op });
@@ -2397,7 +2424,7 @@ impl<'a> BodyWalker<'a> {
         // clause's result, its own qualifier and whatever it captured. Handed
         // over again, it would count as something the enclosing function passes
         // to the marks inside the clause.
-        for (c, &(op, cp)) in h.clauses.iter().zip(clause_parts.iter()) {
+        for (c, &op) in h.clauses.iter().zip(&clause_ops) {
             let saved_state = state_cell
                 .as_ref()
                 .map(|(_, cell)| (c.state_id, self.env.insert(c.state_id, cell.clone())));
@@ -2434,7 +2461,8 @@ impl<'a> BodyWalker<'a> {
             self.restore_env(saved_state);
             if let Some(cid) = cid {
                 let args = vec![(QTy::Plain, c.span); c.params.len()];
-                self.run_handler_callable(cid, &args, cp, &r_qty, c.span);
+                let part = parts[&HandlerPart::Clause(op)];
+                self.run_handler_callable(cid, &args, part, &r_qty, c.span);
             }
         }
 
@@ -2449,12 +2477,12 @@ impl<'a> BodyWalker<'a> {
             }
         }
 
-        // Walk `finally` in place with `fin_part` as ambient and state bound.
-        if let (Some(fin), Some(fp)) = (&h.finally, fin_part) {
+        // Walk `finally` in place with its part as the ambient and state bound.
+        if let Some(fin) = &h.finally {
             let saved_state = state_cell
                 .as_ref()
                 .map(|(sid, cell)| (*sid, self.env.insert(*sid, cell.clone())));
-            let _ = self.in_part(fp, |w| w.walk_expr(&fin.body));
+            let _ = self.in_part(parts[&HandlerPart::Finally], |w| w.walk_expr(&fin.body));
             self.restore_env(saved_state);
         }
 
