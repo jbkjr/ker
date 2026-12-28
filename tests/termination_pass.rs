@@ -2188,3 +2188,337 @@ fn a_declaration_read_without_its_body_reports_a_type_variable_it_does_not_name(
     assert!(matches!(qualify_ty(&unnamed, None, &mut ctx, &mut g), Ok(QTy::Plain)));
     assert!(qualify_ty(&open_record, None, &mut ctx, &mut g).is_ok());
 }
+
+#[test]
+fn with_runs_rest_and_callee_in_enclosing_fn() {
+    let quiet = "\
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+total fn go() -> Int { with runs(); 1 }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_quiet) = check_labels_off(quiet);
+    assert!(s_quiet.is_accepted(), "expected quiet with accepted, got {:?}", s_quiet);
+
+    let rest_loops = "\
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+total fn go() -> Int { with runs(); while false {}; 1 }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_rest) = check_labels_off(rest_loops);
+    assert!(s_rest.unsupported.is_empty(), "unexpected unsupported: {:?}", s_rest.unsupported);
+    assert_eq!(owner_names(&s_rest), vec!["go"]);
+    assert_eq!(s_rest.objections[0].seed.kind, SeedKind::While);
+
+    let callee_loops = "\
+fn runs(k: () -> a ! e) -> a ! e { while false {}; k() }
+total fn go() -> Int { with runs(); 1 }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_callee) = check_labels_off(callee_loops);
+    assert!(s_callee.unsupported.is_empty(), "unexpected unsupported: {:?}", s_callee.unsupported);
+    assert_eq!(owner_names(&s_callee), vec!["go"]);
+    assert_eq!(s_callee.objections[0].seed.kind, SeedKind::While);
+}
+
+#[test]
+fn with_keeps_rest_unrun_vs_run() {
+    let kept = "\
+fn keep(k) { fn() { k() } }
+total fn go() -> Int { let g = one(); 1 }
+fn one() { with keep(); while false {}; 1 }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_kept) = check_labels_off(kept);
+    assert!(s_kept.is_accepted(), "expected unrun kept rest accepted, got {:?}", s_kept);
+
+    let kept_run = "\
+fn keep(k) { fn() { k() } }
+total fn go() -> Int { let g = one(); g() }
+fn one() { with keep(); while false {}; 1 }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_run) = check_labels_off(kept_run);
+    assert!(s_run.unsupported.is_empty(), "unexpected unsupported: {:?}", s_run.unsupported);
+    assert_eq!(owner_names(&s_run), vec!["go"]);
+    assert_eq!(s_run.objections[0].seed.kind, SeedKind::While);
+}
+
+#[test]
+fn with_bound_name_counts_as_handed_in() {
+    let typed_open = "\
+fn give(k: (() -> Int) -> a) -> a { k(fn() { while false {}; 1 }) }
+fn go() -> Int { with g <- give(); total fn t() { g() }; t() }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_typed) = check_labels_off(typed_open);
+    assert!(s_typed.is_accepted(), "expected open local total fn accepted, got {:?}", s_typed);
+
+    let open = "\
+fn give(k) { k(fn() { while false {}; 1 }) }
+fn go() -> Int { with g <- give(); total fn t() { g() }; t() }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_open) = check_labels_off(open);
+    assert!(s_open.is_accepted(), "expected open local total fn accepted, got {:?}", s_open);
+
+    let open_in_total = "\
+fn give(k) { k(fn() { while false {}; 1 }) }
+total fn go() -> Int { with g <- give(); total fn t() { g() }; t() }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_open_total) = check_labels_off(open_in_total);
+    assert!(s_open_total.unsupported.is_empty(), "unexpected unsupported: {:?}", s_open_total.unsupported);
+    assert_eq!(owner_names(&s_open_total), vec!["go"]);
+    assert_eq!(s_open_total.objections[0].seed.kind, SeedKind::While);
+
+    let closed = "\
+fn give(k) { k(fn() { while false {}; 1 }) }
+fn go() -> Int { with g <- give(); total fn t() -> Int { g() }; t() }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_closed) = check_labels_off(closed);
+    assert!(s_closed.unsupported.is_empty(), "unexpected unsupported: {:?}", s_closed.unsupported);
+    assert_eq!(owner_names(&s_closed), vec!["go"]);
+    assert_eq!(s_closed.objections[0].seed.kind, SeedKind::While);
+
+    let nested = "\
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+fn give(k) { k(fn() { while false {}; 1 }) }
+fn go() -> Int { with runs(); with g <- give(); total fn t() { g() }; t() }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_nested) = check_labels_off(nested);
+    assert!(s_nested.is_accepted(), "expected nested with accepted, got {:?}", s_nested);
+}
+
+#[test]
+fn with_return_leaves_enclosing_fn() {
+    let returns_loop = "\
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+fn pick(c: Bool) { with runs(); if c { return fn() { while false {}; 1 } }; fn() { 1 } }
+total fn go() -> Int { pick(false)() }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_ret) = check_labels_off(returns_loop);
+    assert!(s_ret.unsupported.is_empty(), "unexpected unsupported: {:?}", s_ret.unsupported);
+    assert_eq!(owner_names(&s_ret), vec!["go"]);
+    assert_eq!(s_ret.objections[0].seed.kind, SeedKind::While);
+
+    let returns_loop_non_tail = "\
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+fn pick(c: Bool) {
+    let _ = { with runs(); if c { return fn() { while false {}; 1 } }; fn() { 1 } }
+    fn() { 1 }
+}
+total fn go() -> Int { pick(false)() }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_non_tail) = check_labels_off(returns_loop_non_tail);
+    assert!(s_non_tail.unsupported.is_empty(), "unexpected unsupported: {:?}", s_non_tail.unsupported);
+    assert_eq!(owner_names(&s_non_tail), vec!["go"]);
+    assert_eq!(s_non_tail.objections[0].seed.kind, SeedKind::While);
+
+    let returns_unrun = "\
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+total fn go() -> Int { let f = pick(); 1 }
+fn pick() { with g <- give(); return g; g }
+fn give(k) { k(fn() { while false {}; 1 }) }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_unrun) = check_labels_off(returns_unrun);
+    assert!(s_unrun.is_accepted(), "expected unrun returned function accepted, got {:?}", s_unrun);
+}
+
+#[test]
+fn with_outer_var_write_and_tuple_pattern() {
+    let writes_var = "\
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+total fn go() { var g = fn() { 1 }; let _ = { with runs(); g = fn() { while false {}; 1 }; 2 }; g() }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_var) = check_labels_off(writes_var);
+    assert!(s_var.unsupported.is_empty(), "unexpected unsupported: {:?}", s_var.unsupported);
+    assert_eq!(owner_names(&s_var), vec!["go"]);
+    assert_eq!(s_var.objections[0].seed.kind, SeedKind::While);
+
+    let tuple_pat = "\
+fn give(k) { k((fn() { while false {}; 1 }, fn() { 2 })) }
+total fn go() -> Int { with (a, b) <- give(); b() }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_pat) = check_labels_off(tuple_pat);
+    assert!(s_pat.is_accepted(), "expected tuple pattern selecting finishing component accepted, got {:?}", s_pat);
+}
+
+#[test]
+fn with_bare_callee_local_fn_and_inside_for() {
+    let bare = "\
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+total fn go() -> Int { with runs; 1 }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_bare) = check_labels_off(bare);
+    assert!(s_bare.is_accepted(), "expected bare with callee accepted, got {:?}", s_bare);
+
+    let local_callee = "\
+fn go() -> Int { total fn r(k) { k() }; with r(); 1 }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_local) = check_labels_off(local_callee);
+    assert!(s_local.is_accepted(), "expected local fn with callee accepted, got {:?}", s_local);
+
+    let in_for_loops = "\
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+total fn go() -> Int { for n in [1, 2] { with runs(); while false {}; () }; 1 }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_for_loops) = check_labels_off(in_for_loops);
+    assert!(s_for_loops.unsupported.is_empty(), "unexpected unsupported: {:?}", s_for_loops.unsupported);
+    assert_eq!(owner_names(&s_for_loops), vec!["go"]);
+    assert_eq!(s_for_loops.objections[0].seed.kind, SeedKind::While);
+
+    let in_for_break = "\
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+total fn go() -> Int { for n in [1, 2] { with runs(); if n == 1 { break } }; 1 }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_break) = check_labels_off(in_for_break);
+    assert!(s_break.is_accepted(), "expected with break in for accepted, got {:?}", s_break);
+}
+
+#[test]
+fn with_marks_on_callee_param_and_inside_rest() {
+    let callee_marked = "\
+total fn runt(k: total () -> Int) -> Int { k() }
+fn go() -> Int { with runt(); while false {}; 1 }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_callee) = check_labels_off(callee_marked);
+    assert!(s_callee.unsupported.is_empty(), "unexpected unsupported: {:?}", s_callee.unsupported);
+    assert_eq!(owner_names(&s_callee), vec!["go"]);
+    assert_eq!(s_callee.objections[0].seed.kind, SeedKind::While);
+
+    let rest_marked_bad = "\
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+fn go() -> Int { with runs(); let b: total () -> Int = fn() { while false {}; 1 }; b() }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_rest_bad) = check_labels_off(rest_marked_bad);
+    assert!(s_rest_bad.unsupported.is_empty(), "unexpected unsupported: {:?}", s_rest_bad.unsupported);
+    assert_eq!(owner_names(&s_rest_bad), vec!["<with>"]);
+    assert_eq!(s_rest_bad.objections[0].seed.kind, SeedKind::While);
+
+    let rest_marked_ok = "\
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+fn go() -> Int { with runs(); let b: total () -> Int = fn() { 1 }; b() }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_rest_ok) = check_labels_off(rest_marked_ok);
+    assert!(s_rest_ok.is_accepted(), "expected satisfied mark in with rest accepted, got {:?}", s_rest_ok);
+}
+
+#[test]
+fn captured_var_effect_label_passes_while_cell_still_carries_loops() {
+    let in_call = "\
+fn h(f) { f() }
+total fn go() -> Int { var x = 1; let w = fn() { x = 2 }; h(fn() { 1 }) }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_call) = check_labels_off(in_call);
+    assert!(s_call.is_accepted(), "expected captured var label in call accepted, got {:?}", s_call);
+
+    let captured_run = "\
+fn h(f) { f() }
+total fn go() -> Int { var x = 1; h(fn() { x = 2 }); x }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_run) = check_labels_off(captured_run);
+    assert!(s_run.is_accepted(), "expected captured var write run in call accepted, got {:?}", s_run);
+
+    let quiet_fn_var = "\
+fn h(f) { f() }
+total fn go() { var g = fn() { 1 }; h(fn() { g = fn() { 2 } }); g() }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_quiet) = check_labels_off(quiet_fn_var);
+    assert!(s_quiet.is_accepted(), "expected finishing closure stored in captured var accepted, got {:?}", s_quiet);
+
+    let loops_in_var = "\
+fn h(f) { f() }
+total fn go() { var g = fn() { 1 }; h(fn() { g = fn() { while false {}; 2 } }); g() }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_loops) = check_labels_off(loops_in_var);
+    assert!(s_loops.unsupported.is_empty(), "unexpected unsupported: {:?}", s_loops.unsupported);
+    assert_eq!(owner_names(&s_loops), vec!["go"]);
+    assert_eq!(s_loops.objections[0].seed.kind, SeedKind::While);
+
+    let loops_in_data_row = "\
+type Work[e] = Work(() -> Unit ! e)
+fn doit(w: Work[e]) -> Unit ! e { match w { Work(f) => f() } }
+total fn go() { var g = fn() { 1 }; doit(Work(fn() { g = fn() { while false {}; 2 } })); g() }
+fn main() ! Console { println(\"x\") }
+";
+    let (_, s_data) = check_labels_off(loops_in_data_row);
+    assert!(s_data.unsupported.is_empty(), "unexpected unsupported: {:?}", s_data.unsupported);
+    assert_eq!(owner_names(&s_data), vec!["go"]);
+    assert_eq!(s_data.objections[0].seed.kind, SeedKind::While);
+}
+
+#[test]
+fn with_over_deferred_effects_handlers_and_special_builtins_reports_unsupported() {
+    let cases = [
+        (
+            "\
+effect Ping { ctl ping() -> Int }
+total fn runs(k: () -> a ! e) -> a ! e { k() }
+fn go() -> Int { handle { with runs(); ping() } { ping() => resume(1) } }
+",
+            "effect_decl",
+        ),
+        (
+            "\
+fn silent(k: () -> Int ! {Stdout | e}) -> Int ! e {
+    handle { k() } { println(_s) => resume(()), print(_s) => resume(()) }
+}
+fn go() -> Int { with silent(); 1 }
+",
+            "handle_expr",
+        ),
+        (
+            "\
+total fn go() -> Int {
+    let r = { with attempt(); throw(\"x\"); 1 }
+    match r { Ok(x) => x, Err(_) => 0 }
+}
+",
+            "parametric_effect",
+        ),
+        (
+            "\
+fn go() {
+    with _d <- fs::open_read_dir(\".\")
+    1
+}
+",
+            "callback_builtin",
+        ),
+        (
+            "\
+fn go() -> Int {
+    with _t <- tensor::sized([1.0, 2.0])
+    1
+}
+",
+            "callback_builtin",
+        ),
+    ];
+    for (src, expected_kind) in cases {
+        let (_, s) = check_labels_off(src);
+        assert!(
+            s.unsupported.iter().any(|u| u.kind == expected_kind),
+            "expected unsupported `{expected_kind}` for:\n{src}\ngot {:?}",
+            s
+        );
+    }
+}
