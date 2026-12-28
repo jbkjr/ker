@@ -12,9 +12,10 @@ pub mod walk;
 
 use std::collections::{HashMap, HashSet};
 
+use crate::ast::ItemKind;
 use crate::ids::DefId;
 use crate::infer::{LoopOwner, LoopSite, Typed, WrittenKey};
-use crate::resolve::{DefKind, Resolved, DEFAULT_PREFIX};
+use crate::resolve::{DefKind, Resolved, ValueRef, DEFAULT_PREFIX};
 use crate::span::{SourceId, SourceMap};
 use crate::types::{Ty, DIVERGE};
 
@@ -127,7 +128,16 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
             }
             // Type and row aliases are already expanded into `Typed.written_*`.
             DefKind::Alias => {}
-            DefKind::Type => out.unsupported.push(Unsupported::new("type_decl", line)),
+            DefKind::Type => {
+                let has_invariant = match &r.item(def.id).kind {
+                    ItemKind::Type(td) => !td.invariants.is_empty(),
+                    ItemKind::Struct(sd) => !sd.invariants.is_empty(),
+                    _ => false,
+                };
+                if has_invariant {
+                    out.unsupported.push(Unsupported::new("type_invariant", line));
+                }
+            }
             DefKind::Effect => out.unsupported.push(Unsupported::new("effect_decl", line)),
             DefKind::Trait => out.unsupported.push(Unsupported::new("trait_decl", line)),
             DefKind::Impl => out.unsupported.push(Unsupported::new("impl_decl", line)),
@@ -143,7 +153,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
     }
 
     // Walk SCCs of the final call graph in dependency order (callees first).
-    let mut summaries: HashMap<DefId, Summary> = HashMap::new();
+    let mut summaries: HashMap<ValueRef, Summary> = HashMap::new();
     let mut visited_owners: HashSet<LoopOwner> = HashSet::new();
     for scc in &r.graph_with_dispatch().sccs {
         let members: Vec<DefId> = scc.iter().copied().filter(|d| user_fns.contains(d)).collect();
@@ -191,7 +201,7 @@ fn analyze_scc(
     members: &[DefId],
     loop_sites_by_owner: &HashMap<LoopOwner, Vec<&LoopSite>>,
     visited_owners: &mut HashSet<LoopOwner>,
-    summaries: &mut HashMap<DefId, Summary>,
+    summaries: &mut HashMap<ValueRef, Summary>,
     out: &mut CheckResult,
 ) {
     let mut g = Graph::new();
@@ -216,6 +226,7 @@ fn analyze_scc(
             .map(|vs| zonk_tys(t, vs))
             .unwrap_or_default();
         let body_fty = if gvs.is_empty() { sc.ty.clone() } else { sc.ty.instantiate(&gvs) };
+        let body_fty = zonk_ty(t, &body_fty);
         let (param_tys, ret_ty) = match body_fty {
             Ty::Fn(ps, rt, _) => (ps, *rt),
             _ => {
@@ -260,6 +271,7 @@ fn analyze_scc(
         let prep = match prepare_callable(
             &spec,
             &empty_gen,
+            r,
             t,
             sources,
             loop_sites_by_owner,
@@ -272,7 +284,7 @@ fn analyze_scc(
                 return;
             }
         };
-        let cid = group.register_callable(&spec, &prep, None, HashSet::new());
+        let cid = group.register_callable(&spec, &prep, None, HashSet::new(), &t.param_flow);
         group.scc_defs.insert(d, cid);
         top_entries.push((d, cid, spec, prep));
     }
@@ -395,7 +407,7 @@ fn analyze_scc(
             &g,
             &mut scratch,
         );
-        summaries.insert(d, summary);
+        summaries.insert(ValueRef::Def(d), summary);
     }
 }
 

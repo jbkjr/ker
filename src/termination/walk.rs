@@ -9,16 +9,21 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
-use crate::ids::DefId;
-use crate::infer::{LoopOwner, LoopSite, Target, Typed, WrittenKey, WrittenTy};
+use crate::ids::{CtorId, DefId};
+use crate::infer::{LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenTy};
 use crate::resolve::{BuiltinFn, LocalId, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
-use crate::types::{Kind, Ty};
+use crate::types::{Kind, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
-use super::qty::{classify_written_mark, qualify_ty, qualify_type_args, zonk_ty, zonk_tys, QTy, QualCtx};
+use super::qty::{
+    classify_written_mark, declared_field, qualify_ty, qualify_type_args, zonk_ty, zonk_tys, Dir,
+    QArg, QTy, QualCtx,
+};
 use super::sub::sub;
-use super::summary::{allocate_copy, collect_interface_slots, instantiate_summary, Summary};
+use super::summary::{
+    allocate_copy, build_ctor_summary, collect_interface_slots, instantiate_summary, Slot, Summary,
+};
 use super::Unsupported;
 
 /// Index of a callable record inside one SCC's [`GroupState`].
@@ -35,8 +40,8 @@ pub struct CallableRecord {
     pub source: SourceId,
     pub is_total: bool,
     pub interface: QTy,
-    /// Unique interface qualifier slots (`>= mark`), each paired with `is_input`.
-    pub slots: Vec<(QId, bool)>,
+    /// Unique interface qualifier slots (`>= mark`), with `gives` and `takes` flags.
+    pub slots: Vec<Slot>,
     pub own: QId,
     pub sink: QId,
     pub mark: u32,
@@ -79,9 +84,10 @@ impl GroupState {
         prep: &PreparedCallable,
         parent: Option<CallableId>,
         handed_in: HashSet<QId>,
+        param_flow: &[Vec<ParamFlow>],
     ) -> CallableId {
         let id = CallableId(self.callables.len());
-        let slots = collect_interface_slots(&prep.interface, prep.mark);
+        let slots = collect_interface_slots(&prep.interface, prep.mark, param_flow);
         self.callables.push(CallableRecord {
             id,
             origin: spec.origin,
@@ -106,8 +112,9 @@ impl GroupState {
 /// Target of a `let`-bound function or lambda so each use allocates its own copy.
 #[derive(Clone, Debug)]
 pub enum FnTarget {
-    /// Function from an earlier SCC (summary already finalized).
-    PrevDef { def: DefId, val_expr_id: NodeId },
+    /// Callable with a finalized or declared summary (earlier SCC definition
+    /// or constructor).
+    PrevDef { target: ValueRef, val_expr_id: NodeId },
     /// Callable in the current group (top-level peer, local `fn`, or `let`-lambda).
     Group { id: CallableId, val_expr_id: Option<NodeId>, is_local: bool },
 }
@@ -191,9 +198,11 @@ fn seed_loop_sites(
 
 /// Prepare a callable's qualified interface, `must_finish` sink, own
 /// qualifier, written-row seeds, and recorded loop-site seeds.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_callable(
     spec: &CallableSpec<'_>,
     base_gen_map: &HashMap<Ty, u32>,
+    r: &Resolved,
     t: &Typed,
     sources: &SourceMap,
     loop_sites_by_owner: &HashMap<LoopOwner, Vec<&LoopSite>>,
@@ -205,9 +214,6 @@ pub fn prepare_callable(
     for p in spec.params {
         if p.default.is_some() {
             return Err(Unsupported::new("default_param", line_of(p.span)));
-        }
-        if p.pat.is_some() {
-            return Err(Unsupported::new("param_pattern", line_of(p.span)));
         }
     }
     if spec.params.len() != spec.param_tys.len() {
@@ -235,11 +241,14 @@ pub fn prepare_callable(
             None => None,
         };
         let mut ctx = QualCtx {
+            r,
+            t,
             gen_map: &gen_map,
             must_finish,
             source: spec.source,
             span: p.span,
             line: line_of(p.span),
+            decl_args: None,
         };
         qparams.push(qualify_ty(pt, written, &mut ctx, g)?);
     }
@@ -255,11 +264,14 @@ pub fn prepare_callable(
     let ret_span = spec.ret_written.map(|(_, sp)| sp).unwrap_or(spec.name_span);
     let qret = {
         let mut ctx = QualCtx {
+            r,
+            t,
             gen_map: &gen_map,
             must_finish,
             source: spec.source,
             span: ret_span,
             line: line_of(ret_span),
+            decl_args: None,
         };
         qualify_ty(&spec.ret_ty, ret_written, &mut ctx, g)?
     };
@@ -273,11 +285,14 @@ pub fn prepare_callable(
             .get(&key)
             .ok_or_else(|| Unsupported::new("missing_written_row", line_of(rw_span)))?;
         let ctx = QualCtx {
+            r,
+            t,
             gen_map: &gen_map,
             must_finish,
             source: spec.source,
             span: rw_span,
             line: line_of(rw_span),
+            decl_args: None,
         };
         ctx.check_written_row(wr)?;
         let mark = classify_written_mark(spec.is_total, Some(wr), true)
@@ -319,7 +334,7 @@ pub struct BodyWalker<'a> {
     pub t: &'a Typed,
     pub sources: &'a SourceMap,
     pub source: SourceId,
-    pub summaries: &'a HashMap<DefId, Summary>,
+    pub summaries: &'a mut HashMap<ValueRef, Summary>,
     pub group: &'a mut GroupState,
     pub loop_sites_by_owner: &'a HashMap<LoopOwner, Vec<&'a LoopSite>>,
     pub visited_owners: &'a mut HashSet<LoopOwner>,
@@ -347,7 +362,7 @@ impl<'a> BodyWalker<'a> {
     }
 
     fn fit(&mut self, actual: &QTy, expected: &QTy, why: EdgeWhy, span: Span) {
-        if let Err(kind) = sub(actual, expected, why, self.g) {
+        if let Err(kind) = sub(actual, expected, Dir::Forward, &self.t.param_flow, why, self.g) {
             self.note_unsupported(kind, span);
         }
     }
@@ -365,11 +380,14 @@ impl<'a> BodyWalker<'a> {
     fn qualify(&mut self, ty: &Ty, written: Option<&WrittenTy>, span: Span) -> QTy {
         let line = self.line(span);
         let mut ctx = QualCtx {
+            r: self.r,
+            t: self.t,
             gen_map: &self.gen_map,
             must_finish: self.must_finish,
             source: self.source,
             span,
             line,
+            decl_args: None,
         };
         match qualify_ty(ty, written, &mut ctx, self.g) {
             Ok(q) => q,
@@ -397,9 +415,9 @@ impl<'a> BodyWalker<'a> {
         let saved_next_param = self.next_param_idx;
 
         self.current_callable = Some(cid);
-        for &(q, is_input) in &self.group.callables[cid.0].slots {
-            if is_input {
-                self.current_handed_in.insert(q);
+        for slot in &self.group.callables[cid.0].slots {
+            if slot.takes {
+                self.current_handed_in.insert(slot.q);
             }
         }
         self.ambient = prep.own;
@@ -409,6 +427,9 @@ impl<'a> BodyWalker<'a> {
         let mut saved_params = Vec::with_capacity(spec.params.len());
         for (p, pq) in spec.params.iter().zip(prep.params.iter()) {
             saved_params.push((p.id, self.env.insert(p.id, pq.clone())));
+            if let Some(pat) = &p.pat {
+                self.bind_pat(pat, pq);
+            }
         }
 
         let body_qty = self.walk_block(spec.body);
@@ -444,6 +465,7 @@ impl<'a> BodyWalker<'a> {
         let prep = match prepare_callable(
             spec,
             &self.gen_map,
+            self.r,
             self.t,
             self.sources,
             self.loop_sites_by_owner,
@@ -462,6 +484,7 @@ impl<'a> BodyWalker<'a> {
             &prep,
             self.current_callable,
             self.current_handed_in.clone(),
+            &self.t.param_flow,
         );
         if let Some(binder) = local_fn_binder {
             self.group.local_fns.insert(binder, cid);
@@ -485,11 +508,14 @@ impl<'a> BodyWalker<'a> {
     ) -> QTy {
         let line = self.line(span);
         let mut ctx = QualCtx {
+            r: self.r,
+            t: self.t,
             gen_map: &self.gen_map,
             must_finish: use_sink,
             source: self.source,
             span,
             line,
+            decl_args: None,
         };
         let rec = &self.group.callables[callee.0];
         match allocate_copy(&rec.interface, &rec.slots, &rec.own_params, inst_args, &mut ctx, self.g)
@@ -550,6 +576,7 @@ impl<'a> BodyWalker<'a> {
         // once, when annotated) gets a fresh copy fitted into a fresh reading
         // of the annotation against the enclosing callable's sink.
         if let PatKind::Var(_) = &pat.kind {
+            let prev_unsup = self.unsupported.len();
             let fn_binding = match &value.kind {
                 ExprKind::Lambda(params, body) => self.walk_lambda_def(value, params, body).map(|id| {
                     FnBinding {
@@ -557,9 +584,12 @@ impl<'a> BodyWalker<'a> {
                         anns: Vec::new(),
                     }
                 }),
-                ExprKind::Var(_) => self.fn_named_by(value),
+                ExprKind::Var(_) | ExprKind::Ctor(_) => self.fn_named_by(value),
                 _ => None,
             };
+            if fn_binding.is_none() && self.unsupported.len() > prev_unsup {
+                return;
+            }
             if let Some(mut binding) = fn_binding {
                 if let Some(te) = ty {
                     let Some(pat_ty) = self.t.pat_types.get(&pat.id).cloned() else {
@@ -618,18 +648,39 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    /// Build and cache the declared summary of a constructor with fields on
+    /// first use. Returns `false` if building it reported an `Unsupported`.
+    fn ensure_ctor_summary(&mut self, ctor: CtorId, span: Span) -> bool {
+        let key = ValueRef::Ctor(ctor);
+        if self.summaries.contains_key(&key) {
+            return true;
+        }
+        match build_ctor_summary(self.r, self.t, ctor, self.line(span)) {
+            Ok(summary) => {
+                self.summaries.insert(key, summary);
+                true
+            }
+            Err(u) => {
+                self.unsupported.push(u);
+                false
+            }
+        }
+    }
+
     /// The function a name refers to, if it names one this pass has a summary
-    /// or a record for: a definition of an earlier group, a member of the
-    /// current group, a local `fn`, or a `let` bound to one of these or to a
-    /// lambda. Both a use of the name and a `let` that aliases it read this.
-    fn fn_named_by(&self, value: &Expr) -> Option<FnBinding> {
+    /// or a record for: a definition of an earlier group, a constructor with
+    /// fields, a member of the current group, a local `fn`, or a `let` bound
+    /// to one of these or to a lambda. Both a use of the name and a `let` that
+    /// aliases it read this.
+    fn fn_named_by(&mut self, value: &Expr) -> Option<FnBinding> {
         let res = self.r.res.get(&value.id).copied()?;
         match res {
-            Res::Value(v) => {
-                if let ValueRef::Def(d) = self.value_ref_at(value, v) {
-                    if self.summaries.contains_key(&d) {
+            Res::Value(v) => match self.value_ref_at(value, v) {
+                ValueRef::Def(d) => {
+                    let key = ValueRef::Def(d);
+                    if self.summaries.contains_key(&key) {
                         return Some(FnBinding {
-                            target: FnTarget::PrevDef { def: d, val_expr_id: value.id },
+                            target: FnTarget::PrevDef { target: key, val_expr_id: value.id },
                             anns: Vec::new(),
                         });
                     }
@@ -643,9 +694,23 @@ impl<'a> BodyWalker<'a> {
                             anns: Vec::new(),
                         });
                     }
+                    None
                 }
-                None
-            }
+                ValueRef::Ctor(c) if !self.r.ctor(c).fields.is_empty() => {
+                    if self.ensure_ctor_summary(c, value.span) {
+                        Some(FnBinding {
+                            target: FnTarget::PrevDef {
+                                target: ValueRef::Ctor(c),
+                                val_expr_id: value.id,
+                            },
+                            anns: Vec::new(),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
             Res::Local(LocalId(b)) => {
                 if let Some(&id) = self.group.local_fns.get(&b) {
                     return Some(FnBinding {
@@ -662,9 +727,55 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    fn open_ctor_field(&mut self, ctor: CtorId, field: usize, args: &[QArg], span: Span) -> QTy {
+        let line = self.line(span);
+        let ctx = QualCtx {
+            r: self.r,
+            t: self.t,
+            gen_map: &self.gen_map,
+            must_finish: self.must_finish,
+            source: self.source,
+            span,
+            line,
+            decl_args: None,
+        };
+        match declared_field(ctor, field, args, &ctx, self.g) {
+            Ok(q) => q,
+            Err(u) => {
+                self.unsupported.push(u);
+                QTy::Plain
+            }
+        }
+    }
+
+    /// Open a compound pattern against its own recorded type in
+    /// `Typed.pat_types` when the matched value qualified as `QTy::Plain`
+    /// (for example a `Never` scrutinee such as `match return 1 { .. }`).
+    /// Reports `plain_scrutinee` if the pattern's own type is also `Plain`.
+    fn bind_pat_from_pat_type(&mut self, pat: &Pat) {
+        let Some(ty) = self.t.pat_types.get(&pat.id).cloned() else {
+            self.note_unsupported("missing_pat_type", pat.span);
+            return;
+        };
+        let prev_unsup = self.unsupported.len();
+        match self.qualify(&ty, None, pat.span) {
+            QTy::Plain => {
+                if self.unsupported.len() == prev_unsup {
+                    self.note_unsupported("plain_scrutinee", pat.span);
+                }
+            }
+            q => self.bind_pat(pat, &q),
+        }
+    }
+
     fn bind_pat(&mut self, pat: &Pat, val: &QTy) {
         match &pat.kind {
-            PatKind::Wild | PatKind::Unit => {}
+            PatKind::Wild
+            | PatKind::Unit
+            | PatKind::Int(_)
+            | PatKind::Float(_)
+            | PatKind::Str(_)
+            | PatKind::Bool(_) => {}
             PatKind::Var(_) => {
                 self.env.insert(pat.id, val.clone());
             }
@@ -678,17 +789,70 @@ impl<'a> BodyWalker<'a> {
                         self.bind_pat(p, el);
                     }
                 }
-                QTy::Plain if ps.is_empty() => {}
+                QTy::Plain => self.bind_pat_from_pat_type(pat),
                 _ => {
                     self.note_unsupported("tuple_pat_mismatch", pat.span);
                 }
             },
-            PatKind::Int(_) | PatKind::Float(_) | PatKind::Str(_) | PatKind::Bool(_) => {
-                self.note_unsupported("literal_pat", pat.span);
+            PatKind::Ctor(_, ps) => {
+                let Some(&ctor) = self.r.pat_ctor.get(&pat.id) else {
+                    self.note_unsupported("missing_pat_ctor", pat.span);
+                    return;
+                };
+                match val {
+                    QTy::Plain => self.bind_pat_from_pat_type(pat),
+                    QTy::Con { con: TyCon::Adt(tid), args }
+                        if *tid == self.r.ctor(ctor).type_id =>
+                    {
+                        if ps.len() != self.r.ctor(ctor).fields.len() {
+                            self.note_unsupported("ctor_pat_arity_mismatch", pat.span);
+                            return;
+                        }
+                        for (fi, sub_pat) in ps.iter().enumerate() {
+                            let field_qty = self.open_ctor_field(ctor, fi, args, sub_pat.span);
+                            self.bind_pat(sub_pat, &field_qty);
+                        }
+                    }
+                    _ => {
+                        self.note_unsupported("ctor_pat_mismatch", pat.span);
+                    }
+                }
             }
-            PatKind::Ctor(..) => self.note_unsupported("ctor_pat", pat.span),
+            PatKind::Struct(_, fields, _) => {
+                let Some(&ctor) = self.r.pat_ctor.get(&pat.id) else {
+                    self.note_unsupported("missing_pat_ctor", pat.span);
+                    return;
+                };
+                match val {
+                    QTy::Plain => self.bind_pat_from_pat_type(pat),
+                    QTy::Con { con: TyCon::Adt(tid), args }
+                        if *tid == self.r.ctor(ctor).type_id =>
+                    {
+                        let Some(field_names) = self.r.ctor(ctor).field_names.as_deref() else {
+                            self.note_unsupported("missing_ctor_field_names", pat.span);
+                            return;
+                        };
+                        for (fname, sub_pat, binder_id) in fields {
+                            let Some(fi) = field_names.iter().position(|n| n == fname) else {
+                                self.note_unsupported("missing_struct_pat_field", pat.span);
+                                return;
+                            };
+                            let field_span = sub_pat.as_ref().map(|p| p.span).unwrap_or(pat.span);
+                            let field_qty = self.open_ctor_field(ctor, fi, args, field_span);
+                            match sub_pat {
+                                Some(sp) => self.bind_pat(sp, &field_qty),
+                                None => {
+                                    self.env.insert(*binder_id, field_qty);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        self.note_unsupported("struct_pat_mismatch", pat.span);
+                    }
+                }
+            }
             PatKind::Record(..) => self.note_unsupported("record_pat", pat.span),
-            PatKind::Struct(..) => self.note_unsupported("struct_pat", pat.span),
         }
     }
 
@@ -789,7 +953,7 @@ impl<'a> BodyWalker<'a> {
             }
             ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Unit => QTy::Plain,
             ExprKind::Break | ExprKind::Continue => QTy::Plain,
-            ExprKind::Var(_) => self.walk_var(e),
+            ExprKind::Var(_) | ExprKind::Ctor(_) => self.walk_var(e),
             ExprKind::Call(callee, args) => {
                 let arg_refs: Vec<&Expr> = args.iter().collect();
                 self.walk_call(e, callee, &arg_refs)
@@ -812,6 +976,22 @@ impl<'a> BodyWalker<'a> {
                 if let Some(el) = else_e {
                     let e_qty = self.walk_expr(el);
                     self.fit(&e_qty, &res, EdgeWhy::Choice(e.span), e.span);
+                }
+                res
+            }
+            ExprKind::Match(scrut, arms) => {
+                let scrut_qty = self.walk_expr(scrut);
+                let Some(res_ty) = self.expr_ty(e.id, e.span) else {
+                    return QTy::Plain;
+                };
+                let res = self.qualify(&res_ty, None, e.span);
+                for arm in arms {
+                    self.bind_pat(&arm.pat, &scrut_qty);
+                    if let Some(guard) = &arm.guard {
+                        let _ = self.walk_expr(guard);
+                    }
+                    let body_qty = self.walk_expr(&arm.body);
+                    self.fit(&body_qty, &res, EdgeWhy::Choice(arm.span), arm.span);
                 }
                 res
             }
@@ -908,16 +1088,8 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("big_int", e.span);
                 QTy::Plain
             }
-            ExprKind::Ctor(_) => {
-                self.note_unsupported("ctor_expr", e.span);
-                QTy::Plain
-            }
             ExprKind::Hole(_) => {
                 self.note_unsupported("hole_expr", e.span);
-                QTy::Plain
-            }
-            ExprKind::Match(..) => {
-                self.note_unsupported("match_expr", e.span);
                 QTy::Plain
             }
             ExprKind::Handle(..) => {
@@ -986,8 +1158,12 @@ impl<'a> BodyWalker<'a> {
                 return QTy::Plain;
             }
         }
+        let prev_unsup = self.unsupported.len();
         if let Some(binding) = self.fn_named_by(e) {
             return self.instantiate_fn_binding(&binding, e.span);
+        }
+        if self.unsupported.len() > prev_unsup {
+            return QTy::Plain;
         }
         match res {
             Res::Local(LocalId(b)) => {
@@ -1004,11 +1180,14 @@ impl<'a> BodyWalker<'a> {
     fn inst_summary(&mut self, summary: &Summary, args: &[Ty], use_sink: QId, span: Span) -> QTy {
         let line = self.line(span);
         let mut ctx = QualCtx {
+            r: self.r,
+            t: self.t,
             gen_map: &self.gen_map,
             must_finish: use_sink,
             source: self.source,
             span,
             line,
+            decl_args: None,
         };
         match instantiate_summary(summary, args, span, &mut ctx, self.g) {
             Ok(q) => q,
@@ -1026,13 +1205,27 @@ impl<'a> BodyWalker<'a> {
             .map(|a| a.let_sink)
             .unwrap_or(self.must_finish);
         let mut cur = match binding.target {
-            FnTarget::PrevDef { def, val_expr_id } => {
-                let Some(summary) = self.summaries.get(&def).cloned() else {
+            FnTarget::PrevDef { target, val_expr_id } => {
+                let Some(summary) = self.summaries.get(&target).cloned() else {
                     self.note_unsupported("unsummarized_alias_def", use_span);
                     return QTy::Plain;
                 };
-                let args = self.t.insts.get(&val_expr_id).map(|i| i.args.as_slice()).unwrap_or(&[]);
-                self.inst_summary(&summary, args, copy_sink, use_span)
+                let args: Vec<Ty> = match target {
+                    ValueRef::Def(_) => self
+                        .t
+                        .insts
+                        .get(&val_expr_id)
+                        .map(|i| i.args.clone())
+                        .unwrap_or_default(),
+                    ValueRef::Ctor(_) => self
+                        .t
+                        .extra_inst_args
+                        .get(&val_expr_id)
+                        .map(|vs| zonk_tys(self.t, vs))
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                self.inst_summary(&summary, &args, copy_sink, use_span)
             }
             FnTarget::Group { id, val_expr_id, is_local } => {
                 let args: Vec<Ty> = match (val_expr_id, is_local) {
@@ -1051,11 +1244,14 @@ impl<'a> BodyWalker<'a> {
         for ann in &binding.anns {
             let line = self.sources.get(ann.let_source).line_col(ann.ann_span.start).line;
             let mut ctx = QualCtx {
+                r: self.r,
+                t: self.t,
                 gen_map: &ann.let_gen_map,
                 must_finish: ann.let_sink,
                 source: ann.let_source,
                 span: ann.ann_span,
                 line,
+                decl_args: None,
             };
             let ann_qty = match qualify_ty(&ann.pat_ty, Some(&ann.written), &mut ctx, self.g) {
                 Ok(q) => q,
@@ -1109,9 +1305,24 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("effect_op", e.span);
                 QTy::Plain
             }
-            ValueRef::Ctor(_) => {
-                self.note_unsupported("ctor_expr", e.span);
-                QTy::Plain
+            ValueRef::Ctor(c) => {
+                // Constructors with fields are handled by `fn_named_by` via
+                // their declared summary; nullary constructors are values of
+                // their type with arguments qualified fresh from `extra_inst_args`.
+                let ci = self.r.ctor(c);
+                if !ci.fields.is_empty() {
+                    self.note_unsupported("ctor_without_summary", e.span);
+                    return QTy::Plain;
+                }
+                let type_id = ci.type_id;
+                let inst_args = self
+                    .t
+                    .extra_inst_args
+                    .get(&e.id)
+                    .map(|vs| zonk_tys(self.t, vs))
+                    .unwrap_or_default();
+                let ty = Ty::Con(TyCon::Adt(type_id), inst_args);
+                self.qualify(&ty, None, e.span)
             }
             ValueRef::Method(..) => {
                 self.note_unsupported("trait_method_value", e.span);
@@ -1165,11 +1376,14 @@ impl<'a> BodyWalker<'a> {
         let params: Vec<(u32, Kind)> = sc.kinds.iter().enumerate().map(|(i, &k)| (i as u32, k)).collect();
         let line = self.line(e.span);
         let mut arg_ctx = QualCtx {
+            r: self.r,
+            t: self.t,
             gen_map: &self.gen_map,
             must_finish: self.must_finish,
             source: self.source,
             span: e.span,
             line,
+            decl_args: None,
         };
         let ty_args = match qualify_type_args(&params, &inst_args, &mut arg_ctx, self.g) {
             Ok(m) => m,
@@ -1184,11 +1398,14 @@ impl<'a> BodyWalker<'a> {
         };
         let empty_gen = HashMap::new();
         let mut ctx = QualCtx {
+            r: self.r,
+            t: self.t,
             gen_map: &empty_gen,
             must_finish: self.must_finish,
             source: self.source,
             span: e.span,
             line,
+            decl_args: None,
         };
         let mut qps = Vec::with_capacity(ps.len());
         for p in ps {

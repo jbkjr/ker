@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use crate::ast::NodeId;
 use crate::ids::DefId;
 use crate::infer::LoopKind;
+use crate::resolve::ValueRef;
 use crate::span::{SourceId, Span};
 
 /// A node in the termination constraint graph.
@@ -78,6 +79,7 @@ pub struct SeedInfo {
 pub enum SummaryOrigin {
     Def(DefId),
     Local(NodeId),
+    Value(ValueRef),
 }
 
 /// Why a directed flow edge `from -> to` was added to the graph.
