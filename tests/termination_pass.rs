@@ -6093,7 +6093,7 @@ fn go() -> Int {{
 }
 
 #[test]
-fn try_expr_unwraps_ok_links_err_and_handles_conversions_and_plain() {
+fn try_expr_hands_out_ok_and_throws_err() {
     // `?` hands out the `Ok` part.
     assert_objection(
         "\
@@ -6140,15 +6140,40 @@ total fn go() -> Int ! Throw[String] { let f = Ok(fn() { while false {}; 1 })?; 
         .1
         .is_accepted()
     );
+}
 
-    // `?` with a converted error (`String` -> `Error`) is passed over cleanly.
-    assert!(
-        check_labels_off(
-            "total fn go(r: Result[Int, String]) -> Int ! Throw[Error] { r? }\n"
-        )
-        .1
-        .is_accepted()
+#[test]
+fn an_error_converted_by_the_library_adds_no_loop_and_an_impl_of_the_program_is_reported() {
+    for err in ["Error", "String", "IoError", "DeviceError"] {
+        let src = format!("total fn go(r: Result[Int, {err}]) -> Int ! Throw[Error] {{ r? }}\n");
+        let (_, s) = check_labels_off(&src);
+        assert!(s.is_accepted(), "for:\n{src}\ngot {s:?}");
+    }
+
+    let (_, s_impl) = check_labels_off(
+        "type W = W(Int)\n\
+         impl ToError[W] { fn to_error(x) { error::new(\"w\") } }\n\
+         total fn go(r: Result[Int, W]) -> Int ! Throw[Error] { r? }\n",
     );
+    assert!(s_impl.unsupported.iter().any(|u| u.kind == "impl_decl"), "{s_impl:?}");
+}
+
+#[test]
+fn to_error_is_declared_total_and_an_error_holds_one_string() {
+    let (checked, _) = check_labels_off("fn main() -> Int { 0 }\n");
+    let (r, t) = (&checked.resolved, &checked.typed);
+
+    let to_error = r.trait_(r.trait_named("ToError").expect("the library has `ToError`"));
+    let methods: Vec<(&str, bool)> =
+        to_error.methods.iter().map(|m| (m.name.as_str(), m.is_total)).collect();
+    assert_eq!(methods, [("to_error", true)]);
+
+    let error = r.std_type("Error").expect("the library has `Error`");
+    let [ctor] = r.ty(error).ctors[..] else { panic!("`Error` has one constructor") };
+    let Ty::Fn(fields, _, _) = &t.ctor_schemes[ctor.index()].ty else {
+        panic!("the constructor of `Error` takes arguments");
+    };
+    assert!(matches!(fields[..], [Ty::Con(TyCon::String, _)]), "{fields:?}");
 }
 
 #[test]

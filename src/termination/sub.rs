@@ -312,7 +312,12 @@ impl<'c> CallTable<'c> {
 /// - `coercions` has no entry for its effect: number `m`.
 /// - The entry has a target for it, `Amb(j)`: the number that label `j` has among
 ///   the entry's ambient labels.
-/// - The target is `Converted(_)`: nowhere, since `ToError` makes a new value.
+/// - The target is `Converted(_)`, which there is only where a function declares
+///   `Throw[Error]`: nowhere. `ToError` makes a new `Error`. An error that is an
+///   `Error` already is passed on unchanged, but an `Error` holds a `String` and
+///   nothing else, so it carries no function. The conversion adds no loop:
+///   `to_error` is declared `total`, the library is read by its declarations,
+///   and a program with an `impl` of its own is reported (`impl_decl`).
 /// - The entry has no target for it, because it lists only `p <= m` callee labels
 ///   of this identity: number `q + m - p`, where `q` counts the entry's ambient
 ///   labels of it.
@@ -352,12 +357,6 @@ pub fn link_effect_row(
         let lands_on = match tables.get(&label.effect) {
             None => key,
             Some(table) => match table.targets.get(&key) {
-                // A converted error runs `ToError::to_error` to produce a new
-                // value rather than passing the original error through. Every
-                // library instance finishes, and any user `impl` already makes
-                // the program unsupported (`impl_decl`), so passing over
-                // `Converted` misses no loop here; reading trait `impl`s must
-                // take this up.
                 Some(CoercionTarget::Converted(_)) => continue,
                 Some(CoercionTarget::Amb(j)) => match table.ambient.keys.get(*j) {
                     Some(target) if target.identity == key.identity => target.clone(),
