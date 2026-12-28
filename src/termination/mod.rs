@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::ItemKind;
 use crate::ids::DefId;
 use crate::infer::{LoopOwner, LoopSite, Typed, WrittenKey};
-use crate::resolve::{DefKind, LoadedModule, Resolved, ValueRef, DEFAULT_PREFIX};
+use crate::resolve::{DefKind, LoadedModule, Resolved, ValueRef, DEFAULT_PREFIX, STD_MODULE};
 use crate::span::{SourceId, SourceMap};
 use crate::types::{Ty, DIVERGE};
 
@@ -58,10 +58,11 @@ impl CheckResult {
     }
 }
 
-/// Whether a loaded module belongs to the standard library and is read by
-/// declaration rather than walked.
+/// Whether a loaded module belongs to the standard library (the prelude or one
+/// of the embedded `std` modules) and is read by declaration rather than
+/// walked.
 pub fn is_library_module(m: &LoadedModule) -> bool {
-    m.is_std()
+    m.origin.package.as_deref() == Some(STD_MODULE) && !m.origin.is_dep
 }
 
 /// Whether top-level definition `d` belongs to a standard-library module.
