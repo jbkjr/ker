@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use crate::ids::CtorId;
+use crate::ids::{CtorId, OpId};
 use crate::infer::{ParamFlow, Typed, WrittenArg, WrittenRow, WrittenTy};
 use crate::resolve::Resolved;
 use crate::span::{SourceId, Span};
@@ -180,6 +180,7 @@ pub fn con_param_dir(con: TyCon, idx: usize, param_flow: &[Vec<ParamFlow>]) -> D
             .copied()
             .map(Dir::from_param_flow)
             .unwrap_or(Dir::Both),
+        TyCon::Cont => Dir::Forward,
         _ => Dir::Both,
     }
 }
@@ -274,7 +275,9 @@ pub enum QTy {
     Tuple(Vec<QTy>),
     /// Immutable array `Array[T]`.
     Array(Box<QTy>),
-    /// User-defined type (`Adt(id)`) or built-in parametric type (`Tensor`, `DynFin`).
+    /// User-defined type (`Adt(id)`), built-in parametric type (`Tensor`,
+    /// `DynFin`), continuation (`Cont`, whose one argument is the type of
+    /// `resume` as a function), or named handler of an effect (`Cap(id)`).
     Con {
         con: TyCon,
         args: Vec<QArg>,
@@ -440,7 +443,8 @@ pub struct QualCtx<'a> {
     pub line: usize,
     /// Arguments of the enclosing declaration when qualifying a declaration
     /// that is read without a body: a declared constructor field
-    /// (`declared_field`) or the signature of a library function or built-in.
+    /// (`declared_field`), an operand or the result of an effect operation
+    /// (`declared_op_type`), or the signature of a library function or built-in.
     pub decl_args: Option<&'a [QArg]>,
 }
 
@@ -696,8 +700,32 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 }
                 Ok(QTy::Con { con: *con, args: qargs })
             }
-            TyCon::Cont => Err(Unsupported::new("cont_type", ctx.line)),
-            TyCon::Cap(_) => Err(Unsupported::new("cap_type", ctx.line)),
+            TyCon::Cont => {
+                if args.len() != 1 {
+                    return Err(Unsupported::new("malformed_cont_type", ctx.line));
+                }
+                let inner_w = match written {
+                    None => None,
+                    Some(WrittenTy::Con(TyCon::Cont, wargs)) if wargs.len() == 1 => match &wargs[0] {
+                        WrittenArg::Ty(w) => Some(w),
+                        WrittenArg::Row(_) => {
+                            return Err(Unsupported::new("written_shape_mismatch", ctx.line));
+                        }
+                    },
+                    _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
+                };
+                let qinner = qualify_ty(&args[0], inner_w, ctx, g)?;
+                Ok(QTy::Con { con: TyCon::Cont, args: vec![QArg::Ty(qinner)] })
+            }
+            TyCon::Cap(eff) => {
+                if !ctx.r.effect(*eff).params.is_empty() {
+                    return Err(Unsupported::new("cap_type", ctx.line));
+                }
+                if written.is_some() {
+                    return Err(Unsupported::new("written_shape_mismatch", ctx.line));
+                }
+                Ok(QTy::Con { con: TyCon::Cap(*eff), args: Vec::new() })
+            }
             TyCon::Tensor | TyCon::DynFin => {
                 let wargs = match written {
                     None => None,
@@ -855,4 +883,60 @@ pub fn declared_field(
         decl_args: Some(args),
     };
     qualify_ty(field_ty, Some(wfield), &mut field_ctx, g)
+}
+
+/// One place in the declaration of an effect operation that holds a type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpSlot {
+    /// The operand at this index.
+    Operand(usize),
+    Result,
+}
+
+/// Qualify the type declared at `slot` of effect operation `op`, at the
+/// arguments `args` for the variables of its scheme.
+///
+/// Seeds written in the type are reported where the type is written; written
+/// marks are held against `ctx.must_finish`; unsupported forms are reported at
+/// `ctx.line`.
+pub fn declared_op_type(
+    op: OpId,
+    slot: OpSlot,
+    args: &[QArg],
+    ctx: &QualCtx<'_>,
+    g: &mut Graph,
+) -> Result<QTy, Unsupported> {
+    let sc = ctx
+        .t
+        .op_schemes
+        .get(op.index())
+        .ok_or_else(|| Unsupported::new("missing_op_scheme", ctx.line))?;
+    let Ty::Fn(params, ret, _) = &sc.ty else {
+        return Err(Unsupported::new("malformed_op_scheme", ctx.line));
+    };
+    let (wparams, wret) = ctx
+        .t
+        .written_ops
+        .get(op.index())
+        .ok_or_else(|| Unsupported::new("missing_written_type", ctx.line))?;
+    let oi = ctx.r.op(op);
+    let (ty, written, span) = match slot {
+        OpSlot::Operand(i) => match (params.get(i), wparams.get(i), oi.sig.params.get(i)) {
+            (Some(ty), Some(written), Some((_, te))) => (ty, written, te.span()),
+            _ => return Err(Unsupported::new("missing_op_operand", ctx.line)),
+        },
+        OpSlot::Result => (ret.as_ref(), wret, oi.sig.ret.span()),
+    };
+    let empty_gen = HashMap::new();
+    let mut slot_ctx = QualCtx {
+        r: ctx.r,
+        t: ctx.t,
+        gen_map: &empty_gen,
+        must_finish: ctx.must_finish,
+        source: ctx.r.modules[ctx.r.effect(oi.effect).module].source,
+        span,
+        line: ctx.line,
+        decl_args: Some(args),
+    };
+    qualify_ty(ty, Some(written), &mut slot_ctx, g)
 }

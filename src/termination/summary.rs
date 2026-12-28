@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::ids::{BuiltinId, CtorId, DefId};
+use crate::ids::{BuiltinId, CtorId, DefId, OpId};
 use crate::infer::{ParamFlow, Typed, WrittenKey, WrittenRow, WrittenTy};
 use crate::resolve::{BuiltinFn, Resolved, ValueRef, DEFAULT_PREFIX, STD_PRIVATE_SUB};
 use crate::span::{SourceId, Span};
@@ -11,8 +11,8 @@ use crate::types::{Kind, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, LoopReach, QId, Reached, Search, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
-    check_effect_row_ty, classify_written_mark, declared_field, qualify_ty, qualify_type_args,
-    zonk_ty, zonk_tys, Dir, QArg, QRow, QTy, QualCtx,
+    check_effect_row_ty, classify_written_mark, declared_field, declared_op_type, qualify_ty,
+    qualify_type_args, zonk_ty, zonk_tys, Dir, OpSlot, QArg, QRow, QTy, QualCtx,
 };
 use super::Unsupported;
 
@@ -712,6 +712,67 @@ pub fn build_ctor_summary(
         &cg,
         &t.param_flow,
         "ctor_decl_total_diverge",
+        line,
+    )
+}
+
+/// Build the solved summary of an effect operation without effect parameters
+/// from its declared scheme (`Typed.op_schemes`) and written marks
+/// (`Typed.written_ops`). Its own qualifier finishes: performing adds no loop
+/// to the performer.
+pub fn build_op_summary(
+    r: &Resolved,
+    t: &Typed,
+    op: OpId,
+    line: usize,
+) -> Result<Summary, Unsupported> {
+    let op_info = r.op(op);
+    let eff = r.effect(op_info.effect);
+    if !eff.params.is_empty() {
+        return Err(Unsupported::new("effect_op", line));
+    }
+    if op_info.sig.defaults.iter().any(Option::is_some) {
+        return Err(Unsupported::new("default_param", line));
+    }
+    let Some(sc) = t.op_schemes.get(op.index()) else {
+        return Err(Unsupported::new("missing_op_scheme", line));
+    };
+    let mut cg = Graph::new();
+    let sink = cg.fresh();
+    let (params, decl_args) = init_decl_params(&sc.kinds, &mut cg);
+
+    let empty_gen = HashMap::new();
+    let ctx = QualCtx {
+        r,
+        t,
+        gen_map: &empty_gen,
+        must_finish: sink,
+        source: r.modules[eff.module].source,
+        span: op_info.sig.span,
+        line,
+        decl_args: None,
+    };
+    let mut qparams = Vec::with_capacity(op_info.sig.params.len());
+    for i in 0..op_info.sig.params.len() {
+        qparams.push(declared_op_type(op, OpSlot::Operand(i), &decl_args, &ctx, &mut cg)?);
+    }
+    let qret = declared_op_type(op, OpSlot::Result, &decl_args, &ctx, &mut cg)?;
+
+    let interface = QTy::Fn {
+        params: qparams,
+        ret: Box::new(qret),
+        own: QId::FINISHES,
+    };
+    finish_decl_summary(
+        SummaryOrigin::Value(ValueRef::Op(op)),
+        interface,
+        params,
+        QId::FINISHES,
+        true,
+        sink,
+        &cg,
+        &t.param_flow,
+        "op_decl_total_diverge",
         line,
     )
 }
