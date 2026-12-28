@@ -1,8 +1,10 @@
 //! AST walk and shared callable analysis for the termination pass.
 //!
-//! Top-level `fn`, local `fn`, `let`-bound lambda, anonymous lambda, and the
-//! rest of a `with` statement all go through the same preparation, body walk,
-//! and group-level summary closure and judging pipeline. Every match over
+//! Top-level `fn`, local `fn`, `let`-bound lambda, anonymous lambda, the rest
+//! of a `with` statement, and the operation clauses and `return` clause of a
+//! `handle` all go through the same preparation, body walk, and group-level
+//! summary closure. Each is judged by itself except a clause of a `handle`,
+//! whose marks belong to the function around it. Every match over
 //! `ExprKind`, `Stmt`, and `PatKind` is exhaustive with no wildcard arm so
 //! every unhandled construct reports an explicit `Unsupported`.
 
@@ -33,7 +35,8 @@ use super::{is_library_def, Unsupported};
 pub struct CallableId(pub usize);
 
 /// Recorded callable in the current recursive group (top-level `fn`, local
-/// `fn`, `let`-bound lambda, or anonymous lambda).
+/// `fn`, `let`-bound lambda, anonymous lambda, rest of a `with`, or operation
+/// or `return` clause of a `handle`).
 pub struct CallableRecord {
     pub id: CallableId,
     pub origin: SummaryOrigin,
@@ -118,8 +121,8 @@ impl GroupState {
 /// Target of a `let`-bound function or lambda so each use allocates its own copy.
 #[derive(Clone, Debug)]
 pub enum FnTarget {
-    /// Callable with a finalized or declared summary (earlier SCC definition
-    /// or constructor).
+    /// Callable with a finalized or declared summary (definition of an earlier
+    /// group, library function, built-in, constructor, or effect operation).
     PrevDef { target: ValueRef, val_expr_id: NodeId },
     /// Callable in the current group (top-level peer, local `fn`, or `let`-lambda).
     Group { id: CallableId, val_expr_id: Option<NodeId>, is_local: bool },
@@ -170,8 +173,8 @@ pub enum Returns {
 }
 
 /// Description of one callable (top-level `fn`, local `fn`, `let`-bound
-/// lambda, anonymous lambda, or `with` continuation) fed into the shared
-/// analysis pipeline.
+/// lambda, anonymous lambda, rest of a `with`, or operation or `return` clause
+/// of a `handle`) fed into the shared analysis pipeline.
 pub struct CallableSpec<'a> {
     pub origin: SummaryOrigin,
     pub name: &'a str,
@@ -390,11 +393,11 @@ pub fn prepare_callable(
 /// builds its continuation function anew with the current function's sink.
 #[derive(Clone, Debug)]
 pub struct ResumeInfo {
-    pub k: QId,
-    pub ret: QTy,
     /// Own qualifier of `resume`, which the `handle`'s node reaches.
-}
+    pub k: QId,
     /// Result of the `handle`.
+    pub ret: QTy,
+}
 
 /// Walk the body of one definition (and any nested local `fn`s or lambdas)
 /// within the current SCC's graph.
@@ -548,8 +551,9 @@ impl<'a> BodyWalker<'a> {
     }
 
     /// Shared preparation, registration, and body walk for any local callable
-    /// (local `fn`, `let`-bound lambda, or anonymous lambda). Returns its
-    /// recorded [`CallableId`]; the caller decides when copies are allocated.
+    /// (local `fn`, `let`-bound lambda, anonymous lambda, rest of a `with`, or
+    /// operation or `return` clause of a `handle`). Returns its recorded
+    /// [`CallableId`]; the caller decides when copies are allocated.
     fn analyze_local_callable(
         &mut self,
         spec: &CallableSpec<'_>,

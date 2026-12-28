@@ -275,7 +275,9 @@ pub enum QTy {
     Tuple(Vec<QTy>),
     /// Immutable array `Array[T]`.
     Array(Box<QTy>),
-    /// User-defined type (`Adt(id)`) or built-in parametric type (`Tensor`, `DynFin`).
+    /// User-defined type (`Adt(id)`), built-in parametric type (`Tensor`,
+    /// `DynFin`), continuation (`Cont`, whose one argument is the type of
+    /// `resume` as a function), or named handler of an effect (`Cap(id)`).
     Con {
         con: TyCon,
         args: Vec<QArg>,
@@ -441,7 +443,8 @@ pub struct QualCtx<'a> {
     pub line: usize,
     /// Arguments of the enclosing declaration when qualifying a declaration
     /// that is read without a body: a declared constructor field
-    /// (`declared_field`) or the signature of a library function or built-in.
+    /// (`declared_field`), an operand or the result of an effect operation
+    /// (`declared_op_type`), or the signature of a library function or built-in.
     pub decl_args: Option<&'a [QArg]>,
 }
 

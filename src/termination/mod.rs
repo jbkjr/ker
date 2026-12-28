@@ -153,10 +153,11 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
                 }
             }
             DefKind::Effect => {
-                let has_params = def
+                // Without an `effect_id` nothing says that it has no parameters.
+                let may_have_params = def
                     .effect_id
                     .is_none_or(|eid| !r.effect(eid).params.is_empty());
-                if has_params {
+                if may_have_params {
                     out.unsupported.push(Unsupported::new("effect_decl", line));
                 }
             }
