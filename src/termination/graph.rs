@@ -1,7 +1,8 @@
-//! Directed qualifier constraint graph (`Finishes <= MayLoop`) and shortest-path
-//! reachability with remembered parent steps for diagnostics.
+//! Directed qualifier constraint graph (`Finishes <= MayLoop`) and the searches
+//! over it.
 
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 use crate::ast::NodeId;
 use crate::ids::DefId;
@@ -106,9 +107,18 @@ pub enum EdgeWhy {
 }
 
 /// Directed constraint graph for one SCC (and its local functions/closures).
+///
+/// Edges are only ever added. They are numbered in the order they were added,
+/// so "the first `n` edges" names an earlier state of the graph.
 #[derive(Debug)]
 pub struct Graph {
-    edges: Vec<Vec<(QId, EdgeWhy)>>,
+    /// Every edge, in the order it was added.
+    edges: Vec<(QId, QId, EdgeWhy)>,
+    /// Targets of the edges leaving each node.
+    out: Vec<Vec<QId>>,
+    /// Sources and numbers of the edges entering each node, in ascending order
+    /// of their numbers.
+    into: Vec<Vec<(QId, usize)>>,
 }
 
 impl Default for Graph {
@@ -120,22 +130,23 @@ impl Default for Graph {
 impl Graph {
     pub fn new() -> Self {
         // Reserve node 0 (FINISHES) and node 1 (MAY_LOOP).
-        Self { edges: vec![Vec::new(), Vec::new()] }
+        Self { edges: Vec::new(), out: vec![Vec::new(); 2], into: vec![Vec::new(); 2] }
     }
 
     /// Number of allocated nodes (used as a watermark to identify captured
     /// outer nodes when summarizing local functions and closures).
     pub fn len(&self) -> u32 {
-        self.edges.len() as u32
+        self.out.len() as u32
     }
 
     pub fn is_empty(&self) -> bool {
-        self.edges.is_empty()
+        self.out.is_empty()
     }
 
     pub fn fresh(&mut self) -> QId {
-        let id = QId(self.edges.len() as u32);
-        self.edges.push(Vec::new());
+        let id = QId(self.out.len() as u32);
+        self.out.push(Vec::new());
+        self.into.push(Vec::new());
         id
     }
 
@@ -143,11 +154,21 @@ impl Graph {
         if from == QId::FINISHES || to == QId::FINISHES || from == to {
             return false;
         }
-        let adj = &mut self.edges[from.index()];
-        if adj.iter().any(|(dst, _)| *dst == to) {
+        // Look for the edge at whichever end has fewer: one node can have an
+        // edge to or from nearly every other.
+        let out = &mut self.out[from.index()];
+        let into = &mut self.into[to.index()];
+        let known = if out.len() <= into.len() {
+            out.contains(&to)
+        } else {
+            into.iter().any(|&(src, _)| src == from)
+        };
+        if known {
             return false;
         }
-        adj.push((to, why));
+        out.push(to);
+        into.push((from, self.edges.len()));
+        self.edges.push((from, to, why));
         true
     }
 
@@ -155,167 +176,242 @@ impl Graph {
         self.edge(QId::MAY_LOOP, to, EdgeWhy::Seed(info))
     }
 
-    /// Breadth-first search forward from `start`, remembering one parent step
-    /// per visited node so shortest paths can be reconstructed.
-    pub fn bfs_from(&self, start: QId) -> BfsTree {
-        let n = self.edges.len();
-        let mut visited = vec![false; n];
-        let mut parent: Vec<Option<(QId, EdgeWhy)>> = vec![None; n];
-        let mut q = VecDeque::new();
-        visited[start.index()] = true;
-        q.push_back(start);
-        while let Some(u) = q.pop_front() {
-            for &(v, why) in &self.edges[u.index()] {
-                if !visited[v.index()] {
-                    visited[v.index()] = true;
-                    parent[v.index()] = Some((u, why));
-                    q.push_back(v);
-                }
-            }
-        }
-        BfsTree { start, visited, parent }
+    /// Number of edges added so far.
+    pub fn edge_count(&self) -> usize {
+        self.edges.len()
     }
 
-    /// Build reverse adjacency lists for nodes `0..self.len()`, used to find
-    /// captured outer nodes that flow into a local summary's interface.
-    pub fn reverse_adj(&self) -> Vec<Vec<QId>> {
-        let mut rev = vec![Vec::new(); self.edges.len()];
-        for (u, adj) in self.edges.iter().enumerate() {
-            for &(v, _) in adj {
-                rev[v.index()].push(QId(u as u32));
-            }
-        }
-        rev
+    /// End points of the edges added after the first `n`.
+    pub fn edges_since(&self, n: usize) -> impl Iterator<Item = (QId, QId)> + '_ {
+        self.edges[n..].iter().map(|&(from, to, _)| (from, to))
     }
 }
 
-/// Reusable stamped BFS workspace avoiding per-query allocations during
-/// summary solving.
-pub struct StampBfs {
-    stamp: Vec<u32>,
-    gen: u32,
-    queue: VecDeque<QId>,
-    stopped: Vec<QId>,
+/// How `MAY_LOOP` reaches a node: over a path with the fewest edges and, among
+/// those, one whose first edge was added earliest.
+#[derive(Clone, Copy)]
+struct Arrival {
+    steps: u32,
+    /// Number of the path's first edge.
+    first_edge: usize,
+    /// The seed on the path's first edge.
+    seed: Option<SeedInfo>,
 }
 
-impl StampBfs {
-    pub fn new(node_count: usize) -> Self {
-        Self {
-            stamp: vec![0; node_count],
-            gen: 0,
-            queue: VecDeque::new(),
-            stopped: Vec::new(),
-        }
+impl Arrival {
+    fn rank(&self) -> (u32, usize) {
+        (self.steps, self.first_edge)
+    }
+}
+
+/// Reachability from `MAY_LOOP` over the first [`Self::edges_read`] edges of a
+/// graph, with the seed that each reached node is blamed on.
+#[derive(Default)]
+pub struct LoopReach {
+    edges_read: usize,
+    arrivals: Vec<Option<Arrival>>,
+}
+
+impl LoopReach {
+    /// Reachability over all edges of `g`.
+    pub fn of(g: &Graph) -> Self {
+        let mut reach = Self::default();
+        reach.catch_up(g);
+        reach
     }
 
-    fn reset(&mut self, node_count: usize) {
-        if self.stamp.len() < node_count {
-            self.stamp.resize(node_count, 0);
-        }
-        self.gen = self.gen.wrapping_add(1);
-        if self.gen == 0 {
-            self.stamp.fill(0);
-            self.gen = 1;
-        }
-        self.queue.clear();
-        self.stopped.clear();
-    }
-
-    fn drain<N, I, S>(&mut self, mut neighbors: N, mut stop: S)
-    where
-        N: FnMut(QId) -> I,
-        I: IntoIterator<Item = QId>,
-        S: FnMut(QId) -> bool,
-    {
-        let mark = self.gen;
-        while let Some(u) = self.queue.pop_front() {
-            for v in neighbors(u) {
-                if self.stamp[v.index()] != mark {
-                    self.stamp[v.index()] = mark;
-                    if stop(v) {
-                        self.stopped.push(v);
-                    } else {
-                        self.queue.push_back(v);
-                    }
-                }
+    /// Read the edges added to `g` since the last call. Returns the nodes that
+    /// had no seed before and were reached now (a node may be listed twice).
+    pub fn catch_up(&mut self, g: &Graph) -> Vec<QId> {
+        self.arrivals.resize(g.out.len(), None);
+        let mut newly = Vec::new();
+        // Nodes whose arrival improved, best first. The entry of a node that
+        // improved again before its turn is out of date and skipped.
+        let mut queue = BinaryHeap::new();
+        for (n, &(from, to, why)) in g.edges.iter().enumerate().skip(self.edges_read) {
+            let arrival = if from == QId::MAY_LOOP {
+                let seed = match why {
+                    EdgeWhy::Seed(info) => Some(info),
+                    _ => None,
+                };
+                Some(Arrival { steps: 1, first_edge: n, seed })
+            } else {
+                self.arrivals[from.index()].map(|a| Arrival { steps: a.steps + 1, ..a })
+            };
+            if let Some(a) = arrival {
+                self.improve(to, a, &mut newly, &mut queue);
             }
         }
+        while let Some(Reverse((rank, u))) = queue.pop() {
+            let Some(a) = self.arrivals[u.index()].filter(|a| a.rank() == rank) else {
+                continue;
+            };
+            for &v in &g.out[u.index()] {
+                self.improve(v, Arrival { steps: a.steps + 1, ..a }, &mut newly, &mut queue);
+            }
+        }
+        self.edges_read = g.edges.len();
+        newly
     }
 
-    fn run_with<N, I, S>(&mut self, node_count: usize, start: QId, neighbors: N, stop: S)
-    where
-        N: FnMut(QId) -> I,
-        I: IntoIterator<Item = QId>,
-        S: FnMut(QId) -> bool,
-    {
-        self.reset(node_count);
-        self.stamp[start.index()] = self.gen;
-        self.queue.push_back(start);
-        self.drain(neighbors, stop);
-    }
-
-    /// Run a forward BFS from `start`, stopping at (and recording in
-    /// [`Self::stopped`]) any newly reached node for which `stop` returns `true`.
-    pub fn run_forward(&mut self, g: &Graph, start: QId, stop: impl FnMut(QId) -> bool) {
-        self.run_with(g.edges.len(), start, |u| g.edges[u.index()].iter().map(|&(v, _)| v), stop);
-    }
-
-    /// Resume the last forward BFS from its [`Self::stopped`] nodes without
-    /// stopping, extending [`Self::reached`] to full forward reachability while
-    /// leaving [`Self::stopped`] unchanged.
-    pub fn continue_forward(&mut self, g: &Graph) {
-        if self.stopped.is_empty() {
+    /// Record `new` as the arrival at `q` if it is better than the known one.
+    fn improve(
+        &mut self,
+        q: QId,
+        new: Arrival,
+        newly: &mut Vec<QId>,
+        queue: &mut BinaryHeap<Reverse<((u32, usize), QId)>>,
+    ) {
+        if q == QId::MAY_LOOP {
             return;
         }
-        self.queue.extend(self.stopped.iter().copied());
-        self.drain(|u| g.edges[u.index()].iter().map(|&(v, _)| v), |_| false);
+        let known = &mut self.arrivals[q.index()];
+        if known.is_some_and(|k| k.rank() <= new.rank()) {
+            return;
+        }
+        if known.and_then(|k| k.seed).is_none() {
+            newly.push(q);
+        }
+        *known = Some(new);
+        queue.push(Reverse((new.rank(), q)));
     }
 
-    /// Run a reverse BFS from `target` over `rev`, stopping at (and recording in
-    /// [`Self::stopped`]) any newly reached node for which `stop` returns `true`.
-    pub fn run_reverse(&mut self, rev: &[Vec<QId>], target: QId, stop: impl FnMut(QId) -> bool) {
-        self.run_with(rev.len(), target, |u| rev[u.index()].iter().copied(), stop);
+    /// Number of edges this reachability was computed over.
+    pub fn edges_read(&self) -> usize {
+        self.edges_read
     }
 
-    pub fn reached(&self, q: QId) -> bool {
-        self.stamp.get(q.index()).copied() == Some(self.gen)
-    }
-
-    /// Nodes reached during the last search where the `stop` predicate returned `true`.
-    pub fn stopped(&self) -> &[QId] {
-        &self.stopped
-    }
-}
-
-/// Shortest-path tree rooted at `start`.
-pub struct BfsTree {
-    start: QId,
-    visited: Vec<bool>,
-    parent: Vec<Option<(QId, EdgeWhy)>>,
-}
-
-impl BfsTree {
-    pub fn reaches(&self, target: QId) -> bool {
-        self.visited.get(target.index()).copied().unwrap_or(false)
-    }
-
-    /// Walk back from `target` to `start` and return the `SeedInfo` on the
-    /// first edge leaving `QId::MAY_LOOP`, if any.
+    /// The seed that `target` is blamed on, if one reaches it.
     pub fn first_seed_to(&self, target: QId) -> Option<SeedInfo> {
-        if !self.reaches(target) {
-            return None;
+        self.arrivals.get(target.index()).copied().flatten()?.seed
+    }
+}
+
+/// A search over the edges from one node that can be continued when the graph
+/// has grown. However often it is continued, it follows each node once.
+#[derive(Debug)]
+pub struct Search {
+    /// Nodes to reach in the next run: at first the start, later the other ends
+    /// of edges added at nodes that the search has followed.
+    ahead: Vec<QId>,
+    /// The nodes reached so far, while they are few.
+    few: Vec<QId>,
+    /// The nodes reached so far, one bit each, once they are many.
+    many: Vec<u64>,
+}
+
+/// What one run of a [`Search`] reached that no earlier run had.
+#[derive(Default)]
+pub struct Reached {
+    /// Nodes whose edges the search follows, with its start in the first run.
+    pub followed: Vec<QId>,
+    /// Nodes the search stopped at.
+    pub stopped: Vec<QId>,
+}
+
+impl Search {
+    /// How many nodes are kept without a bit for each.
+    const FEW: usize = 24;
+
+    pub fn new(start: QId) -> Self {
+        Self { ahead: vec![start], few: Vec::new(), many: Vec::new() }
+    }
+
+    fn has_reached(&self, q: QId) -> bool {
+        if self.many.is_empty() {
+            return self.few.contains(&q);
         }
-        let mut cur = target;
-        while cur != self.start {
-            let (prev, why) = self.parent[cur.index()]?;
-            if prev == self.start {
-                if let EdgeWhy::Seed(info) = why {
-                    return Some(info);
-                }
-                return None;
+        self.many.get(q.index() / 64).is_some_and(|bits| bits >> (q.0 % 64) & 1 == 1)
+    }
+
+    /// Mark `q` as reached. Returns whether it was not before.
+    fn mark_reached(&mut self, q: QId) -> bool {
+        if !self.many.is_empty() {
+            return self.set_bit(q);
+        }
+        if self.few.contains(&q) {
+            return false;
+        }
+        self.few.push(q);
+        if self.few.len() > Self::FEW {
+            for q in std::mem::take(&mut self.few) {
+                self.set_bit(q);
             }
-            cur = prev;
         }
-        None
+        true
+    }
+
+    fn set_bit(&mut self, q: QId) -> bool {
+        let (word, bit) = (q.index() / 64, 1 << (q.0 % 64));
+        if word >= self.many.len() {
+            self.many.resize(word + 1, 0);
+        }
+        let new = self.many[word] & bit == 0;
+        self.many[word] |= bit;
+        new
+    }
+
+    /// Tell the search that an edge was added between a node it has followed
+    /// and `q`. Returns whether that takes the search further.
+    pub fn extend_to(&mut self, q: QId) -> bool {
+        let further = !self.has_reached(q);
+        if further {
+            self.ahead.push(q);
+        }
+        further
+    }
+
+    /// Continue forward over all edges of `g`, stopping at each node for which
+    /// `stop` returns `true`. `new` is set to what the search reached by this.
+    pub fn run_forward(&mut self, g: &Graph, stop: impl Fn(QId) -> bool, new: &mut Reached) {
+        self.run(|u| g.out[u.index()].iter().copied(), stop, new);
+    }
+
+    /// Continue backward over the first `edge_count` edges of `g`, stopping at
+    /// each node for which `stop` returns `true`. `new` is set to what the
+    /// search reached by this.
+    pub fn run_backward(
+        &mut self,
+        g: &Graph,
+        edge_count: usize,
+        stop: impl Fn(QId) -> bool,
+        new: &mut Reached,
+    ) {
+        let sources = |u: QId| {
+            let into = g.into[u.index()].iter();
+            into.take_while(move |&&(_, n)| n < edge_count).map(|&(src, _)| src)
+        };
+        self.run(sources, stop, new);
+    }
+
+    fn run<I: Iterator<Item = QId>>(
+        &mut self,
+        neighbors: impl Fn(QId) -> I,
+        stop: impl Fn(QId) -> bool,
+        new: &mut Reached,
+    ) {
+        new.followed.clear();
+        new.stopped.clear();
+        for q in std::mem::take(&mut self.ahead) {
+            self.reach(q, &stop, new);
+        }
+        let mut done = 0;
+        while let Some(&u) = new.followed.get(done) {
+            done += 1;
+            for v in neighbors(u) {
+                self.reach(v, &stop, new);
+            }
+        }
+    }
+
+    fn reach(&mut self, q: QId, stop: impl Fn(QId) -> bool, new: &mut Reached) {
+        if !self.mark_reached(q) {
+            return;
+        }
+        if stop(q) {
+            new.stopped.push(q);
+        } else {
+            new.followed.push(q);
+        }
     }
 }

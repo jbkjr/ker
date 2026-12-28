@@ -9,7 +9,7 @@ use crate::resolve::{BuiltinFn, Resolved, ValueRef, DEFAULT_PREFIX, STD_PRIVATE_
 use crate::span::{SourceId, Span};
 use crate::types::{Kind, Ty, TyCon};
 
-use super::graph::{BfsTree, EdgeWhy, Graph, QId, SeedInfo, SeedKind, StampBfs, SummaryOrigin};
+use super::graph::{EdgeWhy, Graph, LoopReach, QId, Reached, Search, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
     check_effect_row_ty, classify_written_mark, declared_field, qualify_ty, qualify_type_args,
     zonk_ty, zonk_tys, Dir, QArg, QRow, QTy, QualCtx,
@@ -88,14 +88,49 @@ pub fn collect_interface_slots(
     slots
 }
 
+/// The searches from one slot of a callable, kept so that a later solve
+/// continues them.
+#[derive(Debug)]
+pub struct SlotSearches {
+    /// One search of each kind, in the order of [`SearchKind`].
+    pub by_kind: [Search; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchKind {
+    /// Forward, through every node.
+    All,
+    /// Forward, as far as the nearest captured nodes.
+    ToCaptured,
+    /// Backward, as far as the nearest recordable captured nodes.
+    FromCaptured,
+}
+
+impl SlotSearches {
+    pub fn new(slot: &Slot) -> Self {
+        Self { by_kind: std::array::from_fn(|_| Search::new(slot.q)) }
+    }
+}
+
 /// Solve the summary edges of a callable from the current constraint graph.
+///
+/// `searches` holds, per slot, what earlier solves of the callable searched. The
+/// result has every edge of the summary that they did not return, so the first
+/// solve returns all of them. `followed` is told each node whose edges a search
+/// follows from now on, with the slot and the kind of the search. When an edge
+/// is added at such a node, the search has to be told of it
+/// ([`Search::extend_to`]) before the next solve.
+///
+/// The forward searches follow every edge of `g`. What reaches a slot, from
+/// `MAY_LOOP` or from a captured node, is read from the state of the graph that
+/// `loops` was computed over.
 ///
 /// - `from_may_loop` records slots with `gives` (outputs and two-way slots),
 ///   skipping the own slot of a `total` callable.
 /// - `edges` and `to_must_finish` record full reachability from each interface
 ///   slot, including paths through captured outer nodes. `to_must_finish`
-///   records slots with `takes` reaching any sink in `nested_sinks` (the
-///   callable's own sink and every sink nested inside it).
+///   records slots with `takes` reaching a node for which `is_nested_sink`
+///   holds (the callable's own sink and every sink nested inside it).
 /// - `to_captured` records only the nearest captured outer nodes (`2..mark`)
 ///   reachable from each interface slot without passing through an earlier
 ///   captured node.
@@ -112,69 +147,71 @@ pub fn solve_summary_edges(
     own: QId,
     is_total: bool,
     handed_in: &HashSet<QId>,
-    nested_sinks: &[QId],
+    is_nested_sink: impl Fn(QId) -> bool,
     mark: u32,
-    may_loop_bfs: &BfsTree,
-    rev: Option<&[Vec<QId>]>,
+    loops: &LoopReach,
     g: &Graph,
-    scratch: &mut StampBfs,
+    searches: &mut [SlotSearches],
+    mut followed: impl FnMut(QId, usize, SearchKind),
 ) -> SummaryEdges {
-    let mut from_may_loop = Vec::new();
-    for (j, slot) in slots.iter().enumerate() {
-        if !slot.gives {
-            continue;
-        }
-        if is_total && slot.q == own {
-            continue;
-        }
-        if let Some(seed) = may_loop_bfs.first_seed_to(slot.q) {
-            from_may_loop.push((j, seed));
-        }
-    }
-
-    let is_captured = |u: QId| u.0 >= 2 && u.0 < mark;
-
-    let mut edges = Vec::new();
-    let mut to_must_finish = Vec::new();
-    let mut to_captured = Vec::new();
-    for (i, slot) in slots.iter().enumerate() {
-        scratch.run_forward(g, slot.q, is_captured);
-        for &u in scratch.stopped() {
-            to_captured.push((i, u));
-        }
-        scratch.continue_forward(g);
-        for (j, dst) in slots.iter().enumerate() {
-            if i != j && scratch.reached(dst.q) {
-                edges.push((i, j));
-            }
-        }
-        if slot.takes && nested_sinks.iter().any(|&sink| scratch.reached(sink)) {
-            to_must_finish.push(i);
-        }
-    }
-
-    let mut from_captured = Vec::new();
-    if mark > 2 && !slots.is_empty() {
-        let rev = rev.expect("reverse adjacency required when mark > 2");
-        for (j, dst) in slots.iter().enumerate() {
-            let only_handed_in = is_total && dst.q == own;
-            scratch.run_reverse(rev, dst.q, |u| {
-                is_captured(u) && (!only_handed_in || handed_in.contains(&u))
-            });
-            for &u in scratch.stopped() {
-                from_captured.push((u, j));
-            }
-        }
-    }
-
-    SummaryEdges {
+    let mut solved = SummaryEdges {
         origin,
-        from_may_loop,
-        edges,
-        to_must_finish,
-        from_captured,
-        to_captured,
+        from_may_loop: Vec::new(),
+        edges: Vec::new(),
+        to_must_finish: Vec::new(),
+        from_captured: Vec::new(),
+        to_captured: Vec::new(),
+    };
+    let is_captured = |u: QId| u.0 >= 2 && u.0 < mark;
+    let first_slot = slots.iter().map(|s| s.q).min().unwrap_or(QId::FINISHES);
+    let last_slot = slots.iter().map(|s| s.q).max().unwrap_or(QId::FINISHES);
+    let mut new = Reached::default();
+    for (i, (slot, searches)) in slots.iter().zip(searches).enumerate() {
+        let is_total_own = is_total && slot.q == own;
+        if slot.gives && !is_total_own {
+            if let Some(seed) = loops.first_seed_to(slot.q) {
+                solved.from_may_loop.push((i, seed));
+            }
+        }
+
+        let [all, to_captured, from_captured] = &mut searches.by_kind;
+        all.run_forward(g, |_| false, &mut new);
+        let mut reaches_sink = false;
+        for &q in &new.followed {
+            followed(q, i, SearchKind::All);
+            // A captured node is neither a slot nor a sink of this callable.
+            if is_captured(q) {
+                continue;
+            }
+            if first_slot <= q && q <= last_slot {
+                if let Some(j) = slots.iter().position(|s| s.q == q).filter(|&j| j != i) {
+                    solved.edges.push((i, j));
+                }
+            }
+            reaches_sink |= slot.takes && is_nested_sink(q);
+        }
+        if reaches_sink {
+            solved.to_must_finish.push(i);
+        }
+
+        // A top-level callable captures nothing.
+        if mark == 2 {
+            continue;
+        }
+        to_captured.run_forward(g, is_captured, &mut new);
+        for &q in &new.followed {
+            followed(q, i, SearchKind::ToCaptured);
+        }
+        solved.to_captured.extend(new.stopped.iter().map(|&u| (i, u)));
+        let is_recordable =
+            |u: QId| is_captured(u) && (!is_total_own || handed_in.contains(&u));
+        from_captured.run_backward(g, loops.edges_read(), is_recordable, &mut new);
+        for &q in &new.followed {
+            followed(q, i, SearchKind::FromCaptured);
+        }
+        solved.from_captured.extend(new.stopped.iter().map(|&u| (u, i)));
     }
+    solved
 }
 
 /// Build a full [`Summary`] for a callable (used to save top-level summaries
@@ -188,12 +225,10 @@ pub fn solve_summary(
     own: QId,
     is_total: bool,
     handed_in: &HashSet<QId>,
-    nested_sinks: &[QId],
+    is_nested_sink: impl Fn(QId) -> bool,
     mark: u32,
-    may_loop_bfs: &BfsTree,
-    rev: Option<&[Vec<QId>]>,
+    loops: &LoopReach,
     g: &Graph,
-    scratch: &mut StampBfs,
 ) -> Summary {
     let solved = solve_summary_edges(
         origin,
@@ -201,12 +236,12 @@ pub fn solve_summary(
         own,
         is_total,
         handed_in,
-        nested_sinks,
+        is_nested_sink,
         mark,
-        may_loop_bfs,
-        rev,
+        loops,
         g,
-        scratch,
+        &mut slots.iter().map(SlotSearches::new).collect::<Vec<_>>(),
+        |_, _, _| {},
     );
     Summary { interface, params, slots, solved }
 }
@@ -235,32 +270,29 @@ pub fn allocate_copy(
 }
 
 /// Apply a callable's solved summary edges to a previously allocated copy.
-/// Returns `true` if at least one new edge was added to `g`.
 pub fn apply_summary(
     solved: &SummaryEdges,
     fresh: &[QId],
     use_sink: QId,
     use_span: Span,
     g: &mut Graph,
-) -> bool {
-    let mut changed = false;
+) {
     let why = EdgeWhy::Summary(solved.origin, use_span);
     for &(j, seed) in &solved.from_may_loop {
-        changed |= g.seed(fresh[j], seed);
+        g.seed(fresh[j], seed);
     }
     for &(i, j) in &solved.edges {
-        changed |= g.edge(fresh[i], fresh[j], why);
+        g.edge(fresh[i], fresh[j], why);
     }
     for &i in &solved.to_must_finish {
-        changed |= g.edge(fresh[i], use_sink, why);
+        g.edge(fresh[i], use_sink, why);
     }
     for &(cap, j) in &solved.from_captured {
-        changed |= g.edge(cap, fresh[j], why);
+        g.edge(cap, fresh[j], why);
     }
     for &(i, cap) in &solved.to_captured {
-        changed |= g.edge(fresh[i], cap, why);
+        g.edge(fresh[i], cap, why);
     }
-    changed
 }
 
 fn init_decl_params(param_kinds: &[Kind], cg: &mut Graph) -> (Vec<(u32, Kind)>, Vec<QArg>) {
@@ -294,9 +326,8 @@ fn finish_decl_summary(
     line: usize,
 ) -> Result<Summary, Unsupported> {
     let slots = collect_interface_slots(&interface, 2, param_flow);
-    let may_loop_bfs = cg.bfs_from(QId::MAY_LOOP);
+    let loops = LoopReach::of(cg);
     let empty_handed = HashSet::new();
-    let mut scratch = StampBfs::new(cg.len() as usize);
     let summary = solve_summary(
         origin,
         interface,
@@ -305,16 +336,14 @@ fn finish_decl_summary(
         own,
         is_total,
         &empty_handed,
-        &[sink],
+        |q| q == sink,
         2,
-        &may_loop_bfs,
-        None,
+        &loops,
         cg,
-        &mut scratch,
     );
     // Inference refuses a written `total` combined with `Diverge`, so report
     // rather than assume if a seed reaches the declaration's sink.
-    if may_loop_bfs.first_seed_to(sink).is_some() {
+    if loops.first_seed_to(sink).is_some() {
         return Err(Unsupported::new(seed_to_sink_kind, line));
     }
     Ok(summary)
