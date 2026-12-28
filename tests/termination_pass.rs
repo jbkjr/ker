@@ -8,7 +8,9 @@
 //!   (`check_labels_off`).
 
 use ker::driver::{self, Checked};
+use ker::resolve::STD_PRIVATE_SUB;
 use ker::termination::graph::SeedKind;
+use ker::termination::summary::build_builtin_summary;
 use ker::termination::{self, CheckResult};
 
 fn check_labels_off(src: &str) -> (Checked, CheckResult) {
@@ -2146,5 +2148,20 @@ fn deferred_library_and_dict_forms_report_unsupported() {
             "expected unsupported `{expected_kind}` for:\n{src}\ngot {:?}",
             s
         );
+    }
+}
+
+#[test]
+fn private_builtins_report_and_every_other_builtin_has_a_summary_or_a_kind() {
+    let (checked, _) = check_labels_off("fn main() -> Int { 0 }\n");
+    let (r, t) = (&checked.resolved, &checked.typed);
+    for bf in &r.builtins {
+        let kind = build_builtin_summary(r, t, bf.id, 1).err().map(|u| u.kind);
+        let name = format!("{}::{}", bf.module.unwrap_or(""), bf.name);
+        if bf.module == Some(STD_PRIVATE_SUB) {
+            assert_eq!(kind, Some("private_builtin"), "{name}");
+        } else {
+            assert!(matches!(kind, None | Some("callback_builtin")), "{name}: {kind:?}");
+        }
     }
 }

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ids::{BuiltinId, CtorId, DefId};
 use crate::infer::{ParamFlow, Typed, WrittenKey, WrittenRow, WrittenTy};
-use crate::resolve::{BuiltinFn, Resolved, ValueRef, DEFAULT_PREFIX};
+use crate::resolve::{BuiltinFn, Resolved, ValueRef, DEFAULT_PREFIX, STD_PRIVATE_SUB};
 use crate::span::{SourceId, Span};
 use crate::types::{Kind, Ty, TyCon};
 
@@ -579,6 +579,12 @@ pub fn build_builtin_summary(
     };
     if is_special_builtin(bf) {
         return Err(Unsupported::new("callback_builtin", line));
+    }
+    // A private built-in is the library's own plumbing: its declared type
+    // need not say where a value it is given ends up, and no program can
+    // name it. The library function in front of it carries the declaration.
+    if bf.module == Some(STD_PRIVATE_SUB) {
+        return Err(Unsupported::new("private_builtin", line));
     }
     let Some(wty) = t.written_builtins.get(b.index()) else {
         return Err(Unsupported::new("missing_written_type", line));
