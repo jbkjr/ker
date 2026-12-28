@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::*;
-use crate::ids::{BuiltinId, CtorId, DefId, EffectId, OpId, TypeId};
+use crate::ids::{BuiltinId, CtorId, DefId, OpId, TypeId};
 use crate::infer::{LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenTy};
 use crate::resolve::{DefKind, LocalId, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
@@ -2820,58 +2820,50 @@ impl<'a> BodyWalker<'a> {
         self.finish_call(Some(e.id), resume_fn, &arg_qtys, e.span)
     }
 
-    /// Unwrap a `Result[ok, err]` with `?`: returns `ok` and links a single
-    /// `Throw[err]` label into the current ambient row using the table recorded
-    /// for this `?` expression (`e.id`). Nothing flows into `ambient` except
-    /// through that link; a `Plain` operand never arrives and yields a fresh
-    /// value of the expression's recorded type.
+    /// `x?`: the value is the `Ok` part of the `Result`. The `Err` part is
+    /// thrown, as by a call whose row is the one label `Throw[err]`, so it goes
+    /// where the table recorded for the `?` says (`link_row`) and nowhere else.
     fn walk_try(&mut self, e: &Expr, x: &Expr) -> QTy {
         let prev_unsup = self.unsupported.len();
-        let operand_qty = self.walk_expr(x);
+        let mut operand = self.walk_expr(x);
+        if matches!(operand, QTy::Plain) && self.unsupported.len() == prev_unsup {
+            // A `Result` that never arrives (`(return 1)?`) is read through the
+            // type recorded for it.
+            let Some(operand_ty) = self.expr_ty(x.id, x.span) else {
+                return QTy::Plain;
+            };
+            operand = self.qualify(&operand_ty, None, x.span);
+        }
         if self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
-        match operand_qty {
-            QTy::Plain => {
-                let Some(res_ty) = self.expr_ty(e.id, e.span) else {
-                    return QTy::Plain;
-                };
-                self.qualify(&res_ty, None, e.span)
+        let parts = match &operand {
+            QTy::Con { con: TyCon::Adt(tid), args } if self.r.std_type("Result") == Some(*tid) => {
+                match (&args.nodes[..], &args.tys[..]) {
+                    ([QArg::Ty(ok), err @ QArg::Ty(_)], [_, err_ty]) => Some((ok, err, err_ty)),
+                    _ => None,
+                }
             }
-            QTy::Con { con: TyCon::Adt(tid), args } if is_prelude_result(self.r, tid) => {
-                let ([QArg::Ty(ok), QArg::Ty(err)], [_, err_ty]) =
-                    (args.nodes.as_slice(), args.tys.as_ref())
-                else {
-                    self.note_unsupported("try_non_result", e.span);
-                    return QTy::Plain;
-                };
-                let Some(throw_effect) = std_throw_effect(self.r) else {
-                    self.note_unsupported("missing_throw_effect", e.span);
-                    return QTy::Plain;
-                };
-                let callee_row = ERow {
-                    labels: vec![ELabel {
-                        effect: throw_effect,
-                        args: QArgs {
-                            nodes: vec![QArg::Ty(err.clone())],
-                            tys: Rc::from([err_ty.clone()]),
-                        },
-                    }],
-                    tail: None,
-                };
-                self.link_row(Some(e.id), &callee_row, e.span);
-                ok.clone()
-            }
-            QTy::Param(_)
+            QTy::Plain
+            | QTy::Param(_)
             | QTy::Fn { .. }
             | QTy::Tuple(_)
             | QTy::Array(_)
             | QTy::Con { .. }
-            | QTy::Record(_) => {
-                self.note_unsupported("try_non_result", e.span);
-                QTy::Plain
-            }
-        }
+            | QTy::Record(_) => None,
+        };
+        let Some((ok, err, err_ty)) = parts else {
+            self.note_unsupported("try_non_result", e.span);
+            return QTy::Plain;
+        };
+        let Some(&effect) = self.r.scopes[self.r.std_module].effects.get("Throw") else {
+            self.note_unsupported("missing_throw_effect", e.span);
+            return QTy::Plain;
+        };
+        let thrown = QArgs { nodes: vec![err.clone()], tys: Rc::from([err_ty.clone()]) };
+        let row = ERow { labels: vec![ELabel { effect, args: thrown }], tail: None };
+        self.link_row(Some(e.id), &row, e.span);
+        ok.clone()
     }
 
     fn walk_for(&mut self, e: &Expr, pat: &Pat, iter: &Expr, body: &Block) -> QTy {
@@ -3040,18 +3032,6 @@ fn span_contains(outer: Span, inner: Span) -> bool {
 fn is_prelude_dict(r: &Resolved, tid: TypeId) -> bool {
     let ti = r.ty(tid);
     r.modules[ti.module].is_std() && ti.name == "Dict"
-}
-
-fn is_prelude_result(r: &Resolved, tid: TypeId) -> bool {
-    let ti = r.ty(tid);
-    r.modules[ti.module].is_std() && ti.name == "Result"
-}
-
-fn std_throw_effect(r: &Resolved) -> Option<EffectId> {
-    r.effects
-        .iter()
-        .find(|e| e.name == "Throw" && r.modules[e.module].is_std())
-        .map(|e| e.id)
 }
 
 fn is_prelude_finite_collection(r: &Resolved, tid: TypeId) -> bool {

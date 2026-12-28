@@ -15,7 +15,7 @@ use ker::termination::solve::NestedSinks;
 use ker::termination::summary::build_builtin_summary;
 use ker::termination::walk::CallableId;
 use ker::termination::{self, CheckResult};
-use ker::types::Ty;
+use ker::types::{Ty, TyCon};
 
 fn check_labels_off(src: &str) -> (Checked, CheckResult) {
     let front = driver::load("test.ker", src, &driver::no_loader);
@@ -6149,6 +6149,31 @@ total fn go() -> Int ! Throw[String] { let f = Ok(fn() { while false {}; 1 })?; 
         .1
         .is_accepted()
     );
+}
+
+#[test]
+fn try_expr_reports_an_operand_that_is_no_result_and_a_library_without_throw() {
+    // Inference refuses such programs, so its tables are changed by hand.
+    let src = "total fn go() -> Int ! Throw[String] { let f: Int = (return 1)?; f }\n";
+    let kinds = |checked: &Checked| -> Vec<&'static str> {
+        let s = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+        s.unsupported.iter().map(|u| u.kind).collect()
+    };
+
+    let (mut no_result, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "{s:?}");
+    let result = no_result.resolved.std_type("Result").expect("the library has `Result`");
+    for ty in no_result.typed.expr_types.values_mut() {
+        if matches!(ty, Ty::Con(TyCon::Adt(tid), _) if *tid == result) {
+            *ty = Ty::int();
+        }
+    }
+    assert_eq!(kinds(&no_result), ["try_non_result"]);
+
+    let (mut no_throw, _) = check_labels_off(src);
+    let std_module = no_throw.resolved.std_module;
+    no_throw.resolved.scopes[std_module].effects.remove("Throw").expect("the library has `Throw`");
+    assert_eq!(kinds(&no_throw), ["missing_throw_effect"]);
 }
 
 #[test]
