@@ -1000,8 +1000,16 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 if written.is_some() {
                     return Err(Unsupported::new("written_shape_mismatch", ctx.line));
                 }
-                let tys: Rc<[Ty]> = args.iter().map(|a| ctx.recorded(a)).collect();
-                Ok(QTy::Con { con: TyCon::Cap(*eff), args: QArgs { nodes: Vec::new(), tys } })
+                let param_kinds = &ctx.r.effect(*eff).param_kinds;
+                if args.len() != param_kinds.len() + 1 {
+                    return Err(Unsupported::new("malformed_cap_type", ctx.line));
+                }
+                let mut qargs =
+                    qualify_args(&args[..param_kinds.len()], param_kinds, None, ctx, g)?;
+                let mut tys: Vec<Ty> = qargs.tys.to_vec();
+                tys.push(ctx.recorded(&args[param_kinds.len()]));
+                qargs.tys = Rc::from(tys);
+                Ok(QTy::Con { con: TyCon::Cap(*eff), args: qargs })
             }
             TyCon::Tensor | TyCon::DynFin => {
                 let wargs = match written {

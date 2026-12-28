@@ -20,13 +20,14 @@ use crate::types::{field_label, Kind, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, HandlerPart, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
-    classify_written_mark, declared_field, declared_op_type, qualify_effect_row, qualify_ty,
-    zonk_ty, zonk_tys, Dir, ERow, OpSlot, QArg, QArgs, QRow, QTy, QualCtx,
+    classify_written_mark, declared_field, declared_op_type, qualify_args, qualify_effect_row,
+    qualify_ty, qualify_type_args, zonk_ty, zonk_tys, Dir, ELabel, ERow, OpSlot, QArg, QArgs,
+    QRow, QTy, QualCtx, UseArgs,
 };
-use super::sub::{link_effect_row, sub, RowIndex};
+use super::sub::{link_effect_row, sub, sub_label_args, RowIndex};
 use super::summary::{
-    allocate_copy, build_builtin_summary, build_ctor_summary, build_lib_fn_summary,
-    build_op_summary, collect_interface_slots, instantiate_summary, Slot, Summary,
+    allocate_copy, apply_summary, build_builtin_summary, build_ctor_summary, build_lib_fn_summary,
+    build_op_summary, collect_interface_slots, copy_with, instantiate_summary, Slot, Summary,
 };
 use super::{is_library_def, Unsupported};
 
@@ -123,7 +124,9 @@ impl GroupState {
 pub enum FnTarget {
     /// Callable with a finalized or declared summary (definition of an earlier
     /// group, library function, built-in, constructor, or effect operation).
-    PrevDef { target: ValueRef, val_expr_id: NodeId },
+    /// When `cap_args` is `Some`, this is `h.op` on a named handler whose
+    /// capability type carries the handler's label arguments and instance.
+    PrevDef { target: ValueRef, val_expr_id: NodeId, cap_args: Option<QArgs> },
     /// Callable in the current group (top-level peer, local `fn`, or `let`-lambda).
     Group { id: CallableId, val_expr_id: Option<NodeId>, is_local: bool },
 }
@@ -432,8 +435,12 @@ pub struct ResumeInfo {
     pub k: QId,
     /// Result of the `handle`.
     pub ret: QTy,
+    /// Handler's qualified label arguments (nodes and recorded identities).
+    pub label_args: QArgs,
     /// Outer effect row of the `handle`, shared with the clauses' `ambient_row`.
     pub outer_row: Rc<ERow>,
+    /// Recorded identities of the operation's own quantified variables in this clause.
+    pub op_own_tys: Vec<Ty>,
 }
 
 /// Walk the body of one definition (and any nested local `fn`s or lambdas)
@@ -1077,18 +1084,63 @@ impl<'a> BodyWalker<'a> {
     ///
     /// For `h.op` the base `h` is walked here, once, so a caller that gets a
     /// binding must not walk it again.
+    fn qualify_effect_args(&mut self, args: &[Ty], kinds: &[Kind], span: Span) -> QArgs {
+        let line = self.line(span);
+        let mut ctx = QualCtx {
+            r: self.r,
+            t: self.t,
+            gen_map: &self.gen_map,
+            must_finish: self.must_finish,
+            source: self.source,
+            span,
+            line,
+            decl_args: None,
+        };
+        match qualify_args(args, kinds, None, &mut ctx, self.g) {
+            Ok(qargs) => qargs,
+            Err(u) => {
+                self.unsupported.push(u);
+                QArgs::default()
+            }
+        }
+    }
+
     fn fn_named_by(&mut self, value: &Expr) -> Option<FnBinding> {
         if let ExprKind::Field(base, ..) = &value.kind {
-            let op = self.cap_op(value)?;
+            let op @ ValueRef::Op(op_id) = self.cap_op(value)? else {
+                return None;
+            };
             let prev_unsup = self.unsupported.len();
-            let _ = self.walk_expr(base);
+            let mut base_qty = self.walk_expr(base);
             if self.unsupported.len() > prev_unsup {
                 return None;
             }
-            return self.fn_of_value(op, value.id, value.span);
+            let expected_eff = self.r.op(op_id).effect;
+            if matches!(base_qty, QTy::Plain) {
+                if let Some(bt @ Ty::Con(TyCon::Cap(eff), _)) =
+                    self.t.expr_types.get(&base.id).cloned()
+                {
+                    if eff == expected_eff {
+                        base_qty = self.qualify(&bt, None, base.span);
+                        if self.unsupported.len() > prev_unsup {
+                            return None;
+                        }
+                    }
+                }
+            }
+            let cap_args = match base_qty {
+                QTy::Con { con: TyCon::Cap(eff), args } if eff == expected_eff => args,
+                _ => {
+                    self.note_unsupported("cap_op_mismatch", value.span);
+                    return None;
+                }
+            };
+            return self.fn_of_value(op, value.id, value.span, Some(cap_args));
         }
         match self.r.res.get(&value.id).copied()? {
-            Res::Value(v) => self.fn_of_value(self.value_ref_at(value, v), value.id, value.span),
+            Res::Value(v) => {
+                self.fn_of_value(self.value_ref_at(value, v), value.id, value.span, None)
+            }
             Res::Local(LocalId(b)) => {
                 if let Some(&id) = self.group.local_fns.get(&b) {
                     return Some(FnBinding {
@@ -1115,7 +1167,13 @@ impl<'a> BodyWalker<'a> {
     }
 
     /// The binding for a use at expression `id` of the function that `v` is.
-    fn fn_of_value(&mut self, v: ValueRef, id: NodeId, span: Span) -> Option<FnBinding> {
+    fn fn_of_value(
+        &mut self,
+        v: ValueRef,
+        id: NodeId,
+        span: Span,
+        cap_args: Option<QArgs>,
+    ) -> Option<FnBinding> {
         let has_summary = match v {
             ValueRef::Def(_) if self.summaries.contains_key(&v) => true,
             ValueRef::Def(d) if is_library_def(self.r, d) && self.r.def(d).kind == DefKind::Fn => {
@@ -1136,7 +1194,7 @@ impl<'a> BodyWalker<'a> {
             ValueRef::Method(..) => false,
         };
         has_summary.then(|| FnBinding {
-            target: FnTarget::PrevDef { target: v, val_expr_id: id },
+            target: FnTarget::PrevDef { target: v, val_expr_id: id, cap_args },
             anns: Vec::new(),
         })
     }
@@ -1948,14 +2006,107 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    /// Instantiate an operation `h.op` on a named handler: take the effect's
+    /// parameters directly from `h`'s capability arguments (nodes and recorded
+    /// identities), qualify only the operation's own variables from `inst_args`,
+    /// link any effect-row parameter slots with `cap_args`, and clear the copy's
+    /// row since named labels live in no row.
+    fn inst_cap_op_summary(
+        &mut self,
+        summary: &Summary,
+        op: OpId,
+        cap_args: &QArgs,
+        inst_args: &[Ty],
+        use_sink: QId,
+        use_span: Span,
+    ) -> QTy {
+        let eff = self.r.op(op).effect;
+        let np = self.r.effect(eff).param_kinds.len();
+        if cap_args.nodes.len() != np || cap_args.tys.len() != np + 1 {
+            self.note_unsupported("malformed_cap_type", use_span);
+            return QTy::Plain;
+        }
+        if summary.params.len() < np || inst_args.len() < np {
+            self.note_unsupported("missing_inst_arg", use_span);
+            return QTy::Plain;
+        }
+        let line = self.line(use_span);
+        let mut ctx = QualCtx {
+            r: self.r,
+            t: self.t,
+            gen_map: &self.gen_map,
+            must_finish: use_sink,
+            source: self.source,
+            span: use_span,
+            line,
+            decl_args: None,
+        };
+        let mut use_args =
+            match qualify_type_args(&summary.params[np..], &inst_args[np..], &mut ctx, self.g) {
+                Ok(u) => u,
+                Err(u) => {
+                    self.unsupported.push(u);
+                    return QTy::Plain;
+                }
+            };
+        for i in 0..np {
+            let param_idx = summary.params[i].0;
+            use_args.tys.insert(param_idx, cap_args.tys[i].clone());
+            match &cap_args.nodes[i] {
+                QArg::Ty(_) | QArg::RecordRow(_) => {
+                    use_args.nodes.insert(param_idx, cap_args.nodes[i].clone());
+                }
+                QArg::EffectRow(_, row) => {
+                    use_args.rows.insert(param_idx, Rc::clone(row));
+                }
+            }
+        }
+        let (qty, fresh) = match copy_with(
+            &summary.interface,
+            &summary.slots,
+            &summary.params,
+            &use_args,
+            line,
+            self.g,
+        ) {
+            Ok(pair) => pair,
+            Err(u) => {
+                self.unsupported.push(u);
+                return QTy::Plain;
+            }
+        };
+        apply_summary(&summary.solved, &fresh, use_sink, use_span, self.g);
+        match qty {
+            QTy::Fn { params, ret, own, row } => {
+                if np > 0 {
+                    if let Some(label) = row.labels.first() {
+                        if let Err(kind) = sub_label_args(
+                            &label.args,
+                            cap_args,
+                            &self.t.param_flow,
+                            EdgeWhy::Arg(use_span),
+                            self.g,
+                        ) {
+                            self.note_unsupported(kind, use_span);
+                        }
+                    }
+                }
+                QTy::Fn { params, ret, own, row: Rc::new(ERow::default()) }
+            }
+            other => other,
+        }
+    }
+
     fn instantiate_fn_binding(&mut self, binding: &FnBinding, use_span: Span) -> QTy {
         let copy_sink = binding
             .anns
             .first()
             .map(|a| a.let_sink)
             .unwrap_or(self.must_finish);
-        let mut cur = match binding.target {
-            FnTarget::PrevDef { target, val_expr_id } => {
+        let mut cur = match &binding.target {
+            FnTarget::PrevDef { target, val_expr_id, cap_args } => {
+                let target = *target;
+                let val_expr_id = *val_expr_id;
                 let Some(summary) = self.summaries.get(&target).cloned() else {
                     self.note_unsupported("unsummarized_alias_def", use_span);
                     return QTy::Plain;
@@ -1975,9 +2126,15 @@ impl<'a> BodyWalker<'a> {
                         .unwrap_or_default(),
                     _ => Vec::new(),
                 };
-                self.inst_summary(&summary, &args, copy_sink, use_span)
+                match (target, cap_args) {
+                    (ValueRef::Op(op), Some(cargs)) => {
+                        self.inst_cap_op_summary(&summary, op, cargs, &args, copy_sink, use_span)
+                    }
+                    _ => self.inst_summary(&summary, &args, copy_sink, use_span),
+                }
             }
             FnTarget::Group { id, val_expr_id, is_local } => {
+                let (id, val_expr_id, is_local) = (*id, *val_expr_id, *is_local);
                 let args: Vec<Ty> = match (val_expr_id, is_local) {
                     (Some(eid), true) => self.local_fn_inst_args(id, eid),
                     (Some(eid), false) => self
@@ -2236,15 +2393,58 @@ impl<'a> BodyWalker<'a> {
         self.qualify(&res_ty, None, span)
     }
 
-    /// Build declaration arguments for an operation's own quantified variables
-    /// as seen from a handler clause or a `resume` mention.
-    ///
-    /// Type variables are `Plain`. Effect-row variables get a fresh node,
-    /// unseeded in an operand (`sink_for_row = None`) or directed into the
-    /// holding function's sink in a `resume` result (`sink_for_row = Some`).
+    /// Recorded identities of an operation's own quantified variables in one
+    /// handler clause, found by matching `op_schemes[op]` against the clause's
+    /// pattern types and `resume`'s parameter type. Any variable not met stands
+    /// in no label and gets `Unit`.
+    fn clause_op_tys(&self, op: OpId, clause: &OpClause, span: Span) -> Vec<Ty> {
+        let Some(sc) = self.t.op_schemes.get(op.index()) else {
+            return Vec::new();
+        };
+        let eff_params = self.r.effect(self.r.op(op).effect).param_kinds.len();
+        let own_count = sc.kinds.len().saturating_sub(eff_params);
+        if own_count == 0 {
+            return Vec::new();
+        }
+        let mut found: Vec<Option<Ty>> = vec![None; own_count];
+        if let Ty::Fn(param_tys, ret_ty, _) = &sc.ty {
+            for (scheme_p, pat) in param_tys.iter().zip(&clause.params) {
+                if let Some(actual_p) = self.t.pat_types.get(&pat.id) {
+                    match_gen_tys(scheme_p, actual_p, eff_params, &mut found);
+                }
+            }
+            if let Some(Ty::Fn(rparams, _, _)) = self.t.binder_types.get(&clause.resume_id) {
+                if let Some(actual_ret) = rparams.first() {
+                    match_gen_tys(ret_ty, actual_ret, eff_params, &mut found);
+                }
+            }
+        }
+        let ctx = QualCtx {
+            r: self.r,
+            t: self.t,
+            gen_map: &self.gen_map,
+            must_finish: self.must_finish,
+            source: self.source,
+            span,
+            line: self.line(span),
+            decl_args: None,
+        };
+        found
+            .into_iter()
+            .map(|opt| opt.map(|ty| ctx.recorded(&ty)).unwrap_or_else(Ty::unit))
+            .collect()
+    }
+
+    /// Build declaration arguments for an operation's scheme as seen from a
+    /// handler clause or a `resume` mention: the effect's parameters come from
+    /// `label_args`, and the operation's own variables get `Plain` (for types)
+    /// or fresh row nodes (unseeded in an operand, directed into the holding
+    /// function's sink in a `resume` result) paired with `op_own_tys`.
     fn op_clause_decl_args(
         &mut self,
         op: OpId,
+        label_args: &QArgs,
+        op_own_tys: &[Ty],
         sink_for_row: Option<QId>,
         span: Span,
     ) -> Option<QArgs> {
@@ -2252,8 +2452,17 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("missing_op_scheme", span);
             return None;
         };
+        let np = self.r.effect(self.r.op(op).effect).param_kinds.len();
+        if label_args.nodes.len() != np || label_args.tys.len() != np {
+            self.note_unsupported("malformed_effect_label", span);
+            return None;
+        }
         let mut nodes = Vec::with_capacity(sc.kinds.len());
-        for &kind in &sc.kinds {
+        nodes.extend(label_args.nodes.iter().cloned());
+        let mut tys = Vec::with_capacity(sc.kinds.len());
+        tys.extend(label_args.tys.iter().cloned());
+        for (j, &kind) in sc.kinds.iter().skip(np).enumerate() {
+            tys.push(op_own_tys.get(j).cloned().unwrap_or_else(Ty::unit));
             match kind {
                 Kind::Type => nodes.push(QArg::Ty(QTy::Plain)),
                 Kind::EffectRow => {
@@ -2269,12 +2478,17 @@ impl<'a> BodyWalker<'a> {
                 }
             }
         }
-        let tys: Rc<[Ty]> = vec![Ty::unit(); sc.kinds.len()].into();
-        Some(QArgs { nodes, tys })
+        Some(QArgs { nodes, tys: Rc::from(tys) })
     }
 
-    fn read_op_clause_params(&mut self, op: OpId, span: Span) -> Option<Vec<QTy>> {
-        let decl_args = self.op_clause_decl_args(op, None, span)?;
+    fn read_op_clause_params(
+        &mut self,
+        op: OpId,
+        label_args: &QArgs,
+        op_own_tys: &[Ty],
+        span: Span,
+    ) -> Option<Vec<QTy>> {
+        let decl_args = self.op_clause_decl_args(op, label_args, op_own_tys, None, span)?;
         let line = self.line(span);
         let ctx = QualCtx {
             r: self.r,
@@ -2349,15 +2563,45 @@ impl<'a> BodyWalker<'a> {
 
     /// The one use of an operation clause or `return` clause: a call with
     /// `args` that runs in `part` and gives the handler's result `r_qty`.
+    /// When `label_link` is given, links the handler's own label argument nodes
+    /// both ways with the copy's corresponding nodes from the clause's fresh
+    /// label arguments (carrying what performers pass without re-reading the
+    /// operation's declaration).
+    #[allow(clippy::too_many_arguments)]
     fn run_handler_callable(
         &mut self,
         cid: CallableId,
         args: &[(QTy, Span)],
+        label_link: Option<(&QArgs, &QArgs)>,
         part: QId,
         r_qty: &QTy,
         span: Span,
     ) {
         let copy = self.use_group_callable(cid, &[], self.must_finish, span);
+        if let Some((handler_args, clause_args)) = label_link {
+            if let Some(use_rec) = self.group.uses.last().filter(|u| u.callee == cid) {
+                let rec = &self.group.callables[cid.0];
+                let mut slot_map = HashMap::with_capacity(rec.slots.len());
+                for (slot, &fresh_q) in rec.slots.iter().zip(&use_rec.fresh_slots) {
+                    slot_map.insert(slot.q, fresh_q);
+                }
+                match clause_args.instantiate(&slot_map, &UseArgs::default(), &[], self.line(span))
+                {
+                    Ok(copy_args) => {
+                        if let Err(kind) = sub_label_args(
+                            handler_args,
+                            &copy_args,
+                            &self.t.param_flow,
+                            EdgeWhy::Arg(span),
+                            self.g,
+                        ) {
+                            self.note_unsupported(kind, span);
+                        }
+                    }
+                    Err(u) => self.unsupported.push(u),
+                }
+            }
+        }
         let value = self.in_part(part, |w| w.finish_call(None, copy, args, span));
         self.fit(&value, r_qty, EdgeWhy::Ret(span), span);
     }
@@ -2408,6 +2652,20 @@ impl<'a> BodyWalker<'a> {
         let k_node = self.g.fresh();
         self.g.edge(h_node, k_node, EdgeWhy::Resume(e.span));
         let r_qty = self.qualify(&info.result_ty, None, e.span);
+        let handler_label_args = if let Some(eff) = info.effect {
+            let param_kinds = &self.r.effect(eff).param_kinds;
+            if info.effect_args.len() != param_kinds.len() {
+                self.note_unsupported("malformed_effect_label", e.span);
+                return QTy::Plain;
+            }
+            if param_kinds.is_empty() {
+                QArgs::default()
+            } else {
+                self.qualify_effect_args(&info.effect_args, param_kinds, e.span)
+            }
+        } else {
+            QArgs::default()
+        };
 
         let state_cell = if let Some((state_id, init_span, init_qty)) = state_init {
             let Some(state_ty) = info.state_ty.as_ref() else {
@@ -2464,6 +2722,16 @@ impl<'a> BodyWalker<'a> {
         // used was settled when names were resolved, and each has an id of its
         // own, so all of them can stay bound from here on.
         if let (Some(eff), Some((as_id, _, _))) = (info.effect, &h.as_name) {
+            let np = self.r.effect(eff).param_kinds.len();
+            let Some(Ty::Con(TyCon::Cap(e2), cargs)) = self.t.binder_types.get(as_id).cloned()
+            else {
+                self.note_unsupported("malformed_cap_type", e.span);
+                return QTy::Plain;
+            };
+            if e2 != eff || cargs.len() != np + 1 {
+                self.note_unsupported("malformed_cap_type", e.span);
+                return QTy::Plain;
+            }
             let ctx = QualCtx {
                 r: self.r,
                 t: self.t,
@@ -2474,15 +2742,17 @@ impl<'a> BodyWalker<'a> {
                 line: self.line(e.span),
                 decl_args: None,
             };
-            let tys: Rc<[Ty]> = match self.t.binder_types.get(as_id) {
-                Some(Ty::Con(TyCon::Cap(_), cargs)) => {
-                    cargs.iter().map(|t| ctx.recorded(t)).collect()
-                }
-                _ => Rc::from([]),
-            };
+            let mut cap_tys: Vec<Ty> = handler_label_args.tys.to_vec();
+            cap_tys.push(ctx.recorded(&cargs[np]));
             self.env.insert(
                 *as_id,
-                QTy::Con { con: TyCon::Cap(eff), args: QArgs { nodes: Vec::new(), tys } },
+                QTy::Con {
+                    con: TyCon::Cap(eff),
+                    args: QArgs {
+                        nodes: handler_label_args.nodes.clone(),
+                        tys: Rc::from(cap_tys),
+                    },
+                },
             );
         }
         if let Some((state_id, cell)) = state_cell {
@@ -2492,14 +2762,37 @@ impl<'a> BodyWalker<'a> {
             self.env.insert(state_id, cell);
         }
         let outer_row = Rc::clone(&self.ambient_row);
-        for c in &h.clauses {
+        let clause_own_tys: Vec<Vec<Ty>> = h
+            .clauses
+            .iter()
+            .zip(&clause_ops)
+            .map(|(c, &op)| self.clause_op_tys(op, c, c.span))
+            .collect();
+        for (c, own_tys) in h.clauses.iter().zip(&clause_own_tys) {
             self.resume_handlers.insert(
                 c.resume_id,
-                ResumeInfo { k: k_node, ret: r_qty.clone(), outer_row: Rc::clone(&outer_row) },
+                ResumeInfo {
+                    k: k_node,
+                    ret: r_qty.clone(),
+                    label_args: handler_label_args.clone(),
+                    outer_row: Rc::clone(&outer_row),
+                    op_own_tys: own_tys.clone(),
+                },
             );
         }
 
+        let body_row = match info.effect {
+            Some(eff) if h.as_name.is_none() && !handler_label_args.nodes.is_empty() => {
+                let mut labels = Vec::with_capacity(outer_row.labels.len() + 1);
+                labels.push(ELabel { effect: eff, args: handler_label_args.clone() });
+                labels.extend(outer_row.labels.iter().cloned());
+                Rc::new(ERow { labels, tail: outer_row.tail })
+            }
+            _ => Rc::clone(&outer_row),
+        };
+        let saved_body_row = self.set_ambient_row(body_row);
         let body_qty = self.in_part(parts[&HandlerPart::Body], |w| w.walk_expr(body));
+        self.restore_ambient_row(saved_body_row);
 
         // `return` clause as a small callable used once, or fit the body into the result.
         if let (Some((pat, ret_expr)), Some(ret_span)) = (&h.ret, ret_span) {
@@ -2527,7 +2820,14 @@ impl<'a> BodyWalker<'a> {
             let cid = self.analyze_local_callable(&spec, None);
             if let Some(cid) = cid {
                 let part = parts[&HandlerPart::Return];
-                self.run_handler_callable(cid, &[(body_qty, ret_span)], part, &r_qty, ret_span);
+                self.run_handler_callable(
+                    cid,
+                    &[(body_qty, ret_span)],
+                    None,
+                    part,
+                    &r_qty,
+                    ret_span,
+                );
             }
         } else {
             self.fit(&body_qty, &r_qty, EdgeWhy::Ret(body.span), body.span);
@@ -2536,17 +2836,28 @@ impl<'a> BodyWalker<'a> {
         // Each operation clause is a callable used once, here. It is a callable
         // so that its operands are inputs, as a function's parameters are: what
         // an operand carries is handed in to the functions nested in the clause.
-        // The use hands over nothing (`Plain` fits every operand). All that is
-        // known of an operand is what the operation declares, and that is
-        // already on the clause's own parameters, from where it reaches the
-        // clause's result, its own qualifier and whatever it captured. Handed
-        // over again, it would count as something the enclosing function passes
-        // to the marks inside the clause.
-        for (c, &op) in h.clauses.iter().zip(&clause_ops) {
-            // Take `capture_mark` before reading the clause's operand types so
-            // they are counted as the clause's own inputs rather than captured.
+        // The use hands over nothing (`Plain` fits every operand) because the
+        // declaration is read once for the clause's own parameters. What a
+        // performer passes through the effect's arguments arrives by linking the
+        // handler's label argument nodes with the copy's nodes for the clause's
+        // fresh label arguments.
+        for ((c, &op), own_tys) in h.clauses.iter().zip(&clause_ops).zip(&clause_own_tys) {
+            // Take `capture_mark` before qualifying the clause's label arguments
+            // and reading its operand types so they count as the clause's own
+            // inputs rather than captured outer nodes.
             let capture_mark = self.g.len();
-            let clause_param_qtys = self.read_op_clause_params(op, c.span);
+            let clause_label_args = match info.effect {
+                Some(eff)
+                    if !handler_label_args.nodes.is_empty()
+                        && !self.r.op(op).sig.params.is_empty() =>
+                {
+                    let param_kinds = &self.r.effect(eff).param_kinds;
+                    Some(self.qualify_effect_args(&info.effect_args, param_kinds, c.span))
+                }
+                _ => None,
+            };
+            let op_label_args = clause_label_args.as_ref().unwrap_or(&handler_label_args);
+            let clause_param_qtys = self.read_op_clause_params(op, op_label_args, own_tys, c.span);
             let cid = if let Some(pqs) = clause_param_qtys {
                 let spec = CallableSpec {
                     origin: SummaryOrigin::Local(c.resume_id),
@@ -2576,7 +2887,8 @@ impl<'a> BodyWalker<'a> {
             if let Some(cid) = cid {
                 let args = vec![(QTy::Plain, c.span); c.params.len()];
                 let part = parts[&HandlerPart::Clause(op)];
-                self.run_handler_callable(cid, &args, part, &r_qty, c.span);
+                let label_link = clause_label_args.as_ref().map(|ca| (&handler_label_args, ca));
+                self.run_handler_callable(cid, &args, label_link, part, &r_qty, c.span);
             }
         }
 
@@ -2598,7 +2910,13 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("unknown_resume", span);
             return None;
         };
-        let decl_args = self.op_clause_decl_args(op, Some(self.must_finish), span)?;
+        let decl_args = self.op_clause_decl_args(
+            op,
+            &info.label_args,
+            &info.op_own_tys,
+            Some(self.must_finish),
+            span,
+        )?;
         let line = self.line(span);
         let ctx = QualCtx {
             r: self.r,
@@ -2736,6 +3054,57 @@ impl<'a> BodyWalker<'a> {
         self.bind_pat(pat, &elem_qty);
         let _ = self.walk_block(body);
         QTy::Plain
+    }
+}
+
+fn match_gen_tys(scheme: &Ty, actual: &Ty, eff_params: usize, out: &mut [Option<Ty>]) {
+    match (scheme, actual) {
+        (Ty::Gen(i), _) => {
+            if let Some(slot) = (*i as usize).checked_sub(eff_params).and_then(|j| out.get_mut(j)) {
+                if slot.is_none() {
+                    *slot = Some(actual.clone());
+                }
+            }
+        }
+        (Ty::Tuple(ss), Ty::Tuple(aa)) if ss.len() == aa.len() => {
+            for (s, a) in ss.iter().zip(aa) {
+                match_gen_tys(s, a, eff_params, out);
+            }
+        }
+        (Ty::Con(sc, sa), Ty::Con(ac, aa)) if sc == ac && sa.len() == aa.len() => {
+            for (s, a) in sa.iter().zip(aa) {
+                match_gen_tys(s, a, eff_params, out);
+            }
+        }
+        (Ty::Fn(sp, sr, srow), Ty::Fn(ap, ar, arow)) if sp.len() == ap.len() => {
+            for (s, a) in sp.iter().zip(ap) {
+                match_gen_tys(s, a, eff_params, out);
+            }
+            match_gen_tys(sr, ar, eff_params, out);
+            match_gen_tys(srow, arow, eff_params, out);
+        }
+        (Ty::Record(sr), Ty::Record(ar)) => match_gen_tys(sr, ar, eff_params, out),
+        (Ty::RowExt(..), Ty::RowExt(..))
+        | (Ty::RowExt(..), Ty::RowEmpty)
+        | (Ty::RowEmpty, Ty::RowExt(..)) => {
+            let (slabels, stail) = scheme.row_parts();
+            let (alabels, atail) = actual.row_parts();
+            let mut used = vec![false; alabels.len()];
+            for (sl, sargs) in &slabels {
+                if let Some((idx, (_, aargs))) = alabels
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, (al, aa))| !used[*idx] && al == sl && aa.len() == sargs.len())
+                {
+                    used[idx] = true;
+                    for (s, a) in sargs.iter().zip(aargs) {
+                        match_gen_tys(s, a, eff_params, out);
+                    }
+                }
+            }
+            match_gen_tys(&stail, &atail, eff_params, out);
+        }
+        _ => {}
     }
 }
 
