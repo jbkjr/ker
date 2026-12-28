@@ -387,14 +387,14 @@ pub fn prepare_callable(
 }
 
 /// Handler context stored per clause `resume_id` so each mention of `resume`
-/// builds its continuation function anew with the handler's `K` and `R` and
-/// the current function's sink.
+/// builds its continuation function anew with the current function's sink.
 #[derive(Clone, Debug)]
 pub struct ResumeInfo {
     pub k: QId,
     pub ret: QTy,
-    pub op: OpId,
+    /// Own qualifier of `resume`, which the `handle`'s node reaches.
 }
+    /// Result of the `handle`.
 
 /// Walk the body of one definition (and any nested local `fn`s or lambdas)
 /// within the current SCC's graph.
@@ -2129,12 +2129,6 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("missing_op_scheme", span);
             return None;
         };
-        let op_info = self.r.op(op);
-        let eff = self.r.effect(op_info.effect);
-        if !eff.params.is_empty() {
-            self.note_unsupported("effect_op", span);
-            return None;
-        }
         let mut args = Vec::with_capacity(sc.kinds.len());
         for &kind in &sc.kinds {
             match kind {
@@ -2244,19 +2238,6 @@ impl<'a> BodyWalker<'a> {
         self.fit(&value, r_qty, EdgeWhy::Ret(span), span);
     }
 
-    fn restore_env(&mut self, saved: Option<(NodeId, Option<QTy>)>) {
-        if let Some((id, old)) = saved {
-            match old {
-                Some(q) => {
-                    self.env.insert(id, q);
-                }
-                None => {
-                    self.env.remove(&id);
-                }
-            }
-        }
-    }
-
     /// Analyze `handle body { clauses }`.
     ///
     /// Running a `handle` may loop if running any part of it may: the handled
@@ -2267,7 +2248,8 @@ impl<'a> BodyWalker<'a> {
     /// `resume` runs the rest of the handled body, from which every part can be
     /// reached: a later operation runs its clause, and the end runs `return` and
     /// `finally`. So the own qualifier of `resume` (`k_node`) may loop if the
-    /// `handle` may. That is one edge from `h_node`, and nothing else says so.
+    /// `handle` may. That is one edge from `h_node`, with a reason of its own
+    /// (`EdgeWhy::Resume`), and nothing else says so.
     ///
     /// The body (or `return`), every clause, and every `resume` give one result,
     /// `r_qty`, which is the value of the `handle`. The state is one cell that
@@ -2277,9 +2259,7 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("handler_without_info", e.span);
             return QTy::Plain;
         };
-        if info.effect.is_some_and(|eff| !self.r.effect(eff).params.is_empty())
-            || !info.effect_args.is_empty()
-        {
+        if info.effect.is_some_and(|eff| !self.r.effect(eff).params.is_empty()) {
             self.note_unsupported("handle_expr", e.span);
             return QTy::Plain;
         }
@@ -2356,23 +2336,26 @@ impl<'a> BodyWalker<'a> {
             }
         }
 
-        // Walk the handled body in place with its part as the ambient and the
-        // capability binder (if named) bound in the body only.
-        let saved_cap = match (info.effect, &h.as_name) {
-            (Some(eff), Some((as_id, _, _))) => Some((
-                *as_id,
-                self.env.insert(*as_id, QTy::Con { con: TyCon::Cap(eff), args: Vec::new() }),
-            )),
-            _ => None,
-        };
-        let body_qty = self.in_part(parts[&HandlerPart::Body], |w| w.walk_expr(body));
-        self.restore_env(saved_cap);
+        // Bind every name the `handle` brings into scope. Where a name can be
+        // used was settled when names were resolved, and each has an id of its
+        // own, so all of them can stay bound from here on.
+        if let (Some(eff), Some((as_id, _, _))) = (info.effect, &h.as_name) {
+            self.env.insert(*as_id, QTy::Con { con: TyCon::Cap(eff), args: Vec::new() });
+        }
+        if let Some((state_id, cell)) = state_cell {
+            for c in &h.clauses {
+                self.env.insert(c.state_id, cell.clone());
+            }
+            self.env.insert(state_id, cell);
+        }
+        for c in &h.clauses {
+            self.resume_handlers.insert(c.resume_id, ResumeInfo { k: k_node, ret: r_qty.clone() });
+        }
 
-        // `return` clause as a small callable used once, or fit body into `R`.
+        let body_qty = self.in_part(parts[&HandlerPart::Body], |w| w.walk_expr(body));
+
+        // `return` clause as a small callable used once, or fit the body into the result.
         if let (Some((pat, ret_expr)), Some(ret_span)) = (&h.ret, ret_span) {
-            let saved_state = state_cell
-                .as_ref()
-                .map(|(sid, cell)| (*sid, self.env.insert(*sid, cell.clone())));
             let spec = CallableSpec {
                 origin: SummaryOrigin::Local(pat.id),
                 name: "<return>",
@@ -2395,24 +2378,12 @@ impl<'a> BodyWalker<'a> {
                 param_qtys: None,
             };
             let cid = self.analyze_local_callable(&spec, None);
-            self.restore_env(saved_state);
             if let Some(cid) = cid {
                 let part = parts[&HandlerPart::Return];
                 self.run_handler_callable(cid, &[(body_qty, ret_span)], part, &r_qty, ret_span);
             }
         } else {
             self.fit(&body_qty, &r_qty, EdgeWhy::Ret(body.span), body.span);
-        }
-
-        // Register handler context for every clause's `resume` binder before
-        // walking the first clause.
-        let mut saved_resumes: Vec<(NodeId, Option<ResumeInfo>)> =
-            Vec::with_capacity(h.clauses.len());
-        for (c, &op) in h.clauses.iter().zip(&clause_ops) {
-            let old = self
-                .resume_handlers
-                .insert(c.resume_id, ResumeInfo { k: k_node, ret: r_qty.clone(), op });
-            saved_resumes.push((c.resume_id, old));
         }
 
         // Each operation clause is a callable used once, here. It is a callable
@@ -2425,9 +2396,6 @@ impl<'a> BodyWalker<'a> {
         // over again, it would count as something the enclosing function passes
         // to the marks inside the clause.
         for (c, &op) in h.clauses.iter().zip(&clause_ops) {
-            let saved_state = state_cell
-                .as_ref()
-                .map(|(_, cell)| (c.state_id, self.env.insert(c.state_id, cell.clone())));
             // Take `capture_mark` before reading the clause's operand types so
             // they are counted as the clause's own inputs rather than captured.
             let capture_mark = self.g.len();
@@ -2458,7 +2426,6 @@ impl<'a> BodyWalker<'a> {
             } else {
                 None
             };
-            self.restore_env(saved_state);
             if let Some(cid) = cid {
                 let args = vec![(QTy::Plain, c.span); c.params.len()];
                 let part = parts[&HandlerPart::Clause(op)];
@@ -2466,24 +2433,8 @@ impl<'a> BodyWalker<'a> {
             }
         }
 
-        for (rid, old) in saved_resumes {
-            match old {
-                Some(info) => {
-                    self.resume_handlers.insert(rid, info);
-                }
-                None => {
-                    self.resume_handlers.remove(&rid);
-                }
-            }
-        }
-
-        // Walk `finally` in place with its part as the ambient and state bound.
         if let Some(fin) = &h.finally {
-            let saved_state = state_cell
-                .as_ref()
-                .map(|(sid, cell)| (*sid, self.env.insert(*sid, cell.clone())));
             let _ = self.in_part(parts[&HandlerPart::Finally], |w| w.walk_expr(&fin.body));
-            self.restore_env(saved_state);
         }
 
         r_qty
@@ -2491,14 +2442,16 @@ impl<'a> BodyWalker<'a> {
 
     /// Build the function value of `resume` anew at one mention: parameter from
     /// the operation's declared result type (marks held against the current
-    /// function's sink, own row variables directed into that sink), result `R`,
-    /// own qualifier `K`.
+    /// function's sink, own row variables directed into that sink), result and
+    /// own qualifier from the `handle`.
     fn build_resume_fn(&mut self, resume_id: NodeId, span: Span) -> Option<QTy> {
-        let Some(info) = self.resume_handlers.get(&resume_id).cloned() else {
+        let (Some(info), Some(&op)) =
+            (self.resume_handlers.get(&resume_id).cloned(), self.r.clause_op.get(&resume_id))
+        else {
             self.note_unsupported("unknown_resume", span);
             return None;
         };
-        let decl_args = self.op_clause_decl_args(info.op, Some(self.must_finish), span)?;
+        let decl_args = self.op_clause_decl_args(op, Some(self.must_finish), span)?;
         let line = self.line(span);
         let ctx = QualCtx {
             r: self.r,
@@ -2510,7 +2463,7 @@ impl<'a> BodyWalker<'a> {
             line,
             decl_args: None,
         };
-        let res_param = match declared_op_type(info.op, OpSlot::Result, &decl_args, &ctx, self.g) {
+        let res_param = match declared_op_type(op, OpSlot::Result, &decl_args, &ctx, self.g) {
             Ok(q) => q,
             Err(u) => {
                 self.unsupported.push(u);
