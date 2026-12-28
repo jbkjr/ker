@@ -397,7 +397,7 @@ fn build_fn_decl_summary(
             decl_args: Some(&decl_args),
         };
         // The declaration's whole row, written or inferred.
-        check_effect_row_ty(spec.row_ty, line)?;
+        check_effect_row_ty(r, spec.row_ty, line)?;
         let mark = classify_written_mark(spec.is_total, spec.wrow, true)
             .map_err(|kind| Unsupported::new(kind, line))?;
         if !spec.is_total {

@@ -24,11 +24,18 @@ pub fn zonk_tys(t: &Typed, tys: &[Ty]) -> Vec<Ty> {
     tys.iter().map(|ty| zonk_ty(t, ty)).collect()
 }
 
-/// Reject any effect label carrying type/row arguments in an effect row type.
-pub fn check_effect_row_ty(ty: &Ty, line: usize) -> Result<(), Unsupported> {
+/// Whether `label` belongs to the internal effect used for a captured `var`
+/// (`Resolved.local_state_effect`).
+fn is_local_state_label(r: &Resolved, label: &str) -> bool {
+    r.effect_of_label(label) == Some(r.local_state_effect)
+}
+
+/// Reject any effect label carrying type/row arguments in an effect row type,
+/// passing over the captured `var` effect (`Resolved.local_state_effect`).
+pub fn check_effect_row_ty(r: &Resolved, ty: &Ty, line: usize) -> Result<(), Unsupported> {
     let (labels, _tail) = ty.row_parts();
-    for (_, args) in &labels {
-        if !args.is_empty() {
+    for (label, args) in &labels {
+        if !args.is_empty() && !is_local_state_label(r, label) {
             return Err(Unsupported::new("parametric_effect", line));
         }
     }
@@ -55,7 +62,7 @@ pub fn qualify_type_args(
             }
             Kind::EffectRow => {
                 if let Some(t) = inst_args.get(i) {
-                    check_effect_row_ty(t, ctx.line)?;
+                    check_effect_row_ty(ctx.r, t, ctx.line)?;
                 }
             }
             Kind::RecordRow => {
@@ -438,10 +445,11 @@ pub struct QualCtx<'a> {
 }
 
 impl<'a> QualCtx<'a> {
-    /// Check that a written row contains no parametric effect label arguments.
+    /// Check that a written row contains no parametric effect label arguments,
+    /// passing over the captured `var` effect.
     pub fn check_written_row(&self, wr: &WrittenRow) -> Result<(), Unsupported> {
-        for (_, args) in &wr.labels {
-            if !args.is_empty() {
+        for (label, args) in &wr.labels {
+            if !args.is_empty() && !is_local_state_label(self.r, label) {
                 return Err(Unsupported::new("parametric_effect", self.line));
             }
         }
@@ -658,7 +666,7 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                                     return Err(Unsupported::new("written_shape_mismatch", ctx.line));
                                 }
                             }
-                            check_effect_row_ty(arg_ty, ctx.line)?;
+                            check_effect_row_ty(ctx.r, arg_ty, ctx.line)?;
                             let q = if ctx.decl_args.is_some() {
                                 let (labels, tail) = arg_ty.row_parts();
                                 let has_div = labels
