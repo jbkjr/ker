@@ -1016,11 +1016,10 @@ impl<'a> BodyWalker<'a> {
         let rhs_qty = match op {
             None => val_qty,
             Some(AssignOp::Add | AssignOp::Sub | AssignOp::Mul | AssignOp::Div) => {
-                let res = self.walk_trait_op(
+                let res = self.call_inst_method(
                     target.id,
-                    span,
                     &[(cur.clone(), target.span), (val_qty, value.span)],
-                    "binary_trait_fn_type",
+                    span,
                 );
                 if self.unsupported.len() > prev_unsup {
                     return;
@@ -1559,12 +1558,11 @@ impl<'a> BodyWalker<'a> {
     pub fn walk_expr(&mut self, e: &Expr) -> QTy {
         match &e.kind {
             ExprKind::Int(_) | ExprKind::Float(_) => {
-                if let Some(proof) = self.t.proofs.get(&(e.id, UseAt::Expr)) {
-                    if !proof.steps.is_empty() {
-                        self.note_unsupported("literal_trait_impl", e.span);
-                    }
+                if self.t.insts.contains_key(&e.id) {
+                    self.call_inst_method(e.id, &[(QTy::Plain, e.span)], e.span)
+                } else {
+                    QTy::Plain
                 }
-                QTy::Plain
             }
             ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Unit => QTy::Plain,
             ExprKind::Break | ExprKind::Continue => QTy::Plain,
@@ -2382,13 +2380,9 @@ impl<'a> BodyWalker<'a> {
                 }
                 QTy::Plain
             }
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Concat => self
-                .walk_trait_op(
-                    e.id,
-                    e.span,
-                    &[(lq, lhs.span), (rq, rhs.span)],
-                    "binary_trait_fn_type",
-                ),
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Concat => {
+                self.call_inst_method(e.id, &[(lq, lhs.span), (rq, rhs.span)], e.span)
+            }
             BinOp::MatMul => {
                 self.note_unsupported("matmul", e.span);
                 QTy::Plain
@@ -2401,9 +2395,7 @@ impl<'a> BodyWalker<'a> {
         let iq = self.walk_expr(inner);
         match op {
             UnOp::Not => QTy::Plain,
-            UnOp::Neg => {
-                self.walk_trait_op(e.id, e.span, &[(iq, inner.span)], "unary_trait_fn_type")
-            }
+            UnOp::Neg => self.call_inst_method(e.id, &[(iq, inner.span)], e.span),
         }
     }
 
@@ -2436,20 +2428,14 @@ impl<'a> BodyWalker<'a> {
         self.finish_call(call_id, callee, operands, span)
     }
 
-    /// Check an operator resolved through a trait method (arithmetic, `++`,
-    /// unary `-`, or compound assignment `op=`) and route it through
-    /// [`Self::call_method`].
-    fn walk_trait_op(
+    /// Read the trait method recorded in `Typed.insts` for `id` (an operator,
+    /// `op=`, or polymorphic literal) and call it via [`Self::call_method`].
+    fn call_inst_method(
         &mut self,
         id: NodeId,
-        span: Span,
         operands: &[(QTy, Span)],
-        fn_type_kind: &'static str,
+        span: Span,
     ) -> QTy {
-        if operands.iter().any(|(q, _)| q.contains_fn()) {
-            self.note_unsupported(fn_type_kind, span);
-            return QTy::Plain;
-        }
         let Some(inst) = self.t.insts.get(&id) else {
             self.note_unsupported("op_missing_trait_inst", span);
             return QTy::Plain;
@@ -2458,16 +2444,6 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("op_missing_trait_inst", span);
             return QTy::Plain;
         };
-        let is_total = self
-            .r
-            .trait_(tr)
-            .methods
-            .get(mi as usize)
-            .is_some_and(|m| m.is_total);
-        if !is_total {
-            self.note_unsupported("op_non_total_trait", span);
-            return QTy::Plain;
-        }
         let args = inst.args.clone();
         self.call_method(tr, mi, &args, operands, Some(id), span)
     }

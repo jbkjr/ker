@@ -6222,9 +6222,6 @@ fn unsupported_forms_report_their_kinds() {
         ("test \"p\" (x: Int) { x == x }\nfn go() -> Int { 1 }", "prop_decl"),
         ("fn go(x: a) -> Int where Index[a, Key = Int] { let _ = x[0]; 1 }", "index_trait"),
         ("fn go(x: a, y: a::Item) -> Int where Iterable[a] { let _ = (x, y); 1 }", "opaque_written_type"),
-        ("fn go() -> Int { let a = [fn() { 1 }] ++ [fn() { 2 }]; 1 }", "binary_trait_fn_type"),
-        ("fn go(f: () -> Int) -> () -> Int where Neg[() -> Int] { -f }", "unary_trait_fn_type"),
-        ("fn go(x: a) -> a where FromInt[a] { 1 }", "literal_trait_impl"),
         ("fn go() -> Int { ?x }", "hole_expr"),
         ("fn go(r: {f: (Int, () -> Int) -> Int}) -> Int { with r.f(x: 1); 2 }", "named_arg"),
     ];
@@ -6324,6 +6321,12 @@ fn trait_goals_carrying_qualifiers_report_trait_fn_type() {
         "fn a(n: Int, xs: t) -> Int where Len[t] { if n <= 0 { len(xs) } else { b(n - 1) } }\nfn b(n: Int) -> Int { a(n, [fn() { 1 }]) }\n",
         // Data type parameterized by an effect row (no direct Fn type in its arguments).
         "type Task[e] = Task(() -> Int ! e)\nfn u() -> Int { len([Task(fn() { 1 })]) }\n",
+        // Binary operator (`++`) at a type carrying a function.
+        "fn u() -> Int { let a = [fn() { 1 }] ++ [fn() { 2 }]; 1 }\n",
+        // Unary `-` at a function type.
+        "fn u(f: () -> Int) -> () -> Int where Neg[() -> Int] { -f }\n",
+        // Compound assignment `+=` at a function type.
+        "fn u(f: () -> Int) -> () -> Int where Add[() -> Int] { var x = f; x += f; x }\n",
     ];
     for src in cases {
         let (_, s) = check_labels_off(src);
@@ -6389,4 +6392,24 @@ fn main() -> Int { 0 }
     }
     assert!(count > 10, "expected library trait methods, found {count}");
     assert!(saw_next, "expected Iterator.next among library trait methods");
+}
+
+#[test]
+fn operators_and_polymorphic_literals_through_bounds() {
+    assert_objection(
+        "\
+fn spin() -> Int { while false {}; 1 }
+total fn t(x: a) -> a where Add[a], FromInt[a] { let _ = spin(); x + 1 }
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    for src in [
+        "total fn t(x: a) -> a where Neg[a], Real[a] { -(x * x) }\n",
+        "total fn t(x: a) -> a where Add[a], FromInt[a] { x + 1 }\n",
+        "total fn t(x: a) -> a where Mul[a], FromFloat[a] { x * 0.5 }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+    }
 }
