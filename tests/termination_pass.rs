@@ -4859,7 +4859,7 @@ fn named_parametric_handlers_and_unnamed_coexistence() {
 }
 
 #[test]
-fn operation_on_a_handle_that_never_arrives_reports_unsupported() {
+fn operation_on_a_handle_that_never_arrives_is_reported_where_it_has_a_label() {
     // `k` has the type of a handle only because it stands beside `h`. Its value
     // never arrives, so there is no handle whose clauses the operation reaches.
     for body in [
@@ -4875,6 +4875,19 @@ fn operation_on_a_handle_that_never_arrives_reports_unsupported() {
         let (_, s) = check_labels_off(&src);
         let kinds: Vec<&str> = s.unsupported.iter().map(|u| u.kind).collect();
         assert_eq!(kinds, vec!["cap_op_without_handle"], "for:\n{src}");
+    }
+
+    // An effect without parameters has no label to hand to a handle, so its
+    // operation is read as the bare one: the clause's loop counts where the
+    // `handle` stands.
+    for (clause, owners) in [("resume(1)", vec![]), ("{ while false {}; resume(1) }", vec!["go"])] {
+        let src = format!(
+            "effect Tick {{ ctl tick() -> Int }}\n\
+             total fn go() -> Int {{ handle {{ let f = fn() {{ let k = {{ return 2 }}; let both = [h, k]; k.tick() }}; f() }} as h {{ tick() => {clause} }} }}\n"
+        );
+        let (_, s) = check_labels_off(&src);
+        assert!(s.unsupported.is_empty(), "{s:?}");
+        assert_eq!(owner_names(&s), owners, "for:\n{src}");
     }
 
     // A branch that never arrives leaves the handle of the other branch.

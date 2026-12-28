@@ -1123,7 +1123,13 @@ impl<'a> BodyWalker<'a> {
                 }
                 // A value that never arrives carries nothing, whatever type a
                 // later use settles for it: `let k = { return 1 }; [h, k]; k.op(x)`.
-                // There is no handle to link the operation's label with.
+                // An effect without parameters has no label to hand to a handle,
+                // so its operation needs none and is read as `op`.
+                QTy::Plain if self.r.effect(expected_eff).param_kinds.is_empty() => {
+                    self.fn_of_value(op, value.id, value.span, None)
+                }
+                // With parameters there is no handle to link the operation's
+                // label with.
                 QTy::Plain => {
                     self.note_unsupported("cap_op_without_handle", value.span);
                     None
