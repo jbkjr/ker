@@ -1835,7 +1835,15 @@ impl<'a> BodyWalker<'a> {
         }
         let res_ty = match &inst.ty {
             Ty::Fn(_, ret, _) => (**ret).clone(),
-            _ => {
+            Ty::Var(_)
+            | Ty::Rigid(_)
+            | Ty::Gen(_)
+            | Ty::Con(..)
+            | Ty::Tuple(_)
+            | Ty::Record(_)
+            | Ty::RowEmpty
+            | Ty::RowExt(..)
+            | Ty::Error => {
                 self.note_unsupported("op_non_fn_inst", span);
                 return QTy::Plain;
             }
@@ -1868,7 +1876,12 @@ impl<'a> BodyWalker<'a> {
                 }
                 match iter_qty {
                     QTy::Array(el) => *el,
-                    _ => {
+                    QTy::Plain
+                    | QTy::Param(_)
+                    | QTy::Fn { .. }
+                    | QTy::Tuple(_)
+                    | QTy::Con { .. }
+                    | QTy::Record(_) => {
                         self.note_unsupported("for_array_mismatch", iter.span);
                         return QTy::Plain;
                     }

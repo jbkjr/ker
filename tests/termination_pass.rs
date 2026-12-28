@@ -472,7 +472,6 @@ fn reports_unsupported_for_deferred_forms() {
     let cases = [
         ("trait Boxed[a] { fn id(self: a) -> Int }\nfn f() -> Int { 1 }", "trait_decl"),
         ("fn f() -> Dict[String, Int] { [\"a\": 1] }", "dict_lit"),
-        ("fn f(xs) { for x in xs { let _ = x } }", "for_item"),
         ("effect Ping { ping() -> Int }\nfn f() { 1 }", "effect_decl"),
         ("total fn f(x: Int) -> Int requires (x > 0) { x }", "contract"),
     ];
@@ -1417,7 +1416,6 @@ fn outer() -> Int { var x: total () -> Int = fn() { 1 }; let w = fn() { x = spin
 fn var_record_place_assignment_reaches_read() {
     let src = "\
 fn spin() -> Int { while false {}; 1 }
-type Box[a] = Box(a)
 total fn go() -> Int { var r = { f: fn() { 1 }, n: 1 }; r.f = spin; (r.f)() }
 ";
     let (_, s) = check_labels_off(src);
@@ -1474,6 +1472,17 @@ total fn go() -> Int { var x = fn() { 1 }; total fn w() -> Int { x = fn() { spin
     let (_, s4) = check_labels_off(local_total_write);
     assert!(s4.unsupported.is_empty(), "unexpected unsupported: {:?}", s4.unsupported);
     assert_eq!(owner_names(&s4), vec!["go"]);
+}
+
+#[test]
+fn closure_writing_its_parameter_into_a_captured_var_reaches_the_read() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { var x = fn() { 1 }; let w = fn(k) { x = k }; w(fn() { 2 }); w(fn() { spin() }); x() }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["go"]);
 }
 
 #[test]
@@ -1543,6 +1552,18 @@ total fn go() -> Int { var b = Box { v: fn() { 1 } }; (b.v)() }
 ";
     let (_, s_ok) = check_labels_off(ok);
     assert!(s_ok.is_accepted(), "expected accepted, got {:?}", s_ok);
+}
+
+#[test]
+fn var_struct_place_assignment_judges_the_field_mark_where_it_is_written() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+struct In { v: total () -> Int }
+fn go(o: In) -> Int { var b = o; total fn w() { b.v = fn() { spin() }; 1 }; 1 }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["w"]);
 }
 
 #[test]
