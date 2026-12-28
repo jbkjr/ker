@@ -337,7 +337,7 @@ fn analyze_scc(
 
     // Pass 3: recompute summaries and apply them to the recorded uses until no
     // edge is missing.
-    let sinks = NestedSinks::new(&group.callables, &g);
+    let sinks = NestedSinks::of_group(&group.callables, &g);
     let loops = close_group(&group, &sinks, &mut g);
 
     // Pass 4: judge every callable once on the finished graph, then save the

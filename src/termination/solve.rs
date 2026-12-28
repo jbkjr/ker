@@ -13,41 +13,52 @@ pub struct NestedSinks {
     /// directly. This is the range of numbers of each callable and those
     /// nested in it.
     ranges: Vec<std::ops::Range<usize>>,
-    /// For the sink of a callable, the callable's number.
-    number_of_sink: Vec<Option<usize>>,
+    /// For a node that is a sink, the numbers of the callables it is the sink
+    /// of. Callables may share a sink.
+    numbers_of_sink: Vec<Vec<usize>>,
 }
 
 impl NestedSinks {
-    pub fn new(callables: &[CallableRecord], g: &Graph) -> Self {
+    /// `callables` gives, for each callable in the order they were registered,
+    /// the callable it is nested in and its sink. `node_count` is the number of
+    /// nodes of the graph.
+    pub fn new(callables: &[(Option<CallableId>, QId)], node_count: usize) -> Self {
         // A callable is registered before those nested in it.
         let mut sizes = vec![1; callables.len()];
-        for rec in callables.iter().rev() {
-            if let Some(p) = rec.parent {
-                sizes[p.0] += sizes[rec.id.0];
+        for (id, &(parent, _)) in callables.iter().enumerate().rev() {
+            if let Some(p) = parent {
+                sizes[p.0] += sizes[id];
             }
         }
         let mut ranges = Vec::with_capacity(callables.len());
-        let mut number_of_sink = vec![None; g.len() as usize];
+        let mut numbers_of_sink = vec![Vec::new(); node_count];
         let mut next_top = 0;
         // Per callable, the first number not yet given to one nested in it.
         let mut next_nested: Vec<usize> = Vec::with_capacity(callables.len());
-        for rec in callables {
-            let next = match rec.parent {
+        for (id, &(parent, sink)) in callables.iter().enumerate() {
+            let next = match parent {
                 Some(p) => &mut next_nested[p.0],
                 None => &mut next_top,
             };
             let number = *next;
-            *next += sizes[rec.id.0];
-            ranges.push(number..number + sizes[rec.id.0]);
+            *next += sizes[id];
+            ranges.push(number..number + sizes[id]);
             next_nested.push(number + 1);
-            number_of_sink[rec.sink.index()] = Some(number);
+            numbers_of_sink[sink.index()].push(number);
         }
-        Self { ranges, number_of_sink }
+        Self { ranges, numbers_of_sink }
+    }
+
+    /// The table for the callables of a group.
+    pub fn of_group(callables: &[CallableRecord], g: &Graph) -> Self {
+        let nesting: Vec<_> = callables.iter().map(|rec| (rec.parent, rec.sink)).collect();
+        Self::new(&nesting, g.len() as usize)
     }
 
     /// Whether `q` is the sink of `callable` or of a callable nested in it.
     pub fn is_nested(&self, callable: CallableId, q: QId) -> bool {
-        self.number_of_sink[q.index()].is_some_and(|n| self.ranges[callable.0].contains(&n))
+        let range = &self.ranges[callable.0];
+        self.numbers_of_sink[q.index()].iter().any(|n| range.contains(n))
     }
 }
 

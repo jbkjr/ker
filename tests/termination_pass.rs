@@ -9,9 +9,11 @@
 
 use ker::driver::{self, Checked};
 use ker::resolve::STD_PRIVATE_SUB;
-use ker::termination::graph::{Graph, SeedKind};
+use ker::termination::graph::{Graph, QId, SeedKind};
 use ker::termination::qty::{qualify_ty, QTy, QualCtx};
+use ker::termination::solve::NestedSinks;
 use ker::termination::summary::build_builtin_summary;
+use ker::termination::walk::CallableId;
 use ker::termination::{self, CheckResult};
 use ker::types::Ty;
 
@@ -2766,4 +2768,27 @@ fn go() -> Int {{
         objections_of(&program("fn() { while false {}; 2 }")),
         vec![("go".to_string(), 7)]
     );
+}
+
+#[test]
+fn a_sink_shared_by_callables_counts_for_each_of_them() {
+    // Callable 0 holds 1 and 2, and 1 holds 3. Callables 0, 1 and 2 share one
+    // sink. Callable 4 stands beside them.
+    let (shared, inner, other) = (QId(2), QId(3), QId(4));
+    let top = None;
+    let nesting = [
+        (top, shared),
+        (Some(CallableId(0)), shared),
+        (Some(CallableId(0)), shared),
+        (Some(CallableId(1)), inner),
+        (top, other),
+    ];
+    let sinks = NestedSinks::new(&nesting, 5);
+    let nested = |c: usize, q: QId| sinks.is_nested(CallableId(c), q);
+
+    assert!(nested(0, shared) && nested(1, shared) && nested(2, shared));
+    assert!(!nested(3, shared) && !nested(4, shared));
+    assert!(nested(0, inner) && nested(1, inner) && nested(3, inner));
+    assert!(!nested(2, inner) && !nested(4, inner));
+    assert!(nested(4, other) && !nested(0, other));
 }
