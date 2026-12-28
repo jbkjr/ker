@@ -1795,3 +1795,356 @@ total fn each_int(xs: a) -> Int where Iterable[a, Item = Int] { var n = 0; for x
         s7
     );
 }
+
+#[test]
+fn shared_swap_propagates_loop_into_callers_cell() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+fn put(s) { let _ = shared::swap(s, spin); 0 }
+fn outer() -> Int ! Sync {
+  let s = shared::new(fn() { 1 })
+  let _ = put(s)
+  total fn step() { let g = shared::read(s); g() }
+  step()
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["step"]);
+}
+
+#[test]
+fn shared_swap_through_struct_propagates_loop_into_callers_cell() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+struct Hold[a] { cell: Shared[a] }
+fn put(h) -> Int ! Sync { let Hold { cell } = h; let _ = shared::swap(cell, spin); 0 }
+fn outer() -> Int ! Sync {
+  let s = shared::new(fn() { 1 })
+  let _ = put(Hold { cell: s })
+  total fn step() { let g = shared::read(s); g() }
+  step()
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["step"]);
+}
+
+#[test]
+fn dict_insert_does_not_affect_older_dict_value() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int {
+  let d = dict::insert(dict::empty(), \"a\", fn() { 1 })
+  let e = dict::insert(d, \"b\", spin)
+  match dict::get(d, \"a\") { Some(g) => g(), None => 0 }
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected accepted, got {:?}", s);
+}
+
+#[test]
+fn library_callback_propagates_loop_to_total_caller() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+total fn a() -> Array[Int] { map([1], fn(x) { spin() }) }
+total fn b() -> Array[Int] { map([1], fn(x) { x }) }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["a"]);
+}
+
+#[test]
+fn written_plain_fn_shared_param_poisons_callers_cell() {
+    let src = "\
+fn look(s: Shared[() -> Int]) -> Int { 1 }
+fn outer() -> Int ! Sync {
+  let s = shared::new(fn() { 1 })
+  let _ = look(s)
+  total fn step() { let g = shared::read(s); g() }
+  step()
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["step"]);
+}
+
+#[test]
+fn library_total_closed_accepts_and_unmarked_library_fn_objects() {
+    let closed_total = "\
+total fn go() -> Bool { float::is_nan(1.0) }
+";
+    let (_, s_ok) = check_labels_off(closed_total);
+    assert!(s_ok.is_accepted(), "expected accepted, got {:?}", s_ok);
+
+    let unmarked = "\
+total fn go() -> Unit { panic(\"x\") }
+";
+    let (_, s_bad) = check_labels_off(unmarked);
+    assert!(s_bad.unsupported.is_empty(), "unexpected unsupported: {:?}", s_bad.unsupported);
+    assert_eq!(owner_names(&s_bad), vec!["go"]);
+    assert_eq!(s_bad.objections[0].seed.kind, SeedKind::PubFn);
+}
+
+#[test]
+fn let_bound_library_fn_keeps_separate_qualifiers_per_use() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Array[Int] {
+  let m = map
+  let _ = fn() { m([1], fn(x) { spin() }) }
+  m([1], fn(x) { x })
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected accepted, got {:?}", s);
+}
+
+#[test]
+fn library_fn_passed_as_value_propagates_looping_callback() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+fn run_with(mapper) { mapper([1], fn(x) { spin() }) }
+total fn go() -> Array[Int] { run_with(map) }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["go"]);
+}
+
+#[test]
+fn dict_literal_and_index_read_propagate_value_qualifiers() {
+    let bad = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int {
+  let d = [\"k\": spin]
+  (d[\"k\"])()
+}
+";
+    let (_, s_bad) = check_labels_off(bad);
+    assert!(s_bad.unsupported.is_empty(), "unexpected unsupported: {:?}", s_bad.unsupported);
+    assert_eq!(owner_names(&s_bad), vec!["go"]);
+
+    let ok = "\
+total fn go() -> Int {
+  let d = [\"k\": fn() { 1 }]
+  (d[\"k\"])()
+}
+";
+    let (_, s_ok) = check_labels_off(ok);
+    assert!(s_ok.is_accepted(), "expected accepted, got {:?}", s_ok);
+}
+
+#[test]
+fn dict_var_place_write_reaches_dict_index_read() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int {
+  var d = [\"k\": fn() { 1 }]
+  d[\"k\"] = spin
+  (d[\"k\"])()
+}
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["go"]);
+}
+
+#[test]
+fn dict_stored_keys_flow_into_key_arg_and_index_reads_do_not() {
+    let place_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type Ph[a] = Ph(Int) derive(Eq, Ord)
+fn tag(f: a) -> Ph[a] { Ph(1) }
+fn go(d: Dict[Ph[total () -> Int], Int]) -> Dict[Ph[total () -> Int], Int] { var m = d; m[tag(spin)] = 2; m }
+";
+    let (_, s1) = check_labels_off(place_bad);
+    assert!(s1.unsupported.is_empty(), "unexpected unsupported: {:?}", s1.unsupported);
+    assert_eq!(owner_names(&s1), vec!["go"]);
+
+    let place_ok = "\
+type Ph[a] = Ph(Int) derive(Eq, Ord)
+fn tag(f: a) -> Ph[a] { Ph(1) }
+fn go(d: Dict[Ph[total () -> Int], Int]) -> Dict[Ph[total () -> Int], Int] { var m = d; m[tag(fn() { 1 })] = 2; m }
+";
+    let (_, s2) = check_labels_off(place_ok);
+    assert!(s2.is_accepted(), "expected accepted, got {:?}", s2);
+
+    let lit_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type Ph[a] = Ph(Int) derive(Eq, Ord)
+fn tag(f: a) -> Ph[a] { Ph(1) }
+fn go() -> Dict[Ph[total () -> Int], Int] { [tag(spin): 2] }
+";
+    let (_, s3) = check_labels_off(lit_bad);
+    assert!(s3.unsupported.is_empty(), "unexpected unsupported: {:?}", s3.unsupported);
+    assert_eq!(owner_names(&s3), vec!["go"]);
+
+    let lit_ok = "\
+type Ph[a] = Ph(Int) derive(Eq, Ord)
+fn tag(f: a) -> Ph[a] { Ph(1) }
+fn go() -> Dict[Ph[total () -> Int], Int] { [tag(fn() { 1 }): 2] }
+";
+    let (_, s4) = check_labels_off(lit_ok);
+    assert!(s4.is_accepted(), "expected accepted, got {:?}", s4);
+
+    let read_ok = "\
+fn spin() -> Int { while false {}; 1 }
+type Ph[a] = Ph(Int) derive(Eq, Ord)
+fn tag(f: a) -> Ph[a] { Ph(1) }
+fn go(d: Dict[Ph[total () -> Int], Int]) -> (Int, Dict[Ph[total () -> Int], Int]) {
+  let n = d[tag(spin)]
+  (n, d)
+}
+";
+    let (_, s5) = check_labels_off(read_ok);
+    assert!(s5.is_accepted(), "expected accepted, got {:?}", s5);
+}
+
+#[test]
+fn builtin_with_callback_propagates_loop_and_accepts_finishing() {
+    let bad = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Tensor[Int, Fin[2]] {
+  [i => spin()]
+}
+";
+    let (_, s_bad) = check_labels_off(bad);
+    assert!(s_bad.unsupported.is_empty(), "unexpected unsupported: {:?}", s_bad.unsupported);
+    assert_eq!(owner_names(&s_bad), vec!["go"]);
+
+    let ok = "\
+total fn go() -> Tensor[Int, Fin[2]] {
+  [i => ix::ordinal(i)]
+}
+";
+    let (_, s_ok) = check_labels_off(ok);
+    assert!(s_ok.is_accepted(), "expected accepted, got {:?}", s_ok);
+
+    let let_builtin = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int {
+  let p = push
+  let _ = p([], spin)
+  let xs = p([], fn() { 1 })
+  for f in xs { let _ = f() }
+  1
+}
+";
+    let (_, s_let) = check_labels_off(let_builtin);
+    assert!(s_let.is_accepted(), "expected accepted, got {:?}", s_let);
+}
+
+#[test]
+fn std_module_fn_reads_by_declaration_and_objects_in_total_fn() {
+    let plain_ok = "\
+fn parse_it(s: String) -> Result[std::json::Json, std::json::JsonError] {
+  std::json::parse(s)
+}
+total fn go() -> Int { 1 }
+";
+    let (_, s_ok) = check_labels_off(plain_ok);
+    assert!(s_ok.is_accepted(), "expected accepted, got {:?}", s_ok);
+
+    let total_bad = "\
+total fn go() -> std::time::Duration { std::time::millis(1) }
+";
+    let (_, s_bad) = check_labels_off(total_bad);
+    assert!(s_bad.unsupported.is_empty(), "unexpected unsupported: {:?}", s_bad.unsupported);
+    assert_eq!(owner_names(&s_bad), vec!["go"]);
+    assert_eq!(s_bad.objections[0].seed.kind, SeedKind::PubFn);
+}
+
+#[test]
+fn shared_through_underscore_param_and_never_arriving_value() {
+    let under_alone = "\
+total fn go(s: _) -> Int ! Sync {
+  let f = shared::read(s)
+  f()
+}
+";
+    let (_, s1) = check_labels_off(under_alone);
+    assert!(s1.is_accepted(), "expected accepted, got {:?}", s1);
+
+    let under_called = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go(s: _) -> Int ! Sync {
+  let f = shared::read(s)
+  f()
+}
+fn caller() -> Int ! Sync {
+  go(shared::new(spin))
+}
+";
+    let (_, s2) = check_labels_off(under_called);
+    assert!(s2.unsupported.is_empty(), "unexpected unsupported: {:?}", s2.unsupported);
+    assert_eq!(owner_names(&s2), vec!["caller"]);
+
+    let under_written = "\
+fn take(s: Shared[() -> Int]) -> Int { 1 }
+total fn go(s: _) -> Int ! Sync {
+  let _ = take(s)
+  let f = shared::read(s)
+  f()
+}
+";
+    let (_, s3) = check_labels_off(under_written);
+    assert!(s3.unsupported.is_empty(), "unexpected unsupported: {:?}", s3.unsupported);
+    assert_eq!(owner_names(&s3), vec!["go"]);
+
+    let never_bare = "\
+total fn go() -> Int ! Sync {
+  let f = shared::read(return 1)
+  f()
+}
+";
+    let (_, s4) = check_labels_off(never_bare);
+    assert!(s4.is_accepted(), "expected accepted, got {:?}", s4);
+
+    let never_annotated = "\
+total fn go() -> Int ! Sync {
+  let f: () -> Int = shared::read(return 1)
+  f()
+}
+";
+    let (_, s5) = check_labels_off(never_annotated);
+    assert!(s5.unsupported.is_empty(), "unexpected unsupported: {:?}", s5.unsupported);
+    assert_eq!(owner_names(&s5), vec!["go"]);
+    assert_eq!(s5.objections[0].seed.kind, SeedKind::WrittenFn);
+
+    let never_dict_idx = "\
+struct Job { run: () -> Int }
+fn take_dict(d: Dict[String, Job]) -> Int { 1 }
+total fn go() -> Int {
+  let d = return 1
+  let _ = take_dict(d)
+  ((d[\"k\"]).run)()
+}
+";
+    let (_, s6) = check_labels_off(never_dict_idx);
+    assert!(s6.unsupported.is_empty(), "unexpected unsupported: {:?}", s6.unsupported);
+    assert_eq!(owner_names(&s6), vec!["go"]);
+}
+
+#[test]
+fn deferred_library_and_dict_forms_report_unsupported() {
+    let cases = [
+        ("fn go() -> Result[Int, String] { attempt(fn() { 1 }) }", "parametric_effect"),
+        ("fn go() { fs::read_text(\"a\") }", "parametric_effect"),
+        ("fn go() -> SortedDict[String, Int] { [\"a\": 1] }", "dict_lit_non_dict"),
+        ("fn go(d: SortedDict[String, Int]) -> Int { d[\"a\"] }", "index_non_array"),
+        ("fn go() { let g = ad::grad(fn(x: Float) { x }); let _ = g(1.0) }", "callback_builtin"),
+    ];
+    for (src, expected_kind) in cases {
+        let (_, s) = check_labels_off(src);
+        assert!(
+            s.unsupported.iter().any(|u| u.kind == expected_kind),
+            "expected unsupported `{expected_kind}` for:\n{src}\ngot {:?}",
+            s
+        );
+    }
+}
