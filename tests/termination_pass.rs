@@ -2522,3 +2522,248 @@ fn go() -> Int {
         );
     }
 }
+
+fn objections_of(src: &str) -> Vec<(String, usize)> {
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}\nfor:\n{src}", s.unsupported);
+    s.objections.iter().map(|o| (o.owner_name.clone(), o.seed_line)).collect()
+}
+
+/// A `total fn go` whose body is `depth` nested `with`s around `innermost`.
+fn chain_of_withs(callee: &str, depth: usize, innermost: &str) -> String {
+    let withs: String = (0..depth).map(|i| format!("    with g{i} <- {callee}()\n")).collect();
+    format!("total fn go() -> Int {{\n{withs}    {innermost}\n}}\n")
+}
+
+#[test]
+fn loop_climbs_out_of_every_level_of_nested_withs() {
+    let runs = "total fn runs(k: (Int) -> Int ! e) -> Int ! e { k(1) }\n";
+    for depth in [1, 2, 5, 40] {
+        let looping = chain_of_withs("runs", depth, "while false {}; 1");
+        assert_eq!(
+            objections_of(&format!("{looping}{runs}")),
+            vec![("go".to_string(), depth + 2)],
+            "at depth {depth}"
+        );
+        let finishing = chain_of_withs("runs", depth, "g0");
+        assert_eq!(objections_of(&format!("{finishing}{runs}")), vec![], "at depth {depth}");
+    }
+}
+
+#[test]
+fn loop_in_value_bound_by_outermost_with_climbs_out_of_every_level() {
+    for depth in [1, 2, 5, 40] {
+        let go = chain_of_withs("give", depth, "g0()");
+        let finishing = format!("{go}total fn give(k) {{ k(fn() {{ 1 }}) }}\n");
+        assert_eq!(objections_of(&finishing), vec![], "at depth {depth}");
+        let looping = format!("{go}total fn give(k) {{ k(fn() {{ while false {{}}; 1 }}) }}\n");
+        assert_eq!(
+            objections_of(&looping),
+            vec![("go".to_string(), depth + 4)],
+            "at depth {depth}"
+        );
+    }
+}
+
+#[test]
+fn argument_reaches_mark_several_callables_deep() {
+    let program = |arg: &str| {
+        format!(
+            "\
+fn holds(c) {{
+    let outer = fn() {{
+        let middle = fn() {{
+            let marked: total () -> Int = c
+            marked()
+        }}
+        middle()
+    }}
+    outer()
+}}
+fn hands() {{ holds({arg}) }}
+"
+        )
+    };
+    assert_eq!(objections_of(&program("fn() { 1 }")), vec![]);
+    assert_eq!(
+        objections_of(&program("fn() { while false {}; 1 }")),
+        vec![("hands".to_string(), 11)]
+    );
+}
+
+#[test]
+fn nested_callable_recursive_with_its_enclosing_fn_passes_on_what_it_captures() {
+    let program = |arg: &str| {
+        format!(
+            "\
+fn go(n: Int, c) {{
+    let step = fn(m: Int) {{
+        let deeper = fn(l: Int) {{
+            let marked: total () -> Int = c
+            if l < 1 {{ marked() }} else {{ go(l - 1, c) }}
+        }}
+        deeper(m)
+    }}
+    step(n)
+}}
+fn hands() {{ go(2, {arg}) }}
+total fn runs() {{ go(2, fn() {{ 1 }}) }}
+"
+        )
+    };
+    // The recursion through `go` is itself something that may not finish.
+    assert_eq!(objections_of(&program("fn() { 1 }")), vec![("runs".to_string(), 5)]);
+    assert_eq!(
+        objections_of(&program("fn() { while false {}; 1 }")),
+        vec![("hands".to_string(), 11), ("runs".to_string(), 5)]
+    );
+}
+
+#[test]
+fn names_the_loop_that_is_fewest_callables_away() {
+    let program = |first: &str, second: &str| {
+        format!(
+            "\
+total fn go() -> Int {{
+    let deep = fn() {{ let inner = fn() {{ while false {{}}; 1 }}; inner() }}
+    let direct = fn() {{ while false {{}}; 2 }}
+    {first}() + {second}()
+}}
+"
+        )
+    };
+    for (first, second) in [("deep", "direct"), ("direct", "deep")] {
+        assert_eq!(objections_of(&program(first, second)), vec![("go".to_string(), 3)]);
+    }
+}
+
+#[test]
+fn names_the_first_defined_of_loops_that_are_equally_far_away() {
+    for tail in ["a() + b()", "b() + a()"] {
+        let src = format!(
+            "\
+total fn go() -> Int {{
+    let a = fn() {{ while false {{}}; 1 }}
+    let b = fn() {{ while false {{}}; 2 }}
+    {tail}
+}}
+"
+        );
+        assert_eq!(objections_of(&src), vec![("go".to_string(), 2)], "for tail {tail}");
+    }
+}
+
+#[test]
+fn names_the_nearer_loop_when_the_farther_callable_is_defined_first() {
+    let src = "\
+total fn go() -> Int {
+    let far = fn() { while false {}; 1 }
+    let calls_far = fn() { far() }
+    let near = fn() { while false {}; 2 }
+    calls_far() + near()
+}
+";
+    assert_eq!(objections_of(src), vec![("go".to_string(), 4)]);
+}
+
+#[test]
+fn names_a_loop_that_a_shorter_path_reaches_later() {
+    let src = "\
+fn again(n: Int, c) {
+    let next = fn() {
+        while false {}
+        c()
+    }
+    if n < 1 { c } else { again(n - 1, next) }
+}
+total fn asks() { again(1, fn() { 1 })() }
+";
+    assert_eq!(objections_of(src), vec![("asks".to_string(), 3)]);
+}
+
+#[test]
+fn names_the_same_loop_when_values_climb_out_and_come_back_through_a_group() {
+    let src = "\
+fn first(n: Int, c) {
+    third(n - 1, c)
+}
+fn second(n: Int, c) {
+    let binds = fn() {
+        with a <- give()
+        with b <- give()
+        third(n - 1, a)()
+    }
+    third(n - 1, binds)
+}
+fn third(n: Int, c) {
+    let outer = fn() {
+        let middle = fn() {
+            let marks = fn() {
+                let marked: total () -> Int = c
+                c()
+            }
+            let calls = fn() {
+                second(n - 1, c)()
+            }
+            marks()
+        }
+        middle()
+    }
+    if n < 1 { c } else { first(n - 1, outer) }
+}
+total fn give(k) {
+    k(fn() {
+        while false {}
+        1
+    })
+}
+";
+    assert_eq!(
+        objections_of(src),
+        vec![("second".to_string(), 26), ("<lambda>".to_string(), 30)]
+    );
+}
+
+#[test]
+fn loop_in_returned_closure_goes_round_a_recursive_group() {
+    let program = |closure: &str| {
+        format!(
+            "\
+fn marks() {{ let m: total () -> Int = c(1); m() }}
+fn a(n: Int) {{ if n < 1 {{ {closure} }} else {{ c(n - 1) }} }}
+fn b(n: Int) {{ a(n) }}
+fn c(n: Int) {{ b(n) }}
+"
+        )
+    };
+    assert_eq!(objections_of(&program("fn() { 1 }")), vec![]);
+    assert_eq!(
+        objections_of(&program("fn() { while false {}; 1 }")),
+        vec![("marks".to_string(), 2)]
+    );
+}
+
+#[test]
+fn argument_reaches_captured_variable_through_a_nested_callable() {
+    let program = |arg: &str| {
+        format!(
+            "\
+fn go() -> Int {{
+    var cell = fn() {{ 1 }}
+    let outer = fn(j) {{
+        let inner = fn(h) {{ cell = h }}
+        inner(j)
+    }}
+    outer({arg})
+    let marked: total () -> Int = cell
+    marked()
+}}
+"
+        )
+    };
+    assert_eq!(objections_of(&program("fn() { 2 }")), vec![]);
+    assert_eq!(
+        objections_of(&program("fn() { while false {}; 2 }")),
+        vec![("go".to_string(), 7)]
+    );
+}
