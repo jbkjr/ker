@@ -355,8 +355,8 @@ impl QArg {
 #[derive(Clone, Debug)]
 pub struct QArgs {
     pub nodes: Vec<QArg>,
-    /// `QualCtx::recorded` of each argument. For a `Cap` the last entry is the
-    /// handler instance, which has no node.
+    /// `QualCtx::recorded` of each argument. In the type of a named handler the
+    /// last entry is the instance, which has no node.
     pub tys: Rc<[Ty]>,
 }
 
@@ -696,11 +696,8 @@ pub fn qualify_effect_row(
             return Err(Unsupported::new("unknown_effect_label", ctx.line));
         };
         let param_kinds = &ctx.r.effect(effect).param_kinds;
-        if args.len() != param_kinds.len() {
-            return Err(Unsupported::new("malformed_effect_label", ctx.line));
-        }
         let marks = written.and_then(|wr| wr.labels.get(idx)).map(|(_, wa)| wa.as_slice());
-        let qargs = qualify_args(args, param_kinds, marks, ctx, g)?;
+        let qargs = qualify_args(ArgsOf::Label, args, param_kinds, marks, ctx, g)?;
         elabels.push(ELabel { effect, args: qargs });
     }
 
@@ -735,16 +732,50 @@ pub fn qualify_effect_row(
     Ok(ERow { labels: elabels, tail: qtail })
 }
 
+/// What a list of type arguments belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgsOf {
+    /// A label of an effect, in a row or at a `handle`.
+    Label,
+    /// The type of a named handler: the arguments of its label, then its instance.
+    Cap,
+    /// A user-defined or built-in data type.
+    Data,
+    /// The type of `resume` as a value.
+    Cont,
+}
+
+impl ArgsOf {
+    /// The kind reported for a list of another length than its parameters.
+    fn malformed(self) -> &'static str {
+        match self {
+            ArgsOf::Label => "malformed_effect_label",
+            ArgsOf::Cap => "malformed_cap_type",
+            ArgsOf::Data => "malformed_adt_type",
+            ArgsOf::Cont => "malformed_cont_type",
+        }
+    }
+}
+
 /// Qualify type arguments by the kinds of their parameters, keeping the
 /// recorded identity of every argument alongside its qualified node.
+///
+/// There is one argument for each parameter, and for a `Cap` the instance after
+/// them, of which only the identity is kept. A list of another length is reported
+/// here for everything that has type arguments, so whoever gets a [`QArgs`] can
+/// rely on its length.
 pub fn qualify_args(
+    of: ArgsOf,
     args: &[Ty],
     kinds: &[Kind],
     written: Option<&[WrittenArg]>,
     ctx: &mut QualCtx<'_>,
     g: &mut Graph,
 ) -> Result<QArgs, Unsupported> {
-    let mut nodes = Vec::with_capacity(args.len());
+    if args.len() != kinds.len() + usize::from(of == ArgsOf::Cap) {
+        return Err(Unsupported::new(of.malformed(), ctx.line));
+    }
+    let mut nodes = Vec::with_capacity(kinds.len());
     let mut tys = Vec::with_capacity(args.len());
     for (i, (arg_ty, &kind)) in args.iter().zip(kinds).enumerate() {
         let warg = written.and_then(|ws| ws.get(i));
@@ -791,6 +822,7 @@ pub fn qualify_args(
         }
         tys.push(ctx.recorded(arg_ty));
     }
+    tys.extend(args[kinds.len()..].iter().map(|instance| ctx.recorded(instance)));
     Ok(QArgs { nodes, tys: Rc::from(tys) })
 }
 
@@ -954,9 +986,6 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
             }
             TyCon::Adt(tid) => {
                 let ti = ctx.r.ty(*tid);
-                if args.len() != ti.param_kinds.len() {
-                    return Err(Unsupported::new("malformed_adt_type", ctx.line));
-                }
                 let wargs = match written {
                     None => None,
                     Some(WrittenTy::Con(wcon, ws)) if wcon == con && ws.len() == args.len() => {
@@ -964,19 +993,18 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                     }
                     _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
                 };
-                let qargs = qualify_args(args, &ti.param_kinds, wargs, ctx, g)?;
+                let qargs = qualify_args(ArgsOf::Data, args, &ti.param_kinds, wargs, ctx, g)?;
                 Ok(QTy::Con { con: *con, args: qargs })
             }
             TyCon::Cont => {
-                if args.len() != 1 {
-                    return Err(Unsupported::new("malformed_cont_type", ctx.line));
-                }
                 let wargs = match written {
                     None => None,
-                    Some(WrittenTy::Con(TyCon::Cont, ws)) if ws.len() == 1 => Some(ws.as_slice()),
+                    Some(WrittenTy::Con(TyCon::Cont, ws)) if ws.len() == args.len() => {
+                        Some(ws.as_slice())
+                    }
                     _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
                 };
-                let qargs = qualify_args(args, &[Kind::Type], wargs, ctx, g)?;
+                let qargs = qualify_args(ArgsOf::Cont, args, &[Kind::Type], wargs, ctx, g)?;
                 Ok(QTy::Con { con: TyCon::Cont, args: qargs })
             }
             TyCon::Cap(eff) => {
@@ -984,15 +1012,8 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                     return Err(Unsupported::new("written_shape_mismatch", ctx.line));
                 }
                 let param_kinds = &ctx.r.effect(*eff).param_kinds;
-                if args.len() != param_kinds.len() + 1 {
-                    return Err(Unsupported::new("malformed_cap_type", ctx.line));
-                }
-                let mut qargs =
-                    qualify_args(&args[..param_kinds.len()], param_kinds, None, ctx, g)?;
-                let mut tys: Vec<Ty> = qargs.tys.to_vec();
-                tys.push(ctx.recorded(&args[param_kinds.len()]));
-                qargs.tys = Rc::from(tys);
-                Ok(QTy::Con { con: TyCon::Cap(*eff), args: qargs })
+                let qargs = qualify_args(ArgsOf::Cap, args, param_kinds, None, ctx, g)?;
+                Ok(QTy::Con { con: *con, args: qargs })
             }
             TyCon::Tensor | TyCon::DynFin => {
                 let wargs = match written {
@@ -1003,7 +1024,7 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                     _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
                 };
                 let kinds = vec![Kind::Type; args.len()];
-                let qargs = qualify_args(args, &kinds, wargs, ctx, g)?;
+                let qargs = qualify_args(ArgsOf::Data, args, &kinds, wargs, ctx, g)?;
                 Ok(QTy::Con { con: *con, args: qargs })
             }
         },

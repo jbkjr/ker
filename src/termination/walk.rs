@@ -21,7 +21,7 @@ use crate::types::{field_label, Kind, Ty, TyCon};
 use super::graph::{EdgeWhy, Graph, HandlerPart, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, qualify_args, qualify_effect_row,
-    qualify_ty, zonk_ty, zonk_tys, Dir, ELabel, ERow, OpSlot, QArg, QArgs,
+    qualify_ty, zonk_ty, zonk_tys, ArgsOf, Dir, ELabel, ERow, OpSlot, QArg, QArgs,
     QRow, QTy, QualCtx, UseArgs,
 };
 use super::sub::{link_effect_row, sub, sub_label_args, AmbientRow};
@@ -1070,9 +1070,9 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Qualify an effect's type/row arguments in the current scope, recording
-    /// any unsupported error and returning empty arguments on failure.
-    fn qualify_effect_args(&mut self, args: &[Ty], kinds: &[Kind], span: Span) -> QArgs {
+    /// Qualify the arguments of a handler's label in the current scope. Returns
+    /// `None` if that reported an `Unsupported`.
+    fn qualify_label_args(&mut self, args: &[Ty], kinds: &[Kind], span: Span) -> Option<QArgs> {
         let line = self.line(span);
         let mut ctx = QualCtx {
             r: self.r,
@@ -1084,11 +1084,11 @@ impl<'a> BodyWalker<'a> {
             line,
             decl_args: None,
         };
-        match qualify_args(args, kinds, None, &mut ctx, self.g) {
-            Ok(qargs) => qargs,
+        match qualify_args(ArgsOf::Label, args, kinds, None, &mut ctx, self.g) {
+            Ok(qargs) => Some(qargs),
             Err(u) => {
                 self.unsupported.push(u);
-                QArgs::default()
+                None
             }
         }
     }
@@ -2372,10 +2372,6 @@ impl<'a> BodyWalker<'a> {
             return None;
         };
         let np = self.r.effect(self.r.op(op).effect).param_kinds.len();
-        if label_args.nodes.len() != np || label_args.tys.len() != np {
-            self.note_unsupported("malformed_effect_label", span);
-            return None;
-        }
         let mut nodes = Vec::with_capacity(sc.kinds.len());
         nodes.extend(label_args.nodes.iter().cloned());
         let mut tys = Vec::with_capacity(sc.kinds.len());
@@ -2567,19 +2563,13 @@ impl<'a> BodyWalker<'a> {
         let k_node = self.g.fresh();
         self.g.edge(h_node, k_node, EdgeWhy::Resume(e.span));
         let r_qty = self.qualify(&info.result_ty, None, e.span);
-        let handler_label_args = if let Some(eff) = info.effect {
-            let param_kinds = &self.r.effect(eff).param_kinds;
-            if info.effect_args.len() != param_kinds.len() {
-                self.note_unsupported("malformed_effect_label", e.span);
-                return QTy::Plain;
-            }
-            if param_kinds.is_empty() {
-                QArgs::default()
-            } else {
-                self.qualify_effect_args(&info.effect_args, param_kinds, e.span)
-            }
-        } else {
-            QArgs::default()
+        // Without an effect there is no operation clause and no label.
+        let param_kinds: &[Kind] =
+            info.effect.map_or(&[], |effect| self.r.effect(effect).param_kinds.as_slice());
+        let Some(handler_label_args) =
+            self.qualify_label_args(&info.effect_args, param_kinds, e.span)
+        else {
+            return QTy::Plain;
         };
 
         let state_cell = if let Some((state_id, init_span, init_qty)) = state_init {
@@ -2636,39 +2626,18 @@ impl<'a> BodyWalker<'a> {
         // Bind every name the `handle` brings into scope. Where a name can be
         // used was settled when names were resolved, and each has an id of its
         // own, so all of them can stay bound from here on.
-        if let (Some(eff), Some((as_id, _, _))) = (info.effect, &h.as_name) {
-            let np = self.r.effect(eff).param_kinds.len();
-            let Some(Ty::Con(TyCon::Cap(e2), cargs)) = self.t.binder_types.get(as_id).cloned()
-            else {
-                self.note_unsupported("malformed_cap_type", e.span);
+        if let (Some(effect), Some((as_id, _, _))) = (info.effect, &h.as_name) {
+            let Some(handle_ty) = self.t.binder_types.get(as_id) else {
+                self.note_unsupported("missing_binder_type", e.span);
                 return QTy::Plain;
             };
-            if e2 != eff || cargs.len() != np + 1 {
-                self.note_unsupported("malformed_cap_type", e.span);
+            let handle = self.qualify(handle_ty, None, e.span);
+            if self.unsupported.len() > prev_unsup {
                 return QTy::Plain;
             }
-            let ctx = QualCtx {
-                r: self.r,
-                t: self.t,
-                gen_map: &self.gen_map,
-                must_finish: self.must_finish,
-                source: self.source,
-                span: e.span,
-                line: self.line(e.span),
-                decl_args: None,
-            };
-            let mut cap_tys: Vec<Ty> = handler_label_args.tys.to_vec();
-            cap_tys.push(ctx.recorded(&cargs[np]));
-            self.env.insert(
-                *as_id,
-                QTy::Con {
-                    con: TyCon::Cap(eff),
-                    args: QArgs {
-                        nodes: handler_label_args.nodes.clone(),
-                        tys: Rc::from(cap_tys),
-                    },
-                },
-            );
+            let label = ELabel { effect, args: handler_label_args.clone() };
+            self.fit(&label_value(label), &handle, EdgeWhy::Arg(e.span), e.span);
+            self.env.insert(*as_id, handle);
         }
         if let Some((state_id, cell)) = state_cell {
             for c in &h.clauses {
@@ -2766,7 +2735,7 @@ impl<'a> BodyWalker<'a> {
                         && !self.r.op(op).sig.params.is_empty() =>
                 {
                     let param_kinds = &self.r.effect(eff).param_kinds;
-                    Some(self.qualify_effect_args(&info.effect_args, param_kinds, c.span))
+                    self.qualify_label_args(&info.effect_args, param_kinds, c.span)
                 }
                 _ => None,
             };
