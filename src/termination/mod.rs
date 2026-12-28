@@ -12,7 +12,6 @@ pub mod summary;
 pub mod walk;
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 
 use crate::ast::ItemKind;
 use crate::ids::DefId;
@@ -23,8 +22,9 @@ use crate::types::{Ty, DIVERGE};
 
 use graph::{Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use judge::{judge_owner, Objection};
-use qty::{zonk_ty, zonk_tys, ERow, QTy};
+use qty::{zonk_ty, zonk_tys, QTy};
 use solve::{close_group, NestedSinks};
+use sub::AmbientRow;
 use summary::{solve_summary, Summary};
 use walk::{
     prepare_callable, BodyWalker, CallableId, CallableSpec, GroupState, PreparedCallable, Returns,
@@ -326,8 +326,7 @@ fn analyze_scc(
             gen_map: HashMap::new(),
             next_param_idx: 0,
             ambient: QId::FINISHES,
-            ambient_row: Rc::new(ERow::default()),
-            ambient_row_index: None,
+            ambient_row: AmbientRow::default(),
             ret_target: QTy::Plain,
             must_finish: prep.must_finish,
             env: HashMap::new(),

@@ -4079,7 +4079,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     use ker::span::Span;
     use ker::termination::graph::{EdgeWhy, LoopReach, SeedInfo, SeedKind};
     use ker::termination::qty::{identity, ELabel, ERow, QArg, QArgs, QTy};
-    use ker::termination::sub::{link_effect_row, RowIndex};
+    use ker::termination::sub::{link_effect_row, AmbientRow};
     use ker::types::{CoercionTarget, EffectLabel, RowCoercion};
     use std::rc::Rc;
 
@@ -4111,10 +4111,9 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let (a_str, la_str) = mk_label(&mut g, Ty::string());
     let (a_int, la_int) = mk_label(&mut g, Ty::int());
     let callee = ERow { labels: vec![lc0], tail: None };
-    let ambient = ERow { labels: vec![la_str, la_int], tail: None };
-    let amb_idx = RowIndex::of(&ambient);
+    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str, la_int], tail: None }));
     assert_eq!(
-        link_effect_row(&callee, &ambient, &amb_idx, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
+        link_effect_row(&callee, &ambient, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
         Ok(())
     );
     g.seed(c0, seed);
@@ -4135,10 +4134,9 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         has_tail: false,
     };
     let callee = ERow { labels: vec![lc0], tail: None };
-    let ambient = ERow { labels: vec![la_str, la_int0, la_int1], tail: None };
-    let amb_idx = RowIndex::of(&ambient);
+    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str, la_int0, la_int1], tail: None }));
     assert_eq!(
-        link_effect_row(&callee, &ambient, &amb_idx, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
+        link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
         Ok(())
     );
     g.seed(c0, seed);
@@ -4157,10 +4155,9 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         has_tail: false,
     };
     let callee = ERow { labels: vec![lc0], tail: None };
-    let ambient = ERow { labels: vec![la0], tail: None };
-    let amb_idx = RowIndex::of(&ambient);
+    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la0], tail: None }));
     assert_eq!(
-        link_effect_row(&callee, &ambient, &amb_idx, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
+        link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
         Ok(())
     );
     g.seed(c0, seed);
@@ -4185,10 +4182,9 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         has_tail: true,
     };
     let callee = ERow { labels: vec![lc0, lc1, lc2], tail: None };
-    let ambient = ERow { labels: vec![la_str, la_int0, la_int1], tail: None };
-    let amb_idx = RowIndex::of(&ambient);
+    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str, la_int0, la_int1], tail: None }));
     assert_eq!(
-        link_effect_row(&callee, &ambient, &amb_idx, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
+        link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
         Ok(())
     );
     g.seed(c2, seed);
@@ -4198,7 +4194,27 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     assert!(reach.first_seed_to(a_str).is_none());
     let _ = (c0, c1);
 
-    // 5. Target identity mismatch, missing ambient label, and unsettled Ty::Var ambiguity.
+    // 5. A named handler's label in the entry has an instance and is no label of the unnamed
+    // identity: Amb(1) is the first unnamed Int label, with the named one in front of it.
+    let mut g = Graph::new();
+    let (c0, lc0) = mk_label(&mut g, Ty::int());
+    let (a_int, la_int) = mk_label(&mut g, Ty::int());
+    let named = EffectLabel { instance: Some(Ty::Rigid(3)), ..mk_el(Ty::int()) };
+    let coercion = RowCoercion {
+        amb: vec![named, mk_el(Ty::int())],
+        callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(1))],
+        has_tail: false,
+    };
+    let callee = ERow { labels: vec![lc0], tail: None };
+    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_int], tail: None }));
+    assert_eq!(
+        link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
+        Ok(())
+    );
+    g.seed(c0, seed);
+    assert!(LoopReach::of(&g).first_seed_to(a_int).is_some());
+
+    // 6. Target identity mismatch, missing ambient label, and unsettled Ty::Var ambiguity.
     let mut g = Graph::new();
     let (_, lc_int) = mk_label(&mut g, Ty::int());
     let (_, la_str) = mk_label(&mut g, Ty::string());
@@ -4208,20 +4224,19 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         has_tail: false,
     };
     let callee = ERow { labels: vec![lc_int.clone()], tail: None };
-    let ambient = ERow { labels: vec![la_str], tail: None };
-    let amb_idx = RowIndex::of(&ambient);
+    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str], tail: None }));
     assert_eq!(
-        link_effect_row(&callee, &ambient, &amb_idx, &[bad_coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
+        link_effect_row(&callee, &ambient, &[bad_coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
         Err("effect_label_mismatch")
     );
     assert_eq!(
-        link_effect_row(&callee, &ambient, &amb_idx, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
+        link_effect_row(&callee, &ambient, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
         Err("effect_label_unmatched")
     );
     let (_, lc_var) = mk_label(&mut g, Ty::Var(42));
     let callee_var = ERow { labels: vec![lc_var], tail: None };
     assert_eq!(
-        link_effect_row(&callee_var, &ambient, &amb_idx, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
+        link_effect_row(&callee_var, &ambient, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
         Err("effect_label_ambiguous")
     );
 }

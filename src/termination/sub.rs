@@ -2,12 +2,13 @@
 //! `sub(actual, expected, dir, ...)` records flow between `actual` and
 //! `expected` in one walk carrying `dir` (`Forward`, `Back`, or `Both`).
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::ids::EffectId;
 use crate::infer::ParamFlow;
-use crate::types::{CoercionTarget, RowCoercion, Ty};
+use crate::types::{CoercionTarget, EffectLabel, RowCoercion, Ty};
 
 use super::graph::{EdgeWhy, Graph, QId};
 use super::qty::{con_param_dir, Dir, ELabel, ERow, QArg, QArgs, QRow, QTy};
@@ -133,35 +134,84 @@ pub fn sub_label_args(
     Ok(())
 }
 
-/// Labels of an [`ERow`] indexed by `(effect, argument identities)`, keeping
-/// occurrences of each identity in innermost-first row order.
-#[derive(Default)]
-pub struct RowIndex {
-    by_key: HashMap<(EffectId, Rc<[Ty]>), Vec<usize>>,
+/// What two labels share when they are the same label: the effect and the
+/// identities of the arguments. For the label of a named handler the instance
+/// comes last among them, so it never equals a label without one.
+type LabelIdentity = (EffectId, Rc<[Ty]>);
+
+/// Which label of a row a label is: its identity, and its number among the
+/// row's labels of that identity, counted from 0 at the innermost.
+///
+/// This is the one rule for labels that meet, whether a function value is
+/// fitted into another or a call lands on the row around it: a label meets the
+/// label with its key, and never one that merely has the same place in a row.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LabelKey {
+    identity: LabelIdentity,
+    nth: usize,
 }
 
-impl RowIndex {
-    pub fn of(row: &ERow) -> Self {
-        let mut by_key: HashMap<(EffectId, Rc<[Ty]>), Vec<usize>> = HashMap::new();
-        for (i, label) in row.labels.iter().enumerate() {
-            by_key
-                .entry((label.effect, Rc::clone(&label.args.tys)))
-                .or_default()
-                .push(i);
-        }
-        Self { by_key }
+/// The labels of a row by [`LabelKey`].
+struct NumberedLabels {
+    /// The key of each label, in the order of the row.
+    keys: Vec<LabelKey>,
+    /// How many labels of the row have each identity.
+    counts: HashMap<LabelIdentity, usize>,
+}
+
+impl NumberedLabels {
+    /// Number `labels`, given innermost first.
+    fn of(labels: impl Iterator<Item = LabelIdentity>) -> Self {
+        let mut counts: HashMap<LabelIdentity, usize> = HashMap::new();
+        let keys = labels
+            .map(|identity| {
+                let count = counts.entry(identity.clone()).or_default();
+                let nth = *count;
+                *count += 1;
+                LabelKey { identity, nth }
+            })
+            .collect();
+        Self { keys, counts }
     }
 
-    /// The `nth` (0-based, innermost-first) label of `(effect, tys)` in `row`.
-    pub fn get<'a>(
-        &self,
-        row: &'a ERow,
-        effect: EffectId,
-        tys: &Rc<[Ty]>,
-        nth: usize,
-    ) -> Option<&'a ELabel> {
-        let &idx = self.by_key.get(&(effect, Rc::clone(tys)))?.get(nth)?;
-        row.labels.get(idx)
+    fn of_row(row: &ERow) -> Self {
+        Self::of(row.labels.iter().map(|l| (l.effect, Rc::clone(&l.args.tys))))
+    }
+
+    fn count(&self, identity: &LabelIdentity) -> usize {
+        self.counts.get(identity).copied().unwrap_or(0)
+    }
+
+    /// The place in the row of the label with each key.
+    fn places(self) -> HashMap<LabelKey, usize> {
+        self.keys.into_iter().enumerate().map(|(i, key)| (key, i)).collect()
+    }
+}
+
+/// The effect row that calls land on: that of the function or the handled body
+/// around them. The row and the index over its labels are one value, so that
+/// whoever puts another row in its place and later puts this one back cannot
+/// leave one with the other's index.
+#[derive(Default)]
+pub struct AmbientRow {
+    row: Rc<ERow>,
+    /// Made by the first call that needs it.
+    places: OnceCell<HashMap<LabelKey, usize>>,
+}
+
+impl AmbientRow {
+    /// `row` as the ambient row, not indexed yet.
+    pub fn of(row: Rc<ERow>) -> Self {
+        Self { row, places: OnceCell::new() }
+    }
+
+    pub fn row(&self) -> &Rc<ERow> {
+        &self.row
+    }
+
+    fn get(&self, key: &LabelKey) -> Option<&ELabel> {
+        let places = self.places.get_or_init(|| NumberedLabels::of_row(&self.row).places());
+        places.get(key).map(|&i| &self.row.labels[i])
     }
 }
 
@@ -176,21 +226,21 @@ pub fn ty_has_unsettled_var(ty: &Ty) -> bool {
     found
 }
 
-/// Choose `effect_label_ambiguous` instead of `fallback` whenever `tys`, any
-/// type in `extra`, or any label of `effect` in `other` contains an unsettled
+/// The kind to report for `label`, which has no partner in `other`: `fallback`,
+/// or `effect_label_ambiguous` if an argument of `label`, a type in `extra`, or
+/// an argument of a label of the same effect in `other` contains an unsettled
 /// variable (`Ty::Var`).
-pub fn label_mismatch_kind(
-    effect: EffectId,
-    tys: &[Ty],
+fn label_mismatch_kind(
+    label: &ELabel,
     extra: &[Ty],
     other: &ERow,
     fallback: &'static str,
 ) -> &'static str {
-    let has_var = tys.iter().chain(extra).any(ty_has_unsettled_var)
+    let has_var = label.args.tys.iter().chain(extra).any(ty_has_unsettled_var)
         || other
             .labels
             .iter()
-            .any(|l| l.effect == effect && l.args.tys.iter().any(ty_has_unsettled_var));
+            .any(|l| l.effect == label.effect && l.args.tys.iter().any(ty_has_unsettled_var));
     if has_var {
         "effect_label_ambiguous"
     } else {
@@ -198,8 +248,8 @@ pub fn label_mismatch_kind(
     }
 }
 
-/// Link the labels of two effect rows: the n-th label of one identity
-/// `(effect, tys)` with the n-th of that identity, linked in both directions.
+/// Link the labels of two effect rows: each with the label of the same
+/// [`LabelKey`], in both directions.
 ///
 /// Under `Forward`, every label of `actual` must have a partner in `expected`;
 /// under `Back`, every label of `expected` must have a partner in `actual`;
@@ -213,119 +263,67 @@ pub fn sub_effect_row(
     why: EdgeWhy,
     g: &mut Graph,
 ) -> Result<(), &'static str> {
-    if (actual.labels.is_empty() && expected.labels.is_empty())
-        || (actual.labels.is_empty() && dir == Dir::Forward)
-        || (expected.labels.is_empty() && dir == Dir::Back)
-    {
+    let places = NumberedLabels::of_row(expected).places();
+    let mut met = vec![false; expected.labels.len()];
+    for (a, key) in actual.labels.iter().zip(&NumberedLabels::of_row(actual).keys) {
+        match places.get(key) {
+            Some(&i) => {
+                met[i] = true;
+                sub_label_args(&a.args, &expected.labels[i].args, param_flow, why, g)?;
+            }
+            None if dir == Dir::Back => {}
+            None => return Err(label_mismatch_kind(a, &[], expected, "effect_label_mismatch")),
+        }
+    }
+    if dir == Dir::Forward {
         return Ok(());
     }
-    let expected_idx = RowIndex::of(expected);
-    let mut seen: HashMap<(EffectId, Rc<[Ty]>), usize> = HashMap::new();
-    for a in &actual.labels {
-        let nth = {
-            let count = seen.entry((a.effect, Rc::clone(&a.args.tys))).or_default();
-            let n = *count;
-            *count += 1;
-            n
+    match expected.labels.iter().zip(met).find(|&(_, met)| !met) {
+        Some((b, _)) => Err(label_mismatch_kind(b, &[], actual, "effect_label_mismatch")),
+        None => Ok(()),
+    }
+}
+
+/// What inference recorded about the labels of one effect at a call, by the
+/// keys of the labels as they stood in the recorded entry.
+struct CallTable<'c> {
+    ambient: NumberedLabels,
+    callee: NumberedLabels,
+    targets: HashMap<LabelKey, &'c CoercionTarget>,
+}
+
+impl<'c> CallTable<'c> {
+    fn of(entry: &'c RowCoercion, record_ty: &impl Fn(&Ty) -> Ty) -> Self {
+        let identity = |l: &EffectLabel| -> LabelIdentity {
+            (l.effect, l.args.iter().chain(&l.instance).map(record_ty).collect())
         };
-        match expected_idx.get(expected, a.effect, &a.args.tys, nth) {
-            Some(b) => sub_label_args(&a.args, &b.args, param_flow, why, g)?,
-            None if dir == Dir::Back => {}
-            None => {
-                return Err(label_mismatch_kind(
-                    a.effect,
-                    &a.args.tys,
-                    &[],
-                    expected,
-                    "effect_label_mismatch",
-                ));
-            }
-        }
-    }
-    if dir != Dir::Forward {
-        let actual_idx = RowIndex::of(actual);
-        let mut seen_exp: HashMap<(EffectId, Rc<[Ty]>), usize> = HashMap::new();
-        for b in &expected.labels {
-            let nth = {
-                let count = seen_exp.entry((b.effect, Rc::clone(&b.args.tys))).or_default();
-                let n = *count;
-                *count += 1;
-                n
-            };
-            if actual_idx.get(actual, b.effect, &b.args.tys, nth).is_none() {
-                return Err(label_mismatch_kind(
-                    b.effect,
-                    &b.args.tys,
-                    &[],
-                    actual,
-                    "effect_label_mismatch",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Pre-indexed view of one [`RowCoercion`] entry, keyed by recorded argument
-/// identities, skipping instanced labels of named handlers.
-struct CoercionIndex {
-    /// For each slot `j` in `c.amb`: `Some((recorded_tys, nth_of_that_identity))`
-    /// for unnamed labels, `None` for instanced labels.
-    amb_slots: Vec<Option<(Vec<Ty>, usize)>>,
-    /// Count `q` of unnamed labels of each identity in `c.amb`.
-    amb_counts: HashMap<Vec<Ty>, usize>,
-    /// For each identity, targets of unnamed callee labels of that identity in
-    /// innermost-first order.
-    callee_targets: HashMap<Vec<Ty>, Vec<CoercionTarget>>,
-}
-
-impl CoercionIndex {
-    fn of(c: &RowCoercion, record_ty: &impl Fn(&Ty) -> Ty) -> Self {
-        let mut amb_counts: HashMap<Vec<Ty>, usize> = HashMap::new();
-        let mut amb_slots = Vec::with_capacity(c.amb.len());
-        for el in &c.amb {
-            if el.instance.is_some() {
-                amb_slots.push(None);
-                continue;
-            }
-            let tys: Vec<Ty> = el.args.iter().map(record_ty).collect();
-            let count = amb_counts.entry(tys.clone()).or_default();
-            let pos = *count;
-            *count += 1;
-            amb_slots.push(Some((tys, pos)));
-        }
-        let mut callee_targets: HashMap<Vec<Ty>, Vec<CoercionTarget>> = HashMap::new();
-        for (el, target) in &c.callee {
-            if el.instance.is_some() {
-                continue;
-            }
-            let tys: Vec<Ty> = el.args.iter().map(record_ty).collect();
-            callee_targets.entry(tys).or_default().push(target.clone());
-        }
-        Self { amb_slots, amb_counts, callee_targets }
+        let callee = NumberedLabels::of(entry.callee.iter().map(|(l, _)| identity(l)));
+        let targets =
+            callee.keys.iter().cloned().zip(entry.callee.iter().map(|(_, target)| target)).collect();
+        Self { ambient: NumberedLabels::of(entry.amb.iter().map(identity)), callee, targets }
     }
 }
 
-/// Link each label of `callee_row` with the ambient label it lands on at a
-/// call, using `coercions` where an entry exists for an effect and order within
-/// one identity otherwise.
+/// Link each label of `callee_row` with the label of the ambient row it lands
+/// on at a call, in both directions.
 ///
-/// For each label `L` of `callee_row`, let `m` be its 0-based index among
-/// labels of the same `(effect, tys)` in `callee_row`:
-/// - No entry for `L.effect` in `coercions`: lands on ambient number `m`.
-/// - Entry `c` has more than `m` unnamed entries of this identity in `c.callee`
-///   and the `m`-th targets `Amb(j)`: `c.amb[j]` must be unnamed with `L`'s
-///   identity, and `L` lands on the number `c.amb[j]` has among unnamed labels
-///   of that identity in `c.amb`.
-/// - The `m`-th targets `Converted(_)`: no link (`ToError` converts the value).
-/// - Entry `c` has `p <= m` unnamed entries of this identity in `c.callee`:
-///   lands on ambient number `q + m - p`, where `q` counts unnamed labels of
-///   that identity in `c.amb`.
+/// Take a label of the callee with number `m` in its identity. Where it lands is
+/// a [`LabelKey`] again, always of the same identity:
+/// - `coercions` has no entry for its effect: number `m`.
+/// - The entry has a target for it, `Amb(j)`: the number that label `j` has among
+///   the entry's ambient labels.
+/// - The target is `Converted(_)`: nowhere, since `ToError` makes a new value.
+/// - The entry has no target for it, because it lists only `p <= m` callee labels
+///   of this identity: number `q + m - p`, where `q` counts the entry's ambient
+///   labels of it.
+///
+/// `coercions` lists the labels in the order the rows had when the call was
+/// recorded, which can differ from the order of the two rows given here. Keys are
+/// the same in both.
 #[allow(clippy::too_many_arguments)]
 pub fn link_effect_row(
     callee_row: &ERow,
-    ambient_row: &ERow,
-    ambient_index: &RowIndex,
+    ambient: &AmbientRow,
     coercions: &[RowCoercion],
     record_ty: &impl Fn(&Ty) -> Ty,
     param_flow: &[Vec<ParamFlow>],
@@ -335,77 +333,42 @@ pub fn link_effect_row(
     if callee_row.labels.is_empty() {
         return Ok(());
     }
-    let mut coercion_by_effect: HashMap<EffectId, CoercionIndex> = HashMap::new();
-    for c in coercions {
-        let eff = c
-            .amb
-            .first()
-            .map(|l| l.effect)
-            .or_else(|| c.callee.first().map(|(l, _)| l.effect));
-        let Some(eff) = eff else { continue };
-        if callee_row.labels.iter().any(|l| l.effect == eff) {
-            coercion_by_effect.entry(eff).or_insert_with(|| CoercionIndex::of(c, record_ty));
+    let mut tables: HashMap<EffectId, CallTable<'_>> = HashMap::new();
+    for entry in coercions {
+        let labels = entry.amb.iter().chain(entry.callee.iter().map(|(l, _)| l));
+        let Some(effect) = labels.map(|l| l.effect).next() else { continue };
+        if callee_row.labels.iter().any(|l| l.effect == effect) {
+            tables.entry(effect).or_insert_with(|| CallTable::of(entry, record_ty));
         }
     }
-
-    let mut seen: HashMap<(EffectId, Rc<[Ty]>), usize> = HashMap::new();
-    for label in &callee_row.labels {
-        let m = {
-            let count = seen.entry((label.effect, Rc::clone(&label.args.tys))).or_default();
-            let n = *count;
-            *count += 1;
-            n
-        };
-        let target_nth = match coercion_by_effect.get(&label.effect) {
-            None => m,
-            Some(ci) => {
-                let targets = ci
-                    .callee_targets
-                    .get(label.args.tys.as_ref())
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let p = targets.len();
-                if m < p {
-                    match &targets[m] {
-                        CoercionTarget::Converted(_) => continue,
-                        CoercionTarget::Amb(j) => match ci.amb_slots.get(*j).and_then(Option::as_ref) {
-                            Some((amb_tys, pos)) if amb_tys.as_slice() == label.args.tys.as_ref() => *pos,
-                            Some((amb_tys, _)) => {
-                                return Err(label_mismatch_kind(
-                                    label.effect,
-                                    &label.args.tys,
-                                    amb_tys,
-                                    ambient_row,
-                                    "effect_label_mismatch",
-                                ));
-                            }
-                            None => {
-                                return Err(label_mismatch_kind(
-                                    label.effect,
-                                    &label.args.tys,
-                                    &[],
-                                    ambient_row,
-                                    "effect_label_mismatch",
-                                ));
-                            }
-                        },
+    for (label, key) in callee_row.labels.iter().zip(NumberedLabels::of_row(callee_row).keys) {
+        let lands_on = match tables.get(&label.effect) {
+            None => key,
+            Some(table) => match table.targets.get(&key) {
+                Some(CoercionTarget::Converted(_)) => continue,
+                Some(CoercionTarget::Amb(j)) => match table.ambient.keys.get(*j) {
+                    Some(target) if target.identity == key.identity => target.clone(),
+                    target => {
+                        let tys = target.map_or(&[][..], |t| &t.identity.1);
+                        return Err(label_mismatch_kind(
+                            label,
+                            tys,
+                            ambient.row(),
+                            "effect_label_mismatch",
+                        ));
                     }
-                } else {
-                    let q = ci.amb_counts.get(label.args.tys.as_ref()).copied().unwrap_or(0);
-                    q + m - p
+                },
+                None => {
+                    let (q, p) =
+                        (table.ambient.count(&key.identity), table.callee.count(&key.identity));
+                    LabelKey { nth: q + key.nth - p, ..key }
                 }
-            }
+            },
         };
-        match ambient_index.get(ambient_row, label.effect, &label.args.tys, target_nth) {
+        match ambient.get(&lands_on) {
             Some(amb_label) => sub_label_args(&label.args, &amb_label.args, param_flow, why, g)?,
             None => {
-                return Err(label_mismatch_kind(
-                    label.effect,
-                    &label.args.tys,
-                    &[],
-                    ambient_row,
-                    "effect_label_unmatched",
-                ));
+                return Err(label_mismatch_kind(label, &[], ambient.row(), "effect_label_unmatched"));
             }
         }
     }

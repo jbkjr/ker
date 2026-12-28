@@ -24,7 +24,7 @@ use super::qty::{
     qualify_ty, qualify_type_args, zonk_ty, zonk_tys, Dir, ELabel, ERow, OpSlot, QArg, QArgs,
     QRow, QTy, QualCtx, UseArgs,
 };
-use super::sub::{link_effect_row, sub, sub_label_args, RowIndex};
+use super::sub::{link_effect_row, sub, sub_label_args, AmbientRow};
 use super::summary::{
     allocate_copy, apply_summary, build_builtin_summary, build_ctor_summary, build_lib_fn_summary,
     build_op_summary, collect_interface_slots, copy_with, instantiate_summary, Slot, Summary,
@@ -462,8 +462,7 @@ pub struct BodyWalker<'a> {
     pub gen_map: HashMap<Ty, u32>,
     pub next_param_idx: u32,
     pub ambient: QId,
-    pub ambient_row: Rc<ERow>,
-    pub ambient_row_index: Option<RowIndex>,
+    pub ambient_row: AmbientRow,
     pub ret_target: QTy,
     pub must_finish: QId,
     pub env: HashMap<NodeId, QTy>,
@@ -482,19 +481,17 @@ impl<'a> BodyWalker<'a> {
         self.unsupported.push(Unsupported::new(kind, self.line(span)));
     }
 
-    fn set_ambient_row(&mut self, row: Rc<ERow>) -> (Rc<ERow>, Option<RowIndex>) {
-        let prev_row = std::mem::replace(&mut self.ambient_row, row);
-        let prev_idx = self.ambient_row_index.take();
-        (prev_row, prev_idx)
+    /// Run `walk` with `row` as the ambient row, which the labels of each callee
+    /// land on, and put the row from before back.
+    fn in_row<T>(&mut self, row: Rc<ERow>, walk: impl FnOnce(&mut Self) -> T) -> T {
+        let saved_row = std::mem::replace(&mut self.ambient_row, AmbientRow::of(row));
+        let out = walk(self);
+        self.ambient_row = saved_row;
+        out
     }
 
-    fn restore_ambient_row(&mut self, saved: (Rc<ERow>, Option<RowIndex>)) {
-        self.ambient_row = saved.0;
-        self.ambient_row_index = saved.1;
-    }
-
-    /// Link `callee_row`'s labels into the current ambient row at a call,
-    /// indexing `self.ambient_row` lazily and applying any recorded coercions.
+    /// Link `callee_row`'s labels into the current ambient row at a call, as the
+    /// table recorded for the call says (`link_effect_row`).
     fn link_row(&mut self, call_id: Option<NodeId>, callee_row: &ERow, span: Span) {
         if callee_row.labels.is_empty() {
             return;
@@ -503,9 +500,6 @@ impl<'a> BodyWalker<'a> {
             .and_then(|id| self.t.coercions.get(&id))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let amb_idx = self
-            .ambient_row_index
-            .get_or_insert_with(|| RowIndex::of(&self.ambient_row));
         let line = self.sources.get(self.source).line_col(span.start).line;
         let ctx = QualCtx {
             r: self.r,
@@ -520,7 +514,6 @@ impl<'a> BodyWalker<'a> {
         if let Err(kind) = link_effect_row(
             callee_row,
             &self.ambient_row,
-            amb_idx,
             coercions,
             &|ty| ctx.recorded(ty),
             &self.t.param_flow,
@@ -580,7 +573,8 @@ impl<'a> BodyWalker<'a> {
         let saved_owner = self.current_owner;
         let saved_handed_in = self.current_handed_in.clone();
         let saved_ambient = self.ambient;
-        let saved_ambient_row = self.set_ambient_row(Rc::clone(&prep.row));
+        let saved_ambient_row =
+            std::mem::replace(&mut self.ambient_row, AmbientRow::of(Rc::clone(&prep.row)));
         let saved_ret = match spec.returns {
             Returns::Own => Some(std::mem::replace(&mut self.ret_target, prep.ret.clone())),
             Returns::Enclosing => None,
@@ -638,7 +632,7 @@ impl<'a> BodyWalker<'a> {
         self.current_owner = saved_owner;
         self.current_handed_in = saved_handed_in;
         self.ambient = saved_ambient;
-        self.restore_ambient_row(saved_ambient_row);
+        self.ambient_row = saved_ambient_row;
         if let Some(ret) = saved_ret {
             self.ret_target = ret;
         }
@@ -2761,7 +2755,7 @@ impl<'a> BodyWalker<'a> {
             }
             self.env.insert(state_id, cell);
         }
-        let outer_row = Rc::clone(&self.ambient_row);
+        let outer_row = Rc::clone(self.ambient_row.row());
         let clause_own_tys: Vec<Vec<Ty>> = h
             .clauses
             .iter()
@@ -2790,9 +2784,8 @@ impl<'a> BodyWalker<'a> {
             }
             _ => Rc::clone(&outer_row),
         };
-        let saved_body_row = self.set_ambient_row(body_row);
-        let body_qty = self.in_part(parts[&HandlerPart::Body], |w| w.walk_expr(body));
-        self.restore_ambient_row(saved_body_row);
+        let body_qty = self
+            .in_row(body_row, |w| w.in_part(parts[&HandlerPart::Body], |w| w.walk_expr(body)));
 
         // `return` clause as a small callable used once, or fit the body into the result.
         if let (Some((pat, ret_expr)), Some(ret_span)) = (&h.ret, ret_span) {
