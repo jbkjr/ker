@@ -6294,6 +6294,8 @@ fn trait_goals_carrying_qualifiers_report_trait_fn_type() {
         "fn sz(x: a) -> Int where Len[a] { len(x) }\nfn u(xs: Array[() -> Int]) -> Int { sz(xs) }\n",
         // Bound of a function in the same recursive group.
         "fn a(n: Int, xs: t) -> Int where Len[t] { if n <= 0 { len(xs) } else { b(n - 1) } }\nfn b(n: Int) -> Int { a(n, [fn() { 1 }]) }\n",
+        // Bound of a local `fn` whose proof step carries a function type.
+        "use std::list::{List}\nfn u(xs: List[() -> Int]) -> Int { fn inner(x: a) -> Int where Len[a] { len(x) }; inner(xs) }\n",
         // Data type parameterized by an effect row (no direct Fn type in its arguments).
         "type Task[e] = Task(() -> Int ! e)\nfn u() -> Int { len([Task(fn() { 1 })]) }\n",
         // Binary operator (`++`) at a type carrying a function.
