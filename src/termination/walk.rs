@@ -1034,7 +1034,7 @@ impl<'a> BodyWalker<'a> {
                     }
                     let step_span = Span::new(place_span.start, ix.span.end);
                     place_span = step_span;
-                    if self.is_direct_index_ty(&cur_ty) {
+                    if let Some(elem_ty) = self.direct_index_elem_ty(&cur_ty) {
                         last_was_method_index = false;
                         if matches!(cur_qty, QTy::Plain) {
                             cur_qty = self.qualify(&cur_ty, None, ix.span);
@@ -1046,7 +1046,8 @@ impl<'a> BodyWalker<'a> {
                         if self.unsupported.len() > prev_unsup {
                             return;
                         }
-                        let Some(next_ty) = self.direct_index_elem_ty(&cur_ty, ix.span) else {
+                        let Some(next_ty) = elem_ty else {
+                            self.note_unsupported("malformed_dict_type", ix.span);
                             return;
                         };
                         cur_ty = next_ty;
@@ -1393,28 +1394,17 @@ impl<'a> BodyWalker<'a> {
         self.meet_goals(&[Goal { at: dict_key.clone(), assoc: Vec::new() }], span);
     }
 
-    /// Whether `ty` is indexed directly by parts (`Array` or prelude `Dict`)
-    /// rather than through `Index` / `IndexSet` method calls.
-    fn is_direct_index_ty(&self, ty: &Ty) -> bool {
+    /// If `ty` is indexed directly by parts (`Array` or prelude `Dict`), return
+    /// `Some(Some(elem_or_val_ty))` (or `Some(None)` if its argument list is
+    /// malformed). Returns `None` for every other container, which goes through
+    /// `Index` / `IndexSet` method calls.
+    fn direct_index_elem_ty(&self, ty: &Ty) -> Option<Option<Ty>> {
         match ty {
-            Ty::Con(TyCon::Array, _) => true,
-            Ty::Con(TyCon::Adt(tid), _) => is_prelude_dict(self.r, *tid),
-            _ => false,
-        }
-    }
-
-    /// Element or value type of a directly indexed container (`Array` or
-    /// prelude `Dict`).
-    fn direct_index_elem_ty(&mut self, base_ty: &Ty, span: Span) -> Option<Ty> {
-        match base_ty {
-            Ty::Con(TyCon::Array, args) if args.len() == 1 => Some(args[0].clone()),
-            Ty::Con(TyCon::Adt(tid), args) if is_prelude_dict(self.r, *tid) && args.len() == 2 => {
-                Some(args[1].clone())
+            Ty::Con(TyCon::Array, args) => Some((args.len() == 1).then(|| args[0].clone())),
+            Ty::Con(TyCon::Adt(tid), args) if is_prelude_dict(self.r, *tid) => {
+                Some((args.len() == 2).then(|| args[1].clone()))
             }
-            _ => {
-                self.note_unsupported("malformed_dict_type", span);
-                None
-            }
+            _ => None,
         }
     }
 
@@ -1837,7 +1827,7 @@ impl<'a> BodyWalker<'a> {
                 let Some(base_ty) = self.expr_ty(base.id, base.span) else {
                     return QTy::Plain;
                 };
-                if self.is_direct_index_ty(&base_ty) {
+                if self.direct_index_elem_ty(&base_ty).is_some() {
                     if matches!(base_qty, QTy::Plain) {
                         // A base with parts that never arrives (`(return 1)["k"]`,
                         // `(return 1)[0]`) is read through the type recorded for it.
@@ -2512,11 +2502,11 @@ impl<'a> BodyWalker<'a> {
         self.finish_call(Some(e.id), callee_qty, &arg_qtys, e.span)
     }
 
-    /// Shared tail of a call (direct call, pipe, `resume`, `with`, or the one
-    /// use of a handler clause): unwrap a continuation value if needed, check
-    /// arity, fit each argument into its parameter, link the callee's effect
-    /// row with the ambient row, add the callee's own qualifier into the
-    /// ambient, and return the result type.
+    /// Shared tail of a call (direct call, pipe, `resume`, `with`, a method
+    /// spelling via `call_method`, or the one use of a handler clause): unwrap
+    /// a continuation value if needed, check arity, fit each argument into its
+    /// parameter, link the callee's effect row with the ambient row, add the
+    /// callee's own qualifier into the ambient, and return the result type.
     fn finish_call(
         &mut self,
         call_id: Option<NodeId>,
@@ -2655,10 +2645,7 @@ impl<'a> BodyWalker<'a> {
         if !self.ensure_summary(v, span) {
             return QTy::Plain;
         }
-        let Some(summary) = self.summaries.get(&v).cloned() else {
-            self.note_unsupported("method_without_summary", span);
-            return QTy::Plain;
-        };
+        let summary = self.summaries[&v].clone();
         let prev_unsup = self.unsupported.len();
         let callee = self.inst_summary(v, &summary, args, self.must_finish, span);
         if self.unsupported.len() > prev_unsup {
