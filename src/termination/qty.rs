@@ -714,7 +714,15 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 let qinner = qualify_ty(&args[0], inner_w, ctx, g)?;
                 Ok(QTy::Con { con: TyCon::Cont, args: vec![QArg::Ty(qinner)] })
             }
-            TyCon::Cap(_) => Err(Unsupported::new("cap_type", ctx.line)),
+            TyCon::Cap(eff) => {
+                if !ctx.r.effect(*eff).params.is_empty() {
+                    return Err(Unsupported::new("cap_type", ctx.line));
+                }
+                if written.is_some() {
+                    return Err(Unsupported::new("written_shape_mismatch", ctx.line));
+                }
+                Ok(QTy::Con { con: TyCon::Cap(*eff), args: Vec::new() })
+            }
             TyCon::Tensor | TyCon::DynFin => {
                 let wargs = match written {
                     None => None,

@@ -1595,6 +1595,16 @@ impl<'a> BodyWalker<'a> {
                 if self.unsupported.len() > prev_unsup {
                     return QTy::Plain;
                 }
+                if let Some(inst) = self.t.insts.get(&e.id) {
+                    if let Target::Value(ValueRef::Op(op)) = inst.target {
+                        let args = inst.args.clone();
+                        if !self.ensure_op_summary(op, e.span) {
+                            return QTy::Plain;
+                        }
+                        let summary = self.summaries[&ValueRef::Op(op)].clone();
+                        return self.inst_summary(&summary, &args, self.must_finish, e.span);
+                    }
+                }
                 if !self.t.part_reads.contains(&e.id) {
                     self.note_unsupported("field_not_part_read", e.span);
                     return QTy::Plain;
@@ -2247,10 +2257,6 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("handle_expr", e.span);
             return QTy::Plain;
         }
-        if h.as_name.is_some() {
-            self.note_unsupported("cap_type", e.span);
-            return QTy::Plain;
-        }
 
         let prev_unsup = self.unsupported.len();
         // The state's initial expression runs outside the handler, under the
@@ -2353,11 +2359,20 @@ impl<'a> BodyWalker<'a> {
             }
         }
 
-        // Walk the handled body in place with `body_part` as ambient.
+        // Walk the handled body in place with `body_part` as ambient and the
+        // capability binder (if named) bound in the body only.
+        let saved_cap = match (info.effect, &h.as_name) {
+            (Some(eff), Some((as_id, _, _))) => Some((
+                *as_id,
+                self.env.insert(*as_id, QTy::Con { con: TyCon::Cap(eff), args: Vec::new() }),
+            )),
+            _ => None,
+        };
         let saved_ambient = self.ambient;
         self.ambient = body_part;
         let body_qty = self.walk_expr(body);
         self.ambient = saved_ambient;
+        self.restore_env(saved_cap);
 
         // `return` clause as a small callable used once, or fit body into `R`.
         if let (Some((pat, ret_expr)), Some((rp, ret_span))) = (&h.ret, ret_part) {
