@@ -147,6 +147,8 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
             DefKind::Type => {
                 let invs = type_invariants(r, def.id);
                 if !invs.is_empty() {
+                    // Defensive net: no program that passed inference is known
+                    // to lack a `type_id` on a `DefKind::Type`.
                     let Some(tid) = def.type_id else {
                         out.unsupported.push(Unsupported::new("missing_type_id", line));
                         continue;
@@ -219,9 +221,10 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
     out
 }
 
-/// The contract clauses of the walked functions that no check was walked for:
-/// one report at each, in the order of their lines. Only what was walked is
-/// in `visited`, so a function of the library is never asked about.
+/// The contract clauses of the walked functions and the invariants of the
+/// non-library types that no check was walked for: one report at each, in the
+/// order of their lines. Only walked functions are in `visited`, and library
+/// types are skipped, so nothing in the standard library is asked about.
 pub fn contracts_not_walked(
     r: &Resolved,
     sources: &SourceMap,
@@ -247,6 +250,16 @@ pub fn contracts_not_walked(
         if visited.contains(&LoopOwner::LocalFn(binder)) {
             if let Some(f) = r.local_fn(binder) {
                 check_fn(f, r.def(owner_def).source);
+            }
+        }
+    }
+    for def in &r.defs {
+        if def.kind == DefKind::Type && !is_library_module(&r.modules[def.module]) {
+            for inv in type_invariants(r, def.id) {
+                if !visited.contains(&LoopOwner::Check(inv.expr.id)) {
+                    let line = sources.get(def.source).line_col(inv.span.start).line;
+                    out.push(Unsupported::new("invariant_not_walked", line));
+                }
             }
         }
     }
@@ -308,6 +321,7 @@ fn spec_of_def<'a>(
                 name_span: f.name_span,
                 source: di.source,
                 params: f.params.iter().map(SpecParam::Decl).collect(),
+                fields_of: None,
                 contracts: &f.contracts,
                 body: SpecBody::Block(&f.body),
                 param_types: SpecParamTypes::Tys(param_tys),
@@ -338,6 +352,7 @@ fn spec_of_def<'a>(
                 name_span: di.span,
                 source: di.source,
                 params: Vec::new(),
+                fields_of: None,
                 contracts: &[],
                 body: SpecBody::Block(&td.body),
                 param_types: SpecParamTypes::Tys(Vec::new()),
@@ -389,6 +404,7 @@ fn spec_of_def<'a>(
                 name_span: m.span,
                 source,
                 params,
+                fields_of: None,
                 contracts: &[],
                 body: SpecBody::Block(body),
                 param_types: SpecParamTypes::Tys(param_tys),

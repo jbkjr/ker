@@ -7977,9 +7977,7 @@ fn type_invariants_are_checked_as_closed_owners() {
     }
 
     let cases: &[(&str, &[&str], SeedKind)] = &[
-        ("struct P { n: Int } spec invariant { while false {}; n > 0 }\n", &["<invariant>"], SeedKind::While),
         ("fn low(n: Int) -> Bool { while false {}; n > 0 }\nstruct P { n: Int } spec invariant low(n)\n", &["<invariant>"], SeedKind::While),
-        ("fn low(n: Int) -> Bool { while false {}; n > 0 }\nstruct P { n: Int, m: Int } spec invariant low(n + m)\nfn go() -> Int { 1 }\n", &["<invariant>"], SeedKind::While),
         ("fn low(n: Int) -> Bool { while false {}; n > 0 }\nstruct P { n: Int } spec invariant low(n)\ntotal fn go() -> Int { let p = P { n: 1 }; 1 }\n", &["<invariant>"], SeedKind::While),
         ("fn low(n: Int) -> Bool { while false {}; n > 0 }\nstruct P { n: Int } invariant n > 0 spec invariant low(n)\n", &["<invariant>"], SeedKind::While),
         ("struct P { n: Int } spec invariant { let g = fn() { while false {}; true }; g() }\n", &["<invariant>"], SeedKind::While),
@@ -7993,6 +7991,9 @@ fn type_invariants_are_checked_as_closed_owners() {
     }
 
     let (_, inv) = check_labels_off("struct P { n: Int } spec invariant { while false {}; n > 0 }\n");
+    assert!(inv.unsupported.is_empty(), "{inv:?}");
+    assert_eq!(owner_names(&inv), vec!["<invariant>"]);
+    assert_eq!(inv.objections[0].seed.kind, SeedKind::While);
     assert_eq!(
         inv.objections[0].owner,
         OwnerKind::Check {
@@ -8062,6 +8063,8 @@ fn type_invariant_generic_and_row_parameters() {
         "fn look(k: () -> Int ! e) -> Bool { true }\nstruct P[e] { k: () -> Int ! e } spec invariant look(k)\n",
         "fn look(x: a) -> Bool { true }\nstruct P[a] { x: a } spec invariant look(x)\n",
         "struct P[r] { rec: { n: Int | r } } invariant rec.n > 0\n",
+        "fn need(k: total () -> Bool) -> Bool { true }\nstruct P[r] { rec: { k: total () -> Bool | r } } spec invariant need(rec.k)\n",
+        "effect St[a] { ctl get() -> a }\nstruct P[a] { x: a, k: () -> Int ! {St[a]} } spec invariant { let n = handle { k() } { get() => resume(x) }; n > 0 }\n",
     ] {
         let (_, s) = check_labels_off(src);
         assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
@@ -8074,7 +8077,7 @@ fn type_invariant_generic_and_row_parameters() {
             SeedKind::WrittenFn,
         ),
         (
-            "struct P[r] { rec: { k: () -> Bool | r } } spec invariant (rec.k)()\n",
+            "fn need(k: total () -> Bool) -> Bool { true }\nstruct P[r] { rec: { k: () -> Bool | r } } spec invariant need(rec.k)\n",
             &["<invariant>"],
             SeedKind::WrittenFn,
         ),
@@ -8096,21 +8099,58 @@ fn need(k: total () -> Int ! e) -> Bool { true }
 struct P[e] { k: () -> Int ! e } spec invariant need(k)
 ";
     let (_, s1) = check_labels_off(open_total);
-    assert!(
-        s1.unsupported.iter().any(|u| u.kind == "total_fn_type_open_row")
-            && !s1.unsupported.iter().any(|u| u.kind == "type_invariant"),
-        "expected total_fn_type_open_row without type_invariant, got {s1:?}"
-    );
+    let kinds1: Vec<&str> = s1.unsupported.iter().map(|u| u.kind).collect();
+    assert_eq!(kinds1, vec!["total_fn_type_open_row"], "unexpected unsupported: {s1:?}");
 
     let top_let = "\
 let k = fn(n: Int) { while false {}; n > 0 }
 struct P { n: Int } spec invariant k(n)
 ";
     let (_, s2) = check_labels_off(top_let);
-    assert!(
-        s2.unsupported.iter().any(|u| u.kind == "top_level_let")
-            && !s2.unsupported.iter().any(|u| u.kind == "type_invariant"),
-        "expected top_level_let without type_invariant, got {s2:?}"
+    let kinds2: Vec<&str> = s2.unsupported.iter().map(|u| u.kind).collect();
+    assert_eq!(kinds2, vec!["top_level_let"], "unexpected unsupported: {s2:?}");
+}
+
+#[test]
+fn contracts_not_walked_reports_omitted_type_invariants() {
+    use std::collections::HashSet;
+    use ker::ast::ItemKind;
+    use ker::infer::LoopOwner;
+    use ker::termination::Unsupported;
+
+    let src = "\
+struct P { n: Int }
+    invariant n > 0
+    spec invariant n < 10
+";
+    let front = driver::load("test.ker", src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+    let r = &checked.resolved;
+
+    let p_def = r.defs.iter().find(|d| d.name == "P").expect("P def").id;
+    let ItemKind::Struct(st) = &r.item(p_def).kind else {
+        panic!("expected struct P");
+    };
+    let inv0 = st.invariants[0].expr.id;
+    let inv1 = st.invariants[1].expr.id;
+
+    let full: HashSet<LoopOwner> = [LoopOwner::Check(inv0), LoopOwner::Check(inv1)].into_iter().collect();
+    assert!(termination::contracts_not_walked(r, &checked.sources, &full).is_empty());
+
+    let mut only_first = full.clone();
+    only_first.remove(&LoopOwner::Check(inv1));
+    assert_eq!(
+        termination::contracts_not_walked(r, &checked.sources, &only_first),
+        vec![Unsupported::new("invariant_not_walked", 3)]
+    );
+
+    assert_eq!(
+        termination::contracts_not_walked(r, &checked.sources, &HashSet::new()),
+        vec![
+            Unsupported::new("invariant_not_walked", 2),
+            Unsupported::new("invariant_not_walked", 3),
+        ]
     );
 }
 

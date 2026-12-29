@@ -220,6 +220,11 @@ pub struct CallableSpec<'a> {
     pub name_span: Span,
     pub source: SourceId,
     pub params: Vec<SpecParam<'a>>,
+    /// When `Some(tid)`, `walk_callable_body` opens and binds the named fields
+    /// of type `tid` against this callable's own `must_finish` sink after
+    /// registration, so they are not interface parameters and do not enter
+    /// `handed_in`.
+    pub fields_of: Option<TypeId>,
     /// Contract clauses walked as nested checks before the body. Every
     /// callable kind must state its clauses explicitly when building a spec.
     pub contracts: &'a [Contract],
@@ -488,6 +493,15 @@ pub struct ResumeInfo {
     pub outer_row: Rc<ERow>,
     /// Recorded identities of the operation's own quantified variables in this clause.
     pub op_own_tys: Vec<Ty>,
+}
+
+/// Target of a check walked by [`BodyWalker::walk_check`], pairing a type
+/// invariant with the type whose declared fields are bound inside it.
+#[derive(Clone, Copy)]
+enum CheckOf {
+    Assert,
+    Contract(ContractKind),
+    Invariant(TypeId),
 }
 
 /// State tracked while walking directly inside a check (`walk_check`) to detect
@@ -765,14 +779,23 @@ impl<'a> BodyWalker<'a> {
             }
         }
 
-        self.walk_contracts(spec.contracts, &prep.ret);
+        // Type invariant fields are bound here, after registration, so they
+        // open against this check's `must_finish` sink without becoming
+        // interface parameters or entering `handed_in`.
+        let prev_unsup = self.unsupported.len();
+        if let Some(tid) = spec.fields_of {
+            self.bind_invariant_fields(tid, spec.name_span, &mut saved_params);
+        }
+        if self.unsupported.len() == prev_unsup {
+            self.walk_contracts(spec.contracts, &prep.ret);
 
-        let (body_qty, body_span) = match spec.body {
-            SpecBody::Block(b) => (self.walk_block(b), b.span),
-            SpecBody::Rest(b, start) => (self.walk_block_from(b, start), b.span),
-            SpecBody::Expr(ex) => (self.walk_expr(ex), ex.span),
-        };
-        self.fit(&body_qty, &prep.ret, EdgeWhy::Ret(body_span), body_span);
+            let (body_qty, body_span) = match spec.body {
+                SpecBody::Block(b) => (self.walk_block(b), b.span),
+                SpecBody::Rest(b, start) => (self.walk_block_from(b, start), b.span),
+                SpecBody::Expr(ex) => (self.walk_expr(ex), ex.span),
+            };
+            self.fit(&body_qty, &prep.ret, EdgeWhy::Ret(body_span), body_span);
+        }
 
         for (id, old) in saved_params {
             match old {
@@ -816,15 +839,6 @@ impl<'a> BodyWalker<'a> {
         spec: &CallableSpec<'_>,
         local_fn_binder: Option<NodeId>,
     ) -> Option<CallableId> {
-        self.analyze_local_callable_in(spec, local_fn_binder, None)
-    }
-
-    fn analyze_local_callable_in(
-        &mut self,
-        spec: &CallableSpec<'_>,
-        local_fn_binder: Option<NodeId>,
-        invariant_type: Option<TypeId>,
-    ) -> Option<CallableId> {
         let prep = match prepare_callable(
             spec,
             &self.gen_map,
@@ -853,16 +867,7 @@ impl<'a> BodyWalker<'a> {
             self.group.local_fns.insert(binder, cid);
             self.active_local_fns.insert(cid, binder);
         }
-        let prev_unsup = self.unsupported.len();
-        let saved_fields = invariant_type
-            .map(|tid| self.bind_invariant_fields(tid, prep.must_finish, spec.name_span))
-            .unwrap_or_default();
-        if self.unsupported.len() == prev_unsup {
-            self.walk_callable_body(cid, spec, &prep);
-        }
-        for (id, old) in saved_fields {
-            if let Some(q) = old { self.env.insert(id, q); } else { self.env.remove(&id); }
-        }
+        self.walk_callable_body(cid, spec, &prep);
         if local_fn_binder.is_some() {
             self.active_local_fns.remove(&cid);
         }
@@ -870,25 +875,28 @@ impl<'a> BodyWalker<'a> {
     }
 
     /// Bind the named fields of a single-constructor type `tid` into `self.env`
-    /// for one invariant check, opening each field via `open_ctor_field`
-    /// against `sink`. Type parameters are plain, record-row parameters have
-    /// no further fields, and effect-row parameters are seeded as may-loop.
+    /// for one invariant check (recording prior bindings in `saved`), opening
+    /// each field via `open_ctor_field` against the active `self.must_finish`.
+    /// Called from `walk_callable_body` after registration so fields are not
+    /// parameters and do not enter `handed_in`. Type parameters are plain,
+    /// record-row parameters have no further fields, and effect-row parameters
+    /// are seeded as may-loop. `missing_invariant_vars` and
+    /// `missing_field_binder` are defensive nets: no program that passed
+    /// inference is known to reach them.
     fn bind_invariant_fields(
         &mut self,
         tid: TypeId,
-        sink: QId,
         span: Span,
-    ) -> Vec<(NodeId, Option<QTy>)> {
+        saved: &mut Vec<(NodeId, Option<QTy>)>,
+    ) {
         let ti = self.r.ty(tid);
-        let [ctor] = ti.ctors.as_slice() else { return Vec::new() };
+        let [ctor] = ti.ctors.as_slice() else { return };
         let ctor = *ctor;
-        let Some(field_names) = self.r.ctor(ctor).field_names.as_deref() else {
-            return Vec::new();
-        };
+        let Some(field_names) = self.r.ctor(ctor).field_names.as_deref() else { return };
         let Some(rig) = self.t.invariant_vars.get(&tid).filter(|vs| vs.len() == ti.param_kinds.len())
         else {
             self.note_unsupported("missing_invariant_vars", span);
-            return Vec::new();
+            return;
         };
         let ctor_span = self.r.ctor(ctor).span;
         let mut nodes = Vec::with_capacity(ti.param_kinds.len());
@@ -899,7 +907,8 @@ impl<'a> BodyWalker<'a> {
                 Kind::Type => QArg::Ty(QTy::Plain),
                 Kind::EffectRow => {
                     let q = self.g.fresh();
-                    let seed = SeedInfo { kind: SeedKind::WrittenFn, source: self.source, span: ctor_span };
+                    let seed =
+                        SeedInfo { kind: SeedKind::WrittenFn, source: self.source, span: ctor_span };
                     self.g.seed(q, seed);
                     QArg::EffectRow(q, Rc::new(ERow::default()))
                 }
@@ -909,8 +918,7 @@ impl<'a> BodyWalker<'a> {
         }
         let type_args = QArgs { nodes, tys: Rc::from(tys) };
         let prev_unsup = self.unsupported.len();
-        let saved_sink = std::mem::replace(&mut self.must_finish, sink);
-        let mut saved = Vec::with_capacity(field_names.len());
+        saved.reserve(field_names.len());
         for fi in 0..field_names.len() {
             let Some(&binder_id) = self.r.field_binders.get(&(ctor, fi)) else {
                 self.note_unsupported("missing_field_binder", span);
@@ -922,8 +930,6 @@ impl<'a> BodyWalker<'a> {
             }
             saved.push((binder_id, self.env.insert(binder_id, field_qty)));
         }
-        self.must_finish = saved_sink;
-        saved
     }
 
     /// Walk each `invariant` or `spec invariant` clause of type `tid` as an
@@ -931,7 +937,7 @@ impl<'a> BodyWalker<'a> {
     pub fn walk_type_invariants(&mut self, tid: TypeId, invs: &[Invariant]) {
         let prev_unsup = self.unsupported.len();
         for inv in invs {
-            self.walk_check(&inv.expr, CheckKind::Invariant, Some(tid), inv.expr.span);
+            self.walk_check(&inv.expr, CheckOf::Invariant(tid), inv.expr.span);
             if self.unsupported.len() > prev_unsup {
                 return;
             }
@@ -946,30 +952,33 @@ impl<'a> BodyWalker<'a> {
             if c.kind.is_ensures() {
                 self.env.insert(c.result_id, ret.clone());
             }
-            self.walk_check(&c.expr, CheckKind::Contract(c.kind), None, c.expr.span);
+            self.walk_check(&c.expr, CheckOf::Contract(c.kind), c.expr.span);
         }
     }
 
     /// Walk `e` as a check: a callable of its own that runs where it stands
-    /// and must finish, whoever calls. When `for_type` is `Some(tid)`, the
-    /// check is a type invariant whose declared fields are bound inside its
-    /// sink and whose enclosing owner is `OwnerKind::Type`.
-    fn walk_check(&mut self, e: &Expr, what: CheckKind, for_type: Option<TypeId>, span: Span) {
+    /// and must finish, whoever calls.
+    fn walk_check(&mut self, e: &Expr, what: CheckOf, span: Span) {
         let Some(ret_ty) = self.expr_ty(e.id, span) else {
             return;
         };
-        let enclosing = for_type
-            .map(|tid| OwnerKind::Type(self.r.ty(tid).name.clone()))
-            .or_else(|| {
-                self.current_callable.map(|c| self.group.callables[c.0].owner.clone())
-            })
+        let (kind, fields_of, enclosing) = match what {
+            CheckOf::Assert => (CheckKind::Assert, None, None),
+            CheckOf::Contract(k) => (CheckKind::Contract(k), None, None),
+            CheckOf::Invariant(tid) => {
+                (CheckKind::Invariant, Some(tid), Some(OwnerKind::Type(self.r.ty(tid).name.clone())))
+            }
+        };
+        let enclosing = enclosing
+            .or_else(|| self.current_callable.map(|c| self.group.callables[c.0].owner.clone()))
             .map(Box::new);
         let spec = CallableSpec {
             origin: SummaryOrigin::Local(e.id),
-            owner: OwnerKind::Check { kind: what, enclosing },
+            owner: OwnerKind::Check { kind, enclosing },
             name_span: span,
             source: self.source,
             params: Vec::new(),
+            fields_of,
             contracts: &[],
             body: SpecBody::Expr(e),
             param_types: SpecParamTypes::Tys(Vec::new()),
@@ -987,7 +996,7 @@ impl<'a> BodyWalker<'a> {
             returns: Returns::Check,
             shares_sink: None,
         };
-        let _ = self.analyze_local_callable_in(&spec, None, for_type);
+        let _ = self.analyze_local_callable(&spec, None);
     }
 
     /// Extract `(ret, row)` from `callee_id`'s recorded function or continuation
@@ -1233,6 +1242,7 @@ impl<'a> BodyWalker<'a> {
             name_span: span,
             source: self.source,
             params,
+            fields_of: None,
             contracts: &[],
             body: SpecBody::Rest(block, rest),
             param_types: SpecParamTypes::Tys(param_tys),
@@ -1944,6 +1954,7 @@ impl<'a> BodyWalker<'a> {
             name_span: lam_expr.span,
             source: self.source,
             params: params.iter().map(SpecParam::Decl).collect(),
+            fields_of: None,
             contracts: &[],
             body: SpecBody::Block(body),
             param_types: SpecParamTypes::Tys(param_tys),
@@ -2006,6 +2017,7 @@ impl<'a> BodyWalker<'a> {
             name_span: f.name_span,
             source: self.source,
             params: f.params.iter().map(SpecParam::Decl).collect(),
+            fields_of: None,
             contracts: &f.contracts,
             body: SpecBody::Block(&f.body),
             param_types: SpecParamTypes::Tys(param_tys),
@@ -2312,7 +2324,7 @@ impl<'a> BodyWalker<'a> {
             ExprKind::Hole(_) => self.never_arrives(e),
             ExprKind::Handle(body, h) => self.walk_handle(e, body, h),
             ExprKind::Assert(cond) => {
-                self.walk_check(cond, CheckKind::Assert, None, cond.span);
+                self.walk_check(cond, CheckOf::Assert, cond.span);
                 QTy::Plain
             }
             ExprKind::Resume(args) => self.walk_resume(e, args),
@@ -3372,6 +3384,7 @@ impl<'a> BodyWalker<'a> {
                 name_span: ret_span,
                 source: self.source,
                 params: vec![SpecParam::Pat(pat)],
+                fields_of: None,
                 contracts: &[],
                 body: SpecBody::Expr(ret_expr),
                 param_types: SpecParamTypes::Tys(vec![info.body_ty.clone()]),
@@ -3435,6 +3448,7 @@ impl<'a> BodyWalker<'a> {
                 name_span: c.span,
                 source: self.source,
                 params,
+                fields_of: None,
                 contracts: &[],
                 body: SpecBody::Expr(&c.body),
                 param_types: SpecParamTypes::Qtys(param_qtys),
