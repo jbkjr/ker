@@ -1549,10 +1549,11 @@ impl Program {
         self.globals.iter().map(|g| g.init).chain(self.entry).collect()
     }
 
-    /// What checking property `p` runs: its body and the `from_array` of
-    /// each generated collection (also when shrinking). A counterexample is
-    /// printed without user code. What an effect law's comparison runs is
-    /// not included: it depends on the values the run compares.
+    /// What checking property `p` runs: its body, the `from_array` of each
+    /// generated collection and the invariants of the types generated (both
+    /// also when shrinking). A counterexample is printed without user code.
+    /// What an effect law's comparison runs is not included: it depends on
+    /// the values the run compares.
     pub fn prop_runs(&self, p: &PropDef) -> Runs<'_> {
         let mut roots = vec![p.func];
         roots.extend(p.collections.iter().map(|(_, f)| *f));

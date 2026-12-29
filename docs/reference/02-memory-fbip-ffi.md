@@ -526,7 +526,7 @@ Callbacks, variadic functions, raw pointers, C structs, `String` results and a s
 
 `ker test --asan --no-cache PACKAGE_DIR` rebuilds or reuses instrumented native objects and reruns the selected tests. ASan and UBSan apply to native tests that reach C. Other tests still run on the evaluator. Without `--no-cache`, native passes are cached separately for sanitized and ordinary builds. A selection with no native tests produces `E_NO_NATIVE_TESTS` under `--asan`.
 
-The evaluator handles property sampling, shrinking and replay. A selected property that runs C, even through a certified wrapper, produces `E_NATIVE_PROPERTY_UNSUPPORTED` before any tests run. Checking a property runs more than its body: building each generated `Set`, `Dict` or `SortedDict` compares its elements with their `Ord` impl (also while shrinking), and an effect law compares its observations and its handlers' states with their `Eq` impls; a property counts as running C when any of these does. Use a unit test for that call or select other tests with `--filter`.
+The evaluator handles property sampling, shrinking and replay. A selected property that runs C, even through a certified wrapper, produces `E_NATIVE_PROPERTY_UNSUPPORTED` before any tests run. Checking a property runs more than its body: building each generated `Set`, `Dict` or `SortedDict` compares its elements with their `Ord` impl (also while shrinking), each generated value whose type has an `invariant` is checked, and an effect law compares its observations and its handlers' states with their `Eq` impls; a property counts as running C when any of these does. Use a unit test for that call or select other tests with `--filter`.
 
 ---
 
