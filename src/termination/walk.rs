@@ -16,13 +16,13 @@ use std::rc::Rc;
 use crate::ast::*;
 use crate::ids::{CtorId, DefId, OpId, TraitId, TypeId};
 use crate::infer::{
-    LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenRow, WrittenTy,
+    HandlerPart, LoopOwner, ParamFlow, Target, Typed, WrittenKey, WrittenRow, WrittenTy,
 };
 use crate::resolve::{DefKind, LocalId, Res, Resolved, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{field_label, label_base, Kind, Pred, Scheme, Ty, TyCon};
 
-use super::graph::{EdgeWhy, Graph, HandlerPart, QId, SeedInfo, SeedKind, SummaryOrigin};
+use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::judge::{CheckKind, OwnerKind};
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, head_ty, identity,
@@ -35,7 +35,7 @@ use super::summary::{
     build_method_summary, build_op_summary, callback_builtin, collect_interface_slots,
     instantiate_summary, CallbackBuiltin, Slot, Summary,
 };
-use super::{is_library_def, Unsupported};
+use super::{is_library_def, LoopSites, Unsupported};
 
 /// Index of a callable record inside one SCC's [`GroupState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -276,10 +276,10 @@ pub struct PreparedCallable {
 /// The seeds of the loop sites recorded for the innermost callable `owner`, in
 /// the order they were recorded.
 fn recorded_seeds<'s>(
-    loop_sites_by_owner: &'s HashMap<LoopOwner, Vec<&LoopSite>>,
+    loop_sites: &'s LoopSites<'_>,
     owner: LoopOwner,
 ) -> impl Iterator<Item = SeedInfo> + 's {
-    loop_sites_by_owner.get(&owner).into_iter().flatten().filter_map(|site| {
+    loop_sites.by_owner.get(&owner).into_iter().flatten().filter_map(|site| {
         let kind = SeedKind::from_loop_kind(site.kind)?;
         Some(SeedInfo { kind, source: site.source, span: site.span })
     })
@@ -300,7 +300,7 @@ pub fn prepare_callable(
     r: &Resolved,
     t: &Typed,
     sources: &SourceMap,
-    loop_sites_by_owner: &HashMap<LoopOwner, Vec<&LoopSite>>,
+    loop_sites: &LoopSites<'_>,
     visited_owners: &mut HashSet<LoopOwner>,
     g: &mut Graph,
 ) -> Result<PreparedCallable, Unsupported> {
@@ -440,7 +440,7 @@ pub fn prepare_callable(
         g.seed(qown, seed);
     }
     if let Some(owner) = spec.loop_owner {
-        for seed in recorded_seeds(loop_sites_by_owner, owner) {
+        for seed in recorded_seeds(loop_sites, owner) {
             g.seed(qown, seed);
         }
     }
@@ -526,11 +526,10 @@ pub struct BodyWalker<'a> {
     pub source: SourceId,
     pub summaries: &'a mut HashMap<ValueRef, Summary>,
     pub group: &'a mut GroupState,
-    pub loop_sites_by_owner: &'a HashMap<LoopOwner, Vec<&'a LoopSite>>,
+    pub loop_sites: &'a LoopSites<'a>,
     pub visited_owners: &'a mut HashSet<LoopOwner>,
     pub g: &'a mut Graph,
     pub current_callable: Option<CallableId>,
-    pub current_owner: Option<LoopOwner>,
     pub current_handed_in: HashSet<QId>,
     pub active_local_fns: HashMap<CallableId, NodeId>,
     pub gen_map: HashMap<Ty, u32>,
@@ -557,7 +556,7 @@ impl<'a> BodyWalker<'a> {
         source: SourceId,
         summaries: &'a mut HashMap<ValueRef, Summary>,
         group: &'a mut GroupState,
-        loop_sites_by_owner: &'a HashMap<LoopOwner, Vec<&'a LoopSite>>,
+        loop_sites: &'a LoopSites<'a>,
         visited_owners: &'a mut HashSet<LoopOwner>,
         g: &'a mut Graph,
         must_finish: QId,
@@ -570,11 +569,10 @@ impl<'a> BodyWalker<'a> {
             source,
             summaries,
             group,
-            loop_sites_by_owner,
+            loop_sites,
             visited_owners,
             g,
             current_callable: None,
-            current_owner: None,
             current_handed_in: HashSet::new(),
             active_local_fns: HashMap::new(),
             gen_map: HashMap::new(),
@@ -706,7 +704,6 @@ impl<'a> BodyWalker<'a> {
         prep: &PreparedCallable,
     ) {
         let saved_callable = self.current_callable;
-        let saved_owner = self.current_owner;
         let saved_handed_in = self.current_handed_in.clone();
         let saved_ambient = self.ambient;
         let saved_ambient_row =
@@ -748,9 +745,6 @@ impl<'a> BodyWalker<'a> {
         let saved_next_param = self.next_param_idx;
 
         self.current_callable = Some(cid);
-        if let Some(owner) = spec.loop_owner {
-            self.current_owner = Some(owner);
-        }
         for slot in &self.group.callables[cid.0].slots {
             if slot.takes {
                 self.current_handed_in.insert(slot.q);
@@ -808,7 +802,6 @@ impl<'a> BodyWalker<'a> {
             }
         }
         self.current_callable = saved_callable;
-        self.current_owner = saved_owner;
         self.current_handed_in = saved_handed_in;
         self.ambient = saved_ambient;
         self.ambient_row = saved_ambient_row;
@@ -845,7 +838,7 @@ impl<'a> BodyWalker<'a> {
             self.r,
             self.t,
             self.sources,
-            self.loop_sites_by_owner,
+            self.loop_sites,
             self.visited_owners,
             self.g,
         ) {
@@ -3131,43 +3124,40 @@ impl<'a> BodyWalker<'a> {
 
     /// Make one node for each of `parts`, meaning "running this part of the
     /// `handle` may loop", with an edge into the `handle`'s own node `handler`
-    /// and a seed for each loop site recorded inside the part's span.
-    ///
-    /// Inference records a loop site under the callable around it and says
-    /// nothing about handlers, so the site's span decides which part it is in.
-    /// That relies on three things:
-    /// - A part's span covers its patterns, where a site can lie as well.
-    /// - A site in a callable nested in the part has another owner. It is not
-    ///   looked at here, and counts where that callable is called.
-    /// - All parts of a `handle` that the compiler wrote may have one span, so
-    ///   a site with exactly a part's span lies in it, and a site in several
-    ///   parts seeds each.
+    /// and a seed for each loop site recorded in `handle_id` (seeding `handler`
+    /// itself for [`HandlerPart::Whole`]).
     ///
     /// The sites are taken in the order they were recorded, whatever part they
     /// are in: of loops equally far away, the first one seeded is reported.
     fn handler_parts(
         &mut self,
+        handle_id: NodeId,
         handler: QId,
         parts: &[(HandlerPart, Span)],
     ) -> HashMap<HandlerPart, QId> {
-        let nodes: Vec<QId> = parts
+        let map: HashMap<HandlerPart, QId> = parts
             .iter()
             .map(|&(part, span)| {
                 let node = self.g.fresh();
                 self.g.edge(node, handler, EdgeWhy::HandlerPart(part, span));
-                node
+                (part, node)
             })
             .collect();
-        if let Some(owner) = self.current_owner {
-            for seed in recorded_seeds(self.loop_sites_by_owner, owner) {
-                for (&node, &(_, span)) in nodes.iter().zip(parts) {
-                    if span_contains(span, seed.span) {
-                        self.g.seed(node, seed);
-                    }
+        if let Some(entries) = self.loop_sites.by_handle.get(&handle_id) {
+            for &(part, site) in entries {
+                let Some(kind) = SeedKind::from_loop_kind(site.kind) else {
+                    continue;
+                };
+                let target = match part {
+                    HandlerPart::Whole => Some(handler),
+                    other => map.get(&other).copied(),
+                };
+                if let Some(node) = target {
+                    self.g.seed(node, SeedInfo { kind, source: site.source, span: site.span });
                 }
             }
         }
-        parts.iter().map(|&(part, _)| part).zip(nodes).collect()
+        map
     }
 
     /// Run `walk` with the node `part` of a `handle` as the ambient.
@@ -3279,20 +3269,10 @@ impl<'a> BodyWalker<'a> {
         );
         parts.extend(ret_span.map(|span| (HandlerPart::Return, span)));
         parts.extend(h.finally.as_ref().map(|fin| (HandlerPart::Finally, fin.span)));
-        let parts = self.handler_parts(h_node, &parts);
+        let parts = self.handler_parts(e.id, h_node, &parts);
 
         if self.unsupported.len() > prev_unsup {
             return QTy::Plain;
-        }
-
-        // Handling an effect that can carry itself is recorded as a loop of the
-        // whole `handle`.
-        if let Some(owner) = self.current_owner {
-            for seed in recorded_seeds(self.loop_sites_by_owner, owner) {
-                if seed.kind == SeedKind::SelfRefEffect && seed.span == e.span {
-                    self.g.seed(h_node, seed);
-                }
-            }
         }
 
         // Bind every name the `handle` brings into scope. Where a name can be
@@ -3804,10 +3784,6 @@ pub fn match_own_vars(
             }
         }
     }
-}
-
-fn span_contains(outer: Span, inner: Span) -> bool {
-    outer.start <= inner.start && inner.end <= outer.end
 }
 
 fn is_prelude_dict(r: &Resolved, tid: TypeId) -> bool {

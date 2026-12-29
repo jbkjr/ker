@@ -271,15 +271,35 @@ pub enum LoopOwner {
     Check(NodeId),
 }
 
+/// A part of a `handle` expression, or the `handle` as a whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HandlerPart {
+    /// The `handle` itself: handling an effect that can carry itself.
+    Whole,
+    Body,
+    Clause(OpId),
+    Return,
+    Finally,
+}
+
+/// The innermost part of a `handle` around a place, within the same callable or check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HandlerPlace {
+    /// The id of the `handle` expression.
+    pub handle: NodeId,
+    pub part: HandlerPart,
+}
+
 /// A loop site recorded at `require_div` / `require_div_in` before any early
-/// return, with its location, kind, enclosing callable or check, reason, and
-/// fix hint.
+/// return, with its location, kind, enclosing callable or check, enclosing
+/// `handle` part, reason, and fix hint.
 #[derive(Clone, Debug)]
 pub struct LoopSite {
     pub source: SourceId,
     pub span: Span,
     pub kind: LoopKind,
     pub owner: Option<LoopOwner>,
+    pub part: Option<HandlerPlace>,
     pub reason: String,
     pub fix: String,
 }
@@ -293,6 +313,8 @@ pub struct HandlerInfo {
     pub result_ty: Ty,
     /// The row the handler runs in (outer effects).
     pub outer_row: Ty,
+    /// The innermost part of an enclosing `handle` within the same callable or check.
+    pub within: Option<HandlerPlace>,
 }
 
 /// Everything later stages need from type checking.
@@ -870,6 +892,7 @@ pub(super) struct DivCtx {
     pub(super) total: bool,
     pub(super) total_kw: Option<Span>,
     pub(super) owner: Option<LoopOwner>,
+    pub(super) part: Option<HandlerPlace>,
 }
 
 /// An in-SCC reference to a private unmarked `fn` that did not yet have
@@ -1323,8 +1346,13 @@ pub struct Infer<'r> {
     /// continuations, contract clauses, `assert`s, invariants), innermost
     /// last, for recording [`LoopSite::owner`].
     pub(super) callable_stack: Vec<LoopOwner>,
-    /// Temporary owner override during [`Infer::require_div_in`].
-    pub(super) loop_owner_override: Option<Option<LoopOwner>>,
+    /// The parts of `handle`s open around the current expression, innermost last, each with the length
+    /// `callable_stack` had when it was entered.
+    pub(super) part_stack: Vec<(usize, HandlerPlace)>,
+    /// Temporary owner and handler-part override during [`Infer::require_div_in`].
+    pub(super) loop_owner_override: Option<(Option<LoopOwner>, Option<HandlerPlace>)>,
+    /// Index in `out.loop_sites` of the recursion site pushed by the current [`Infer::fn_body`].
+    pub(super) recursion_site: Option<usize>,
     /// Restrict `Flex` type expressions to type variables already in scope
     /// (local annotations: `_` asks for inference).
     pub(super) strict_tvs: bool,
@@ -1527,7 +1555,9 @@ impl<'r> Infer<'r> {
             local_unsync: HashSet::new(),
             open_local_fns: Vec::new(),
             callable_stack: Vec::new(),
+            part_stack: Vec::new(),
             loop_owner_override: None,
+            recursion_site: None,
             strict_tvs: false,
             ret_stack: Vec::new(),
             assoc_skolems: HashMap::new(),
@@ -2546,11 +2576,15 @@ impl<'r> Infer<'r> {
                 self.param_pat(pat, t);
             }
         }
-        if let Some(reason) = self.div.get(&key) {
+        let saved_recursion_site = self.recursion_site;
+        self.recursion_site = if let Some(reason) = self.div.get(&key) {
             let reason = reason.clone();
             let fix = reason.fix.as_deref().unwrap_or("add a `decreases` clause with a measure that shrinks on every call");
             self.require_div(LoopKind::Recursion, &reason.message, reason.span, fix);
-        }
+            Some(self.out.loop_sites.len() - 1)
+        } else {
+            None
+        };
         for c in &f.contracts {
             let saved = std::mem::replace(&mut self.ambient, Ty::RowEmpty);
             self.contract_marks.push((self.scope.len(), self.active_conts.len()));
@@ -2579,6 +2613,7 @@ impl<'r> Infer<'r> {
         self.block(&f.body, Some(ret));
         self.ret_stack.pop();
         self.scope.truncate(mark);
+        self.recursion_site = saved_recursion_site;
     }
 
 

@@ -276,28 +276,65 @@ impl<'r> Infer<'r> {
         self.refused_rows.push(row);
     }
 
-    /// The innermost callable or check enclosing the current expression.
-    pub(super) fn current_loop_owner(&self) -> Option<super::LoopOwner> {
+    /// The innermost callable or check and innermost `handle` part enclosing
+    /// the current expression.
+    pub(super) fn current_loop_owner(&self) -> (Option<super::LoopOwner>, Option<super::HandlerPlace>) {
         if let Some(ov) = self.loop_owner_override {
             return ov;
         }
-        if let Some(&c) = self.callable_stack.last() {
-            return Some(c);
+        let owner = if let Some(&c) = self.callable_stack.last() {
+            Some(c)
+        } else if let Some((tr, mi)) = self.default_method {
+            Some(super::LoopOwner::Default(tr, mi))
+        } else {
+            self.def.map(super::LoopOwner::Def)
+        };
+        let part = self
+            .part_stack
+            .last()
+            .and_then(|&(depth, place)| (depth == self.callable_stack.len()).then_some(place));
+        (owner, part)
+    }
+
+    pub(super) fn enter_part(&mut self, handle: NodeId, part: super::HandlerPart) {
+        self.part_stack.push((self.callable_stack.len(), super::HandlerPlace { handle, part }));
+    }
+
+    pub(super) fn leave_part(&mut self, span: Option<Span>) {
+        let Some((depth, place)) = self.part_stack.pop() else {
+            return;
+        };
+        let Some(span) = span else {
+            return;
+        };
+        if depth != self.callable_stack.len() {
+            return;
         }
-        if let Some((tr, mi)) = self.default_method {
-            return Some(super::LoopOwner::Default(tr, mi));
+        let Some(idx) = self.recursion_site else {
+            return;
+        };
+        let owner = self.current_loop_owner().0;
+        let site = &mut self.out.loop_sites[idx];
+        if site.part.is_none()
+            && site.owner == owner
+            && site.source == self.source
+            && span.start <= site.span.start
+            && site.span.end <= span.end
+        {
+            site.part = Some(place);
         }
-        self.def.map(super::LoopOwner::Def)
     }
 
     /// Ask for `Diverge` here, for the reason `message`. `fix` says what to
     /// change in the code; [`Self::way_out`] adds what else can be done.
     pub(super) fn require_div(&mut self, kind: super::LoopKind, message: &str, span: Span, fix: &str) {
+        let (owner, part) = self.current_loop_owner();
         self.out.loop_sites.push(super::LoopSite {
             source: self.source,
             span,
             kind,
-            owner: self.current_loop_owner(),
+            owner,
+            part,
             reason: message.to_string(),
             fix: fix.to_string(),
         });
@@ -407,7 +444,7 @@ impl<'r> Infer<'r> {
         let saved_amb = std::mem::replace(&mut self.ambient, ambient.clone());
         let saved_ctx = std::mem::take(&mut self.ctx);
         let saved_div = self.div_ctx();
-        let saved_owner = self.loop_owner_override.replace(div.owner);
+        let saved_owner = self.loop_owner_override.replace((div.owner, div.part));
         self.set_div_ctx(div);
         self.ctx.extend(ctx.iter().cloned());
         self.require_div(kind, msg, span, fix);
@@ -418,7 +455,8 @@ impl<'r> Infer<'r> {
     }
 
     pub(super) fn div_ctx(&self) -> DivCtx {
-        DivCtx { def: self.def, infer: self.div_infer, total: self.total, total_kw: self.total_kw, owner: self.current_loop_owner() }
+        let (owner, part) = self.current_loop_owner();
+        DivCtx { def: self.def, infer: self.div_infer, total: self.total, total_kw: self.total_kw, owner, part }
     }
 
     pub(super) fn set_div_ctx(&mut self, d: DivCtx) {

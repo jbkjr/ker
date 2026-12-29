@@ -5,7 +5,10 @@
 
 use ker::ast::{Block, Expr, ExprKind, ItemKind, NodeId, Stmt};
 use ker::driver;
-use ker::infer::{LoopKind, LoopOwner, ParamFlow, Typed, WrittenArg, WrittenKey, WrittenTy};
+use ker::infer::{
+    HandlerPart, HandlerPlace, LoopKind, LoopOwner, ParamFlow, Typed, WrittenArg, WrittenKey,
+    WrittenTy,
+};
 use ker::resolve::{DefId, DefKind};
 use ker::span::Span;
 use ker::types::{Pred, Ty, TyCon, DIVERGE};
@@ -449,6 +452,217 @@ fn both_ways() {
             entry_site_owner(checked, after.span),
         ];
         assert_eq!(owners, [Some(LoopOwner::Def(def)), Some(LoopOwner::Lambda(inner_lam.id)), Some(LoopOwner::Def(def))]);
+    }
+}
+
+#[test]
+fn loop_sites_record_enclosing_handle_part() {
+    let src = r#"
+effect Ask { ctl ask() -> Int }
+fn go() -> Int {
+    handle {
+        while false {}
+        let k = fn() { while false {}; 1 };
+        ask()
+    } state s = { while false {}; 0 } {
+        return(x) => { while false {}; x },
+        ask() => { while false {}; 1 },
+        finally => { while false {}; () }
+    }
+}
+"#;
+    for checked in [driver::check(parse_one(src)), driver::check_labels_off(parse_one(src))] {
+        assert!(
+            !checked.diagnostics.iter().any(|d| d.is_error()),
+            "unexpected errors: {:?}",
+            checked.diagnostics
+        );
+        let go_def = user_def(&checked, "go");
+        let go_fn = checked.resolved.fn_decl(go_def).expect("go FnDecl");
+        let handle_expr = go_fn.body.tail.as_ref().expect("handle expr");
+        let ExprKind::Handle(body_expr, handler) = &handle_expr.kind else {
+            panic!("expected handle expression");
+        };
+        let ExprKind::Block(body_block) = &body_expr.kind else {
+            panic!("expected block body");
+        };
+        let Stmt::Let { value: lam_expr, .. } = &body_block.stmts[1] else {
+            panic!("expected lambda let");
+        };
+        let ask_op = checked.resolved.clause_op[&handler.clauses[0].resume_id];
+
+        let mut sites: Vec<_> = checked
+            .typed
+            .loop_sites
+            .iter()
+            .filter(|s| s.source == checked.entry)
+            .map(|s| (checked.sources.get(s.source).line_col(s.span.start).line, s.owner, s.part))
+            .collect();
+        sites.sort_by_key(|&(line, _, _)| line);
+
+        let place = |part| Some(HandlerPlace { handle: handle_expr.id, part });
+        let expected = vec![
+            (Some(LoopOwner::Def(go_def)), place(HandlerPart::Body)),
+            (Some(LoopOwner::Lambda(lam_expr.id)), None),
+            (Some(LoopOwner::Def(go_def)), None),
+            (Some(LoopOwner::Def(go_def)), place(HandlerPart::Return)),
+            (Some(LoopOwner::Def(go_def)), place(HandlerPart::Clause(ask_op))),
+            (Some(LoopOwner::Def(go_def)), place(HandlerPart::Finally)),
+        ];
+        let actual: Vec<_> = sites.into_iter().map(|(_, o, p)| (o, p)).collect();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn nested_handle_records_enclosing_part_in_handler_info() {
+    let src = r#"
+effect Outer { ctl outer_op() -> Int }
+effect Inner { ctl inner_op() -> Int }
+fn go() -> Int {
+    handle {
+        handle {
+            while false {}
+            inner_op() + outer_op()
+        } { inner_op() => resume(1) }
+    } { outer_op() => resume(1) }
+}
+"#;
+    for checked in [driver::check(parse_one(src)), driver::check_labels_off(parse_one(src))] {
+        assert!(
+            !checked.diagnostics.iter().any(|d| d.is_error()),
+            "unexpected errors: {:?}",
+            checked.diagnostics
+        );
+        let go_def = user_def(&checked, "go");
+        let outer = checked.resolved.fn_decl(go_def).expect("go FnDecl").body.tail.as_ref().expect("outer handle");
+        let ExprKind::Handle(outer_body, _) = &outer.kind else { panic!("expected outer handle") };
+        let ExprKind::Block(outer_block) = &outer_body.kind else { panic!("expected outer block") };
+        let inner = outer_block.tail.as_ref().expect("inner handle");
+
+        let sites: Vec<_> = checked
+            .typed
+            .loop_sites
+            .iter()
+            .filter(|s| s.source == checked.entry && s.kind == LoopKind::While)
+            .collect();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].part, Some(HandlerPlace { handle: inner.id, part: HandlerPart::Body }));
+        assert_eq!(
+            checked.typed.handlers[&inner.id].within,
+            Some(HandlerPlace { handle: outer.id, part: HandlerPart::Body })
+        );
+        assert_eq!(checked.typed.handlers[&outer.id].within, None);
+    }
+}
+
+#[test]
+fn recursion_sites_record_handle_part_when_inside_handle() {
+    let with_trait = r#"
+effect Ask { ctl ask() -> Int }
+trait Run[a] { total fn run(x: a) -> Int }
+impl Run[Int] { fn run(x) { f(x + 1) } }
+fn f(n: Int) -> Int {
+    handle { ask() + run(n) } {
+        ask() => { total fn t() -> Int { resume(1) }; t() }
+    }
+}
+"#;
+    let ordinary = driver::check(parse_one(with_trait));
+    assert!(
+        ordinary.diagnostics.iter().any(|d| d.is_error()),
+        "expected loop-labeled check to refuse trait impl calling recursive fn: {:?}",
+        ordinary.diagnostics
+    );
+    let off = driver::check_labels_off(parse_one(with_trait));
+    assert!(!off.diagnostics.iter().any(|d| d.is_error()), "{:?}", off.diagnostics);
+    let f_def = user_def(&off, "f");
+    let handle_expr = off.resolved.fn_decl(f_def).expect("f FnDecl").body.tail.as_ref().expect("handle");
+    let rec_sites: Vec<_> = off
+        .typed
+        .loop_sites
+        .iter()
+        .filter(|s| s.owner == Some(LoopOwner::Def(f_def)) && s.kind == LoopKind::Recursion)
+        .collect();
+    assert_eq!(rec_sites.len(), 1);
+    assert_eq!(
+        rec_sites[0].part,
+        Some(HandlerPlace { handle: handle_expr.id, part: HandlerPart::Body })
+    );
+
+    let in_clause = r#"
+effect Ask { ctl ask() -> Int }
+fn f(n: Int) -> Int {
+    handle { ask() } {
+        ask() => if n <= 0 { 0 } else { f(n - 1) }
+    }
+}
+"#;
+    for checked in [driver::check(parse_one(in_clause)), driver::check_labels_off(parse_one(in_clause))] {
+        assert!(!checked.diagnostics.iter().any(|d| d.is_error()), "{:?}", checked.diagnostics);
+        let f_def = user_def(&checked, "f");
+        let handle_expr = checked.resolved.fn_decl(f_def).expect("f FnDecl").body.tail.as_ref().expect("handle");
+        let ExprKind::Handle(_, handler) = &handle_expr.kind else { panic!("expected handle") };
+        let ask_op = checked.resolved.clause_op[&handler.clauses[0].resume_id];
+        let rec_sites: Vec<_> = checked
+            .typed
+            .loop_sites
+            .iter()
+            .filter(|s| s.owner == Some(LoopOwner::Def(f_def)) && s.kind == LoopKind::Recursion)
+            .collect();
+        assert_eq!(rec_sites.len(), 1);
+        assert_eq!(
+            rec_sites[0].part,
+            Some(HandlerPlace { handle: handle_expr.id, part: HandlerPart::Clause(ask_op) })
+        );
+    }
+
+    let beside_handle = r#"
+effect Ask { ctl ask() -> Int }
+fn f(n: Int) -> Int {
+    let x = handle { ask() } { ask() => resume(1) }
+    if n <= 0 { x } else { x + f(n - 1) }
+}
+"#;
+    for checked in [driver::check(parse_one(beside_handle)), driver::check_labels_off(parse_one(beside_handle))] {
+        assert!(!checked.diagnostics.iter().any(|d| d.is_error()), "{:?}", checked.diagnostics);
+        let f_def = user_def(&checked, "f");
+        let rec_sites: Vec<_> = checked
+            .typed
+            .loop_sites
+            .iter()
+            .filter(|s| s.owner == Some(LoopOwner::Def(f_def)) && s.kind == LoopKind::Recursion)
+            .collect();
+        assert_eq!(rec_sites.len(), 1);
+        assert_eq!(rec_sites[0].part, None);
+    }
+}
+
+#[test]
+fn self_ref_effect_loop_site_records_whole_handle_part() {
+    let src = r#"
+effect Src { ctl src() -> (() -> Int ! Src) }
+fn f() -> Int { handle { 1 } { src() => resume(fn() { 1 }) } }
+"#;
+    for checked in [driver::check(parse_one(src)), driver::check_labels_off(parse_one(src))] {
+        assert!(
+            !checked.diagnostics.iter().any(|d| d.is_error()),
+            "unexpected errors: {:?}",
+            checked.diagnostics
+        );
+        let f_def = user_def(&checked, "f");
+        let handle_expr = checked.resolved.fn_decl(f_def).expect("f FnDecl").body.tail.as_ref().expect("handle");
+        let sites: Vec<_> = checked
+            .typed
+            .loop_sites
+            .iter()
+            .filter(|s| s.source == checked.entry && s.kind == LoopKind::SelfRefEffect)
+            .collect();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(
+            sites[0].part,
+            Some(HandlerPlace { handle: handle_expr.id, part: HandlerPart::Whole })
+        );
     }
 }
 

@@ -3779,6 +3779,64 @@ total fn size(l: L) -> Int { match l { E => 0, C(t) => handle { asc() + size(t) 
 }
 
 #[test]
+fn handle_parts_propagate_recursion_nested_body_and_finally_to_resume() {
+    assert_objection(
+        "\
+effect Ask { ctl ask() -> Int }
+trait Run[a] { total fn run(x: a) -> Int }
+impl Run[Int] { fn run(x) { f(x + 1) } }
+fn f(n: Int) -> Int {
+    handle { ask() + run(n) } {
+        ask() => { total fn t() -> Int { resume(1) }; t() }
+    }
+}
+",
+        &["Run.run", "t"],
+        Some(SeedKind::Recursion),
+    );
+    assert_objection(
+        "\
+effect Ask { ctl ask() -> Int }
+fn f(n: Int) -> Int {
+    handle { ask() + f(n) } {
+        ask() => { total fn t() -> Int { resume(1) }; t() }
+    }
+}
+",
+        &["t"],
+        Some(SeedKind::Recursion),
+    );
+    assert_objection(
+        "\
+effect Ask { ctl ask() -> Int }
+effect Sub { ctl sub() -> Int }
+fn f() -> Int {
+    handle {
+        handle { while false {}; sub() + ask() } { sub() => resume(1) }
+    } {
+        ask() => { total fn t() -> Int { resume(1) }; t() }
+    }
+}
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Ask { ctl ask() -> Int }
+fn f() -> Int {
+    handle { ask() } {
+        ask() => { total fn t() -> Int { resume(1) }; t() },
+        finally => { while false {}; () }
+    }
+}
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+}
+
+#[test]
 fn negative_type_sites_on_clause_and_return_patterns_reach_resume() {
     assert_objection(
         "\

@@ -14,9 +14,11 @@ pub mod walk;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::ast::{Block, FnDecl, Invariant, ItemKind, OpSig, TestDecl};
+use crate::ast::{Block, FnDecl, Invariant, ItemKind, NodeId, OpSig, TestDecl};
 use crate::ids::{DefId, TraitId, TypeId};
-use crate::infer::{By, LoopOwner, LoopSite, Typed, WrittenArg, WrittenKey, WrittenRow, WrittenTy};
+use crate::infer::{
+    By, HandlerPart, LoopOwner, LoopSite, Typed, WrittenArg, WrittenKey, WrittenRow, WrittenTy,
+};
 use crate::resolve::{
     type_invariants, DefKind, ImplInfo, LoadedModule, MustFinish, Resolved, TraitInfo, ValueRef,
     DEFAULT_PREFIX, STD_MODULE,
@@ -76,6 +78,13 @@ pub fn is_library_def(r: &Resolved, d: DefId) -> bool {
     is_library_module(&r.modules[r.def(d).module])
 }
 
+/// Recorded loop sites indexed by innermost callable or check and by
+/// enclosing `handle` expression, both preserving [`Typed::loop_sites`] order.
+pub struct LoopSites<'a> {
+    pub by_owner: HashMap<LoopOwner, Vec<&'a LoopSite>>,
+    pub by_handle: HashMap<NodeId, Vec<(HandlerPart, &'a LoopSite)>>,
+}
+
 /// Run the termination pass on a type-checked program.
 ///
 /// When `labels_off` is true, verifies that no `Diverge` label survives in
@@ -96,14 +105,15 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         .filter(|m| is_library_module(m))
         .map(|m| m.source)
         .collect();
-    let mut loop_sites_by_owner: HashMap<LoopOwner, Vec<&LoopSite>> = HashMap::new();
+    let mut by_owner: HashMap<LoopOwner, Vec<&LoopSite>> = HashMap::new();
+    let mut by_handle: HashMap<NodeId, Vec<(HandlerPart, &LoopSite)>> = HashMap::new();
     let mut user_seed_sites: Vec<(LoopOwner, usize)> = Vec::new();
     for site in &t.loop_sites {
         let is_seed = SeedKind::from_loop_kind(site.kind).is_some();
         let is_user = !lib_sources.contains(&site.source);
         match site.owner {
             Some(owner) => {
-                loop_sites_by_owner.entry(owner).or_default().push(site);
+                by_owner.entry(owner).or_default().push(site);
                 if is_seed && is_user {
                     let line = sources.get(site.source).line_col(site.span.start).line;
                     user_seed_sites.push((owner, line));
@@ -115,7 +125,22 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
             }
             None => {}
         }
+        let mut place = site.part;
+        while let Some(p) = place {
+            by_handle.entry(p.handle).or_default().push((p.part, site));
+            place = match t.handlers.get(&p.handle) {
+                Some(info) => info.within,
+                None => {
+                    if is_seed && is_user {
+                        let line = sources.get(site.source).line_col(site.span.start).line;
+                        out.unsupported.push(Unsupported::new("handler_without_info", line));
+                    }
+                    break;
+                }
+            };
+        }
     }
+    let loop_sites = LoopSites { by_owner, by_handle };
 
     // Check every non-library top-level definition is handled.
     let mut walked_defs: HashMap<DefId, WalkedDef<'_>> = HashMap::new();
@@ -188,7 +213,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         r,
         t,
         sources,
-        loop_sites_by_owner: &loop_sites_by_owner,
+        loop_sites: &loop_sites,
         visited_owners: HashSet::new(),
         summaries: HashMap::new(),
         out,
@@ -470,7 +495,7 @@ struct PassCtx<'a> {
     r: &'a Resolved,
     t: &'a Typed,
     sources: &'a SourceMap,
-    loop_sites_by_owner: &'a HashMap<LoopOwner, Vec<&'a LoopSite>>,
+    loop_sites: &'a LoopSites<'a>,
     visited_owners: HashSet<LoopOwner>,
     summaries: HashMap<ValueRef, Summary>,
     out: CheckResult,
@@ -495,7 +520,7 @@ impl<'a> PassCtx<'a> {
             source,
             &mut self.summaries,
             group,
-            self.loop_sites_by_owner,
+            self.loop_sites,
             &mut self.visited_owners,
             g,
             must_finish,
@@ -581,7 +606,7 @@ impl<'a> PassCtx<'a> {
                 self.r,
                 self.t,
                 self.sources,
-                self.loop_sites_by_owner,
+                self.loop_sites,
                 &mut self.visited_owners,
                 &mut g,
             )?;
