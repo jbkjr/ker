@@ -289,7 +289,7 @@ pub fn sub_effect_row(
 struct CallTable<'c> {
     ambient: NumberedLabels,
     callee: NumberedLabels,
-    targets: HashMap<LabelKey, &'c CoercionTarget>,
+    targets: HashMap<LabelKey, (&'c EffectLabel, &'c CoercionTarget)>,
 }
 
 impl<'c> CallTable<'c> {
@@ -298,14 +298,15 @@ impl<'c> CallTable<'c> {
             (l.effect, l.args.iter().chain(&l.instance).map(record_ty).collect())
         };
         let callee = NumberedLabels::of(entry.callee.iter().map(|(l, _)| identity(l)));
-        let landings = entry.callee.iter().map(|(_, target)| target);
+        let landings = entry.callee.iter().map(|(l, target)| (l, target));
         let targets = callee.keys.iter().cloned().zip(landings).collect();
         Self { ambient: NumberedLabels::of(entry.amb.iter().map(identity)), callee, targets }
     }
 }
 
 /// Link each label of `callee_row` with the label of the ambient row it lands
-/// on at a call, in both directions.
+/// on at a call, in both directions, and return `(thrown_ty, thrown_qty)` for
+/// every label whose target is `Converted(_)`.
 ///
 /// Take a label of the callee with number `m` in its identity. Where it lands is
 /// a [`LabelKey`] again, always of the same identity:
@@ -313,11 +314,9 @@ impl<'c> CallTable<'c> {
 /// - The entry has a target for it, `Amb(j)`: the number that label `j` has among
 ///   the entry's ambient labels.
 /// - The target is `Converted(_)`, which there is only where a function declares
-///   `Throw[Error]`: nowhere. `ToError` makes a new `Error`. An error that is an
-///   `Error` already is passed on unchanged, but an `Error` holds a `String` and
-///   nothing else, so it carries no function. The conversion adds no loop:
-///   `to_error` is declared `total`, the library is read by its declarations,
-///   and a program with an `impl` of its own is reported (`impl_decl`).
+///   `Throw[Error]`: not linked into the ambient row directly. Instead, its
+///   recorded error type and qualified value are returned so the caller
+///   (`link_row`) invokes `ToError.to_error` on them.
 /// - The entry has no target for it, because it lists only `p <= m` callee labels
 ///   of this identity: number `q + m - p`, where `q` counts the entry's ambient
 ///   labels of it.
@@ -339,9 +338,9 @@ pub fn link_effect_row(
     param_flow: &[Vec<ParamFlow>],
     why: EdgeWhy,
     g: &mut Graph,
-) -> Result<(), &'static str> {
+) -> Result<Vec<(Ty, QTy)>, &'static str> {
     if callee_row.labels.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut tables: HashMap<EffectId, CallTable<'_>> = HashMap::new();
     for entry in coercions {
@@ -353,12 +352,21 @@ pub fn link_effect_row(
             return Err("duplicate_row_coercion");
         }
     }
+    let mut converted = Vec::new();
     for (label, key) in callee_row.labels.iter().zip(NumberedLabels::of_row(callee_row).keys) {
         let lands_on = match tables.get(&label.effect) {
             None => key,
             Some(table) => match table.targets.get(&key) {
-                Some(CoercionTarget::Converted(_)) => continue,
-                Some(CoercionTarget::Amb(j)) => match table.ambient.keys.get(*j) {
+                Some((callee_label, CoercionTarget::Converted(_))) => {
+                    match (callee_label.args.as_slice(), label.args.nodes.as_slice()) {
+                        ([thrown_ty], [QArg::Ty(thrown_qty)]) => {
+                            converted.push((thrown_ty.clone(), thrown_qty.clone()));
+                            continue;
+                        }
+                        _ => return Err("malformed_effect_label"),
+                    }
+                }
+                Some((_, CoercionTarget::Amb(j))) => match table.ambient.keys.get(*j) {
                     Some(target) if target.identity == key.identity => target.clone(),
                     target => {
                         let tys = target.map_or(&[][..], |t| &t.identity.1);
@@ -385,7 +393,7 @@ pub fn link_effect_row(
             }
         }
     }
-    Ok(())
+    Ok(converted)
 }
 
 /// Record directed flow between two qualified record rows label by label;

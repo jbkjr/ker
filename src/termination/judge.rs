@@ -34,6 +34,8 @@ impl CheckKind {
 pub enum OwnerKind {
     /// A named function (top-level or local).
     Fn(String),
+    /// A trait impl method or default method body, formatted as `Trait.method`.
+    Method(String),
     /// A `test` block, carrying its written name.
     Test(String),
     /// An anonymous or `let`-bound lambda.
@@ -49,10 +51,17 @@ pub enum OwnerKind {
 }
 
 impl OwnerKind {
+    /// Construct the owner of a trait method (`Trait.method`) in one place.
+    pub fn method(trait_name: &str, method: &str) -> Self {
+        Self::Method(format!("{trait_name}.{method}"))
+    }
+
     /// Single-word owner name used in tool output and objection sorting.
     pub fn name(&self) -> &str {
         match self {
-            OwnerKind::Fn(name) | OwnerKind::HandlerClause(name) => name.as_str(),
+            OwnerKind::Fn(name) | OwnerKind::Method(name) | OwnerKind::HandlerClause(name) => {
+                name.as_str()
+            }
             OwnerKind::Test(_) => "<test>",
             OwnerKind::Lambda => "<lambda>",
             OwnerKind::With => "<with>",

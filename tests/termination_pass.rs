@@ -476,8 +476,6 @@ total fn runs() -> Int ! {Stdout} {
 #[test]
 fn reports_unsupported_for_deferred_forms() {
     let cases = [
-        ("trait Boxed[a] { fn id(self: a) -> Int }\nfn f() -> Int { 1 }", "trait_decl"),
-        ("type W = W(Int)\ntrait Show2[a] { fn s(self: a) -> Int }\nimpl Show2[W] { fn s(self: W) -> Int { 1 } }\nfn go() -> Int { 1 }", "impl_decl"),
         ("fn go(xs: Array[Int]) -> Int { xs.len() }", "dot_call"),
         ("effect E { op(x: Int, y: Int) -> Int }\nfn go() -> Int { handle { h.op(y: 2, x: 1) } as h { op(x, y) => resume(x + y) } }", "default_or_named_args"),
         ("let top = 1\nfn go() -> Int { 1 }", "top_level_let"),
@@ -592,11 +590,52 @@ fn with_div(f: () -> Int ! {Diverge}) -> Int ! {Diverge} {
     f()
 }
 ";
-    let (checked, _) = check_labels_off(src);
+    let (mut checked, _) = check_labels_off(src);
     assert!(
         !termination::any_diverge_label_in_typed(&checked.typed),
         "found leftover Diverge label in Typed under labels_off"
     );
+
+    // Injecting a Diverge label by hand into each table is caught.
+    use ker::ast::NodeId;
+    use ker::ids::{ImplId, TraitId};
+    use ker::infer::WrittenTy;
+    use ker::types::DIVERGE;
+
+    let div_ty = Ty::RowExt(DIVERGE.into(), vec![], Box::new(Ty::RowEmpty));
+
+    let assoc_key = (ImplId(u32::MAX), "Out".to_string());
+    checked.typed.impl_assoc.insert(assoc_key.clone(), div_ty.clone());
+    assert!(termination::any_diverge_label_in_typed(&checked.typed));
+    checked.typed.impl_assoc.remove(&assoc_key);
+    assert!(!termination::any_diverge_label_in_typed(&checked.typed));
+
+    let throw_key = NodeId(u32::MAX);
+    checked.typed.throw_conversions.insert(throw_key, vec![div_ty.clone()]);
+    assert!(termination::any_diverge_label_in_typed(&checked.typed));
+    checked.typed.throw_conversions.remove(&throw_key);
+    assert!(!termination::any_diverge_label_in_typed(&checked.typed));
+
+    let dflt_key = (TraitId(u32::MAX), 0);
+    checked.typed.default_generic_vars.insert(dflt_key, vec![div_ty.clone()]);
+    assert!(termination::any_diverge_label_in_typed(&checked.typed));
+    checked.typed.default_generic_vars.remove(&dflt_key);
+    assert!(!termination::any_diverge_label_in_typed(&checked.typed));
+
+    checked.typed.written_ctors.push(vec![WrittenTy::Opaque(div_ty.clone())]);
+    assert!(termination::any_diverge_label_in_typed(&checked.typed));
+    checked.typed.written_ctors.pop();
+    assert!(!termination::any_diverge_label_in_typed(&checked.typed));
+
+    checked.typed.written_ops.push((vec![WrittenTy::Opaque(div_ty.clone())], WrittenTy::Infer));
+    assert!(termination::any_diverge_label_in_typed(&checked.typed));
+    checked.typed.written_ops.pop();
+    assert!(!termination::any_diverge_label_in_typed(&checked.typed));
+
+    checked.typed.written_ops.push((vec![], WrittenTy::Opaque(div_ty)));
+    assert!(termination::any_diverge_label_in_typed(&checked.typed));
+    checked.typed.written_ops.pop();
+    assert!(!termination::any_diverge_label_in_typed(&checked.typed));
 }
 
 #[test]
@@ -4154,9 +4193,10 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let (a_int, la_int) = mk_label(&mut g, Ty::int());
     let callee = ERow { labels: vec![lc0], tail: None };
     let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str, la_int], tail: None }));
-    assert_eq!(
-        link_effect_row(&callee, &ambient, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
-        Ok(())
+    assert!(
+        link_effect_row(&callee, &ambient, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g)
+            .expect("link succeeds")
+            .is_empty()
     );
     g.seed(c0, seed);
     let reach = LoopReach::of(&g);
@@ -4177,9 +4217,10 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     };
     let callee = ERow { labels: vec![lc0], tail: None };
     let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str, la_int0, la_int1], tail: None }));
-    assert_eq!(
-        link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
-        Ok(())
+    assert!(
+        link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g)
+            .expect("link succeeds")
+            .is_empty()
     );
     g.seed(c0, seed);
     let reach = LoopReach::of(&g);
@@ -4187,22 +4228,42 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     assert!(reach.first_seed_to(a_int0).is_none());
     assert!(reach.first_seed_to(a_str).is_none());
 
-    // 3. Entry with Converted(_): no link.
+    // 3. Entry with Converted(_): not linked directly, returns the thrown error for `to_error`.
     let mut g = Graph::new();
-    let (c0, lc0) = mk_label(&mut g, Ty::int());
+    let q_err = g.fresh();
+    let f_err = QTy::Fn {
+        params: vec![],
+        ret: Box::new(QTy::Plain),
+        own: q_err,
+        row: Rc::new(ERow::default()),
+    };
+    let lc0 = ELabel {
+        effect: eff,
+        args: QArgs { nodes: vec![QArg::Ty(f_err)], tys: Rc::from([fn_id.clone()]) },
+    };
     let (a0, la0) = mk_label(&mut g, Ty::int());
+    let conv_el = EffectLabel { effect: eff, args: vec![fn_id.clone()], instance: None };
     let coercion = RowCoercion {
-        amb: vec![mk_el(Ty::string())],
-        callee: vec![(mk_el(Ty::int()), CoercionTarget::Converted(0))],
+        amb: vec![EffectLabel { effect: eff, args: vec![Ty::string()], instance: None }],
+        callee: vec![(conv_el, CoercionTarget::Converted(0))],
         has_tail: false,
     };
     let callee = ERow { labels: vec![lc0], tail: None };
     let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la0], tail: None }));
-    assert_eq!(
-        link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
-        Ok(())
-    );
-    g.seed(c0, seed);
+    let converted = link_effect_row(
+        &callee,
+        &ambient,
+        &[coercion],
+        &identity,
+        &[],
+        EdgeWhy::Call(Span::DUMMY),
+        &mut g,
+    )
+    .expect("converted succeeds");
+    assert_eq!(converted.len(), 1);
+    assert_eq!(converted[0].0, fn_id);
+    assert!(matches!(converted[0].1, QTy::Fn { own, .. } if own == q_err));
+    g.seed(q_err, seed);
     assert!(LoopReach::of(&g).first_seed_to(a0).is_none());
 
     // 4. Tail label (m >= p): lands on q + m - p among labels of that identity.
@@ -4225,9 +4286,10 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     };
     let callee = ERow { labels: vec![lc0, lc1, lc2], tail: None };
     let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str, la_int0, la_int1], tail: None }));
-    assert_eq!(
-        link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
-        Ok(())
+    assert!(
+        link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g)
+            .expect("link succeeds")
+            .is_empty()
     );
     g.seed(c2, seed);
     let reach = LoopReach::of(&g);
@@ -4249,9 +4311,10 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     };
     let callee = ERow { labels: vec![lc0], tail: None };
     let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_int], tail: None }));
-    assert_eq!(
-        link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
-        Ok(())
+    assert!(
+        link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g)
+            .expect("link succeeds")
+            .is_empty()
     );
     g.seed(c0, seed);
     assert!(LoopReach::of(&g).first_seed_to(a_int).is_some());
@@ -4270,8 +4333,8 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let link = |entries: &[RowCoercion], g: &mut Graph| {
         link_effect_row(&callee, &ambient, entries, &identity, &[], EdgeWhy::Call(Span::DUMMY), g)
     };
-    assert_eq!(link(std::slice::from_ref(&entry), &mut g), Ok(()));
-    assert_eq!(link(&[entry.clone(), entry], &mut g), Err("duplicate_row_coercion"));
+    assert!(link(std::slice::from_ref(&entry), &mut g).expect("single entry succeeds").is_empty());
+    assert_eq!(link(&[entry.clone(), entry], &mut g).err(), Some("duplicate_row_coercion"));
 
     // 7. Target identity mismatch, missing ambient label, and unsettled Ty::Var ambiguity.
     let mut g = Graph::new();
@@ -4285,18 +4348,18 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let callee = ERow { labels: vec![lc_int.clone()], tail: None };
     let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str], tail: None }));
     assert_eq!(
-        link_effect_row(&callee, &ambient, &[bad_coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
-        Err("effect_label_mismatch")
+        link_effect_row(&callee, &ambient, &[bad_coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g).err(),
+        Some("effect_label_mismatch")
     );
     assert_eq!(
-        link_effect_row(&callee, &ambient, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
-        Err("effect_label_unmatched")
+        link_effect_row(&callee, &ambient, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g).err(),
+        Some("effect_label_unmatched")
     );
     let (_, lc_var) = mk_label(&mut g, Ty::Var(42));
     let callee_var = ERow { labels: vec![lc_var], tail: None };
     assert_eq!(
-        link_effect_row(&callee_var, &ambient, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g),
-        Err("effect_label_ambiguous")
+        link_effect_row(&callee_var, &ambient, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g).err(),
+        Some("effect_label_ambiguous")
     );
 }
 
@@ -6047,7 +6110,7 @@ total fn go() -> Int ! Throw[String] { let f = Ok(fn() { while false {}; 1 })?; 
 }
 
 #[test]
-fn an_error_converted_by_the_library_adds_no_loop_and_an_impl_of_the_program_is_reported() {
+fn an_error_converted_by_the_library_or_a_finishing_impl_adds_no_loop() {
     for err in ["Error", "String", "IoError", "DeviceError"] {
         let src = format!("total fn go(r: Result[Int, {err}]) -> Int ! Throw[Error] {{ r? }}\n");
         let (_, s) = check_labels_off(&src);
@@ -6059,7 +6122,7 @@ fn an_error_converted_by_the_library_adds_no_loop_and_an_impl_of_the_program_is_
          impl ToError[W] { fn to_error(x) { error::new(\"w\") } }\n\
          total fn go(r: Result[Int, W]) -> Int ! Throw[Error] { r? }\n",
     );
-    assert!(s_impl.unsupported.iter().any(|u| u.kind == "impl_decl"), "{s_impl:?}");
+    assert!(s_impl.is_accepted(), "{s_impl:?}");
 }
 
 #[test]
@@ -6195,10 +6258,7 @@ fn library_functions_with_parametric_effect_labels_carry_row_labels() {
 #[test]
 fn unsupported_forms_report_their_kinds() {
     let cases = [
-        ("type W = W(Int)\ntrait S[a] { fn s(self: a) -> Int }\nimpl S[W] { fn s(self: W) -> Int { 1 } }\nfn go() -> Int { 1 }", "impl_method"),
-        ("type W = W(Int)\nimpl Display[W] { fn display(self) { while false {}; \"w\" } }\ntotal fn go() -> String { \"{W(1)}\" }", "impl_decl"),
         ("test \"p\" (x: Int) { x == x }\nfn go() -> Int { 1 }", "prop_decl"),
-        ("fn go(x: a, y: a::Item) -> Int where Iterable[a] { let _ = (x, y); 1 }", "opaque_written_type"),
         ("fn go(r: {f: (Int, () -> Int) -> Int}) -> Int { with r.f(x: 1); 2 }", "named_arg"),
     ];
     for (src, expected_kind) in cases {
@@ -6309,6 +6369,54 @@ fn trait_goals_carrying_qualifiers_report_trait_fn_type() {
         "fn u(d: SortedDict[String, () -> Int]) -> () -> Int { d[\"a\"] }\n",
         // Trait index write (`IndexSet.set_at`) at a type carrying a function.
         "fn u(d: SortedDict[String, () -> Int]) -> SortedDict[String, () -> Int] { var m = d; m[\"a\"] = fn() { 1 }; m }\n",
+        // Program trait called directly at a function type.
+        "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\nfn u() -> Int { run(fn() { 1 }) }\n",
+        // Program trait taken as a value at a function type.
+        "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\nfn u() -> Int { let f = run; f(fn() { 1 }) }\n",
+        // Program impl for binary operator at a type carrying a function.
+        "type W[t] = W(t)\nimpl Add[W[() -> Int]] { fn add(x, y) { x } }\nfn u() -> W[() -> Int] { W(fn() { 1 }) + W(fn() { 2 }) }\n",
+        // Program impl for unary negation at a type carrying a function.
+        "type W[t] = W(t)\nimpl Neg[W[() -> Int]] { fn neg(x) { x } }\nfn u() -> W[() -> Int] { -W(fn() { 1 }) }\n",
+        // Program impl for equality at a type carrying a function.
+        "type W[t] = W(t)\nimpl Eq[W[() -> Int]] { fn eq(x, y) { true } }\nfn u() -> Bool { W(fn() { 1 }) == W(fn() { 2 }) }\n",
+        // Program impl for ordering at a type carrying a function.
+        "type W[t] = W(t)\nimpl Ord[W[() -> Int]] { fn cmp(x, y) { Equal } }\nfn u() -> Bool { W(fn() { 1 }) < W(fn() { 2 }) }\n",
+        // Program impl for string interpolation at a type carrying a function.
+        "type W[t] = W(t)\nimpl Show[W[() -> Int]] { fn show(x) { \"w\" } }\nfn u() -> String { \"{W(fn() { 1 })}\" }\n",
+        // Program impl for indexing at a type carrying a function.
+        "type W[t] = W(t)\nimpl Index[W[() -> Int]] { type Key = Int\n  type Val = Int\n  fn index(self, k) { 1 }\n  fn has(self, k) { true } }\nfn u() -> Int { W(fn() { 1 })[0] }\n",
+        // Program impl for polymorphic integer literal at a type carrying a function.
+        "type W[t] = W(t)\nimpl FromInt[W[() -> Int]] { fn from_int(n) { W(fn() { n }) } }\nfn u() -> W[() -> Int] { let x: W[() -> Int] = 1; x }\n",
+        // Error conversion through `throw` at a type carrying a function.
+        "fn spin() -> Int { while false {}; 1 }\ntype W[t] = W(t)\nimpl ToError[W[total () -> Int]] { fn to_error(self) { let W(k) = self; to_error(\"{k()}\") } }\nfn u() -> Int ! Throw[Error] { throw(W(spin)) }\n",
+        // Error conversion through `?` at a type carrying a function.
+        "type W[t] = W(t)\nimpl ToError[W[total () -> Int]] { fn to_error(self) { let W(k) = self; to_error(\"{k()}\") } }\nfn u(r: Result[Int, W[() -> Int]]) -> Int ! Throw[Error] { r? }\n",
+        // Error conversion at a call site at a type carrying a function.
+        "fn spin() -> Int { while false {}; 1 }\ntype W[t] = W(t)\nimpl ToError[W[total () -> Int]] { fn to_error(self) { let W(k) = self; to_error(\"{k()}\") } }\nfn thrower() { throw(W(spin)); 1 }\nfn u() -> Int ! Throw[Error] { thrower() }\n",
+        // Use inside an impl met by the impl's own bound at a function type.
+        "type W[t] = W(t)\ntrait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\nimpl Run[W[a]] where Run[a] { fn run(x) { let W(y) = x; run(y) } }\nfn u() -> Int { run(W(fn() { 1 })) }\n",
+        // Associated type carrying a qualifier where the head itself does not.
+        "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\nimpl Src[Int] { type Out = () -> Int\n  fn make(x) { fn() { x } } }\nfn u() -> Int { make(1)() }\n",
+        // Scheme whose own equation names a marked function type.
+        "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\ntotal fn t(x: a) -> Int where Src[a, Out = total () -> Int] { make(x)() }\n",
+        // Scheme whose own equation names a plain function type.
+        "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\ntotal fn t(x: a) -> Int where Src[a, Out = () -> Int] { make(x)() }\n",
+        // Scheme whose inferred equation names a function type.
+        "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\nfn f(x) { make(x)() }\n",
+        // Scheme whose own bound names a compound type containing a function.
+        "type W[t] = W(t)\ntrait Run[a] { total fn run(x: a) -> Int }\nfn f(x: W[() -> c]) -> Int where Run[W[() -> c]] { run(x) }\n",
+        // Impl whose own equation names a function type.
+        "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\ntrait Run[a] { total fn run(x: a) -> Int }\ntype W[t] = W(t)\nimpl Src[Int] { type Out = () -> Int\n  fn make(x) { fn() { while false {}; x } } }\nimpl Run[total () -> Int] { fn run(x) { x() } }\nimpl Run[W[a]] where Src[a, Out = total () -> Int] { fn run(x) { let W(y) = x; make(y)() } }\n",
+        // Local `fn` whose own equation names a function type.
+        "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\nfn go() -> Int { fn inner(x: a) -> Int where Src[a, Out = () -> Int] { make(x)() }; 1 }\n",
+        // Unused function whose own bound names a function type without calling any method.
+        "fn f(x: Int) -> Int where Show[Option[() -> Int]] { x }\ntotal fn t() -> Int { 1 }\n",
+        // Unused function whose own equation names a function type without calling any method.
+        "fn f(x: a, y: Int) -> Int where Index[a, Key = Int, Val = () -> Int] { y }\ntotal fn t() -> Int { 1 }\n",
+        // Unused local `fn` whose own equation names a function type without calling any method.
+        "total fn t() -> Int { fn g(x: a, y: Int) -> Int where Index[a, Key = Int, Val = () -> Int] { y }; 1 }\n",
+        // Empty impl whose own bound names a function type without any method body.
+        "trait Run[a] { total fn run(x: a) -> Int }\ntrait T[a] { total fn go(x: a) -> Int { 1 } }\nimpl Run[total () -> Int] { fn run(x) { x() } }\ntype W[t] = W(t)\nimpl T[W[a]] where Run[(a, () -> Int)] { }\n",
     ];
     for src in cases {
         let (_, s) = check_labels_off(src);
@@ -6423,12 +6531,15 @@ total fn tag(f: a) -> Ph[a] { Ph(1) }
 
 #[test]
 fn a_goal_is_reported_where_an_equation_alone_names_a_function_type() {
-    // `m` is of a type variable of `go`, whose bound says what an index of it gives.
-    for (val, expected) in [("() -> Int", vec![("trait_fn_type", 3)]), ("Int", vec![])] {
-        let get = "fn get(x: a, k: j) -> v where Index[a, Key = j, Val = v] { index(x, k) }";
+    // `go`'s own equation names a function type, so its scheme is reported before its body is read.
+    let get = "fn get(x: a, k: j) -> v where Index[a, Key = j, Val = v] { index(x, k) }";
+    for (val, local_expected, top_expected) in [
+        ("() -> Int", vec![("trait_fn_type", 1)], vec![("trait_fn_type", 2)]),
+        ("Int", vec![], vec![]),
+    ] {
         let go = format!("fn go(m: c) -> {val} where Index[c, Key = Int, Val = {val}] {{");
-        assert_eq!(reports(&format!("{go}\n  {get}\n  get(m, 0)\n}}\n")), expected, "local `get`, `Val = {val}`");
-        assert_eq!(reports(&format!("{get}\n{go}\n  get(m, 0)\n}}\n")), expected, "top-level `get`, `Val = {val}`");
+        assert_eq!(reports(&format!("{go}\n  {get}\n  get(m, 0)\n}}\n")), local_expected, "local `get`, `Val = {val}`");
+        assert_eq!(reports(&format!("{get}\n{go}\n  get(m, 0)\n}}\n")), top_expected, "top-level `get`, `Val = {val}`");
     }
 }
 
@@ -6446,14 +6557,14 @@ fn a_bound_on_a_record_row_is_read_as_one_on_the_record_made_of_it() {
 #[test]
 fn a_goal_of_a_local_fn_reads_a_type_settled_after_it() {
     // `xs` belongs to the lambda around `known`, which is generic in the key alone.
-    // The last line settles what `xs` is, so both the use of `has` on line 3 and the
-    // use of `known` on line 4 have a goal at that type.
+    // The last line settles what `xs` is, so `known`'s scheme on line 3 already
+    // names a goal at that type.
     let program = |elem: &str| {
         format!(
             "fn go() -> Int {{\n  let r = fn(xs) {{\n    fn known(k) {{ has(xs, k) }}\n    if known(0) {{ 1 }} else {{ 0 }}\n  }}\n  r([{elem}])\n}}\n"
         )
     };
-    assert_eq!(reports(&program("fn() { 1 }")), [("trait_fn_type", 3), ("trait_fn_type", 4)]);
+    assert_eq!(reports(&program("fn() { 1 }")), [("trait_fn_type", 3)]);
     assert!(check_labels_off(&program("1")).1.is_accepted());
 }
 
@@ -7068,7 +7179,7 @@ fn disallowed_forms_standing_directly_in_a_check_report_disagreement() {
 #[test]
 fn deferred_impl_law_and_default_contract_forms_report_unsupported() {
     let cases = [
-        ("type W = W(Int)\ntrait Check[a] { fn c(x: a) -> a }\nimpl Check[W] { fn c(x: W) -> W ensures true { x } }\n", "impl_decl"),
+        ("type W = W(Int)\ntrait Check[a] { fn c(x: a) -> a }\nimpl Check[W] { fn c(x: W) -> W ensures true { x } }\n", "contract"),
         ("effect Ask { ask() -> Int  law same() { ask() } == { ask() } }\nfn run(body: () -> a ! {Ask | e}) -> a ! e { handle body() { ask() => resume(1) } }\ntest laws Ask for run\n", "prop_decl"),
         ("fn low(n: Int) -> Bool { while false {}; n > 0 }\nfn f(a: Int = 1) -> Int spec requires low(a) { a }\nfn g() -> Int { f() }\n", "default_param"),
     ];
@@ -7369,4 +7480,618 @@ fn local_fn_contracts_are_checked_and_propagate_captured_demand() {
     for &(src, owners, seed) in cases {
         assert_objection(src, owners, Some(seed));
     }
+}
+
+#[test]
+fn impl_is_held_to_total_trait_method_and_written_total() {
+    for src in [
+        "fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\nimpl Run[Int] { fn run(x) { spin() } }\n",
+        "fn spin() -> Int { while false {}; 1 }\ntrait Go[a] { fn go(x: a) -> Int }\nimpl Go[Int] { total fn go(x) { spin() } }\n",
+        "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[Int] { fn run(x) { while false {}; x } }\n",
+    ] {
+        let owner = if src.contains("trait Go") { "Go.go" } else { "Run.run" };
+        assert_objection(src, &[owner], Some(SeedKind::While));
+    }
+    // An impl that writes `total` on a non-total trait method is also held
+    // against plain callbacks and plain function heads from the declaration.
+    assert_objection(
+        "trait Go[a] { fn go(x: a, k: () -> Int) -> Int }\nimpl Go[Int] { total fn go(x, k) { k() } }\n",
+        &["Go.go"],
+        Some(SeedKind::WrittenFn),
+    );
+    assert_objection(
+        "trait Go[a] { fn go(x: a) -> Int }\nimpl Go[() -> Int] { total fn go(x) { x() } }\n",
+        &["Go.go"],
+        Some(SeedKind::WrittenFn),
+    );
+    for src in [
+        "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[Int] { fn run(x) { x } }\ntotal fn t() -> Int { run(1) }\n",
+        "fn spin() -> Int { while false {}; 1 }\ntrait Go[a] { fn go(x: a) -> Int }\nimpl Go[Int] { fn go(x) { spin() } }\n",
+        "type N = Z | S(N)\ntrait Run[a] { total fn run(x: a) -> Int }\nimpl Run[N] { fn run(x) { match x { Z => 0, S(m) => 1 + run(m) } } }\ntotal fn t() -> Int { run(S(Z)) }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+}
+
+#[test]
+fn trait_method_use_reads_declaration_for_known_impl_and_bound() {
+    for src in [
+        "trait Go[a] { fn go(x: a) -> Int }\nimpl Go[Int] { fn go(x) { x } }\ntotal fn t() -> Int { go(1) }\n",
+        "trait Go[a] { fn go(x: a) -> Int }\nimpl Go[Int] { total fn go(x) { x } }\ntotal fn t() -> Int { go(1) }\n",
+        "trait Go[a] { fn go(x: a) -> Int }\ntotal fn t(x: a) -> Int where Go[a] { go(x) }\n",
+        "trait Go[a] { fn go(x: a) -> Int }\ntotal fn t(x: a) where Go[a] { go(x) }\n",
+        "trait Go[a] { fn go(x: a) -> Int }\nimpl Go[Int] { fn go(x) { x } }\ntotal fn t(cb) { let a = cb(); let v = fn() { go(1) + cb() }; a + v() }\n",
+    ] {
+        assert_objection(src, &["t"], Some(SeedKind::TraitMethod));
+    }
+    // A declaration that is not `total` and has an open effect row lets what
+    // the row stands for reach the function itself, so both `w` and `h` object.
+    {
+        let src = "\
+fn spin() -> Int { while false {}; 1 }
+trait Via[a] { fn via(x: a, k: () -> Int ! e) -> Int ! e }
+total fn g(k) { total fn w() { via(1, k) }; w() }
+impl Via[Int] { fn via(x, k) { x + k() } }
+total fn h() { g(spin) }
+";
+        let (_, s) = check_labels_off(src);
+        assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+        let mut got: Vec<(&str, SeedKind)> =
+            s.objections.iter().map(|o| (o.owner_name(), o.seed.kind)).collect();
+        got.sort_by_key(|&(name, _)| name);
+        assert_eq!(got, [("h", SeedKind::While), ("w", SeedKind::TraitMethod)]);
+    }
+    // The same rule applies to a non-total library function with an open row.
+    {
+        let src = "\
+use std::cli
+fn spin() -> Int { while false {}; 1 }
+total fn g(k) { total fn w() { cli::with_args([\"a\"], k) }; w() }
+total fn h() { g(spin) }
+";
+        let (_, s) = check_labels_off(src);
+        assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+        let mut got: Vec<(&str, SeedKind)> =
+            s.objections.iter().map(|o| (o.owner_name(), o.seed.kind)).collect();
+        got.sort_by_key(|&(name, _)| name);
+        assert_eq!(got, [("h", SeedKind::While), ("w", SeedKind::PubFn)]);
+    }
+    for src in [
+        "trait Run[a] { total fn run(x: a) -> Int }\ntotal fn t(x: a) -> Int where Run[a] { run(x) }\n",
+        "trait Go[a] { fn go(x: a) -> Int }\nimpl Go[Int] { fn go(x) { x } }\nfn f(x: a) -> Int where Go[a] { go(x) }\nfn g() -> Int { f(1) }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+}
+
+#[test]
+fn trait_default_bodies_and_local_marks_in_methods() {
+    // A default body that loops directly or through a helper in a trait with no impl is judged.
+    assert_objection(
+        "trait Lp[a] { total fn lp(x: a) -> Int { while false {}; 1 } }\n",
+        &["Lp.lp"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Dflt[a] {\n  total fn basis(x: a) -> Int\n  total fn twice(x: a) -> Int { basis(x) + spin() }\n}\n",
+        &["Dflt.twice"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "trait Dflt[a] {\n  fn basis(x: a) -> Int\n  total fn twice(x: a) -> Int { basis(x) + 1 }\n}\n",
+        &["Dflt.twice"],
+        Some(SeedKind::TraitMethod),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Dflt[a] {\n  total fn basis(x: a) -> Int\n  total fn twice(x: a) -> Int { basis(x) + 1 }\n}\nimpl Dflt[Int] { fn basis(x) { x }\n  fn twice(x) { spin() } }\n",
+        &["Dflt.twice"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Dflt[a] {\n  total fn basis(x: a) -> Int\n  total fn twice(x: a) -> Int { basis(x) + 1 }\n}\nimpl Dflt[Int] { fn basis(x) { spin() } }\ntotal fn t() -> Int { twice(1) }\n",
+        &["Dflt.basis"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Dflt[a] { total fn basis(x: a) -> Int\n  total fn twice(x: a) -> Int { total fn inner() -> Int { spin() }; inner() } }\nimpl Dflt[Int] { fn basis(x) { x } }\n",
+        &["inner"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\nimpl Run[Int] { fn run(x) { let f: total () -> Int = spin; x } }\n",
+        &["Run.run"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\nimpl Run[Int] { fn run(x) { total fn inner() -> Int { spin() }; inner() } }\n",
+        &["inner"],
+        Some(SeedKind::While),
+    );
+    // A default body is fitted into its declared type (marked result, open row
+    // variable in result, and plain parameter).
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Mk[a] { total fn mk(x: a) -> (total () -> Int) { spin } }\n",
+        &["Mk.mk"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Mk[a] { total fn mk(x: a, k: () -> Int ! e) -> (() -> Int ! e) { spin } }\n",
+        &["Mk.mk"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "trait Mk[a] { total fn mk(x: a, k: () -> Int) -> Int { k() } }\n",
+        &["Mk.mk"],
+        Some(SeedKind::WrittenFn),
+    );
+    for src in [
+        "fn spin() -> Int { while false {}; 1 }\ntrait Dflt[a] {\n  fn basis(x: a) -> Int\n  fn twice(x: a) -> Int { basis(x) + spin() }\n}\n",
+        "trait Dflt[a] {\n  total fn basis(x: a) -> Int\n  total fn twice(x: a) -> Int { basis(x) + 1 }\n}\nimpl Dflt[Int] { fn basis(x) { x } }\ntotal fn t() -> Int { twice(1) }\n",
+        "fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\nimpl Run[Int] { fn run(x) { let f = fn() { spin() }; x } }\n",
+        "trait Mk[a] { total fn mk(x: a, k: total () -> Int) -> Int { k() } }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+}
+
+#[test]
+fn impl_declared_type_at_head_parameters_and_results() {
+    assert_objection(
+        "trait Ta[a] { total fn ta(x: a, k: () -> Int) -> Int }\nimpl Ta[Int] { fn ta(x, k) { k() } }\n",
+        &["Ta.ta"],
+        Some(SeedKind::WrittenFn),
+    );
+    assert_objection(
+        "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[() -> Int] { fn run(x) { x() } }\n",
+        &["Run.run"],
+        Some(SeedKind::WrittenFn),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Via[a] { total fn via(x: a, k: () -> Int ! e) -> Int ! e }\nimpl Via[Int] { fn via(x, k) { spin() + k() } }\n",
+        &["Via.via"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait To[a] { total fn to(x: a) -> (total () -> Int) }\nimpl To[Int] { fn to(x) { spin } }\n",
+        &["To.to"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Cl[a] { total fn cl(x: a) -> (() -> Int ! {}) }\nimpl Cl[Int] { fn cl(x) { spin } }\n",
+        &["Cl.cl"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Choose[a] { total fn choose(x: a, y: a) -> a }\nimpl Choose[total () -> Int] { fn choose(x, y) { spin } }\n",
+        &["Choose.choose"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Src[a] { type Out\n  total fn make(x: a) -> Out }\nimpl Src[Int] { type Out = total () -> Int\n  fn make(x) { spin } }\n",
+        &["Src.make"],
+        Some(SeedKind::While),
+    );
+    for src in [
+        "fn spin() -> Int { while false {}; 1 }\ntrait Ta[a] { total fn ta(x: a, k: () -> Int) -> Int }\nimpl Ta[Int] { fn ta(x, k) { x } }\ntotal fn t() -> Int { ta(1, spin) }\n",
+        "trait Tb[a] { total fn tb(x: a, k: total () -> Int) -> Int }\nimpl Tb[Int] { fn tb(x, k) { k() } }\ntotal fn t() -> Int { tb(1, fn() { 2 }) }\n",
+        "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[() -> Int] { fn run(x) { 2 } }\n",
+        "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\n",
+        "fn spin() -> Int { while false {}; 1 }\ntrait Pl[a] { total fn pl(x: a) -> (() -> Int) }\nimpl Pl[Int] { fn pl(x) { spin } }\n",
+        "fn spin() -> Int { while false {}; 1 }\ntrait Choose[a] { total fn choose(x: a, y: a) -> a }\nimpl Choose[() -> Int] { fn choose(x, y) { spin } }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+}
+
+#[test]
+fn impl_row_variable_in_result_or_given_to_callback() {
+    for (src, owner) in [
+        (
+            "fn spin() -> Int { while false {}; 1 }\ntrait Mk[a] { total fn mk(x: a, k: () -> Int ! e) -> (() -> Int ! e) }\nimpl Mk[Int] { fn mk(x, k) { spin } }\n",
+            "Mk.mk",
+        ),
+        (
+            "fn spin() -> Int { while false {}; 1 }\ntrait Mt[a] { total fn mt(x: a, k: () -> Int ! e) -> (Int, () -> Int ! e) }\nimpl Mt[Int] { fn mt(x, k) { (x, spin) } }\n",
+            "Mt.mt",
+        ),
+        (
+            "fn spin() -> Int { while false {}; 1 }\ntrait Choose[a] { total fn choose(x: a, y: a) -> a }\nimpl Choose[() -> Int ! e] { fn choose(x, y) { spin } }\n",
+            "Choose.choose",
+        ),
+        (
+            "fn spin() -> Int { while false {}; 1 }\ntrait Src[a] { type Out\n  total fn make(x: a) -> Out }\nimpl Src[() -> Int ! e] { type Out = () -> Int ! e\n  fn make(x) { spin } }\n",
+            "Src.make",
+        ),
+        (
+            "fn spin() -> Int { while false {}; 1 }\ntype Task[e] = Task(() -> Int ! e)\ntrait Src[a] { type Out\n  total fn make(x: a) -> Out }\nimpl Src[Task[e]] { type Out = Task[e]\n  fn make(x) { Task(spin) } }\n",
+            "Src.make",
+        ),
+        (
+            "fn spin() -> Int { while false {}; 1 }\ntrait Cb[a] { total fn cb(x: a, k: (() -> Int ! e) -> Int ! e) -> Int ! e }\nimpl Cb[Int] { fn cb(x, k) { k(spin) } }\n",
+            "Cb.cb",
+        ),
+    ] {
+        assert_objection(src, &[owner], Some(SeedKind::While));
+    }
+    for src in [
+        "trait Mk[a] { total fn mk(x: a, k: () -> Int ! e) -> (() -> Int ! e) }\nimpl Mk[Int] { fn mk(x, k) { fn() { k() + x } } }\ntotal fn t() -> Int { mk(1, fn() { 1 })() }\n",
+        "trait Choose[a] { total fn choose(x: a, y: a) -> a }\nimpl Choose[() -> Int ! e] { fn choose(x, y) { x } }\n",
+        "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\nimpl Src[() -> Int ! e] { type Out = () -> Int ! e\n  fn make(x) { x } }\n",
+        "trait Cb[a] { total fn cb(x: a, k: (() -> Int ! e) -> Int ! e) -> Int ! e }\nimpl Cb[Int] { fn cb(x, k) { k(fn() { x }) } }\ntotal fn t() -> Int { cb(1, fn(g) { g() }) }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+}
+
+#[test]
+fn impl_own_annotations_are_fitted_into_the_declared_type() {
+    assert_objection(
+        "trait Go2[a] { fn go2(x: a, k: () -> Int) -> Int }\nimpl Go2[Int] { fn go2(x: Int, k: total () -> Int) -> Int { k() } }\n",
+        &["Go2.go2"],
+        Some(SeedKind::WrittenFn),
+    );
+    assert_objection(
+        "trait Tb[a] { total fn tb(x: a, k: total () -> Int) -> Int }\nimpl Tb[Int] { fn tb(x: Int, k: () -> Int) -> Int { k() } }\n",
+        &["Tb.tb"],
+        Some(SeedKind::WrittenFn),
+    );
+    assert_objection(
+        "trait To[a] { total fn to(x: a) -> (total () -> Int) }\nimpl To[Int] { fn to(x: Int) -> (() -> Int) { fn() { x } } }\n",
+        &["To.to"],
+        Some(SeedKind::WrittenFn),
+    );
+    let (_, s) = check_labels_off(
+        "trait Tb[a] { total fn tb(x: a, k: total () -> Int) -> Int }\nimpl Tb[Int] { fn tb(x: Int, k: () -> Int) -> Int { x } }\n",
+    );
+    assert!(s.is_accepted(), "{s:?}");
+}
+
+#[test]
+fn callback_handed_to_a_program_trait_method() {
+    for src in [
+        "fn spin() -> Int { while false {}; 1 }\ntrait Via[a] { total fn via(x: a, k: () -> Int ! e) -> Int ! e }\nimpl Via[Int] { fn via(x, k) { x + k() } }\ntotal fn t() -> Int { via(1, spin) }\n",
+        "fn spin() -> Int { while false {}; 1 }\ntrait Via[a] { total fn via(x: a, k: () -> Int ! e) -> Int ! e }\nimpl Via[Int] { fn via(x, k) { x } }\ntotal fn t() -> Int { via(1, spin) }\n",
+        "fn spin() -> Int { while false {}; 1 }\ntrait Via[a] { total fn via(x: a, k: () -> Int ! e) -> Int ! e }\ntotal fn f(x: a) -> Int where Via[a] { via(x, fn() { 1 }) }\ntotal fn t(x: a) -> Int where Via[a] { via(x, spin) }\n",
+    ] {
+        assert_objection(src, &["t"], Some(SeedKind::While));
+    }
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Via[a] { total fn via(x: a, k: () -> Int ! e) -> Int ! e }\nimpl Via[Int] { fn via(x, k) { x + k() } }\ntotal fn t() -> Int { with via(1); let f: total () -> Int = spin; spin() }\n",
+        &["<with>", "t"],
+        Some(SeedKind::While),
+    );
+    for src in [
+        "trait Via[a] { total fn via(x: a, k: () -> Int ! e) -> Int ! e }\nimpl Via[Int] { fn via(x, k) { x + k() } }\ntotal fn t() -> Int { via(1, fn() { 1 }) }\n",
+        "fn spin() -> Int { while false {}; 1 }\ntrait Via[a] { total fn via(x: a, k: () -> Int ! e) -> Int ! e }\nimpl Via[Int] { fn via(x, k) { x + k() } }\nfn u() -> Int { via(1, spin) }\n",
+        "trait Via[a] { total fn via(x: a, k: () -> Int ! e) -> Int ! e }\nimpl Via[Int] { fn via(x, k) { x + k() } }\ntotal fn t() -> Int { with via(1); 2 }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+}
+
+#[test]
+fn operators_comparisons_literals_indexes_and_interpolation_of_program_types() {
+    for (src, owner) in [
+        ("fn spin() -> Int { while false {}; 1 }\ntype V = V(Int)\nimpl Add[V] { fn add(x, y) { V(spin()) } }\ntotal fn t() -> V { V(1) + V(2) }\n", "Add.add"),
+        ("fn spin() -> Int { while false {}; 1 }\ntype V = V(Int)\nimpl Neg[V] { fn neg(x) { V(spin()) } }\ntotal fn t() -> V { -V(1) }\n", "Neg.neg"),
+        ("fn spin() -> Int { while false {}; 1 }\ntype V = V(Int)\nimpl Eq[V] { fn eq(x, y) { spin() == 1 } }\ntotal fn t() -> Bool { V(1) == V(2) }\n", "Eq.eq"),
+        ("fn spin() -> Int { while false {}; 1 }\ntype V = V(Int)\nimpl Show[V] { fn show(x) { \"{spin()}\" } }\ntotal fn t() -> String { \"{V(1)}\" }\n", "Show.show"),
+        ("fn spin() -> Int { while false {}; 1 }\ntype V = V(Int)\nimpl FromInt[V] { fn from_int(n) { V(spin()) } }\ntotal fn t() -> V { let x: V = 3; x }\n", "FromInt.from_int"),
+        ("fn spin() -> Int { while false {}; 1 }\ntype M = M(Array[Int])\nimpl Index[M] { type Key = Int\n  type Val = Int\n  fn index(self, k) { spin() }\n  fn has(self, k) { true } }\nfn u(m: M) -> Int { m[0] }\n", "Index.index"),
+    ] {
+        assert_objection(src, &[owner], Some(SeedKind::While));
+    }
+    for src in [
+        "type V = V(Int)\nimpl Add[V] { fn add(x, y) { let V(a) = x; let V(b) = y; V(a + b) } }\ntotal fn t() -> V { V(1) + V(2) }\n",
+        "type V = V(Int)\nimpl Ord[V] { fn cmp(x, y) { Equal } }\ntotal fn t() -> Bool { V(1) < V(2) }\n",
+        "type V = V(Int)\nimpl Display[V] { fn display(x) { \"v\" } }\ntotal fn t() -> String { \"{V(1)}\" }\n",
+        "type M = M(Array[Int])\nimpl Index[M] { type Key = Int\n  type Val = Int\n  fn index(self, k) { 1 }\n  fn has(self, k) { true } }\nfn u(m: M) -> Int { m[0] }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+    // `IndexSet.set_at` uses `Key` and `Val` owned by supertrait `Index`.
+    for (src, line) in [
+        ("type M = M(Array[Int])\nimpl Index[M] { type Key = Int\n  type Val = Int\n  fn index(self, k) { 1 }\n  fn has(self, k) { true } }\nimpl IndexSet[M] { fn set_at(self, k, v) { self } }\nfn u(m: M) -> Int { var n = m; n[0] = 4; n[1] += 1; n[0] }\n", 6),
+        ("fn spin() -> Int { while false {}; 1 }\ntype M = M(Array[Int])\nimpl Index[M] { type Key = Int\n  type Val = Int\n  fn index(self, k) { 1 }\n  fn has(self, k) { true } }\nimpl IndexSet[M] { fn set_at(self, k, v) { M([spin()]) } }\n", 7),
+    ] {
+        assert_eq!(reports(src), [("inherited_assoc_type", line)], "for:\n{src}");
+    }
+}
+
+#[test]
+fn projections_method_type_variables_and_closed_rows() {
+    for src in [
+        "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\nimpl Src[Int] { type Out = String\n  fn make(x) { \"a\" } }\ntotal fn f(x: a) -> a::Out where Src[a] { make(x) }\ntotal fn t() -> String { f(1) }\n",
+        "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\nimpl Src[Int] { type Out = String\n  fn make(x) { \"a\" } }\ntotal fn f(x: a, y: Option[a::Out]) -> Int where Src[a] { 1 }\ntotal fn t() -> Int { f(1, None) }\n",
+        "trait Ap[a] { total fn ap(x: a, y: b) -> b }\nimpl Ap[Int] { fn ap(x, y) { y } }\ntotal fn t() -> Int { ap(1, fn() { 1 })() }\n",
+        "fn spin() -> Int { while false {}; 1 }\ntrait Go[a] { fn go(x: a) -> Int ! {} }\nimpl Go[Int] { fn go(x) { spin() } }\n",
+        // A projection that settles to a plain concrete type is accepted.
+        "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\nimpl Src[Int] { type Out = String\n  fn make(x) { \"a\" } }\ntotal fn f(x: a, y: a::Out) -> String where Src[a, Out = String] { y }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Ap[a] { total fn ap(x: a, y: b) -> b }\nimpl Ap[Int] { fn ap(x, y) { y } }\ntotal fn t() -> Int { ap(1, spin)() }\n",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Ap[a] { total fn ap(x: a, y: b) -> b }\ntotal fn t(x: a) -> Int where Ap[a] { ap(x, spin)() }\n",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "trait Go[a] { fn go(x: a) -> Int ! {} }\nimpl Go[Int] { fn go(x) { x } }\ntotal fn t() -> Int { go(1) }\n",
+        &["t"],
+        Some(SeedKind::TraitMethod),
+    );
+    // An opaque written type that settles to a function type or error type reports
+    // `opaque_written_type`, while a settled plain type is accepted.
+    {
+        use std::collections::HashMap;
+        use ker::infer::WrittenTy;
+        use ker::span::Span;
+        let (checked, _) = check_labels_off("fn main() -> Int { 0 }\n");
+        let empty = HashMap::new();
+        let source = checked.resolved.modules[checked.resolved.entry_module()].source;
+        let mut g = Graph::new();
+        let mut ctx = QualCtx {
+            r: &checked.resolved,
+            t: &checked.typed,
+            gen_map: &empty,
+            must_finish: QId::FINISHES,
+            source,
+            span: Span::new(0, 1),
+            line: 1,
+            decl_args: None,
+        };
+        let fn_ty = Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty));
+        let err_fn = qualify_ty(&fn_ty, Some(&WrittenTy::Opaque(fn_ty.clone())), &mut ctx, &mut g)
+            .expect_err("opaque function type must report");
+        assert_eq!(err_fn.kind, "opaque_written_type");
+        let err_err = qualify_ty(&Ty::int(), Some(&WrittenTy::Opaque(Ty::Error)), &mut ctx, &mut g)
+            .expect_err("opaque error type must report");
+        assert_eq!(err_err.kind, "opaque_written_type");
+        let ok_plain = qualify_ty(&Ty::int(), Some(&WrittenTy::Opaque(Ty::int())), &mut ctx, &mut g)
+            .expect("opaque plain type is accepted");
+        assert!(!ok_plain.contains_fn());
+    }
+}
+
+#[test]
+fn impl_with_bounds_and_supertraits() {
+    assert_objection(
+        "trait Go[a] { fn go(x: a) -> Int }\nimpl Go[Array[b]] where Go[b] { total fn go(xs) { var n = 0; for x in xs { n += go(x) }; n } }\n",
+        &["Go.go"],
+        Some(SeedKind::TraitMethod),
+    );
+    assert_objection(
+        "trait Run[a] { total fn run(x: a) -> Int }\ntrait Go[a] { fn go(x: a) -> Int }\ntrait Sup[a] : Run[a], Go[a] { total fn sup(x: a) -> Int }\ntotal fn t(x: a) -> Int where Sup[a] { go(x) }\n",
+        &["t"],
+        Some(SeedKind::TraitMethod),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\ntrait Go[a] { fn go(x: a) -> Int }\ntrait Sup[a] : Run[a], Go[a] { total fn sup(x: a) -> Int }\nimpl Run[Int] { fn run(x) { x } }\nimpl Go[Int] { total fn go(x) { spin() } }\nimpl Sup[Int] { fn sup(x) { run(x) } }\ntotal fn t() -> Int { sup(1) }\n",
+        &["Go.go"],
+        Some(SeedKind::While),
+    );
+    for src in [
+        "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[Int] { fn run(x) { x } }\nimpl Run[Array[b]] where Run[b] { fn run(xs) { var n = 0; for x in xs { n += run(x) }; n } }\ntotal fn t() -> Int { run([[1], [2]]) }\n",
+        "trait Go[a] { fn go(x: a) -> Int }\nimpl Go[Array[b]] where Go[b] { fn go(xs) { var n = 0; for x in xs { n += go(x) }; n } }\n",
+        "trait Run[a] { total fn run(x: a) -> Int }\ntrait Go[a] { fn go(x: a) -> Int }\ntrait Sup[a] : Run[a], Go[a] { total fn sup(x: a) -> Int }\ntotal fn t(x: a) -> Int where Sup[a] { run(x) + sup(x) }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+}
+
+#[test]
+fn effects_clauses_and_function_labels_in_trait_methods() {
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\neffect Ask { ask() -> Int }\ntrait Q[a] { total fn q(x: a) -> Int ! Ask }\nimpl Q[Int] { fn q(x) { ask() + x } }\ntotal fn go2() -> Int { handle q(1) { ask() => resume(spin()) } }\n",
+        &["go2"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "effect Ask { ask() -> Int }\ntrait Go[a] { fn go(x: a) -> Int }\nimpl Go[Int] { fn go(x) { x } }\ntotal fn go2() -> Int { handle ask() { ask() => resume(go(1)) } }\n",
+        &["go2"],
+        Some(SeedKind::TraitMethod),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Pf[a] { total fn pf(x: a) -> Int ! Throw[total () -> Int] }\nimpl Pf[Int] { fn pf(x) { throw(spin) } }\n",
+        &["Pf.pf"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "trait Pf[a] { total fn pf(x: a) -> Int ! Throw[() -> Int] }\nimpl Pf[Int] { fn pf(x) { throw(fn() { 1 }) } }\ntotal fn t() -> Int { match attempt(fn() { pf(1) }) { Ok(x) => x, Err(g) => g() } }\n",
+        &["t"],
+        Some(SeedKind::WrittenFn),
+    );
+    for src in [
+        "effect Ask { ask() -> Int }\ntrait Q[a] { total fn q(x: a) -> Int ! Ask }\nimpl Q[Int] { fn q(x) { ask() + x } }\ntotal fn go2() -> Int { handle q(1) { ask() => resume(1) } }\n",
+        "trait Pa[a] { total fn pa(x: a) -> Int ! Throw[String] }\nimpl Pa[Int] { fn pa(x) { throw(\"a\") } }\ntotal fn t() -> Int { match attempt(fn() { pa(1) }) { Ok(x) => x, Err(e) => 0 } }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+}
+
+#[test]
+fn error_conversions_without_functions() {
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntype E = E(Int)\nimpl ToError[E] { fn to_error(self) { to_error(\"{spin()}\") } }\ntotal fn t(r: Result[Int, E]) -> Int ! Throw[Error] { r? }\n",
+        &["ToError.to_error"],
+        Some(SeedKind::While),
+    );
+    for src in [
+        "type E = E(Int)\nimpl ToError[E] { fn to_error(self) { to_error(\"e\") } }\ntotal fn t(r: Result[Int, E]) -> Int ! Throw[Error] { r? }\n",
+        "type E = E(Int)\nimpl ToError[E] { fn to_error(self) { to_error(\"e\") } }\nfn thrower(c: E) -> Int ! Throw[E] { throw(c) }\ntotal fn t(c: E) -> Int ! Throw[Error] { throw(c) }\nfn u(c: E) -> Int ! Throw[Error] { thrower(c) }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+}
+
+#[test]
+fn inherited_associated_type_reports_at_subtrait_method_when_mentioned() {
+    let total_looping = "\
+fn latent() -> Int { while false {}; 4 }
+trait Origin[a] { type Product
+  total fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { total fn fetch_again(x: a) -> Product }
+impl Origin[Int] { type Product = total () -> Int
+  fn fetch(x) { fn() { x } } }
+impl Derived[Int] { fn fetch_again(x) { latent } }
+";
+    let total_finishing = "\
+trait Origin[a] { type Product
+  total fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { total fn fetch_again(x: a) -> Product }
+impl Origin[Int] { type Product = total () -> Int
+  fn fetch(x) { fn() { x } } }
+impl Derived[Int] { fn fetch_again(x) { fn() { x } } }
+";
+    let plain_looping = "\
+fn latent() -> Int { while false {}; 4 }
+trait Origin[a] { type Product
+  total fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { total fn fetch_again(x: a) -> Product }
+impl Origin[Int] { type Product = () -> Int
+  fn fetch(x) { fn() { x } } }
+impl Derived[Int] { fn fetch_again(x) { latent } }
+";
+    assert_eq!(reports(total_looping), [("inherited_assoc_type", 7)]);
+    assert_eq!(reports(total_finishing), [("inherited_assoc_type", 6)]);
+    assert_eq!(reports(plain_looping), [("inherited_assoc_type", 7)]);
+
+    // A subtrait method whose signature does not mention the supertrait's
+    // associated type does not read it and is accepted.
+    let unmentioned = "\
+trait Origin[a] { type Product
+  total fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { total fn count(x: a) -> Int }
+impl Origin[Int] { type Product = total () -> Int
+  fn fetch(x) { fn() { x } } }
+impl Derived[Int] { fn count(x) { x } }
+";
+    let (_, s) = check_labels_off(unmentioned);
+    assert!(s.is_accepted(), "{s:?}");
+}
+
+#[test]
+fn impl_method_written_row_reports_when_unrecorded_and_checks_marks_when_recorded() {
+    // An impl method that writes an effect row without `total` has no recorded
+    // written row and reports `impl_method_written_row`.
+    let by_trait_throw = "\
+fn spin() -> Int { while false {}; 1 }
+trait Pf[a] { total fn pf(x: a) -> Int ! Throw[() -> Int] }
+impl Pf[Int] { fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
+";
+    assert_eq!(reports(by_trait_throw), [("impl_method_written_row", 3)]);
+
+    let plain_trait_throw = "\
+fn spin() -> Int { while false {}; 1 }
+trait Pf[a] { fn pf(x: a) -> Int ! Throw[() -> Int] }
+impl Pf[Int] { fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
+";
+    assert_eq!(reports(plain_trait_throw), [("impl_method_written_row", 3)]);
+
+    // When the impl method writes `total`, its written row is recorded and its
+    // marks are enforced.
+    let written_total_throw = "\
+fn spin() -> Int { while false {}; 1 }
+trait Pf[a] { fn pf(x: a) -> Int ! Throw[() -> Int] }
+impl Pf[Int] { total fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
+";
+    assert_objection(written_total_throw, &["Pf.pf"], Some(SeedKind::While));
+
+    let written_total_by_trait_throw = "\
+fn spin() -> Int { while false {}; 1 }
+trait Pf[a] { total fn pf(x: a) -> Int ! Throw[() -> Int] }
+impl Pf[Int] { total fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
+";
+    assert_objection(written_total_by_trait_throw, &["Pf.pf"], Some(SeedKind::While));
+
+    // Same pair for a written `Diverge` label on an impl method.
+    let by_trait_diverge = "\
+trait Run[a] { total fn run(x: a) -> Int }
+impl Run[Int] { fn run(x) -> Int ! {Diverge} { x } }
+";
+    assert_eq!(reports(by_trait_diverge), [("impl_method_written_row", 2)]);
+
+    let written_total_diverge = "\
+trait Run[a] { total fn run(x: a) -> Int }
+impl Run[Int] { total fn run(x) -> Int ! {Diverge} { x } }
+";
+    assert_objection(written_total_diverge, &["Run.run"], Some(SeedKind::WrittenDiverge));
+}
+
+#[test]
+fn asserts_in_methods_and_tests_calling_program_impl_methods() {
+    use ker::termination::judge::{CheckKind, OwnerKind};
+
+    // An `assert` in an impl method that runs a loop objects as `<assert>`
+    // enclosed in the method.
+    let assert_in_impl = "\
+fn spin() -> Int { while false {}; 1 }
+trait Run[a] { fn run(x: a) -> Int }
+impl Run[Int] { fn run(x) { assert spin() == 1; x } }
+";
+    let (_, s) = check_labels_off(assert_in_impl);
+    assert!(s.unsupported.is_empty(), "{s:?}");
+    assert_eq!(s.objections.len(), 1, "{s:?}");
+    assert_eq!(s.objections[0].owner_name(), "<assert>");
+    assert_eq!(
+        s.objections[0].owner,
+        OwnerKind::Check {
+            kind: CheckKind::Assert,
+            enclosing: Some(Box::new(OwnerKind::method("Run", "run"))),
+        }
+    );
+    assert_eq!(s.objections[0].seed.kind, SeedKind::While);
+
+    // An `assert` in a trait default body that runs a loop objects as `<assert>`
+    // enclosed in the default method.
+    let assert_in_default = "\
+fn spin() -> Int { while false {}; 1 }
+trait Dflt[a] {
+  fn basis(x: a) -> Int
+  fn twice(x: a) -> Int { assert spin() == 1; basis(x) }
+}
+";
+    let (_, s) = check_labels_off(assert_in_default);
+    assert!(s.unsupported.is_empty(), "{s:?}");
+    assert_eq!(s.objections.len(), 1, "{s:?}");
+    assert_eq!(s.objections[0].owner_name(), "<assert>");
+    assert_eq!(
+        s.objections[0].owner,
+        OwnerKind::Check {
+            kind: CheckKind::Assert,
+            enclosing: Some(Box::new(OwnerKind::method("Dflt", "twice"))),
+        }
+    );
+    assert_eq!(s.objections[0].seed.kind, SeedKind::While);
+
+    // A `test` calling a looping impl of a `total` trait method produces one
+    // objection naming the method, without naming the test.
+    let test_calls_total_impl = "\
+fn spin() -> Int { while false {}; 1 }
+trait Run[a] { total fn run(x: a) -> Int }
+impl Run[Int] { fn run(x) { spin() } }
+test \"calls total impl method\" { let _ = run(1) }
+";
+    let (_, s) = check_labels_off(test_calls_total_impl);
+    assert!(s.unsupported.is_empty(), "{s:?}");
+    assert_eq!(s.objections.len(), 1, "{s:?}");
+    assert_eq!(s.objections[0].owner_name(), "Run.run");
+    assert_eq!(s.objections[0].owner, OwnerKind::method("Run", "run"));
+    assert_eq!(s.objections[0].seed.kind, SeedKind::While);
 }

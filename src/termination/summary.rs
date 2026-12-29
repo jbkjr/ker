@@ -303,7 +303,16 @@ pub fn apply_summary(
     }
 }
 
-fn init_decl_params(param_kinds: &[Kind], cg: &mut Graph) -> (Vec<(u32, Kind)>, QArgs) {
+/// Build `(param_idx, kind)` pairs and `QArgs` for the quantified variables of
+/// a declaration. When `row_sink` is `Some((sink, span))`, every
+/// `Kind::EffectRow` variable's qualifier node gets an edge into `sink` (used
+/// when checking an impl's method or a default body against its trait
+/// declaration).
+pub fn init_decl_params(
+    param_kinds: &[Kind],
+    row_sink: Option<(QId, Span)>,
+    cg: &mut Graph,
+) -> (Vec<(u32, Kind)>, QArgs) {
     let mut params = Vec::with_capacity(param_kinds.len());
     let mut nodes = Vec::with_capacity(param_kinds.len());
     let mut tys = Vec::with_capacity(param_kinds.len());
@@ -313,10 +322,16 @@ fn init_decl_params(param_kinds: &[Kind], cg: &mut Graph) -> (Vec<(u32, Kind)>, 
         tys.push(Ty::Gen(idx));
         match kind {
             Kind::Type => nodes.push(QArg::Ty(QTy::Param(idx))),
-            Kind::EffectRow => nodes.push(QArg::EffectRow(
-                cg.fresh(),
-                Rc::new(ERow { labels: Vec::new(), tail: Some(idx) }),
-            )),
+            Kind::EffectRow => {
+                let q = cg.fresh();
+                if let Some((sink, span)) = row_sink {
+                    cg.edge(q, sink, EdgeWhy::WrittenMark(span));
+                }
+                nodes.push(QArg::EffectRow(
+                    q,
+                    Rc::new(ERow { labels: Vec::new(), tail: Some(idx) }),
+                ));
+            }
             Kind::RecordRow => nodes.push(QArg::RecordRow(QRow {
                 fields: BTreeMap::new(),
                 tail: Some(idx),
@@ -384,18 +399,24 @@ struct FnDeclSpec<'a> {
     name_span: Span,
 }
 
-/// Build the solved summary of a bodyless callable (a library function, a
-/// built-in, or a trait method) from its declared scheme and written marks.
-fn build_fn_decl_summary(
+/// Read the qualified interface type of a declared callable (a library
+/// function, a built-in, or a trait method) at `decl_args`, holding its written
+/// marks and (when `total`) its own qualifier against `sink`.
+///
+/// A `total` declaration with a closed row gets a fresh own qualifier with an
+/// edge into `sink`, never `QId::FINISHES`: `Graph::edge` drops edges into
+/// `FINISHES`, whereas fitting an impl's method or a default body into the
+/// declared type needs its own qualifier to flow into `sink`. For a caller's
+/// summary nothing flows into that node and the summary is unchanged.
+fn read_fn_decl(
     r: &Resolved,
     t: &Typed,
-    spec: FnDeclSpec<'_>,
+    spec: &FnDeclSpec<'_>,
+    decl_args: &QArgs,
+    sink: QId,
     line: usize,
-) -> Result<Summary, Unsupported> {
-    let mut cg = Graph::new();
-    let sink = cg.fresh();
-    let (params, decl_args) = init_decl_params(spec.param_kinds, &mut cg);
-
+    cg: &mut Graph,
+) -> Result<QTy, Unsupported> {
     let mut qparams = Vec::with_capacity(spec.param_tys.len());
     for ((pt, wp), &pspan) in spec
         .param_tys
@@ -411,9 +432,9 @@ fn build_fn_decl_summary(
             source: spec.source,
             span: pspan,
             line,
-            decl_args: Some(&decl_args),
+            decl_args: Some(decl_args),
         };
-        qparams.push(qualify_ty(pt, *wp, &mut ctx, &mut cg)?);
+        qparams.push(qualify_ty(pt, *wp, &mut ctx, cg)?);
     }
 
     let qret = {
@@ -425,9 +446,9 @@ fn build_fn_decl_summary(
             source: spec.source,
             span: spec.ret_span,
             line,
-            decl_args: Some(&decl_args),
+            decl_args: Some(decl_args),
         };
-        qualify_ty(spec.ret_ty, spec.wret, &mut ctx, &mut cg)?
+        qualify_ty(spec.ret_ty, spec.wret, &mut ctx, cg)?
     };
 
     let (own, qrow) = {
@@ -439,11 +460,18 @@ fn build_fn_decl_summary(
             source: spec.source,
             span: spec.row_span,
             line,
-            decl_args: Some(&decl_args),
+            decl_args: Some(decl_args),
         };
-        let qrow = Rc::new(qualify_effect_row(spec.row_ty, spec.wrow, &mut ctx, &mut cg)?);
+        let qrow = Rc::new(qualify_effect_row(spec.row_ty, spec.wrow, &mut ctx, cg)?);
         let mark = classify_written_mark(spec.is_total, spec.wrow, true)
             .map_err(|kind| Unsupported::new(kind, line))?;
+        let open_tail = match spec.wrow {
+            Some(wr) => wr.tail.clone(),
+            None => match spec.row_ty.row_parts().1 {
+                Ty::RowEmpty => None,
+                tail => Some(tail),
+            },
+        };
         let own = if !spec.is_total {
             let q = cg.fresh();
             let (kind, span) = if spec.wrow.is_some_and(|wr| wr.has_diverge) {
@@ -452,6 +480,10 @@ fn build_fn_decl_summary(
                 (spec.non_total_seed, spec.name_span)
             };
             cg.seed(q, SeedInfo { kind, source: spec.source, span });
+            if let Some(tail) = open_tail {
+                let row_q = ctx.decl_effect_row(&tail)?.0;
+                cg.edge(row_q, q, EdgeWhy::Call(spec.row_span));
+            }
             q
         } else if let Some(kind) = mark.seed {
             let q = cg.fresh();
@@ -460,23 +492,35 @@ fn build_fn_decl_summary(
                 cg.edge(q, sink, EdgeWhy::WrittenMark(spec.row_span));
             }
             q
-        } else if let Some(tail) = spec.wrow.and_then(|wr| wr.tail.as_ref()) {
-            ctx.decl_effect_row(tail)?.0
-        } else if spec.wrow.is_some() {
-            QId::FINISHES
+        } else if let Some(tail) = open_tail {
+            ctx.decl_effect_row(&tail)?.0
         } else {
-            // No written row: the declaration has the row inference gave it.
-            // An open one ends in one of the declaration's own effect-row
-            // parameters, and the function runs what that parameter stands for.
-            match spec.row_ty.row_parts().1 {
-                Ty::RowEmpty => QId::FINISHES,
-                tail => ctx.decl_effect_row(&tail)?.0,
-            }
+            let q = cg.fresh();
+            let span = if spec.wrow.is_some() { spec.row_span } else { spec.name_span };
+            cg.edge(q, sink, EdgeWhy::WrittenMark(span));
+            q
         };
         (own, qrow)
     };
 
-    let interface = QTy::Fn { params: qparams, ret: Box::new(qret), own, row: qrow };
+    Ok(QTy::Fn { params: qparams, ret: Box::new(qret), own, row: qrow })
+}
+
+/// Build the solved summary of a bodyless callable (a library function, a
+/// built-in, or a trait method) from its declared scheme and written marks.
+fn build_fn_decl_summary(
+    r: &Resolved,
+    t: &Typed,
+    spec: FnDeclSpec<'_>,
+    line: usize,
+) -> Result<Summary, Unsupported> {
+    let mut cg = Graph::new();
+    let sink = cg.fresh();
+    let (params, decl_args) = init_decl_params(spec.param_kinds, None, &mut cg);
+    let interface = read_fn_decl(r, t, &spec, &decl_args, sink, line, &mut cg)?;
+    let QTy::Fn { own, .. } = interface else {
+        unreachable!("read_fn_decl always returns QTy::Fn");
+    };
     finish_decl_summary(
         spec.origin,
         interface,
@@ -686,7 +730,7 @@ pub fn build_ctor_summary(
     let ti = r.ty(ci.type_id);
     let mut cg = Graph::new();
     let sink = cg.fresh();
-    let (params, decl_args) = init_decl_params(&ti.param_kinds, &mut cg);
+    let (params, decl_args) = init_decl_params(&ti.param_kinds, None, &mut cg);
 
     let empty_gen = HashMap::new();
     let ctx = QualCtx {
@@ -744,7 +788,7 @@ pub fn build_op_summary(
     };
     let mut cg = Graph::new();
     let sink = cg.fresh();
-    let (params, decl_args) = init_decl_params(&sc.kinds, &mut cg);
+    let (params, decl_args) = init_decl_params(&sc.kinds, None, &mut cg);
 
     let empty_gen = HashMap::new();
     let ctx = QualCtx {
@@ -796,17 +840,13 @@ pub fn build_op_summary(
     )
 }
 
-/// Build the solved summary of a trait method from its declared scheme
-/// (`Typed.method_schemes`) and written marks (`Typed.written_methods`).
-/// A method that is not `total` carries a `TraitMethod` seed on its own
-/// qualifier (or `WrittenDiverge` if its row names `Diverge`).
-pub fn build_method_summary(
-    r: &Resolved,
-    t: &Typed,
+fn method_decl_spec<'a>(
+    r: &'a Resolved,
+    t: &'a Typed,
     tr: TraitId,
     mi: u32,
     line: usize,
-) -> Result<Summary, Unsupported> {
+) -> Result<FnDeclSpec<'a>, Unsupported> {
     let ti = r.trait_(tr);
     let Some(m) = ti.methods.get(mi as usize) else {
         return Err(Unsupported::new("missing_trait_method", line));
@@ -829,29 +869,56 @@ pub fn build_method_summary(
     }
     let param_spans = m.params.iter().map(|(_, te)| te.span()).collect();
     let row_span = m.row.as_ref().map_or(m.span, |rw| rw.span);
-    build_fn_decl_summary(
-        r,
-        t,
-        FnDeclSpec {
-            origin: SummaryOrigin::Value(ValueRef::Method(tr, mi)),
-            param_kinds: &sc.kinds,
-            param_tys,
-            param_spans,
-            ret_ty,
-            ret_span: m.ret.span(),
-            row_ty,
-            wparams: wm.params.iter().map(Some).collect(),
-            wret: Some(&wm.ret),
-            is_total: m.is_total,
-            non_total_seed: SeedKind::TraitMethod,
-            wrow: wm.row.as_ref(),
-            row_span,
-            gen_map: HashMap::new(),
-            source: r.modules[ti.module].source,
-            name_span: m.span,
-        },
-        line,
-    )
+    Ok(FnDeclSpec {
+        origin: SummaryOrigin::Value(ValueRef::Method(tr, mi)),
+        param_kinds: &sc.kinds,
+        param_tys,
+        param_spans,
+        ret_ty,
+        ret_span: m.ret.span(),
+        row_ty,
+        wparams: wm.params.iter().map(Some).collect(),
+        wret: Some(&wm.ret),
+        is_total: m.is_total,
+        non_total_seed: SeedKind::TraitMethod,
+        wrow: wm.row.as_ref(),
+        row_span,
+        gen_map: HashMap::new(),
+        source: r.modules[ti.module].source,
+        name_span: m.span,
+    })
+}
+
+/// Read the declared type of trait method `(tr, mi)` at `decl_args`, holding
+/// its written marks and (when `total`) its own qualifier against `sink`.
+#[allow(clippy::too_many_arguments)]
+pub fn read_method_decl(
+    r: &Resolved,
+    t: &Typed,
+    tr: TraitId,
+    mi: u32,
+    decl_args: &QArgs,
+    sink: QId,
+    line: usize,
+    cg: &mut Graph,
+) -> Result<QTy, Unsupported> {
+    let spec = method_decl_spec(r, t, tr, mi, line)?;
+    read_fn_decl(r, t, &spec, decl_args, sink, line, cg)
+}
+
+/// Build the solved summary of a trait method from its declared scheme
+/// (`Typed.method_schemes`) and written marks (`Typed.written_methods`).
+/// A method that is not `total` carries a `TraitMethod` seed on its own
+/// qualifier (or `WrittenDiverge` if its row names `Diverge`).
+pub fn build_method_summary(
+    r: &Resolved,
+    t: &Typed,
+    tr: TraitId,
+    mi: u32,
+    line: usize,
+) -> Result<Summary, Unsupported> {
+    let spec = method_decl_spec(r, t, tr, mi, line)?;
+    build_fn_decl_summary(r, t, spec, line)
 }
 
 /// Instantiate a finalized [`Summary`] from an earlier group at a use site by
