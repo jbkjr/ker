@@ -10822,3 +10822,372 @@ impl Sub[Boxed[() -> Int ! {Eff[() -> Int], Eff[Int]}]] { fn get(x) { 1 } }
     let (_, s) = check_labels_off(src);
     assert!(s.is_accepted(), "expected accepted, got {s:?}");
 }
+
+#[test]
+fn iterable_goal_meets_given_iterator_and_item_tie() {
+    // Marked Iterator head behind an Iterable bound, through a generic function with `for`.
+    let head_bad = "\
+fn plain() -> Int { 1 }
+type Box1 = Box1(Int)
+type Step[t] = Step(t)
+impl Iterator[Step[total () -> Int]] {
+  type Item = Int
+  fn next(self) { let Step(f) = self; let _ = f(); None }
+}
+impl Iterable[Box1] {
+  type Item = Int
+  type Iter = Step[() -> Int]
+  fn iter(self) { Step(plain) }
+}
+fn walk_all(xs: c) -> Int where Iterable[c, Item = Int] { var n = 0; for x in xs { n += x }; n }
+fn go() -> Int { walk_all(Box1(1)) }
+";
+    assert_objection(head_bad, &["go"], Some(SeedKind::WrittenFn));
+
+    let head_ok = "\
+total fn ok() -> Int { 1 }
+type Box1 = Box1(Int)
+type Step[t] = Step(t)
+impl Iterator[Step[total () -> Int]] {
+  type Item = Int
+  fn next(self) { let Step(f) = self; let _ = f(); None }
+}
+impl Iterable[Box1] {
+  type Item = Int
+  type Iter = Step[total () -> Int]
+  fn iter(self) { Step(ok) }
+}
+fn walk_all(xs: c) -> Int where Iterable[c, Item = Int] { var n = 0; for x in xs { n += x }; n }
+fn go() -> Int { walk_all(Box1(1)) }
+";
+    assert!(check_labels_off(head_ok).1.is_accepted(), "expected accepted for total twin");
+
+    // Carrying collection whose Iterable impl names a marked Iterator head.
+    let carry_bad = "\
+fn plain() -> Int { 1 }
+type Bag[t] = Bag(t)
+type Step[t] = Step(t)
+impl Iterator[Step[total () -> Int]] {
+  type Item = Int
+  fn next(self) { let Step(f) = self; let _ = f(); None }
+}
+impl Iterable[Bag[() -> Int]] {
+  type Item = Int
+  type Iter = Step[() -> Int]
+  fn iter(self) { let Bag(f) = self; Step(f) }
+}
+fn walk_all(xs: c) -> Int where Iterable[c, Item = Int] { var n = 0; for x in xs { n += x }; n }
+fn go() -> Int { walk_all(Bag(plain)) }
+";
+    assert_objection(carry_bad, &["go"], Some(SeedKind::WrittenFn));
+
+    let carry_ok = "\
+total fn ok() -> Int { 1 }
+type Bag[t] = Bag(t)
+type Step[t] = Step(t)
+impl Iterator[Step[total () -> Int]] {
+  type Item = Int
+  fn next(self) { let Step(f) = self; let _ = f(); None }
+}
+impl Iterable[Bag[total () -> Int]] {
+  type Item = Int
+  type Iter = Step[total () -> Int]
+  fn iter(self) { let Bag(f) = self; Step(f) }
+}
+fn walk_all(xs: c) -> Int where Iterable[c, Item = Int] { var n = 0; for x in xs { n += x }; n }
+fn go() -> Int { walk_all(Bag(ok)) }
+";
+    assert!(check_labels_off(carry_ok).1.is_accepted(), "expected accepted for carrying total twin");
+
+    // `total fn next` behind an Iterable bound and its total twin.
+    let total_next_bad = head_bad.replace("fn next(self)", "total fn next(self)");
+    assert_objection(&total_next_bad, &["go"], Some(SeedKind::WrittenFn));
+    let total_next_ok = head_ok.replace("fn next(self)", "total fn next(self)");
+    assert!(
+        check_labels_off(&total_next_ok).1.is_accepted(),
+        "expected accepted for total fn next twin"
+    );
+
+    // Unmarked Iterator impl whose own bound is met by a marked impl, and its total twin.
+    let iter_bound_bad = "\
+fn plain() -> Int { 1 }
+type Box1 = Box1(Int)
+type Step[t] = Step(t)
+trait Call[a] { fn call(x: a) -> Int }
+impl Call[total () -> Int] { total fn call(x) { x() } }
+impl Iterator[Step[t]] where Call[t] {
+  type Item = Int
+  fn next(self) { let Step(f) = self; let _ = call(f); None }
+}
+impl Iterable[Box1] {
+  type Item = Int
+  type Iter = Step[() -> Int]
+  fn iter(self) { Step(plain) }
+}
+fn walk_all(xs: c) -> Int where Iterable[c, Item = Int] { var n = 0; for x in xs { n += x }; n }
+fn go() -> Int { walk_all(Box1(1)) }
+";
+    assert_objection(iter_bound_bad, &["go"], Some(SeedKind::WrittenFn));
+
+    let iter_bound_ok = "\
+total fn ok() -> Int { 1 }
+type Box1 = Box1(Int)
+type Step[t] = Step(t)
+trait Call[a] { fn call(x: a) -> Int }
+impl Call[total () -> Int] { total fn call(x) { x() } }
+impl Iterator[Step[t]] where Call[t] {
+  type Item = Int
+  fn next(self) { let Step(f) = self; let _ = call(f); None }
+}
+impl Iterable[Box1] {
+  type Item = Int
+  type Iter = Step[total () -> Int]
+  fn iter(self) { Step(ok) }
+}
+fn walk_all(xs: c) -> Int where Iterable[c, Item = Int] { var n = 0; for x in xs { n += x }; n }
+fn go() -> Int { walk_all(Box1(1)) }
+";
+    assert!(
+        check_labels_off(iter_bound_ok).1.is_accepted(),
+        "expected accepted for Iterator bound total twin"
+    );
+
+    // One-way Item tie: Iterator gives plain `() -> Int` while Iterable promises `total () -> Int`.
+    let item_bad = "\
+fn plain() -> Int { 1 }
+type Box1 = Box1(Int)
+type Step = Step(Int)
+impl Iterator[Step] {
+  type Item = () -> Int
+  fn next(self) { let Step(n) = self; if n == 0 { None } else { Some((plain, Step(0))) } }
+}
+impl Iterable[Box1] {
+  type Item = total () -> Int
+  type Iter = Step
+  fn iter(self) { Step(1) }
+}
+total fn run_total(k: total () -> Int) -> Int { k() }
+fn apply_each(xs: c, f: (a) -> Int) -> Int where Iterable[c, Item = a] {
+  var n = 0
+  for x in xs { n += f(x) }
+  n
+}
+fn go() -> Int { apply_each(Box1(1), run_total) }
+";
+    assert_objection(item_bad, &["go"], Some(SeedKind::WrittenFn));
+
+    // One-way Item tie in the safe direction: Iterator gives `total () -> Int` while Iterable writes `() -> Int`.
+    let item_weaker_ok = "\
+total fn ok() -> Int { 1 }
+type Box1 = Box1(Int)
+type Step = Step(Int)
+impl Iterator[Step] {
+  type Item = total () -> Int
+  fn next(self) { let Step(n) = self; if n == 0 { None } else { Some((ok, Step(0))) } }
+}
+impl Iterable[Box1] {
+  type Item = () -> Int
+  type Iter = Step
+  fn iter(self) { Step(1) }
+}
+fn run_plain(k: () -> Int) -> Int { k() }
+fn apply_each(xs: c, f: (a) -> Int) -> Int where Iterable[c, Item = a] {
+  var n = 0
+  for x in xs { n += f(x) }
+  n
+}
+fn go() -> Int { apply_each(Box1(1), run_plain) }
+";
+    assert!(
+        check_labels_off(item_weaker_ok).1.is_accepted(),
+        "expected accepted when Iterator::Item is total and Iterable::Item is plain"
+    );
+
+    // Library Cursor iterator with stronger Iterable::Item vs weaker Iterable::Item.
+    let lib_cursor_bad = "\
+use std::list::{List, Cons, Nil}
+fn plain() -> Int { 1 }
+total fn run_total(k: total () -> Int) -> Int { k() }
+type Box1 = Box1(Int)
+impl Iterable[Box1] {
+  type Item = total () -> Int
+  type Iter = Cursor[List[() -> Int]]
+  fn iter(self) { iter(Cons(plain, Nil)) }
+}
+fn apply_each(xs: c, f: (a) -> Int) -> Int where Iterable[c, Item = a] {
+  var n = 0
+  for x in xs { n += f(x) }
+  n
+}
+fn go() -> Int { apply_each(Box1(1), run_total) }
+";
+    assert_objection(lib_cursor_bad, &["go"], Some(SeedKind::WrittenFn));
+
+    let lib_cursor_ok = "\
+use std::list::{List, Cons, Nil}
+total fn ok() -> Int { 1 }
+fn run_plain(k: () -> Int) -> Int { k() }
+type Box1 = Box1(Int)
+impl Iterable[Box1] {
+  type Item = () -> Int
+  type Iter = Cursor[List[total () -> Int]]
+  fn iter(self) { iter(Cons(ok, Nil)) }
+}
+fn apply_each(xs: c, f: (a) -> Int) -> Int where Iterable[c, Item = a] {
+  var n = 0
+  for x in xs { n += f(x) }
+  n
+}
+fn go() -> Int { apply_each(Box1(1), run_plain) }
+";
+    assert!(
+        check_labels_off(lib_cursor_ok).1.is_accepted(),
+        "expected accepted for library Cursor weaker Iterable::Item twin"
+    );
+
+    // Through a local generic function.
+    let local_bad = "\
+fn plain() -> Int { 1 }
+type Box1 = Box1(Int)
+type Step[t] = Step(t)
+impl Iterator[Step[total () -> Int]] {
+  type Item = Int
+  fn next(self) { let Step(f) = self; let _ = f(); None }
+}
+impl Iterable[Box1] {
+  type Item = Int
+  type Iter = Step[() -> Int]
+  fn iter(self) { Step(plain) }
+}
+fn go() -> Int {
+  fn walk_all(xs: c) -> Int where Iterable[c, Item = Int] { var n = 0; for x in xs { n += x }; n }
+  walk_all(Box1(1))
+}
+";
+    assert_objection(local_bad, &["go"], Some(SeedKind::WrittenFn));
+
+    let local_ok = "\
+total fn ok() -> Int { 1 }
+type Box1 = Box1(Int)
+type Step[t] = Step(t)
+impl Iterator[Step[total () -> Int]] {
+  type Item = Int
+  fn next(self) { let Step(f) = self; let _ = f(); None }
+}
+impl Iterable[Box1] {
+  type Item = Int
+  type Iter = Step[total () -> Int]
+  fn iter(self) { Step(ok) }
+}
+fn go() -> Int {
+  fn walk_all(xs: c) -> Int where Iterable[c, Item = Int] { var n = 0; for x in xs { n += x }; n }
+  walk_all(Box1(1))
+}
+";
+    assert!(check_labels_off(local_ok).1.is_accepted(), "expected accepted for local generic twin");
+
+    // Through a trait's default body with Iterable as a supertrait.
+    let default_bad = "\
+fn plain() -> Int { 1 }
+type Box1 = Box1(Int)
+type Step[t] = Step(t)
+impl Iterator[Step[total () -> Int]] {
+  type Item = Int
+  fn next(self) { let Step(f) = self; let _ = f(); None }
+}
+impl Iterable[Box1] {
+  type Item = Int
+  type Iter = Step[() -> Int]
+  fn iter(self) { Step(plain) }
+}
+trait Count[a] : Iterable[a] { fn count_all(self: a) -> Int { var n = 0; for x in self { n += 1 }; n } }
+impl Count[Box1] {}
+fn go() -> Int { count_all(Box1(1)) }
+";
+    assert_eq!(reports(default_bad), [("derived_fn_instance", 15)]);
+
+    let default_ok = "\
+fn plain() -> Int { 1 }
+type Box1 = Box1(Int)
+type Step[t] = Step(t)
+impl Iterator[Step[t]] {
+  type Item = Int
+  fn next(self) { None }
+}
+impl Iterable[Box1] {
+  type Item = Int
+  type Iter = Step[() -> Int]
+  fn iter(self) { Step(plain) }
+}
+trait Count[a] : Iterable[a] { fn count_all(self: a) -> Int { var n = 0; for x in self { n += 1 }; n } }
+impl Count[Box1] {}
+fn go() -> Int { count_all(Box1(1)) }
+";
+    assert!(check_labels_off(default_ok).1.is_accepted(), "expected accepted for default body twin");
+
+    // Through an impl with an Iterable bound.
+    let impl_bound_bad = "\
+fn plain() -> Int { 1 }
+type Box1 = Box1(Int)
+type Step[t] = Step(t)
+impl Iterator[Step[total () -> Int]] {
+  type Item = Int
+  fn next(self) { let Step(f) = self; let _ = f(); None }
+}
+impl Iterable[Box1] {
+  type Item = Int
+  type Iter = Step[() -> Int]
+  fn iter(self) { Step(plain) }
+}
+type Wrap[a] = Wrap(a)
+trait Work[a] { fn work(x: a) -> Int }
+impl Work[Wrap[a]] where Iterable[a, Item = Int] {
+  fn work(x) { let Wrap(xs) = x; var n = 0; for y in xs { n += y }; n }
+}
+fn go() -> Int { work(Wrap(Box1(1))) }
+";
+    assert_eq!(reports(impl_bound_bad), [("derived_fn_instance", 18)]);
+
+    let impl_bound_ok = "\
+fn plain() -> Int { 1 }
+type Box1 = Box1(Int)
+type Step[t] = Step(t)
+impl Iterator[Step[t]] {
+  type Item = Int
+  fn next(self) { None }
+}
+impl Iterable[Box1] {
+  type Item = Int
+  type Iter = Step[() -> Int]
+  fn iter(self) { Step(plain) }
+}
+type Wrap[a] = Wrap(a)
+trait Work[a] { fn work(x: a) -> Int }
+impl Work[Wrap[a]] where Iterable[a, Item = Int] {
+  fn work(x) { let Wrap(xs) = x; var n = 0; for y in xs { n += y }; n }
+}
+fn go() -> Int { work(Wrap(Box1(1))) }
+";
+    assert!(
+        check_labels_off(impl_bound_ok).1.is_accepted(),
+        "expected accepted for impl Iterable bound twin"
+    );
+
+    // Unmarked iterator holding a plain function with nothing requiring termination.
+    let unmarked_ok = "\
+type Box1 = Box1(Int)
+type Step[t] = Step(t)
+impl Iterator[Step[() -> Int]] {
+  type Item = Int
+  fn next(self) { let Step(f) = self; let _ = f(); None }
+}
+impl Iterable[Box1] {
+  type Item = Int
+  type Iter = Step[() -> Int]
+  fn iter(self) { Step(fn() { 1 }) }
+}
+fn walk_all(xs: c) -> Int where Iterable[c, Item = Int] { var n = 0; for x in xs { n += x }; n }
+fn go() -> Int { walk_all(Box1(1)) }
+";
+    assert!(check_labels_off(unmarked_ok).1.is_accepted(), "expected accepted for unmarked iterator");
+}

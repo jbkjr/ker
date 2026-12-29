@@ -9,8 +9,8 @@ use std::rc::Rc;
 use crate::ast::{ItemKind, NodeId};
 use crate::ids::{ImplId, TraitId, TypeId};
 use crate::infer::{
-    answer, builtin_assoc, builtin_instance, shows_with, with_supers, Answer, By, Reach, SiteProof,
-    Typed, MAX_GOAL_STEPS,
+    answer, assoc_gives, builtin_assoc, builtin_instance, shows_with, with_supers, Answer, By,
+    Reach, SiteProof, Typed, MAX_GOAL_STEPS,
 };
 use crate::resolve::{Resolved, UseAt};
 use crate::span::{SourceId, SourceMap, Span};
@@ -519,32 +519,84 @@ pub fn read_builtin_assoc(
     Ok((q_assoc, identity(&concrete)))
 }
 
-fn link_both(a: &QTy, b: &QTy, ctx: &QualCtx<'_>, g: &mut Graph) -> Result<(), Unsupported> {
-    sub(a, b, Dir::Both, &ctx.t.param_flow, EdgeWhy::WrittenMark(ctx.span), g)
+fn link_dir(
+    actual: &QTy,
+    expected: &QTy,
+    dir: Dir,
+    ctx: &QualCtx<'_>,
+    g: &mut Graph,
+) -> Result<(), Unsupported> {
+    sub(actual, expected, dir, &ctx.t.param_flow, EdgeWhy::WrittenMark(ctx.span), g)
         .map_err(|kind| Unsupported::new(kind, ctx.line))
+}
+
+fn link_both(a: &QTy, b: &QTy, ctx: &QualCtx<'_>, g: &mut Graph) -> Result<(), Unsupported> {
+    link_dir(a, b, Dir::Both, ctx, g)
+}
+
+/// Associated type names declared by both `from_tr` and `to_tr`.
+fn shared_assoc_names(r: &Resolved, from_tr: TraitId, to_tr: TraitId) -> Vec<String> {
+    let to_assocs = &r.trait_(to_tr).assoc_types;
+    r.trait_(from_tr)
+        .assoc_types
+        .iter()
+        .filter(|name| to_assocs.contains(name))
+        .cloned()
+        .collect()
+}
+
+/// Internal worklist entry for [`meet_goals`], carrying the flow direction for
+/// each associated-type link (`Dir::Both` for equations on a goal;
+/// `Dir::Forward` from a given trait's shared associated type into the giving
+/// instance's).
+struct WorkGoal {
+    tr: TraitId,
+    ty: Ty,
+    at: QTy,
+    assoc: Vec<(String, QTy, Dir)>,
+}
+
+impl From<Goal> for WorkGoal {
+    fn from(goal: Goal) -> Self {
+        Self {
+            tr: goal.tr,
+            ty: goal.ty,
+            at: goal.at,
+            assoc: goal.assoc.into_iter().map(|(n, q)| (n, q, Dir::Both)).collect(),
+        }
+    }
 }
 
 /// Meet the trait goals of a use against `sink`, linking each carrying goal
 /// with the selected impl's written head and associated types (or built-in
-/// instance), following the impl's own scheme goals, and checking unseen
-/// marked impls.
+/// instance), following the impl's own scheme goals and every goal an
+/// answering instance gives at one of its associated types (`assoc_gives`),
+/// and checking unseen marked impls.
 ///
 /// Every impl of the program is walked and held to its declaration whether
 /// used or not, and every use reads the trait declaration. What use and impl
 /// communicate beyond the declaration stands in the impl's written head and
 /// written associated types:
 /// - A goal whose type and associated types carry no qualifier is dropped
-///   unless an unseen marked impl could run behind it (`derived_fn_instance`).
+///   unless an unseen marked impl could run behind it (`derived_fn_instance`),
+///   except that a goal whose trait gives another trait at an associated type
+///   (`assoc_gives`) still queues that given goal whenever an impl or built-in
+///   instance answers, while treating the giving goal itself as a non-carrying
+///   goal.
 /// - An impl's head arguments are qualified once, its written head and named
-///   associated types are linked in both directions (`Dir::Both`) against the
-///   use's nodes with marks held against `sink`, and its own scheme goals are
-///   queued. For `Display`, the two unseen-impl checks (`Display` via `Show`,
-///   and `Show` behind `Display`) are also asked.
+///   associated types are linked against the use's nodes with marks held
+///   against `sink`, and its own scheme goals are queued. For `Display`, the
+///   two unseen-impl checks (`Display` via `Show`, and `Show` behind
+///   `Display`) are also asked.
+/// - Where an impl or built-in instance answers a trait with `assoc_gives`,
+///   the associated type it writes (read once if the goal also names it) is
+///   queued as the given trait's goal, with each shared associated type tied
+///   forward from the given trait's instance into the giving instance's.
 /// - A built-in instance links its associated types (`read_builtin_assoc`) and
 ///   queues the goals it needs (`builtin_instance`) at `at`'s own nodes.
 /// - A derived instance at a carrying type reports `derived_fn_instance`.
 /// - A goal with no single instance answer (met by an enclosing bound) reports
-///   `bound_fn_type`.
+///   `bound_fn_type` when carrying, and gives nothing when not carrying.
 /// - Exceeding `state.limit` reports `bound_goal_limit`.
 ///
 /// Records every linked impl under `proof_key` in `state.met_proofs` for the
@@ -558,7 +610,7 @@ pub fn meet_goals(
     state: &mut GoalState,
     g: &mut Graph,
 ) -> Result<(), Unsupported> {
-    let mut work: VecDeque<Goal> = goals.into();
+    let mut work: VecDeque<WorkGoal> = goals.into_iter().map(WorkGoal::from).collect();
     let mut linked_impls: HashSet<ImplId> = HashSet::new();
     let mut steps = 0usize;
 
@@ -568,8 +620,9 @@ pub fn meet_goals(
             return Err(Unsupported::new("bound_goal_limit", ctx.line));
         }
         let goal_ty = zonk_ty(ctx.t, &goal.ty);
-        let carries = goal.at.contains_fn() || goal.assoc.iter().any(|(_, q)| q.contains_fn());
-        if !carries {
+        let carries = goal.at.contains_fn() || goal.assoc.iter().any(|(_, q, _)| q.contains_fn());
+        let gives_assoc = assoc_gives(ctx.r, goal.tr);
+        if !carries && gives_assoc.is_empty() {
             match state.may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty) {
                 Ok(true) => return Err(Unsupported::new("derived_fn_instance", ctx.line)),
                 Ok(false) => continue,
@@ -602,17 +655,69 @@ pub fn meet_goals(
                     &mut arg_ctx,
                     g,
                 )?;
-                let head_q = read_impl_head(ctx.r, ctx.t, imp, &imp_qargs, sink, ctx.line, g)?;
-                link_both(&head_q, &goal.at, ctx, g)?;
-                for (name, assoc_q) in &goal.assoc {
-                    let (written_assoc, _) =
+                let mut assoc_cache: HashMap<String, QTy> = HashMap::new();
+                let mut read_assoc = |name: &str, g: &mut Graph| -> Result<QTy, Unsupported> {
+                    if let Some(q) = assoc_cache.get(name) {
+                        return Ok(q.clone());
+                    }
+                    let (q, _) =
                         read_impl_assoc(ctx.r, ctx.t, imp, name, &imp_qargs, sink, ctx.line, g)?;
-                    link_both(&written_assoc, assoc_q, ctx, g)?;
-                }
-                linked_impls.insert(imp);
+                    assoc_cache.insert(name.to_string(), q.clone());
+                    Ok(q)
+                };
 
-                let sub_goals = scheme_goals(head_sc, &imp_args, &imp_qargs, &mut arg_ctx, g)?;
-                work.extend(sub_goals);
+                if carries {
+                    let head_q =
+                        read_impl_head(ctx.r, ctx.t, imp, &imp_qargs, sink, ctx.line, g)?;
+                    link_both(&head_q, &goal.at, ctx, g)?;
+                    for (name, assoc_q, dir) in &goal.assoc {
+                        let written_assoc = read_assoc(name, g)?;
+                        link_dir(&written_assoc, assoc_q, *dir, ctx, g)?;
+                    }
+                    linked_impls.insert(imp);
+
+                    let sub_goals =
+                        scheme_goals(head_sc, &imp_args, &imp_qargs, &mut arg_ctx, g)?;
+                    work.extend(sub_goals.into_iter().map(WorkGoal::from));
+                } else {
+                    if state.marked_impls.contains(&imp) {
+                        return Err(Unsupported::new("derived_fn_instance", ctx.line));
+                    }
+                    for (bt, bty) in impl_scheme_type_goals(ctx.t, imp, &imp_args) {
+                        match state.may_run_marked(ctx.r, ctx.t, bt, &bty) {
+                            Ok(true) => {
+                                return Err(Unsupported::new("derived_fn_instance", ctx.line))
+                            }
+                            Ok(false) => {}
+                            Err(kind) => return Err(Unsupported::new(kind, ctx.line)),
+                        }
+                    }
+                }
+
+                for (given_tr, assoc_name) in &gives_assoc {
+                    let raw_assoc_ty = ctx
+                        .t
+                        .impl_assoc
+                        .get(&(imp, (*assoc_name).to_string()))
+                        .ok_or_else(|| Unsupported::new("missing_impl_assoc", ctx.line))?;
+                    let given_ty = zonk_ty(ctx.t, &raw_assoc_ty.instantiate(&imp_args));
+                    let given_at = read_assoc(assoc_name, g)?;
+                    let mut shared_assoc = Vec::new();
+                    for shared_name in shared_assoc_names(ctx.r, goal.tr, *given_tr) {
+                        let shared_q = read_assoc(&shared_name, g)?;
+                        shared_assoc.push((shared_name, shared_q, Dir::Forward));
+                    }
+                    for s in with_supers(ctx.r, *given_tr) {
+                        let assoc =
+                            if s == *given_tr { shared_assoc.clone() } else { Vec::new() };
+                        work.push_back(WorkGoal {
+                            tr: s,
+                            ty: given_ty.clone(),
+                            at: given_at.clone(),
+                            assoc,
+                        });
+                    }
+                }
 
                 match state.display_may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty, imp) {
                     Ok(true) => return Err(Unsupported::new("derived_fn_instance", ctx.line)),
@@ -621,63 +726,133 @@ pub fn meet_goals(
                 }
             }
             Some(Answer::Builtin(needs)) => {
-                for (name, assoc_q) in &goal.assoc {
-                    let (q_assoc, _) = read_builtin_assoc(
+                let mut assoc_cache: HashMap<String, QTy> = HashMap::new();
+                let at_for_builtin = if carries || builtin_template(&goal_ty, &goal.at).is_some() {
+                    goal.at.clone()
+                } else {
+                    let mut arg_ctx = QualCtx {
+                        r: ctx.r,
+                        t: ctx.t,
+                        gen_map: ctx.gen_map,
+                        must_finish: sink,
+                        source: ctx.source,
+                        span: ctx.span,
+                        line: ctx.line,
+                        decl_args: None,
+                    };
+                    qualify_ty(&goal_ty, None, &mut arg_ctx, g)?
+                };
+                let mut read_assoc = |name: &str, g: &mut Graph| -> Result<QTy, Unsupported> {
+                    if let Some(q) = assoc_cache.get(name) {
+                        return Ok(q.clone());
+                    }
+                    let (q, _) = read_builtin_assoc(
                         ctx.r,
                         ctx.t,
                         goal.tr,
                         name,
                         &goal_ty,
-                        &goal.at,
+                        &at_for_builtin,
                         sink,
                         ctx.source,
                         ctx.span,
                         ctx.line,
                         g,
                     )?;
-                    link_both(&q_assoc, assoc_q, ctx, g)?;
-                }
-                if !needs.is_empty() {
-                    let Some((tmpl_ty, at_args)) = builtin_template(&goal_ty, &goal.at) else {
-                        return Err(Unsupported::new("builtin_goal_mismatch", ctx.line));
-                    };
-                    let empty_gen = HashMap::new();
-                    let mut tmpl_ctx = QualCtx {
-                        r: ctx.r,
-                        t: ctx.t,
-                        gen_map: &empty_gen,
-                        must_finish: sink,
-                        source: ctx.source,
-                        span: ctx.span,
-                        line: ctx.line,
-                        decl_args: Some(&at_args),
-                    };
-                    let Some(tmpl_needs) = builtin_instance(ctx.r, goal.tr, &tmpl_ty) else {
-                        return Err(Unsupported::new("builtin_goal_mismatch", ctx.line));
-                    };
-                    if tmpl_needs.len() != needs.len() {
-                        return Err(Unsupported::new("builtin_goal_mismatch", ctx.line));
+                    assoc_cache.insert(name.to_string(), q.clone());
+                    Ok(q)
+                };
+
+                if carries {
+                    for (name, assoc_q, dir) in &goal.assoc {
+                        let q_assoc = read_assoc(name, g)?;
+                        link_dir(&q_assoc, assoc_q, *dir, ctx, g)?;
                     }
-                    for ((need_tr, need_ty), (tmpl_tr, tmpl_need_ty)) in
-                        needs.into_iter().zip(tmpl_needs)
-                    {
-                        if need_tr != tmpl_tr {
+                    if !needs.is_empty() {
+                        let Some((tmpl_ty, at_args)) = builtin_template(&goal_ty, &goal.at) else {
+                            return Err(Unsupported::new("builtin_goal_mismatch", ctx.line));
+                        };
+                        let empty_gen = HashMap::new();
+                        let mut tmpl_ctx = QualCtx {
+                            r: ctx.r,
+                            t: ctx.t,
+                            gen_map: &empty_gen,
+                            must_finish: sink,
+                            source: ctx.source,
+                            span: ctx.span,
+                            line: ctx.line,
+                            decl_args: Some(&at_args),
+                        };
+                        let Some(tmpl_needs) = builtin_instance(ctx.r, goal.tr, &tmpl_ty) else {
+                            return Err(Unsupported::new("builtin_goal_mismatch", ctx.line));
+                        };
+                        if tmpl_needs.len() != needs.len() {
                             return Err(Unsupported::new("builtin_goal_mismatch", ctx.line));
                         }
-                        let need_at = qualify_ty(&tmpl_need_ty, None, &mut tmpl_ctx, g)?;
-                        work.push_back(Goal {
-                            tr: need_tr,
-                            ty: zonk_ty(ctx.t, &need_ty),
-                            at: need_at,
-                            assoc: Vec::new(),
+                        for ((need_tr, need_ty), (tmpl_tr, tmpl_need_ty)) in
+                            needs.into_iter().zip(tmpl_needs)
+                        {
+                            if need_tr != tmpl_tr {
+                                return Err(Unsupported::new("builtin_goal_mismatch", ctx.line));
+                            }
+                            let need_at = qualify_ty(&tmpl_need_ty, None, &mut tmpl_ctx, g)?;
+                            work.push_back(WorkGoal {
+                                tr: need_tr,
+                                ty: zonk_ty(ctx.t, &need_ty),
+                                at: need_at,
+                                assoc: Vec::new(),
+                            });
+                        }
+                    }
+                } else {
+                    for (need_tr, need_ty) in needs {
+                        let need_ty = zonk_ty(ctx.t, &need_ty);
+                        match state.may_run_marked(ctx.r, ctx.t, need_tr, &need_ty) {
+                            Ok(true) => {
+                                return Err(Unsupported::new("derived_fn_instance", ctx.line))
+                            }
+                            Ok(false) => {}
+                            Err(kind) => return Err(Unsupported::new(kind, ctx.line)),
+                        }
+                    }
+                }
+
+                for (given_tr, assoc_name) in &gives_assoc {
+                    let given_ty = builtin_assoc(ctx.r, goal.tr, assoc_name, &goal_ty)
+                        .ok_or_else(|| Unsupported::new("missing_builtin_assoc", ctx.line))?;
+                    let given_ty = zonk_ty(ctx.t, &given_ty);
+                    let given_at = read_assoc(assoc_name, g)?;
+                    let mut shared_assoc = Vec::new();
+                    for shared_name in shared_assoc_names(ctx.r, goal.tr, *given_tr) {
+                        let shared_q = read_assoc(&shared_name, g)?;
+                        shared_assoc.push((shared_name, shared_q, Dir::Forward));
+                    }
+                    for s in with_supers(ctx.r, *given_tr) {
+                        let assoc =
+                            if s == *given_tr { shared_assoc.clone() } else { Vec::new() };
+                        work.push_back(WorkGoal {
+                            tr: s,
+                            ty: given_ty.clone(),
+                            at: given_at.clone(),
+                            assoc,
                         });
                     }
                 }
             }
             Some(Answer::Derived(..)) => {
+                if !carries {
+                    match state.may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty) {
+                        Ok(true) => return Err(Unsupported::new("derived_fn_instance", ctx.line)),
+                        Ok(false) => continue,
+                        Err(kind) => return Err(Unsupported::new(kind, ctx.line)),
+                    }
+                }
                 return Err(Unsupported::new("derived_fn_instance", ctx.line));
             }
             None => {
+                if !carries {
+                    continue;
+                }
                 return Err(Unsupported::new("bound_fn_type", ctx.line));
             }
         }
@@ -864,6 +1039,8 @@ fn display_may_run_marked_impl(
 /// - The impl, built-in needs, or derived impls and needs of [`answer`],
 ///   along with each selected impl's bounds and equation owners.
 /// - The trait's supertraits (`with_supers`) at the same type.
+/// - Every trait an impl or built-in answer gives at one of its associated
+///   types (`assoc_gives`, read via [`Typed::assoc_type`]).
 /// - Behind a derived answer at a type with a variable: every impl of that
 ///   data type (for `tr` and `shows_with(tr)` at the goal's own type; for
 ///   `shows_with(tr)` at each data type `reach_core` reaches with a variable
@@ -906,6 +1083,11 @@ fn search_marked_impls(
                 for (bt, bty) in impl_scheme_type_goals(t, imp, &args) {
                     work.push_back((bt, bty, proved));
                 }
+                for (given_tr, assoc_name) in assoc_gives(r, tr) {
+                    if let Some(assoc_ty) = t.assoc_type(r, tr, assoc_name, &ty) {
+                        work.push_back((given_tr, zonk_ty(t, &assoc_ty), proved));
+                    }
+                }
                 if enqueue_display_extra(r, t, marked, tr, &ty, imp, &mut work) {
                     return Ok(true);
                 }
@@ -913,6 +1095,11 @@ fn search_marked_impls(
             Some(Answer::Builtin(subs)) => {
                 for (st, sty) in subs {
                     work.push_back((st, zonk_ty(t, &sty), proved));
+                }
+                for (given_tr, assoc_name) in assoc_gives(r, tr) {
+                    if let Some(assoc_ty) = t.assoc_type(r, tr, assoc_name, &ty) {
+                        work.push_back((given_tr, zonk_ty(t, &assoc_ty), proved));
+                    }
                 }
             }
             Some(Answer::Derived(imps, subs)) => {

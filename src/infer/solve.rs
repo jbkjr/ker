@@ -144,6 +144,17 @@ pub(crate) fn shows_with(r: &Resolved, tr: TraitId) -> TraitId {
     gives(r, tr).find(|g| g.1 == Via::Parts).map_or(tr, |g| g.0)
 }
 
+/// The `(trait, associated type name)` pairs a dictionary of `tr` gives at an
+/// associated type ([`Via::Assoc`]): `Iterator` at `Iter` for `Iterable`.
+pub(crate) fn assoc_gives(r: &Resolved, tr: TraitId) -> Vec<(TraitId, &'static str)> {
+    gives(r, tr)
+        .filter_map(|(g, via)| match via {
+            Via::Assoc(name) => Some((g, name)),
+            Via::Type | Via::Parts => None,
+        })
+        .collect()
+}
+
 /// The method of trait `tr` that a call of method `m` of trait `called`
 /// runs, through an instance of `tr`: `m` itself when `called` is `tr`,
 /// and `show` when `called` shows with `tr` (`Display` on a type with a

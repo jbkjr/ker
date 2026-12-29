@@ -4014,13 +4014,14 @@ impl<'a> BodyWalker<'a> {
         };
         // When `Iterable[iter_ty]` is met by an enclosing `where` bound rather
         // than an impl (for any subject shape: a bare type variable, a nominal
-        // type `C`, or `C[a]`), `assoc_type` has no impl to read and `for_expr`
-        // records no `Iter` type. `Ty::unit()` stands for the unmentioned
-        // iterator type: any `Iter = ...` equation on the enclosing scheme is
-        // already checked by `names_fn_in_bounds` / `meet_scheme_goals`, any
-        // carrying `iter_ty` or `item_ty` stops with `bound_fn_type` in
-        // `Iterable.iter` before `Iterator.next` runs, and when neither carries
-        // a function type `Iterator.next` produces plain `QTy::Plain` while
+        // type `C`, or `C[a]`), `assoc_type` has no instance to read and
+        // `for_expr` records no `Iter` type. Whoever meets that `Iterable`
+        // bound meets the `Iterator` instance at its `Iter` (via `meet_goals`
+        // and `search_marked_impls`), so this body links nothing through the
+        // `Ty::unit()` stand-in: no `Iterator` impl can match `Unit` (orphan
+        // rules), any carrying `iter_ty` or `item_ty` stops with
+        // `bound_fn_type` in `Iterable.iter` before `Iterator.next` runs, and
+        // otherwise `Iterator.next` yields the item's node while
         // `SeedKind::ForLoop` is already seeded on `self.ambient`.
         let iterator_ty = self
             .t
@@ -4212,6 +4213,12 @@ fn is_prelude_dict(r: &Resolved, tid: TypeId) -> bool {
     r.modules[ti.module].is_std() && ti.name == "Dict"
 }
 
+/// Whether `tid` is one of `std`'s five finite collection types (`Range`,
+/// `List`, `Dict`, `SortedDict`, `Set`) whose `for` loops lower to a bounded
+/// counter or snapshot-array walk and finish without seeding
+/// [`SeedKind::ForLoop`] (alongside `Array` in [`BodyWalker::walk_for`]). Every
+/// other iterated type walks through `Iterable.iter` and `Iterator.next` with
+/// `SeedKind::ForLoop`.
 fn is_prelude_finite_collection(r: &Resolved, tid: TypeId) -> bool {
     let ti = r.ty(tid);
     r.modules[ti.module].is_std()
