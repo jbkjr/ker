@@ -293,7 +293,7 @@ test "attempt inverts ?" {
 
 ## 5. Contracts, Mathematical `total fn`, and Unified `test`
 
-- **`requires` / `ensures` / `invariant`:** Non-recursive O(1) pure predicates verified statically where possible and checked at runtime otherwise (`result` is bound contextually inside `ensures`).
+- **`requires` / `ensures` / `invariant`:** Non-recursive O(1) pure predicates verified statically where possible and checked at runtime otherwise (`result` is bound contextually inside `ensures`). An `invariant` is checked wherever a value of its type is made, and a field assignment makes one: change fields that depend on each other in one update, `p = P { ..p, a: 1, b: 2 }`.
 - **`spec requires` / `spec ensures` / `spec invariant`:** Arbitrary (even recursive) specifications checked in `ker test` and debug builds, erased in `--release`.
 - **Mathematical `total fn`:** Marking a function `total fn` is a real mathematical guarantee:
   1. **Termination is proved statically** (structural recursion or a proved decreasing measure — no hidden runtime termination traps).

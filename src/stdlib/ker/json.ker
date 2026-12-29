@@ -6,8 +6,9 @@
 /// nesting to 128 levels. Integer tokens must fit a signed 64-bit Int.
 /// Decimal and exponent forms are floats, even when integral.
 /// Decoding goes through `field` / `as_int` / ...,
-/// and `decode_checked` runs an opaque type's invariant on the decoded
-/// value, so decoding can never forge a value its constructor refuses.
+/// and `decode_checked` tests what was decoded. Making a value that breaks
+/// its type's `invariant` stops the program, so decode the fields, test
+/// them, and only then build the value.
 ///
 /// Every `\uXXXX` escape decodes to its Unicode scalar value (a UTF-16
 /// surrogate pair to one supplementary character; an unpaired surrogate is
@@ -535,8 +536,11 @@ pub fn only_fields(j: Json, allowed: Array[String]) -> Result[Unit, DecodeError]
   }
 }
 
-/// Decode with `f`, then require the opaque type's `invariant`: a value
-/// that fails it is `E_DECODE_INVARIANT`, never returned.
+/// Decode with `f`, then require `invariant` of the result: one that fails
+/// it is `E_DECODE_INVARIANT`, never returned. For a type that declares an
+/// `invariant`, let `f` decode the fields (as a tuple, say), test them here
+/// and make the value from the `Ok`: made inside `f`, from fields that
+/// break the invariant, it would stop the program.
 pub fn decode_checked(j: Json, f: (Json) -> Result[a, DecodeError], invariant: (a) -> Bool, what: String) -> Result[a, DecodeError] {
   match f(j) {
     Err(e) => Err(e),
