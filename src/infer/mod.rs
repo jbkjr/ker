@@ -2189,10 +2189,12 @@ impl<'r> Infer<'r> {
                 let preds: Vec<Pred> = head_sc.preds.iter().map(|p| p.map(&mut |t| t.instantiate(&rigid_vars))).collect();
                 let mut scope: HashMap<String, Ty> = head_sc.names.iter().cloned().zip(rigid_vars.iter().cloned()).collect();
                 let mut rigid_vars = rigid_vars;
-                let (params, ret, row) = match imp.trait_id.and_then(|t| {
+                let in_trait = imp.trait_id.and_then(|t| {
                     let idx = r.trait_(t).methods.iter().position(|m| m.name == f.name)?;
                     self.out.method_schemes.get(&(t, idx as u32)).cloned()
-                }) {
+                });
+                let of_trait = in_trait.is_some();
+                let (params, ret, row) = match in_trait {
                     Some(ms) => {
                         // A1: the method's own type variables (`b` in
                         // `pick(x: a, y: b) -> b`) are universally quantified,
@@ -2247,21 +2249,43 @@ impl<'r> Infer<'r> {
                 sc.preds = preds.iter().map(|p| p.map(&mut |t| gen_rigid(t, &rigid_vars))).collect();
                 self.pre_schemes.insert(d, (sc.clone(), rigid_vars.clone()));
                 self.out.schemes.insert(d, sc);
-                // An impl method has its trait method's row: it may diverge
-                // only when the trait method is unmarked. Written `total`
-                // there, its body may not, though callers still go by the
-                // trait's row (the scheme above).
+                // Callers go by the trait method's row (the scheme above), and
+                // so does a body whose impl writes none: it may diverge only
+                // when the trait method is unmarked. Written `total` there,
+                // it may not, though callers still go by the trait's row.
                 let total = r.must_finish(f) == Some(MustFinish::Written);
-                let row = if total {
-                    let (labels, tail) = row.row_parts();
-                    Ty::row(labels.into_iter().filter(|(l, _)| l != DIVERGE).collect(), tail)
-                } else {
-                    row
+                let (labels, tail) = row.row_parts();
+                let may_diverge = !total && labels.iter().any(|(l, _)| l == DIVERGE);
+                let own = match &f.row {
+                    // A row the impl writes is checked as a function's is:
+                    // the body stays within it.
+                    Some(rw) => {
+                        let errors = self.diags.len();
+                        // `b::Item` in it is what the impl's bounds say.
+                        self.givens = self.with_supers(givens.clone());
+                        self.pred_givens = preds.clone();
+                        let own = self.row_in(rw, m, &mut scope, Mode::Flex, Some(WrittenKey::FnRow(f.id)));
+                        self.givens.clear();
+                        self.pred_givens.clear();
+                        if f.is_total {
+                            self.check_total_effects(m, &own, rw.span);
+                        }
+                        let (labels, tail) = own.row_parts();
+                        let own = Ty::row(labels.into_iter().filter(|(l, _)| !(f.is_total && l == DIVERGE)).collect(), tail);
+                        // One that can't be read is that mistake alone.
+                        let read = self.diags.len() == errors && !own.has_error();
+                        match imp.trait_id.filter(|_| of_trait && read) {
+                            Some(tr) => self.fit_method_row(tr, f, &own, &row, rw.span),
+                            None => own,
+                        }
+                    }
+                    None => Ty::row(labels.into_iter().filter(|(l, _)| l != DIVERGE).collect(), tail),
                 };
-                if let (true, Some(rw)) = (f.is_total, &f.row) {
-                    let own = self.row_in(rw, m, &mut scope, Mode::Flex, Some(WrittenKey::FnRow(f.id)));
-                    self.check_total_effects(m, &own, rw.span);
-                }
+                let row = if may_diverge && !own.row_parts().0.iter().any(|(l, _)| l == DIVERGE) {
+                    Ty::RowExt(DIVERGE.into(), vec![], Box::new(own))
+                } else {
+                    own
+                };
                 self.sigs.insert(d, SigInfo { params, ret, row, row_inferred: false, givens, wanted_bounds: vec![], preds, scope, div_infer: false, total });
             }
             DefKind::Let => {

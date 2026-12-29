@@ -8722,9 +8722,9 @@ impl Derived[Int] { fn count(x) { x } }
 }
 
 #[test]
-fn impl_method_written_row_reports_when_unrecorded_and_checks_marks_when_recorded() {
-    // An impl method that writes an effect row without `total` has no recorded
-    // written row and reports `impl_method_written_row`.
+fn a_written_row_is_read_only_on_an_impl_method_that_writes_total() {
+    // An impl method that writes an effect row without `total` reports
+    // `impl_method_written_row`.
     let by_trait_throw = "\
 fn spin() -> Int { while false {}; 1 }
 trait Pf[a] { total fn pf(x: a) -> Int ! Throw[() -> Int] }
@@ -8739,8 +8739,8 @@ impl Pf[Int] { fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
 ";
     assert_eq!(reports(plain_trait_throw), [("impl_method_written_row", 3)]);
 
-    // When the impl method writes `total`, its written row is recorded and its
-    // marks are enforced.
+    // When the impl method writes `total`, the marks of its written row are
+    // enforced.
     let written_total_throw = "\
 fn spin() -> Int { while false {}; 1 }
 trait Pf[a] { fn pf(x: a) -> Int ! Throw[() -> Int] }
