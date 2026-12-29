@@ -3316,6 +3316,8 @@ impl<'r> Prover<'r> {
                 }
                 builtin(name, module, &vals)
             }
+            // Labels are refused here, and say nothing of the constructor's fields.
+            Some(ValueRef::Ctor(_)) if all_args.iter().any(|a| matches!(a.kind, ExprKind::NamedArg { .. })) => AV::Top,
             Some(ValueRef::Ctor(c)) => {
                 let args = all_args.iter().zip(&vals).zip(&arg_stale).enumerate();
                 let known: Vec<_> = args.map(|(index, ((&expr, val), &stale))| KnownField { index, expr, val: val.clone(), stale }).collect();

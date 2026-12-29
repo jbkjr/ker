@@ -576,6 +576,14 @@ fn a_value_known_to_break_the_invariant_is_refused() {
     stopped("the evaluator", &ker(&t.0, &["run", "--eval", "p.ker"]), &src, "", "`Pos` failed: spec invariant n > 0", "Pos { n: 0 }");
 }
 
+#[test]
+fn a_constructor_called_with_labels_has_one_error() {
+    let t = "type T = Mk { a: Int, n: Int }\n  invariant n > 0\n";
+    for make in ["Mk(n: 5, a: 0)", "Mk(0, n: 0)", "0 |> Mk(n: 0)"] {
+        rejects(&format!("{t}fn f() -> T {{ {make} }}\n"), "E_ARG_NAMED_INDIRECT");
+    }
+}
+
 /// Types whose invariant divides by a field.
 const DIVIDES: &str = "\
 type Q = Mk { n: Int, m: Int }
