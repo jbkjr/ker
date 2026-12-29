@@ -1101,7 +1101,7 @@ impl<'p, 'h> Machine<'p, 'h> {
                 Step::Eval(e) => {
                     self.stats.steps += 1;
                     if self.tracer.is_some() {
-                        self.trace_step_check()?;
+                        self.trace_step(e)?;
                     }
                     let len = self.stack.len();
                     if len > self.depth_limit {
@@ -1470,6 +1470,17 @@ impl<'p, 'h> Machine<'p, 'h> {
                 _ => return Err(self.internal(format!("break/continue of loop {} outside it", id))),
             }
         }
+    }
+
+    /// The innermost contract clause or invariant whose condition is being
+    /// computed: in the running function, which is about to bind `at`, or in
+    /// one that waits for it.
+    pub(super) fn check_around(&self, at: Option<LocalId>) -> Option<&'p str> {
+        let waiting = self.stack.iter().rev().filter_map(|f| if let Frame::Let { var, func, .. } = f { Some((*func, *var)) } else { None });
+        at.map(|var| (self.func, var)).into_iter().chain(waiting).find_map(|(f, var)| {
+            let checks = self.prog.checks.get(&self.prog.functions[f.index()].name)?;
+            checks.iter().find(|(locals, _)| locals.contains(&var.0)).map(|(_, check)| check.as_str())
+        })
     }
 
     fn eval(&mut self, e: &'p IrExpr) -> R<Step<'p>> {

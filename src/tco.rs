@@ -960,6 +960,9 @@ enum Pos {
     /// after it: the rest of the `var`'s block runs inside a handler that
     /// holds the variable.
     VarScope(crate::ast::NodeId),
+    /// The last argument of a constructor in tail position whose type, this
+    /// one, has an `invariant` to check once the argument is computed.
+    Checked(crate::resolve::TypeId),
     Other,
 }
 
@@ -967,6 +970,9 @@ enum Pos {
 #[derive(Clone, PartialEq, Eq)]
 pub enum NotLoop {
     NotTail,
+    /// The call is the last argument of a constructor of this type, whose
+    /// `invariant` is checked before the value is made.
+    Invariant(String),
     /// The call is the last thing the function does, but the scope of this
     /// captured `var` is still open.
     VarScope(String),
@@ -977,6 +983,7 @@ impl std::fmt::Display for NotLoop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             NotLoop::NotTail => f.write_str("this recursive call is not in tail position"),
+            NotLoop::Invariant(ty) => write!(f, "this recursive call is not in tail position (the `invariant` of `{ty}` is checked after the call returns)"),
             NotLoop::VarScope(x) => write!(f, "this recursive call runs inside the scope of the `var` `{x}`, which a closure, handler or `with` captures and which ends only after the call"),
             NotLoop::AsValue => f.write_str("this function is used as a value, so calls through it are not compiled as loops"),
         }
@@ -988,6 +995,7 @@ impl NotLoop {
     pub fn advice(&self) -> String {
         match self {
             NotLoop::VarScope(x) => format!("Move `var {x}` and what captures it into a helper function (or a block of its own) that returns the value the call needs"),
+            NotLoop::Invariant(_) => "Make the recursive call the last thing the function does (pass an accumulator)".into(),
             _ => "Make the recursive call the last thing the function does (pass an accumulator), or return it wrapped in one constructor (`Cons(x, f(rest))`)".into(),
         }
     }
@@ -1048,6 +1056,16 @@ impl TcoWalk<'_> {
         }
     }
 
+    /// The type of the constructor `callee`, if it has an `invariant` to
+    /// check, which runs once the arguments are computed: none of them is in
+    /// tail position.
+    fn checked_type(&self, callee: &Expr) -> Option<crate::resolve::TypeId> {
+        let Some(Res::Value(ValueRef::Ctor(c))) = self.r.res.get(&callee.id) else { return None };
+        let ty = self.r.ctor(*c).type_id;
+        let d = self.r.ty(ty).def?;
+        crate::resolve::type_invariants(self.r, d).iter().any(|i| !i.is_spec).then_some(ty)
+    }
+
     fn is_self(&self, callee: &Expr) -> bool {
         match self.me {
             TcoSelf::Def(me) => {
@@ -1071,6 +1089,7 @@ impl TcoWalk<'_> {
         let why = match pos {
             Pos::Tail | Pos::ConsLast => return,
             Pos::VarScope(x) => NotLoop::VarScope(self.r.binders.get(&x).cloned().unwrap_or_default()),
+            Pos::Checked(ty) => NotLoop::Invariant(self.r.ty(ty).name.clone()),
             Pos::Other => NotLoop::NotTail,
         };
         self.bad.push((span, why));
@@ -1130,12 +1149,16 @@ impl TcoWalk<'_> {
         }
         if matches!(callee.kind, ExprKind::Ctor(_)) && matches!(pos, Pos::Tail | Pos::VarScope(_)) {
             let last = args.len().saturating_sub(1);
+            let last_pos = match self.checked_type(callee) {
+                Some(ty) => Pos::Checked(ty),
+                None if pos == Pos::Tail => Pos::ConsLast,
+                None => pos,
+            };
             for (i, a) in args.iter().enumerate() {
                 // Tail recursion modulo cons compiles direct self calls
                 // only (rc2 Fable H5: not `Cons(x, g(..))` with `g` another
                 // member of the cycle).
                 let direct = matches!(&a.kind, ExprKind::Call(c, _) if self.is_self(c));
-                let last_pos = if pos == Pos::Tail { Pos::ConsLast } else { pos };
                 self.expr(a, if i == last && direct { last_pos } else { Pos::Other });
             }
             return;
@@ -1320,7 +1343,7 @@ fn push_tco_diags(
     bad: Vec<(Span, NotLoop)>,
 ) {
     for (span, why) in bad {
-        let extra = if checked_after { " (`ensures` is checked after the call returns)" } else { "" };
+        let extra = if checked_after && !matches!(why, NotLoop::Invariant(_)) { " (`ensures` is checked after the call returns)" } else { "" };
         out.push(
             Diagnostic::error(
                 "E_TCO",

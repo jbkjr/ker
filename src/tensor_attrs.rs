@@ -187,9 +187,7 @@ impl Refusal {
         while k < work.len() {
             let (x, sp) = work[k];
             k += 1;
-            // Building a value names its type's invariant and does not run it.
-            let invariant = matches!(x, CallableId::Def(d) if r.def(d).kind == DefKind::Type);
-            if !seen.insert(x) || invariant || r.callable_is_std(x) {
+            if !seen.insert(x) || r.callable_is_std(x) {
                 continue;
             }
             self.callee(r, t, x, sp, out);
@@ -234,8 +232,8 @@ pub(crate) fn roots(r: &Resolved, callables: &HashMap<FnId, CallableId>, attribu
 /// execute ([`Program::runs`] from each [`Root`]'s functions): the code of
 /// every callable it runs (`callables` says which), and for `@exact`
 /// foreign code, device code, and calls that may run a function value from
-/// outside it ([`crate::core_ir::Runs::outside_calls`]). A type's `invariant`
-/// is not among them: no code checks it when a value is built.
+/// outside it ([`crate::core_ir::Runs::outside_calls`]). The invariants of
+/// the types it makes values of are among them.
 ///
 /// A refusal is reported at the call in the root's own code its source
 /// calls lead from (`spans` has the root's calls through function values

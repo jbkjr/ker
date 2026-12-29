@@ -4,8 +4,9 @@
 //! [`CallableId`]: a definition, a trait method's default body (checked
 //! generically, or as an impl that inherits it runs it) and a local `fn`.
 //! Its edges are what its own code calls: names, the dot-call callees and
-//! default arguments inference chose, and the impl methods its trait
-//! dispatches run.
+//! default arguments inference chose, the impl methods its trait dispatches
+//! run, and the invariants of the types it makes values of (a type stands
+//! for its invariants).
 //!
 //! The graph answers the cautious "may" questions about source code:
 //! totality, recursion and `ker audit`'s, and which callees an `@exact`
@@ -25,7 +26,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Attr, AttrKind, Block, Expr, ExprKind, FnDecl, ItemKind, NodeId, Pat, PatKind, Stmt};
+use crate::ast::{Attr, AttrKind, Block, Expr, ExprKind, FnDecl, ItemKind, NodeId, Pat, PatKind, Place, Stmt};
 use crate::infer::{DotCall, Inst, Target, Typed};
 use crate::span::{SourceId, Span};
 use crate::totality::{for_each_child, visit_own_block, visit_own_block_dispatches, visit_own_expr, visit_own_expr_dispatches, Child};
@@ -84,6 +85,21 @@ impl<'a> Code<'a> {
             Code::Expr(e) => visit_own_expr(e, f),
             Code::Block(b) => visit_own_block(b, f),
         }
+    }
+
+    /// Every assignment's target, without the local `fn`s declared inside.
+    fn visit_own_targets(self, f: &mut dyn FnMut(&Place)) {
+        fn go(n: Node<'_>, f: &mut dyn FnMut(&Place)) {
+            if let Node::Stmt(Stmt::Assign { target, .. }) = n {
+                f(target);
+            }
+            n.children(&mut |_, c| {
+                if !matches!(c, Node::Fn(_)) {
+                    go(c, f);
+                }
+            });
+        }
+        go(Node::of(self), f);
     }
 
     /// Every trait dispatch, without the local `fn`s declared inside.
@@ -515,17 +531,24 @@ fn named_block(b: &Block, owner: Option<NodeId>, inside: &mut HashMap<NodeId, No
 fn is_code_def(r: &Resolved, d: DefId) -> bool {
     match r.def(d).kind {
         DefKind::Fn | DefKind::ImplMethod | DefKind::Let | DefKind::Test | DefKind::Prop => true,
-        DefKind::Type => !type_invariants(r, d).is_empty(),
+        DefKind::Type => has_invariant(r, Some(d)),
         _ => false,
     }
 }
 
-fn type_invariants(r: &Resolved, d: DefId) -> &[crate::ast::Invariant] {
+/// The invariants of the type `d` defines, in order.
+pub(crate) fn type_invariants(r: &Resolved, d: DefId) -> &[crate::ast::Invariant] {
     match &r.item(d).kind {
         ItemKind::Struct(st) => &st.invariants,
         ItemKind::Type(ty) => &ty.invariants,
         _ => &[],
     }
+}
+
+/// Whether the type that `d` defines has an invariant, `spec` or not (a
+/// built-in type, which nothing defines, has none).
+pub(crate) fn has_invariant(r: &Resolved, d: Option<DefId>) -> bool {
+    d.is_some_and(|d| !type_invariants(r, d).is_empty())
 }
 
 /// What `c`'s own code calls, and its open dispatches, each with the
@@ -552,6 +575,7 @@ fn calls_of(r: &Resolved, t: &Typed, c: CallableId, params: &HashSet<u32>) -> (V
         piece.visit_own_dispatches(r, &mut |span, u| {
             out.extend(u.all.iter().filter_map(|d| Some((def(*d)?, span))));
             out.extend(u.defaults.iter().map(|&(imp, _, i)| (CallableId::Inherited(imp, i), span)));
+            out.extend(u.lists.iter().filter_map(|t| Some((def(r.ty(*t).def?)?, span))));
             for p in &u.poly {
                 let mut runs = Vec::new();
                 let methods = r.trait_(p.tr).methods.iter().enumerate().filter(|(_, m)| p.only.as_ref().is_none_or(|n| *n == m.name));
@@ -581,9 +605,10 @@ fn calls_of(r: &Resolved, t: &Typed, c: CallableId, params: &HashSet<u32>) -> (V
 }
 
 /// The callables `c`'s own code names: the functions, constructors (their
-/// type's invariants) and local `fn`s it refers to, the dot-call callees
-/// inference chose and the parameter defaults its calls omit, each at its
-/// first use. Not the impls its trait dispatches run.
+/// type's invariants) and local `fn`s it refers to, the invariants of the
+/// types whose fields it assigns, the dot-call callees inference chose and
+/// the parameter defaults its calls omit, each at its first use. Not the
+/// impls its trait dispatches run.
 pub fn named_calls(r: &Resolved, t: &Typed, c: CallableId) -> Vec<(CallableId, Span)> {
     let mut out = Vec::new();
     for piece in r.callable_code(c) {
@@ -613,6 +638,10 @@ fn named_in(r: &Resolved, t: &Typed, piece: Code<'_>, out: &mut Vec<(CallableId,
             add(def(*d));
         }
         out.extend(t.defaults_of(e.id).filter_map(|da| Some((def(da.helper)?, da.span))));
+    });
+    piece.visit_own_targets(&mut |p| {
+        let rebuilt = t.rebuilt.get(&p.id).into_iter().flatten();
+        out.extend(rebuilt.filter_map(|tid| Some((r.ty(*tid).def.and_then(def)?, p.span))));
     });
 }
 

@@ -440,7 +440,7 @@ impl<'r> Infer<'r> {
                 let saved = std::mem::replace(&mut self.ambient, Ty::RowEmpty);
                 self.assert_outer_ambient.push(saved.clone());
                 self.contract_marks.push((self.scope.len(), self.active_conts.len()));
-                self.ctx.push(EffCtx::Assert);
+                self.ctx.push(EffCtx::Assert("assert"));
                 self.callable_stack.push(super::LoopOwner::Check(x.id));
                 self.expr(x, Some(&Ty::bool()));
                 self.callable_stack.pop();
@@ -1875,7 +1875,11 @@ impl<'r> Infer<'r> {
                     if self.s.shallow(&cur) == Ty::Error {
                         Ty::Error
                     } else {
-                        self.field_access(&cur, n, *sp).unwrap_or(Ty::Error)
+                        let field = self.field_access(&cur, n, *sp).unwrap_or(Ty::Error);
+                        if let Ty::Con(TyCon::Adt(tid), _) = self.s.shallow(&cur) {
+                            self.out.rebuilt.entry(target.id).or_default().push(tid);
+                        }
+                        field
                     }
                 }
                 PlaceSeg::Index(ix) => {

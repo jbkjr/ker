@@ -1465,6 +1465,47 @@ fn final_fb2_traced_values_inside_containers_are_ad_unsupported() {
 }
 
 #[test]
+fn a_check_on_a_differentiated_value_is_named() {
+    let t = TempDir::new("named-check");
+    let decls = "\
+struct Gauss { mu: Float, sigma: Float }
+  invariant sigma > 0.0
+fn logp(g: Gauss, x: Float) -> Float { let z = (x - g.mu) / g.sigma; 0.0 - z * z }
+fn positive(x: Float) -> Bool { x > 0.0 }
+fn root(x: Float) -> Float
+  requires positive(x)
+{ x * x }
+fn above(x: Float) -> Float
+  ensures result > 0.0
+{ x * x }
+fn either(x: Float) -> Float
+  ensures result > 0.0
+{ if x < 0.0 { 1.0 } else { x } }
+";
+    let run = |body: &str| {
+        t.write("p.ker", &format!("{decls}fn loss(x: Float) -> Float {{ {body} }}\nfn main() ! Console {{ println(show(ad::grad(loss)(2.0))) }}\n"));
+        ker_in(&t.0, &["run", "--eval", "p.ker"])
+    };
+    for (body, says) in [
+        ("logp(Gauss { mu: 0.0, sigma: x }, 1.0)", "in the `invariant` of `Gauss` (`sigma > 0.0`), `>` compares a differentiated value"),
+        ("root(x)", "in the `requires` of `root` (`positive(x)`), `>` compares a differentiated value"),
+        ("above(x)", "in the `ensures` of `above` (`result > 0.0`), `>` compares a differentiated value"),
+        // The body's own comparison, not the clause after it.
+        ("either(x)", "`ad::grad`: `<` compares a differentiated value"),
+    ] {
+        let o = run(body);
+        assert!(code(&o) != 0 && both(&o).contains("AD UNSUPPORTED") && both(&o).contains(says), "{body}:\n{}", both(&o));
+    }
+    // The clause reads no differentiated value.
+    let o = run("logp(Gauss { mu: x, sigma: 1.0 }, 1.0)");
+    assert_eq!((code(&o), text(&o.stdout).as_str()), (0, "-2.0\n"), "{}", both(&o));
+    // The same for the input of a kernel.
+    t.write("k.ker", &format!("{decls}@kernel\ntotal fn kk(x: Tensor[Float, Fin[2]]) -> Tensor[Float, Fin[2]] {{ let g = Gauss {{ mu: 0.0, sigma: x[0] }}; x }}\nfn main() -> Int = 0\n"));
+    let o = ker_in(&t.0, &["build", "--emit-stablehlo", "k.ker", "-o", "k.mlir"]);
+    assert!(code(&o) != 0 && both(&o).contains("in the `invariant` of `Gauss` (`sigma > 0.0`), `>` compares a kernel input"), "{}", both(&o));
+}
+
+#[test]
 fn final_h1_concatenate_checks_runtime_shapes_when_it_runs() {
     let t = TempDir::new("h1");
     // Different runtime sets whose sizes add up are accepted and checked

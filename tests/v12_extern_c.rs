@@ -1891,6 +1891,21 @@ fn a_comparison_stops_at_a_fields_override_inside_a_generic_type() {
 }
 
 #[test]
+fn a_property_runs_the_invariants_of_its_inputs() {
+    // The property itself calls no C. Each `X` it is given is checked first.
+    let t = Temp::new("foreign-invariant");
+    let lib = "extern \"C\" {\n  fn c_id(x: Int) -> Int ! Foreign\n}\npub total fn safe_id(x: Int) -> Int = c_id(x)\n";
+    write_native_pkg(&t, "fi", lib, "#include <stdint.h>\nint64_t c_id(int64_t x);\n", "#include \"x.h\"\nint64_t c_id(int64_t x) { return x; }\n");
+    certify(&t, "fi", &[("safe_id", "c_id", true)]);
+    let pkg = t.path("fi");
+    let test = "test \"held\" (x: X) { 1 < 2 }\ntest \"other\" { assert(X { x: 1 }.x == 1) }\nfn main() ! Console { println(\"x\") }\n";
+    t.write("fi/src/main.ker", &format!("use fi::safe_id\nstruct X {{ x: Int }}\n  invariant safe_id(x) == x\n{test}"));
+    ker(&pkg, &["test", "--no-cache", "--filter", "held", "."]).fails(1, "E_NATIVE_PROPERTY_UNSUPPORTED");
+    t.write("fi/src/main.ker", &format!("struct X {{ x: Int }}\n  invariant x == x + 0\n{test}"));
+    ker(&pkg, &["test", "--no-cache", "--filter", "held", "."]).ok().mentions("1 passed");
+}
+
+#[test]
 fn a_local_fn_declared_in_an_assignment_index_is_code_its_function_runs() {
     let t = Temp::new("foreign-place");
     let lib = "extern \"C\" {\n  fn c_id(x: Int) -> Int ! Foreign\n}\ntotal fn safe_id(x: Int) -> Int = c_id(x)\npub fn setval(x: Int) -> Int {\n  var xs = [0, 0]\n  xs[{ fn idx(n: Int) -> Int { safe_id(n) }; idx(x) }] = 7\n  xs[0]\n}\ntest \"index\" {\n  let v = setval(0)\n  assert(v == 7)\n}\n";

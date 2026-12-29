@@ -486,6 +486,11 @@ pub struct Program {
     pub ffi: crate::ffi::FfiUnit,
     /// The standard `Throw[e]` effect; its operation 0 is `throw`.
     pub throw_effect: Option<EffectIdx>,
+    /// The locals that hold what computing a contract clause or an invariant
+    /// binds, by the name of the function they are in, each with what
+    /// messages call the check (see [`crate::eval::trace`]). For the program
+    /// as lowered: no later pass keeps it up.
+    pub checks: std::collections::HashMap<String, Vec<(std::ops::Range<u32>, String)>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -595,6 +600,8 @@ pub enum FnKind {
     Prop,
     /// A `decreases` measure.
     Measure,
+    /// A clause of a type's `invariant`, over the fields it names.
+    Invariant,
     /// A lifted `finally` clause.
     HandlerFinally,
 }
@@ -704,6 +711,15 @@ pub struct TestDef {
     pub itest: bool,
 }
 
+/// The invariants of data type `ty` that a value made with its constructor
+/// `tag` keeps: each clause's function, and the fields it takes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CtorInvariants {
+    pub ty: IrType,
+    pub tag: u32,
+    pub clauses: Vec<(FnId, Vec<usize>)>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PropDef {
     pub name: String,
@@ -717,6 +733,9 @@ pub struct PropDef {
     /// (`Set`, `Dict`, `SortedDict`) among the inputs, so a generated one is
     /// exactly what the library returns for a generated array.
     pub collections: Vec<(IrType, FnId)>,
+    /// The invariants of the data types among the inputs: `ker test` drops a
+    /// value it made up that breaks one.
+    pub invariants: Vec<CtorInvariants>,
     pub source: u32,
     pub span: Span,
     /// Set when the property checks a trait or effect `law` (v0.4 L1).
@@ -1535,13 +1554,15 @@ impl Program {
         self.globals.iter().map(|g| g.init).chain(self.entry).collect()
     }
 
-    /// What checking property `p` runs: its body and the `from_array` of
-    /// each generated collection (also when shrinking). A counterexample is
-    /// printed without user code. What an effect law's comparison runs is
-    /// not included: it depends on the values the run compares.
+    /// What checking property `p` runs: its body, the `from_array` of each
+    /// generated collection and the invariants of the types generated (both
+    /// also when shrinking). A counterexample is printed without user code.
+    /// What an effect law's comparison runs is not included: it depends on
+    /// the values the run compares.
     pub fn prop_runs(&self, p: &PropDef) -> Runs<'_> {
         let mut roots = vec![p.func];
         roots.extend(p.collections.iter().map(|(_, f)| *f));
+        roots.extend(p.invariants.iter().flat_map(|i| &i.clauses).map(|(f, _)| *f));
         self.runs(&roots)
     }
 }

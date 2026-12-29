@@ -207,6 +207,7 @@ impl<'r> Lowerer<'r> {
                             collections.push((self.ir(c), f));
                         }
                     }
+                    let invariants = self.input_invariants(&cx, d.id);
                     let ret = match (&p.law, &p.body.tail) {
                         (Some(l), Some(t)) if l.is_effect => self.ety(&cx, t),
                         _ => IrType::Bool,
@@ -215,7 +216,7 @@ impl<'r> Lowerer<'r> {
                     let body = self.with_param_pats(&mut cx, &p.params, Box::new(move |s: &mut Lowerer<'r>, c: &mut FnCx| s.fn_block(c, &p.body, ret_body)));
                     let ptys = params.iter().map(|(_, t)| t.clone()).collect();
                     self.set_fn(fid, name, Some(format!("prop {:?}", p.name)), FnKind::Prop, vec![], params, ret, body, &cx, d.span);
-                    self.prog.props.push(PropDef { name: p.name.clone(), func: fid, params: ptys, param_names: p.params.iter().map(|x| x.name.clone()).collect(), collections, source: d.source.0, span: d.span, law: p.law.clone() });
+                    self.prog.props.push(PropDef { name: p.name.clone(), func: fid, params: ptys, param_names: p.params.iter().map(|x| x.name.clone()).collect(), collections, invariants, source: d.source.0, span: d.span, law: p.law.clone() });
                 }
                 _ => {}
             }

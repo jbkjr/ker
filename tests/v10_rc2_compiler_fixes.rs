@@ -2091,7 +2091,7 @@ fn an_invariant_may_continue_with_a_matrix_product() {
   a: Tensor[Float, (Fin[2], Fin[2])],
   b: Tensor[Float, (Fin[2], Fin[2])],
 }
-  invariant a
+  spec invariant a
     @ b == a
 
 fn main() -> Int = 0

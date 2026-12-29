@@ -12,7 +12,7 @@ use crate::types::*;
 
 use super::payload::{Payload, Step};
 use super::tables::{builtin_assoc, builtin_instance};
-use super::{By, DispatchEdges, EffCtx, Infer, Instance, InvariantInfo, Origin, ProofStep, Reach, Role, Site, SiteProof, Target, Typed, Wanted, MAX_GOAL_DEPTH, MAX_GOAL_STEPS};
+use super::{checked_index_enums, By, DispatchEdges, EffCtx, Infer, Instance, InvariantInfo, Origin, ProofStep, Reach, Role, Site, SiteProof, Target, Typed, Wanted, MAX_GOAL_DEPTH, MAX_GOAL_STEPS};
 
 /// What an instance needs: trait goals, and built-in predicates and
 /// associated-type equalities; and the hand-written impls it runs.
@@ -662,17 +662,18 @@ impl<'r> Infer<'r> {
                     }
                 }
             }
+            self.out.invariant_vars.insert(ti.id, rig);
             // Pure and total, like contracts and assertions.
             self.ambient = Ty::RowEmpty;
             self.contract_marks.push((self.scope.len(), self.active_conts.len()));
-            self.ctx.push(EffCtx::Assert);
             for inv in invs {
+                self.ctx.push(EffCtx::Assert(if inv.is_spec { "spec invariant" } else { "invariant" }));
                 self.callable_stack.push(super::LoopOwner::Check(inv.expr.id));
                 self.expr(&inv.expr, Some(&Ty::bool()));
                 self.callable_stack.pop();
                 self.out.invariants.push(InvariantInfo { type_id: ti.id, expr: inv.expr.id, spec: inv.is_spec });
+                self.ctx.pop();
             }
-            self.ctx.pop();
             self.contract_marks.pop();
             self.resolve_tail_goals();
             self.check_pending_preds();
@@ -1274,6 +1275,8 @@ impl<'r> Infer<'r> {
                                 if let Some(i) = imp {
                                     log.push(ProofStep { tr: w.tr, by: By::Impl(i, key.1.clone()), role: s.role, reach: s.reach });
                                     sub_site = Some(Site { role: Role::Dict, reach: Reach::Bound, ..s });
+                                } else if !checked_index_enums(r, w.tr, &key.1).is_empty() {
+                                    log.push(ProofStep { tr: w.tr, by: By::Index(key.1.clone()), role: s.role, reach: s.reach });
                                 }
                                 // They answer what the instance asks of parts.
                                 let part_tr = shows_with(r, w.tr);
@@ -1729,9 +1732,10 @@ struct Runs<'a> {
     t: &'a Typed,
     /// The proofs of each trait default method's body.
     in_default: HashMap<(TraitId, u32), Vec<&'a SiteProof>>,
-    /// Per inherited default: the definitions it runs, and the inherited
-    /// defaults among the impl methods it runs.
-    local: HashMap<(ImplId, u32), (Vec<DefId>, Vec<(ImplId, u32)>)>,
+    /// Per inherited default: the definitions it runs, the inherited
+    /// defaults among the impl methods it runs, and the enums it may list
+    /// ([`checked_index_enums`]).
+    local: HashMap<(ImplId, u32), DefaultRuns>,
     /// What a whole dictionary of a trait at a type implies, by both.
     implied: HashMap<(TraitId, Ty), Rc<Implied>>,
     /// Each trait, the traits whose impls a whole dictionary of it may run:
@@ -1739,12 +1743,17 @@ struct Runs<'a> {
     implies: HashMap<TraitId, Vec<TraitId>>,
 }
 
+/// See [`Runs::local`].
+type DefaultRuns = (Vec<DefId>, Vec<(ImplId, u32)>, Vec<TypeId>);
+
 /// What a whole dictionary needs besides its own instance: the impls it may
 /// run (any method), and the goals no single impl answers, at their types.
 #[derive(Default)]
 struct Implied {
     impls: Vec<ImplId>,
     open: Vec<(TraitId, Ty)>,
+    /// The goals on index sets whose values have invariants ([`By::Index`]).
+    index: Vec<(TraitId, Ty)>,
 }
 
 impl<'a> Runs<'a> {
@@ -1842,7 +1851,7 @@ impl<'a> Runs<'a> {
             // them: a step's dictionary is charged with what the callee
             // needs on the bound of the goal it proves, whatever the trait
             // of the impl that answers it.
-            let (By::Given(_, ref goal_ty) | By::Impl(_, ref goal_ty)) = st.by;
+            let (By::Given(_, ref goal_ty) | By::Impl(_, ref goal_ty) | By::Index(ref goal_ty)) = st.by;
             let on: Vec<u32> = if st.reach == Reach::Root && st.role == Role::Dict {
                 let ty = self.t.subst.zonk(goal_ty);
                 bounds.iter().enumerate().filter(|(_, (bt, b))| *bt == st.tr && super::ty_eq_norm(b, &ty)).map(|(j, _)| j as u32).collect()
@@ -1872,6 +1881,7 @@ impl<'a> Runs<'a> {
                     }
                     own.extend(needed.into_iter().map(|(tr, m)| (tr, m, ty.clone())));
                 }
+                By::Index(ref ty) => u.lists.extend(self.listed(n, st.tr, ty)),
                 By::Impl(imp, ref ty) => {
                     let one = self.method_of(imp, st.role);
                     let n = n.filter(|_| st.role == Role::Dict);
@@ -1907,6 +1917,7 @@ impl<'a> Runs<'a> {
                         for &i in &shows.impls {
                             dict_shown.extend(self.impl_runs(i, None, n, &mut all, &mut dflts));
                         }
+                        u.lists.extend(shows.index.iter().flat_map(|(tr, ty)| self.listed(n, *tr, ty)));
                         for (tr, ty) in &shows.open {
                             let needed = self.forward(n, *tr);
                             let p = crate::resolve::PolyDispatch { tr: *tr, only: None, method: None, ty: ty.clone(), root: false };
@@ -1932,6 +1943,7 @@ impl<'a> Runs<'a> {
                             defaults.push(x);
                         }
                     }
+                    u.lists.extend(implied.index.iter().flat_map(|(tr, ty)| self.listed(n, *tr, ty)));
                     for (tr, ty) in &implied.open {
                         let needed = self.forward(n, *tr);
                         let p = crate::resolve::PolyDispatch { tr: *tr, only: None, method: None, ty: ty.clone(), root: false };
@@ -1947,7 +1959,8 @@ impl<'a> Runs<'a> {
         let mut k = 0;
         while k < defaults.len() {
             let (imp, mi) = defaults[k];
-            let (defs, nested) = self.local(imp, mi).clone();
+            let (defs, nested, lists) = self.local(imp, mi).clone();
+            u.lists.extend(lists);
             other.extend(defs.iter().copied());
             not_dict.extend(defs.iter().copied());
             u.all.extend(defs);
@@ -1970,11 +1983,19 @@ impl<'a> Runs<'a> {
         u.defaults = defaults.into_iter().filter_map(|(imp, mi)| Some((imp, self.r.impls[imp.index()].trait_id?, mi))).collect();
         u.all.sort();
         u.all.dedup();
+        u.lists.sort();
+        u.lists.dedup();
         u.poly.sort_by(|a, b| (a.tr, &a.only).cmp(&(b.tr, &b.only)));
         // Proofs are kept by use in a hash map: diagnostics that follow these
         // must not depend on its order.
         u.defaults.sort();
         (u, own, ran)
+    }
+
+    /// The enums that code which needs `n` (`None`: anything) may list with
+    /// the dictionary `tr[ty]` ([`checked_index_enums`]).
+    fn listed(&self, n: Option<&BTreeSet<Need>>, tr: TraitId, ty: &Ty) -> Vec<TypeId> {
+        if self.forward(n, tr).is_empty() { Vec::new() } else { checked_index_enums(self.r, tr, &self.t.subst.zonk(ty)) }
     }
 
     /// The method of `imp`'s trait a step in `role` calls, `None` for all of
@@ -2067,11 +2088,11 @@ impl<'a> Runs<'a> {
     /// What `imp`'s inherited default method `mi` runs itself: what its
     /// body names, and the impls its proofs select, its own and those
     /// chosen again at `imp`.
-    fn local(&mut self, imp: ImplId, mi: u32) -> &(Vec<DefId>, Vec<(ImplId, u32)>) {
+    fn local(&mut self, imp: ImplId, mi: u32) -> &DefaultRuns {
         if !self.local.contains_key(&(imp, mi)) {
             let (r, t) = (self.r, self.t);
             let mut defs = Vec::new();
-            let mut nested = Vec::new();
+            let (mut nested, mut lists) = (Vec::new(), Vec::new());
             if let Some(tr) = r.impls[imp.index()].trait_id {
                 if let Some(body) = r.trait_(tr).methods.get(mi as usize).and_then(|m| m.default_body.as_ref()) {
                     crate::totality::visit_block(body, &mut |e| {
@@ -2083,18 +2104,24 @@ impl<'a> Runs<'a> {
                 }
                 let own = self.in_default.get(&(tr, mi)).cloned().unwrap_or_default();
                 for st in own.iter().flat_map(|rec| &rec.steps).chain(t.inherited.get(&(imp, mi)).into_iter().flatten()) {
-                    if let By::Impl(i, ref ty) = st.by {
-                        let one = self.method_of(i, st.role);
-                        self.impl_runs(i, one, None, &mut defs, &mut nested);
-                        // A goal no impl answers here is on the impl's own
-                        // parameters: the use running the default proved it.
-                        for &x in &self.implied_by(st.tr, ty, st.role).impls {
-                            self.impl_runs(x, None, None, &mut defs, &mut nested);
+                    match st.by {
+                        By::Impl(i, ref ty) => {
+                            let one = self.method_of(i, st.role);
+                            self.impl_runs(i, one, None, &mut defs, &mut nested);
+                            // A goal no impl answers here is on the impl's own
+                            // parameters: the use running the default proved it.
+                            let implied = self.implied_by(st.tr, ty, st.role);
+                            for &x in &implied.impls {
+                                self.impl_runs(x, None, None, &mut defs, &mut nested);
+                            }
+                            lists.extend(implied.index.iter().flat_map(|(tr, ty)| self.listed(None, *tr, ty)));
                         }
+                        By::Index(ref ty) => lists.extend(self.listed(None, st.tr, ty)),
+                        By::Given(..) => {}
                     }
                 }
             }
-            self.local.insert((imp, mi), (defs, nested));
+            self.local.insert((imp, mi), (defs, nested, lists));
         }
         &self.local[&(imp, mi)]
     }
@@ -2192,6 +2219,9 @@ impl<'a> Runs<'a> {
             }
             work.extend(subs);
             work.extend(self.beyond(g.0, &g.1));
+            if !checked_index_enums(self.r, g.0, &g.1).is_empty() {
+                out.index.push(g);
+            }
         }
         out
     }
@@ -2303,7 +2333,7 @@ impl<'r> Infer<'r> {
                 }
                 // The types are settled now: the substitution goes below.
                 log.retain_mut(|st| match &mut st.by {
-                    By::Impl(_, ty) => {
+                    By::Impl(_, ty) | By::Index(ty) => {
                         *ty = self.s.zonk(ty);
                         true
                     }
@@ -2340,44 +2370,4 @@ pub(crate) fn trait_assoc_of(r: &Resolved, tr: TraitId) -> Vec<(String, TraitId)
 fn capitalized(s: &str) -> String {
     let mut cs = s.chars();
     cs.next().map(|c| c.to_uppercase().chain(cs).collect()).unwrap_or_default()
-}
-
-/// Every `invariant` (not `spec invariant`) that is not O(1) and
-/// non-recursive: it is checked whenever a value is built, in release
-/// builds too, so it may not loop, make a lambda, handler or local `fn`, or
-/// name a recursive definition. Which definitions are recursive depends on
-/// the impls trait calls select, so the driver asks once the program is
-/// settled, and no type check reads it.
-pub fn costly_invariants(r: &Resolved) -> Vec<crate::diag::Diagnostic> {
-    let g = r.graph_with_dispatch();
-    let mut out = Vec::new();
-    for ti in &r.types {
-        let Some(d) = ti.def else { continue };
-        let invs = match &r.item(d).kind {
-            ItemKind::Type(t) => &t.invariants,
-            ItemKind::Struct(st) => &st.invariants,
-            _ => continue,
-        };
-        for inv in invs.iter().filter(|inv| !inv.is_spec) {
-            let mut cheap = true;
-            crate::totality::visit_expr(&inv.expr, &mut |x| match &x.kind {
-                ExprKind::For { .. } | ExprKind::While { .. } | ExprKind::Lambda(..) | ExprKind::Handle(..) => cheap = false,
-                ExprKind::Block(b) if b.stmts.iter().any(|s| matches!(s, Stmt::Fn(_))) => cheap = false,
-                ExprKind::Var(_) => {
-                    if let Some(Res::Value(ValueRef::Def(d))) = r.res.get(&x.id) {
-                        cheap &= !g.is_recursive(*d);
-                    }
-                }
-                _ => {}
-            });
-            if !cheap {
-                let msg = "An `invariant` is checked whenever a value is built (in release builds too), so it must be O(1) and non-recursive: no loops, lambdas, handlers or calls to recursive functions.";
-                out.push(
-                    crate::diag::Diagnostic::error("E_INVARIANT_NOT_O1", r.def(d).source, inv.expr.span, msg)
-                        .with_hint("Use `spec invariant` for a property checked only in test/debug builds (and never assumed)."),
-                );
-            }
-        }
-    }
-    out
 }

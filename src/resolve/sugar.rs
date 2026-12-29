@@ -1280,6 +1280,10 @@ impl Rewriter<'_> {
                 if let Some(a) = args.iter().find(|a| matches!(a.kind, ExprKind::NamedArg { .. })) {
                     let msg = format!("Named arguments need a direct call of a declared function, but this calls {}, whose parameter names are not part of its type. Pass the arguments by position.", what);
                     self.diags.push(Diagnostic::error("E_ARG_NAMED_INDIRECT", self.source, a.span, msg));
+                    // Without its labels the call would say which field gets which value.
+                    if matches!(f.kind, ExprKind::Ctor(_)) {
+                        return Vec::new();
+                    }
                 }
                 strip_labels(args);
                 return Vec::new();

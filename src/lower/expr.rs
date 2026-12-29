@@ -19,7 +19,7 @@ enum PlaceStep {
     /// `.0` on a tuple of `n` components.
     TupleIndex(u32, usize),
     /// `.f` on the single constructor of a nominal type: field `i` of `n`.
-    CtorField { ty: TypeIdx, tag: u32, index: u32, n: usize },
+    CtorField { ctor: CtorId, index: u32, n: usize },
 }
 
 impl<'r> Lowerer<'r> {
@@ -774,14 +774,13 @@ impl<'r> Lowerer<'r> {
                         let fid = self.instance(d, args);
                         self.bind_rhs(cx, IrRhs::MakeClosure { func: fid, captures: vec![] }, ty, b)
                     }
-                    ValueRef::Ctor(c) => {
-                        let (tyidx, tag, nfields) = self.ctor_info(c);
-                        if nfields == 0 {
-                            self.bind_rhs(cx, IrRhs::Construct { ty: tyidx, tag, args: vec![] }, ty, b)
-                        } else {
-                            let f = self.wrapper_for(cx, v, inst, targs, &ty, e.span);
-                            self.bind_rhs(cx, IrRhs::MakeClosure { func: f, captures: vec![] }, ty, b)
-                        }
+                    ValueRef::Ctor(c) if r.ctor(c).fields.is_empty() => {
+                        let made = self.constructed(cx, inst);
+                        self.construct(cx, c, &made, ty, vec![], Some(e.span), b)
+                    }
+                    ValueRef::Ctor(_) => {
+                        let f = self.wrapper_for(cx, v, inst, targs, &ty, e.span);
+                        self.bind_rhs(cx, IrRhs::MakeClosure { func: f, captures: vec![] }, ty, b)
                     }
                     _ => {
                         let f = self.wrapper_for(cx, v, inst, targs, &ty, e.span);
@@ -889,8 +888,8 @@ impl<'r> Lowerer<'r> {
                 self.call_def(cx, callee.id, d, args, ret, b)
             }
             ValueRef::Ctor(c) => {
-                let (ty, tag, _) = self.ctor_info(c);
-                self.bind_rhs(cx, IrRhs::Construct { ty, tag, args }, ret, b)
+                let made = self.constructed(cx, inst);
+                self.construct(cx, c, &made, ret, args, Some(span), b)
             }
             ValueRef::Op(o) => {
                 let op = r.op(o);
@@ -1153,10 +1152,11 @@ impl<'r> Lowerer<'r> {
                 self.compound(cx, op, cur, v, &leaf_ty, b)
             }
         };
-        // Rebuild bottom-up.
+        // Rebuild bottom-up: a value of a nominal type is made anew at each
+        // level, the innermost first.
         for (i, (step, from, to)) in steps.iter().enumerate().rev() {
             let base = levels[i].clone();
-            new = self.place_set(cx, step, base, new, from, to, b);
+            new = self.place_set(cx, step, base, new, from, to, span, b);
         }
         self.write_binder(cx, root, new, b);
     }
@@ -1206,8 +1206,7 @@ impl<'r> Lowerer<'r> {
                         let names = r.ctor(c).field_names.clone().unwrap_or_default();
                         let i = names.iter().position(|n| n == name).unwrap_or(0);
                         let fields = self.fields_of(c, args);
-                        let (ty, tag, n) = self.ctor_info(c);
-                        (PlaceStep::CtorField { ty, tag, index: i as u32, n }, fields.get(i).cloned().unwrap_or(Ty::Error))
+                        (PlaceStep::CtorField { ctor: c, index: i as u32, n: r.ctor(c).fields.len() }, fields.get(i).cloned().unwrap_or(Ty::Error))
                     }
                     None => (PlaceStep::Label(name.to_string()), Ty::Error),
                 }
@@ -1258,7 +1257,8 @@ impl<'r> Lowerer<'r> {
         }
     }
 
-    fn place_set(&mut self, cx: &mut FnCx, step: &PlaceStep, base: Atom, v: Atom, from: &Ty, to: &Ty, b: &mut Binds) -> Atom {
+    #[allow(clippy::too_many_arguments)]
+    fn place_set(&mut self, cx: &mut FnCx, step: &PlaceStep, base: Atom, v: Atom, from: &Ty, to: &Ty, span: Span, b: &mut Binds) -> Atom {
         let fty = self.ir(from);
         match step {
             PlaceStep::ArrayIndex(i) => self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArraySet, args: vec![base, i.clone(), v], arg_types: vec![fty.clone(), IrType::Int, self.ir(to)] }, fty, b),
@@ -1303,7 +1303,7 @@ impl<'r> Lowerer<'r> {
                 }
                 self.bind_rhs(cx, IrRhs::Tuple(items), fty, b)
             }
-            PlaceStep::CtorField { ty, tag, index, n } => {
+            PlaceStep::CtorField { ctor, index, n } => {
                 let mut items = Vec::new();
                 for j in 0..*n as u32 {
                     if j == *index {
@@ -1312,7 +1312,7 @@ impl<'r> Lowerer<'r> {
                         items.push(self.field_get(cx, &base, &fty, Field::Ctor(j), b));
                     }
                 }
-                self.bind_rhs(cx, IrRhs::Construct { ty: *ty, tag: *tag, args: items }, fty, b)
+                self.construct(cx, *ctor, from, fty, items, Some(span), b)
             }
         }
     }
@@ -1424,7 +1424,7 @@ impl<'r> Lowerer<'r> {
         let r = self.r;
         let ty = self.ety(cx, e);
         let Some(c) = r.struct_ctor.get(&e.id).copied() else { return self.missing(cx, "the constructor of a struct literal") };
-        let (tyidx, tag, n) = self.ctor_info(c);
+        let n = r.ctor(c).fields.len();
         let names = r.ctor(c).field_names.clone().unwrap_or_default();
         let base_atom = base.map(|x| (self.atom(cx, x, b), self.ety(cx, x)));
         let mut given: Vec<(usize, Atom)> = Vec::new();
@@ -1442,7 +1442,8 @@ impl<'r> Lowerer<'r> {
                 },
             }
         }
-        self.bind_rhs(cx, IrRhs::Construct { ty: tyidx, tag, args }, ty, b)
+        let made = self.ety_surface(cx, e);
+        self.construct(cx, c, &made, ty, args, Some(e.span), b)
     }
 
     fn dict_lit(&mut self, cx: &mut FnCx, e: &'r Expr, entries: &'r [(Expr, Expr)], b: &mut Binds) -> Atom {

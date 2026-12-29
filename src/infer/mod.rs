@@ -28,7 +28,7 @@ mod tyexpr;
 
 pub use device::{DeviceKernelMode, DeviceKernelRef};
 pub use polarity::ParamFlow;
-pub use solve::{costly_invariants, dispatch_edges};
+pub use solve::dispatch_edges;
 pub(crate) use solve::{implied_traits, method_runs, shows_with, with_supers};
 pub(crate) use solve::trait_assoc_of;
 pub(crate) use tensor::tensor_dtype_error;
@@ -403,6 +403,14 @@ pub struct Typed {
     /// Each definition's dot-call default arguments.
     pub default_args: HashMap<DefId, Vec<DefaultArg>>,
     pub invariants: Vec<InvariantInfo>,
+    /// The type arguments each type's invariants were checked at, one for
+    /// each of its parameters.
+    pub invariant_vars: HashMap<TypeId, Vec<Ty>>,
+    /// An assignment to a field makes a new value of the type that has the
+    /// field, and of every type around it on the way to the variable. The
+    /// assignment's target ([`crate::ast::Place::id`]) → those types,
+    /// outermost first.
+    pub rebuilt: HashMap<NodeId, Vec<TypeId>>,
     /// `for` loops (expression id) → the element type.
     pub for_items: HashMap<NodeId, Ty>,
     /// The reads of a part of a value: a field of a struct, record or tuple,
@@ -427,6 +435,9 @@ pub struct Typed {
     /// `SortedDict`) inside its inputs, which `ker test` builds with their
     /// `from_array`. The checker required `Ord` of each key type.
     pub prop_collections: HashMap<DefId, Vec<Ty>>,
+    /// Property definition → the types with an invariant inside its inputs:
+    /// `ker test` generates only values that keep it.
+    pub prop_invariants: HashMap<DefId, Vec<Ty>>,
     /// The types that goals were unknown in when an instance proved them
     /// (`a` in `T[Array[a]]`, by `impl T[Array[b]]`), except the variables
     /// that schemes quantify. One still unknown when checking is over selects
@@ -660,8 +671,10 @@ impl Matcher<'_> {
 pub(super) enum EffCtx {
     Fn { name: String, ret_span: Option<Span>, ret_wrap_parens: bool, row: Option<RowExpr>, local: bool, must_finish: Option<MustFinish> },
     Contract(ContractKind),
-    /// The condition of an `assert` (pure and total, like contracts).
-    Assert,
+    /// The condition of an `assert`, or a clause of a type: its keyword
+    /// (`assert`, `invariant` or `spec invariant`). Pure and total, like
+    /// contracts.
+    Assert(&'static str),
     Test(String),
     Prop(String),
     Let(String),
@@ -752,15 +765,32 @@ pub(super) struct Site {
 }
 
 /// A step of a trait proof that can run user code: a hand-written impl,
-/// or a given (a bound of the enclosing signature, or a trait default's
-/// own trait), whose impl the caller chooses. Each with the type of the
-/// goal as the solver saw it, whose unknown parts settle later.
+/// a given (a bound of the enclosing signature, or a trait default's
+/// own trait), whose impl the caller chooses, or an index set whose values
+/// have invariants. Each with the type of the goal as the solver saw it,
+/// whose unknown parts settle later.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum By {
     /// A hand-written impl.
     Impl(ImplId, Ty),
     /// A given of the trait.
     Given(TraitId, Ty),
+    /// The built-in `Ix` of an index set with enums whose type has an
+    /// invariant ([`checked_index_enums`]).
+    Index(Ty),
+}
+
+/// The enums in the index set `ty` whose type has an invariant, when `tr` is
+/// `Ix`: code given `Ix[ty]` may list the index set, which makes their
+/// values.
+fn checked_index_enums(r: &Resolved, tr: TraitId, ty: &Ty) -> Vec<TypeId> {
+    let ti = r.trait_(tr);
+    if ti.name != "Ix" || !r.modules[ti.module].is_std() {
+        return Vec::new();
+    }
+    let axes = if let Ty::Tuple(axes) = ty { &axes[..] } else { std::slice::from_ref(ty) };
+    let checked = |t: &TypeId| crate::tensor::lang::is_ix_enum(r, *t) && crate::resolve::has_invariant(r, r.ty(*t).def);
+    axes.iter().filter_map(|t| if let Ty::Con(TyCon::Adt(t), _) = t { Some(*t).filter(checked) } else { None }).collect()
 }
 
 /// How a use reaches a goal of its trait proofs.
@@ -2401,13 +2431,14 @@ impl<'r> Infer<'r> {
     /// What `ker test` needs to generate a property's concrete inputs, as
     /// obligations of the declaration: `Arbitrary` of each parameter type,
     /// and `Ord` of the key type of each `std` collection inside one, which
-    /// is built with its own `from_array`. The run time carries `Fin[n]` as
+    /// is built with its own `from_array`; and the types in one that have an
+    /// invariant. The run time carries `Fin[n]` as
     /// an `Int` and `F16` / `BF16` as an `F32`, so inputs holding them are
     /// refused.
     fn require_generators(&mut self, d: DefId, p: &'r PropDecl, params: &[Ty]) {
         let r = self.r;
         let (Some(arb), Some(ord)) = (r.trait_named("Arbitrary"), r.trait_named("Ord")) else { return };
-        let mut collections: Vec<Ty> = Vec::new();
+        let (mut collections, mut checked): (Vec<Ty>, Vec<Ty>) = (Vec::new(), Vec::new());
         for (prm, t) in p.params.iter().zip(params) {
             let t = self.s.zonk(t);
             let mut vars = Vec::new();
@@ -2423,8 +2454,9 @@ impl<'r> Infer<'r> {
             // not a tensor's elements, nor what a function takes or returns.
             // A collection inside a nested data type (declaration mode) has
             // key types the walk doesn't know, which no list of
-            // `from_array`s covers.
-            let (mut erased, mut keys, mut unbounded) = (None, Vec::new(), None);
+            // `from_array`s covers, and a generic type with an invariant has
+            // arguments no list of its instances covers.
+            let (mut erased, mut keys, mut unbounded, mut unchecked) = (None, Vec::new(), None, None);
             payload::walk(self.out.decls(r), t.clone(), (), |n| match &n.ty {
                 Ty::Con(TyCon::Fin(_) | TyCon::DynFin | TyCon::F16 | TyCon::BF16, _) => {
                     erased.get_or_insert_with(|| n.ty.clone());
@@ -2437,6 +2469,14 @@ impl<'r> Infer<'r> {
                     } else if !collections.contains(&n.ty) {
                         collections.push(n.ty.clone());
                         keys.extend(args.first().cloned());
+                    }
+                    Step::Into
+                }
+                Ty::Con(TyCon::Adt(tid), args) if crate::resolve::has_invariant(r, r.ty(*tid).def) => {
+                    if n.approx && !args.is_empty() {
+                        unchecked.get_or_insert_with(|| r.ty(*tid).name.clone());
+                    } else if !checked.contains(&n.ty) {
+                        checked.push(n.ty.clone());
                     }
                     Step::Into
                 }
@@ -2464,6 +2504,12 @@ impl<'r> Infer<'r> {
                 self.error("E_PROP_GEN", prm.span, msg).hint = Some("Take a simpler input and build the value inside the property.".into());
                 continue;
             }
+            if let Some(ty) = unchecked {
+                let shown = self.show(&t);
+                let msg = format!("`ker test` can't generate {what} of type `{shown}`: it holds a `{ty}`, which has an `invariant`, inside a nested data type, and the type arguments of a generated value that is checked must be known before the run, not grow with the nesting.");
+                self.error("E_PROP_GEN", prm.span, msg).hint = Some("Take a simpler input and build the value inside the property.".into());
+                continue;
+            }
             let site = self.site(prm.id, UseAt::Expr, Role::Dict);
             let w = |tr, ty| Wanted { tr, ty, span: prm.span, source: self.source, def: Some(d), origin: Origin::PropInput(what.clone()), site, spent: Default::default() };
             let mut ws = vec![w(arb, t.clone())];
@@ -2472,6 +2518,9 @@ impl<'r> Infer<'r> {
         }
         if !collections.is_empty() {
             self.out.prop_collections.insert(d, collections);
+        }
+        if !checked.is_empty() {
+            self.out.prop_invariants.insert(d, checked);
         }
     }
 

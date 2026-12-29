@@ -1025,6 +1025,6 @@ pub fn any_diverge_label_in_typed(t: &Typed) -> bool {
         })
         || t.throw_conversions.values().flatten().any(zonked_has_div)
         || t.proofs.values().flat_map(|sp| &sp.steps).any(|st| match &st.by {
-            By::Impl(_, ty) | By::Given(_, ty) => zonked_has_div(ty),
+            By::Impl(_, ty) | By::Given(_, ty) | By::Index(ty) => zonked_has_div(ty),
         })
 }

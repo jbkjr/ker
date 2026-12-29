@@ -215,7 +215,7 @@ fn main() ! Console {
 
 Reverse-mode AD undoes a broadcast with one fast sum over all expanded axes, so a bias added to every row gets the sum of the rows' gradients. The CPU sums each output element's contributions pairwise in `f64` and rounds once to the gradient dtype. `ad::grad(ad::grad(f))` is the second derivative.
 
-The traced graph is straight-line, so the function's control flow must not depend on the values being differentiated. An `if`, `match` or `while` that tests a differentiated value (or compares one with `==` or `<`, directly or inside a tuple, record, constructor or array) is `E_AD_UNSUPPORTED`, and so are an array `sum` over differentiated values (build a tensor with `tensor::from_array` and reduce it instead) and a tensor whose size is known only at run time. Use `tensor::select` for a data-dependent choice.
+The traced graph is straight-line, so the function's control flow must not depend on the values being differentiated. An `if`, `match` or `while` that tests a differentiated value (or compares one with `==` or `<`, directly or inside a tuple, record, constructor or array) is `E_AD_UNSUPPORTED`, and so are an array `sum` over differentiated values (build a tensor with `tensor::from_array` and reduce it instead) and a tensor whose size is known only at run time. A contract clause or a type's `invariant` that tests a differentiated value is refused for the same reason, and the message names it: `Gauss { mu, sigma }` with `invariant sigma > 0.0` can be differentiated in `mu`, not in `sigma`. Use `tensor::select` for a data-dependent choice.
 
 During AD and kernel tracing, `show` and string interpolation reject traced values even when nested inside a container. Formatting constants is allowed.
 

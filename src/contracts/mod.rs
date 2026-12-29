@@ -1,7 +1,9 @@
 //! Static contract analysis: a small interval/constant abstract interpreter.
 //!
-//! Every `requires`/`ensures` gets a [`ContractStatus`]:
-//! * `Proved`: always true under the function's preconditions; erased.
+//! Every `requires`/`ensures` and every `invariant` of a type gets a
+//! [`ContractStatus`]:
+//! * `Proved`: always true under the function's preconditions (an
+//!   invariant: whatever the fields are); erased.
 //! * `RuntimeCheck`: unknown statically; checked at run time.
 //! * `FailedStatic`: provably false; reported as an error.
 //!
@@ -13,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::*;
 use crate::diag::Diagnostic;
 use crate::infer::Typed;
-use crate::resolve::{CallableId, DefId, DefKind, LocalId, MustFinish, Res, Resolved, UseAt, ValueRef};
+use crate::resolve::{type_invariants, CallableId, CtorId, DefId, DefKind, LocalId, MustFinish, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::totality::Child;
 
@@ -150,6 +152,9 @@ impl ObligationReport {
 #[derive(Clone, Debug, Default)]
 pub struct ContractsResult {
     pub reports: Vec<ContractReport>,
+    /// The status of each `invariant` clause, whatever the fields are, by
+    /// the clause's expression.
+    pub invariants: HashMap<NodeId, ContractStatus>,
     pub obligations: ObligationReport,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -224,6 +229,17 @@ pub(super) enum Hint<'a> {
     Drop(&'a str),
     /// Dropping `total`, as a sentence of its own after the list.
     DropSentence(&'a str),
+}
+
+/// What is known of one field where a value is made
+/// ([`Prover::check_construct`]).
+pub(super) struct KnownField<'a> {
+    /// Its index in the constructor.
+    index: usize,
+    expr: &'a Expr,
+    val: AV,
+    /// Whether a local that `expr` reads was written since it was computed.
+    stale: bool,
 }
 
 /// The usual last option of an obligation's hint.
@@ -335,6 +351,9 @@ struct Prover<'r> {
     /// (see [`Prover::domain_traps`]), and where it first may, keyed by
     /// `(FnDecl id, allow_kernel_gather)`.
     domain_cache: HashMap<(NodeId, bool), Option<Span>>,
+    /// Whether computing an invariant may trap for fields of which something
+    /// is known, keyed as `domain_cache` is, with what is known.
+    invariant_cache: HashMap<(NodeId, bool), Vec<(Env, bool)>>,
     /// Functions whose bodies are being probed for domain traps.
     domain_probing: Vec<NodeId>,
     /// A probe reached a function already being probed: its result is
@@ -464,6 +483,7 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
         fn_defs,
         aliases: std::cell::RefCell::new(HashMap::new()),
         domain_cache: HashMap::new(),
+        invariant_cache: HashMap::new(),
         domain_probing: Vec::new(),
         domain_cycle: false,
         kernel_only: kernel_only_fns(r),
@@ -507,23 +527,15 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
         .map(|tr| r.impls.iter().filter(|i| i.trait_id == Some(tr)).flat_map(|i| i.methods.iter().map(|(_, md)| *md)).collect())
         .unwrap_or_default();
     let mut reports = Vec::new();
+    let mut invariants = HashMap::new();
     for d in &r.defs {
-        // Vacuous invariant lint on user structs and sum types.
-        if !d.is_std {
-            match &r.item(d.id).kind {
-                ItemKind::Struct(st) => {
-                    for inv in &st.invariants {
-                        let kind_label = if inv.is_spec { "spec invariant" } else { "invariant" };
-                        p.check_vacuous(kind_label, &st.name, &inv.expr, inv.span, d.source);
-                    }
+        if d.kind == DefKind::Type {
+            for inv in type_invariants(r, d.id) {
+                if !d.is_std {
+                    p.check_vacuous(if inv.is_spec { "spec invariant" } else { "invariant" }, &d.name, &inv.expr, inv.span, d.source);
+                    p.check_o1_invariant(d.id, inv);
                 }
-                ItemKind::Type(t) => {
-                    for inv in &t.invariants {
-                        let kind_label = if inv.is_spec { "spec invariant" } else { "invariant" };
-                        p.check_vacuous(kind_label, &t.name, &inv.expr, inv.span, d.source);
-                    }
-                }
-                _ => {}
+                invariants.insert(inv.expr.id, p.invariant_status(d.id, inv));
             }
         }
         if !matches!(d.kind, DefKind::Fn | DefKind::ImplMethod) {
@@ -786,7 +798,7 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
             DomainSite { def, node: k.0, kind: k.1, sub: k.2, proved }
         })
         .collect();
-    ContractsResult { reports, obligations: ObligationReport { sites }, diagnostics: p.diags }
+    ContractsResult { reports, invariants, obligations: ObligationReport { sites }, diagnostics: p.diags }
 }
 
 /// Status of a contract condition: `Proved` only when it is always true and
