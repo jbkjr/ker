@@ -1,20 +1,22 @@
 //! AST walk and shared callable analysis for the termination pass.
 //!
-//! Top-level `fn`, `test`, local `fn`, `let`-bound lambda, anonymous lambda,
-//! checks (`assert` and contract clauses), the rest of a `with` statement, and
-//! the operation clauses and `return` clause of a `handle` all go through the
-//! same preparation, body walk, and group-level summary closure. Each is judged
-//! by itself except a clause of a `handle`, whose marks belong to the function
-//! around it. Every match over `ExprKind`, `Stmt`, and `PatKind` is exhaustive
-//! with no wildcard arm so every unhandled construct reports an explicit
-//! `Unsupported`.
+//! Top-level `fn`, `test`, impl methods, trait default bodies, local `fn`,
+//! `let`-bound lambdas, anonymous lambdas, checks (`assert` and contract
+//! clauses), the rest of a `with` statement, and the operation clauses and
+//! `return` clause of a `handle` all go through the same preparation, body
+//! walk, and group-level summary closure. Each is judged by itself except a
+//! clause of a `handle`, whose marks belong to the function around it. Every
+//! match over `ExprKind`, `Stmt`, and `PatKind` is exhaustive with no wildcard
+//! arm so every unhandled construct reports an explicit `Unsupported`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::*;
 use crate::ids::{CtorId, DefId, OpId, TraitId, TypeId};
-use crate::infer::{LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenTy};
+use crate::infer::{
+    LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenRow, WrittenTy,
+};
 use crate::resolve::{DefKind, LocalId, Res, Resolved, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{field_label, label_base, Kind, Pred, Scheme, Ty, TyCon};
@@ -39,8 +41,9 @@ use super::{is_library_def, Unsupported};
 pub struct CallableId(pub usize);
 
 /// Recorded callable in the current recursive group (top-level `fn`, `test`,
-/// local `fn`, `let`-bound lambda, anonymous lambda, check (`assert` or
-/// contract clause), rest of a `with`, or operation or `return` clause of a
+/// impl method, trait default body, local `fn`, `let`-bound lambda, anonymous
+/// lambda, check (`assert` or contract clause), rest of a `with`, or operation
+/// or `return` clause of a
 /// `handle`).
 pub struct CallableRecord {
     pub id: CallableId,
@@ -158,11 +161,14 @@ pub struct FnBinding {
 
 /// One parameter of a callable analyzed by [`prepare_callable`]: a declared
 /// parameter (with optional written type and default), a plain pattern (as in
-/// `with p <- ...`), or the label an operation clause is handed by its handler
+/// `with p <- ...`), a synthetic binder for a trait default method parameter
+/// (no written marks of its own; marks stand in the declared type it is fitted
+/// into), or the label an operation clause is handed by its handler
 /// (`label_value`), which has no name in the program and binds nothing.
 pub enum SpecParam<'a> {
     Decl(&'a Param),
     Pat(&'a Pat),
+    Binder(NodeId, Span),
     Label,
 }
 
@@ -200,10 +206,10 @@ pub enum SpecRow {
     Of(Rc<ERow>),
 }
 
-/// Description of one callable (top-level `fn`, `test`, local `fn`, `let`-bound
-/// lambda, anonymous lambda, check (`assert` or contract clause), rest of a
-/// `with`, or operation or `return` clause of a `handle`) fed into the shared
-/// analysis pipeline.
+/// Description of one callable (top-level `fn`, `test`, impl method, trait
+/// default body, local `fn`, `let`-bound lambda, anonymous lambda, check
+/// (`assert` or contract clause), rest of a `with`, or operation or `return`
+/// clause of a `handle`) fed into the shared analysis pipeline.
 pub struct CallableSpec<'a> {
     pub origin: SummaryOrigin,
     pub owner: OwnerKind,
@@ -270,11 +276,10 @@ fn recorded_seeds<'s>(
     })
 }
 
-/// Whether a `fn` declaration is a closed must-finish owner: marked `total`,
-/// with a written return type and no open `! e` row tail.
-pub fn fn_is_closed(t: &Typed, f: &FnDecl, is_total: bool) -> bool {
-    let open = t.written_rows.get(&WrittenKey::FnRow(f.id)).is_some_and(|wr| wr.tail.is_some());
-    is_total && f.ret.is_some() && !open
+/// Whether a callable is a closed must-finish owner: marked `total`, with a
+/// written return type and no open `! e` tail on its written row.
+pub fn owner_is_closed(is_total: bool, ret_written: bool, row: Option<&WrittenRow>) -> bool {
+    is_total && ret_written && !row.is_some_and(|wr| wr.tail.is_some())
 }
 
 /// Prepare a callable's qualified interface, `must_finish` sink, own
@@ -339,6 +344,7 @@ pub fn prepare_callable(
                         (p.span, w)
                     }
                     SpecParam::Pat(pat) => (pat.span, None),
+                    SpecParam::Binder(_, span) => (*span, None),
                     SpecParam::Label => (spec.name_span, None),
                 };
                 let mut ctx = QualCtx {
@@ -383,10 +389,17 @@ pub fn prepare_callable(
     let qown = g.fresh();
     let written_row = match spec.row_written {
         Some((key, rw_span)) => {
-            let wr = t
-                .written_rows
-                .get(&key)
-                .ok_or_else(|| Unsupported::new("missing_written_row", line_of(rw_span)))?;
+            let wr = t.written_rows.get(&key).ok_or_else(|| {
+                let kind = if matches!(
+                    spec.origin,
+                    SummaryOrigin::Def(d) if r.def(d).kind == DefKind::ImplMethod
+                ) {
+                    "impl_method_written_row"
+                } else {
+                    "missing_written_row"
+                };
+                Unsupported::new(kind, line_of(rw_span))
+            })?;
             let mark = classify_written_mark(spec.is_total, Some(wr), true)
                 .map_err(|kind| Unsupported::new(kind, line_of(rw_span)))?;
             if let Some(kind) = mark.seed {
@@ -518,6 +531,50 @@ pub struct BodyWalker<'a> {
 }
 
 impl<'a> BodyWalker<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        r: &'a Resolved,
+        t: &'a Typed,
+        sources: &'a SourceMap,
+        source: SourceId,
+        summaries: &'a mut HashMap<ValueRef, Summary>,
+        group: &'a mut GroupState,
+        loop_sites_by_owner: &'a HashMap<LoopOwner, Vec<&'a LoopSite>>,
+        visited_owners: &'a mut HashSet<LoopOwner>,
+        g: &'a mut Graph,
+        must_finish: QId,
+        unsupported: &'a mut Vec<Unsupported>,
+    ) -> Self {
+        Self {
+            r,
+            t,
+            sources,
+            source,
+            summaries,
+            group,
+            loop_sites_by_owner,
+            visited_owners,
+            g,
+            current_callable: None,
+            current_owner: None,
+            current_handed_in: HashSet::new(),
+            active_local_fns: HashMap::new(),
+            gen_map: HashMap::new(),
+            next_param_idx: 0,
+            ambient: QId::FINISHES,
+            ambient_row: AmbientRow::default(),
+            ret_target: QTy::Plain,
+            must_finish,
+            env: HashMap::new(),
+            let_fn_bindings: HashMap::new(),
+            resume_handlers: HashMap::new(),
+            ctor_field_index: HashMap::new(),
+            direct_check: None,
+            check_local_vars: None,
+            unsupported,
+        }
+    }
+
     fn line(&self, span: Span) -> usize {
         self.sources.get(self.source).line_col(span.start).line
     }
@@ -536,7 +593,8 @@ impl<'a> BodyWalker<'a> {
     }
 
     /// Link `callee_row`'s labels into the current ambient row at a call or
-    /// `?`, as the table recorded for the expression says (`link_effect_row`).
+    /// `?`, as the table recorded for the expression says (`link_effect_row`),
+    /// and call `ToError.to_error` for each converted `Throw` label.
     fn link_row(&mut self, call_id: Option<NodeId>, callee_row: &ERow, span: Span) {
         if callee_row.labels.is_empty() {
             return;
@@ -556,7 +614,7 @@ impl<'a> BodyWalker<'a> {
             line,
             decl_args: None,
         };
-        if let Err(kind) = link_effect_row(
+        let converted = match link_effect_row(
             callee_row,
             &self.ambient_row,
             coercions,
@@ -565,11 +623,25 @@ impl<'a> BodyWalker<'a> {
             EdgeWhy::Call(span),
             self.g,
         ) {
-            self.note_unsupported(kind, span);
+            Ok(c) => c,
+            Err(kind) => {
+                self.note_unsupported(kind, span);
+                return;
+            }
+        };
+        for (thrown_ty, thrown_qty) in converted {
+            let _ = self.call_std_method(
+                "ToError",
+                "to_error",
+                &[thrown_ty],
+                &[(thrown_qty, span)],
+                None,
+                span,
+            );
         }
     }
 
-    fn fit(&mut self, actual: &QTy, expected: &QTy, why: EdgeWhy, span: Span) {
+    pub(crate) fn fit(&mut self, actual: &QTy, expected: &QTy, why: EdgeWhy, span: Span) {
         if let Err(kind) = sub(actual, expected, Dir::Forward, &self.t.param_flow, why, self.g) {
             self.note_unsupported(kind, span);
         }
@@ -681,6 +753,9 @@ impl<'a> BodyWalker<'a> {
                 }
                 SpecParam::Pat(pat) => {
                     self.bind_pat(pat, pq);
+                }
+                SpecParam::Binder(id, _) => {
+                    saved_params.push((*id, self.env.insert(*id, pq.clone())));
                 }
                 SpecParam::Label => {}
             }
@@ -921,7 +996,7 @@ impl<'a> BodyWalker<'a> {
     /// the goals of its scheme. Only a callable without type variables of its own
     /// may have none (a lambda, a local `fn` that is not generalized): its body
     /// stands at final types, and what it uses meets its goals there.
-    fn use_group_callable(
+    pub(crate) fn use_group_callable(
         &mut self,
         callee: CallableId,
         inst_args: &[Ty],
@@ -944,7 +1019,7 @@ impl<'a> BodyWalker<'a> {
         let scheme = match rec.origin {
             SummaryOrigin::Def(d) => self.t.schemes.get(&d),
             SummaryOrigin::Local(binder) => self.t.local_fn_schemes.get(&binder),
-            SummaryOrigin::Value(_) => None,
+            SummaryOrigin::Value(v) => self.t.scheme_of(v),
         };
         match allocate_copy(&rec.interface, &rec.slots, &rec.own_params, inst_args, &mut ctx, self.g)
         {
@@ -952,7 +1027,9 @@ impl<'a> BodyWalker<'a> {
                 self.group.callables[callee.0].has_use = true;
                 self.group.uses.push(RecordedUse { callee, fresh_slots, sink: use_sink, span });
                 match scheme {
-                    Some(sc) => self.meet_scheme_goals(sc, inst_args, span),
+                    Some(sc) => {
+                        self.meet_scheme_goals(sc, Some(inst_args), span);
+                    }
                     None if is_generic => self.note_unsupported("missing_scheme", span),
                     None => {}
                 }
@@ -1784,6 +1861,13 @@ impl<'a> BodyWalker<'a> {
     }
 
     fn walk_local_fn(&mut self, f: &FnDecl) {
+        if let Some(sc) = self.t.local_fn_schemes.get(&f.id) {
+            if !self.meet_scheme_goals(sc, None, f.name_span) {
+                self.env.insert(f.id, QTy::Plain);
+                return;
+            }
+        }
+
         let Some(bty) = self.t.binder_types.get(&f.id).cloned() else {
             self.note_unsupported("missing_binder_type", f.name_span);
             return;
@@ -1826,7 +1910,11 @@ impl<'a> BodyWalker<'a> {
             ret_written: f.ret.as_ref().map(|t| (WrittenKey::FnRet(f.id), t.span())),
             row_written: f.row.as_ref().map(|rw| (WrittenKey::FnRow(f.id), rw.span)),
             is_total,
-            closed: fn_is_closed(self.t, f, is_total),
+            closed: owner_is_closed(
+                is_total,
+                f.ret.is_some(),
+                self.t.written_rows.get(&WrittenKey::FnRow(f.id)),
+            ),
             implicit_seed,
             loop_owner: Some(LoopOwner::LocalFn(f.id)),
             own_params,
@@ -2229,51 +2317,32 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Meet a trait goal of a use at the type `at`: it is reported if that type
-    /// names a function type, or has an effect row among its arguments (a
-    /// function in it may have that row).
-    ///
-    /// A method is read by its declaration in the trait. That is trusted to hold
-    /// for the library's impls and for built-in and derived instances, as the
-    /// declarations of the library's functions are, and an impl of the program is
-    /// reported before any body is walked. But a declaration knows nothing of the
-    /// impl that answers a goal, and the use is not linked with that impl's head:
-    /// which function inside `at` a method hands out or stores is not followed. A
-    /// type without a function has none to follow.
+    /// Meet a trait goal of a use at `at` via [`meet_goal`].
     fn meet_goal(&mut self, at: &QTy, span: Span) {
-        if at.contains_fn() {
-            self.note_unsupported("trait_fn_type", span);
+        if let Err(u) = meet_goal(at, self.line(span)) {
+            self.unsupported.push(u);
         }
     }
 
-    /// Meet the goals of scheme `sc` at a use with the type arguments `args`: one
-    /// at each type that a bound or an equation names, read as it stands there. A
-    /// bound on a record row is read as one on the record made of it. The first
-    /// report speaks for the use.
-    fn meet_scheme_goals(&mut self, sc: &Scheme, args: &[Ty], span: Span) {
-        let mut named: Vec<&Ty> = sc.bounds.iter().map(|(_, ty)| ty).collect();
-        for pred in &sc.preds {
-            match pred {
-                Pred::Trait(_, ty) => named.push(ty),
-                Pred::AssocEq(_, subject, _, ty) => named.extend([subject, ty]),
-                Pred::OneShot(_)
-                | Pred::ThreadSafe(_)
-                | Pred::Pure(_)
-                | Pred::Carries(..)
-                | Pred::Send(_)
-                | Pred::Data(_) => {}
-            }
-        }
-        let prev_unsup = self.unsupported.len();
-        for ty in named {
-            let ty = match zonk_ty(self.t, &ty.instantiate(args)) {
-                row @ (Ty::RowEmpty | Ty::RowExt(..)) => Ty::Record(Box::new(row)),
-                ty => ty,
-            };
-            let at = self.qualify(&ty, None, span);
-            self.meet_goal(&at, span);
-            if self.unsupported.len() > prev_unsup {
-                return;
+    /// Meet the goals of scheme `sc` via [`check_scheme_goals`]: at a use with
+    /// the type arguments `args`, or as written in `sc` when `args` is `None`.
+    /// Returns whether every goal was met.
+    fn meet_scheme_goals(&mut self, sc: &Scheme, args: Option<&[Ty]>, span: Span) -> bool {
+        let mut ctx = QualCtx {
+            r: self.r,
+            t: self.t,
+            gen_map: &self.gen_map,
+            must_finish: self.must_finish,
+            source: self.source,
+            span,
+            line: self.line(span),
+            decl_args: None,
+        };
+        match check_scheme_goals(sc, args, &mut ctx, self.g) {
+            Ok(()) => true,
+            Err(u) => {
+                self.unsupported.push(u);
+                false
             }
         }
     }
@@ -2301,8 +2370,11 @@ impl<'a> BodyWalker<'a> {
         };
         match instantiate_summary(summary, args, span, &mut ctx, self.g) {
             Ok(q) => {
-                if let Some(sc) = self.t.scheme_of(target) {
-                    self.meet_scheme_goals(sc, args, span);
+                match self.t.scheme_of(target) {
+                    Some(sc) => {
+                        self.meet_scheme_goals(sc, Some(args), span);
+                    }
+                    None => self.note_unsupported("missing_scheme", span),
                 }
                 q
             }
@@ -2616,9 +2688,9 @@ impl<'a> BodyWalker<'a> {
     }
 
     /// A call of method `mi` of `tr` that the program spells as an operator, a
-    /// literal, an index, a comparison, or an interpolation: a copy of the
-    /// method's declared summary at `args`, its goals met, then the shared tail
-    /// of any call.
+    /// literal, an index, a comparison, an interpolation, or a conversion: a
+    /// copy of the method's declared summary at `args`, its goals met, then
+    /// the shared tail of any call.
     fn call_method(
         &mut self,
         tr: TraitId,
@@ -3347,6 +3419,69 @@ impl<'a> BodyWalker<'a> {
         }
         QTy::Plain
     }
+}
+
+/// Meet a trait goal at `at`: report `trait_fn_type` if `at` carries a
+/// qualifier (a function type, or an effect-row argument whose type may hold a
+/// function with that row).
+///
+/// A trait method is read by its declaration at every use. The library's impls
+/// and built-in or derived instances are trusted by declaration, and every impl
+/// method and default body of the program is walked and fitted into its trait
+/// declaration. Because a declaration knows nothing of the impl that answers a
+/// goal, and uses are not linked with an impl's head or associated types here,
+/// any goal at a type carrying a qualifier is reported. An instance derived for
+/// a type selects impls at the type's parts, which the goal does not show, so an
+/// impl whose own head carries a qualifier is reported as well.
+pub fn meet_goal(at: &QTy, line: usize) -> Result<(), Unsupported> {
+    if at.contains_fn() {
+        Err(Unsupported::new("trait_fn_type", line))
+    } else {
+        Ok(())
+    }
+}
+
+/// Meet a trait goal at the recorded type `ty`: the type is settled
+/// (`zonk_ty`), a bare row is read as the record made of it, and the qualified
+/// type is passed to [`meet_goal`].
+pub fn meet_goal_at_ty(ty: &Ty, ctx: &mut QualCtx<'_>, g: &mut Graph) -> Result<(), Unsupported> {
+    let ty = match zonk_ty(ctx.t, ty) {
+        row @ (Ty::RowEmpty | Ty::RowExt(..)) => Ty::Record(Box::new(row)),
+        ty => ty,
+    };
+    let at = qualify_ty(&ty, None, ctx, g)?;
+    meet_goal(&at, ctx.line)
+}
+
+/// Check every type named by the bounds and equations of `sc`, instantiated
+/// with `args` at a use or checked as written in `sc` when `args` is `None`,
+/// via [`meet_goal_at_ty`]. Stops at the first report.
+pub fn check_scheme_goals(
+    sc: &Scheme,
+    args: Option<&[Ty]>,
+    ctx: &mut QualCtx<'_>,
+    g: &mut Graph,
+) -> Result<(), Unsupported> {
+    let mut named: Vec<&Ty> = sc.bounds.iter().map(|(_, ty)| ty).collect();
+    for pred in &sc.preds {
+        match pred {
+            Pred::Trait(_, ty) => named.push(ty),
+            Pred::AssocEq(_, subject, _, ty) => named.extend([subject, ty]),
+            Pred::OneShot(_)
+            | Pred::ThreadSafe(_)
+            | Pred::Pure(_)
+            | Pred::Carries(..)
+            | Pred::Send(_)
+            | Pred::Data(_) => {}
+        }
+    }
+    for ty in named {
+        match args {
+            Some(args) => meet_goal_at_ty(&ty.instantiate(args), ctx, g)?,
+            None => meet_goal_at_ty(ty, ctx, g)?,
+        }
+    }
+    Ok(())
 }
 
 /// An effect label as a value: a handle of the effect, without an instance.

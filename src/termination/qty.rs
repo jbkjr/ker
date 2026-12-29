@@ -818,10 +818,26 @@ pub fn qualify_args(
 /// Never reads `TypeExpr` or expands aliases.
 pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g: &mut Graph) -> Result<QTy, Unsupported> {
     // `WrittenTy::Infer` and `WrittenTy::Var` carry no marks: qualify `ty`
-    // alone (preserving `Param` lookup on `ty`). An opaque written type is
-    // unsupported.
+    // alone (preserving `Param` lookup on `ty`). `WrittenTy::Opaque(wt)` stands
+    // for an associated-type projection `a::Out`: a variable has no marks of
+    // its own and is read like `WrittenTy::Var`; a settled type is read without
+    // marks and reported if it carries a qualifier (whose marks stood in an
+    // unrecorded equation) or is an error type.
     let written = match written {
-        Some(WrittenTy::Opaque(_)) => return Err(Unsupported::new("opaque_written_type", ctx.line)),
+        Some(WrittenTy::Opaque(wt)) => {
+            let wt = zonk_ty(ctx.t, wt);
+            match wt {
+                Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) => None,
+                Ty::Error => return Err(Unsupported::new("opaque_written_type", ctx.line)),
+                _ => {
+                    let q = qualify_ty(ty, None, ctx, g)?;
+                    if q.contains_fn() {
+                        return Err(Unsupported::new("opaque_written_type", ctx.line));
+                    }
+                    return Ok(q);
+                }
+            }
+        }
         Some(WrittenTy::Infer | WrittenTy::Var(_)) => None,
         other => other,
     };
