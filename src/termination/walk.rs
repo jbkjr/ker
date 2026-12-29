@@ -1191,7 +1191,7 @@ impl<'a> BodyWalker<'a> {
         };
         match allocate_copy(&rec.interface, &rec.slots, &rec.own_params, inst_args, &mut ctx, self.g)
         {
-            Ok((qty, fresh_slots)) => {
+            Ok((qty, fresh_slots, _use_args)) => {
                 self.group.callables[callee.0].has_use = true;
                 self.group.uses.push(RecordedUse { callee, fresh_slots, sink: use_sink, span });
                 match scheme {
@@ -2533,7 +2533,7 @@ impl<'a> BodyWalker<'a> {
             decl_args: None,
         };
         match instantiate_summary(summary, args, span, &mut ctx, self.g) {
-            Ok(q) => {
+            Ok((q, _use_args)) => {
                 match self.t.scheme_of(target) {
                     Some(sc) => {
                         self.meet_scheme_goals(sc, Some(args), span);
