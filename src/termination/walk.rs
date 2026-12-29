@@ -3680,10 +3680,15 @@ impl<'a> BodyWalker<'a> {
     }
 
     /// Element type of a `for` over one of the prelude's five finite
-    /// collections (`Range`, `List`, `Dict`, `SortedDict`, `Set`), read from
-    /// `iter_qty`'s qualified type arguments (`Range` gives plain `Int`, `List`
-    /// and `Set` give their element, `Dict` and `SortedDict` give `(k, v)`).
-    fn prelude_collection_item(&mut self, tid: TypeId, iter_qty: QTy, span: Span) -> Option<QTy> {
+    /// collections, read from `iter_qty`'s qualified type arguments according
+    /// to the `layout` returned by [`prelude_finite_collection`].
+    fn prelude_collection_item(
+        &mut self,
+        tid: TypeId,
+        layout: FiniteCollectionItem,
+        iter_qty: QTy,
+        span: Span,
+    ) -> Option<QTy> {
         let QTy::Con { con: TyCon::Adt(qtid), args } = iter_qty else {
             if self.unsupported.is_empty() {
                 self.note_unsupported("for_collection_mismatch", span);
@@ -3696,20 +3701,19 @@ impl<'a> BodyWalker<'a> {
             }
             return None;
         }
-        match self.r.ty(tid).name.as_str() {
-            "Range" => Some(QTy::Plain),
-            "List" | "Set" => match args.nodes.into_iter().next() {
+        match layout {
+            FiniteCollectionItem::Plain => Some(QTy::Plain),
+            FiniteCollectionItem::Elem => match args.nodes.into_iter().next() {
                 Some(QArg::Ty(el)) => Some(el),
                 _ => {
                     self.note_unsupported("for_collection_mismatch", span);
                     None
                 }
             },
-            "Dict" | "SortedDict" => {
+            FiniteCollectionItem::Pair => {
                 let (k, v) = self.dict_key_val(&args, span)?;
                 Some(QTy::Tuple(vec![k, v]))
             }
-            _ => unreachable!("called only for prelude finite collections"),
         }
     }
 
@@ -3735,14 +3739,17 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("missing_trait_method", e.span);
             return None;
         };
-        let iterator_ty = match self.t.assoc_type(self.r, iterable_tr, "Iter", iter_ty) {
-            Some(it) => zonk_ty(self.t, &it),
-            None if matches!(iter_ty, Ty::Var(_) | Ty::Rigid(_)) => Ty::unit(),
-            None => {
-                self.note_unsupported("missing_for_iter", e.span);
-                return None;
-            }
-        };
+        // When `Iterable[iter_ty]` is met by an enclosing `where` bound rather
+        // than an impl (for any subject shape: a bare type variable, a nominal
+        // type `C`, or `C[a]`), `assoc_type` has no impl to read and `for_expr`
+        // records no `Iter` type; `Ty::unit()` stands for the unmentioned
+        // iterator type, and any `Iter = ...` equation on the enclosing scheme
+        // is already checked by `check_own_scheme_goals` / `meet_scheme_goals`.
+        let iterator_ty = self
+            .t
+            .assoc_type(self.r, iterable_tr, "Iter", iter_ty)
+            .map(|it| zonk_ty(self.t, &it))
+            .unwrap_or_else(Ty::unit);
 
         // Seed `for_loop` on `self.ambient` before calling `next` so
         // `LoopReach` attributes the loop to `for_loop` rather than
@@ -3830,11 +3837,20 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 }
             },
-            Ty::Con(TyCon::Adt(tid), _) if is_prelude_finite_collection(self.r, *tid) => {
-                let Some(elem) = self.prelude_collection_item(*tid, iter_qty, iter.span) else {
-                    return QTy::Plain;
-                };
-                elem
+            Ty::Con(TyCon::Adt(tid), _) => {
+                if let Some(layout) = prelude_finite_collection(self.r, *tid) {
+                    let Some(elem) =
+                        self.prelude_collection_item(*tid, layout, iter_qty, iter.span)
+                    else {
+                        return QTy::Plain;
+                    };
+                    elem
+                } else {
+                    let Some(elem) = self.walk_for_loop(e, iter, &iter_ty, iter_qty) else {
+                        return QTy::Plain;
+                    };
+                    elem
+                }
             }
             Ty::Var(_)
             | Ty::Rigid(_)
@@ -3859,7 +3875,6 @@ impl<'a> BodyWalker<'a> {
                 | TyCon::BF16
                 | TyCon::F16
                 | TyCon::Fin(_)
-                | TyCon::Adt(_)
                 | TyCon::Cont
                 | TyCon::Cap(_)
                 | TyCon::Tensor
@@ -3965,8 +3980,30 @@ fn is_prelude_dict(r: &Resolved, tid: TypeId) -> bool {
     r.modules[ti.module].is_std() && ti.name == "Dict"
 }
 
-fn is_prelude_finite_collection(r: &Resolved, tid: TypeId) -> bool {
+/// How a `for` loop reads an element from one of the prelude's five finite
+/// collections.
+#[derive(Clone, Copy)]
+enum FiniteCollectionItem {
+    /// No type arguments; item is plain (`Range` yields `Int`).
+    Plain,
+    /// Single type argument is the item (`List[a]`, `Set[k]`).
+    Elem,
+    /// Two type arguments `(k, v)` form the item tuple (`Dict[k, v]`,
+    /// `SortedDict[k, v]`).
+    Pair,
+}
+
+/// If `tid` is one of the prelude's five finite collections, return the layout
+/// of its element type in its qualified type arguments.
+fn prelude_finite_collection(r: &Resolved, tid: TypeId) -> Option<FiniteCollectionItem> {
     let ti = r.ty(tid);
-    r.modules[ti.module].is_std()
-        && matches!(ti.name.as_str(), "Range" | "List" | "Dict" | "SortedDict" | "Set")
+    if !r.modules[ti.module].is_std() {
+        return None;
+    }
+    match ti.name.as_str() {
+        "Range" => Some(FiniteCollectionItem::Plain),
+        "List" | "Set" => Some(FiniteCollectionItem::Elem),
+        "Dict" | "SortedDict" => Some(FiniteCollectionItem::Pair),
+        _ => None,
+    }
 }

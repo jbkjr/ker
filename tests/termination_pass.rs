@@ -2219,12 +2219,30 @@ impl Iterable[C] { type Item = Int
         &["go"],
         Some(SeedKind::ForLoop),
     );
+    assert_objection(
+        "struct C { x: Int }\nstruct I { x: Int }\ntotal fn go(u: C) -> Int where Iterable[C, Item = Int, Iter = I], Iterator[I, Item = Int] { for x in u { }; 1 }\n",
+        &["go"],
+        Some(SeedKind::ForLoop),
+    );
+    assert_objection(
+        "struct C { x: Int }\nstruct I { x: Int }\nfn walk_c(u: C) -> Int where Iterable[C, Item = Int, Iter = I], Iterator[I, Item = Int] { for x in u { }; 1 }\ntotal fn go(u: C) -> Int where Iterable[C, Item = Int, Iter = I], Iterator[I, Item = Int] { walk_c(u) }\n",
+        &["go"],
+        Some(SeedKind::ForLoop),
+    );
+    assert_objection(
+        "struct C[a] { x: a }\ntotal fn go(u: C[a]) -> Int where Iterable[C[a], Item = Int] { for x in u { }; 1 }\n",
+        &["go"],
+        Some(SeedKind::ForLoop),
+    );
 
     for src in [
         format!("{down}fn sum(u: Down) -> Int {{ var s = 0; for x in u {{ s += x }}; s }}\n"),
         format!("{empty}fn u() -> Int {{ var n = 0; for x in C(1) {{ n += x }}; n }}\n"),
         format!("{down}total fn lazy(u: Down) -> Int {{ let f = fn() {{ for x in u {{ }} }}; 1 }}\n"),
         "fn walk(xs: t) -> Int where Iterable[t] { var n = 0; for x in xs { n += 1 }; n }\n".to_string(),
+        "struct C { x: Int }\nstruct I { x: Int }\nfn go(u: C) -> Int where Iterable[C, Item = Int, Iter = I], Iterator[I, Item = Int] { for x in u { }; 1 }\n".to_string(),
+        "struct C { x: Int }\nfn go(u: C) -> Int where Iterable[C, Item = Int] { for x in u { }; 1 }\n".to_string(),
+        "struct C[a] { x: a }\nfn go(u: C[a]) -> Int where Iterable[C[a], Item = Int] { for x in u { }; 1 }\n".to_string(),
     ] {
         let (_, s) = check_labels_off(&src);
         assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
