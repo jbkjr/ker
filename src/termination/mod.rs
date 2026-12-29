@@ -208,6 +208,87 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
     out
 }
 
+/// Build the [`CallableSpec`] for a top-level definition walked by
+/// [`analyze_scc`].
+fn spec_of_def<'a>(
+    r: &'a Resolved,
+    t: &Typed,
+    sources: &SourceMap,
+    d: DefId,
+) -> Result<CallableSpec<'a>, Unsupported> {
+    let di = r.def(d);
+    let def_line = sources.get(di.source).line_col(di.span.start).line;
+    match di.kind {
+        DefKind::Fn => {
+            let Some(f) = r.fn_decl(d) else {
+                return Err(Unsupported::new("missing_fn_decl", def_line));
+            };
+            let name_line = sources.get(di.source).line_col(f.name_span.start).line;
+            let Some(sc) = t.schemes.get(&d) else {
+                return Err(Unsupported::new("missing_scheme", name_line));
+            };
+
+            let gvs: Vec<Ty> = t
+                .generic_vars
+                .get(&d)
+                .map(|vs| zonk_tys(t, vs))
+                .unwrap_or_default();
+            let body_fty = if gvs.is_empty() { sc.ty.clone() } else { sc.ty.instantiate(&gvs) };
+            let body_fty = zonk_ty(t, &body_fty);
+            let (param_tys, ret_ty, row_ty) = match body_fty {
+                Ty::Fn(ps, rt, row) => (ps, *rt, *row),
+                _ => return Err(Unsupported::new("non_fn_scheme", name_line)),
+            };
+
+            let own_params = sc
+                .kinds
+                .iter()
+                .enumerate()
+                .map(|(i, &k)| (gvs.get(i).cloned(), i as u32, k))
+                .collect();
+            let is_total = r.must_finish(f).is_some();
+            let boundary_pub = di.is_pub || di.vis.is_pkg_visible();
+            let implicit_seed = (!is_total && boundary_pub).then_some(SeedInfo {
+                kind: SeedKind::PubFn,
+                source: di.source,
+                span: f.name_span,
+            });
+
+            Ok(CallableSpec {
+                origin: SummaryOrigin::Def(d),
+                name: &f.name,
+                name_span: f.name_span,
+                source: di.source,
+                params: f.params.iter().map(SpecParam::Decl).collect(),
+                body: SpecBody::Block(&f.body),
+                param_types: SpecParamTypes::Tys(param_tys),
+                ret_ty,
+                row: SpecRow::Own(row_ty),
+                ret_written: f.ret.as_ref().map(|te| (WrittenKey::FnRet(f.id), te.span())),
+                row_written: f.row.as_ref().map(|rw| (WrittenKey::FnRow(f.id), rw.span)),
+                is_total,
+                closed: fn_is_closed(t, f, is_total),
+                implicit_seed,
+                loop_owner: Some(LoopOwner::Def(d)),
+                own_params,
+                next_param_idx: sc.kinds.len() as u32,
+                capture_mark: 2,
+                returns: Returns::Own,
+                shares_sink: None,
+            })
+        }
+        DefKind::Test
+        | DefKind::Prop
+        | DefKind::Let
+        | DefKind::Type
+        | DefKind::Alias
+        | DefKind::Effect
+        | DefKind::Trait
+        | DefKind::Impl
+        | DefKind::ImplMethod => Err(Unsupported::new("unexpected_scc_def", def_line)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn analyze_scc(
     r: &Resolved,
@@ -227,65 +308,12 @@ fn analyze_scc(
 
     // Pass 1: prepare and register each top-level member of the group.
     for &d in members {
-        let di = r.def(d);
-        let f = r.fn_decl(d).expect("user fn has FnDecl");
-        let Some(sc) = t.schemes.get(&d) else {
-            let line = sources.get(di.source).line_col(f.name_span.start).line;
-            out.unsupported.push(Unsupported::new("missing_scheme", line));
-            return;
-        };
-
-        let gvs: Vec<Ty> = t
-            .generic_vars
-            .get(&d)
-            .map(|vs| zonk_tys(t, vs))
-            .unwrap_or_default();
-        let body_fty = if gvs.is_empty() { sc.ty.clone() } else { sc.ty.instantiate(&gvs) };
-        let body_fty = zonk_ty(t, &body_fty);
-        let (param_tys, ret_ty, row_ty) = match body_fty {
-            Ty::Fn(ps, rt, row) => (ps, *rt, *row),
-            _ => {
-                let line = sources.get(di.source).line_col(f.name_span.start).line;
-                out.unsupported.push(Unsupported::new("non_fn_scheme", line));
+        let spec = match spec_of_def(r, t, sources, d) {
+            Ok(s) => s,
+            Err(u) => {
+                out.unsupported.push(u);
                 return;
             }
-        };
-
-        let own_params = sc
-            .kinds
-            .iter()
-            .enumerate()
-            .map(|(i, &k)| (gvs.get(i).cloned(), i as u32, k))
-            .collect();
-        let is_total = r.must_finish(f).is_some();
-        let boundary_pub = di.is_pub || di.vis.is_pkg_visible();
-        let implicit_seed = (!is_total && boundary_pub).then_some(SeedInfo {
-            kind: SeedKind::PubFn,
-            source: di.source,
-            span: f.name_span,
-        });
-
-        let spec = CallableSpec {
-            origin: SummaryOrigin::Def(d),
-            name: &f.name,
-            name_span: f.name_span,
-            source: di.source,
-            params: f.params.iter().map(SpecParam::Decl).collect(),
-            body: SpecBody::Block(&f.body),
-            param_types: SpecParamTypes::Tys(param_tys),
-            ret_ty,
-            row: SpecRow::Own(row_ty),
-            ret_written: f.ret.as_ref().map(|te| (WrittenKey::FnRet(f.id), te.span())),
-            row_written: f.row.as_ref().map(|rw| (WrittenKey::FnRow(f.id), rw.span)),
-            is_total,
-            closed: fn_is_closed(t, f, is_total),
-            implicit_seed,
-            loop_owner: Some(LoopOwner::Def(d)),
-            own_params,
-            next_param_idx: sc.kinds.len() as u32,
-            capture_mark: 2,
-            returns: Returns::Own,
-            shares_sink: None,
         };
         let prep = match prepare_callable(
             &spec,
