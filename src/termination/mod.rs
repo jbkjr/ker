@@ -18,19 +18,25 @@ use std::rc::Rc;
 use crate::ast::{Block, FnDecl, Invariant, ItemKind, LetDecl, NodeId, OpSig, PropDecl, TestDecl};
 use crate::ids::{DefId, TraitId, TypeId};
 use crate::infer::{
-    By, HandlerPart, LoopOwner, LoopSite, Typed, WrittenArg, WrittenKey, WrittenRow, WrittenTy,
+    answer, builtin_assoc, Answer, By, HandlerPart, LoopOwner, LoopSite, Typed, WrittenArg,
+    WrittenKey, WrittenRow, WrittenTy,
 };
 use crate::resolve::{
     law_of, type_invariants, DefKind, ImplInfo, LoadedModule, MustFinish, Resolved, TraitInfo,
     ValueRef, STD_MODULE,
 };
 use crate::span::{SourceId, SourceMap, Span};
-use crate::types::{Kind, Pred, Scheme, Ty, DIVERGE};
+use crate::types::{Kind, Pred, Scheme, Ty, TyCon, DIVERGE};
 
-use goals::{check_proof_nets, names_fn_in_bounds, read_impl_assoc, read_impl_head, GoalState};
+use goals::{
+    builtin_template, check_proof_nets, names_fn_in_bounds, read_impl_assoc, read_impl_head,
+    ty_carries_fn, GoalState,
+};
 use graph::{EdgeWhy, Graph, LoopReach, QId, SeedInfo, SeedKind, SummaryOrigin};
 use judge::{judge_owner, Objection, OwnerKind};
-use qty::{identity, zonk_ty, zonk_tys, QArg, QArgs, QTy};
+use qty::{
+    identity, qualify_args, qualify_ty, zonk_ty, zonk_tys, ArgsOf, QArg, QArgs, QTy, QualCtx,
+};
 use solve::{close_group, NestedSinks};
 use summary::{init_decl_params, read_method_decl, solve_summary, Summary};
 use walk::{
@@ -944,27 +950,159 @@ struct ImplDeclCtx<'a> {
     head_sc: &'a Scheme,
 }
 
+/// Overlay any function-carrying `Kind::Type` argument of an owner impl's head
+/// directly from the subtrait impl's already-read written head `head_q`,
+/// preserving the subtrait impl's written marks without linking the two heads.
+fn overlay_matched_type_args(pat: &Ty, q: &QTy, kinds: &[Kind], nodes: &mut [QArg]) {
+    match (pat, q) {
+        (Ty::Gen(i), q) if kinds.get(*i as usize) == Some(&Kind::Type) && q.contains_fn() => {
+            nodes[*i as usize] = QArg::Ty(q.clone());
+        }
+        (Ty::Con(c1, a1), QTy::Con { con: c2, args: a2 })
+            if c1 == c2 && a1.len() == a2.nodes.len() =>
+        {
+            for (t, qa) in a1.iter().zip(&a2.nodes) {
+                if let QArg::Ty(qt) = qa {
+                    overlay_matched_type_args(t, qt, kinds, nodes);
+                }
+            }
+        }
+        (Ty::Con(TyCon::Array, a1), QTy::Array(q_elem)) if a1.len() == 1 => {
+            overlay_matched_type_args(&a1[0], q_elem, kinds, nodes);
+        }
+        (Ty::Tuple(a1), QTy::Tuple(q_elems)) if a1.len() == q_elems.len() => {
+            for (t, qt) in a1.iter().zip(q_elems) {
+                overlay_matched_type_args(t, qt, kinds, nodes);
+            }
+        }
+        (Ty::Fn(p1, r1, _), QTy::Fn { params: p2, ret: r2, .. }) if p1.len() == p2.len() => {
+            for (t, qt) in p1.iter().zip(p2) {
+                overlay_matched_type_args(t, qt, kinds, nodes);
+            }
+            overlay_matched_type_args(r1, r2, kinds, nodes);
+        }
+        _ => {}
+    }
+}
+
 impl<'a> ImplDeclCtx<'a> {
     /// Read associated type `name`, owned by `owner`, at the impl head's
     /// qualified parameters `head_params`.
     ///
     /// When `owner == self.impl_trait`, reads the impl's own written associated
-    /// type via [`read_impl_assoc`]. When `owner` is another trait, reports
-    /// `inherited_assoc_type` at `method_line` until the inherited lookup is
-    /// enabled.
+    /// type via [`read_impl_assoc`]. When `owner` is a supertrait, checks the
+    /// impl's own equations, then asks [`answer`] for the owner's instance at
+    /// the same head: a hand-written impl is read via [`read_impl_assoc`] with
+    /// its arguments qualified under `head_params`, a built-in instance via
+    /// [`builtin_assoc`] at `head_q`'s arguments, and an abstract bound stays
+    /// a plain variable without marks.
+    #[allow(clippy::too_many_arguments)]
     fn read_assoc_by_owner(
         &self,
         owner: TraitId,
         name: &str,
+        head_q: &QTy,
         head_params: &QArgs,
         sink: QId,
         method_line: usize,
         g: &mut Graph,
     ) -> Result<(QTy, Ty), Unsupported> {
-        if owner != self.impl_trait {
-            return Err(Unsupported::new("inherited_assoc_type", method_line));
+        if owner == self.impl_trait {
+            return read_impl_assoc(
+                self.r,
+                self.t,
+                self.imp.id,
+                name,
+                head_params,
+                sink,
+                method_line,
+                g,
+            );
         }
-        read_impl_assoc(self.r, self.t, self.imp.id, name, head_params, sink, method_line, g)
+        let head_ty = zonk_ty(self.t, &self.head_sc.ty);
+        let imp_source = self.r.modules[self.imp.module].source;
+        let imp_span = self.r.def(self.imp.def).span;
+        let empty_gen = HashMap::new();
+        let mut head_ctx = QualCtx {
+            r: self.r,
+            t: self.t,
+            gen_map: &empty_gen,
+            must_finish: sink,
+            source: imp_source,
+            span: imp_span,
+            line: method_line,
+            decl_args: Some(head_params),
+        };
+        for pred in &self.head_sc.preds {
+            if let Pred::AssocEq(o, subj, n, rhs) = pred {
+                if *o == owner && n == name && zonk_ty(self.t, subj) == head_ty {
+                    if ty_carries_fn(self.r, self.t, rhs) {
+                        return Err(Unsupported::new("bound_fn_type", method_line));
+                    }
+                    let rhs_z = zonk_ty(self.t, rhs);
+                    let q_rhs = qualify_ty(&rhs_z, None, &mut head_ctx, g)?;
+                    return Ok((q_rhs, identity(&rhs_z)));
+                }
+            }
+        }
+        match answer(self.r, self.t, owner, &head_ty) {
+            Some(Answer::Impl(owner_imp, owner_args)) => {
+                let owner_head = self
+                    .t
+                    .impl_heads
+                    .get(&owner_imp)
+                    .ok_or_else(|| Unsupported::new("missing_impl_head", method_line))?;
+                let mut owner_qargs = qualify_args(
+                    ArgsOf::ImplHead,
+                    &owner_args,
+                    &owner_head.kinds,
+                    None,
+                    &mut head_ctx,
+                    g,
+                )?;
+                let owner_head_ty = zonk_ty(self.t, &owner_head.ty);
+                overlay_matched_type_args(
+                    &owner_head_ty,
+                    head_q,
+                    &owner_head.kinds,
+                    &mut owner_qargs.nodes,
+                );
+                read_impl_assoc(
+                    self.r,
+                    self.t,
+                    owner_imp,
+                    name,
+                    &owner_qargs,
+                    sink,
+                    method_line,
+                    g,
+                )
+            }
+            Some(Answer::Builtin(_)) => {
+                let Some((tmpl_ty, at_args)) = builtin_template(&head_ty, head_q) else {
+                    return Err(Unsupported::new("missing_impl_assoc", method_line));
+                };
+                let Some(tmpl_assoc) = builtin_assoc(self.r, owner, name, &tmpl_ty) else {
+                    return Err(Unsupported::new("missing_impl_assoc", method_line));
+                };
+                let concrete = builtin_assoc(self.r, owner, name, &head_ty)
+                    .ok_or_else(|| Unsupported::new("missing_impl_assoc", method_line))?;
+                let mut tmpl_ctx = QualCtx {
+                    r: self.r,
+                    t: self.t,
+                    gen_map: &empty_gen,
+                    must_finish: sink,
+                    source: imp_source,
+                    span: imp_span,
+                    line: method_line,
+                    decl_args: Some(&at_args),
+                };
+                let q_assoc = qualify_ty(&tmpl_assoc, None, &mut tmpl_ctx, g)?;
+                Ok((q_assoc, identity(&concrete)))
+            }
+            Some(Answer::Derived(..)) => Err(Unsupported::new("missing_impl_assoc", method_line)),
+            None => Ok((QTy::Plain, Ty::unit())),
+        }
     }
 
     /// Build the declaration arguments for trait method scheme `ms` on the
@@ -999,7 +1137,7 @@ impl<'a> ImplDeclCtx<'a> {
         }
         let mut decl_nodes: Vec<QArg> = Vec::with_capacity(ms.kinds.len());
         let mut decl_tys: Vec<Ty> = Vec::with_capacity(ms.kinds.len());
-        decl_nodes.push(QArg::Ty(head_q));
+        decl_nodes.push(QArg::Ty(head_q.clone()));
         decl_tys.push(identity(&self.head_sc.ty));
         for &(owner, name, k) in &assoc_eqs {
             if k as usize != decl_nodes.len() {
@@ -1011,7 +1149,7 @@ impl<'a> ImplDeclCtx<'a> {
                 continue;
             }
             let (q_assoc, assoc_id) =
-                self.read_assoc_by_owner(owner, name, &p_args, sink, method_line, g)?;
+                self.read_assoc_by_owner(owner, name, &head_q, &p_args, sink, method_line, g)?;
             decl_nodes.push(QArg::Ty(q_assoc));
             decl_tys.push(assoc_id);
         }

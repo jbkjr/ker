@@ -9834,13 +9834,17 @@ fn operators_comparisons_literals_indexes_and_interpolation_of_program_types() {
         let (_, s) = check_labels_off(src);
         assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
     }
-    // `IndexSet.set_at` uses `Key` and `Val` owned by supertrait `Index`.
-    for (src, line) in [
-        ("type M = M(Array[Int])\nimpl Index[M] { type Key = Int\n  type Val = Int\n  fn index(self, k) { 1 }\n  fn has(self, k) { true } }\nimpl IndexSet[M] { fn set_at(self, k, v) { self } }\nfn u(m: M) -> Int { var n = m; n[0] = 4; n[1] += 1; n[0] }\n", 6),
-        ("fn spin() -> Int { while false {}; 1 }\ntype M = M(Array[Int])\nimpl Index[M] { type Key = Int\n  type Val = Int\n  fn index(self, k) { 1 }\n  fn has(self, k) { true } }\nimpl IndexSet[M] { fn set_at(self, k, v) { M([spin()]) } }\n", 7),
-    ] {
-        assert_eq!(reports(src), [("inherited_assoc_type", line)], "for:\n{src}");
-    }
+    // `IndexSet.set_at` reads `Key` and `Val` from supertrait `Index`.
+    assert!(
+        check_labels_off("type M = M(Array[Int])\nimpl Index[M] { type Key = Int\n  type Val = Int\n  fn index(self, k) { 1 }\n  fn has(self, k) { true } }\nimpl IndexSet[M] { fn set_at(self, k, v) { self } }\nfn u(m: M) -> Int { var n = m; n[0] = 4; n[1] += 1; n[0] }\n")
+            .1
+            .is_accepted()
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntype M = M(Array[Int])\nimpl Index[M] { type Key = Int\n  type Val = Int\n  fn index(self, k) { 1 }\n  fn has(self, k) { true } }\nimpl IndexSet[M] { fn set_at(self, k, v) { M([spin()]) } }\n",
+        &["IndexSet.set_at"],
+        Some(SeedKind::While),
+    );
 }
 
 #[test]
@@ -9979,49 +9983,31 @@ fn error_conversions_without_functions() {
 }
 
 #[test]
-fn inherited_associated_type_reports_at_subtrait_method_when_mentioned() {
-    let total_looping = "\
-fn latent() -> Int { while false {}; 4 }
-trait Origin[a] { type Product
-  total fn fetch(x: a) -> Product }
-trait Derived[a] : Origin[a] { total fn fetch_again(x: a) -> Product }
-impl Origin[Int] { type Product = total () -> Int
-  fn fetch(x) { fn() { x } } }
-impl Derived[Int] { fn fetch_again(x) { latent } }
-";
-    let total_finishing = "\
-trait Origin[a] { type Product
-  total fn fetch(x: a) -> Product }
-trait Derived[a] : Origin[a] { total fn fetch_again(x: a) -> Product }
-impl Origin[Int] { type Product = total () -> Int
-  fn fetch(x) { fn() { x } } }
-impl Derived[Int] { fn fetch_again(x) { fn() { x } } }
-";
-    let plain_looping = "\
-fn latent() -> Int { while false {}; 4 }
-trait Origin[a] { type Product
-  total fn fetch(x: a) -> Product }
-trait Derived[a] : Origin[a] { total fn fetch_again(x: a) -> Product }
-impl Origin[Int] { type Product = () -> Int
-  fn fetch(x) { fn() { x } } }
-impl Derived[Int] { fn fetch_again(x) { latent } }
-";
-    assert_eq!(reports(total_looping), [("inherited_assoc_type", 7)]);
-    assert_eq!(reports(total_finishing), [("inherited_assoc_type", 6)]);
-    assert_eq!(reports(plain_looping), [("inherited_assoc_type", 7)]);
-
-    // A subtrait method whose signature does not mention the supertrait's
-    // associated type does not read it and is accepted.
-    let unmentioned = "\
-trait Origin[a] { type Product
-  total fn fetch(x: a) -> Product }
-trait Derived[a] : Origin[a] { total fn count(x: a) -> Int }
-impl Origin[Int] { type Product = total () -> Int
-  fn fetch(x) { fn() { x } } }
-impl Derived[Int] { fn count(x) { x } }
-";
-    let (_, s) = check_labels_off(unmentioned);
-    assert!(s.is_accepted(), "{s:?}");
+fn inherited_associated_type_is_read_from_owner_impl() {
+    let base = "fn latent() -> Int { while false {}; 4 }\ntrait Origin[a] { type Product\n  total fn fetch(x: a) -> Product }\ntrait Derived[a] : Origin[a] { total fn fetch_again(x: a) -> Product }\n";
+    for src in [
+        format!("{base}impl Origin[Int] {{ type Product = total () -> Int\n  fn fetch(x) {{ fn() {{ x }} }} }}\nimpl Derived[Int] {{ fn fetch_again(x) {{ latent }} }}\n"),
+        format!("{base}impl Origin[Int] {{ type Product = total () -> Int\n  fn fetch(x) {{ fn() {{ x }} }} }}\nimpl Derived[Int] {{ fn fetch_again(x) {{ latent }} }}\ntotal fn demand() -> Int {{ fetch_again(4)() }}\n"),
+        format!("{base}impl Origin[a] {{ type Product = total () -> Int\n  fn fetch(x) {{ fn() {{ 4 }} }} }}\nimpl Derived[a] {{ fn fetch_again(x) {{ latent }} }}\n"),
+        format!("type Boxed[t] = Boxed(t)\n{base}impl Origin[Boxed[a]] {{ type Product = total () -> Int\n  fn fetch(x) {{ fn() {{ 4 }} }} }}\nimpl Derived[Boxed[a]] {{ fn fetch_again(x) {{ latent }} }}\n"),
+        format!("type Boxed[t] = Boxed(t)\n{base}impl Origin[Boxed[Boxed[a]]] {{ type Product = total () -> Int\n  fn fetch(x) {{ fn() {{ 4 }} }} }}\nimpl Derived[Boxed[Boxed[a]]] {{ fn fetch_again(x) {{ latent }} }}\n"),
+    ] {
+        assert_objection(&src, &["Derived.fetch_again"], Some(SeedKind::While));
+    }
+    assert_objection(
+        "fn latent() -> Int { while false {}; 4 }\ntrait Execute[a] { total fn execute(x: a) -> Int }\ntrait Forward[a] : Execute[a] { total fn forward(x: a) -> Int { execute(x) } }\nimpl Execute[total () -> Int] { fn execute(x) { x() } }\nimpl Forward[() -> Int] {}\nfn demand() -> Int { forward(latent) }\n",
+        &["demand"],
+        Some(SeedKind::WrittenFn),
+    );
+    for src in [
+        format!("{base}impl Origin[Int] {{ type Product = total () -> Int\n  fn fetch(x) {{ fn() {{ x }} }} }}\nimpl Derived[Int] {{ fn fetch_again(x) {{ fn() {{ x }} }} }}\ntotal fn demand() -> Int {{ fetch_again(4)() }}\n"),
+        format!("{base}impl Origin[Int] {{ type Product = () -> Int\n  fn fetch(x) {{ fn() {{ x }} }} }}\nimpl Derived[Int] {{ fn fetch_again(x) {{ latent }} }}\n"),
+        format!("{base}impl Origin[Int] {{ type Product = () -> Int\n  fn fetch(x) {{ fn() {{ x }} }} }}\nimpl Derived[Int] {{ fn fetch_again(x) {{ latent }} }}\nfn main() -> Int {{ fetch_again(4)() }}\n"),
+        "trait Origin[a] { type Product\n  total fn fetch(x: a) -> Product }\ntrait Derived[a] : Origin[a] { total fn count(x: a) -> Int }\nimpl Origin[Int] { type Product = total () -> Int\n  fn fetch(x) { fn() { x } } }\nimpl Derived[Int] { fn count(x) { x } }\n".to_string(),
+    ] {
+        let (_, s) = check_labels_off(&src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
 }
 
 #[test]
@@ -10320,6 +10306,9 @@ fn operators_eq_interp_index_dict_key_and_library_bound_at_fn_types() {
         ("fn spin() -> Int { while false {}; 1 }\ntype W[t] = W(t)\nimpl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }\nfn u() -> String { \"{W(spin)}\" }\n", "u", SeedKind::While),
         ("fn spin() -> Int { while false {}; 1 }\ntype W[t] = W(t)\nimpl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }\nfn g(x: a) -> String where Display[a] { \"{x}\" }\nfn u() -> String { g(W(spin)) }\n", "u", SeedKind::While),
         ("type M2 = M2(Int)\nimpl Index[M2] { type Key = Int\n  type Val = () -> Int\n  fn index(self, k) { fn() { 1 } }\n  fn has(self, k) { true } }\nfn u(m: M2) -> Int { let f: total () -> Int = m[0]; f() }\n", "u", SeedKind::WrittenFn),
+        ("fn spin() -> Int { while false {}; 1 }\ntype M2 = M2(Int)\nimpl Index[M2] { type Key = Int\n  type Val = total () -> Int\n  fn index(self, k) { fn() { 1 } }\n  fn has(self, k) { true } }\nimpl IndexSet[M2] { fn set_at(self, k, v) { self } }\nfn u(m: M2) -> Int { var n = m; n[0] = spin; 1 }\n", "u", SeedKind::While),
+        ("fn spin() -> Int { while false {}; 1 }\ntype M3[g] = M3(g)\nimpl Index[M3[g]] { type Key = Int\n  type Val = g\n  fn index(self, k) { let M3(f) = self; f }\n  fn has(self, k) { true } }\nimpl IndexSet[M3[g]] { fn set_at(self, k, v) { M3(v) } }\ntype P3[g] = P3(g)\nimpl Index[P3[g]] { type Key = Int\n  type Val = g\n  fn index(self, k) { let P3(m) = self; m }\n  fn has(self, k) { true } }\nimpl IndexSet[P3[g]] { fn set_at(self, k, v) { P3(v) } }\nfn u() -> Int { var p = P3(M3(fn() { 1 })); p[0][0] = spin; let P3(M3(f)) = p; let r: total () -> Int = f; r() }\n", "u", SeedKind::While),
+        ("fn spin() -> Int { while false {}; 1 }\ntype M3[g] = M3(g)\nimpl Index[M3[g]] { type Key = Int\n  type Val = g\n  fn index(self, k) { let M3(f) = self; f }\n  fn has(self, k) { true } }\nimpl IndexSet[M3[g]] { fn set_at(self, k, v) { M3(v) } }\nfn u(q: M3[() -> Int]) -> Int { let r: total () -> Int = fn() { var m = q; m[spin()] = fn() { 1 }; 1 }; r() }\n", "u", SeedKind::While),
         ("fn spin() -> Int { while false {}; 1 }\ntype W[t] = W(t)\nimpl Ord[W[total () -> Int]] { fn cmp(x, y) { let W(a) = x; if a() == 1 { Equal } else { Less } } }\nfn u() -> Int { let d = [W(spin): 1]; len(d) }\n", "u", SeedKind::While),
         ("type W[t] = W(t)\nimpl Ord[W[total () -> Int]] { fn cmp(x, y) { Equal } }\nfn u(d: Dict[W[() -> Int], Int]) -> Int { d[W(fn() { 1 })] }\n", "u", SeedKind::WrittenFn),
         ("type W[t] = W(t)\nimpl Ord[W[total () -> Int]] { fn cmp(x, y) { Equal } }\nfn u(d: Dict[W[() -> Int], Int]) -> Int { var e = d; e[W(fn() { 1 })] = 2; 1 }\n", "u", SeedKind::WrittenFn),
@@ -10333,6 +10322,7 @@ fn operators_eq_interp_index_dict_key_and_library_bound_at_fn_types() {
         "type W[t] = W(t)\nimpl Eq[W[total () -> Int]] { fn eq(x, y) { let W(a) = x; let W(b) = y; a() == b() } }\ntotal fn t() -> Bool { W(fn() { 1 }) == W(fn() { 2 }) }\n",
         "type W[t] = W(t)\nimpl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }\ntotal fn t() -> String { \"{W(fn() { 1 })}\" }\n",
         "type W[t] = W(t)\nimpl Ord[W[total () -> Int]] { fn cmp(x, y) { Equal } }\nfn u(d: Dict[W[total () -> Int], Int]) -> Int { d[W(fn() { 1 })] }\n",
+        "type M3[g] = M3(g)\nimpl Index[M3[g]] { type Key = Int\n  type Val = g\n  fn index(self, k) { let M3(f) = self; f }\n  fn has(self, k) { true } }\nimpl IndexSet[M3[g]] { fn set_at(self, k, v) { M3(v) } }\ntype P3[g] = P3(g)\nimpl Index[P3[g]] { type Key = Int\n  type Val = g\n  fn index(self, k) { let P3(m) = self; m }\n  fn has(self, k) { true } }\nimpl IndexSet[P3[g]] { fn set_at(self, k, v) { P3(v) } }\nfn u() -> Int { var p = P3(M3(fn() { 1 })); p[0][0] = fn() { 2 }; let P3(M3(f)) = p; let r: total () -> Int = f; r() }\n",
     ] {
         assert!(check_labels_off(src).1.is_accepted(), "expected accepted for:\n{src}");
     }
