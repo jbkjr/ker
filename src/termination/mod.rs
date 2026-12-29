@@ -216,6 +216,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
             }
             DefKind::Prop => {
                 let ItemKind::Prop(pd) = &r.item(def.id).kind else {
+                    // Net: no program is known to reach this.
                     out.unsupported.push(Unsupported::new("missing_prop_decl", line));
                     continue;
                 };
@@ -453,6 +454,7 @@ fn spec_of_def<'a>(
                     let line = sources.get(di.source).line_col(di.span.start).line;
                     let Some(Ty::Fn(param_tys, ret_ty, row_ty)) = t.def_types.get(&d).cloned()
                     else {
+                        // Net: no program is known to reach this.
                         return Err(Unsupported::new("missing_prop_type", line));
                     };
                     let owner = match &pd.law {

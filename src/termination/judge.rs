@@ -76,9 +76,12 @@ impl OwnerKind {
     }
 
     /// Construct the owner of a trait or effect law (`Trait.law` or
-    /// `Effect.law`) in one place.
+    /// `Effect.law`) in one place, keeping only the bare trait or effect name
+    /// (the last `::` segment) so cross-module laws keep one name across their
+    /// hidden function and generated property.
     pub fn law(owner: &str, law: &str) -> Self {
-        Self::Law(format!("{owner}.{law}"))
+        let bare = owner.rsplit("::").next().unwrap_or(owner);
+        Self::Law(format!("{bare}.{law}"))
     }
 
     /// Single-word owner name used in tool output and objection sorting.

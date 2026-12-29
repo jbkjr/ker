@@ -954,10 +954,10 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Populate a property's inputs from `Arbitrary.arbitrary` for each input
-    /// whose type carries a qualifier, and meet the `Ord` goal for the key
-    /// type of each generated collection in `Typed.prop_collections`. Inputs
-    /// without qualifiers carry no function values and have nothing to flow.
+    /// Populate each of a property's inputs from `Arbitrary.arbitrary` and
+    /// meet the `Ord` goal for the key type of each generated collection in
+    /// `Typed.prop_collections`. Every input is generated because a type whose
+    /// arguments show no function can hold one in a field.
     fn walk_prop_inputs(
         &mut self,
         def: DefId,
@@ -967,9 +967,6 @@ impl<'a> BodyWalker<'a> {
         prop_span: Span,
     ) {
         for ((p, pt), pq) in params.iter().zip(param_tys).zip(prep_params) {
-            if !pq.contains_fn() {
-                continue;
-            }
             let span = match p {
                 SpecParam::Decl(p) => p.span,
                 SpecParam::Pat(pat) => pat.span,
@@ -988,6 +985,9 @@ impl<'a> BodyWalker<'a> {
             if self.unsupported.len() > prev_unsup {
                 return;
             }
+            // Carries qualifiers only once uses are linked with their impls;
+            // without that link, a generated value is a new reading that no
+            // loop reaches.
             self.fit(&generated, pq, EdgeWhy::Arg(span), span);
         }
         let Some(collections) = self.t.prop_collections.get(&def) else {
@@ -1007,6 +1007,7 @@ impl<'a> BodyWalker<'a> {
             let key_ty = match coll {
                 Ty::Con(_, args) if !args.is_empty() => &args[0],
                 _ => {
+                    // Net: no program is known to reach this.
                     self.note_unsupported("malformed_prop_collection", prop_span);
                     return;
                 }

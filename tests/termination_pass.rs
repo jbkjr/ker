@@ -595,7 +595,7 @@ fn with_div(f: () -> Int ! {Diverge}) -> Int ! {Diverge} {
 
     // Injecting a Diverge label by hand into each table is caught.
     use ker::ast::NodeId;
-    use ker::ids::{ImplId, TraitId};
+    use ker::ids::{DefId, ImplId, TraitId};
     use ker::infer::WrittenTy;
     use ker::types::DIVERGE;
 
@@ -629,9 +629,20 @@ fn with_div(f: () -> Int ! {Diverge}) -> Int ! {Diverge} {
     checked.typed.written_ops.pop();
     assert!(!termination::any_diverge_label_in_typed(&checked.typed));
 
-    checked.typed.written_ops.push((vec![], WrittenTy::Opaque(div_ty)));
+    checked.typed.written_ops.push((vec![], WrittenTy::Opaque(div_ty.clone())));
     assert!(termination::any_diverge_label_in_typed(&checked.typed));
     checked.typed.written_ops.pop();
+    assert!(!termination::any_diverge_label_in_typed(&checked.typed));
+
+    let def_key = DefId(u32::MAX);
+    checked.typed.def_types.insert(def_key, div_ty.clone());
+    assert!(termination::any_diverge_label_in_typed(&checked.typed));
+    checked.typed.def_types.remove(&def_key);
+    assert!(!termination::any_diverge_label_in_typed(&checked.typed));
+
+    checked.typed.prop_collections.insert(def_key, vec![div_ty]);
+    assert!(termination::any_diverge_label_in_typed(&checked.typed));
+    checked.typed.prop_collections.remove(&def_key);
     assert!(!termination::any_diverge_label_in_typed(&checked.typed));
 }
 
@@ -8031,6 +8042,65 @@ fn hold(k: total () -> Int) -> Int { 1 }
 trait M[a] { fn z() -> a  law same(x: a) { hold(fn() { while false {}; 1 }) == 1 } }
 ";
     assert_objection(standalone_law, &["M.same"], Some(SeedKind::While));
+}
+
+#[test]
+fn law_property_names_its_law_in_same_and_imported_module() {
+    use ker::termination::judge::OwnerKind;
+
+    // A law property whose handler's total label receives a loop objects under
+    // the law's name (at the `test laws` binding line), not `<test>`.
+    let same_mod = "\
+effect Get[a] { get() -> a  law id() { let _ = get(); 0 } == { let _ = get(); 0 } }
+fn with_loop(body: () -> r ! {Get[total () -> Int] | e}) -> r ! e {
+    handle body() { get() => resume(fn() { while false {}; 0 }) }
+}
+test laws Get[total () -> Int] for with_loop
+";
+    let (_, s) = check_labels_off(same_mod);
+    assert!(s.unsupported.is_empty(), "{s:?}");
+    let prop_obj = s
+        .objections
+        .iter()
+        .find(|o| o.owner_line == 5)
+        .unwrap_or_else(|| panic!("expected objection on `test laws` line 5, got {s:?}"));
+    assert_eq!(prop_obj.owner, OwnerKind::law("Get", "id"));
+    assert_eq!(prop_obj.seed.kind, SeedKind::While);
+    assert_eq!(owner_names(&s), vec!["with_loop", "Get.id"]);
+
+    // When the effect stands in another module, both its hidden law function
+    // and the generated law property use the bare `Effect.law` name.
+    let lib_src = "\
+fn need(k: total () -> Int) -> Int { 0 }
+pub effect Get[a] {
+    get() -> a
+    law check() { let _ = need(fn() { while false {}; 0 }); let _ = get(); 0 } == { let _ = get(); 0 }
+}
+";
+    let main_src = "\
+use lib
+fn with_loop(body: () -> r ! {lib::Get[total () -> Int] | e}) -> r ! e {
+    handle body() { lib::get() => resume(fn() { while false {}; 0 }) }
+}
+test laws lib::Get[total () -> Int] for with_loop
+";
+    let loader = driver::memory_loader(vec![("lib.ker".to_string(), lib_src.to_string())]);
+    let checked = driver::check_labels_off(driver::load("main.ker", main_src, &loader));
+    assert!(checked.ok(), "expected labels-off inference to succeed:\n{}", checked.render());
+    let s = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+    assert!(s.unsupported.is_empty(), "{s:?}");
+    let law_objs: Vec<_> = s
+        .objections
+        .iter()
+        .filter(|o| o.owner == OwnerKind::law("Get", "check"))
+        .collect();
+    assert_eq!(
+        law_objs.len(),
+        2,
+        "expected both hidden law function and cross-module law property to share `Get.check`, got {s:?}"
+    );
+    assert!(law_objs.iter().all(|o| o.owner_name() == "Get.check"));
+    assert!(s.objections.iter().all(|o| !o.owner_name().contains("::")));
 }
 
 #[test]
