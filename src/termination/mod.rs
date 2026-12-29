@@ -14,7 +14,7 @@ pub mod walk;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::ast::{Block, FnDecl, Invariant, ItemKind, NodeId, OpSig, TestDecl};
+use crate::ast::{Block, FnDecl, Invariant, ItemKind, LetDecl, NodeId, OpSig, TestDecl};
 use crate::ids::{DefId, TraitId, TypeId};
 use crate::infer::{
     By, HandlerPart, LoopOwner, LoopSite, Typed, WrittenArg, WrittenKey, WrittenRow, WrittenTy,
@@ -200,7 +200,13 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
                 };
                 impl_method_decls.insert(def.id, f);
             }
-            DefKind::Let => out.unsupported.push(Unsupported::new("top_level_let", line)),
+            DefKind::Let => {
+                let ItemKind::Let(ld) = &r.item(def.id).kind else {
+                    out.unsupported.push(Unsupported::new("missing_let_decl", line));
+                    continue;
+                };
+                walked_defs.insert(def.id, WalkedDef::Let(def.id, ld));
+            }
             DefKind::Test => {
                 let ItemKind::Test(td) = &r.item(def.id).kind else {
                     out.unsupported.push(Unsupported::new("missing_test_decl", line));
@@ -303,11 +309,12 @@ pub fn contracts_not_walked(
 }
 
 /// A callable definition walked by the termination pass: a top-level `fn`, a
-/// `test`, or an impl method, each validated in [`check`], or a trait default
-/// method body.
+/// top-level `let`, a `test`, or an impl method, each validated in [`check`],
+/// or a trait default method body.
 #[derive(Clone, Copy)]
 enum WalkedDef<'a> {
     Fn(DefId, &'a FnDecl),
+    Let(DefId, &'a LetDecl),
     Test(DefId, &'a TestDecl),
     ImplMethod { def: DefId, f: &'a FnDecl, tr: &'a TraitInfo },
     TraitDefault { tr: &'a TraitInfo, mi: u32, m: &'a OpSig, body: &'a Block },
@@ -375,6 +382,38 @@ fn spec_of_def<'a>(
                 loop_owner: Some(LoopOwner::Def(d)),
                 own_params,
                 next_param_idx: sc.kinds.len() as u32,
+                capture_mark: 2,
+                returns: Returns::Own,
+                shares_sink: None,
+            })
+        }
+        WalkedDef::Let(d, l) => {
+            let di = r.def(d);
+            let name_line = sources.get(di.source).line_col(l.name_span.start).line;
+            let ret_ty = t
+                .def_types
+                .get(&d)
+                .map(|ty| zonk_ty(t, ty))
+                .ok_or_else(|| Unsupported::new("missing_def_type", name_line))?;
+            Ok(CallableSpec {
+                origin: SummaryOrigin::Def(d),
+                owner: OwnerKind::Const(l.name.clone()),
+                name_span: l.name_span,
+                source: di.source,
+                params: Vec::new(),
+                contracts: &[],
+                body: SpecBody::Expr(&l.value),
+                param_types: SpecParamTypes::Tys(Vec::new()),
+                ret_ty,
+                row: SpecRow::Own(Ty::RowEmpty),
+                ret_written: l.ty.as_ref().map(|te| (WrittenKey::TopLet(d), te.span())),
+                row_written: None,
+                is_total: true,
+                closed: true,
+                implicit_seed: None,
+                loop_owner: Some(LoopOwner::Def(d)),
+                own_params: Vec::new(),
+                next_param_idx: 0,
                 capture_mark: 2,
                 returns: Returns::Own,
                 shares_sink: None,
@@ -623,7 +662,7 @@ impl<'a> PassCtx<'a> {
             )?;
             let cid =
                 group.register_callable(&spec, &prep, None, HashSet::new(), &self.t.param_flow);
-            if let WalkedDef::Fn(d, _) | WalkedDef::Test(d, _) = walked {
+            if let WalkedDef::Fn(d, _) | WalkedDef::Let(d, _) | WalkedDef::Test(d, _) = walked {
                 group.scc_defs.insert(d, cid);
             }
             entries.push((cid, spec, prep));

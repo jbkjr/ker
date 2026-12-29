@@ -477,15 +477,13 @@ total fn runs() -> Int ! {Stdout} {
 #[test]
 fn reports_unsupported_for_deferred_forms() {
     let cases = [
-        ("let top = 1\nfn go() -> Int { 1 }", "top_level_let"),
+        "fn go(xs: Array[Int]) -> Int { xs.len() }",
+        "effect E { op(x: Int, y: Int) -> Int }\nfn go() -> Int { handle { h.op(y: 2, x: 1) } as h { op(x, y) => resume(x + y) } }",
+        "let top = 1\nfn go() -> Int { 1 }",
     ];
-    for (src, expected_kind) in cases {
+    for src in cases {
         let (_, s) = check_labels_off(src);
-        assert!(
-            s.unsupported.iter().any(|u| u.kind == expected_kind),
-            "expected unsupported `{expected_kind}` for:\n{src}\ngot {:?}",
-            s
-        );
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
     }
 }
 
@@ -8753,6 +8751,169 @@ struct P { n: Int }
             Unsupported::new("invariant_not_walked", 3),
         ]
     );
+}
+
+#[test]
+fn top_level_const_initialiser_must_finish() {
+    use ker::termination::judge::{CheckKind, OwnerKind};
+
+    for src in [
+        "let n = 3\ntotal fn go() -> Int { n }\n",
+        "let k = fn() { while false {}; 1 }\n",
+        "let n: Int = ?n\n",
+        "let d: Dict[Int, Int] = dict::empty()\ntotal fn go() -> Int { dict::len(d) }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let cases: &[(&str, &[&str], SeedKind)] = &[
+        ("let n = { while false {}; 3 }\n", &["n"], SeedKind::While),
+        ("fn slow(k: Int) -> Int { while false {}; k }\nlet n = slow(3)\n", &["n"], SeedKind::While),
+        ("let a = fn() { while false {}; 1 }\nlet b = a()\n", &["b"], SeedKind::While),
+        ("let n = { while false {}; 3 }\ntotal fn go() -> Int { n }\n", &["n"], SeedKind::While),
+        ("fn hold(k: total () -> Int) -> Int { 1 }\nlet n = hold(fn() { while false {}; 1 })\n", &["n"], SeedKind::While),
+        ("let n = { assert { while false {}; true }; 3 }\n", &["<assert>"], SeedKind::While),
+        ("let n = { total fn low() -> Int { while false {}; 1 }; low() }\n", &["low"], SeedKind::While),
+        ("fn slow() -> Int { while false {}; 1 }\nlet a = slow()\nfn go() -> Int { slow() }\n", &["a"], SeedKind::While),
+        ("effect Get { get() -> Int }\nlet k = handle get() { get() => { while false {}; resume(1) } }\n", &["k"], SeedKind::While),
+        ("trait T[a] { fn t(x: a) -> Int }\nimpl T[Int] { fn t(x) { x } }\nlet n = t(3)\n", &["n"], SeedKind::TraitMethod),
+    ];
+    for &(src, owners, seed) in cases {
+        assert_objection(src, owners, Some(seed));
+    }
+
+    let (_, s) = check_labels_off(cases[0].0);
+    assert_eq!(s.objections[0].owner, OwnerKind::Const("n".to_string()));
+    let (_, s) = check_labels_off(cases[5].0);
+    assert_eq!(
+        s.objections[0].owner,
+        OwnerKind::Check {
+            kind: CheckKind::Assert,
+            enclosing: Some(Box::new(OwnerKind::Const("n".to_string()))),
+        }
+    );
+}
+
+#[test]
+fn top_level_const_use_propagates_loops_and_separates_uses() {
+    for src in [
+        "let k = fn() { while false {}; 1 }\nfn go() -> Int { k() }\n",
+        "let k = fn() { while false {}; 1 }\ntotal fn go() -> Int { let g = k; 1 }\n",
+        "fn slow() -> Int { while false {}; 1 }\nlet k = slow\n",
+        "fn mk() { fn(k) { k() + 1 } }\nlet run = mk()\ntotal fn ok() -> Int { run(fn() { 1 }) }\nfn h() -> Int { run(fn() { while false {}; 1 }) }\n",
+        "let ks = (fn() { 1 }, fn() { while false {}; 1 })\ntotal fn go() -> Int { let (a, _) = ks; a() }\n",
+        "let run = fn(k) { k() + 1 }\nfn h() -> Int { let r = run; let a = r(fn() { while false {}; 1 }); assert r(fn() { 1 }) == 1; a }\n",
+        "let k = fn() { while false {}; 1 }\ntest \"t\" { let r = k(); assert r == 1 }\n",
+        "effect Ask { multi ask() -> Int }\nlet k = handle { let n = ask(); fn() { n } } { ask() => resume(1) }\ntotal fn go() -> Int { k() }\nfn other() -> Int { k() }\n",
+        "let keep = fn(k: () -> Int) { 1 }\ntotal fn go() -> Int { keep(fn() { while false {}; 1 }) }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let cases: &[(&str, &[&str], SeedKind)] = &[
+        ("let k = fn() { while false {}; 1 }\ntotal fn go() -> Int { k() }\n", &["go"], SeedKind::While),
+        ("fn slow() -> Int { while false {}; 1 }\nlet k = slow\ntotal fn go() -> Int { k() }\n", &["go"], SeedKind::While),
+        ("let run = fn(k) { k() + 1 }\ntotal fn ok() -> Int { run(fn() { 1 }) }\ntotal fn h() -> Int { run(fn() { while false {}; 1 }) }\n", &["h"], SeedKind::While),
+        ("fn run(k) { k() + 1 }\nlet r = run\ntotal fn ok() -> Int { r(fn() { 1 }) }\ntotal fn h() -> Int { r(fn() { while false {}; 1 }) }\n", &["h"], SeedKind::While),
+        ("fn mk() { fn() { while false {}; 1 } }\nlet k = mk()\ntotal fn go() -> Int { k() }\n", &["go"], SeedKind::While),
+        ("let ks = [fn() { 1 }, fn() { while false {}; 1 }]\ntotal fn go() -> Int { var n = 0; for k in ks { n = n + k() }; n }\n", &["go"], SeedKind::While),
+        ("let ks = (fn() { 1 }, fn() { while false {}; 1 })\ntotal fn go() -> Int { let (_, b) = ks; b() }\n", &["go"], SeedKind::While),
+        ("let r = { k: fn() { while false {}; 1 } }\ntotal fn go() -> Int { let k = r.k; k() }\n", &["go"], SeedKind::While),
+        ("let a = fn() { while false {}; 1 }\nlet b = a\ntotal fn go() -> Int { b() }\n", &["go"], SeedKind::While),
+        ("fn hold(k: total () -> Int) -> Int { 1 }\nlet k = fn() { while false {}; 1 }\nfn go() -> Int { hold(k) }\n", &["go"], SeedKind::While),
+        ("let k = fn() { while false {}; true }\nfn f() -> Int { assert k(); 1 }\n", &["<assert>"], SeedKind::While),
+        ("let k = fn(n: Int) { while false {}; n > 0 }\nfn f(n: Int) -> Int spec requires k(n) { n }\n", &["<requires>"], SeedKind::While),
+        ("let run = fn(k) { k() + 1 }\ntotal fn h() -> Int { let r = run; let a = r(fn() { 1 }); r(fn() { while false {}; 1 }) }\n", &["h"], SeedKind::While),
+        ("let k = fn() { while false {}; 1 }\ntotal fn go() -> Int { let g = fn() { k() }; g() }\n", &["go"], SeedKind::While),
+        ("let k = fn() { while false {}; 1 }\ntotal fn go(b: Bool) -> Int { let g = if b { k } else { fn() { 1 } }; g() }\n", &["go"], SeedKind::While),
+        ("let k = fn() { while false {}; 1 }\ntotal fn go() -> Int { var g = fn() { 1 }; g = k; g() }\n", &["go"], SeedKind::While),
+        ("effect Get { get() -> (() -> Int) }\nlet k = fn() { while false {}; 1 }\ntotal fn go() -> Int { let g = handle get() { get() => resume(k) }; g() }\n", &["go"], SeedKind::WrittenFn),
+        ("effect Get[a] { get() -> a }\nlet k = fn() { while false {}; 1 }\ntotal fn go() -> Int { let g = handle get() { get() => resume(k) }; g() }\n", &["go"], SeedKind::While),
+        ("let run = fn(k) { k() + 1 }\nlet l = fn() { while false {}; 1 }\ntotal fn go() -> Int { run(l) }\n", &["go"], SeedKind::While),
+        ("effect Get { get() -> (() -> Int) }\nlet k = handle get() { get() => resume(fn() { while false {}; 1 }) }\ntotal fn go() -> Int { k() }\n", &["go"], SeedKind::WrittenFn),
+        ("effect Get[a] { get() -> a }\nlet k = handle get() { get() => resume(fn() { while false {}; 1 }) }\ntotal fn go() -> Int { k() }\n", &["go"], SeedKind::While),
+    ];
+    for &(src, owners, seed) in cases {
+        assert_objection(src, owners, Some(seed));
+    }
+}
+
+#[test]
+fn top_level_const_written_marks_and_public_const() {
+    for src in [
+        "let k: () -> Int ! {} = fn() { 1 }\ntotal fn go() -> Int { k() }\n",
+        "pub let k = fn() { 1 }\ntotal fn go() -> Int { k() }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let cases: &[(&str, &[&str], SeedKind)] = &[
+        ("let k: total () -> Int = fn() { while false {}; 1 }\n", &["k"], SeedKind::While),
+        ("let k: () -> Int = fn() { 1 }\ntotal fn go() -> Int { k() }\n", &["go"], SeedKind::WrittenFn),
+        ("struct Job { run: total () -> Int }\nlet j = Job { run: fn() { while false {}; 1 } }\n", &["j"], SeedKind::While),
+        ("struct Job { run: () -> Int }\nlet j = Job { run: fn() { 1 } }\ntotal fn go() -> Int { let k = j.run; k() }\n", &["go"], SeedKind::WrittenFn),
+        ("pub let k: () -> Int = fn() { 1 }\ntotal fn go() -> Int { k() }\n", &["go"], SeedKind::WrittenFn),
+        ("let k = fn() { while false {}; 1 }\nfn go() -> Int { let g: total () -> Int = k; 1 }\n", &["go"], SeedKind::While),
+    ];
+    for &(src, owners, seed) in cases {
+        assert_objection(src, owners, Some(seed));
+    }
+
+    // `any_diverge_label_in_typed` catches a leftover `Diverge` in `def_types`.
+    use ker::ids::DefId;
+    use ker::types::DIVERGE;
+    let (mut checked, _) = check_labels_off("let k = fn() { 1 }\n");
+    assert!(!termination::any_diverge_label_in_typed(&checked.typed));
+    let div_ty = Ty::RowExt(DIVERGE.into(), vec![], Box::new(Ty::RowEmpty));
+    let def_key = DefId(u32::MAX);
+    checked.typed.def_types.insert(def_key, div_ty);
+    assert!(termination::any_diverge_label_in_typed(&checked.typed));
+    checked.typed.def_types.remove(&def_key);
+    assert!(!termination::any_diverge_label_in_typed(&checked.typed));
+}
+
+#[test]
+fn top_level_const_order_independence() {
+    let pairs = [
+        (
+            "let a = fn() { while false {}; 1 }\nlet b = a\ntotal fn go() -> Int { b() }\n",
+            "total fn go() -> Int { b() }\nlet b = a\nlet a = fn() { while false {}; 1 }\n",
+        ),
+        (
+            "fn slow() -> Int { while false {}; 1 }\nlet a = slow()\n",
+            "let a = slow()\nfn slow() -> Int { while false {}; 1 }\n",
+        ),
+    ];
+    for (first, second) in pairs {
+        let (_, s1) = check_labels_off(first);
+        let (_, s2) = check_labels_off(second);
+        assert!(s1.unsupported.is_empty() && s2.unsupported.is_empty());
+        assert_eq!(owner_names(&s1), owner_names(&s2));
+        assert_eq!(
+            s1.objections.iter().map(|o| o.seed.kind).collect::<Vec<_>>(),
+            s2.objections.iter().map(|o| o.seed.kind).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn top_level_const_purity_refusals_hold_for_per_use_copy() {
+    // Per-use copies of a constant rest on the compiler refusing shared
+    // mutable state in a constant initialiser and cyclic constants.
+    let refused = [
+        "let c = shared::new(0)\n",
+        "let c = { var n = 0; fn() { n = n + 1; n } }\n",
+        "effect E { op() -> Int }\nlet c = handle { op() } state s = 0 { op() => resume(0), return(x) => fn(y: Int) { s = y; s } }\n",
+        "let a = b\nlet b = a\n",
+    ];
+    for src in refused {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(!checked.ok(), "expected compiler to refuse constant initialiser:\n{src}");
+    }
 }
 
 #[test]
