@@ -630,6 +630,20 @@ impl<'a> BodyWalker<'a> {
             })),
             Returns::Enclosing => None,
         };
+        let saved_handled_len = match (self.direct_check.is_some(), spec.returns, &spec.row) {
+            (true, Returns::Enclosing, SpecRow::Own(row_ty)) => {
+                let (labels, _) = zonk_ty(self.t, row_ty).row_parts();
+                let added: Vec<_> = labels
+                    .iter()
+                    .filter_map(|(label, args)| self.direct_effect_key(label, args))
+                    .collect();
+                let dc = self.direct_check.as_mut().expect("checked above");
+                let len = dc.handled.len();
+                dc.handled.extend(added);
+                Some(len)
+            }
+            _ => None,
+        };
         let saved_check_vars = match spec.returns {
             Returns::Check => Some(self.check_local_vars.replace(HashSet::new())),
             Returns::Own | Returns::Enclosing => None,
@@ -691,6 +705,9 @@ impl<'a> BodyWalker<'a> {
         self.ambient_row = saved_ambient_row;
         if let Some(ret) = saved_ret {
             self.ret_target = ret;
+        }
+        if let (Some(dc), Some(len)) = (&mut self.direct_check, saved_handled_len) {
+            dc.handled.truncate(len);
         }
         if let Some(dc) = saved_direct_check {
             self.direct_check = dc;
@@ -811,6 +828,17 @@ impl<'a> BodyWalker<'a> {
         self.qualify(&ty, None, e.span)
     }
 
+    /// Normalize an effect label for direct-in-check checking, returning
+    /// `None` for labels ignored by the termination pass.
+    fn direct_effect_key(&self, label: &str, args: &[Ty]) -> Option<(String, Option<Ty>)> {
+        if is_ignored_effect_label(self.r, label) {
+            return None;
+        }
+        let (base, is_instanced) = label_base(label);
+        let inst = is_instanced.then(|| args.last().map(|a| zonk_ty(self.t, a))).flatten();
+        Some((base.to_string(), inst))
+    }
+
     /// When standing directly inside a check, verify that calling `callee_id`
     /// performs no effect that the check does not handle; report
     /// `disallowed_in_check` if it does.
@@ -821,7 +849,11 @@ impl<'a> BodyWalker<'a> {
         let Some((_, row)) = self.callee_fn_parts(callee_id) else {
             return true;
         };
-        let (labels, _) = zonk_ty(self.t, &row).row_parts();
+        let (labels, tail) = zonk_ty(self.t, &row).row_parts();
+        if matches!(tail, Ty::Rigid(_)) {
+            self.note_unsupported("disallowed_in_check", span);
+            return false;
+        }
         for (label, args) in labels {
             if !self.check_direct_effect_label(&label, &args, span) {
                 return false;
@@ -834,15 +866,16 @@ impl<'a> BodyWalker<'a> {
     /// with `args` is handled inside the check; report `disallowed_in_check`
     /// otherwise.
     fn check_direct_effect_label(&mut self, label: &str, args: &[Ty], span: Span) -> bool {
-        let Some(dc) = &self.direct_check else {
-            return true;
-        };
-        if is_ignored_effect_label(self.r, label) {
+        if self.direct_check.is_none() {
             return true;
         }
-        let (base, is_instanced) = label_base(label);
-        let inst = is_instanced.then(|| args.last().map(|a| zonk_ty(self.t, a))).flatten();
-        let handled = dc.handled.iter().any(|(b, h_inst)| b == base && h_inst == &inst);
+        let Some((base, inst)) = self.direct_effect_key(label, args) else {
+            return true;
+        };
+        let handled = self
+            .direct_check
+            .as_ref()
+            .is_some_and(|dc| dc.handled.iter().any(|(b, h_inst)| b == &base && h_inst == &inst));
         if !handled {
             self.note_unsupported("disallowed_in_check", span);
             return false;
