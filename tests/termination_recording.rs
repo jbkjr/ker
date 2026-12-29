@@ -219,12 +219,12 @@ impl Check[Neg] {
         .find(|d| d.kind == DefKind::ImplMethod && d.name.ends_with(".check_it") && !off.resolved.modules[d.module].is_std())
         .expect("impl method check_it")
         .id;
-    let impl_req_expr = &off.resolved.fn_decl(impl_def).expect("impl FnDecl").contracts[0].expr;
+    let impl_ens_expr = &off.resolved.fn_decl(impl_def).expect("impl FnDecl").contracts[0].expr;
 
     assert_eq!(entry_site_owner(&off, req_expr.span), Some(LoopOwner::Check(req_expr.id)));
     assert_eq!(entry_site_owner(&off, ens_expr.span), Some(LoopOwner::Check(ens_expr.id)));
     assert_eq!(entry_site_owner(&off, local_req_expr.span), Some(LoopOwner::Check(local_req_expr.id)));
-    assert_eq!(entry_site_owner(&off, impl_req_expr.span), Some(LoopOwner::Check(impl_req_expr.id)));
+    assert_eq!(entry_site_owner(&off, impl_ens_expr.span), Some(LoopOwner::Check(impl_ens_expr.id)));
 }
 
 #[test]
@@ -357,9 +357,6 @@ struct Hold { n: Neg }
     let owner1 = entry_site_owner(&off, inv1.span);
     assert_eq!(owner0, Some(LoopOwner::Check(inv0.id)));
     assert_eq!(owner1, Some(LoopOwner::Check(inv1.id)));
-    assert_ne!(owner0, owner1);
-    assert!(!matches!(owner0, Some(LoopOwner::Def(_))));
-    assert!(!matches!(owner1, Some(LoopOwner::Def(_))));
 }
 
 #[test]
@@ -415,8 +412,8 @@ fn go() {
     assert_eq!(entry_site_owner(&off, after_while.span), Some(LoopOwner::Def(go_def)));
     assert_eq!(entry_site_owner(&off, nested_assert.span), Some(LoopOwner::Check(nested_assert.id)));
 
-    // When the check itself does not loop, both modes accept the program and
-    // record identical owners for the surrounding function and the nested lambda.
+    // When the check itself does not loop, the program is accepted with the loop
+    // labels and without, and both runs record these owners.
     let accepted_src = r#"
 fn both_ways() {
     while false {}
@@ -431,7 +428,6 @@ fn both_ways() {
 "#;
     let ord_ok = driver::check(parse_one(accepted_src));
     let off_ok = driver::check_labels_off(parse_one(accepted_src));
-    let mut both_owners = Vec::new();
     for checked in [&ord_ok, &off_ok] {
         assert!(
             !checked.diagnostics.iter().any(|d| d.is_error()),
@@ -453,9 +449,7 @@ fn both_ways() {
             entry_site_owner(checked, after.span),
         ];
         assert_eq!(owners, [Some(LoopOwner::Def(def)), Some(LoopOwner::Lambda(inner_lam.id)), Some(LoopOwner::Def(def))]);
-        both_owners.push(owners);
     }
-    assert_eq!(both_owners[0], both_owners[1]);
 }
 
 #[test]

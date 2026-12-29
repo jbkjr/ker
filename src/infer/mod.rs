@@ -272,7 +272,8 @@ pub enum LoopOwner {
 }
 
 /// A loop site recorded at `require_div` / `require_div_in` before any early
-/// return, with its location, kind, enclosing callable, reason, and fix hint.
+/// return, with its location, kind, enclosing callable or check, reason, and
+/// fix hint.
 #[derive(Clone, Debug)]
 pub struct LoopSite {
     pub source: SourceId,
