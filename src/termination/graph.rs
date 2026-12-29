@@ -30,6 +30,7 @@ impl QId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SeedKind {
     While,
+    ForLoop,
     Recursion,
     NegativeType,
     SelfRefEffect,
@@ -56,6 +57,7 @@ impl SeedKind {
     pub fn as_str(self) -> &'static str {
         match self {
             SeedKind::While => "while",
+            SeedKind::ForLoop => "for_loop",
             SeedKind::Recursion => "recursion",
             SeedKind::NegativeType => "negative_type",
             SeedKind::SelfRefEffect => "self_ref_effect",
