@@ -2308,8 +2308,8 @@ fn sum_first(u: Pairs) -> Int { var n = 0; for p in u { n += p.0 }; n }
     let (_, s_pair) = check_labels_off(pair_item);
     assert!(s_pair.is_accepted(), "expected accepted, got {:?}", s_pair);
 
-    // Direct function types in `Item` or in the iterated type's head go
-    // through trait-method goals (`trait_fn_type`), matching written `iter`/`next`.
+    // Direct function types in `Item` or in the iterated type's head link with
+    // their `Iterable`/`Iterator` impl heads and associated types.
     let head_fn = "\
 struct Boxed[a] { val: a, done: Bool }
 impl Iterator[Boxed[a]] {
@@ -2355,14 +2355,12 @@ impl Iterable[TotalFnIter] {
 }
 fn caller(u: TotalFnIter) -> Int { var n = 0; for f in u { n += take(f) }; n }
 ";
-    for src in [head_fn, direct_fn_item, direct_total_item] {
-        let (_, s) = check_labels_off(src);
-        assert!(
-            s.unsupported.iter().any(|u| u.kind == "trait_fn_type"),
-            "expected trait_fn_type for:\n{src}\ngot {:?}",
-            s
-        );
-    }
+    assert!(check_labels_off(head_fn).1.is_accepted(), "expected accepted for:\n{head_fn}");
+    assert_objection(direct_fn_item, &["caller"], Some(SeedKind::WrittenFn));
+    assert!(
+        check_labels_off(direct_total_item).1.is_accepted(),
+        "expected accepted for:\n{direct_total_item}"
+    );
 }
 
 #[test]
@@ -5913,12 +5911,12 @@ fn operation_on_a_handle_that_never_arrives_reads_recorded_handle_type() {
     let (_, s_after) = check_labels_off(
         "effect Bin[a] { put(x: a) -> Int }\n\
          type W[t] = W(t)\n\
-         impl Show[W[t]] { fn show(x) { \"w\" } }\n\
+         impl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }\n\
          fn pass(u: Unit, cb: () -> a) -> a { cb() }\n\
          fn go() -> Int { handle { let k = { with pass({ let _ = show([W(fn() { 1 })]); () }); h }; k.put(fn() { 1 }) } as h { put(x) => resume(x()) } }\n",
     );
     let kinds_after: Vec<&str> = s_after.unsupported.iter().map(|u| u.kind).collect();
-    assert_eq!(kinds_after, vec!["trait_fn_type"]);
+    assert_eq!(kinds_after, vec!["derived_fn_instance"]);
     let (_, s_for_bound) = check_labels_off(
         "effect Bin[a] { put(x: a) -> Int }\n\
          fn pass(u: Unit, cb: () -> a) -> a { cb() }\n\
@@ -7831,7 +7829,7 @@ trait Run[a] { total fn run(x: a) -> Int }
 impl Run[total () -> Int] { fn run(x) { x() } }
 fn u() -> Int { spin.run() }
 ";
-    assert!(check_labels_off(dot_fn_head).1.unsupported.iter().any(|u| u.kind == "trait_fn_type"));
+    assert_objection(dot_fn_head, &["u"], Some(SeedKind::While));
 }
 
 #[test]
@@ -8198,27 +8196,27 @@ test \"p\" (w: W) { w.n == 1 }
     let (_, s) = check_labels_off(looping_arb);
     assert_eq!(s.objections[0].owner, OwnerKind::method("Arbitrary", "arbitrary"));
 
-    // Property inputs whose type carries a function report `trait_fn_type` at
-    // the property parameter, whether `Arbitrary` is hand-written or derived.
-    let fn_inputs = [
-        (
-            "\
+    // Property inputs whose type carries a function link with hand-written
+    // `Arbitrary` instances and report `derived_fn_instance` for derived ones.
+    assert_objection(
+        "\
 struct W[a] { v: a }
 fn hold(k: total () -> Int) -> Int { 1 }
 impl Arbitrary[W[() -> Int]] { fn arbitrary(size) { W { v: fn() { 1 } } } }
 test \"p\" (w: W[() -> Int]) { hold(w.v) == 1 }
 ",
-            4,
-        ),
-        (
-            "\
+        &["<test>"],
+        Some(SeedKind::WrittenFn),
+    );
+    let total_arb = "\
 struct W[a] { v: a }
 fn hold(k: total () -> Int) -> Int { 1 }
 impl Arbitrary[W[total () -> Int]] { fn arbitrary(size) { W { v: fn() { 1 } } } }
 test \"p\" (w: W[total () -> Int]) { hold(w.v) == 1 }
-",
-            4,
-        ),
+";
+    let (_, s) = check_labels_off(total_arb);
+    assert!(s.is_accepted(), "expected accepted for:\n{total_arb}\ngot {s:?}");
+    for (src, expected_line) in [
         (
             "\
 type Ph[a] = Ph(Int)
@@ -8234,14 +8232,13 @@ test \"p\" (h: Holder) { true }
 ",
             3,
         ),
-    ];
-    for (src, expected_line) in fn_inputs {
+    ] {
         let (_, s) = check_labels_off(src);
         assert!(
             s.unsupported
                 .iter()
-                .any(|u| u.kind == "trait_fn_type" && u.line == expected_line),
-            "expected unsupported `trait_fn_type` at line {expected_line} for:\n{src}\ngot {s:?}"
+                .any(|u| u.kind == "derived_fn_instance" && u.line == expected_line),
+            "expected unsupported `derived_fn_instance` at line {expected_line} for:\n{src}\ngot {s:?}"
         );
     }
 }
@@ -10396,11 +10393,15 @@ fn unsupported_kinds_for_derived_bounds_and_user_for_item() {
         ("type W[t] = W(t)\nimpl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }\nfn u() -> String { show([W(fn() { 1 })]) }\n", "derived_fn_instance"),
         ("type W[t] = W(t)\nimpl Eq[W[total () -> Int]] { fn eq(x, y) { let W(a) = x; let W(b) = y; a() == b() } }\nfn u() -> Bool { (W(fn() { 1 }), 1) == (W(fn() { 2 }), 1) }\n", "derived_fn_instance"),
         ("trait Src[a] { type Out\n  total fn make(x: a) -> Out }\ntrait Run[a] { total fn run(x: a) -> Int }\ntype W[t] = W(t)\nimpl Src[Int] { type Out = () -> Int\n  fn make(x) { fn() { while false {}; x } } }\nimpl Run[W[a]] where Src[a, Out = total () -> Int] { fn run(x) { let W(y) = x; make(y)() } }\nfn u() -> Int { run(W(1)) }\n", "bound_fn_type"),
-        ("total fn t(xs: c) -> Int where Iterable[c] { var n = 0; for x in xs { n += 1 }; n }\n", "for_item"),
-        ("type C = C(Int)\nimpl Iterator[C] { type Item = Int\n  fn next(self) { None } }\nimpl Iterable[C] { type Item = Int\n  type Iter = C\n  fn iter(self) { self } }\ntotal fn t() -> Int { var n = 0; for x in C(1) { n += x }; n }\n", "for_item"),
     ] {
         let kinds: Vec<_> = check_labels_off(src).1.unsupported.iter().map(|u| u.kind).collect();
         assert_eq!(kinds, [kind], "for:\n{src}");
+    }
+    for src in [
+        "total fn t(xs: c) -> Int where Iterable[c] { var n = 0; for x in xs { n += 1 }; n }\n",
+        "type C = C(Int)\nimpl Iterator[C] { type Item = Int\n  fn next(self) { None } }\nimpl Iterable[C] { type Item = Int\n  type Iter = C\n  fn iter(self) { self } }\ntotal fn t() -> Int { var n = 0; for x in C(1) { n += x }; n }\n",
+    ] {
+        assert_objection(src, &["t"], Some(SeedKind::ForLoop));
     }
 }
 
