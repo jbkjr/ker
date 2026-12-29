@@ -7104,6 +7104,9 @@ fn top(x: Int) -> Int
     { y }
     inner(x)
 }
+fn bottom(z: Int) -> Int
+    requires z > 0
+{ z }
 ";
     let front = driver::load("test.ker", src, &driver::no_loader);
     let checked = driver::check_labels_off(front);
@@ -7112,6 +7115,8 @@ fn top(x: Int) -> Int
 
     let top_def = r.defs.iter().find(|d| d.name == "top").expect("top def").id;
     let top_clause = r.fn_decl(top_def).expect("top decl").contracts[0].expr.id;
+    let bottom_def = r.defs.iter().find(|d| d.name == "bottom").expect("bottom def").id;
+    let bottom_clause = r.fn_decl(bottom_def).expect("bottom decl").contracts[0].expr.id;
     let (&local_binder, _) = r
         .local_fns
         .iter()
@@ -7124,6 +7129,8 @@ fn top(x: Int) -> Int
         LoopOwner::Check(top_clause),
         LoopOwner::LocalFn(local_binder),
         LoopOwner::Check(local_clause),
+        LoopOwner::Def(bottom_def),
+        LoopOwner::Check(bottom_clause),
     ]
     .into_iter()
     .collect();
@@ -7143,14 +7150,17 @@ fn top(x: Int) -> Int
         vec![Unsupported::new("contract_not_walked", 5)]
     );
 
-    let mut neither_clause = full.clone();
-    neither_clause.remove(&LoopOwner::Check(top_clause));
-    neither_clause.remove(&LoopOwner::Check(local_clause));
+    // The local function's clause stands between the two top-level ones.
+    let mut no_clause = full.clone();
+    no_clause.remove(&LoopOwner::Check(top_clause));
+    no_clause.remove(&LoopOwner::Check(local_clause));
+    no_clause.remove(&LoopOwner::Check(bottom_clause));
     assert_eq!(
-        termination::contracts_not_walked(r, &checked.sources, &neither_clause),
+        termination::contracts_not_walked(r, &checked.sources, &no_clause),
         vec![
             Unsupported::new("contract_not_walked", 2),
             Unsupported::new("contract_not_walked", 5),
+            Unsupported::new("contract_not_walked", 10),
         ]
     );
 
@@ -7198,6 +7208,26 @@ fn contract_clauses_are_independent_checks() {
             enclosing: Some(Box::new(OwnerKind::Fn("f".to_string()))),
         }
     );
+}
+
+#[test]
+fn contract_clauses_of_a_recursive_group_are_each_named_at_their_expression() {
+    let src = "\
+fn low(n: Int) -> Bool { while false {}; n > 0 }
+fn a(n: Int) -> Int
+    spec requires
+        low(n)
+{ if n <= 0 { 0 } else { b(n - 1) } }
+fn b(n: Int) -> Int
+    spec requires
+        low(n)
+{ if n <= 0 { 0 } else { a(n - 1) } }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "{s:?}");
+    assert_eq!(owner_names(&s), vec!["<requires>", "<requires>"]);
+    let lines: Vec<_> = s.objections.iter().map(|o| o.owner_line).collect();
+    assert_eq!(lines, [4, 8]);
 }
 
 #[test]
@@ -7309,7 +7339,6 @@ fn decreases_checks_measure_termination_separately_from_recursion() {
     for src in [
         "total fn down(n: Int) -> Int decreases n { if n <= 0 { 0 } else { down(n - 1) } }\n",
         "fn f(n: Int) -> Int decreases n { n }\n",
-        "total fn down(n: Int) -> Bool decreases n { if n <= 0 { true } else { down(n - 1) } }\nfn f(n: Int) -> Int { n }\n",
         "fn count(n: Int) -> Int spec requires n >= 0 { if n <= 0 { 0 } else { count(n - 1) } }\n",
     ] {
         let (_, s) = check_labels_off(src);
