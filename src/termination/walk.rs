@@ -4028,13 +4028,37 @@ impl<'a> BodyWalker<'a> {
                 }
             },
             Ty::Con(TyCon::Adt(tid), _) => {
-                if let Some(layout) = prelude_finite_collection(self.r, *tid) {
-                    let Some(elem) =
-                        self.prelude_collection_item(*tid, layout, iter_qty, iter.span)
-                    else {
+                if prelude_finite_collection(self.r, *tid).is_some() {
+                    let Some(raw_item_ty) = self.t.for_items.get(&e.id) else {
+                        self.note_unsupported("missing_for_item", e.span);
                         return QTy::Plain;
                     };
-                    elem
+                    // `for_items` is not resolved at the end of inference.
+                    let item_ty = zonk_ty(self.t, raw_item_ty);
+                    let item_qty = self.qualify(&item_ty, None, e.span);
+                    if self.unsupported.len() > prev_unsup {
+                        return QTy::Plain;
+                    }
+                    let Some(tr) = self.r.trait_named("Iterable") else {
+                        self.note_unsupported("missing_trait", e.span);
+                        return QTy::Plain;
+                    };
+                    let goal = Goal {
+                        tr,
+                        ty: zonk_ty(self.t, &iter_ty),
+                        at: iter_qty,
+                        assoc: vec![("Item".to_string(), item_qty.clone())],
+                    };
+                    self.meet_goals(
+                        vec![goal],
+                        self.must_finish,
+                        Some((e.id, UseAt::Expr)),
+                        e.span,
+                    );
+                    if self.unsupported.len() > prev_unsup {
+                        return QTy::Plain;
+                    }
+                    item_qty
                 } else {
                     let Some(elem) = self.walk_for_loop(e, iter, &iter_ty, iter_qty) else {
                         return QTy::Plain;

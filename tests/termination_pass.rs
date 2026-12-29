@@ -2078,20 +2078,22 @@ total fn go(r: Range, d: Dict[String, Int], s: Set[Int], sd: SortedDict[String, 
     let list_fn = "\
 total fn go(xs: list::List[() -> Int]) -> Int { for f in xs { }; 1 }
 ";
-    let (_, s3) = check_labels_off(list_fn);
-    assert!(s3.is_accepted(), "expected accepted, got {:?}", s3);
+    assert!(check_labels_off(list_fn).1.is_accepted());
+
+    let list_fn_run = "\
+total fn go(xs: list::List[() -> Int]) -> Int { for f in xs { let _ = f() }; 1 }
+";
+    assert_objection(list_fn_run, &["go"], Some(SeedKind::WrittenFn));
 
     let list_generic = "\
 fn each(xs: list::List[a]) { for x in xs { } }
 ";
-    let (_, s4) = check_labels_off(list_generic);
-    assert!(s4.is_accepted(), "expected accepted, got {:?}", s4);
+    assert!(check_labels_off(list_generic).1.is_accepted());
 
     let dict_fn = "\
 total fn go(d: Dict[String, () -> Int]) -> Int { for (k, f) in d { }; 1 }
 ";
-    let (_, s5) = check_labels_off(dict_fn);
-    assert!(s5.is_accepted(), "expected accepted, got {:?}", s5);
+    assert!(check_labels_off(dict_fn).1.is_accepted());
 
     let generic_iter = "\
 fn each(xs) { for x in xs { } }
@@ -10323,6 +10325,23 @@ fn operators_eq_interp_index_dict_key_and_library_bound_at_fn_types() {
         "type W[t] = W(t)\nimpl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }\ntotal fn t() -> String { \"{W(fn() { 1 })}\" }\n",
         "type W[t] = W(t)\nimpl Ord[W[total () -> Int]] { fn cmp(x, y) { Equal } }\nfn u(d: Dict[W[total () -> Int], Int]) -> Int { d[W(fn() { 1 })] }\n",
         "type M3[g] = M3(g)\nimpl Index[M3[g]] { type Key = Int\n  type Val = g\n  fn index(self, k) { let M3(f) = self; f }\n  fn has(self, k) { true } }\nimpl IndexSet[M3[g]] { fn set_at(self, k, v) { M3(v) } }\ntype P3[g] = P3(g)\nimpl Index[P3[g]] { type Key = Int\n  type Val = g\n  fn index(self, k) { let P3(m) = self; m }\n  fn has(self, k) { true } }\nimpl IndexSet[P3[g]] { fn set_at(self, k, v) { P3(v) } }\nfn u() -> Int { var p = P3(M3(fn() { 1 })); p[0][0] = fn() { 2 }; let P3(M3(f)) = p; let r: total () -> Int = f; r() }\n",
+    ] {
+        assert!(check_labels_off(src).1.is_accepted(), "expected accepted for:\n{src}");
+    }
+}
+
+#[test]
+fn for_over_dict_and_never_arriving_collection() {
+    assert_objection(
+        "total fn t(d: Dict[Int, () -> Int]) -> Int { var n = 0; for (k, f) in d { n += f() }; n }\n",
+        &["t"],
+        Some(SeedKind::WrittenFn),
+    );
+    for src in [
+        "total fn t(d: Dict[Int, total () -> Int]) -> Int { var n = 0; for (k, f) in d { n += f() }; n }\n",
+        "total fn t(d: Dict[Int, () -> Int]) -> Int { var n = 0; for (k, f) in d { n += k }; n }\n",
+        // A collection that never arrives is read from its recorded type.
+        "fn u(ds: Array[Dict[Int, () -> Int]]) -> Int { let d = { return 1 }; let _ = [ds[0], d]; for (_, f) in d { let _ = f() }; 2 }\n",
     ] {
         assert!(check_labels_off(src).1.is_accepted(), "expected accepted for:\n{src}");
     }
