@@ -165,3 +165,35 @@ fn an_invariant_may_read_its_own_type_and_make_values_of_others() {
     // Assigning a whole variable makes nothing.
     ok("struct P { n: Int, kids: Array[P] }\n  spec invariant swap(kids)\ntotal fn swap(ps: Array[P]) -> Bool { if len(ps) > 0 { var p = ps[0]; p = ps[0]; p.n > 0 } else { true } }\n");
 }
+
+// ---------------------------------------------------------------------------
+// The cost rule of contracts
+
+#[test]
+fn an_invariant_obeys_the_cost_rule_of_contracts() {
+    let helpers = "\
+fn all_pos(xs: Array[Int]) -> Bool { var ok = true; for x in xs { if x <= 0 { ok = false } }; ok }
+fn quick(xs: Array[Int]) -> Bool { all_pos(xs) }
+total fn small(xs: Array[Int]) -> Bool { len(xs) < 9 }
+";
+    // (clause, what the error points at, what the message says)
+    for (clause, points_at, says) in [
+        ("all_pos(xs)", "all_pos(xs)", "calls `all_pos`"),
+        ("quick(xs)", "quick(xs)", "calls `quick`"),
+        ("{ for x in xs { let _ = x }; true }", "for x in xs { let _ = x }", "contains a `for` loop"),
+        ("xs == ys", "xs == ys", "structural comparison"),
+        ("len(xs ++ ys) < 9", "xs ++ ys", "uses `++`"),
+        ("{ let f = fn(x: Int) { x }; len(xs) < 9 }", "fn(x: Int) { x }", "makes a lambda"),
+        ("{ fn f(x: Int) -> Int { x }; len(xs) < 9 }", "{ fn f(x: Int) -> Int { x }; len(xs) < 9 }", "declares a local `fn`"),
+    ] {
+        let src = format!("{helpers}struct S {{ xs: Array[Int], ys: Array[Int] }}\n  invariant {clause}\n");
+        let d = rejects(&src, "E_INVARIANT_NOT_O1");
+        assert_eq!(at(&src, &d), points_at, "{src}");
+        assert!(d.message.contains(says) && d.message.contains("`invariant` on `S`"), "{src}\n{}", d.message);
+        assert!(d.hint.as_deref().is_some_and(|h| h.contains("`spec invariant`")), "{src}");
+        ok(&src.replace("  invariant", "  spec invariant"));
+    }
+    ok(&format!("{helpers}struct S {{ xs: Array[Int], ys: Array[Int] }}\n  invariant small(xs) and len(xs) == len(ys)\n"));
+    // A helper may read other values of the type.
+    ok("struct P { n: Int, kids: Array[P] }\n  invariant first(kids)\ntotal fn first(ps: Array[P]) -> Bool { if len(ps) > 0 { ps[0].n > 0 } else { true } }\n");
+}

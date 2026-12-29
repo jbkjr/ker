@@ -389,15 +389,13 @@ fn check_with_foreign_mode(front: Frontend, opts: CheckOptions, policy: &crate::
     // is refused for the circle: they report nothing then.
     let mut late = Vec::new();
     // A contract may not call back into its own function or its recursive
-    // group, an invariant may not make a value of its own type, and an
-    // `invariant` may not call a recursive function. Which calls those are
-    // (the group, the impls its dispatch selects, the function each
-    // dot-call calls) is known only now.
+    // group, and an invariant may not make a value of its own type. Which
+    // calls those are (the group, the impls its dispatch selects, the
+    // function each dot-call calls) is known only now.
     for (source, span, msg) in totality::contracts_calling_back(&resolved) {
         late.push(Diagnostic::error("E_IMPURE_CONTRACT", source, span, msg).with_hint(totality::CONTRACT_CALLS_BACK_HINT));
     }
     late.extend(resolve::check_invariants_of_own_type(&resolved));
-    late.extend(infer::costly_invariants(&resolved));
     resolve::check_cyclic_constants(&resolved, &mut diags);
     late.extend(crate::tco::check_program(&resolved, &typed));
     late.extend(crate::tensor_attrs::check_program(&resolved, &typed));

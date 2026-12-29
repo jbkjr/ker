@@ -2010,7 +2010,7 @@ fn with_reordered_named_args_hoists_inside_struct_and_type_invariants() {
     let t = Temp::new("hoist-with-inv");
     let struct_ok = t.file(
         "struct_ok.ker",
-        "total fn sc(a: Int, b: Int, k: total () -> Bool) -> Bool = a < b and k()\nstruct B { v: Int } invariant { with sc(b: 1 + 1, a: 1 + 0); v > 0 }\nfn main() ! Console { println(show(B { v: 5 }.v)) }\n",
+        "total fn sc(a: Int, b: Int, k: total () -> Bool) -> Bool = a < b and k()\nstruct B { v: Int } spec invariant { with sc(b: 1 + 1, a: 1 + 0); v > 0 }\nfn main() ! Console { println(show(B { v: 5 }.v)) }\n",
     );
     for mode in ["--eval", "--native-only"] {
         let o = ker(&["run", mode], &struct_ok);
@@ -2020,7 +2020,7 @@ fn with_reordered_named_args_hoists_inside_struct_and_type_invariants() {
 
     let struct_bad_arg = t.file(
         "struct_bad_arg.ker",
-        "total fn sc(a: Int, b: Int, k: total () -> Bool) -> Bool = a < b and k()\nstruct B { v: Int } invariant { with sc(b: \"nope\", a: 1 + 0); v > 0 }\nfn main() ! Console { println(show(B { v: 5 }.v)) }\n",
+        "total fn sc(a: Int, b: Int, k: total () -> Bool) -> Bool = a < b and k()\nstruct B { v: Int } spec invariant { with sc(b: \"nope\", a: 1 + 0); v > 0 }\nfn main() ! Console { println(show(B { v: 5 }.v)) }\n",
     );
     let chk = ker(&["check"], &struct_bad_arg);
     let msg = format!("{}{}", text(&chk.stdout), text(&chk.stderr));
@@ -2030,7 +2030,7 @@ fn with_reordered_named_args_hoists_inside_struct_and_type_invariants() {
 
     let type_ok = t.file(
         "type_ok.ker",
-        "total fn sc(a: Int, b: Int, k: total () -> Bool) -> Bool = a < b and k()\ntype T = A(Int) invariant { with sc(b: 1 + 1, a: 1 + 0); true }\nfn main() ! Console { let _ = A(1); println(\"ok\") }\n",
+        "total fn sc(a: Int, b: Int, k: total () -> Bool) -> Bool = a < b and k()\ntype T = A(Int) spec invariant { with sc(b: 1 + 1, a: 1 + 0); true }\nfn main() ! Console { let _ = A(1); println(\"ok\") }\n",
     );
     for mode in ["--eval", "--native-only"] {
         let o = ker(&["run", mode], &type_ok);
@@ -2040,7 +2040,7 @@ fn with_reordered_named_args_hoists_inside_struct_and_type_invariants() {
 
     let type_bad_arg = t.file(
         "type_bad_arg.ker",
-        "total fn sc(a: Int, b: Int, k: total () -> Bool) -> Bool = a < b and k()\ntype T = A(Int) invariant { with sc(b: \"nope\", a: 1 + 0); true }\nfn main() ! Console { let _ = A(1); println(\"ok\") }\n",
+        "total fn sc(a: Int, b: Int, k: total () -> Bool) -> Bool = a < b and k()\ntype T = A(Int) spec invariant { with sc(b: \"nope\", a: 1 + 0); true }\nfn main() ! Console { let _ = A(1); println(\"ok\") }\n",
     );
     let chk = ker(&["check"], &type_bad_arg);
     let msg = format!("{}{}", text(&chk.stdout), text(&chk.stderr));

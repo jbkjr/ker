@@ -536,7 +536,8 @@ fn is_code_def(r: &Resolved, d: DefId) -> bool {
     }
 }
 
-fn type_invariants(r: &Resolved, d: DefId) -> &[crate::ast::Invariant] {
+/// The invariants of the type `d` defines, in order.
+pub(crate) fn type_invariants(r: &Resolved, d: DefId) -> &[crate::ast::Invariant] {
     match &r.item(d).kind {
         ItemKind::Struct(st) => &st.invariants,
         ItemKind::Type(ty) => &ty.invariants,

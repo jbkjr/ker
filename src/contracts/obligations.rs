@@ -436,17 +436,42 @@ pub(super) fn float_fits_i64(f: f64) -> bool {
     f.is_finite() && (I64_MIN_F64..I64_UPPER_F64).contains(&f.trunc())
 }
 
+/// What makes a contract's condition cost more than O(1), or recurse.
+struct Costly {
+    span: Span,
+    why: String,
+    /// The trait, and its method the condition calls through a type
+    /// parameter, when the trait does not declare the method `total`.
+    non_total_method: Option<(String, String)>,
+}
+
+impl Costly {
+    /// The way out: the `spec` form `spec_kw` of the contract, and declaring
+    /// the trait method `total` if that is what is missing.
+    fn hint(&self, spec_kw: &str) -> String {
+        match &self.non_total_method {
+            Some((tname, m)) => format!(
+                "Declare `total fn {m}` in trait `{tname}`, or use `{spec_kw}` (checked in `ker test` and debug builds; erased in `--release` and never assumed by the prover)."
+            ),
+            None => format!(
+                "Use `{spec_kw}` for recursive or O(n) specifications (checked in `ker test` and debug builds; erased in `--release` and never assumed by the prover)."
+            ),
+        }
+    }
+}
+
 impl<'r> Prover<'r> {
-    /// Reject non-O(1) constructs in ordinary (non-`spec`) `requires`/`ensures`:
-    /// loops, recursive functions (including transitive and local recursion),
-    /// higher-order calls, O(n) collection/string builtins, and structural
-    /// comparisons on non-scalar or recursive types.
-    pub(super) fn check_o1_contract(&mut self, fn_name: &str, enclosing_def: Option<DefId>, enclosing_local: Option<NodeId>, c: &Contract, source: SourceId) {
+    /// The first non-O(1) construct in the condition `e` of an ordinary
+    /// (non-`spec`) contract, of `enclosing_def` or the local `fn`
+    /// `enclosing_local`: a loop, a recursive function (transitive and local
+    /// recursion included), a higher-order call, an O(n) collection/string
+    /// builtin, or a structural comparison on a non-scalar or recursive type.
+    fn costly(&self, e: &Expr, enclosing_def: Option<DefId>, enclosing_local: Option<NodeId>) -> Option<Costly> {
         let r = self.r;
         let g = r.graph_with_dispatch();
         let mut violation: Option<(Span, String)> = None;
         let mut non_total_method = None;
-        crate::totality::visit_expr_dispatches(r, &c.expr, &mut |span, u| {
+        crate::totality::visit_expr_dispatches(r, e, &mut |span, u| {
             if violation.is_some() {
                 return;
             }
@@ -464,7 +489,7 @@ impl<'r> Prover<'r> {
                 non_total_method = Some((tname.clone(), m));
             }
         });
-        crate::totality::visit_expr(&c.expr, &mut |x| {
+        crate::totality::visit_expr(e, &mut |x| {
             if violation.is_some() {
                 return;
             }
@@ -584,34 +609,44 @@ impl<'r> Prover<'r> {
                 _ => {}
             }
         });
-        if let Some((vspan, why)) = violation {
-            let spec_kw = match c.kind {
-                ContractKind::Requires => "spec requires",
-                ContractKind::Ensures => "spec ensures",
-                _ => "spec requires",
-            };
-            self.diags.push(
-                Diagnostic::error(
-                    "E_RECURSIVE_CONTRACT",
-                    source,
-                    vspan,
-                    format!(
-                        "This `{}` on `{}` {} — ordinary contracts must be non-recursive O(1) pure predicates.",
-                        c.kind.as_str(),
-                        fn_name,
-                        why
-                    ),
-                )
-                .with_hint(match non_total_method {
-                    Some((tname, m)) => format!(
-                        "Declare `total fn {m}` in trait `{tname}`, or use `{spec_kw}` (checked in `ker test` and debug builds; erased in `--release` and never assumed by the prover)."
-                    ),
-                    None => format!(
-                        "Use `{spec_kw}` for recursive or O(n) specifications (checked in `ker test` and debug builds; erased in `--release` and never assumed by the prover)."
-                    ),
-                }),
-            );
+        violation.map(|(span, why)| Costly { span, why, non_total_method: non_total_method.map(|(t, m)| (t, m.to_string())) })
+    }
+
+    /// `E_RECURSIVE_CONTRACT` for an ordinary `requires` or `ensures` that is
+    /// not O(1).
+    pub(super) fn check_o1_contract(&mut self, fn_name: &str, enclosing_def: Option<DefId>, enclosing_local: Option<NodeId>, c: &Contract, source: SourceId) {
+        let Some(costly) = self.costly(&c.expr, enclosing_def, enclosing_local) else { return };
+        let spec_kw = match c.kind {
+            ContractKind::Requires => "spec requires",
+            ContractKind::Ensures => "spec ensures",
+            _ => "spec requires",
+        };
+        let msg = format!("This `{}` on `{}` {} — ordinary contracts must be non-recursive O(1) pure predicates.", c.kind.as_str(), fn_name, costly.why);
+        self.diags.push(Diagnostic::error("E_RECURSIVE_CONTRACT", source, costly.span, msg).with_hint(costly.hint(spec_kw)));
+    }
+
+    /// `E_INVARIANT_NOT_O1` for an `invariant` of the type `d` that is not
+    /// O(1), by the rule of ordinary contracts, or that makes a lambda, a
+    /// handler or a local `fn`. One that makes a value of its own type is
+    /// refused already ([`crate::resolve::check_invariants_of_own_type`]).
+    pub(super) fn check_o1_invariant(&mut self, d: DefId, inv: &Invariant) {
+        if inv.is_spec || self.r.callables.is_recursive(CallableId::Def(d)) {
+            return;
         }
+        let mut makes: Option<Costly> = None;
+        crate::totality::visit_expr(&inv.expr, &mut |x| {
+            let why = match &x.kind {
+                ExprKind::Lambda(..) => "makes a lambda",
+                ExprKind::Handle(..) => "installs a handler",
+                ExprKind::Block(b) if b.stmts.iter().any(|s| matches!(s, Stmt::Fn(_))) => "declares a local `fn`",
+                _ => return,
+            };
+            makes.get_or_insert(Costly { span: x.span, why: why.into(), non_total_method: None });
+        });
+        let Some(costly) = self.costly(&inv.expr, None, None).or(makes) else { return };
+        let di = self.r.def(d);
+        let msg = format!("This `invariant` on `{}` {} — it is checked whenever a value is built (in release builds too), so it must be a non-recursive O(1) pure predicate.", di.name, costly.why);
+        self.diags.push(Diagnostic::error("E_INVARIANT_NOT_O1", di.source, costly.span, msg).with_hint(costly.hint("spec invariant")));
     }
 
     /// Warn (`W_VACUOUS_CONTRACT`) on trivially vacuous contracts such as

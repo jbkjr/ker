@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::*;
 use crate::diag::Diagnostic;
 use crate::infer::Typed;
-use crate::resolve::{CallableId, DefId, DefKind, LocalId, MustFinish, Res, Resolved, UseAt, ValueRef};
+use crate::resolve::{type_invariants, CallableId, DefId, DefKind, LocalId, MustFinish, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::totality::Child;
 
@@ -508,22 +508,10 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
         .unwrap_or_default();
     let mut reports = Vec::new();
     for d in &r.defs {
-        // Vacuous invariant lint on user structs and sum types.
-        if !d.is_std {
-            match &r.item(d.id).kind {
-                ItemKind::Struct(st) => {
-                    for inv in &st.invariants {
-                        let kind_label = if inv.is_spec { "spec invariant" } else { "invariant" };
-                        p.check_vacuous(kind_label, &st.name, &inv.expr, inv.span, d.source);
-                    }
-                }
-                ItemKind::Type(t) => {
-                    for inv in &t.invariants {
-                        let kind_label = if inv.is_spec { "spec invariant" } else { "invariant" };
-                        p.check_vacuous(kind_label, &t.name, &inv.expr, inv.span, d.source);
-                    }
-                }
-                _ => {}
+        if d.kind == DefKind::Type && !d.is_std {
+            for inv in type_invariants(r, d.id) {
+                p.check_vacuous(if inv.is_spec { "spec invariant" } else { "invariant" }, &d.name, &inv.expr, inv.span, d.source);
+                p.check_o1_invariant(d.id, inv);
             }
         }
         if !matches!(d.kind, DefKind::Fn | DefKind::ImplMethod) {
