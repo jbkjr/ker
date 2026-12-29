@@ -29,8 +29,9 @@ mod tyexpr;
 pub use device::{DeviceKernelMode, DeviceKernelRef};
 pub use polarity::ParamFlow;
 pub use solve::dispatch_edges;
-pub(crate) use solve::{implied_traits, method_runs, shows_with, with_supers};
+pub(crate) use solve::{answer, implied_traits, method_runs, shows_with, with_supers, Answer};
 pub(crate) use solve::trait_assoc_of;
+pub(crate) use tables::{builtin_assoc, builtin_instance};
 pub(crate) use tensor::tensor_dtype_error;
 
 use payload::Step;
@@ -733,7 +734,7 @@ pub(super) enum Origin {
 /// also the longest chain of impls one dispatch use selects (review D1) ...
 pub(super) const MAX_GOAL_DEPTH: usize = 256;
 /// ... and the most instances it selects for one constraint ([`Wanted::spent`]).
-pub(super) const MAX_GOAL_STEPS: usize = 4096;
+pub(crate) const MAX_GOAL_STEPS: usize = 4096;
 
 /// A polymorphic numeric literal (`3` is `from_int(3)`, `2.5` is
 /// `from_float(2.5)`) awaiting its type: an `OpGoal` that is solved once the

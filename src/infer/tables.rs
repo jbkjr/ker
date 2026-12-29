@@ -297,7 +297,7 @@ impl Typed {
 
 
 /// Builtin trait instances: sub-goals (types that must also satisfy the trait).
-pub(super) fn builtin_instance(r: &Resolved, tr: TraitId, ty: &Ty) -> Option<Vec<(TraitId, Ty)>> {
+pub(crate) fn builtin_instance(r: &Resolved, tr: TraitId, ty: &Ty) -> Option<Vec<(TraitId, Ty)>> {
     let name = r.trait_(tr).name.as_str();
     if !r.modules[r.trait_(tr).module].is_std() && !r.trait_(tr).structural {
         return None;
@@ -354,7 +354,7 @@ pub(super) fn std_adt_name<'a>(r: &'a Resolved, ty: &Ty) -> Option<&'a str> {
 
 
 /// Associated types of the built-in instances: `Index` (`Key`, `Val`).
-pub(super) fn builtin_assoc(r: &Resolved, tr: TraitId, name: &str, ty: &Ty) -> Option<Ty> {
+pub(crate) fn builtin_assoc(r: &Resolved, tr: TraitId, name: &str, ty: &Ty) -> Option<Ty> {
     let ti = r.trait_(tr);
     if !r.modules[ti.module].is_std() {
         return None;
