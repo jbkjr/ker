@@ -486,6 +486,11 @@ pub struct Program {
     pub ffi: crate::ffi::FfiUnit,
     /// The standard `Throw[e]` effect; its operation 0 is `throw`.
     pub throw_effect: Option<EffectIdx>,
+    /// The locals that hold what computing a contract clause or an invariant
+    /// binds, by the name of the function they are in, each with what
+    /// messages call the check (see [`crate::eval::trace`]). For the program
+    /// as lowered: no later pass keeps it up.
+    pub checks: std::collections::HashMap<String, Vec<(std::ops::Range<u32>, String)>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

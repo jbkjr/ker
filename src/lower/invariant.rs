@@ -54,10 +54,13 @@ impl<'r> Lowerer<'r> {
                 continue;
             }
             let (func, fields) = self.invariant_fn(d, c, inv, &targs);
+            let from = cx.next;
             let holds = self.bind_rhs(cx, IrRhs::CallDirect { func, args: fields.iter().map(|&i| args[i].clone()).collect() }, IrType::Bool, b);
             let (source, blame) = at.map_or((r.def(d).source.0, inv.span), |span| (cx.source, span));
             let kw = if inv.is_spec { "spec invariant" } else { "invariant" };
-            let message = format!("invariant of `{}` failed: {kw} {}", ti.name, crate::fmt::expr_to_string(&inv.expr));
+            let cond = crate::fmt::expr_to_string(&inv.expr);
+            self.note_check(cx, from, format!("the `{kw}` of `{}` (`{cond}`)", ti.name));
+            let message = format!("invariant of `{}` failed: {kw} {cond}", ti.name);
             let proved = self.proved(inv);
             let l = cx.fresh_typed(IrType::Unit);
             b.push((l, IrType::Unit, IrRhs::ContractCheck { kind: ContractKind::Invariant, cond: holds, message, source, blame, caller: None, spec: inv.is_spec, proved }));

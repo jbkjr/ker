@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use crate::core_ir::{BuiltinOp, FnId, NumOp, Program, ScalarKind, TensorOp};
+use crate::core_ir::{BuiltinOp, FnId, IrExpr, LocalId, NumOp, Program, ScalarKind, TensorOp};
 use crate::tensor::ad::{BinaryOp, DiffOp, UnaryOp};
 use crate::tensor::{ConvCfg, DType, DiffGraph, DotDims, NodeId};
 
@@ -20,11 +20,13 @@ pub(crate) struct Tracer {
     pub(crate) graph: DiffGraph,
     /// The first error the trace hit (reported as a compile-time error).
     pub(crate) error: Option<(String, String)>,
+    /// The local that the step being evaluated binds, if it binds one.
+    at: Option<LocalId>,
 }
 
 impl Tracer {
     pub(crate) fn new(name: &str) -> Self {
-        Tracer { graph: DiffGraph::new(name), error: None }
+        Tracer { graph: DiffGraph::new(name), error: None, at: None }
     }
 }
 
@@ -40,6 +42,12 @@ impl<'p, 'h> Machine<'p, 'h> {
     }
 
     fn ad_fail(&mut self, code: &str, msg: String) -> super::trap::EvalError {
+        // What the user wrote there may be a clause far from the call that
+        // is differentiated.
+        let msg = match self.check_around(self.tracer.as_ref().and_then(|t| t.at)) {
+            Some(check) => format!("in {check}, {msg}"),
+            None => msg,
+        };
         if let Some(t) = self.tracer.as_mut() {
             if t.error.is_none() {
                 t.error = Some((code.to_string(), msg.clone()));
@@ -570,8 +578,13 @@ impl<'p, 'h> Machine<'p, 'h> {
         }
     }
 
-    /// Called once per evaluation step while tracing.
-    pub(super) fn trace_step_check(&mut self) -> R<()> {
+    /// Called once per evaluation step while tracing, before `e` is
+    /// evaluated: notes where the trace is, and stops one that goes on for
+    /// too long.
+    pub(super) fn trace_step(&mut self, e: &IrExpr) -> R<()> {
+        if let Some(t) = self.tracer.as_mut() {
+            t.at = if let IrExpr::Let { var, .. } = e { Some(*var) } else { None };
+        }
         if self.stats.steps > self.trace_budget {
             return Err(self.ad_fail(
                 "E_AD_UNBOUNDED_MULTI",

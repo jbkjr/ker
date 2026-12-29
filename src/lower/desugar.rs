@@ -35,7 +35,7 @@ impl<'r> Lowerer<'r> {
                     if is_proved && !self.verify_proved {
                         continue;
                     }
-                    let a = self.atom(cx, &c.expr, &mut b);
+                    let a = self.clause(cx, f, c, &mut b);
                     let msg = format!("precondition of `{}` failed: {} {}", f.name, c.kind.as_str(), crate::fmt::expr_to_string(&c.expr));
                     self.check_with(cx, ContractKind::Requires, a, msg, c.span, is_spec, is_proved, &mut b);
                 }
@@ -92,11 +92,24 @@ impl<'r> Lowerer<'r> {
         let res_local = self.as_local(cx, res.clone(), ret.clone(), &mut b);
         for (_, c, is_spec, is_proved) in ensures {
             cx.env.insert(c.result_id, Bind::Local(res_local, ret.clone()));
-            let a = self.atom(cx, &c.expr, &mut b);
+            let a = self.clause(cx, f, c, &mut b);
             let msg = format!("postcondition of `{}` failed: {} {}", f.name, c.kind.as_str(), crate::fmt::expr_to_string(&c.expr));
             self.check_with(cx, ContractKind::Ensures, a, msg, c.span, is_spec, is_proved, &mut b);
         }
         wrap(b, IrExpr::Atom(res))
+    }
+
+    /// The condition of the clause `c` of `f`.
+    fn clause(&mut self, cx: &mut FnCx, f: &FnDecl, c: &'r Contract, b: &mut Binds) -> Atom {
+        let from = cx.next;
+        let a = self.atom(cx, &c.expr, b);
+        self.note_check(cx, from, format!("the `{}` of `{}` (`{}`)", c.kind.as_str(), f.name, crate::fmt::expr_to_string(&c.expr)));
+        a
+    }
+
+    /// The locals of `cx` from `from` on compute the condition of `check`.
+    pub(super) fn note_check(&mut self, cx: &FnCx, from: u32, check: String) {
+        self.prog.checks.entry(cx.name.clone()).or_default().push((from..cx.next, check));
     }
 
     #[allow(clippy::too_many_arguments)]

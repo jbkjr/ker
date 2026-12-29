@@ -467,6 +467,7 @@ impl<'r> Lowerer<'r> {
                 entry_reads_args: crate::tools::main_effects(c).iter().any(|l| l == "Args"),
                 ffi: Default::default(),
                 throw_effect: None,
+                checks: HashMap::new(),
             },
             type_map: HashMap::new(),
             tp: Default::default(),
