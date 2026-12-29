@@ -595,7 +595,7 @@ fn with_div(f: () -> Int ! {Diverge}) -> Int ! {Diverge} {
 
     // Injecting a Diverge label by hand into each table is caught.
     use ker::ast::NodeId;
-    use ker::ids::{ImplId, TraitId};
+    use ker::ids::{DefId, ImplId, TraitId};
     use ker::infer::WrittenTy;
     use ker::types::DIVERGE;
 
@@ -629,9 +629,20 @@ fn with_div(f: () -> Int ! {Diverge}) -> Int ! {Diverge} {
     checked.typed.written_ops.pop();
     assert!(!termination::any_diverge_label_in_typed(&checked.typed));
 
-    checked.typed.written_ops.push((vec![], WrittenTy::Opaque(div_ty)));
+    checked.typed.written_ops.push((vec![], WrittenTy::Opaque(div_ty.clone())));
     assert!(termination::any_diverge_label_in_typed(&checked.typed));
     checked.typed.written_ops.pop();
+    assert!(!termination::any_diverge_label_in_typed(&checked.typed));
+
+    let def_key = DefId(u32::MAX);
+    checked.typed.def_types.insert(def_key, div_ty.clone());
+    assert!(termination::any_diverge_label_in_typed(&checked.typed));
+    checked.typed.def_types.remove(&def_key);
+    assert!(!termination::any_diverge_label_in_typed(&checked.typed));
+
+    checked.typed.prop_collections.insert(def_key, vec![div_ty]);
+    assert!(termination::any_diverge_label_in_typed(&checked.typed));
+    checked.typed.prop_collections.remove(&def_key);
     assert!(!termination::any_diverge_label_in_typed(&checked.typed));
 }
 
@@ -6984,15 +6995,12 @@ fn library_functions_with_parametric_effect_labels_carry_row_labels() {
 #[test]
 fn unsupported_forms_report_their_kinds() {
     let cases = [
-        ("test \"p\" (x: Int) { x == x }\nfn go() -> Int { 1 }", "prop_decl"),
+        "test \"p\" (x: Int) { x == x }\nfn go() -> Int { 1 }",
+        "fn go(r: {f: (Int, () -> Int) -> Int}) -> Int { with r.f(x: 1); 2 }",
     ];
-    for (src, expected_kind) in cases {
+    for src in cases {
         let (_, s) = check_labels_off(src);
-        assert!(
-            s.unsupported.iter().any(|u| u.kind == expected_kind),
-            "expected unsupported `{expected_kind}` for:\n{src}\ngot {:?}",
-            s
-        );
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
     }
 }
 
@@ -7827,6 +7835,275 @@ test \"t\" { let r = go(); assert r == 1 }
 }
 
 #[test]
+fn properties_may_loop_and_are_judged_on_marks_closed_callees_and_checks() {
+    use ker::termination::judge::{CheckKind, OwnerKind};
+
+    for src in [
+        "test \"p\" (n: Int) { n == n }\n",
+        "test \"p\" (n: Int) { while false {}; n == n }\n",
+        "test \"p\" (n: Int, s: String) { n == n }\n",
+        "test \"p\" (xs: Array[Int]) { len(xs) >= 0 }\n",
+        "total fn add1(n: Int) -> Int { n + 1 }\ntest \"p\" (n: Int) { add1(n) == n + 1 }\n",
+        "total fn twice(k) { k() + k() }\ntest \"p\" (n: Int) { twice(fn() { while false {}; n }) == n + n }\n",
+        "test \"p\" (d: Dict[Int, Int]) { dict::len(d) >= 0 }\n",
+        "test \"p\" ((a, b): (Int, Int)) { a + b == b + a }\n",
+        "test \"p\" (n: Int) { if n == 0 { return true }; n == n }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let hand_loop = "\
+fn hold(k: total () -> Int) -> Int { 1 }
+test \"p\" (n: Int) { hold(fn() { while false {}; n }) == 1 }
+";
+    assert_objection(hand_loop, &["<test>"], Some(SeedKind::While));
+    let (_, s) = check_labels_off(hand_loop);
+    assert_eq!(s.objections[0].owner, OwnerKind::Test("p".to_string()));
+    assert_eq!(s.objections[0].owner_line, 2);
+
+    let closed_callee = "\
+total fn twice(k) -> Int { k() + k() }
+test \"p\" (n: Int) { twice(fn() { while false {}; n }) == n + n }
+";
+    assert_objection(closed_callee, &["<test>"], Some(SeedKind::While));
+
+    let prop_assert = "\
+fn low(n: Int) -> Bool { while false {}; n == n }
+test \"p\" (n: Int) { assert low(n); true }
+";
+    assert_objection(prop_assert, &["<assert>"], Some(SeedKind::While));
+    let (_, s) = check_labels_off(prop_assert);
+    assert_eq!(
+        s.objections[0].owner,
+        OwnerKind::Check {
+            kind: CheckKind::Assert,
+            enclosing: Some(Box::new(OwnerKind::Test("p".to_string()))),
+        }
+    );
+
+    let closure_kept = "\
+test \"p\" (n: Int) { let g = fn() { while false {}; n }; assert g() == n; true }
+";
+    assert_objection(closure_kept, &["<assert>"], Some(SeedKind::While));
+}
+
+#[test]
+fn property_generators_check_arbitrary_impl_and_report_function_inputs() {
+    use ker::termination::judge::OwnerKind;
+
+    let ok_struct = "\
+struct W { n: Int }
+impl Arbitrary[W] { fn arbitrary(size) { W { n: 1 } } }
+test \"p\" (w: W) { w.n == 1 }
+";
+    let (_, s) = check_labels_off(ok_struct);
+    assert!(s.is_accepted(), "expected accepted, got {s:?}");
+
+    let looping_arb = "\
+struct W { n: Int }
+impl Arbitrary[W] { fn arbitrary(size) { while false {}; W { n: 1 } } }
+test \"p\" (w: W) { w.n == 1 }
+";
+    assert_objection(looping_arb, &["Arbitrary.arbitrary"], Some(SeedKind::While));
+    let (_, s) = check_labels_off(looping_arb);
+    assert_eq!(s.objections[0].owner, OwnerKind::method("Arbitrary", "arbitrary"));
+
+    // Property inputs whose type carries a function report `trait_fn_type` at
+    // the property parameter, whether `Arbitrary` is hand-written or derived.
+    let fn_inputs = [
+        (
+            "\
+struct W[a] { v: a }
+fn hold(k: total () -> Int) -> Int { 1 }
+impl Arbitrary[W[() -> Int]] { fn arbitrary(size) { W { v: fn() { 1 } } } }
+test \"p\" (w: W[() -> Int]) { hold(w.v) == 1 }
+",
+            4,
+        ),
+        (
+            "\
+struct W[a] { v: a }
+fn hold(k: total () -> Int) -> Int { 1 }
+impl Arbitrary[W[total () -> Int]] { fn arbitrary(size) { W { v: fn() { 1 } } } }
+test \"p\" (w: W[total () -> Int]) { hold(w.v) == 1 }
+",
+            4,
+        ),
+        (
+            "\
+type Ph[a] = Ph(Int)
+test \"p\" (x: Ph[() -> Int]) { true }
+",
+            2,
+        ),
+        (
+            "\
+type Ph[a] = Ph(Int)
+type Holder = Holder(Dict[Ph[() -> Int], Int])
+test \"p\" (h: Holder) { true }
+",
+            3,
+        ),
+    ];
+    for (src, expected_line) in fn_inputs {
+        let (_, s) = check_labels_off(src);
+        assert!(
+            s.unsupported
+                .iter()
+                .any(|u| u.kind == "trait_fn_type" && u.line == expected_line),
+            "expected unsupported `trait_fn_type` at line {expected_line} for:\n{src}\ngot {s:?}"
+        );
+    }
+}
+
+#[test]
+fn trait_and_effect_laws_walk_as_plain_callables_and_name_their_law() {
+    use ker::termination::judge::{CheckKind, OwnerKind};
+
+    for src in [
+        "\
+effect Ask { ask() -> Int  law same() { ask() } == { ask() } }
+fn run(body: () -> a ! {Ask | e}) -> a ! e { handle body() { ask() => resume(1) } }
+test laws Ask for run
+",
+        "\
+effect Ask { ask() -> Int  law same() { ask() } == { ask() } }
+fn run(body: () -> a ! {Ask | e}) -> a ! e { handle body() { ask() => { while false {}; resume(1) } } }
+test laws Ask for run
+",
+        "\
+trait M[a] { fn z() -> a  law same(x: a) { true } }
+impl M[Int] { fn z() { 0 } }
+",
+        "\
+fn slow() -> Int { while false {}; 1 }
+trait M[a] { fn z() -> a  law same(x: a) { slow() == 1 } }
+impl M[Int] { fn z() { 0 } }
+",
+        "\
+effect Ask { ask() -> Int  law pos() requires { while false {}; true } { ask() > 0 } }
+fn run(body: () -> a ! {Ask | e}) -> a ! e { handle body() { ask() => resume(1) } }
+test laws Ask for run
+",
+        "\
+effect Ask { ask() -> Int  law same() { ask() } == { ask() } }
+fn run(body: () -> a ! {Ask | e}) -> a ! e { handle body() { ask() => resume(1) } }
+test laws Ask for run without state
+",
+        "\
+effect Ask { ask() -> Int  law same() { ask() } == { ask() } }
+fn obs() -> Int ! {Ask} { ask() }
+fn run(body: () -> a ! {Ask | e}) -> a ! e { handle body() { ask() => resume(1) } }
+test laws Ask for run by obs
+",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let trait_law_obj = "\
+fn hold(k: total () -> Int) -> Int { 1 }
+trait M[a] { fn z() -> a  law same(x: a) { hold(fn() { while false {}; 1 }) == 1 } }
+impl M[Int] { fn z() { 0 } }
+";
+    assert_objection(trait_law_obj, &["M.same"], Some(SeedKind::While));
+    let (_, s) = check_labels_off(trait_law_obj);
+    assert_eq!(s.objections[0].owner, OwnerKind::law("M", "same"));
+
+    let effect_law_obj = "\
+fn hold(k: total () -> Int) -> Int { 1 }
+effect Ask { ask() -> Int  law same() { let a = hold(fn() { while false {}; 1 }); ask() } == { ask() } }
+fn run(body: () -> a ! {Ask | e}) -> a ! e { handle body() { ask() => resume(1) } }
+test laws Ask for run
+";
+    assert_objection(effect_law_obj, &["Ask.same"], Some(SeedKind::While));
+    let (_, s) = check_labels_off(effect_law_obj);
+    assert_eq!(s.objections[0].owner, OwnerKind::law("Ask", "same"));
+
+    let effect_law_assert = "\
+effect Ask { ask() -> Int  law same() { ask() } == { assert { while false {}; true }; ask() } }
+fn run(body: () -> a ! {Ask | e}) -> a ! e { handle body() { ask() => resume(1) } }
+test laws Ask for run
+";
+    assert_objection(effect_law_assert, &["<assert>"], Some(SeedKind::While));
+    let (_, s) = check_labels_off(effect_law_assert);
+    assert_eq!(
+        s.objections[0].owner,
+        OwnerKind::Check {
+            kind: CheckKind::Assert,
+            enclosing: Some(Box::new(OwnerKind::law("Ask", "same"))),
+        }
+    );
+
+    // A standalone law with no impl or binding names its law.
+    let standalone_law = "\
+fn hold(k: total () -> Int) -> Int { 1 }
+trait M[a] { fn z() -> a  law same(x: a) { hold(fn() { while false {}; 1 }) == 1 } }
+";
+    assert_objection(standalone_law, &["M.same"], Some(SeedKind::While));
+}
+
+#[test]
+fn law_property_names_its_law_in_same_and_imported_module() {
+    use ker::termination::judge::OwnerKind;
+
+    // A law property whose handler's total label receives a loop objects under
+    // the law's name (at the `test laws` binding line), not `<test>`.
+    let same_mod = "\
+effect Get[a] { get() -> a  law id() { let _ = get(); 0 } == { let _ = get(); 0 } }
+fn with_loop(body: () -> r ! {Get[total () -> Int] | e}) -> r ! e {
+    handle body() { get() => resume(fn() { while false {}; 0 }) }
+}
+test laws Get[total () -> Int] for with_loop
+";
+    let (_, s) = check_labels_off(same_mod);
+    assert!(s.unsupported.is_empty(), "{s:?}");
+    let prop_obj = s
+        .objections
+        .iter()
+        .find(|o| o.owner_line == 5)
+        .unwrap_or_else(|| panic!("expected objection on `test laws` line 5, got {s:?}"));
+    assert_eq!(prop_obj.owner, OwnerKind::law("Get", "id"));
+    assert_eq!(prop_obj.seed.kind, SeedKind::While);
+    assert_eq!(owner_names(&s), vec!["with_loop", "Get.id"]);
+
+    // When the effect stands in another module, both its hidden law function
+    // and the generated law property use the bare `Effect.law` name.
+    let lib_src = "\
+fn need(k: total () -> Int) -> Int { 0 }
+pub effect Get[a] {
+    get() -> a
+    law check() { let _ = need(fn() { while false {}; 0 }); let _ = get(); 0 } == { let _ = get(); 0 }
+}
+";
+    let main_src = "\
+use lib
+fn with_loop(body: () -> r ! {lib::Get[total () -> Int] | e}) -> r ! e {
+    handle body() { lib::get() => resume(fn() { while false {}; 0 }) }
+}
+test laws lib::Get[total () -> Int] for with_loop
+";
+    let loader = driver::memory_loader(vec![("lib.ker".to_string(), lib_src.to_string())]);
+    let checked = driver::check_labels_off(driver::load("main.ker", main_src, &loader));
+    assert!(checked.ok(), "expected labels-off inference to succeed:\n{}", checked.render());
+    let s = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+    assert!(s.unsupported.is_empty(), "{s:?}");
+    let law_objs: Vec<_> = s
+        .objections
+        .iter()
+        .filter(|o| o.owner == OwnerKind::law("Get", "check"))
+        .collect();
+    assert_eq!(
+        law_objs.len(),
+        2,
+        "expected both hidden law function and cross-module law property to share `Get.check`, got {s:?}"
+    );
+    assert!(law_objs.iter().all(|o| o.owner_name() == "Get.check"));
+    assert!(s.objections.iter().all(|o| !o.owner_name().contains("::")));
+}
+
+#[test]
 fn assert_checks_must_finish_wherever_they_stand() {
     use ker::termination::judge::{CheckKind, OwnerKind};
 
@@ -8160,17 +8437,17 @@ fn disallowed_forms_standing_directly_in_a_check_report_disagreement() {
 }
 
 #[test]
-fn deferred_law_and_open_total_row_forms_report_unsupported() {
-    let cases = [
-        ("effect Ask { ask() -> Int  law same() { ask() } == { ask() } }\nfn run(body: () -> a ! {Ask | e}) -> a ! e { handle body() { ask() => resume(1) } }\ntest laws Ask for run\n", "prop_decl"),
-    ];
-    for (src, expected_kind) in cases {
-        let (_, s) = check_labels_off(src);
-        assert!(
-            s.unsupported.iter().any(|u| u.kind == expected_kind),
-            "expected unsupported `{expected_kind}` for:\n{src}\ngot {s:?}"
-        );
-    }
+fn law_and_default_contract_forms_are_analyzed_and_open_total_row_is_unsupported() {
+    let (_, law_s) = check_labels_off(
+        "effect Ask { ask() -> Int  law same() { ask() } == { ask() } }\nfn run(body: () -> a ! {Ask | e}) -> a ! e { handle body() { ask() => resume(1) } }\ntest laws Ask for run\n",
+    );
+    assert!(law_s.is_accepted(), "expected law test accepted, got {law_s:?}");
+
+    assert_objection(
+        "fn low(n: Int) -> Bool { while false {}; n > 0 }\nfn f(a: Int = 1) -> Int spec requires low(a) { a }\nfn g() -> Int { f() }\n",
+        &["<requires>"],
+        Some(SeedKind::While),
+    );
 
     // A value that never arrives bound to an unsupported annotation reports
     // only the annotation's unsupported kind, with no follow-on shape error.

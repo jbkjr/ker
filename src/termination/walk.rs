@@ -1,6 +1,7 @@
 //! AST walk and shared callable analysis for the termination pass.
 //!
-//! Top-level `fn`, top-level `let`, `test`, impl methods, trait default bodies,
+//! Top-level `fn` (including law functions), top-level `let`, `test`,
+//! properties (including law properties), impl methods, trait default bodies,
 //! local `fn`, `let`-bound lambdas, anonymous lambdas, checks (`assert`,
 //! contract clauses, and type invariants), the rest of a `with` statement, and
 //! the operation clauses and `return` clause of a `handle` all go through the
@@ -43,10 +44,10 @@ use super::{is_library_def, LoopSites, Unsupported};
 pub struct CallableId(pub usize);
 
 /// Recorded callable in the current recursive group (top-level `fn`, top-level
-/// `let`, `test`, impl method, trait default body, local `fn`, `let`-bound
-/// lambda, anonymous lambda, check (`assert`, contract clause, or type
-/// invariant), rest of a
-/// `with`, or operation or `return` clause of a `handle`).
+/// `let`, `test`, property, impl method, trait default body, local `fn`,
+/// `let`-bound lambda, anonymous lambda, check (`assert`, contract clause, or
+/// type invariant), rest of a `with`, or operation or `return` clause of a
+/// `handle`).
 pub struct CallableRecord {
     pub id: CallableId,
     pub origin: SummaryOrigin,
@@ -213,11 +214,11 @@ pub enum SpecRow {
     Of(Rc<ERow>),
 }
 
-/// Description of one callable (top-level `fn`, top-level `let`, `test`, impl
-/// method, trait default body, local `fn`, `let`-bound lambda, anonymous
-/// lambda, check (`assert`, contract clause, or type invariant), rest of a
-/// `with`, or operation or `return` clause of a `handle`) fed into the shared
-/// analysis pipeline.
+/// Description of one callable (top-level `fn`, top-level `let`, `test`,
+/// property, impl method, trait default body, local `fn`, `let`-bound lambda,
+/// anonymous lambda, check (`assert`, contract clause, or type invariant), rest
+/// of a `with`, or operation or `return` clause of a `handle`) fed into the
+/// shared analysis pipeline.
 pub struct CallableSpec<'a> {
     pub origin: SummaryOrigin,
     pub owner: OwnerKind,
@@ -688,9 +689,9 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Walk `spec.contracts` and `spec.body` in the prepared callable's
-    /// environment, fit its tail into `prep.ret`, and restore the enclosing
-    /// walker state.
+    /// Walk `spec.contracts`, any property input generators, and `spec.body`
+    /// in the prepared callable's environment, fit its tail into `prep.ret`,
+    /// and restore the enclosing walker state.
     pub fn walk_callable_body(
         &mut self,
         cid: CallableId,
@@ -777,12 +778,22 @@ impl<'a> BodyWalker<'a> {
         if self.unsupported.len() == prev_unsup {
             self.walk_contracts(spec.contracts, &prep.ret);
 
-            let (body_qty, body_span) = match spec.body {
-                SpecBody::Block(b) => (self.walk_block(b), b.span),
-                SpecBody::Rest(b, start) => (self.walk_block_from(b, start), b.span),
-                SpecBody::Expr(ex) => (self.walk_expr(ex), ex.span),
-            };
-            self.fit(&body_qty, &prep.ret, EdgeWhy::Ret(body_span), body_span);
+            let prev_prop_unsup = self.unsupported.len();
+            if let (SummaryOrigin::Def(d), SpecParamTypes::Tys(param_tys)) =
+                (spec.origin, &spec.param_types)
+            {
+                if self.r.def(d).kind == DefKind::Prop {
+                    self.walk_prop_inputs(d, &spec.params, param_tys, &prep.params, spec.name_span);
+                }
+            }
+            if self.unsupported.len() == prev_prop_unsup {
+                let (body_qty, body_span) = match spec.body {
+                    SpecBody::Block(b) => (self.walk_block(b), b.span),
+                    SpecBody::Rest(b, start) => (self.walk_block_from(b, start), b.span),
+                    SpecBody::Expr(ex) => (self.walk_expr(ex), ex.span),
+                };
+                self.fit(&body_qty, &prep.ret, EdgeWhy::Ret(body_span), body_span);
+            }
         }
 
         for (id, old) in saved_params {
@@ -940,6 +951,71 @@ impl<'a> BodyWalker<'a> {
                 self.env.insert(c.result_id, ret.clone());
             }
             self.walk_check(&c.expr, CheckOf::Contract(c.kind), c.expr.span);
+        }
+    }
+
+    /// Populate each of a property's inputs from `Arbitrary.arbitrary` and
+    /// meet the `Ord` goal for the key type of each generated collection in
+    /// `Typed.prop_collections`. Every input is generated because a type whose
+    /// arguments show no function can hold one in a field.
+    fn walk_prop_inputs(
+        &mut self,
+        def: DefId,
+        params: &[SpecParam<'_>],
+        param_tys: &[Ty],
+        prep_params: &[QTy],
+        prop_span: Span,
+    ) {
+        for ((p, pt), pq) in params.iter().zip(param_tys).zip(prep_params) {
+            let span = match p {
+                SpecParam::Decl(p) => p.span,
+                SpecParam::Pat(pat) => pat.span,
+                SpecParam::Binder(_, span) => *span,
+                SpecParam::Label => prop_span,
+            };
+            let prev_unsup = self.unsupported.len();
+            let generated = self.call_std_method(
+                "Arbitrary",
+                "arbitrary",
+                std::slice::from_ref(pt),
+                &[(QTy::Plain, span)],
+                None,
+                span,
+            );
+            if self.unsupported.len() > prev_unsup {
+                return;
+            }
+            // Carries qualifiers only once uses are linked with their impls;
+            // without that link, a generated value is a new reading that no
+            // loop reaches.
+            self.fit(&generated, pq, EdgeWhy::Arg(span), span);
+        }
+        let Some(collections) = self.t.prop_collections.get(&def) else {
+            return;
+        };
+        let mut ctx = QualCtx {
+            r: self.r,
+            t: self.t,
+            gen_map: &self.gen_map,
+            must_finish: self.must_finish,
+            source: self.source,
+            span: prop_span,
+            line: self.line(prop_span),
+            decl_args: None,
+        };
+        for coll in collections {
+            let key_ty = match coll {
+                Ty::Con(_, args) if !args.is_empty() => &args[0],
+                _ => {
+                    // Net: no program is known to reach this.
+                    self.note_unsupported("malformed_prop_collection", prop_span);
+                    return;
+                }
+            };
+            if let Err(u) = meet_goal_at_ty(key_ty, &mut ctx, self.g) {
+                self.unsupported.push(u);
+                return;
+            }
         }
     }
 

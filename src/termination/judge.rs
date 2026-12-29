@@ -44,7 +44,9 @@ pub enum OwnerKind {
     /// A default-value helper, naming its owner (`f`, `Trait.method`,
     /// `Effect.op`, or `Struct`).
     Default(String),
-    /// A `test` block, carrying its written name.
+    /// A trait or effect law, formatted as `Trait.law` or `Effect.law`.
+    Law(String),
+    /// A `test` block or property, carrying its written name.
     Test(String),
     /// A named type or struct, used as the enclosing owner of its invariants.
     Type(String),
@@ -73,6 +75,15 @@ impl OwnerKind {
         Some(Self::Default(owner.to_string()))
     }
 
+    /// Construct the owner of a trait or effect law (`Trait.law` or
+    /// `Effect.law`) in one place, keeping only the bare trait or effect name
+    /// (the last `::` segment) so cross-module laws keep one name across their
+    /// hidden function and generated property.
+    pub fn law(owner: &str, law: &str) -> Self {
+        let bare = owner.rsplit("::").next().unwrap_or(owner);
+        Self::Law(format!("{bare}.{law}"))
+    }
+
     /// Single-word owner name used in tool output and objection sorting.
     pub fn name(&self) -> &str {
         match self {
@@ -80,6 +91,7 @@ impl OwnerKind {
             | OwnerKind::Const(name)
             | OwnerKind::Method(name)
             | OwnerKind::Default(name)
+            | OwnerKind::Law(name)
             | OwnerKind::Type(name)
             | OwnerKind::HandlerClause(name) => name.as_str(),
             OwnerKind::Test(_) => "<test>",
@@ -113,8 +125,8 @@ impl Objection {
 ///
 /// `targets` holds the node(s) that must finish for this owner (for a `total fn`,
 /// constant, or check, its own qualifier first and its `must_finish` sink second;
-/// for a plain `fn` or `test`, only its `must_finish` sink for written closed
-/// obligations). Returns at most one objection for the owner.
+/// for a plain `fn`, `test`, property, or law, only its `must_finish` sink for
+/// written closed obligations). Returns at most one objection for the owner.
 pub fn judge_owner(
     loops: &LoopReach,
     targets: &[QId],
