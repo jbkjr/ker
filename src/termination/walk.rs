@@ -14,7 +14,9 @@ use std::rc::Rc;
 
 use crate::ast::*;
 use crate::ids::{CtorId, DefId, OpId, TraitId, TypeId};
-use crate::infer::{LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenTy};
+use crate::infer::{
+    LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenRow, WrittenTy,
+};
 use crate::resolve::{DefKind, LocalId, Res, Resolved, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{field_label, label_base, Kind, Pred, Scheme, Ty, TyCon};
@@ -274,11 +276,10 @@ fn recorded_seeds<'s>(
     })
 }
 
-/// Whether a `fn` declaration is a closed must-finish owner: marked `total`,
-/// with a written return type and no open `! e` row tail.
-pub fn fn_is_closed(t: &Typed, f: &FnDecl, is_total: bool) -> bool {
-    let open = t.written_rows.get(&WrittenKey::FnRow(f.id)).is_some_and(|wr| wr.tail.is_some());
-    is_total && f.ret.is_some() && !open
+/// Whether a callable is a closed must-finish owner: marked `total`, with a
+/// written return type and no open `! e` tail on its written row.
+pub fn owner_is_closed(is_total: bool, ret_written: bool, row: Option<&WrittenRow>) -> bool {
+    is_total && ret_written && !row.is_some_and(|wr| wr.tail.is_some())
 }
 
 /// Prepare a callable's qualified interface, `must_finish` sink, own
@@ -1909,7 +1910,11 @@ impl<'a> BodyWalker<'a> {
             ret_written: f.ret.as_ref().map(|t| (WrittenKey::FnRet(f.id), t.span())),
             row_written: f.row.as_ref().map(|rw| (WrittenKey::FnRow(f.id), rw.span)),
             is_total,
-            closed: fn_is_closed(self.t, f, is_total),
+            closed: owner_is_closed(
+                is_total,
+                f.ret.is_some(),
+                self.t.written_rows.get(&WrittenKey::FnRow(f.id)),
+            ),
             implicit_seed,
             loop_owner: Some(LoopOwner::LocalFn(f.id)),
             own_params,

@@ -30,7 +30,7 @@ use qty::{identity, qualify_ty, zonk_ty, zonk_tys, QArg, QArgs, QTy, QualCtx};
 use solve::{close_group, NestedSinks};
 use summary::{init_decl_params, read_method_decl, solve_summary, Summary};
 use walk::{
-    check_scheme_goals, fn_is_closed, prepare_callable, BodyWalker, CallableId, CallableSpec,
+    check_scheme_goals, owner_is_closed, prepare_callable, BodyWalker, CallableId, CallableSpec,
     GroupState, PreparedCallable, Returns, SpecBody, SpecParam, SpecParamTypes, SpecRow,
 };
 
@@ -317,7 +317,11 @@ fn spec_of_def<'a>(
                 ret_written: f.ret.as_ref().map(|te| (WrittenKey::FnRet(f.id), te.span())),
                 row_written: f.row.as_ref().map(|rw| (WrittenKey::FnRow(f.id), rw.span)),
                 is_total,
-                closed: fn_is_closed(t, f, is_total),
+                closed: owner_is_closed(
+                    is_total,
+                    f.ret.is_some(),
+                    t.written_rows.get(&WrittenKey::FnRow(f.id)),
+                ),
                 implicit_seed,
                 loop_owner: Some(LoopOwner::Def(d)),
                 own_params,
@@ -378,11 +382,7 @@ fn spec_of_def<'a>(
                     SpecParam::Binder(id, m.params.get(k).map_or(m.span, |(_, te)| te.span()))
                 })
                 .collect();
-            let open = t
-                .written_methods
-                .get(&(tr.id, mi))
-                .and_then(|wm| wm.row.as_ref())
-                .is_some_and(|wr| wr.tail.is_some());
+            let written_row = t.written_methods.get(&(tr.id, mi)).and_then(|wm| wm.row.as_ref());
 
             Ok(CallableSpec {
                 origin: SummaryOrigin::Value(ValueRef::Method(tr.id, mi)),
@@ -398,7 +398,8 @@ fn spec_of_def<'a>(
                 ret_written: None,
                 row_written: None,
                 is_total: m.is_total,
-                closed: m.is_total && !open,
+                // A trait's method always writes its return type.
+                closed: owner_is_closed(m.is_total, true, written_row),
                 implicit_seed: None,
                 loop_owner: Some(LoopOwner::Default(tr.id, mi)),
                 own_params,
