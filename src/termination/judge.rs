@@ -37,6 +37,8 @@ impl CheckKind {
 pub enum OwnerKind {
     /// A named function (top-level or local).
     Fn(String),
+    /// A top-level `let` constant, carrying its written name.
+    Const(String),
     /// A trait impl method or default method body, formatted as `Trait.method`.
     Method(String),
     /// A default-value helper, naming its owner (`f`, `Trait.method`,
@@ -75,6 +77,7 @@ impl OwnerKind {
     pub fn name(&self) -> &str {
         match self {
             OwnerKind::Fn(name)
+            | OwnerKind::Const(name)
             | OwnerKind::Method(name)
             | OwnerKind::Default(name)
             | OwnerKind::Type(name)
@@ -108,9 +111,9 @@ impl Objection {
 
 /// Judge one owner against the reachability from `QId::MAY_LOOP`.
 ///
-/// `targets` holds the node(s) that must finish for this owner (for a `total fn`
-/// or check, its own qualifier first and its `must_finish` sink second; for a
-/// plain `fn` or `test`, only its `must_finish` sink for written closed
+/// `targets` holds the node(s) that must finish for this owner (for a `total fn`,
+/// constant, or check, its own qualifier first and its `must_finish` sink second;
+/// for a plain `fn` or `test`, only its `must_finish` sink for written closed
 /// obligations). Returns at most one objection for the owner.
 pub fn judge_owner(
     loops: &LoopReach,
