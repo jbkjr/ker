@@ -765,14 +765,15 @@ fn a_call_that_may_not_finish_is_reported_apart_from_its_other_effects() {
         }
     }
     // Where `total` and `Diverge` are written together, no edit adds to
-    // those effects and keeps the two; without `total` it does.
-    for place in [
-        "TOTAL fn g() -> Int ! {Diverge} { emit() }\n",
-        "trait A[a] { fn val(x: a) -> Int }\nimpl A[Int] { TOTAL fn val(x) -> Int ! {Diverge} { emit() } }\n",
-        "alias Slow = {Diverge}\ntrait A[a] { total fn val(x: a) -> Int }\nimpl A[Int] { TOTAL fn val(x) -> Int ! {Slow} { emit() } }\n",
+    // those effects and keeps the two; without `total` it does, but for a
+    // row that the trait refuses whatever is added.
+    for (place, plain) in [
+        ("TOTAL fn g() -> Int ! {Diverge} { emit() }\n", 1),
+        ("trait A[a] { fn val(x: a) -> Int }\nimpl A[Int] { TOTAL fn val(x) -> Int ! {Diverge} { emit() } }\n", 1),
+        ("alias Slow = {Diverge}\ntrait A[a] { total fn val(x: a) -> Int }\nimpl A[Int] { TOTAL fn val(x) -> Int ! {Slow} { emit() } }\n", 0),
     ] {
         let edits = |word: &str| check(&format!("{emit}{}", place.replace("TOTAL ", word))).errors().filter(|d| d.code == "E_UNHANDLED_EFFECT").map(|d| d.repairs.len()).collect::<Vec<_>>();
-        assert_eq!((edits("total "), edits("")), (vec![0], vec![1]), "{place}");
+        assert_eq!((edits("total "), edits("")), (vec![0], vec![plain]), "{place}");
     }
     // A plain function may run forever without saying so.
     let c = check(&format!("{emit}fn g() -> Int ! {{}} {{ emit() }}\n"));
@@ -3870,6 +3871,197 @@ fn a_function_value_refused_at_a_call_hears_where_the_callee_closed_its_effects(
 }
 
 // ===========================================================================
+// The effect row an impl's method writes is the row of a function: the body
+// stays within it, and it is read and checked like any other. It also stays
+// within the row the trait gives the method, which is what callers go by.
+
+const ROWS: &str = "effect Ask[a] { ask() -> a }\neffect Put[a] { put(x: a) -> Unit }\neffect Emit { emit(x: Int) -> Unit }\nstruct Box[a] { v: a }\nalias Two[a] = {Ask[a], Emit}\n";
+
+/// The errors' codes and the source text each is reported at.
+fn code_at(c: &Checked, src: &str) -> Vec<(String, String)> {
+    c.errors().map(|d| (d.code.clone(), src[d.span.start..d.span.end].to_string())).collect()
+}
+
+#[test]
+fn the_body_of_an_impls_method_stays_within_the_row_it_writes() {
+    // (the trait's row, the method's, a body that has more effects, one that
+    // doesn't).
+    for (total, of_trait, row, more, less) in [
+        ("", "Console", "{}", "println(\"x\"); 1", "1"),
+        ("", "{Console, Emit}", "Emit", "println(\"x\"); 1", "emit(1); 1"),
+        ("", "{Console, Emit}", "Emit", "let g = fn() { println(\"x\"); 1 }; g()", "let g = fn() { emit(1); 1 }; g()"),
+        ("", "{Console | e}", "e", "println(\"x\"); f()", "f()"),
+        ("", "{Console | e}", "Console", "f()", "println(\"x\"); 1"),
+        ("", "{Console | e}", "{}", "f()", "1"),
+        ("", "{Put[Int], Put[String]}", "Put[Int]", "put(\"x\"); 1", "put(1); 1"),
+        ("", "Two[Int]", "Emit", "ask()", "emit(1); 1"),
+        ("", "{Console, Diverge}", "Diverge", "println(\"x\"); 1", "while false {}; 1"),
+        ("total ", "Console", "{}", "println(\"x\"); 1", "1"),
+        ("total ", "{Console | e}", "e", "println(\"x\"); f()", "f()"),
+    ] {
+        let sig = |name: &str, x: &str, row: &str| format!("{total}fn {name}(x: {x}, f: () -> Int ! e) -> Int ! {row}");
+        let of_impl = |body: &str| format!("{ROWS}trait T[a] {{ {} }}\nimpl T[Int] {{ {} {{ {body} }} }}\n", sig("m", "a", of_trait), sig("m", "Int", row));
+        let of_fn = |body: &str| format!("{ROWS}{} {{ {body} }}\n", sig("m", "Int", row));
+        let (c, as_fn) = (rejects(&of_impl(more), "E_UNHANDLED_EFFECT"), check(&of_fn(more)));
+        assert_eq!(code_at(&c, &of_impl(more)), code_at(&as_fn, &of_fn(more)), "{}\n{}", c.render(), as_fn.render());
+        ok(&of_fn(less));
+        ok(&of_impl(less));
+        // A method that writes no row has the trait's.
+        ok(&of_impl(more).replace(&format!("{} {{", sig("m", "Int", row)), &format!("{total}fn m(x: Int, f: () -> Int ! e) -> Int {{")));
+    }
+    // A generic impl, whose head decides what the trait's row is.
+    let generic = |row: &str, body: &str| {
+        format!("{ROWS}trait T[a] {{ type Err; fn m(x: a) -> Int ! {{Console, Throw[Err]}} }}\nimpl T[Box[b]] where Show[b] {{ type Err = b; fn m(x: Box[b]) -> Int ! {row} {{ {body} }} }}\n")
+    };
+    ok(&generic("Throw[b]", "throw(x.v)"));
+    ok(&generic("Console", "println(show(x.v)); 1"));
+    assert_eq!(codes(&check(&generic("Throw[b]", "println(show(x.v)); 1"))), ["E_UNHANDLED_EFFECT"]);
+    assert_eq!(codes(&check(&generic("Console", "throw(x.v)"))), ["E_UNHANDLED_EFFECT"]);
+    // A trait's default body, against the trait's row.
+    ok("trait T[a] { fn m(x: a) -> Int ! Console { println(\"x\"); 1 } }\n");
+    rejects("trait T[a] { fn m(x: a) -> Int ! {} { println(\"x\"); 1 } }\n", "E_UNHANDLED_EFFECT");
+}
+
+#[test]
+fn the_row_an_impls_method_writes_stays_within_the_traits() {
+    for (total, of_trait, more, less) in [
+        ("", "", "Console", "{}"),
+        ("", "{}", "Console", "{}"),
+        ("", "Stdout", "Console", "Stdout"),
+        ("", "Console", "{Console, Emit}", "Console"),
+        ("", "Ask[Int]", "Ask[String]", "Ask[Int]"),
+        ("", "Ask[a]", "Ask[String]", "Ask[Int]"),
+        ("", "Ask[Int]", "Two[Int]", "Ask[_]"),
+        // Two of one effect fit where one is, as in a call.
+        ("", "Ask[Int]", "{Ask[Int], Ask[String]}", "{Ask[Int], Ask[Int]}"),
+        ("", "{Console, Emit}", "{Emit, Ask[Int]}", "{Emit, Stdout}"),
+        // The rest of an open row is the trait's.
+        ("", "Console", "{Console | e}", "Console"),
+        ("", "Console", "e", "Console"),
+        ("", "{Console | e}", "{Console, Emit | e}", "{Console | e}"),
+        ("", "{Console | e}", "{Emit | r}", "r"),
+        ("total ", "Console", "{Console, Emit}", "Console"),
+        ("total ", "", "Console", "{}"),
+    ] {
+        let of_trait = if of_trait.is_empty() { String::new() } else { format!(" ! {of_trait}") };
+        let at = |row: &str| format!("{ROWS}trait T[a] {{ {total}fn m(x: a) -> Int{of_trait} }}\nimpl T[Int] {{ {total}fn m(x) -> Int ! {row} {{ 1 }} }}\n");
+        let c = check(&at(more));
+        assert_eq!(code_at(&c, &at(more)), [("E_EFFECT_MISMATCH".to_string(), more.to_string())], "{}", c.render());
+        ok(&at(less));
+    }
+    // `Diverge` is an effect among them: a trait whose method is `total`
+    // doesn't allow it, one whose method is plain does.
+    let slow = |total: &str| format!("trait T[a] {{ {total}fn m(x: a) -> Int }}\nimpl T[Int] {{ fn m(x) -> Int ! Diverge {{ 1 }} }}\n");
+    let c = check(&slow("total "));
+    assert_eq!(code_at(&c, &slow("total ")), [("E_EFFECT_MISMATCH".to_string(), "Diverge".to_string())], "{}", c.render());
+    ok(&slow(""));
+    // The message names both rows, and the way out.
+    let c = rejects("trait Say[a] { fn say(x: a) -> Int ! Stdout }\nimpl Say[Int] { fn say(x) -> Int ! {Stdout, ReadFS} { 1 } }\n", "E_EFFECT_MISMATCH");
+    let d = c.errors().next().unwrap();
+    assert_eq!(d.message, "`say` declares the effects `{ReadFS, Stdout}`, but the trait `Say` allows it only `{Stdout}`.");
+    assert!(d.hint.as_deref().is_some_and(|h| h.contains("may have fewer effects than its trait's, never more")), "{}", c.render());
+}
+
+#[test]
+fn the_row_an_impls_method_writes_is_read_like_a_functions() {
+    // A row that can't be read is one mistake, whatever the trait's row is.
+    for (row, code, right) in [
+        ("Nope", "E_UNKNOWN_EFFECT", "Emit"),
+        ("Int", "E_UNKNOWN_EFFECT", "Emit"),
+        ("Ask", "E_TYPE_ARITY", "Ask[Int]"),
+        ("Ask[Int, Int]", "E_TYPE_ARITY", "Ask[Int]"),
+        ("Emit[Int]", "E_TYPE_ARITY", "Emit"),
+        ("Two", "E_TYPE_ARITY", "Two[Int]"),
+        ("Throw", "E_TYPE_ARITY", "Throw[Int]"),
+        ("Diverge[Int]", "E_TYPE_ARITY", "Diverge"),
+        ("Ask[Nope]", "E_UNKNOWN_TYPE", "Ask[Int]"),
+        ("Ask[Box]", "E_TYPE_ARITY", "Ask[Box[Int]]"),
+        ("Ask[Int[Int]]", "E_TYPE_ARITY", "Ask[Int]"),
+        ("Ask[() -> Int ! Ask]", "E_TYPE_ARITY", "Ask[() -> Int ! Ask[Int]]"),
+        ("Ask[total () -> Int ! Diverge]", "E_NOT_TOTAL", "Ask[() -> Int ! Diverge]"),
+    ] {
+        let of_fn = |row: &str| format!("{ROWS}fn m(x: Int) -> Int ! {row} {{ 1 }}\n");
+        let as_fn = check(&of_fn(row));
+        for of_trait in [right, "{}"] {
+            let of_impl = |row: &str| format!("{ROWS}trait T[a] {{ fn m(x: a) -> Int ! {of_trait} }}\nimpl T[Int] {{ fn m(x: Int) -> Int ! {row} {{ 1 }} }}\n");
+            let c = rejects(&of_impl(row), code);
+            assert_eq!(code_at(&c, &of_impl(row)), code_at(&as_fn, &of_fn(row)), "{}\n{}", c.render(), as_fn.render());
+            ok(&of_impl(of_trait));
+        }
+        ok(&of_fn(right));
+    }
+    // An associated type is what the impl's own bounds say it is.
+    let item = |bound: &str| {
+        format!("trait It[c] {{ type Item; fn first(x: c) -> Item }}\nstruct Box[a] {{ v: a }}\ntrait T[a] {{ fn m(x: a) -> Int ! Throw[Int] }}\nimpl T[Box[b]]{bound} {{ fn m(x: Box[b]) -> Int ! Throw[b::Item] {{ throw(first(x.v)) }} }}\n")
+    };
+    ok(&item(" where It[b, Item = Int]"));
+    for (bound, code) in [("", "E_MISSING_BOUND"), (" where It[b]", "E_EFFECT_MISMATCH")] {
+        let c = rejects(&item(bound), code);
+        assert_eq!(code_at(&c, &item(bound))[0], (code.to_string(), if bound.is_empty() { "b::Item" } else { "Throw[b::Item]" }.to_string()), "{}", c.render());
+    }
+}
+
+#[test]
+fn a_method_with_fewer_effects_than_its_traits_reaches_the_same_handlers() {
+    // Callers lay the handlers out by the trait's row. Each method performs
+    // the same operations whether it writes that row or fewer effects.
+    let program = |nested: &str, text: &str, fails: &str| {
+        format!(
+            "effect Ask[a] {{ ask() -> a }}
+effect Put[a] {{ put(x: a) -> Int }}
+trait Go[a] {{
+  fn nested(x: a, f: () -> Int ! e) -> Int ! {{Ask[Int] | e}}
+  fn text(x: a) -> Int ! {{Put[Int], Put[String]}}
+  fn fails(x: a) -> Int ! {{Throw[Int], Throw[String]}}
+}}
+impl Go[Int] {{
+  fn nested(x, f) -> Int ! {nested} {{ let g = fn() {{ f() + 1 }}; g() + f() }}
+  fn text(x) -> Int ! {text} {{ put(\"abc\") }}
+  fn fails(x) -> Int ! {fails} {{ throw(\"four\") }}
+}}
+fn inner(body: () -> a ! {{Ask[Int], Ask[Int] | e}}) -> a ! {{Ask[Int] | e}} {{ handle body() {{ ask() => resume(1) }} }}
+fn two(body: () -> a ! {{Ask[Int], Ask[Int] | e}}) -> a ! e {{ handle inner(body) {{ ask() => resume(100) }} }}
+fn asks() -> Int ! {{Ask[Int], Ask[Int]}} {{ nested(0, fn() {{ ask() }}) }}
+fn int(body: () -> a ! {{Put[Int] | e}}) -> a ! e {{ handle body() {{ put(n) => resume(n) }} }}
+fn string(body: () -> a ! {{Put[String] | e}}) -> a ! e {{ handle body() {{ put(s) => resume(len(s)) }} }}
+fn int_thrown(body: () -> Int ! {{Throw[Int] | e}}) -> Int ! e {{ handle body() {{ throw(n) => n }} }}
+fn string_thrown(body: () -> Int ! {{Throw[String] | e}}) -> Int ! e {{ handle body() {{ throw(s) => len(s) }} }}
+fn main() ! Console {{
+  println(show(two(asks)))
+  println(show(string(fn() {{ int(fn() {{ text(0) }}) }})))
+  println(show(int(fn() {{ string(fn() {{ text(0) }}) }})))
+  println(show(string_thrown(fn() {{ int_thrown(fn() {{ fails(0) }}) }})))
+}}
+"
+        )
+    };
+    let want = "201\n3\n3\n4\n";
+    prints(&program("{Ask[Int] | e}", "{Put[Int], Put[String]}", "{Throw[Int], Throw[String]}"), want);
+    prints(&program("e", "Put[String]", "Throw[String]"), want);
+}
+
+#[test]
+fn the_row_a_method_writes_decides_what_its_body_throws() {
+    // As in a function, an error becomes an `Error` where that is the only
+    // `Throw` the row has, whatever others the trait's row has.
+    let program = |row: &str| {
+        format!(
+            "type Low = Low(Int)
+impl ToError[Low] {{ fn to_error(e) {{ error::new(\"low\") }} }}
+trait Read[a] {{ fn read(x: a) -> Int ! {{Throw[Error], Throw[Low]}} }}
+impl Read[Int] {{ fn read(x) -> Int ! {row} {{ let r: Result[Int, Low] = Err(Low(x)); r? }} }}
+fn low(body: () -> Int ! {{Throw[Low] | e}}) -> Int ! e {{ handle body() {{ throw(l) => 1 }} }}
+fn error(body: () -> Int ! {{Throw[Error] | e}}) -> Int ! e {{ handle body() {{ throw(e) => 2 }} }}
+fn main() ! Console {{ println(show(error(fn() {{ low(fn() {{ read(1) }}) }}))) }}
+"
+        )
+    };
+    prints(&program("{Throw[Error], Throw[Low]}"), "1\n");
+    prints(&program("Throw[Low]"), "1\n");
+    prints(&program("Throw[Error]"), "2\n");
+}
+
+// ===========================================================================
 // A built-in that runs a function finishes only if that function does:
 // `isolate::run` and `par_map` carry the hidden `Diverge` of the function
 // they are given, through a `Pure[e]` row (no effect but `Diverge`).
@@ -4974,8 +5166,8 @@ fn a_row_repair_is_offered_only_where_applying_it_helps() {
     }
     // An impl of a method its trait declares total can't allow `Diverge`,
     // whatever its own signature says, so it is offered no such edit.
-    for row in ["", " ! {Diverge}"] {
-        let c = rejects(&format!("type J = J(Array[J])\nimpl Show[J] {{ fn show(j: J) -> String{row} {{ show(j) }} }}\n"), "E_DIVERGENCE");
+    for (row, code) in [("", "E_DIVERGENCE"), (" ! {Diverge}", "E_EFFECT_MISMATCH")] {
+        let c = rejects(&format!("type J = J(Array[J])\nimpl Show[J] {{ fn show(j: J) -> String{row} {{ show(j) }} }}\n"), code);
         assert!(c.errors().all(|d| d.repairs.iter().all(|r| !r.description.starts_with("allow "))), "{}", c.render());
     }
 }

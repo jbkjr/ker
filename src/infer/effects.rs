@@ -268,6 +268,37 @@ impl<'r> Infer<'r> {
         }
     }
 
+    /// The row `own` that the impl's method `f` writes, at `at`, fits the row
+    /// `declared` that the trait `t` gives the method there, as the row of a
+    /// call fits its caller's. The body is checked against `own`, and callers
+    /// go by `declared`, so the evidence between the two is recorded for the
+    /// method's declaration, whose body runs under it.
+    pub(super) fn fit_method_row(&mut self, t: TraitId, f: &FnDecl, own: &Ty, declared: &Ty, at: Span) {
+        // A row variable that the signature doesn't fix is the one the trait
+        // has in its place. Where the trait has none, the row says that there
+        // may be effects the trait knows nothing of.
+        let (tail, trait_tail) = (self.s.zonk(own).row_parts().1, declared.row_parts().1);
+        let open = matches!(tail, Ty::Var(_)) && (!matches!(trait_tail, Ty::Rigid(_)) || self.s.unify(&tail, &trait_tail).is_err());
+        let extra = if open { vec![self.show_row(&tail)] } else { self.weaken(own, declared, at, Some(f.id)) };
+        if extra.is_empty() {
+            return;
+        }
+        let (labels, tail) = self.s.zonk(declared).row_parts();
+        let allowed = match Ty::row(labels.into_iter().filter(|(l, _)| l != DIVERGE).collect(), tail) {
+            Ty::RowEmpty => "none".to_string(),
+            row => format!("only `{}`", self.show_row(&row)),
+        };
+        let name = &self.r.trait_(t).name;
+        let msg = format!("`{}` declares the effects `{}`, but the trait `{name}` allows it {allowed}.", f.name, self.show_row(own));
+        let hint = if extra.iter().all(|l| l == "Diverge") {
+            format!("Drop `Diverge` here{}.", self.held_by_trait(t, &f.name))
+        } else {
+            format!("An impl's method may have fewer effects than its trait's, never more, because callers go by the trait's. Drop the others here, or declare them in `{name}`.")
+        };
+        self.error("E_EFFECT_MISMATCH", at, msg).hint = Some(hint);
+        self.refused_rows.push((self.source, at));
+    }
+
     fn refuse_total_with_diverge(&mut self, m: usize, at: Span) {
         let msg = "`total` says that this function always finishes, but `Diverge` among its effects says that it may run forever. The two can't stand together.";
         let d = self.error_in(m, "E_NOT_TOTAL", at, msg);

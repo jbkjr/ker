@@ -889,11 +889,36 @@ impl<'r> Lowerer<'r> {
         let kind = if r.def(d).kind == DefKind::ImplMethod { FnKind::Method } else { FnKind::Def };
         let origin = Some(r.def(d).qualified.clone());
         let span = f.span;
-        self.set_fn(p.fid, name, origin, kind, vec![], params, ret.clone(), body, &cx, span);
-        self.set_fn_attrs(p.fid, FnAttrs::of_def(r, d, f), CallableId::Def(d));
+        let fid = self.method_entry(&cx, p.fid, f, &params, &ret);
+        let name = if fid == p.fid { name } else { self.unique(&format!("{name}#body")) };
+        self.set_fn(fid, name, origin, kind, vec![], params, ret.clone(), body, &cx, span);
+        self.set_fn_attrs(fid, FnAttrs::of_def(r, d, f), CallableId::Def(d));
         if !shown.is_empty() {
             self.entry_wrapper(p.fid, d, shown, ret, span);
         }
+    }
+
+    /// The function that holds the body of `f`, whose callers call `fid`:
+    /// `fid` itself, except for an impl's method that writes a row whose
+    /// handlers its trait's row reaches at other depths. Callers lay those
+    /// out by the trait's row, so `fid` then calls a function of its own with
+    /// the body, under the evidence recorded for the declaration.
+    fn method_entry(&mut self, cx: &FnCx, fid: FnId, f: &FnDecl, params: &[(LocalId, IrType)], ret: &IrType) -> FnId {
+        if matches!(self.with_evidence(cx, f.id, &[], IrRhs::Atom(Atom::Unit), f.span), IrRhs::Atom(_)) {
+            return fid;
+        }
+        let inner = self.alloc_fn();
+        let name = self.prog.functions[fid.index()].name.clone();
+        let mut outer = self.root_cx(cx.def, &name);
+        outer.mono = cx.mono.clone();
+        let params: Vec<(LocalId, IrType)> = params.iter().map(|(_, t)| (outer.fresh_typed(t.clone()), t.clone())).collect();
+        let call = IrRhs::CallDirect { func: inner, args: params.iter().map(|(l, _)| Atom::Local(*l)).collect() };
+        let rhs = self.with_evidence(&outer, f.id, &[], call, f.span);
+        let l = outer.fresh_typed(ret.clone());
+        let body = IrExpr::Let { var: l, ty: ret.clone(), rhs, body: Box::new(IrExpr::Atom(Atom::Local(l))) };
+        let origin = Some(self.r.def(cx.def).qualified.clone());
+        self.set_fn(fid, name, origin, FnKind::Method, vec![], params, ret.clone(), body, &outer, f.span);
+        inner
     }
 
     /// v1.2 Wave 3: the body of `extern "C"` function `d`: allocate each
