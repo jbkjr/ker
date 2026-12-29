@@ -1875,7 +1875,11 @@ impl<'r> Infer<'r> {
                     if self.s.shallow(&cur) == Ty::Error {
                         Ty::Error
                     } else {
-                        self.field_access(&cur, n, *sp).unwrap_or(Ty::Error)
+                        let field = self.field_access(&cur, n, *sp).unwrap_or(Ty::Error);
+                        if let Ty::Con(TyCon::Adt(tid), _) = self.s.shallow(&cur) {
+                            self.out.rebuilt.entry(target.id).or_default().push(tid);
+                        }
+                        field
                     }
                 }
                 PlaceSeg::Index(ix) => {

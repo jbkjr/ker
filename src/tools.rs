@@ -1157,7 +1157,9 @@ fn code_may_trap(c: &Checked, invariant_types: &HashSet<crate::resolve::TypeId>,
     let mut traps = false;
     for_each_block(code, &mut |b| {
         traps |= b.stmts.iter().any(|s| {
-            matches!(s, Stmt::Assign { target, op, .. } if op.is_some() || target.segs.iter().any(|seg| matches!(seg, PlaceSeg::Index(_))))
+            matches!(s, Stmt::Assign { target, op, .. } if op.is_some()
+                || target.segs.iter().any(|seg| matches!(seg, PlaceSeg::Index(_)))
+                || c.typed.rebuilt.get(&target.id).into_iter().flatten().any(|t| invariant_types.contains(t)))
         });
     });
     visit_code(code, &mut |e| match &e.kind {

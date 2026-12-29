@@ -403,6 +403,14 @@ pub struct Typed {
     /// Each definition's dot-call default arguments.
     pub default_args: HashMap<DefId, Vec<DefaultArg>>,
     pub invariants: Vec<InvariantInfo>,
+    /// The type arguments each type's invariants were checked at, one for
+    /// each of its parameters.
+    pub invariant_vars: HashMap<TypeId, Vec<Ty>>,
+    /// An assignment to a field makes a new value of the type that has the
+    /// field, and of every type around it on the way to the variable. The
+    /// assignment's target ([`crate::ast::Place::id`]) → those types,
+    /// outermost first.
+    pub rebuilt: HashMap<NodeId, Vec<TypeId>>,
     /// `for` loops (expression id) → the element type.
     pub for_items: HashMap<NodeId, Ty>,
     /// The reads of a part of a value: a field of a struct, record or tuple,

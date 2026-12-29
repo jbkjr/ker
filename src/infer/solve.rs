@@ -662,6 +662,7 @@ impl<'r> Infer<'r> {
                     }
                 }
             }
+            self.out.invariant_vars.insert(ti.id, rig);
             // Pure and total, like contracts and assertions.
             self.ambient = Ty::RowEmpty;
             self.contract_marks.push((self.scope.len(), self.active_conts.len()));
