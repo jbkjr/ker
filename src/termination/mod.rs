@@ -21,7 +21,7 @@ use crate::infer::{
 };
 use crate::resolve::{
     type_invariants, DefKind, ImplInfo, LoadedModule, MustFinish, Resolved, TraitInfo, ValueRef,
-    DEFAULT_PREFIX, STD_MODULE,
+    STD_MODULE,
 };
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{Kind, Pred, Scheme, Ty, DIVERGE};
@@ -167,10 +167,6 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         let line = sources.get(def.source).line_col(def.span.start).line;
         match def.kind {
             DefKind::Fn => {
-                if def.name.starts_with(DEFAULT_PREFIX) {
-                    out.unsupported.push(Unsupported::new("default_param", line));
-                    continue;
-                }
                 let Some(f) = r.fn_decl(def.id) else {
                     out.unsupported.push(Unsupported::new("missing_fn_decl", line));
                     continue;

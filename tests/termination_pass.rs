@@ -477,8 +477,6 @@ total fn runs() -> Int ! {Stdout} {
 #[test]
 fn reports_unsupported_for_deferred_forms() {
     let cases = [
-        ("fn go(xs: Array[Int]) -> Int { xs.len() }", "dot_call"),
-        ("effect E { op(x: Int, y: Int) -> Int }\nfn go() -> Int { handle { h.op(y: 2, x: 1) } as h { op(x, y) => resume(x + y) } }", "default_or_named_args"),
         ("let top = 1\nfn go() -> Int { 1 }", "top_level_let"),
     ];
     for (src, expected_kind) in cases {
@@ -4073,7 +4071,7 @@ fn go() -> Int {{
 }
 
 #[test]
-fn operations_with_a_record_row_variable_are_checked_and_default_operands_report_unsupported() {
+fn operations_with_a_record_row_variable_and_default_operands_are_checked() {
     let record_row = "effect Rec { ctl touch(r: { x: Int | s }) -> { x: Int | s } }";
     for handled in ["touch({ x: 1, y: 2 }).x", "1"] {
         let src = format!(
@@ -4084,16 +4082,12 @@ fn operations_with_a_record_row_variable_are_checked_and_default_operands_report
     }
 
     let default = "effect D { ctl op(x: Int = 1) -> Int }";
-    for handled in ["op(2)", "1"] {
+    for handled in ["op(2)", "op()", "1"] {
         let src = format!(
-            "{default}\nfn go() -> Int {{ handle {{ {handled} }} {{ op(x) => resume(x) }} }}\n"
+            "{default}\ntotal fn go() -> Int {{ handle {{ {handled} }} {{ op(x) => resume(x) }} }}\n"
         );
         let (_, s) = check_labels_off(&src);
-        let kinds: Vec<&str> = s.unsupported.iter().map(|u| u.kind).collect();
-        assert!(
-            !kinds.is_empty() && kinds.iter().all(|&k| k == "default_param"),
-            "expected only unsupported `default_param` for:\n{src}\ngot {s:?}"
-        );
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
     }
 }
 
@@ -5371,11 +5365,19 @@ fn operation_on_a_handle_that_never_arrives_reads_recorded_handle_type() {
     // report.
     let (_, s_after) = check_labels_off(
         "effect Bin[a] { put(x: a) -> Int }\n\
+         fn pass(u: Unit, cb: () -> a) -> a { cb() }\n\
+         fn go(xs: c) -> Int where Iterable[c] { handle { let k = { with pass({ for _ in xs {} }); h }; k.put(fn() { 1 }) } as h { put(x) => resume(x()) } }\n",
+    );
+    let kinds_after: Vec<&str> = s_after.unsupported.iter().map(|u| u.kind).collect();
+    assert_eq!(kinds_after, vec!["for_item"]);
+
+    // Named arguments on a capability operation reorder into the right parameter.
+    let (_, s_named) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
          effect Pass { pass(x: a, y: Int) -> a }\n\
          fn go() -> Int { handle { handle { let k = p.pass(y: 1, x: h); k.put(fn() { 1 }) } as p { pass(x, y) => resume(x) } } as h { put(x) => resume(x()) } }\n",
     );
-    let kinds_after: Vec<&str> = s_after.unsupported.iter().map(|u| u.kind).collect();
-    assert_eq!(kinds_after, vec!["default_or_named_args"]);
+    assert!(s_named.is_accepted(), "expected accepted, got {s_named:?}");
 
     // An effect without parameters has no label to hand to a handle, so its
     // operation is read as the bare one: the clause's loop counts where the
@@ -6286,7 +6288,7 @@ fn main() -> Int { 0 }
             Ok(_) => {}
             Err(u) => {
                 let module = r.modules[def.module].path.join("::");
-                assert!(matches!(u.kind, "default_param" | "extern_fn"), "{module}::{}: {}", def.name, u.kind);
+                assert_eq!(u.kind, "extern_fn", "{module}::{}: {}", def.name, u.kind);
             }
         }
     }
@@ -6707,7 +6709,6 @@ fn library_functions_with_parametric_effect_labels_carry_row_labels() {
 fn unsupported_forms_report_their_kinds() {
     let cases = [
         ("test \"p\" (x: Int) { x == x }\nfn go() -> Int { 1 }", "prop_decl"),
-        ("fn go(r: {f: (Int, () -> Int) -> Int}) -> Int { with r.f(x: 1); 2 }", "named_arg"),
     ];
     for (src, expected_kind) in cases {
         let (_, s) = check_labels_off(src);
@@ -7203,6 +7204,216 @@ fn u() -> SortedDict[Ph[() -> Int], Int] { [tag(fn() { 1 }): 1] }
 }
 
 #[test]
+fn dot_calls_match_direct_calls_for_functions_methods_builtins_pipes_and_groups() {
+    for src in [
+        "type P = P(Int)\nfn shift(p: P, by: Int) -> Int { let P(n) = p; n + by }\ntotal fn t() -> Int { P(1).shift(1) }\n",
+        "type B[t] = B(t)\nfn ap(b: B[() -> Int ! e]) -> Int ! e { let B(k) = b; k() }\ntotal fn t() -> Int { B(fn() { 1 }).ap() }\n",
+        "total fn t(xs: Array[Int]) -> Int { xs.map(fn(x) { x + 1 }).fold(0, fn(a, b) { a + b }) }\n",
+        "total fn t(xs: Array[Int]) -> Int { xs.len() }\n",
+        "total fn t(xs: Array[Int]) -> Array[Int] { xs.push(1) }\n",
+        "type P = P(Int)\nfn shift(p: P, by: Int) -> Int { let P(n) = p; n + by }\ntotal fn t() -> Int { 4 |> P(1).shift() }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntype P = P(Int)\nfn bad(p: P) -> Int { spin() }\ntotal fn t() -> Int { P(1).bad() }\n",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntype P = P(Int)\nfn shift(p: P, by: Int) -> Int { let P(n) = p; n + by }\ntotal fn t() -> Int { P(spin()).shift(1) }\n",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntype B[t] = B(t)\nfn ap(b: B[() -> Int ! e]) -> Int ! e { let B(k) = b; k() }\ntotal fn t() -> Int { B(spin).ap() }\n",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntotal fn t(xs: Array[Int]) -> Array[Int] { xs.map(fn(x) { x + spin() }) }\n",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "trait Go[a] { fn go(x: a) -> Int }\nimpl Go[Int] { fn go(x) { x } }\ntotal fn t() -> Int { 1.go() }\n",
+        &["t"],
+        Some(SeedKind::TraitMethod),
+    );
+    assert_objection(
+        "type N = Z | S(N)\nfn spin() -> Int { while false {}; 1 }\ntotal fn f(n: N) -> Int { match n { Z => 0, S(m) => m.h() } }\ntotal fn h(n: N) -> Int { match n { Z => spin(), S(m) => m.f() } }\n",
+        &["h"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntype B[t] = B(t)\nfn need(b: B[total () -> Int]) -> Int { let B(k) = b; k() }\nfn u() -> Int { B(spin).need() }\n",
+        &["u"],
+        Some(SeedKind::While),
+    );
+    let dot_fn_head = "\
+fn spin() -> Int { while false {}; 1 }
+trait Run[a] { total fn run(x: a) -> Int }
+impl Run[total () -> Int] { fn run(x) { x() } }
+fn u() -> Int { spin.run() }
+";
+    assert!(check_labels_off(dot_fn_head).1.unsupported.iter().any(|u| u.kind == "trait_fn_type"));
+}
+
+#[test]
+fn named_arguments_reorder_parameters_and_pass_through_unused_names() {
+    for src in [
+        "total fn t(xs: Array[Int]) -> Array[Int] { xs.push(x: 1) }\n",
+        "type R = R { hold: total (Int, total () -> Int) -> Int }\ntotal fn t(r: R) -> Int { with r.hold(name: 1); 1 }\n",
+        "fn spin() -> Int { while false {}; 1 }\ntype P = P(Int)\nfn f(p: P, a: total () -> Int = fn() { 1 }, b: () -> Int = fn() { 1 }) -> Int { 1 }\nfn u() -> Int { P(1).f(b: spin) + P(1).f(b: spin, a: fn() { 2 }) }\n",
+        "effect E { op(x: Int, y: Int) -> Int }\ntotal fn go() -> Int { handle { h.op(y: 2, x: 1) } as h { op(x, y) => resume(x + y) } }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntotal fn t(xs: Array[Int]) -> Array[Int] { xs.push(x: spin()) }\n",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntotal fn t() -> Int { let xs = [fn() { 1 }].push(x: spin); var n = 0; for f in xs { n += f() }; n }\n",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntype R = R { hold: total (Int, total () -> Int) -> Int }\ntotal fn t(r: R) -> Int { with r.hold(name: spin()); 1 }\n",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntype P = P(Int)\nfn f(p: P, a: total () -> Int = fn() { 1 }, b: () -> Int = fn() { 1 }) -> Int { 1 }\nfn u() -> Int { P(1).f(b: spin, a: fn() { 2 }) + P(1).f(b: fn() { 2 }, a: spin) }\n",
+        &["u"],
+        Some(SeedKind::While),
+    );
+}
+
+#[test]
+fn default_arguments_run_at_call_sites_that_omit_them() {
+    for src in [
+        "fn spin() -> Int { while false {}; 1 }\nfn f(n: Int = spin()) -> Int { n }\n",
+        "fn spin() -> Int { while false {}; 1 }\nfn f(n: Int = spin()) -> Int { n }\ntotal fn g() -> Int { f(1) }\n",
+        "fn spin() -> Int { while false {}; 1 }\neffect Ask { ask(n: Int = spin()) -> Int }\ntotal fn t() -> Int ! Ask { ask(2) }\n",
+        "struct R { x: Int = 1, y: Int }\ntotal fn t() -> R { R { y: 2 } }\n",
+        "fn spin() -> Int { while false {}; 1 }\ntrait Dd[a] { fn dd(x: a, n: Int = spin()) -> Int }\nimpl Dd[Int] { fn dd(x, n) { n } }\nfn u() -> Int { dd(1) }\n",
+        "fn spin() -> Int { while false {}; 1 }\ntype P = P(Int)\nfn f(p: P, n: Int = spin()) -> Int { n }\ntotal fn g() -> Int { P(1).f(2) + P(1).f(n: 3) }\n",
+        "fn spin() -> Int { while false {}; 1 }\ncap effect Cfg { get(k: Int = spin()) -> Int }\ntotal fn go2() -> Int { handle c.get(k: 2) as c { get(k) => resume(k) } }\n",
+        "fn spin() -> Int { while false {}; 1 }\ncap effect Run { run(n: Int = spin(), k: total () -> Int = fn() { 1 }) -> Int }\ntotal fn g() -> Int { handle { with r.run(n: 2); 1 } as r { run(n, k) => resume(n + k()) } }\n",
+        "type N = Z | S(N)\ntotal fn f(n: N, k: Int = 1) -> Int { match n { Z => k, S(m) => f(m) } }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    for (src, owner) in [
+        ("fn spin() -> Int { while false {}; 1 }\nfn f(n: Int = spin()) -> Int { n }\ntotal fn g() -> Int { f() }\n", "g"),
+        ("fn spin() -> Int { while false {}; 1 }\neffect Ask { ask(n: Int = spin()) -> Int }\ntotal fn t() -> Int ! Ask { ask() }\n", "t"),
+        ("fn spin() -> Int { while false {}; 1 }\nstruct R { x: Int = spin(), y: Int }\ntotal fn t() -> R { R { y: 2 } }\n", "t"),
+        ("fn spin() -> Int { while false {}; 1 }\ntype P = P(Int)\nfn f(p: P, n: Int = spin()) -> Int { n }\ntotal fn g() -> Int { P(1).f() }\n", "g"),
+        ("fn spin() -> Int { while false {}; 1 }\ncap effect Cfg { get(k: Int = spin()) -> Int }\ntotal fn go2() -> Int { handle c.get() as c { get(k) => resume(k) } }\n", "go2"),
+        ("fn spin() -> Int { while false {}; 1 }\nfn f(n: Int = spin(), k: () -> Int = fn() { 1 }) -> Int { n }\ntotal fn g() -> Int { with f(); 1 }\n", "g"),
+        ("fn spin() -> Int { while false {}; 1 }\ncap effect Run { run(n: Int = spin(), k: total () -> Int = fn() { 1 }) -> Int }\ntotal fn g() -> Int { handle { with r.run(); 1 } as r { run(n, k) => resume(n + k()) } }\n", "g"),
+        ("fn spin() -> Int { while false {}; 1 }\ncap effect Run { run(n: Int = 1, k: total () -> Int = fn() { 1 }) -> Int }\ntotal fn g() -> Int { handle { with r.run(n: 2); while false {}; 1 } as r { run(n, k) => resume(n + k()) } }\n", "g"),
+    ] {
+        assert_objection(src, &[owner], Some(SeedKind::While));
+    }
+
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait De[a] { total fn de(x: a) -> Int\n  fn df(x: a, n: Int = spin()) -> Int }\ntotal fn t(x: a) -> Int where De[a] { df(x) }\n",
+        &["t"],
+        None,
+    );
+}
+
+#[test]
+fn total_and_public_defaults_and_written_parameter_marks() {
+    for src in [
+        "total fn f(n: Int = 1 + 1) -> Int { n }\ntotal fn g() -> Int { f() + f(2) }\n",
+        "pub total fn f(n: Int = 1 + 1) -> Int { n }\ntotal fn g() -> Int { f() }\n",
+        "pub effect Ask { ask(n: Int = 1 + 1) -> Int }\ntotal fn t() -> Int ! Ask { ask() }\n",
+        "trait Dd[a] { total fn dd(x: a, n: Int = 2) -> Int }\nimpl Dd[Int] { fn dd(x, n) { n } }\ntotal fn t() -> Int { dd(1) + 1.dd() + 1.dd(n: 3) }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntotal fn f(n: Int = spin()) -> Int { n }\n",
+        &["f"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\nfn f(k: total () -> Int = spin) -> Int { k() }\n",
+        &["f"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\nstruct R { f: total () -> Int = spin, y: Int }\n",
+        &["R"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntrait Dd[a] { total fn dd(x: a, n: Int = spin()) -> Int }\nimpl Dd[Int] { fn dd(x, n) { n } }\n",
+        &["Dd.dd"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\neffect Ask { ask(k: total () -> Int = spin) -> Int }\n",
+        &["Ask.ask"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "pub fn f(n: Int = 1 + 1) -> Int { n }\ntotal fn g() -> Int { f() }\n",
+        &["g"],
+        Some(SeedKind::PubFn),
+    );
+    assert_objection(
+        "fn low(n: Int) -> Bool { while false {}; n > 0 }\nfn f(a: Int = 1) -> Int spec requires low(a) { a }\nfn g() -> Int { f() }\n",
+        &["<requires>"],
+        Some(SeedKind::While),
+    );
+}
+
+#[test]
+fn function_valued_method_calling_and_generic_defaults() {
+    for src in [
+        "fn spin() -> Int { while false {}; 1 }\nfn f(k = spin) { k() }\ntotal fn g() -> Int { f(fn() { 1 }) }\n",
+        "type P = P(Int)\nfn f(p: P, ys: Array[a] = []) -> Int { 1 }\ntotal fn g() -> Int { f(P(1)) + P(1).f() }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\nfn f(k = spin) { k() }\ntotal fn g() -> Int { f() }\n",
+        &["g"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\nstruct R { f: () -> Int = spin, y: Int }\ntotal fn t() -> Int { let r = R { y: 2 }; (r.f)() }\n",
+        &["t"],
+        Some(SeedKind::WrittenFn),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntype P = P(Int)\nfn f(p: P, k = spin) { k() }\ntotal fn g() -> Int { P(1).f() }\n",
+        &["g"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "trait Go[a] { fn go(x: a) -> Int }\nimpl Go[Int] { fn go(x) { x } }\nfn f(n: Int = go(1)) -> Int { n }\ntotal fn g() -> Int { f() }\n",
+        &["g"],
+        Some(SeedKind::TraitMethod),
+    );
+}
+
+#[test]
 fn tests_may_loop_and_run_looping_code() {
     for src in [
         "test \"t\" { }\n",
@@ -7655,10 +7866,9 @@ fn disallowed_forms_standing_directly_in_a_check_report_disagreement() {
 }
 
 #[test]
-fn deferred_law_and_default_contract_forms_report_unsupported() {
+fn deferred_law_and_open_total_row_forms_report_unsupported() {
     let cases = [
         ("effect Ask { ask() -> Int  law same() { ask() } == { ask() } }\nfn run(body: () -> a ! {Ask | e}) -> a ! e { handle body() { ask() => resume(1) } }\ntest laws Ask for run\n", "prop_decl"),
-        ("fn low(n: Int) -> Bool { while false {}; n > 0 }\nfn f(a: Int = 1) -> Int spec requires low(a) { a }\nfn g() -> Int { f() }\n", "default_param"),
     ];
     for (src, expected_kind) in cases {
         let (_, s) = check_labels_off(src);

@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use crate::ids::{BuiltinId, CtorId, DefId, OpId, TraitId};
 use crate::infer::{ParamFlow, Typed, WrittenKey, WrittenRow, WrittenTy};
-use crate::resolve::{BuiltinFn, Resolved, ValueRef, DEFAULT_PREFIX, STD_PRIVATE_SUB};
+use crate::resolve::{BuiltinFn, Resolved, ValueRef, STD_PRIVATE_SUB};
 use crate::span::{SourceId, Span};
 use crate::types::{Kind, Ty, TyCon};
 
@@ -544,19 +544,11 @@ pub fn build_lib_fn_summary(
     line: usize,
 ) -> Result<Summary, Unsupported> {
     let di = r.def(d);
-    if di.name.starts_with(DEFAULT_PREFIX) {
-        return Err(Unsupported::new("default_param", line));
-    }
     let Some(f) = r.fn_decl(d) else {
         return Err(Unsupported::new("missing_fn_decl", line));
     };
     if f.ext.is_some() {
         return Err(Unsupported::new("extern_fn", line));
-    }
-    for p in &f.params {
-        if p.default.is_some() {
-            return Err(Unsupported::new("default_param", line));
-        }
     }
     let Some(sc) = t.schemes.get(&d) else {
         return Err(Unsupported::new("missing_scheme", line));
@@ -830,9 +822,6 @@ pub fn build_op_summary(
 ) -> Result<Summary, Unsupported> {
     let op_info = r.op(op);
     let eff = r.effect(op_info.effect);
-    if op_info.sig.defaults.iter().any(Option::is_some) {
-        return Err(Unsupported::new("default_param", line));
-    }
     let Some(sc) = t.op_schemes.get(op.index()) else {
         return Err(Unsupported::new("missing_op_scheme", line));
     };
@@ -901,9 +890,6 @@ fn method_decl_spec<'a>(
     let Some(m) = ti.methods.get(mi as usize) else {
         return Err(Unsupported::new("missing_trait_method", line));
     };
-    if m.defaults.iter().any(Option::is_some) {
-        return Err(Unsupported::new("default_param", line));
-    }
     let Some(sc) = t.method_schemes.get(&(tr, mi)) else {
         return Err(Unsupported::new("missing_method_scheme", line));
     };
