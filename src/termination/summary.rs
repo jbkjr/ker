@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::ids::{BuiltinId, CtorId, DefId, OpId};
+use crate::ids::{BuiltinId, CtorId, DefId, OpId, TraitId};
 use crate::infer::{ParamFlow, Typed, WrittenKey, WrittenRow, WrittenTy};
 use crate::resolve::{BuiltinFn, Resolved, ValueRef, DEFAULT_PREFIX, STD_PRIVATE_SUB};
 use crate::span::{SourceId, Span};
@@ -375,6 +375,8 @@ struct FnDeclSpec<'a> {
     wparams: Vec<Option<&'a WrittenTy>>,
     wret: Option<&'a WrittenTy>,
     is_total: bool,
+    /// Seed kind for `!is_total` when the written row does not name `Diverge`.
+    non_total_seed: SeedKind,
     wrow: Option<&'a WrittenRow>,
     row_span: Span,
     gen_map: HashMap<Ty, u32>,
@@ -382,8 +384,8 @@ struct FnDeclSpec<'a> {
     name_span: Span,
 }
 
-/// Build the solved summary of a bodyless function (a library function or a
-/// built-in) from its declared scheme and written marks.
+/// Build the solved summary of a bodyless callable (a library function, a
+/// built-in, or a trait method) from its declared scheme and written marks.
 fn build_fn_decl_summary(
     r: &Resolved,
     t: &Typed,
@@ -447,7 +449,7 @@ fn build_fn_decl_summary(
             let (kind, span) = if spec.wrow.is_some_and(|wr| wr.has_diverge) {
                 (SeedKind::WrittenDiverge, spec.row_span)
             } else {
-                (SeedKind::PubFn, spec.name_span)
+                (spec.non_total_seed, spec.name_span)
             };
             cg.seed(q, SeedInfo { kind, source: spec.source, span });
             q
@@ -584,6 +586,7 @@ pub fn build_lib_fn_summary(
             wparams,
             wret,
             is_total,
+            non_total_seed: SeedKind::PubFn,
             wrow,
             row_span,
             gen_map,
@@ -660,6 +663,7 @@ pub fn build_builtin_summary(
             wparams: wparams.iter().map(Some).collect(),
             wret: Some(wret.as_ref()),
             is_total: *is_total,
+            non_total_seed: SeedKind::PubFn,
             wrow: wrow.as_ref(),
             row_span: Span::DUMMY,
             gen_map: HashMap::new(),
@@ -788,6 +792,64 @@ pub fn build_op_summary(
         &cg,
         &t.param_flow,
         "op_decl_total_diverge",
+        line,
+    )
+}
+
+/// Build the solved summary of a trait method from its declared scheme
+/// (`Typed.method_schemes`) and written marks (`Typed.written_methods`).
+/// A method that is not `total` carries a `TraitMethod` seed on its own
+/// qualifier (or `WrittenDiverge` if its row names `Diverge`).
+pub fn build_method_summary(
+    r: &Resolved,
+    t: &Typed,
+    tr: TraitId,
+    mi: u32,
+    line: usize,
+) -> Result<Summary, Unsupported> {
+    let ti = r.trait_(tr);
+    let Some(m) = ti.methods.get(mi as usize) else {
+        return Err(Unsupported::new("missing_trait_method", line));
+    };
+    if m.defaults.iter().any(Option::is_some) {
+        return Err(Unsupported::new("default_param", line));
+    }
+    let Some(sc) = t.method_schemes.get(&(tr, mi)) else {
+        return Err(Unsupported::new("missing_method_scheme", line));
+    };
+    let Some(wm) = t.written_methods.get(&(tr, mi)) else {
+        return Err(Unsupported::new("missing_written_type", line));
+    };
+    let (param_tys, ret_ty, row_ty) = match &sc.ty {
+        Ty::Fn(ps, rt, row) => (ps.as_slice(), rt.as_ref(), row.as_ref()),
+        _ => return Err(Unsupported::new("non_fn_scheme", line)),
+    };
+    if wm.params.len() != param_tys.len() || m.params.len() != param_tys.len() {
+        return Err(Unsupported::new("callable_param_arity_mismatch", line));
+    }
+    let param_spans = m.params.iter().map(|(_, te)| te.span()).collect();
+    let row_span = m.row.as_ref().map_or(m.span, |rw| rw.span);
+    build_fn_decl_summary(
+        r,
+        t,
+        FnDeclSpec {
+            origin: SummaryOrigin::Value(ValueRef::Method(tr, mi)),
+            param_kinds: &sc.kinds,
+            param_tys,
+            param_spans,
+            ret_ty,
+            ret_span: m.ret.span(),
+            row_ty,
+            wparams: wm.params.iter().map(Some).collect(),
+            wret: Some(&wm.ret),
+            is_total: m.is_total,
+            non_total_seed: SeedKind::TraitMethod,
+            wrow: wm.row.as_ref(),
+            row_span,
+            gen_map: HashMap::new(),
+            source: r.modules[ti.module].source,
+            name_span: m.span,
+        },
         line,
     )
 }

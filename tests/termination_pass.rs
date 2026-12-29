@@ -477,12 +477,10 @@ total fn runs() -> Int ! {Stdout} {
 fn reports_unsupported_for_deferred_forms() {
     let cases = [
         ("trait Boxed[a] { fn id(self: a) -> Int }\nfn f() -> Int { 1 }", "trait_decl"),
-        ("fn f(xs: Array[Int]) -> Int { len(xs) }", "trait_method_value"),
         ("total fn f(x: Int) -> Int requires (x > 0) { x }", "contract"),
         ("type W = W(Int)\ntrait Show2[a] { fn s(self: a) -> Int }\nimpl Show2[W] { fn s(self: W) -> Int { 1 } }\nfn go() -> Int { 1 }", "impl_decl"),
         ("fn go(xs: Array[Int]) -> Int { xs.len() }", "dot_call"),
         ("effect E { op(x: Int, y: Int) -> Int }\nfn go() -> Int { handle { h.op(y: 2, x: 1) } as h { op(x, y) => resume(x + y) } }", "default_or_named_args"),
-        ("fn go(x: Int) -> String { \"v={x}\" }", "interp_expr"),
         ("let top = 1\nfn go() -> Int { 1 }", "top_level_let"),
         ("test \"t\" { () }\nfn go() -> Int { 1 }", "test_decl"),
     ];
@@ -1628,11 +1626,7 @@ fn put(d: Dict[String, total () -> Int]) -> Dict[String, total () -> Int] { var 
 fn put(d: SortedDict[String, Int]) -> Int { var m = d; m[\"k\"] = 1; 1 }
 ";
     let (_, s_sorted) = check_labels_off(sorted);
-    assert!(
-        s_sorted.unsupported.iter().any(|u| u.kind == "index_set_trait"),
-        "expected index_set_trait, got {:?}",
-        s_sorted
-    );
+    assert!(s_sorted.is_accepted(), "expected accepted, got {:?}", s_sorted);
 }
 
 #[test]
@@ -1972,44 +1966,24 @@ total fn go() -> Int {
 }
 
 #[test]
-fn dict_stored_keys_flow_into_key_arg_and_index_reads_do_not() {
-    let place_bad = "\
+fn dict_keys_carrying_qualifiers_report_trait_fn_type_on_literal_read_and_write() {
+    let cases = [
+        "\
 fn spin() -> Int { while false {}; 1 }
 type Ph[a] = Ph(Int) derive(Eq, Ord)
 fn tag(f: a) -> Ph[a] { Ph(1) }
 fn go(d: Dict[Ph[total () -> Int], Int]) -> Dict[Ph[total () -> Int], Int] { var m = d; m[tag(spin)] = 2; m }
-";
-    let (_, s1) = check_labels_off(place_bad);
-    assert!(s1.unsupported.is_empty(), "unexpected unsupported: {:?}", s1.unsupported);
-    assert_eq!(owner_names(&s1), vec!["go"]);
-
-    let place_ok = "\
-type Ph[a] = Ph(Int) derive(Eq, Ord)
-fn tag(f: a) -> Ph[a] { Ph(1) }
-fn go(d: Dict[Ph[total () -> Int], Int]) -> Dict[Ph[total () -> Int], Int] { var m = d; m[tag(fn() { 1 })] = 2; m }
-";
-    let (_, s2) = check_labels_off(place_ok);
-    assert!(s2.is_accepted(), "expected accepted, got {:?}", s2);
-
-    let lit_bad = "\
-fn spin() -> Int { while false {}; 1 }
-type Ph[a] = Ph(Int) derive(Eq, Ord)
-fn tag(f: a) -> Ph[a] { Ph(1) }
-fn go() -> Dict[Ph[total () -> Int], Int] { [tag(spin): 2] }
-";
-    let (_, s3) = check_labels_off(lit_bad);
-    assert!(s3.unsupported.is_empty(), "unexpected unsupported: {:?}", s3.unsupported);
-    assert_eq!(owner_names(&s3), vec!["go"]);
-
-    let lit_ok = "\
+",
+        "\
 type Ph[a] = Ph(Int) derive(Eq, Ord)
 fn tag(f: a) -> Ph[a] { Ph(1) }
 fn go() -> Dict[Ph[total () -> Int], Int] { [tag(fn() { 1 }): 2] }
-";
-    let (_, s4) = check_labels_off(lit_ok);
-    assert!(s4.is_accepted(), "expected accepted, got {:?}", s4);
-
-    let read_ok = "\
+",
+        "\
+type Ph[a] = Ph(Int) derive(Eq, Ord)
+fn go() -> Dict[Ph[total () -> Int], Int] { [:] }
+",
+        "\
 fn spin() -> Int { while false {}; 1 }
 type Ph[a] = Ph(Int) derive(Eq, Ord)
 fn tag(f: a) -> Ph[a] { Ph(1) }
@@ -2017,9 +1991,16 @@ fn go(d: Dict[Ph[total () -> Int], Int]) -> (Int, Dict[Ph[total () -> Int], Int]
   let n = d[tag(spin)]
   (n, d)
 }
-";
-    let (_, s5) = check_labels_off(read_ok);
-    assert!(s5.is_accepted(), "expected accepted, got {:?}", s5);
+",
+    ];
+    for src in cases {
+        let (_, s) = check_labels_off(src);
+        assert!(
+            s.unsupported.iter().any(|u| u.kind == "trait_fn_type"),
+            "expected trait_fn_type for:\n{src}\ngot {:?}",
+            s
+        );
+    }
 }
 
 #[test]
@@ -2150,8 +2131,6 @@ total fn go() -> Int {
 #[test]
 fn deferred_library_and_dict_forms_report_unsupported() {
     let cases = [
-        ("fn go() -> SortedDict[String, Int] { [\"a\": 1] }", "dict_lit_non_dict"),
-        ("fn go(d: SortedDict[String, Int]) -> Int { d[\"a\"] }", "index_non_array"),
         ("fn go() { let g = ad::grad(fn(x: Float) { x }); let _ = g(1.0) }", "callback_builtin"),
     ];
     for (src, expected_kind) in cases {
@@ -5738,7 +5717,7 @@ total fn go() -> Int { handle { let (n, t) = Bin::record(fn() { while false {}; 
 effect Bin[a] { put(x: a) -> Int }
 total fn go() -> Int { let f = handle { let (_, t) = Bin::record(fn() { put(fn() { while false {}; 1 }) }); if 0 < len(t) { match t[0] { (Bin::Call::Put(f), _) => f } } else { fn() { 1 } } } { put(x) => resume(1) }; f() }
 ";
-    assert!(check_labels_off(rec_read).1.unsupported.iter().any(|u| u.kind == "trait_method_value"));
+    assert!(check_labels_off(rec_read).1.unsupported.iter().any(|u| u.kind == "trait_fn_type"));
 }
 
 #[test]
@@ -6220,12 +6199,9 @@ fn library_functions_with_parametric_effect_labels_carry_row_labels() {
 fn unsupported_forms_report_their_kinds() {
     let cases = [
         ("type W = W(Int)\ntrait S[a] { fn s(self: a) -> Int }\nimpl S[W] { fn s(self: W) -> Int { 1 } }\nfn go() -> Int { 1 }", "impl_method"),
+        ("type W = W(Int)\nimpl Display[W] { fn display(self) { while false {}; \"w\" } }\ntotal fn go() -> String { \"{W(1)}\" }", "impl_decl"),
         ("test \"p\" (x: Int) { x == x }\nfn go() -> Int { 1 }", "prop_decl"),
-        ("fn go(x: a) -> Int where Index[a, Key = Int] { let _ = x[0]; 1 }", "index_trait"),
         ("fn go(x: a, y: a::Item) -> Int where Iterable[a] { let _ = (x, y); 1 }", "opaque_written_type"),
-        ("fn go() -> Int { let a = [fn() { 1 }] ++ [fn() { 2 }]; 1 }", "binary_trait_fn_type"),
-        ("fn go(f: () -> Int) -> () -> Int where Neg[() -> Int] { -f }", "unary_trait_fn_type"),
-        ("fn go(x: a) -> a where FromInt[a] { 1 }", "literal_trait_impl"),
         ("fn go() -> Int { ?x }", "hole_expr"),
         ("fn go(r: {f: (Int, () -> Int) -> Int}) -> Int { with r.f(x: 1); 2 }", "named_arg"),
     ];
@@ -6237,4 +6213,406 @@ fn unsupported_forms_report_their_kinds() {
             s
         );
     }
+}
+
+#[test]
+fn total_library_trait_methods_are_accepted_directly_as_values_and_through_bounds() {
+    for src in [
+        "total fn t(xs: Array[Int]) -> Int { len(xs) }\n",
+        "total fn t(xs: Array[Int]) -> Int { let f = len; f(xs) }\n",
+        "fn need(k: total (Array[Int]) -> Int) -> Int { k([1]) }\nfn u() -> Int { need(len) }\n",
+        "total fn t(xs: Array[Array[Int]]) -> Array[Int] { map(xs, len) }\n",
+        "total fn t(x: a) -> Int where Len[a] { len(x) }\n",
+        "total fn t(xs: Array[Int]) -> Int { xs |> len }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+    }
+}
+
+#[test]
+fn non_total_library_trait_method_next_seeds_trait_method_loops() {
+    assert_objection(
+        "total fn t(xs: Array[Int]) -> Int { match next(iter(xs)) { Some((x, _)) => x, None => 0 } }\n",
+        &["t"],
+        Some(SeedKind::TraitMethod),
+    );
+    assert_objection(
+        "total fn t(it: a) -> Int where Iterator[a] { let _ = next(it); 1 }\n",
+        &["t"],
+        Some(SeedKind::TraitMethod),
+    );
+    assert_objection(
+        "\
+fn need(k: total (Array[Int]) -> Int) -> Int { k([1]) }
+fn first(xs: Array[Int]) -> Int { match next(iter(xs)) { Some((x, _)) => x, None => 0 } }
+fn u() -> Int { need(first) }
+",
+        &["u"],
+        Some(SeedKind::TraitMethod),
+    );
+    assert_objection(
+        "total fn t(xs: Array[Array[Int]]) -> Int { let _ = map(map(xs, iter), next); 1 }\n",
+        &["t"],
+        Some(SeedKind::TraitMethod),
+    );
+    for src in [
+        "fn u(xs: Array[Int]) -> Int { match next(iter(xs)) { Some((x, _)) => x, None => 0 } }\n",
+        "total fn t(xs: Array[Int]) -> Int { let f = fn() { next(iter(xs)) }; 1 }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+    }
+}
+
+#[test]
+fn library_trait_methods_in_with_local_fn_and_choice() {
+    assert_objection(
+        "\
+fn run(k: () -> Int ! e) -> Int ! e { k() }
+total fn t(xs: Array[Int]) -> Int { with run; let _ = next(iter(xs)); 1 }
+",
+        &["t"],
+        Some(SeedKind::TraitMethod),
+    );
+    assert_objection(
+        "fn u(xs: Array[Int]) -> Int { total fn inner() -> Int { let _ = next(iter(xs)); 1 }; inner() }\n",
+        &["inner"],
+        Some(SeedKind::TraitMethod),
+    );
+    let choice_ok = "total fn t(c: Bool, s: String) -> Int { let f = if c { len } else { fn(x: String) { 1 } }; f(s) }\n";
+    assert!(check_labels_off(choice_ok).1.is_accepted());
+}
+
+#[test]
+fn trait_goals_carrying_qualifiers_report_trait_fn_type() {
+    let cases = [
+        // Method taken as a value at a function type.
+        "fn u(xs: Array[() -> Int]) -> Int { let f = len; f(xs) }\n",
+        // Method with an associated-type equation carrying a function type.
+        "fn u(xs: c) -> Int where Iterable[c, Item = () -> Int] { let _ = iter(xs); 1 }\n",
+        // Bound of a library function called at a type carrying a function.
+        "type Ph[a] = Ph(Int) derive(Eq, Ord)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> Array[Ph[() -> Int]] { sort([tag(fn() { 1 })]) }\n",
+        // Bound of a function in the same recursive group.
+        "fn a(n: Int, xs: t) -> Int where Len[t] { if n <= 0 { len(xs) } else { b(n - 1) } }\nfn b(n: Int) -> Int { a(n, [fn() { 1 }]) }\n",
+        // Bound of a local `fn` at a type with a hand-written impl.
+        "use std::list::{List}\nfn u(xs: List[() -> Int]) -> Int { fn inner(x: a) -> Int where Len[a] { len(x) }; inner(xs) }\n",
+        // Data type parameterized by an effect row (no direct Fn type in its arguments).
+        "type Task[e] = Task(() -> Int ! e)\nfn u() -> Int { len([Task(fn() { 1 })]) }\n",
+        // Binary operator (`++`) at a type carrying a function.
+        "fn u() -> Int { let a = [fn() { 1 }] ++ [fn() { 2 }]; 1 }\n",
+        // Unary `-` at a function type.
+        "fn u(f: () -> Int) -> () -> Int where Neg[() -> Int] { -f }\n",
+        // Compound assignment `+=` at a function type.
+        "fn u(f: () -> Int) -> () -> Int where Add[() -> Int] { var x = f; x += f; x }\n",
+        // Ordering comparison at a type carrying a function.
+        "type Ph[a] = Ph(Int) derive(Eq, Ord)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> Bool { tag(fn() { 1 }) < tag(fn() { 2 }) }\n",
+        // String interpolation at a type carrying a function.
+        "type Ph[a] = Ph(Int) derive(Show)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> String { \"{tag(fn() { 1 })}\" }\n",
+        // Trait indexing (`Index.index`) at a type carrying a function.
+        "fn u(d: SortedDict[String, () -> Int]) -> () -> Int { d[\"a\"] }\n",
+        // Trait index write (`IndexSet.set_at`) at a type carrying a function.
+        "fn u(d: SortedDict[String, () -> Int]) -> SortedDict[String, () -> Int] { var m = d; m[\"a\"] = fn() { 1 }; m }\n",
+    ];
+    for src in cases {
+        let (_, s) = check_labels_off(src);
+        assert!(
+            s.unsupported.iter().any(|u| u.kind == "trait_fn_type"),
+            "expected `trait_fn_type` for:\n{src}\ngot {:?}",
+            s
+        );
+    }
+}
+
+/// The kind and line of everything the pass reports for `src`.
+fn reports(src: &str) -> Vec<(&'static str, usize)> {
+    check_labels_off(src).1.unsupported.iter().map(|u| (u.kind, u.line)).collect()
+}
+
+#[test]
+fn a_use_of_a_generic_local_fn_meets_the_goals_of_its_scheme() {
+    let pick = "total fn pick(xs, k) { if has(xs, k) { Some(index(xs, k)) } else { None } }";
+    let pick_written = "total fn pick(xs: c, k: k) -> Option[v] where Index[c, Key = k, Val = v] { if has(xs, k) { Some(index(xs, k)) } else { None } }";
+    let put = "total fn put(xs, k, x) { if has(xs, k) { set_at(xs, k, x) } else { xs } }";
+    let run = "match pick([spin], 0) { Some(f) => f(), None => 0 }";
+    let read = "match pick([1], 0) { Some(n) => n, None => 0 }";
+    // The goals are met at the use, on line 5: a type there that names a
+    // function type is reported, once.
+    let program = |local_fn: &str, use_line: &str| {
+        format!(
+            "effect Ask {{ ask() -> Int }}\nfn spin() -> Int {{ while false {{}}; 1 }}\ntotal fn go() -> Int {{\n  {local_fn}\n  {use_line}\n}}\n"
+        )
+    };
+    let cases = [
+        (program(pick, run), program(pick, read)),
+        (program(pick_written, run), program(pick_written, read)),
+        (
+            program(put, "let ys = put([fn() { 0 }], 0, spin); for f in ys { let _ = f() }; 1"),
+            program(put, "let ys = put([0], 0, 1); for n in ys { let _ = n }; 1"),
+        ),
+        // A `Dict` that is read, and one that is written.
+        (
+            program(pick, "let d = [0: spin]; match pick(d, 0) { Some(f) => f(), None => 0 }"),
+            program(pick, "let d = [0: 1]; match pick(d, 0) { Some(n) => n, None => 0 }"),
+        ),
+        (
+            program(put, "let d = put([0: fn() { 0 }], 0, spin); match dict::get(d, 0) { Some(f) => f(), None => 0 }"),
+            program(put, "let d = put([0: 0], 0, 1); match dict::get(d, 0) { Some(n) => n, None => 0 }"),
+        ),
+        // An alias of the local `fn`.
+        (
+            program(pick, "let p = pick; match p([spin], 0) { Some(f) => f(), None => 0 }"),
+            program(pick, "let p = pick; match p([1], 0) { Some(n) => n, None => 0 }"),
+        ),
+        // The local `fn` in a lambda and in a clause of a `handle`.
+        (
+            program("let r = fn() {", &format!("{pick}; {run} }}; r()")),
+            program("let r = fn() {", &format!("{pick}; {read} }}; r()")),
+        ),
+        (
+            program("handle { ask() } { ask() => {", &format!("{pick}; let n = {run}; resume(n) }} }}")),
+            program("handle { ask() } { ask() => {", &format!("{pick}; let n = {read}; resume(n) }} }}")),
+        ),
+        // A goal that a second local `fn` takes over from `pick`: the use of
+        // `pick` in it is at a type variable, so only the outer use reports.
+        (
+            program(&format!("{pick}; total fn first(xs) {{ pick(xs, 0) }}"), &run.replace("pick([spin], 0)", "first([spin])")),
+            program(&format!("{pick}; total fn first(xs) {{ pick(xs, 0) }}"), &read.replace("pick([1], 0)", "first([1])")),
+        ),
+        // Two uses, of which one names a function type.
+        (
+            program(&format!("{pick}; let n = {read}"), &format!("n + {run}")),
+            program(&format!("{pick}; let n = {read}"), &format!("n + {read}")),
+        ),
+        // A use in the local `fn` itself is at its own type variables.
+        (
+            program("fn size(xs, n) { if n <= 0 { len(xs) } else { size(xs, n - 1) } }", "let _ = fn() { size([spin], 1) }; 1"),
+            program("fn size(xs, n) { if n <= 0 { len(xs) } else { size(xs, n - 1) } }", "let _ = fn() { size([1], 1) }; 1"),
+        ),
+    ];
+    for (names_fn, names_none) in &cases {
+        assert_eq!(reports(names_fn), [("trait_fn_type", 5)], "for:\n{names_fn}");
+        let (_, s) = check_labels_off(names_none);
+        assert!(s.is_accepted(), "expected accepted for:\n{names_none}\ngot {s:?}");
+    }
+}
+
+#[test]
+fn a_goal_is_reported_alike_from_a_direct_use_a_top_level_fn_and_a_local_fn() {
+    let prelude = "\
+type Ph[a] = Ph(Int) derive(Eq, Ord)
+total fn tag(f: a) -> Ph[a] { Ph(1) }
+";
+    // Each body, the bound it needs, and arguments with and without a function type.
+    let methods = [
+        ("(x: a, y: a) -> Int where Len[a] { len(x) }", "len(X)", "[fn() { 1 }]", "[1]"),
+        ("(x: a, y: a) -> Int where Eq[a] { if x == y { 1 } else { 0 } }", "if X == X { 1 } else { 0 }", "tag(fn() { 1 })", "tag(1)"),
+    ];
+    for (helper, direct, names_fn, names_none) in methods {
+        for (arg, expected) in [(names_fn, vec!["trait_fn_type"]), (names_none, vec![])] {
+            let direct = direct.replace('X', arg);
+            for src in [
+                format!("{prelude}total fn go() -> Int {{ {direct} }}\n"),
+                format!("{prelude}total fn h{helper}\ntotal fn go() -> Int {{ h({arg}, {arg}) }}\n"),
+                format!("{prelude}total fn go() -> Int {{ total fn h{helper}; h({arg}, {arg}) }}\n"),
+            ] {
+                let (_, s) = check_labels_off(&src);
+                assert!(s.objections.is_empty(), "for:\n{src}\ngot {s:?}");
+                let kinds: Vec<_> = s.unsupported.iter().map(|u| u.kind).collect();
+                assert_eq!(kinds, expected, "for:\n{src}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_goal_is_reported_where_an_equation_alone_names_a_function_type() {
+    // `m` is of a type variable of `go`, whose bound says what an index of it gives.
+    for (val, expected) in [("() -> Int", vec![("trait_fn_type", 3)]), ("Int", vec![])] {
+        let get = "fn get(x: a, k: j) -> v where Index[a, Key = j, Val = v] { index(x, k) }";
+        let go = format!("fn go(m: c) -> {val} where Index[c, Key = Int, Val = {val}] {{");
+        assert_eq!(reports(&format!("{go}\n  {get}\n  get(m, 0)\n}}\n")), expected, "local `get`, `Val = {val}`");
+        assert_eq!(reports(&format!("{get}\n{go}\n  get(m, 0)\n}}\n")), expected, "top-level `get`, `Val = {val}`");
+    }
+}
+
+#[test]
+fn a_bound_on_a_record_row_is_read_as_one_on_the_record_made_of_it() {
+    let same = "fn same(p: {x: Int | r}, q: {x: Int | r}) { p == q }";
+    let ph = "type Ph[a] = Ph(Int) derive(Eq)\nfn tag(f: a) -> Ph[a] { Ph(1) }";
+    for (arg, expected) in [("fn() { 1 }", vec![("trait_fn_type", 5)]), ("1", vec![])] {
+        let call = format!("same({{x: 1, y: tag({arg})}}, {{x: 1, y: tag({arg})}})");
+        assert_eq!(reports(&format!("{ph}\n{same}\nfn go() -> Bool {{\n  {call}\n}}\n")), expected, "{call}");
+        assert_eq!(reports(&format!("{ph}\nfn go() -> Bool {{\n  {same}\n  {call}\n}}\n")), expected, "{call}");
+    }
+}
+
+#[test]
+fn a_goal_of_a_local_fn_reads_a_type_settled_after_it() {
+    // `xs` belongs to the lambda around `known`, which is generic in the key alone.
+    // The last line settles what `xs` is, so both the use of `has` on line 3 and the
+    // use of `known` on line 4 have a goal at that type.
+    let program = |elem: &str| {
+        format!(
+            "fn go() -> Int {{\n  let r = fn(xs) {{\n    fn known(k) {{ has(xs, k) }}\n    if known(0) {{ 1 }} else {{ 0 }}\n  }}\n  r([{elem}])\n}}\n"
+        )
+    };
+    assert_eq!(reports(&program("fn() { 1 }")), [("trait_fn_type", 3), ("trait_fn_type", 4)]);
+    assert!(check_labels_off(&program("1")).1.is_accepted());
+}
+
+#[test]
+fn a_generic_local_fn_without_a_recorded_scheme_is_reported() {
+    // Inference records one for each, so the table is changed by hand.
+    let (mut checked, s) = check_labels_off("total fn go() -> Int { total fn size(xs) { len(xs) }; size([1]) }\n");
+    assert!(s.is_accepted(), "{s:?}");
+    checked.typed.local_fn_schemes.clear();
+    let s = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+    let kinds: Vec<_> = s.unsupported.iter().map(|u| u.kind).collect();
+    assert_eq!(kinds, ["missing_scheme"]);
+}
+
+#[test]
+fn iterator_next_is_the_only_library_trait_method_that_may_loop() {
+    use ker::termination::summary::build_method_summary;
+
+    let (checked, _) = check_labels_off("fn main() -> Int { 0 }\n");
+    let (r, t) = (&checked.resolved, &checked.typed);
+    let mut may_loop = Vec::new();
+    for tr in &r.traits {
+        for (i, m) in tr.methods.iter().enumerate() {
+            let summary = build_method_summary(r, t, tr.id, i as u32, 1)
+                .unwrap_or_else(|u| panic!("no summary of {}.{}: {u:?}", tr.name, m.name));
+            let QTy::Fn { own, .. } = summary.interface else {
+                panic!("expected a function, got {:?}", summary.interface);
+            };
+            // A seed of any kind that reaches the method's own qualifier.
+            if summary.solved.from_may_loop.iter().any(|&(slot, _)| summary.slots[slot].q == own) {
+                may_loop.push(format!("{}.{}", tr.name, m.name));
+            }
+        }
+    }
+    assert_eq!(may_loop, ["Iterator.next"]);
+}
+
+#[test]
+fn operators_and_polymorphic_literals_through_bounds() {
+    assert_objection(
+        "\
+fn spin() -> Int { while false {}; 1 }
+total fn t(x: a) -> a where Add[a], FromInt[a] { let _ = spin(); x + 1 }
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    for src in [
+        "total fn t(x: a) -> a where Neg[a], Real[a] { -(x * x) }\n",
+        "total fn t(x: a) -> a where Add[a], FromInt[a] { x + 1 }\n",
+        "total fn t(x: a) -> a where Mul[a], FromFloat[a] { x * 0.5 }\n",
+        "total fn t(x: a, y: a) -> Bool where Eq[a] { x == y }\n",
+        "total fn t(x: a, y: a) -> Bool where Ord[a] { x < y }\n",
+        "total fn t(x: a, y: a) -> String where Ord[a] { if x < y { \"{len(\"a\")}\" } else { \"b\" } }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+    }
+}
+
+#[test]
+fn string_interpolation_runs_parts_and_calls_display() {
+    for (src, owner) in [
+        ("fn spin() -> Int { while false {}; 1 }\ntotal fn t() -> String { \"n {spin()}\" }\n", "t"),
+        ("fn spin() -> Int { while false {}; 1 }\ntotal fn t(x: Int) -> String { \"{x} {x + spin()}\" }\n", "t"),
+        ("fn spin() -> Int { while false {}; 1 }\ntotal fn t(x: Int) -> String { \"a{\"b{x + spin()}\"}\" }\n", "t"),
+        ("fn spin() -> Int { while false {}; 1 }\ntotal fn t(k: () -> Int ! e) -> String ! e { \"n {k()}\" }\ntotal fn g() -> String { t(spin) }\n", "g"),
+        ("fn spin() -> Int { while false {}; 1 }\ntotal fn t() -> String { let f = fn() { \"n {spin()}\" }; f() }\n", "t"),
+        ("fn spin() -> Int { while false {}; 1 }\neffect Ask { ask(n: String) -> Int }\ntotal fn go() -> Int { handle { ask(\"a\") } { ask(n) => resume(len(\"{n}{spin()}\")) } }\n", "go"),
+    ] {
+        assert_objection(src, &[owner], Some(SeedKind::While));
+    }
+    for src in [
+        "total fn t(x: Int) -> String { \"n {x}\" }\n",
+        "total fn t(x: Float) -> String { \"{x:.2}\" }\n",
+        "total fn t(k: () -> Int ! e) -> String ! e { \"n {k()}\" }\n",
+        "fn spin() -> Int { while false {}; 1 }\ntotal fn t() -> Int { let f = fn() { \"n {spin()}\" }; 1 }\n",
+        "total fn t(x: a) -> String where Display[a] { \"{x}\" }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+    }
+}
+
+#[test]
+fn trait_indexing_and_multi_step_places_route_through_index_methods() {
+    for (src, owner) in [
+        ("fn spin() -> Int { while false {}; 1 }\ntotal fn t() -> Int { var d = [1: 2]; d[1] = spin(); len(d) }\n", "t"),
+        ("fn spin() -> Int { while false {}; 1 }\ntotal fn t() -> Int { var d = [1: 2]; d[spin()] = 1; len(d) }\n", "t"),
+        ("fn spin() -> Int { while false {}; 1 }\nfn u(d: SortedDict[Int, SortedDict[Int, Int]]) -> Int { let r: total () -> Int = fn() { var m = d; m[0][1] = spin(); 1 }; r() }\n", "u"),
+        ("fn spin() -> Int { while false {}; 1 }\nfn u(d: SortedDict[Int, SortedDict[Int, Int]]) -> Int { let r: total () -> Int = fn() { var m = d; m[spin()][1] = 2; 1 }; r() }\n", "u"),
+        ("fn spin() -> Int { while false {}; 1 }\nfn u(d: SortedDict[Int, SortedDict[Int, Int]]) -> Int { let r: total () -> Int = fn() { var m = d; m[0][spin()] = 2; 1 }; r() }\n", "u"),
+    ] {
+        assert_objection(src, &[owner], Some(SeedKind::While));
+    }
+    for src in [
+        "total fn t() -> Int { var d = [1: 2]; d[1] = 3; len(d) }\n",
+        "fn u(x: Tensor[Float, Fin[2]]) -> Float { x[0] }\n",
+        "fn u(d: SortedDict[String, Int]) -> Int { d[\"a\"] }\n",
+        "fn u(d: SortedDict[Int, SortedDict[Int, Int]]) -> Int { let r: total () -> Int = fn() { var m = d; m[0][1] = 3; m[0][1] += 4; m[0][1] }; r() }\n",
+        "fn u(x: c, k: k) -> v where Index[c, Key = k, Val = v] { x[k] }\n",
+        "fn u(x: c, k: k, v: v) -> c where IndexSet[c, Key = k, Val = v] { var y = x; y[k] = v; y }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+    }
+}
+
+#[test]
+fn a_place_with_two_calls_of_index_reports_the_first_goal_it_meets() {
+    let program = |val: &str, new: &str| {
+        format!(
+            "fn go(d: SortedDict[Int, SortedDict[Int, {val}]]) -> SortedDict[Int, SortedDict[Int, {val}]] {{\n  var m = d\n  m[0][1] = {new}\n  m\n}}\n"
+        )
+    };
+    assert_eq!(reports(&program("() -> Int", "fn() { 1 }")), [("trait_fn_type", 3)]);
+    assert!(check_labels_off(&program("Int", "1")).1.is_accepted());
+}
+
+#[test]
+fn a_place_goes_on_from_an_index_of_a_type_variable_only_as_its_last_step() {
+    // What `y[0]` gives is in a bound of `go` alone, so a step after it is reported.
+    let program = |assign: &str| {
+        format!(
+            "fn go(x: c) -> c where IndexSet[c, Key = Int, Val = Array[Int]] {{\n  var y = x\n  {assign}\n  y\n}}\n"
+        )
+    };
+    assert_eq!(reports(&program("y[0][1] = 2")), [("place_index_val_unknown", 3)]);
+    assert!(check_labels_off(&program("y[0] = [2]")).1.is_accepted());
+}
+
+#[test]
+fn dict_literal_typed_as_sorted_dict_checks_entries_and_keys() {
+    assert_objection(
+        "\
+fn spin() -> Int { while false {}; 1 }
+total fn t() -> Int { let d: SortedDict[Int, Int] = [1: spin()]; len(d) }
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+fn spin() -> Int { while false {}; 1 }
+fn u() -> SortedDict[Int, total () -> Int] { [1: spin] }
+",
+        &["u"],
+        Some(SeedKind::While),
+    );
+    let ok = "fn u() -> Int { let d: SortedDict[Int, Int] = [1: 2]; len(d) }\n";
+    assert!(check_labels_off(ok).1.is_accepted());
+    let key_fn = "\
+type Ph[a] = Ph(Int) derive(Eq, Ord)
+fn tag(f: a) -> Ph[a] { Ph(1) }
+fn u() -> SortedDict[Ph[() -> Int], Int] { [tag(fn() { 1 }): 1] }
+";
+    assert!(check_labels_off(key_fn).1.unsupported.iter().any(|u| u.kind == "trait_fn_type"));
 }

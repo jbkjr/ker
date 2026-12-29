@@ -12,11 +12,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::*;
-use crate::ids::{BuiltinId, CtorId, DefId, OpId, TypeId};
+use crate::ids::{CtorId, DefId, OpId, TraitId, TypeId};
 use crate::infer::{LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenTy};
-use crate::resolve::{DefKind, LocalId, Res, Resolved, UseAt, ValueRef};
+use crate::resolve::{DefKind, LocalId, Res, Resolved, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
-use crate::types::{field_label, Kind, Scheme, Ty, TyCon};
+use crate::types::{field_label, Kind, Pred, Scheme, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, HandlerPart, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
@@ -27,7 +27,8 @@ use super::qty::{
 use super::sub::{link_effect_row, sub, AmbientRow};
 use super::summary::{
     allocate_copy, build_builtin_summary, build_ctor_summary, build_lib_fn_summary,
-    build_op_summary, collect_interface_slots, instantiate_summary, Slot, Summary,
+    build_method_summary, build_op_summary, collect_interface_slots, instantiate_summary, Slot,
+    Summary,
 };
 use super::{is_library_def, Unsupported};
 
@@ -123,8 +124,9 @@ impl GroupState {
 #[derive(Clone, Debug)]
 pub enum FnTarget {
     /// Callable with a finalized or declared summary (definition of an earlier
-    /// group, library function, built-in, constructor, or effect operation).
-    /// `handle` is the type of `h` if this is `h.op` on a named handler `h`.
+    /// group, library function, built-in, constructor, effect operation, or
+    /// trait method). `handle` is the type of `h` if this is `h.op` on a named
+    /// handler `h`.
     PrevDef { target: ValueRef, val_expr_id: NodeId, handle: Option<QTy> },
     /// Callable in the current group (top-level peer, local `fn`, or `let`-lambda).
     Group { id: CallableId, val_expr_id: Option<NodeId>, is_local: bool },
@@ -429,6 +431,17 @@ pub fn prepare_callable(
     })
 }
 
+/// A step `[k]` of a place into a container that calls `Index` and `IndexSet`.
+/// Once the place is written, `IndexSet.set_at` puts `slot` back into `container`.
+struct WriteBack {
+    /// The types of the container, the key and the slot: the type arguments of
+    /// both traits' methods.
+    args: [Ty; 3],
+    container: (QTy, Span),
+    key: (QTy, Span),
+    slot: QTy,
+}
+
 /// Handler context stored per clause `resume_id` so each mention of `resume`
 /// builds its continuation function anew with the current function's sink.
 #[derive(Clone, Debug)]
@@ -688,8 +701,11 @@ impl<'a> BodyWalker<'a> {
         Some(cid)
     }
 
-    /// Allocate a fresh interface copy for a callable in the current group and
-    /// record the use so iterative closure applies its summary edges.
+    /// Allocate a fresh interface copy for a callable in the current group,
+    /// record the use so iterative closure applies its summary edges, and meet
+    /// the goals of its scheme. Only a callable without type variables of its own
+    /// may have none (a lambda, a local `fn` that is not generalized): its body
+    /// stands at final types, and what it uses meets its goals there.
     fn use_group_callable(
         &mut self,
         callee: CallableId,
@@ -709,11 +725,22 @@ impl<'a> BodyWalker<'a> {
             decl_args: None,
         };
         let rec = &self.group.callables[callee.0];
+        let is_generic = !rec.own_params.is_empty();
+        let scheme = match rec.origin {
+            SummaryOrigin::Def(d) => self.t.schemes.get(&d),
+            SummaryOrigin::Local(binder) => self.t.local_fn_schemes.get(&binder),
+            SummaryOrigin::Value(_) => None,
+        };
         match allocate_copy(&rec.interface, &rec.slots, &rec.own_params, inst_args, &mut ctx, self.g)
         {
             Ok((qty, fresh_slots)) => {
                 self.group.callables[callee.0].has_use = true;
                 self.group.uses.push(RecordedUse { callee, fresh_slots, sink: use_sink, span });
+                match scheme {
+                    Some(sc) => self.meet_scheme_goals(sc, inst_args, span),
+                    None if is_generic => self.note_unsupported("missing_scheme", span),
+                    None => {}
+                }
                 qty
             }
             Err(u) => {
@@ -938,6 +965,16 @@ impl<'a> BodyWalker<'a> {
         self.env.insert(id, cell_qty);
     }
 
+    /// Walk `p = v` or `p op= v` for a place `p` such as `x.f[k].g`.
+    ///
+    /// Each step from the variable to the end of the place gives a slot, and `v`,
+    /// or the result of the operator, is fitted into the last one. A step into a
+    /// field, an array or a `Dict` goes to the part itself, so a write into its
+    /// slot is a write into the container. Any other `[k]` is a call: its slot is a
+    /// copy of the part that `Index.index` read (a new one, if this is the last step
+    /// of a plain `=`, which reads nothing). So afterwards, from the last such step
+    /// to the first, `IndexSet.set_at` is called with the slot, and what it returns
+    /// is fitted into the container the step started from.
     fn walk_assign(&mut self, target: &Place, op: Option<AssignOp>, value: &Expr, span: Span) {
         let prev_unsup = self.unsupported.len();
         let root_binder = match self.r.res.get(&target.id).copied() {
@@ -947,46 +984,82 @@ impl<'a> BodyWalker<'a> {
                 return;
             }
         };
-        let Some(mut cur) = self.env.get(&root_binder).cloned() else {
+        let Some(mut slot) = self.env.get(&root_binder).cloned() else {
             self.note_unsupported("unknown_local", target.name_span);
             return;
         };
-        for seg in &target.segs {
-            match seg {
-                PlaceSeg::Field(name, sp) => {
-                    cur = self.step_field(&cur, name, *sp);
-                    if self.unsupported.len() > prev_unsup {
-                        return;
-                    }
+        let Some(mut slot_ty) = self.t.binder_types.get(&root_binder).cloned() else {
+            self.note_unsupported("missing_binder_type", target.name_span);
+            return;
+        };
+        let mut write_backs: Vec<WriteBack> = Vec::new();
+        for (i, seg) in target.segs.iter().enumerate() {
+            let is_last = i + 1 == target.segs.len();
+            let (part_ty, unknown, at) = match seg {
+                PlaceSeg::Field(name, at) => {
+                    slot = self.step_field(&slot, name, *at);
+                    (self.field_ty(&slot_ty, name), "place_field_unknown", *at)
                 }
-                PlaceSeg::Index(ix) => {
-                    let ix_qty = self.walk_expr(ix);
+                PlaceSeg::Index(k) => {
+                    let key = (self.walk_expr(k), k.span);
                     if self.unsupported.len() > prev_unsup {
                         return;
                     }
-                    cur = self.step_index(&cur, Some((&ix_qty, ix.span)), ix.span, "index_set_trait");
-                    if self.unsupported.len() > prev_unsup {
-                        return;
+                    let val_ty = match self.index_val_ty(&slot_ty) {
+                        // The `Val` of a type variable is known from `v` alone.
+                        None if is_last => self.expr_ty(value.id, value.span),
+                        known => known,
+                    };
+                    if self.is_indexed_directly(&slot_ty) {
+                        slot = self.step_direct_index(&slot, (&key.0, key.1), k.span);
+                    } else if let (Some(val_ty), Some(key_ty)) =
+                        (&val_ty, self.expr_ty(k.id, k.span))
+                    {
+                        let step_span = Span::new(target.name_span.start, k.span.end);
+                        let args = [slot_ty, key_ty, val_ty.clone()];
+                        let container = (slot, step_span);
+                        slot = if op.is_some() || !is_last {
+                            let operands = [container.clone(), key.clone()];
+                            self.call_std_method("Index", "index", &args, &operands, None, step_span)
+                        } else {
+                            self.qualify(val_ty, None, value.span)
+                        };
+                        write_backs.push(WriteBack { args, container, key, slot: slot.clone() });
                     }
+                    (val_ty, "place_index_val_unknown", k.span)
                 }
+            };
+            if self.unsupported.len() > prev_unsup {
+                return;
             }
+            let Some(part_ty) = part_ty else {
+                self.note_unsupported(unknown, at);
+                return;
+            };
+            slot_ty = part_ty;
         }
+
         let val_qty = self.walk_expr(value);
         if self.unsupported.len() > prev_unsup {
             return;
         }
-        let rhs_qty = match op {
+        let written = match op {
             None => val_qty,
             Some(AssignOp::Add | AssignOp::Sub | AssignOp::Mul | AssignOp::Div) => {
-                let res =
-                    self.walk_trait_op(target.id, span, &[&cur, &val_qty], "binary_trait_fn_type");
-                if self.unsupported.len() > prev_unsup {
-                    return;
-                }
-                res
+                let operands = [(slot.clone(), target.span), (val_qty, value.span)];
+                self.call_inst_method(target.id, &operands, span)
             }
         };
-        self.fit(&rhs_qty, &cur, EdgeWhy::Assign(span), span);
+        if self.unsupported.len() > prev_unsup {
+            return;
+        }
+        self.fit(&written, &slot, EdgeWhy::Assign(span), span);
+        for WriteBack { args, container, key, slot } in write_backs.into_iter().rev() {
+            let at = container.1;
+            let operands = [container.clone(), key, (slot, at)];
+            let updated = self.call_std_method("IndexSet", "set_at", &args, &operands, None, at);
+            self.fit(&updated, &container.0, EdgeWhy::Assign(at), at);
+        }
     }
 
     /// The value a name resolves to once inference has redirected it by the
@@ -998,73 +1071,28 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Build and cache the declared summary of a constructor with fields on
-    /// first use. Returns `false` if building it reported an `Unsupported`.
-    fn ensure_ctor_summary(&mut self, ctor: CtorId, span: Span) -> bool {
-        let key = ValueRef::Ctor(ctor);
-        if self.summaries.contains_key(&key) {
+    /// Build and cache the declared summary of a library function, constructor
+    /// with fields, built-in, effect operation, or trait method on first use.
+    /// Returns `false` if building it reported an `Unsupported` or if `v` has
+    /// no declared summary to build here.
+    fn ensure_summary(&mut self, v: ValueRef, span: Span) -> bool {
+        if self.summaries.contains_key(&v) {
             return true;
         }
-        match build_ctor_summary(self.r, self.t, ctor, self.line(span)) {
+        let line = self.line(span);
+        let built = match v {
+            ValueRef::Def(d) if is_library_def(self.r, d) && self.r.def(d).kind == DefKind::Fn => {
+                build_lib_fn_summary(self.r, self.t, d, line)
+            }
+            ValueRef::Def(_) => return false,
+            ValueRef::Ctor(c) => build_ctor_summary(self.r, self.t, c, line),
+            ValueRef::Builtin(b) => build_builtin_summary(self.r, self.t, b, line),
+            ValueRef::Op(o) => build_op_summary(self.r, self.t, o, line),
+            ValueRef::Method(tr, mi) => build_method_summary(self.r, self.t, tr, mi, line),
+        };
+        match built {
             Ok(summary) => {
-                self.summaries.insert(key, summary);
-                true
-            }
-            Err(u) => {
-                self.unsupported.push(u);
-                false
-            }
-        }
-    }
-
-    /// Build and cache the declared summary of a library function on first
-    /// use. Returns `false` if building it reported an `Unsupported`.
-    fn ensure_lib_fn_summary(&mut self, d: DefId, span: Span) -> bool {
-        let key = ValueRef::Def(d);
-        if self.summaries.contains_key(&key) {
-            return true;
-        }
-        match build_lib_fn_summary(self.r, self.t, d, self.line(span)) {
-            Ok(summary) => {
-                self.summaries.insert(key, summary);
-                true
-            }
-            Err(u) => {
-                self.unsupported.push(u);
-                false
-            }
-        }
-    }
-
-    /// Build and cache the declared summary of a built-in function on first
-    /// use. Returns `false` if building it reported an `Unsupported`.
-    fn ensure_builtin_summary(&mut self, b: BuiltinId, span: Span) -> bool {
-        let key = ValueRef::Builtin(b);
-        if self.summaries.contains_key(&key) {
-            return true;
-        }
-        match build_builtin_summary(self.r, self.t, b, self.line(span)) {
-            Ok(summary) => {
-                self.summaries.insert(key, summary);
-                true
-            }
-            Err(u) => {
-                self.unsupported.push(u);
-                false
-            }
-        }
-    }
-
-    /// Build and cache the declared summary of an effect operation on first
-    /// use. Returns `false` if building it reported an `Unsupported`.
-    fn ensure_op_summary(&mut self, op: OpId, span: Span) -> bool {
-        let key = ValueRef::Op(op);
-        if self.summaries.contains_key(&key) {
-            return true;
-        }
-        match build_op_summary(self.r, self.t, op, self.line(span)) {
-            Ok(summary) => {
-                self.summaries.insert(key, summary);
+                self.summaries.insert(v, summary);
                 true
             }
             Err(u) => {
@@ -1100,9 +1128,10 @@ impl<'a> BodyWalker<'a> {
     /// The function an expression names, if it names one this pass has a
     /// summary or a record for: a definition of an earlier group, a library
     /// function, an ordinary built-in, a constructor with fields, an effect
-    /// operation (`op`, or `h.op` on a named handler), a member of the current
-    /// group, a local `fn`, or a `let` bound to one of these or to a lambda.
-    /// Both a use of the name and a `let` that aliases it read this.
+    /// operation (`op`, or `h.op` on a named handler), a trait method, a member
+    /// of the current group, a local `fn`, or a `let` bound to one of these or
+    /// to a lambda. Both a use of the name and a `let` that aliases it read
+    /// this.
     ///
     /// For `h.op` the base `h` is walked here, once, so a caller that gets a
     /// binding must not walk it again.
@@ -1170,24 +1199,17 @@ impl<'a> BodyWalker<'a> {
         span: Span,
         handle: Option<QTy>,
     ) -> Option<FnBinding> {
-        let has_summary = match v {
-            ValueRef::Def(_) if self.summaries.contains_key(&v) => true,
-            ValueRef::Def(d) if is_library_def(self.r, d) && self.r.def(d).kind == DefKind::Fn => {
-                self.ensure_lib_fn_summary(d, span)
-            }
-            ValueRef::Def(d) => {
-                let &callee = self.group.scc_defs.get(&d)?;
+        if let ValueRef::Def(d) = v {
+            if let Some(&callee) = self.group.scc_defs.get(&d) {
                 return Some(FnBinding {
                     target: FnTarget::Group { id: callee, val_expr_id: Some(id), is_local: false },
                     anns: Vec::new(),
                 });
             }
-            ValueRef::Ctor(c) => {
-                !self.r.ctor(c).fields.is_empty() && self.ensure_ctor_summary(c, span)
-            }
-            ValueRef::Builtin(b) => self.ensure_builtin_summary(b, span),
-            ValueRef::Op(o) => self.ensure_op_summary(o, span),
-            ValueRef::Method(..) => false,
+        }
+        let has_summary = match v {
+            ValueRef::Ctor(c) if self.r.ctor(c).fields.is_empty() => false,
+            _ => self.ensure_summary(v, span),
         };
         has_summary.then(|| FnBinding {
             target: FnTarget::PrevDef { target: v, val_expr_id: id, handle },
@@ -1255,8 +1277,9 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Extract `(key_qty, val_qty)` from the arguments of a prelude `Dict[k, v]`,
-    /// reporting `malformed_dict_type` if they do not hold two type entries.
+    /// Extract `(key_qty, val_qty)` from the arguments of a map type (`Dict` or
+    /// `SortedDict`), reporting `malformed_dict_type` if they do not hold two
+    /// type entries.
     fn dict_key_val(&mut self, args: &QArgs, span: Span) -> Option<(QTy, QTy)> {
         match (args.nodes.first(), args.nodes.get(1)) {
             (Some(QArg::Ty(k)), Some(QArg::Ty(v))) => Some((k.clone(), v.clone())),
@@ -1267,49 +1290,66 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Extract `(key_qty, val_qty)` from a qualified prelude `Dict[k, v]`,
-    /// returning `None` if `qty` is not a prelude `Dict`.
-    fn dict_parts(&mut self, qty: &QTy, span: Span) -> Option<(QTy, QTy)> {
-        match qty {
-            QTy::Con { con: TyCon::Adt(tid), args } if is_prelude_dict(self.r, *tid) => {
-                self.dict_key_val(args, span)
-            }
-            QTy::Plain
-            | QTy::Param(_)
-            | QTy::Fn { .. }
-            | QTy::Tuple(_)
-            | QTy::Array(_)
-            | QTy::Record(_)
-            | QTy::Con { .. } => None,
+    /// Hand a `Dict` the key of an entry, a lookup or a write. The `Dict` compares
+    /// it with the keys it holds, so its key type has an `Ord` goal here.
+    fn fit_dict_key(&mut self, key: (&QTy, Span), dict_key: &QTy, span: Span) {
+        self.fit(key.0, dict_key, EdgeWhy::DictKey(key.1), key.1);
+        self.meet_goal(dict_key, span);
+    }
+
+    /// Whether `[k]` on a `ty` goes to a part of it (an array or a prelude `Dict`).
+    /// On every other type it calls `Index` and `IndexSet`.
+    fn is_indexed_directly(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Con(TyCon::Array, _) => true,
+            Ty::Con(TyCon::Adt(tid), _) => is_prelude_dict(self.r, *tid),
+            _ => false,
         }
     }
 
-    /// Record flow of a stored key into a `Dict`'s key argument. Shared by
-    /// `Dict` literals and `Dict` place writes (`m[k] = v`).
-    fn fit_dict_key(&mut self, key_qty: &QTy, dict_key: &QTy, span: Span) {
-        self.fit(key_qty, dict_key, EdgeWhy::DictKey(span), span);
+    /// The type that `[k]` on a `ty` gives, however it is indexed. A type variable
+    /// has none here: only a bound says what it gives.
+    fn index_val_ty(&self, ty: &Ty) -> Option<Ty> {
+        self.t.assoc_type(self.r, self.r.trait_named("Index")?, "Val", ty)
     }
 
-    /// Step into an indexed container: array element or prelude `Dict` value
-    /// argument. When `stored_key` is `Some` (a place write), also fits the
-    /// key into the `Dict`'s key argument. Any other indexed type reports
-    /// `non_index_kind`.
-    fn step_index(
+    /// The type of the field `name` of a `base`. [`Self::step_field`] gives the
+    /// qualified one and reports a field that is not there.
+    fn field_ty(&mut self, base: &Ty, name: &str) -> Option<Ty> {
+        match base {
+            Ty::Tuple(items) => items.get(name.parse::<usize>().ok()?).cloned(),
+            Ty::Record(row) => {
+                let label = field_label(name);
+                row.row_parts().0.into_iter().find(|(l, _)| *l == label)?.1.pop()
+            }
+            Ty::Con(TyCon::Adt(tid), args) => {
+                let &ctor = self.r.ty(*tid).ctors.first()?;
+                let field = self.struct_field_index(ctor, name)?;
+                let Ty::Fn(fields, _, _) = &self.t.ctor_schemes.get(ctor.index())?.ty else {
+                    return None;
+                };
+                Some(fields.get(field)?.instantiate(args))
+            }
+            _ => None,
+        }
+    }
+
+    /// Step into a directly indexed container (`Array` element or prelude
+    /// `Dict` value). For a `Dict`, fits the lookup or written key into the
+    /// key argument and meets its `Ord` goal via [`Self::fit_dict_key`].
+    fn step_direct_index(
         &mut self,
         base_qty: &QTy,
-        stored_key: Option<(&QTy, Span)>,
+        key: (&QTy, Span),
         span: Span,
-        non_index_kind: &'static str,
     ) -> QTy {
         match base_qty {
             QTy::Array(elem) => (**elem).clone(),
             QTy::Con { con: TyCon::Adt(tid), args } if is_prelude_dict(self.r, *tid) => {
-                let Some((key, val)) = self.dict_key_val(args, span) else {
+                let Some((dict_key, val)) = self.dict_key_val(args, span) else {
                     return QTy::Plain;
                 };
-                if let Some((kq, kspan)) = stored_key {
-                    self.fit_dict_key(kq, &key, kspan);
-                }
+                self.fit_dict_key(key, &dict_key, span);
                 val
             }
             QTy::Plain
@@ -1318,7 +1358,7 @@ impl<'a> BodyWalker<'a> {
             | QTy::Tuple(_)
             | QTy::Record(_)
             | QTy::Con { .. } => {
-                self.note_unsupported(non_index_kind, span);
+                self.note_unsupported("index_shape_mismatch", span);
                 QTy::Plain
             }
         }
@@ -1568,12 +1608,11 @@ impl<'a> BodyWalker<'a> {
     pub fn walk_expr(&mut self, e: &Expr) -> QTy {
         match &e.kind {
             ExprKind::Int(_) | ExprKind::Float(_) => {
-                if let Some(proof) = self.t.proofs.get(&(e.id, UseAt::Expr)) {
-                    if !proof.steps.is_empty() {
-                        self.note_unsupported("literal_trait_impl", e.span);
-                    }
+                if self.t.insts.contains_key(&e.id) {
+                    self.call_inst_method(e.id, &[(QTy::Plain, e.span)], e.span)
+                } else {
+                    QTy::Plain
                 }
-                QTy::Plain
             }
             ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Unit => QTy::Plain,
             ExprKind::Break | ExprKind::Continue => QTy::Plain,
@@ -1644,68 +1683,38 @@ impl<'a> BodyWalker<'a> {
             ExprKind::Index(base, idx) => {
                 let prev_unsup = self.unsupported.len();
                 let mut base_qty = self.walk_expr(base);
-                let _ = self.walk_expr(idx);
+                let idx_qty = self.walk_expr(idx);
                 if self.unsupported.len() > prev_unsup {
                     return QTy::Plain;
                 }
-                if !self.t.part_reads.contains(&e.id) {
-                    self.note_unsupported("index_trait", e.span);
+                let Some(base_ty) = self.expr_ty(base.id, base.span) else {
                     return QTy::Plain;
-                }
-                if matches!(base_qty, QTy::Plain) {
-                    // A base with parts that never arrives (`(return 1)["k"]`,
-                    // `(return 1)[0]`) is read through the type recorded for it.
-                    let base_ty = self.t.expr_types.get(&base.id).cloned();
-                    let is_indexable = match &base_ty {
-                        Some(Ty::Con(TyCon::Array, _)) => true,
-                        Some(Ty::Con(TyCon::Adt(tid), _)) => is_prelude_dict(self.r, *tid),
-                        Some(
-                            Ty::Error
-                            | Ty::Var(_)
-                            | Ty::Rigid(_)
-                            | Ty::Gen(_)
-                            | Ty::Fn(..)
-                            | Ty::Tuple(_)
-                            | Ty::Record(_)
-                            | Ty::RowEmpty
-                            | Ty::RowExt(..)
-                            | Ty::Con(
-                                TyCon::Int
-                                | TyCon::Float
-                                | TyCon::I8
-                                | TyCon::I16
-                                | TyCon::I32
-                                | TyCon::F32
-                                | TyCon::U8
-                                | TyCon::U16
-                                | TyCon::U32
-                                | TyCon::U64
-                                | TyCon::Char
-                                | TyCon::Bytes
-                                | TyCon::Never
-                                | TyCon::Bool
-                                | TyCon::String
-                                | TyCon::Unit
-                                | TyCon::BF16
-                                | TyCon::F16
-                                | TyCon::Fin(_)
-                                | TyCon::Cont
-                                | TyCon::Cap(_)
-                                | TyCon::Tensor
-                                | TyCon::DynFin,
-                                _,
-                            ),
-                        )
-                        | None => false,
-                    };
-                    if let Some(bt) = base_ty.filter(|_| is_indexable) {
-                        base_qty = self.qualify(&bt, None, e.span);
+                };
+                if self.is_indexed_directly(&base_ty) {
+                    if matches!(base_qty, QTy::Plain) {
+                        // A base with parts that never arrives (`(return 1)["k"]`,
+                        // `(return 1)[0]`) is read through the type recorded for it.
+                        base_qty = self.qualify(&base_ty, None, e.span);
                         if self.unsupported.len() > prev_unsup {
                             return QTy::Plain;
                         }
                     }
+                    return self.step_direct_index(&base_qty, (&idx_qty, idx.span), e.span);
                 }
-                self.step_index(&base_qty, None, e.span, "index_non_array")
+                let Some(idx_ty) = self.expr_ty(idx.id, idx.span) else {
+                    return QTy::Plain;
+                };
+                let Some(res_ty) = self.expr_ty(e.id, e.span) else {
+                    return QTy::Plain;
+                };
+                self.call_std_method(
+                    "Index",
+                    "index",
+                    &[base_ty, idx_ty, res_ty],
+                    &[(base_qty, base.span), (idx_qty, idx.span)],
+                    Some(e.id),
+                    e.span,
+                )
             }
             ExprKind::Tuple(items) => {
                 if items.is_empty() {
@@ -1884,8 +1893,20 @@ impl<'a> BodyWalker<'a> {
                 QTy::Plain
             }
             ExprKind::Resume(args) => self.walk_resume(e, args),
-            ExprKind::Interp(_) => {
-                self.note_unsupported("interp_expr", e.span);
+            ExprKind::Interp(parts) => {
+                for part in parts {
+                    match part {
+                        InterpPart::Lit(_) => {}
+                        InterpPart::Expr { expr: x, .. } => {
+                            let xq = self.walk_expr(x);
+                            let Some(x_ty) = self.expr_ty(x.id, x.span) else {
+                                continue;
+                            };
+                            let part = [(xq, x.span)];
+                            self.call_std_method("Display", "display", &[x_ty], &part, None, x.span);
+                        }
+                    }
+                }
                 QTy::Plain
             }
             ExprKind::Try(x) => self.walk_try(e, x),
@@ -1902,16 +1923,29 @@ impl<'a> BodyWalker<'a> {
                 if self.unsupported.len() > prev_unsup {
                     return QTy::Plain;
                 }
-                let Some((key_qty, val_qty)) = self.dict_parts(&res, e.span) else {
-                    if self.unsupported.len() == prev_unsup {
-                        self.note_unsupported("dict_lit_non_dict", e.span);
+                let Some((key_qty, val_qty)) = (match &res {
+                    QTy::Con { con: TyCon::Adt(_), args } => self.dict_key_val(args, e.span),
+                    QTy::Plain
+                    | QTy::Param(_)
+                    | QTy::Fn { .. }
+                    | QTy::Tuple(_)
+                    | QTy::Array(_)
+                    | QTy::Record(_)
+                    | QTy::Con { .. } => {
+                        self.note_unsupported("malformed_dict_type", e.span);
+                        None
                     }
+                }) else {
                     return QTy::Plain;
                 };
+                if entries.is_empty() {
+                    // Without a key to hand over, the type has the goal by itself.
+                    self.meet_goal(&key_qty, e.span);
+                }
                 for (kx, vx) in entries {
                     let kq = self.walk_expr(kx);
                     let vq = self.walk_expr(vx);
-                    self.fit_dict_key(&kq, &key_qty, kx.span);
+                    self.fit_dict_key((&kq, kx.span), &key_qty, kx.span);
                     self.fit(&vq, &val_qty, EdgeWhy::DictVal(vx.span), vx.span);
                 }
                 res
@@ -1964,7 +1998,65 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    fn inst_summary(&mut self, summary: &Summary, args: &[Ty], use_sink: QId, span: Span) -> QTy {
+    /// Meet a trait goal of a use at the type `at`: it is reported if that type
+    /// names a function type, or has an effect row among its arguments (a
+    /// function in it may have that row).
+    ///
+    /// A method is read by its declaration in the trait. That is trusted to hold
+    /// for the library's impls and for built-in and derived instances, as the
+    /// declarations of the library's functions are, and an impl of the program is
+    /// reported before any body is walked. But a declaration knows nothing of the
+    /// impl that answers a goal, and the use is not linked with that impl's head:
+    /// which function inside `at` a method hands out or stores is not followed. A
+    /// type without a function has none to follow.
+    fn meet_goal(&mut self, at: &QTy, span: Span) {
+        if at.contains_fn() {
+            self.note_unsupported("trait_fn_type", span);
+        }
+    }
+
+    /// Meet the goals of scheme `sc` at a use with the type arguments `args`: one
+    /// at each type that a bound or an equation names, read as it stands there. A
+    /// bound on a record row is read as one on the record made of it. The first
+    /// report speaks for the use.
+    fn meet_scheme_goals(&mut self, sc: &Scheme, args: &[Ty], span: Span) {
+        let mut named: Vec<&Ty> = sc.bounds.iter().map(|(_, ty)| ty).collect();
+        for pred in &sc.preds {
+            match pred {
+                Pred::Trait(_, ty) => named.push(ty),
+                Pred::AssocEq(_, subject, _, ty) => named.extend([subject, ty]),
+                Pred::OneShot(_)
+                | Pred::ThreadSafe(_)
+                | Pred::Pure(_)
+                | Pred::Carries(..)
+                | Pred::Send(_)
+                | Pred::Data(_) => {}
+            }
+        }
+        let prev_unsup = self.unsupported.len();
+        for ty in named {
+            let ty = match zonk_ty(self.t, &ty.instantiate(args)) {
+                row @ (Ty::RowEmpty | Ty::RowExt(..)) => Ty::Record(Box::new(row)),
+                ty => ty,
+            };
+            let at = self.qualify(&ty, None, span);
+            self.meet_goal(&at, span);
+            if self.unsupported.len() > prev_unsup {
+                return;
+            }
+        }
+    }
+
+    /// A copy of `summary`, that of `target`, for a use with the type arguments
+    /// `args`, with the goals of its scheme met.
+    fn inst_summary(
+        &mut self,
+        target: ValueRef,
+        summary: &Summary,
+        args: &[Ty],
+        use_sink: QId,
+        span: Span,
+    ) -> QTy {
         let line = self.line(span);
         let mut ctx = QualCtx {
             r: self.r,
@@ -1977,7 +2069,12 @@ impl<'a> BodyWalker<'a> {
             decl_args: None,
         };
         match instantiate_summary(summary, args, span, &mut ctx, self.g) {
-            Ok(q) => q,
+            Ok(q) => {
+                if let Some(sc) = self.t.scheme_of(target) {
+                    self.meet_scheme_goals(sc, args, span);
+                }
+                q
+            }
             Err(u) => {
                 self.unsupported.push(u);
                 QTy::Plain
@@ -2027,7 +2124,7 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 };
                 let args: Vec<Ty> = match target {
-                    ValueRef::Def(_) | ValueRef::Op(_) => self
+                    ValueRef::Def(_) | ValueRef::Op(_) | ValueRef::Method(..) => self
                         .t
                         .insts
                         .get(&val_expr_id)
@@ -2039,9 +2136,8 @@ impl<'a> BodyWalker<'a> {
                         .get(&val_expr_id)
                         .map(|vs| zonk_tys(self.t, vs))
                         .unwrap_or_default(),
-                    _ => Vec::new(),
                 };
-                let copy = self.inst_summary(&summary, &args, copy_sink, use_span);
+                let copy = self.inst_summary(target, &summary, &args, copy_sink, use_span);
                 match handle {
                     Some(handle) => self.op_at_handle(copy, handle, use_span),
                     None => copy,
@@ -2131,7 +2227,7 @@ impl<'a> BodyWalker<'a> {
                 self.qualify(&ty, None, e.span)
             }
             ValueRef::Method(..) => {
-                self.note_unsupported("trait_method_value", e.span);
+                self.note_unsupported("method_without_summary", e.span);
                 QTy::Plain
             }
         }
@@ -2176,11 +2272,11 @@ impl<'a> BodyWalker<'a> {
         self.finish_call(Some(e.id), callee_qty, &arg_qtys, e.span)
     }
 
-    /// Shared tail of a call (direct call, pipe, `resume`, `with`, or the one
-    /// use of a handler clause): unwrap a continuation value if needed, check
-    /// arity, fit each argument into its parameter, link the callee's effect
-    /// row with the ambient row, add the callee's own qualifier into the
-    /// ambient, and return the result type.
+    /// Shared tail of a call (direct call, pipe, `resume`, `with`, a method
+    /// spelling via `call_method`, or the one use of a handler clause): unwrap
+    /// a continuation value if needed, check arity, fit each argument into its
+    /// parameter, link the callee's effect row with the ambient row, add the
+    /// callee's own qualifier into the ambient, and return the result type.
     fn finish_call(
         &mut self,
         call_id: Option<NodeId>,
@@ -2226,22 +2322,21 @@ impl<'a> BodyWalker<'a> {
         let lq = self.walk_expr(lhs);
         let rq = self.walk_expr(rhs);
         match op {
-            BinOp::And | BinOp::Or => QTy::Plain,
+            BinOp::And | BinOp::Or | BinOp::Mod => QTy::Plain,
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                if lq.contains_fn() || rq.contains_fn() {
-                    self.note_unsupported("binary_non_plain", e.span);
-                }
-                QTy::Plain
-            }
-            BinOp::Mod => {
-                // Floored `%` is a primitive `Int` operator (no trait instance).
-                if lq.contains_fn() || rq.contains_fn() {
-                    self.note_unsupported("binary_non_plain", e.span);
-                }
+                // Both sides have the one type they were compared at.
+                let Some(Ty::Fn(sides, _, _)) = self.t.insts.get(&e.id).map(|inst| &inst.ty) else {
+                    self.note_unsupported("op_missing_trait_inst", e.span);
+                    return QTy::Plain;
+                };
+                let (tr, method) =
+                    if matches!(op, BinOp::Eq | BinOp::Ne) { ("Eq", "eq") } else { ("Ord", "cmp") };
+                let operands = [(lq, lhs.span), (rq, rhs.span)];
+                self.call_std_method(tr, method, &sides[..1], &operands, Some(e.id), e.span);
                 QTy::Plain
             }
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Concat => {
-                self.walk_trait_op(e.id, e.span, &[&lq, &rq], "binary_trait_fn_type")
+                self.call_inst_method(e.id, &[(lq, lhs.span), (rq, rhs.span)], e.span)
             }
             BinOp::MatMul => {
                 self.note_unsupported("matmul", e.span);
@@ -2251,29 +2346,70 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    /// A call of a library trait's method that the program spells without naming
+    /// it: [`Self::call_method`] of `method` of `trait_name`.
+    fn call_std_method(
+        &mut self,
+        trait_name: &str,
+        method: &str,
+        args: &[Ty],
+        operands: &[(QTy, Span)],
+        call_id: Option<NodeId>,
+        span: Span,
+    ) -> QTy {
+        let found = self.r.trait_named(trait_name).and_then(|tr| {
+            let mi = self.r.trait_(tr).methods.iter().position(|m| m.name == method)?;
+            Some((tr, mi as u32))
+        });
+        let Some((tr, mi)) = found else {
+            self.note_unsupported("missing_trait_method", span);
+            return QTy::Plain;
+        };
+        self.call_method(tr, mi, args, operands, call_id, span)
+    }
+
     fn walk_unary(&mut self, e: &Expr, op: UnOp, inner: &Expr) -> QTy {
         let iq = self.walk_expr(inner);
         match op {
             UnOp::Not => QTy::Plain,
-            UnOp::Neg => self.walk_trait_op(e.id, e.span, &[&iq], "unary_trait_fn_type"),
+            UnOp::Neg => self.call_inst_method(e.id, &[(iq, inner.span)], e.span),
         }
     }
 
-    /// Check an operator resolved through a trait method (arithmetic, `++`,
-    /// unary `-`, or compound assignment `op=`): reject function-typed
-    /// operands, missing or non-method instances, and non-total trait methods,
-    /// then return the qualified result type from `insts[id]`.
-    fn walk_trait_op(
+    /// A call of method `mi` of `tr` that the program spells as an operator, a
+    /// literal, an index, a comparison, or an interpolation: a copy of the
+    /// method's declared summary at `args`, its goals met, then the shared tail
+    /// of any call.
+    fn call_method(
         &mut self,
-        id: NodeId,
+        tr: TraitId,
+        mi: u32,
+        args: &[Ty],
+        operands: &[(QTy, Span)],
+        call_id: Option<NodeId>,
         span: Span,
-        operands: &[&QTy],
-        fn_type_kind: &'static str,
     ) -> QTy {
-        if operands.iter().any(|q| q.contains_fn()) {
-            self.note_unsupported(fn_type_kind, span);
+        let v = ValueRef::Method(tr, mi);
+        if !self.ensure_summary(v, span) {
             return QTy::Plain;
         }
+        let summary = self.summaries[&v].clone();
+        let prev_unsup = self.unsupported.len();
+        let callee = self.inst_summary(v, &summary, args, self.must_finish, span);
+        if self.unsupported.len() > prev_unsup {
+            return QTy::Plain;
+        }
+        self.finish_call(call_id, callee, operands, span)
+    }
+
+    /// Read the trait method recorded in `Typed.insts` for `id` (an operator,
+    /// `op=`, or polymorphic literal) and call it via [`Self::call_method`].
+    fn call_inst_method(
+        &mut self,
+        id: NodeId,
+        operands: &[(QTy, Span)],
+        span: Span,
+    ) -> QTy {
         let Some(inst) = self.t.insts.get(&id) else {
             self.note_unsupported("op_missing_trait_inst", span);
             return QTy::Plain;
@@ -2282,32 +2418,8 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("op_missing_trait_inst", span);
             return QTy::Plain;
         };
-        let is_total = self
-            .r
-            .trait_(tr)
-            .methods
-            .get(mi as usize)
-            .is_some_and(|m| m.is_total);
-        if !is_total {
-            self.note_unsupported("op_non_total_trait", span);
-            return QTy::Plain;
-        }
-        let res_ty = match &inst.ty {
-            Ty::Fn(_, ret, _) => (**ret).clone(),
-            Ty::Var(_)
-            | Ty::Rigid(_)
-            | Ty::Gen(_)
-            | Ty::Con(..)
-            | Ty::Tuple(_)
-            | Ty::Record(_)
-            | Ty::RowEmpty
-            | Ty::RowExt(..)
-            | Ty::Error => {
-                self.note_unsupported("op_non_fn_inst", span);
-                return QTy::Plain;
-            }
-        };
-        self.qualify(&res_ty, None, span)
+        let args = inst.args.clone();
+        self.call_method(tr, mi, &args, operands, Some(id), span)
     }
 
     /// The declared scheme of `op`, or a report that there is none.

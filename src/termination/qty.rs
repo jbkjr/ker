@@ -590,7 +590,8 @@ pub struct QualCtx<'a> {
     /// Arguments of the enclosing declaration when qualifying a declaration
     /// that is read without a body: a declared constructor field
     /// (`declared_field`), an operand or the result of an effect operation
-    /// (`declared_op_type`), or the signature of a library function or built-in.
+    /// (`declared_op_type`), or the signature of a library function, built-in,
+    /// or trait method.
     pub decl_args: Option<&'a QArgs>,
 }
 
