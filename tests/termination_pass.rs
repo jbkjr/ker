@@ -4799,9 +4799,9 @@ fn named_parametric_handlers_and_unnamed_coexistence() {
 }
 
 #[test]
-fn operation_on_a_handle_that_never_arrives_is_reported_where_it_has_a_label() {
-    // `k` has the type of a handle only because it stands beside `h`. Its value
-    // never arrives, so there is no handle whose clauses the operation reaches.
+fn operation_on_a_handle_that_never_arrives_reads_recorded_handle_type() {
+    // `k` never arrives; it is qualified from its recorded handle type with no
+    // flow into it, so performing on `k` works without reporting a missing handle.
     for body in [
         "let f = fn() { let k = { return 2 }; let both = [h, k]; k.put(fn() { 1 }) }; f()",
         "let f = fn() { let t = ({ return 2 }, 1); let both = [t, (h, 1)]; t.0.put(fn() { 1 }) }; f()",
@@ -4813,8 +4813,7 @@ fn operation_on_a_handle_that_never_arrives_is_reported_where_it_has_a_label() {
              fn go() -> Int ! Throw[String] {{ handle {{ {body} }} as h {{ put(x) => resume(x()) }} }}\n"
         );
         let (_, s) = check_labels_off(&src);
-        let kinds: Vec<&str> = s.unsupported.iter().map(|u| u.kind).collect();
-        assert_eq!(kinds, vec!["cap_op_without_handle"], "for:\n{src}");
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
     }
 
     // A handle that is plain because of a form reported earlier gets no second
@@ -6199,7 +6198,6 @@ fn unsupported_forms_report_their_kinds() {
         ("type W = W(Int)\nimpl Display[W] { fn display(self) { while false {}; \"w\" } }\ntotal fn go() -> String { \"{W(1)}\" }", "impl_decl"),
         ("test \"p\" (x: Int) { x == x }\nfn go() -> Int { 1 }", "prop_decl"),
         ("fn go(x: a, y: a::Item) -> Int where Iterable[a] { let _ = (x, y); 1 }", "opaque_written_type"),
-        ("fn go() -> Int { ?x }", "hole_expr"),
         ("fn go(r: {f: (Int, () -> Int) -> Int}) -> Int { with r.f(x: 1); 2 }", "named_arg"),
     ];
     for (src, expected_kind) in cases {
@@ -6210,6 +6208,8 @@ fn unsupported_forms_report_their_kinds() {
             s
         );
     }
+    let (_, s_hole) = check_labels_off("fn go() -> Int { ?x }");
+    assert!(s_hole.is_accepted(), "expected hole to be accepted, got {s_hole:?}");
 }
 
 #[test]

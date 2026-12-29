@@ -781,6 +781,36 @@ impl<'a> BodyWalker<'a> {
         let _ = self.analyze_local_callable(&spec, None);
     }
 
+    /// Extract `(ret, row)` from `callee_id`'s recorded function or continuation
+    /// type, if present.
+    fn callee_fn_parts(&self, callee_id: NodeId) -> Option<(Ty, Ty)> {
+        let ty = zonk_ty(self.t, self.t.expr_types.get(&callee_id)?);
+        match ty {
+            Ty::Fn(_, ret, row) => Some((*ret, *row)),
+            Ty::Con(TyCon::Cont, mut args) => match args.drain(..).next()? {
+                Ty::Fn(_, ret, row) => Some((*ret, *row)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `callee_id`'s recorded type has result `Never`.
+    fn callee_returns_never(&self, callee_id: NodeId) -> bool {
+        self.callee_fn_parts(callee_id)
+            .is_some_and(|(ret, _)| matches!(zonk_ty(self.t, &ret), Ty::Con(TyCon::Never, _)))
+    }
+
+    /// Qualify an expression that never produces a value (`?name`, `return`,
+    /// `break`, `continue`, or a call whose callee has result `Never`) from its
+    /// recorded type, with no flow into it.
+    fn never_arrives(&mut self, e: &Expr) -> QTy {
+        let Some(ty) = self.expr_ty(e.id, e.span) else {
+            return QTy::Plain;
+        };
+        self.qualify(&ty, None, e.span)
+    }
+
     /// When standing directly inside a check, verify that calling `callee_id`
     /// performs no effect that the check does not handle; report
     /// `disallowed_in_check` if it does.
@@ -788,19 +818,10 @@ impl<'a> BodyWalker<'a> {
         if self.direct_check.is_none() {
             return true;
         }
-        let Some(ty) = self.t.expr_types.get(&callee_id) else {
+        let Some((_, row)) = self.callee_fn_parts(callee_id) else {
             return true;
         };
-        let ty = zonk_ty(self.t, ty);
-        let row = match &ty {
-            Ty::Fn(_, _, row) => row.as_ref(),
-            Ty::Con(TyCon::Cont, args) => match args.first() {
-                Some(Ty::Fn(_, _, row)) => row.as_ref(),
-                _ => return true,
-            },
-            _ => return true,
-        };
-        let (labels, _) = zonk_ty(self.t, row).row_parts();
+        let (labels, _) = zonk_ty(self.t, &row).row_parts();
         for (label, args) in labels {
             if !self.check_direct_effect_label(&label, &args, span) {
                 return false;
@@ -1756,11 +1777,19 @@ impl<'a> BodyWalker<'a> {
                 }
             }
             ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Unit => QTy::Plain,
-            ExprKind::Break | ExprKind::Continue => {
+            ExprKind::Break => {
                 if self.direct_check.as_ref().is_some_and(|dc| dc.loop_depth == 0) {
                     self.note_unsupported("disallowed_in_check", e.span);
+                    return QTy::Plain;
                 }
-                QTy::Plain
+                self.never_arrives(e)
+            }
+            ExprKind::Continue => {
+                if self.direct_check.as_ref().is_some_and(|dc| dc.loop_depth == 0) {
+                    self.note_unsupported("disallowed_in_check", e.span);
+                    return QTy::Plain;
+                }
+                self.never_arrives(e)
             }
             ExprKind::Var(_) | ExprKind::Ctor(_) => self.walk_var(e),
             ExprKind::Call(callee, args) => {
@@ -2018,7 +2047,7 @@ impl<'a> BodyWalker<'a> {
                     let target = self.ret_target.clone();
                     self.fit(&xq, &target, EdgeWhy::Return(e.span), e.span);
                 }
-                QTy::Plain
+                self.never_arrives(e)
             }
             ExprKind::Ascribe(x, te) => {
                 let xq = self.walk_expr(x);
@@ -2039,10 +2068,7 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("big_int", e.span);
                 QTy::Plain
             }
-            ExprKind::Hole(_) => {
-                self.note_unsupported("hole_expr", e.span);
-                QTy::Plain
-            }
+            ExprKind::Hole(_) => self.never_arrives(e),
             ExprKind::Handle(body, h) => self.walk_handle(e, body, h),
             ExprKind::Assert(cond) => {
                 self.walk_check(cond, CheckKind::Assert, cond.span);
@@ -2244,8 +2270,9 @@ impl<'a> BodyWalker<'a> {
     ///
     /// An operation of an effect without parameters has no label to hand over
     /// and asks nothing of `h`. One that has a label needs a handle to take it:
-    /// a plain `handle` (a value that never arrives) has none, which is reported
-    /// unless an earlier report already explains why the value is plain.
+    /// a plain `handle` here means the pass and inference disagree on the
+    /// handle's type, which is reported (`cap_op_without_handle`) unless an
+    /// earlier report already explains why the value is plain.
     fn op_at_handle(&mut self, op_copy: QTy, handle: &QTy, span: Span) -> QTy {
         match op_copy {
             QTy::Fn { row, .. } if !row.labels.is_empty() && matches!(handle, QTy::Plain) => {
@@ -2428,7 +2455,11 @@ impl<'a> BodyWalker<'a> {
         if !self.check_direct_effects(callee.id, e.span) {
             return QTy::Plain;
         }
-        self.finish_call(Some(e.id), callee_qty, &arg_qtys, e.span)
+        let ret = self.finish_call(Some(e.id), callee_qty, &arg_qtys, e.span);
+        if self.callee_returns_never(callee.id) {
+            return self.never_arrives(e);
+        }
+        ret
     }
 
     /// Shared tail of a call (direct call, pipe, `resume`, `with`, a method
