@@ -1980,6 +1980,10 @@ fn tag(f: a) -> Ph[a] { Ph(1) }
 fn go() -> Dict[Ph[total () -> Int], Int] { [tag(fn() { 1 }): 2] }
 ",
         "\
+type Ph[a] = Ph(Int) derive(Eq, Ord)
+fn go() -> Dict[Ph[total () -> Int], Int] { [:] }
+",
+        "\
 fn spin() -> Int { while false {}; 1 }
 type Ph[a] = Ph(Int) derive(Eq, Ord)
 fn tag(f: a) -> Ph[a] { Ph(1) }
@@ -6352,7 +6356,7 @@ fn a_use_of_a_generic_local_fn_meets_the_goals_of_its_scheme() {
             program(put, "let ys = put([fn() { 0 }], 0, spin); for f in ys { let _ = f() }; 1"),
             program(put, "let ys = put([0], 0, 1); for n in ys { let _ = n }; 1"),
         ),
-        // The scheme's subject has no function type here, only its `Val` has.
+        // A `Dict` that is read, and one that is written.
         (
             program(pick, "let d = [0: spin]; match pick(d, 0) { Some(f) => f(), None => 0 }"),
             program(pick, "let d = [0: 1]; match pick(d, 0) { Some(n) => n, None => 0 }"),
@@ -6424,6 +6428,28 @@ total fn tag(f: a) -> Ph[a] { Ph(1) }
                 assert_eq!(kinds, expected, "for:\n{src}");
             }
         }
+    }
+}
+
+#[test]
+fn a_goal_is_reported_where_an_equation_alone_names_a_function_type() {
+    // `m` is of a type variable of `go`, whose bound says what an index of it gives.
+    for (val, expected) in [("() -> Int", vec![("trait_fn_type", 3)]), ("Int", vec![])] {
+        let get = "fn get(x: a, k: j) -> v where Index[a, Key = j, Val = v] { index(x, k) }";
+        let go = format!("fn go(m: c) -> {val} where Index[c, Key = Int, Val = {val}] {{");
+        assert_eq!(reports(&format!("{go}\n  {get}\n  get(m, 0)\n}}\n")), expected, "local `get`, `Val = {val}`");
+        assert_eq!(reports(&format!("{get}\n{go}\n  get(m, 0)\n}}\n")), expected, "top-level `get`, `Val = {val}`");
+    }
+}
+
+#[test]
+fn a_bound_on_a_record_row_is_read_as_one_on_the_record_made_of_it() {
+    let same = "fn same(p: {x: Int | r}, q: {x: Int | r}) { p == q }";
+    let ph = "type Ph[a] = Ph(Int) derive(Eq)\nfn tag(f: a) -> Ph[a] { Ph(1) }";
+    for (arg, expected) in [("fn() { 1 }", vec![("trait_fn_type", 5)]), ("1", vec![])] {
+        let call = format!("same({{x: 1, y: tag({arg})}}, {{x: 1, y: tag({arg})}})");
+        assert_eq!(reports(&format!("{ph}\n{same}\nfn go() -> Bool {{\n  {call}\n}}\n")), expected, "{call}");
+        assert_eq!(reports(&format!("{ph}\nfn go() -> Bool {{\n  {same}\n  {call}\n}}\n")), expected, "{call}");
     }
 }
 
@@ -6544,6 +6570,17 @@ fn trait_indexing_and_multi_step_places_route_through_index_methods() {
         let (_, s) = check_labels_off(src);
         assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
     }
+}
+
+#[test]
+fn a_place_with_two_calls_of_index_reports_the_first_goal_it_meets() {
+    let program = |val: &str, new: &str| {
+        format!(
+            "fn go(d: SortedDict[Int, SortedDict[Int, {val}]]) -> SortedDict[Int, SortedDict[Int, {val}]] {{\n  var m = d\n  m[0][1] = {new}\n  m\n}}\n"
+        )
+    };
+    assert_eq!(reports(&program("() -> Int", "fn() { 1 }")), [("trait_fn_type", 3)]);
+    assert!(check_labels_off(&program("Int", "1")).1.is_accepted());
 }
 
 #[test]
