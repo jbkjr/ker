@@ -641,23 +641,73 @@ pub fn build_lib_fn_summary(
     )
 }
 
-/// Whether built-in `bf` is a specially checked scoped or domain-specific
-/// built-in whose termination rule is deferred (`callback_builtin`).
-pub fn is_special_builtin(bf: &BuiltinFn) -> bool {
-    matches!(
-        (bf.module, bf.name),
-        (Some("fs"), "open_read_dir" | "open_write_dir")
-            | (Some("device"), _)
-            | (Some("ad"), _)
-            | (Some("tensor"), "sized" | "refine_shape" | "window")
-            | (Some("ffi"), "close")
-    )
+/// How a specially checked built-in handles its callback argument, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallbackBuiltin {
+    /// Runs its last parameter during the call, returns its result, and
+    /// propagates its non-instanced effect labels (`tensor::sized`,
+    /// `refine_shape`, `window`; `fs::open_read_dir`, `open_write_dir`;
+    /// `device::open`).
+    RunLastInCall,
+    /// Runs its first parameter during the call (`ad::jvp`, `ad::vjp`), without
+    /// linking the callback's effect row because lowering refuses outer effects
+    /// on differentiated functions.
+    RunFirstInCall,
+    /// Returns a function whose execution counts as running parameter `usize`
+    /// (`ad::grad`, `ad::value_and_grad` for `0`; `device::compile` for `1`),
+    /// without linking the callback's effect row because lowering and kernel
+    /// checks refuse outer effects on differentiated or compiled functions.
+    RunInResult(usize),
+    /// Runs no callback and returns its sole argument unchanged
+    /// (`ad::stop_gradient`).
+    Identity,
+    /// Runs no Ker callback (`device::to_device`, `to_host`, `sync`, `info`;
+    /// `ffi::close`).
+    NoCallback,
+}
+
+/// Look up the callback rule for built-in `bf`, if it is handled from its
+/// recorded use type rather than a declared summary.
+pub fn callback_builtin(bf: &BuiltinFn) -> Option<CallbackBuiltin> {
+    match (bf.module?, bf.name) {
+        ("tensor", "sized" | "refine_shape" | "window")
+        | ("fs", "open_read_dir" | "open_write_dir")
+        | ("device", "open") => Some(CallbackBuiltin::RunLastInCall),
+        ("ad", "jvp" | "vjp") => Some(CallbackBuiltin::RunFirstInCall),
+        ("ad", "grad" | "value_and_grad") => Some(CallbackBuiltin::RunInResult(0)),
+        ("device", "compile") => Some(CallbackBuiltin::RunInResult(1)),
+        ("ad", "stop_gradient") => Some(CallbackBuiltin::Identity),
+        ("device", "to_device" | "to_host" | "sync" | "info") | ("ffi", "close") => {
+            Some(CallbackBuiltin::NoCallback)
+        }
+        _ => None,
+    }
+}
+
+/// Whether built-in `bf` with declared type `ty` belongs to a callback-checked
+/// module (`ad`, `device`, `ffi`, `fs`, or a public `tensor` built-in taking a
+/// function parameter) and must have an entry in [`callback_builtin`] instead
+/// of falling back to an ordinary declaration.
+pub fn requires_callback_entry(bf: &BuiltinFn, ty: &Ty) -> bool {
+    match bf.module {
+        Some("ad" | "device" | "ffi" | "fs") => true,
+        Some("tensor") if !bf.name.starts_with("__") => {
+            let mut has_fn = false;
+            if let Ty::Fn(ps, _, _) = ty {
+                for p in ps {
+                    p.walk(&mut |t| has_fn |= matches!(t, Ty::Fn(..)));
+                }
+            }
+            has_fn
+        }
+        _ => false,
+    }
 }
 
 /// Build the solved summary of an ordinary built-in function from its
 /// recorded scheme (`Typed.builtin_schemes`) and written marks
-/// (`Typed.written_builtins`). Specially checked built-ins report
-/// `callback_builtin`.
+/// (`Typed.written_builtins`). Built-ins handled by [`callback_builtin`], and
+/// unlisted built-ins in their modules, report `callback_builtin`.
 pub fn build_builtin_summary(
     r: &Resolved,
     t: &Typed,
@@ -667,9 +717,6 @@ pub fn build_builtin_summary(
     let Some(bf) = r.builtins.get(b.index()) else {
         return Err(Unsupported::new("missing_builtin", line));
     };
-    if is_special_builtin(bf) {
-        return Err(Unsupported::new("callback_builtin", line));
-    }
     // A private built-in is the library's own plumbing: its declared type
     // need not say where a value it is given ends up. Only the prelude can
     // name it, because `std` does not export its module, and the library
@@ -683,6 +730,9 @@ pub fn build_builtin_summary(
     let Some(sc) = t.builtin_schemes.get(b.index()) else {
         return Err(Unsupported::new("missing_builtin_scheme", line));
     };
+    if requires_callback_entry(bf, &sc.ty) {
+        return Err(Unsupported::new("callback_builtin", line));
+    }
     let WrittenTy::Fn { params: wparams, ret: wret, is_total, row: wrow } = wty else {
         return Err(Unsupported::new("builtin_non_fn", line));
     };
