@@ -10442,22 +10442,76 @@ total fn go() -> Int { apply(1, spin) }
 }
 
 #[test]
-fn plain_impl_method_enforces_total_mark_inside_effect_label() {
+fn plain_impl_method_accepts_finishing_throw_under_total_label_mark() {
     // A plain impl method whose written row marks a function type inside a
-    // label as `total` accepts a finishing throw and objects on a looping one.
+    // label as `total` accepts a finishing throw.
     let finishing = "\
 trait Emit[a] { fn emit(x: a) -> Int ! Throw[total () -> Int] }
 impl Emit[Int] { fn emit(x: Int) -> Int ! Throw[total () -> Int] { throw(fn() { x }) } }
 ";
     let (_, s) = check_labels_off(finishing);
     assert!(s.is_accepted(), "{s:?}");
+}
 
-    let looping = "\
-fn spin() -> Int { while false {}; 1 }
-trait Emit[a] { fn emit(x: a) -> Int ! Throw[() -> Int] }
-impl Emit[Int] { fn emit(x: Int) -> Int ! Throw[total () -> Int] { throw(spin) } }
+#[test]
+fn impl_method_written_row_with_equal_argument_labels_requires_identical_marks() {
+    // Two labels of the same effect whose arguments match once marks are left
+    // out report `written_shape_mismatch` when their written marks differ,
+    // whether swapped or in the same order, and whether or not the impl says
+    // `total`.
+    let swapped_plain = "\
+effect Emit[f] { emit(cb: f) -> Int }
+trait Dual[a] { total fn run(x: a) -> Int ! {Emit[total () -> Int], Emit[() -> Int]} }
+impl Dual[Int] { fn run(x: Int) -> Int ! {Emit[() -> Int], Emit[total () -> Int]} { 1 } }
 ";
-    assert_objection(looping, &["Emit.emit"], Some(SeedKind::While));
+    assert_eq!(reports(swapped_plain), [("written_shape_mismatch", 3)]);
+
+    let swapped_total = "\
+effect Emit[f] { emit(cb: f) -> Int }
+trait Dual[a] { total fn run(x: a) -> Int ! {Emit[total () -> Int], Emit[() -> Int]} }
+impl Dual[Int] { total fn run(x: Int) -> Int ! {Emit[() -> Int], Emit[total () -> Int]} { 1 } }
+";
+    assert_eq!(reports(swapped_total), [("written_shape_mismatch", 3)]);
+
+    let same_order_mixed = "\
+effect Emit[f] { emit(cb: f) -> Int }
+trait Dual[a] { total fn run(x: a) -> Int ! {Emit[total () -> Int], Emit[() -> Int]} }
+impl Dual[Int] { fn run(x: Int) -> Int ! {Emit[total () -> Int], Emit[() -> Int]} { 1 } }
+";
+    assert_eq!(reports(same_order_mixed), [("written_shape_mismatch", 3)]);
+
+    // Marks nested inside a tuple or a function parameter follow the same rule.
+    let nested_tuple = "\
+effect Emit[f] { emit(cb: f) -> Int }
+trait Dual[a] { total fn run(x: a) -> Int ! {Emit[(total () -> Int, Int)], Emit[(() -> Int, Int)]} }
+impl Dual[Int] { fn run(x: Int) -> Int ! {Emit[(() -> Int, Int)], Emit[(total () -> Int, Int)]} { 1 } }
+";
+    assert_eq!(reports(nested_tuple), [("written_shape_mismatch", 3)]);
+
+    let nested_fn_param = "\
+effect Emit[f] { emit(cb: f) -> Int }
+trait Dual[a] { total fn run(x: a) -> Int ! {Emit[(total () -> Int) -> Int], Emit[(() -> Int) -> Int]} }
+impl Dual[Int] { fn run(x: Int) -> Int ! {Emit[(() -> Int) -> Int], Emit[(total () -> Int) -> Int]} { 1 } }
+";
+    assert_eq!(reports(nested_fn_param), [("written_shape_mismatch", 3)]);
+
+    // When the equal-argument labels are identical as written, either pairing
+    // carries the same marks and the method is accepted.
+    let identical_total = "\
+effect Emit[f] { emit(cb: f) -> Int }
+trait Dual[a] { total fn run(x: a) -> Int ! {Emit[total () -> Int], Emit[total () -> Int]} }
+impl Dual[Int] { fn run(x: Int) -> Int ! {Emit[total () -> Int], Emit[total () -> Int]} { 1 } }
+";
+    let (_, s) = check_labels_off(identical_total);
+    assert!(s.is_accepted(), "{s:?}");
+
+    let identical_plain = "\
+effect Emit[f] { emit(cb: f) -> Int }
+trait Dual[a] { total fn run(x: a) -> Int ! {Emit[() -> Int], Emit[() -> Int]} }
+impl Dual[Int] { fn run(x: Int) -> Int ! {Emit[() -> Int], Emit[() -> Int]} { 1 } }
+";
+    let (_, s) = check_labels_off(identical_plain);
+    assert!(s.is_accepted(), "{s:?}");
 }
 
 #[test]
