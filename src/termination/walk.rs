@@ -5,9 +5,9 @@
 //! the operation clauses and `return` clause of a `handle` all go through the
 //! same preparation, body walk, and group-level summary closure. Each is judged
 //! by itself except a clause of a `handle`, whose marks belong to the function
-//! around it. Every match over `ExprKind`, `Stmt`, `PatKind`, and
-//! `ContractKind` is exhaustive with no wildcard arm so every unhandled
-//! construct reports an explicit `Unsupported`.
+//! around it. Every match over `ExprKind`, `Stmt`, and `PatKind` is exhaustive
+//! with no wildcard arm so every unhandled construct reports an explicit
+//! `Unsupported`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -773,27 +773,14 @@ impl<'a> BodyWalker<'a> {
     }
 
     /// Walk each contract clause of a function as a check. `ret` is the value
-    /// the function gives back, which an `ensures` reads as `result`.
+    /// the function gives back, which an `ensures` reads as `result`. Each
+    /// clause has a `result` id of its own, so the name can stay bound.
     fn walk_contracts(&mut self, contracts: &[Contract], ret: &QTy) {
         for c in contracts {
-            let binds_result = match c.kind {
-                ContractKind::Ensures | ContractKind::SpecEnsures => true,
-                ContractKind::Requires | ContractKind::SpecRequires | ContractKind::Decreases => {
-                    false
-                }
-            };
-            let prev_result = binds_result.then(|| self.env.insert(c.result_id, ret.clone()));
-            self.walk_check(&c.expr, CheckKind::Contract(c.kind), c.expr.span);
-            if let Some(old) = prev_result {
-                match old {
-                    Some(q) => {
-                        self.env.insert(c.result_id, q);
-                    }
-                    None => {
-                        self.env.remove(&c.result_id);
-                    }
-                }
+            if c.kind.is_ensures() {
+                self.env.insert(c.result_id, ret.clone());
             }
+            self.walk_check(&c.expr, CheckKind::Contract(c.kind), c.expr.span);
         }
     }
 
