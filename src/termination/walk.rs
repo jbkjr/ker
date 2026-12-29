@@ -28,11 +28,11 @@ use super::qty::{
     qualify_args, qualify_effect_row, qualify_ty, zonk_ty, zonk_tys, ArgsOf, Dir, ELabel, ERow,
     OpSlot, QArg, QArgs, QRow, QTy, QualCtx,
 };
-use super::sub::{link_effect_row, sub, AmbientRow};
+use super::sub::{link_effect_row, sub, sub_effect_row, AmbientRow};
 use super::summary::{
     allocate_copy, build_builtin_summary, build_ctor_summary, build_lib_fn_summary,
-    build_method_summary, build_op_summary, collect_interface_slots, instantiate_summary, Slot,
-    Summary,
+    build_method_summary, build_op_summary, callback_builtin, collect_interface_slots,
+    instantiate_summary, CallbackBuiltin, Slot, Summary,
 };
 use super::{is_library_def, Unsupported};
 
@@ -136,6 +136,9 @@ pub enum FnTarget {
     PrevDef { target: ValueRef, val_expr_id: NodeId, handle: Option<QTy> },
     /// Callable in the current group (top-level peer, local `fn`, or `let`-lambda).
     Group { id: CallableId, val_expr_id: Option<NodeId>, is_local: bool },
+    /// Specially checked built-in whose callback flow is read from its recorded
+    /// use type (`Typed.insts`) on each use.
+    CallbackBuiltin { rule: CallbackBuiltin, val_expr_id: NodeId },
 }
 
 /// Type annotation written on a `let`-bound function or lambda, re-applied
@@ -1433,12 +1436,12 @@ impl<'a> BodyWalker<'a> {
     }
 
     /// The function an expression names, if it names one this pass has a
-    /// summary or a record for: a definition of an earlier group, a library
-    /// function, an ordinary built-in, a constructor with fields, an effect
-    /// operation (`op`, or `h.op` on a named handler), a trait method, a member
-    /// of the current group, a local `fn`, or a `let` bound to one of these or
-    /// to a lambda. Both a use of the name and a `let` that aliases it read
-    /// this.
+    /// summary, callback rule, or record for: a definition of an earlier
+    /// group, a library function, a built-in, a constructor with fields, an
+    /// effect operation (`op`, or `h.op` on a named handler), a trait method, a
+    /// member of the current group, a local `fn`, or a `let` bound to one of
+    /// these or to a lambda. Both a use of the name and a `let` that aliases
+    /// it read this.
     ///
     /// For `h.op` the base `h` is walked here, once, so a caller that gets a
     /// binding must not walk it again.
@@ -1510,6 +1513,14 @@ impl<'a> BodyWalker<'a> {
             if let Some(&callee) = self.group.scc_defs.get(&d) {
                 return Some(FnBinding {
                     target: FnTarget::Group { id: callee, val_expr_id: Some(id), is_local: false },
+                    anns: Vec::new(),
+                });
+            }
+        }
+        if let ValueRef::Builtin(b) = v {
+            if let Some(rule) = self.r.builtins.get(b.index()).and_then(callback_builtin) {
+                return Some(FnBinding {
+                    target: FnTarget::CallbackBuiltin { rule, val_expr_id: id },
                     anns: Vec::new(),
                 });
             }
@@ -2413,6 +2424,87 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    /// Build a fresh qualified function type for one use of a specially checked
+    /// built-in from its recorded use type (`Typed.insts`) and link its
+    /// callback parameter according to `rule`:
+    /// - `RunLastInCall`: callback's own qualifier flows into the built-in's
+    ///   own, callback's result flows into the built-in's result, and the
+    ///   callback's non-instanced effect labels link with their partners in
+    ///   the built-in's row.
+    /// - `RunFirstInCall`: callback's own qualifier flows into the built-in's
+    ///   own.
+    /// - `RunInResult(idx)`: parameter `idx`'s own qualifier flows into the
+    ///   own qualifier of the function returned by the built-in (ignoring any
+    ///   written `total` on the built-in's declared return type).
+    /// - `Identity`: sole parameter flows into the result.
+    /// - `NoCallback`: no callback edges.
+    fn instantiate_callback_builtin(
+        &mut self,
+        rule: CallbackBuiltin,
+        val_expr_id: NodeId,
+        span: Span,
+    ) -> QTy {
+        let Some(ty) = self.t.insts.get(&val_expr_id).map(|i| i.ty.clone()) else {
+            self.note_unsupported("missing_builtin_inst", span);
+            return QTy::Plain;
+        };
+        let prev_unsup = self.unsupported.len();
+        let qty = self.qualify(&ty, None, span);
+        if self.unsupported.len() > prev_unsup {
+            return QTy::Plain;
+        }
+        let QTy::Fn { ref params, ref ret, own, ref row } = qty else {
+            self.note_unsupported("builtin_non_fn", span);
+            return QTy::Plain;
+        };
+        match rule {
+            CallbackBuiltin::RunLastInCall => {
+                let Some(QTy::Fn { ret: cb_ret, own: cb_own, row: cb_row, .. }) = params.last()
+                else {
+                    self.note_unsupported("callback_builtin_shape", span);
+                    return QTy::Plain;
+                };
+                self.g.edge(*cb_own, own, EdgeWhy::Call(span));
+                self.fit(cb_ret, ret, EdgeWhy::Ret(span), span);
+                if let Err(kind) = sub_effect_row(
+                    cb_row,
+                    row,
+                    Dir::Forward,
+                    &self.t.param_flow,
+                    EdgeWhy::Call(span),
+                    self.g,
+                ) {
+                    self.note_unsupported(kind, span);
+                }
+            }
+            CallbackBuiltin::RunFirstInCall => {
+                let Some(QTy::Fn { own: cb_own, .. }) = params.first() else {
+                    self.note_unsupported("callback_builtin_shape", span);
+                    return QTy::Plain;
+                };
+                self.g.edge(*cb_own, own, EdgeWhy::Call(span));
+            }
+            CallbackBuiltin::RunInResult(idx) => {
+                let (Some(QTy::Fn { own: cb_own, .. }), QTy::Fn { own: ret_own, .. }) =
+                    (params.get(idx), ret.as_ref())
+                else {
+                    self.note_unsupported("callback_builtin_shape", span);
+                    return QTy::Plain;
+                };
+                self.g.edge(*cb_own, *ret_own, EdgeWhy::Call(span));
+            }
+            CallbackBuiltin::Identity => {
+                let Some(arg) = params.first() else {
+                    self.note_unsupported("callback_builtin_shape", span);
+                    return QTy::Plain;
+                };
+                self.fit(arg, ret, EdgeWhy::Ret(span), span);
+            }
+            CallbackBuiltin::NoCallback => {}
+        }
+        qty
+    }
+
     fn instantiate_fn_binding(&mut self, binding: &FnBinding, use_span: Span) -> QTy {
         let copy_sink = binding
             .anns
@@ -2460,6 +2552,9 @@ impl<'a> BodyWalker<'a> {
                     (None, _) => Vec::new(),
                 };
                 self.use_group_callable(id, &args, copy_sink, use_span)
+            }
+            FnTarget::CallbackBuiltin { rule, val_expr_id } => {
+                self.instantiate_callback_builtin(*rule, *val_expr_id, use_span)
             }
         };
         for ann in &binding.anns {

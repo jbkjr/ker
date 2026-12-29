@@ -8,11 +8,12 @@
 //!   (`check_labels_off`).
 
 use ker::driver::{self, Checked};
-use ker::resolve::STD_PRIVATE_SUB;
+use ker::ids::BuiltinId;
+use ker::resolve::{BuiltinFn, STD_PRIVATE_SUB};
 use ker::termination::graph::{Graph, QId, SeedKind};
 use ker::termination::qty::{qualify_ty, QArgs, QTy, QualCtx};
 use ker::termination::solve::NestedSinks;
-use ker::termination::summary::build_builtin_summary;
+use ker::termination::summary::{build_builtin_summary, callback_builtin, requires_callback_entry};
 use ker::termination::walk::CallableId;
 use ker::termination::{self, CheckResult};
 use ker::types::{Ty, TyCon};
@@ -2166,17 +2167,43 @@ total fn go() -> Int {
 }
 
 #[test]
-fn deferred_library_and_dict_forms_report_unsupported() {
-    let cases = [
-        ("fn go() { let g = ad::grad(fn(x: Float) { x }); let _ = g(1.0) }", "callback_builtin"),
-    ];
-    for (src, expected_kind) in cases {
+fn ad_gradients_and_device_compile_run_target_when_result_is_called() {
+    for src in [
+        "fn go() { let g = ad::grad(fn(x: Float) { x }); let _ = g(1.0) }\n",
+        "total fn sq(x: Tensor[Float, Fin[2]]) -> Float { x[0] * x[0] }\ntotal fn t(x: Tensor[Float, Fin[2]]) -> Tensor[Float, Fin[2]] { ad::grad(sq)(x) }\n",
+        "fn loss(x: Tensor[Float, Fin[2]]) -> Float { while false {}; 1.0 }\ntotal fn t(x: Tensor[Float, Fin[2]]) -> Int { let g = ad::grad(loss); 1 }\n",
+        "fn loss(x: Tensor[Float, Fin[2]]) -> Float { while false {}; 1.0 }\nfn u(x: Tensor[Float, Fin[2]]) -> Tensor[Float, Fin[2]] { ad::grad(loss)(x) }\n",
+        "total fn sq(x: Tensor[Float, Fin[2]]) -> Float { x[0] * x[0] }\ntotal fn t(x: Tensor[Float, Fin[2]]) -> Float { let (l, _) = ad::value_and_grad(sq)(x); l }\n",
+        "fn loss(x: Tensor[Float, Fin[2]]) -> Float { while false {}; 1.0 }\ntotal fn sq(x: Tensor[Float, Fin[2]]) -> Float { x[0] * x[0] }\ntotal fn t(x: Tensor[Float, Fin[2]]) -> Tensor[Float, Fin[2]] { let g = ad::grad; let _ = g(loss); g(sq)(x) }\n",
+        "@kernel\ntotal fn step(x: Tensor[Float, Fin[2]]) -> Tensor[Float, Fin[2]] { x }\ntotal fn t(x: Tensor[Float, Fin[2]]) -> Tensor[Float, Fin[2]] ! {DeviceOpen, Throw[DeviceError]} {\n  with gpu <- device::open(\"reference\")\n  let _ = device::info(gpu)\n  let k = device::compile(gpu, step)\n  let dx = device::to_device(gpu, x)\n  let dy = k(dx)\n  device::sync(gpu)\n  device::to_host(gpu, dy)\n}\n",
+    ] {
         let (_, s) = check_labels_off(src);
-        assert!(
-            s.unsupported.iter().any(|u| u.kind == expected_kind),
-            "expected unsupported `{expected_kind}` for:\n{src}\ngot {:?}",
-            s
-        );
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+    }
+
+    for (src, owners) in [
+        (
+            "fn loss(x: Tensor[Float, Fin[2]]) -> Float { while false {}; 1.0 }\ntotal fn t(x: Tensor[Float, Fin[2]]) -> Tensor[Float, Fin[2]] { ad::grad(loss)(x) }\n",
+            &["t"][..],
+        ),
+        (
+            "fn loss(x: Tensor[Float, Fin[2]]) -> Float { while false {}; 1.0 }\ntotal fn t(x: Tensor[Float, Fin[2]]) -> Float { let (l, _) = ad::value_and_grad(loss)(x); l }\n",
+            &["t"][..],
+        ),
+        (
+            "fn loss(x: Tensor[Float, Fin[2]]) -> Float { while false {}; 1.0 }\ntotal fn t(k, x: Tensor[Float, Fin[2]]) { let y: Tensor[Float, Fin[2]] = ad::grad(k)(x); y }\ntotal fn g(x: Tensor[Float, Fin[2]]) -> Tensor[Float, Fin[2]] { t(loss, x) }\n",
+            &["g"][..],
+        ),
+        (
+            "fn loss(x: Tensor[Float, Fin[2]]) -> Float { while false {}; 1.0 }\nfn need(k: total (Tensor[Float, Fin[2]]) -> Tensor[Float, Fin[2]]) -> Int { 1 }\nfn u() -> Int { need(ad::grad(loss)) }\n",
+            &["u"][..],
+        ),
+        (
+            "fn spin() -> Int { while false {}; 1 }\ntotal fn t(x: Tensor[Float, Fin[2]]) -> Tensor[Float, Fin[2]] { ad::grad(fn(y: Tensor[Float, Fin[2]]) { let _ = spin(); y[0] })(x) }\n",
+            &["t"][..],
+        ),
+    ] {
+        assert_objection(src, owners, Some(SeedKind::While));
     }
 }
 
@@ -2189,10 +2216,151 @@ fn private_builtins_report_and_every_other_builtin_has_a_summary_or_a_kind() {
         let name = format!("{}::{}", bf.module.unwrap_or(""), bf.name);
         if bf.module == Some(STD_PRIVATE_SUB) {
             assert_eq!(kind, Some("private_builtin"), "{name}");
+        } else if callback_builtin(bf).is_some() {
+            assert_eq!(kind, Some("callback_builtin"), "{name}");
         } else {
-            assert!(matches!(kind, None | Some("callback_builtin")), "{name}: {kind:?}");
+            assert_eq!(kind, None, "{name}: {kind:?}");
         }
     }
+}
+
+#[test]
+fn callback_builtins_run_in_call_and_respect_handed_in() {
+    for src in [
+        "total fn t(xs: Array[Float]) -> Int { tensor::sized(xs, fn(x) { 1 }) }\n",
+        "total fn t(x: Tensor[Float, Fin[4]]) -> Int { with y <- tensor::window(x, 0, 2); 1 }\n",
+        "total fn t(p: String) -> Int ! {FS, Throw[IoError]} { fs::open_read_dir(p, fn(d) { 1 }) }\n",
+        "total fn sq(x: Tensor[Float, Fin[2]]) -> Float { x[0] * x[0] }\ntotal fn t(x: Tensor[Float, Fin[2]]) -> Float { let (l, _) = ad::jvp(sq, x, x); l }\n",
+        "total fn sq(x: Tensor[Float, Fin[2]]) -> Float { x[0] * x[0] }\ntotal fn t(x: Tensor[Float, Fin[2]]) -> Float { let (l, _) = ad::vjp(sq, x, 1.0); l }\n",
+        "total fn t(xs: Array[Float], k: () -> Int ! e) -> Int ! e { tensor::sized(xs, fn(x) { k() }) }\ntotal fn g() -> Int { t([1.0], fn() { 1 }) }\n",
+        "total fn t() -> Int ! {DeviceOpen, Throw[DeviceError]} { device::open(\"reference\", fn(g) { 1 }) }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+    }
+
+    for (src, owners) in [
+        (
+            "fn spin() -> Int { while false {}; 1 }\ntotal fn t(xs: Array[Float]) -> Int { tensor::sized(xs, fn(x) { spin() }) }\n",
+            &["t"][..],
+        ),
+        (
+            "fn spin() -> Int { while false {}; 1 }\ntotal fn t(x: Tensor[Float, Fin[4]]) -> Int { with y <- tensor::window(x, 0, 2); spin() }\n",
+            &["t"][..],
+        ),
+        (
+            "fn spin() -> Int { while false {}; 1 }\ntotal fn t(p: String) -> Int ! {FS, Throw[IoError]} { fs::open_read_dir(p, fn(d) { spin() }) }\n",
+            &["t"][..],
+        ),
+        (
+            "fn loss(x: Tensor[Float, Fin[2]]) -> Float { while false {}; 1.0 }\ntotal fn t(x: Tensor[Float, Fin[2]]) -> Float { let (l, _) = ad::jvp(loss, x, x); l }\n",
+            &["t"][..],
+        ),
+        (
+            "fn loss(x: Tensor[Float, Fin[2]]) -> Float { while false {}; 1.0 }\ntotal fn t(x: Tensor[Float, Fin[2]]) -> Float { let (l, _) = ad::vjp(loss, x, 1.0); l }\n",
+            &["t"][..],
+        ),
+        (
+            "fn spin() -> Int { while false {}; 1 }\nfn cb(x: Tensor[Float, k]) -> Int { spin() }\ntotal fn t(xs: Array[Float]) -> Int { tensor::sized(xs, fn(x) { cb(x) }) }\n",
+            &["t"][..],
+        ),
+        (
+            "fn spin() -> Int { while false {}; 1 }\ntotal fn t(xs: Array[Float], k: () -> Int ! e) -> Int ! e { tensor::sized(xs, fn(x) { k() }) }\ntotal fn g() -> Int { t([1.0], spin) }\n",
+            &["g"][..],
+        ),
+        (
+            "fn spin() -> Int { while false {}; 1 }\ntotal fn t() -> Int ! {DeviceOpen, Throw[DeviceError]} { device::open(\"reference\", fn(g) { spin() }) }\n",
+            &["t"][..],
+        ),
+    ] {
+        assert_objection(src, owners, Some(SeedKind::While));
+    }
+}
+
+#[test]
+fn callback_builtins_propagate_returned_values_and_effect_labels() {
+    for src in [
+        "fn spin() -> Int { while false {}; 1 }\ntotal fn t(xs: Array[Float]) -> Int { let f = tensor::sized(xs, fn(x) { spin }); 1 }\n",
+        "total fn t(xs: Array[Float]) -> Int { match attempt(fn() { tensor::sized(xs, fn(x) { throw(fn() { 2 }); 1 }) }) { Ok(x) => x, Err(g) => g() } }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+    }
+
+    for (src, owners) in [
+        (
+            "fn spin() -> Int { while false {}; 1 }\ntotal fn t(xs: Array[Float]) -> Int { let f = tensor::sized(xs, fn(x) { spin }); f() }\n",
+            &["t"][..],
+        ),
+        (
+            "fn spin() -> Int { while false {}; 1 }\nfn u(xs: Array[Float]) -> Int { let f: total () -> Int = tensor::refine_shape(xs, (1, 2), fn(x) { spin }); f() }\n",
+            &["u"][..],
+        ),
+        (
+            "fn spin() -> Int { while false {}; 1 }\ntotal fn t(xs: Array[Float]) -> Int { match attempt(fn() { tensor::sized(xs, fn(x) { throw(spin); 1 }) }) { Ok(x) => x, Err(g) => g() } }\n",
+            &["t"][..],
+        ),
+    ] {
+        assert_objection(src, owners, Some(SeedKind::While));
+    }
+}
+
+#[test]
+fn stop_gradient_preserves_qualifier_and_all_five_modules_are_covered() {
+    let ok = "total fn t(x: Float) -> Float { ad::stop_gradient(x) }\n";
+    let (_, s_ok) = check_labels_off(ok);
+    assert!(s_ok.is_accepted(), "expected accepted, got {:?}", s_ok);
+
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntotal fn t(x: Float) -> Float { ad::stop_gradient(to_float(spin())) }\n",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntotal fn t() -> Int { ad::stop_gradient(spin)() }\n",
+        &["t"],
+        Some(SeedKind::While),
+    );
+
+    let (checked, _) = check_labels_off("fn main() -> Int { 0 }\n");
+    let (r, t) = (&checked.resolved, &checked.typed);
+    for bf in &r.builtins {
+        if matches!(bf.module, Some("ad" | "device" | "ffi" | "fs" | "tensor")) {
+            let in_table = callback_builtin(bf).is_some();
+            let has_decl = build_builtin_summary(r, t, bf.id, 1).is_ok();
+            assert!(
+                in_table ^ has_decl,
+                "{}::{}: expected exactly one of callback table or ordinary summary",
+                bf.module.unwrap_or(""),
+                bf.name
+            );
+        }
+    }
+
+    let plain_fn = Ty::Fn(vec![Ty::int()], Box::new(Ty::int()), Box::new(Ty::RowEmpty));
+    let cb_fn = Ty::Fn(vec![plain_fn.clone()], Box::new(Ty::int()), Box::new(Ty::RowEmpty));
+    for module in ["ad", "device", "ffi", "fs"] {
+        let synthetic = BuiltinFn {
+            id: BuiltinId(0),
+            name: "unlisted",
+            module: Some(module),
+            sig: "(Int) -> Int",
+            bounds: &[],
+            doc: "",
+        };
+        assert_eq!(callback_builtin(&synthetic), None);
+        assert!(requires_callback_entry(&synthetic, &plain_fn));
+    }
+    let synthetic_tensor_cb = BuiltinFn {
+        id: BuiltinId(0),
+        name: "unlisted_cb",
+        module: Some("tensor"),
+        sig: "((Int) -> Int) -> Int",
+        bounds: &[],
+        doc: "",
+    };
+    assert_eq!(callback_builtin(&synthetic_tensor_cb), None);
+    assert!(requires_callback_entry(&synthetic_tensor_cb, &cb_fn));
 }
 
 #[test]
@@ -2494,35 +2662,27 @@ fn main() ! Console { println(\"x\") }
 }
 
 #[test]
-fn with_over_special_builtins_reports_unsupported() {
-    let cases = [
-        (
-            "\
-fn go() {
-    with _d <- fs::open_read_dir(\".\")
-    1
-}
-",
-            "callback_builtin",
-        ),
-        (
-            "\
-fn go() -> Int {
-    with _t <- tensor::sized([1.0, 2.0])
-    1
-}
-",
-            "callback_builtin",
-        ),
-    ];
-    for (src, expected_kind) in cases {
+fn with_over_scoped_builtins_runs_rest_as_callback() {
+    for src in [
+        "fn go() -> Int ! {ReadFS, Throw[IoError]} {\n    with _d <- fs::open_read_dir(\".\")\n    1\n}\n",
+        "fn go() -> Int {\n    with _t <- tensor::sized([1.0, 2.0])\n    1\n}\n",
+        "total fn t(xs: Array[Float]) -> Int { with x <- tensor::sized(xs); 1 }\n",
+        "total fn t(p: String) -> Int ! {FS, Throw[IoError]} { with d <- fs::open_write_dir(p); 2 }\n",
+    ] {
         let (_, s) = check_labels_off(src);
-        assert!(
-            s.unsupported.iter().any(|u| u.kind == expected_kind),
-            "expected unsupported `{expected_kind}` for:\n{src}\ngot {:?}",
-            s
-        );
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
     }
+
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntotal fn t(xs: Array[Float]) -> Int { with x <- tensor::sized(xs); let f: total () -> Int = spin; f() + spin() }\n",
+        &["<with>", "t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntotal fn t(p: String) -> Int ! {FS, Throw[IoError]} { with d <- fs::open_read_dir(p); spin() }\n",
+        &["t"],
+        Some(SeedKind::While),
+    );
 }
 
 fn objections_of(src: &str) -> Vec<(String, usize)> {
