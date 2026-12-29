@@ -403,6 +403,7 @@ pub fn any_diverge_label_in_typed(t: &Typed) -> bool {
         found
     }
     t.schemes.values().any(|s| ty_has_div(&s.ty))
+        || t.local_fn_schemes.values().any(|s| ty_has_div(&zonk_ty(t, &s.ty)))
         || t.expr_types.values().any(ty_has_div)
         || t.binder_types.values().any(ty_has_div)
         || t.pat_types.values().any(ty_has_div)
