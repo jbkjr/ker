@@ -3,6 +3,7 @@
 //! Reads `Resolved` and `Typed` (including recorded written types and loop
 //! sites) without mutating either.
 
+pub mod goals;
 pub mod graph;
 pub mod judge;
 pub mod qty;
@@ -26,14 +27,15 @@ use crate::resolve::{
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{Kind, Pred, Scheme, Ty, DIVERGE};
 
+use goals::{names_fn_in_bounds, ty_carries_fn};
 use graph::{EdgeWhy, Graph, LoopReach, QId, SeedInfo, SeedKind, SummaryOrigin};
 use judge::{judge_owner, Objection, OwnerKind};
 use qty::{identity, qualify_ty, zonk_ty, zonk_tys, QArg, QArgs, QTy, QualCtx};
 use solve::{close_group, NestedSinks};
 use summary::{init_decl_params, read_method_decl, solve_summary, Summary};
 use walk::{
-    check_scheme_goals, meet_goal_at_ty, owner_is_closed, prepare_callable, BodyWalker, CallableId,
-    CallableSpec, GroupState, PreparedCallable, Returns, SpecBody, SpecParam, SpecParamTypes, SpecRow,
+    owner_is_closed, prepare_callable, BodyWalker, CallableId, CallableSpec, GroupState,
+    PreparedCallable, Returns, SpecBody, SpecParam, SpecParamTypes, SpecRow,
 };
 
 /// A language construct that the termination pass does not yet have a rule for.
@@ -346,8 +348,8 @@ fn spec_of_def<'a>(
                 .schemes
                 .get(&d)
                 .ok_or_else(|| Unsupported::new("missing_scheme", name_line))?;
-            if matches!(walked, WalkedDef::Fn(..)) {
-                check_own_scheme_goals(r, t, sources, sc, None, di.source, f.name_span)?;
+            if matches!(walked, WalkedDef::Fn(..)) && names_fn_in_bounds(r, t, sc) {
+                return Err(Unsupported::new("trait_fn_type", name_line));
             }
             let gvs = def_generic_vars(t, d);
             let BodySig { param_tys, ret_ty, row_ty, own_params } =
@@ -553,36 +555,6 @@ fn spec_of_def<'a>(
             })
         }
     }
-}
-
-/// Check that a scheme's own bounds and equations, and `impl_head` where the
-/// scheme is an impl's, name no function type or effect-row argument before a
-/// body is read.
-fn check_own_scheme_goals(
-    r: &Resolved,
-    t: &Typed,
-    sources: &SourceMap,
-    sc: &Scheme,
-    impl_head: Option<&Ty>,
-    source: SourceId,
-    span: Span,
-) -> Result<(), Unsupported> {
-    let empty_gen = HashMap::new();
-    let mut ctx = QualCtx {
-        r,
-        t,
-        gen_map: &empty_gen,
-        must_finish: QId::FINISHES,
-        source,
-        span,
-        line: sources.get(source).line_col(span.start).line,
-        decl_args: None,
-    };
-    let mut g = Graph::new();
-    if let Some(head) = impl_head {
-        meet_goal_at_ty(head, &mut ctx, &mut g)?;
-    }
-    check_scheme_goals(sc, None, &mut ctx, &mut g)
 }
 
 /// Result of preparing, registering, and walking one group of callables.
@@ -843,8 +815,11 @@ impl<'a> PassCtx<'a> {
             return Err(Unsupported::new("missing_impl_decl", imp_line));
         };
         // Check the impl's head and its own bounds and equations before reading any method.
-        let head = Some(&head_sc.ty);
-        check_own_scheme_goals(self.r, self.t, self.sources, head_sc, head, imp_source, impl_decl.ty.span())?;
+        let head_line = self.line(imp_source, impl_decl.ty.span());
+        if ty_carries_fn(self.r, self.t, &head_sc.ty) || names_fn_in_bounds(self.r, self.t, head_sc)
+        {
+            return Err(Unsupported::new("trait_fn_type", head_line));
+        }
 
         let ti = self.r.trait_(tr);
         let impl_ctx = ImplDeclCtx {

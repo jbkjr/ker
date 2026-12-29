@@ -22,14 +22,15 @@ use crate::infer::{
 };
 use crate::resolve::{DefKind, LocalId, Res, Resolved, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
-use crate::types::{field_label, label_base, Kind, Pred, Scheme, Ty, TyCon};
+use crate::types::{field_label, label_base, Kind, Scheme, Ty, TyCon};
 
+use super::goals::{meet_goals, names_fn_in_bounds, scheme_goals, use_args_to_qargs, Goal};
 use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::judge::{CheckKind, OwnerKind};
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, head_ty, identity,
     is_ignored_effect_label, qualify_args, qualify_effect_row, qualify_ty, zonk_ty, zonk_tys,
-    ArgsOf, Dir, ELabel, ERow, OpSlot, QArg, QArgs, QRow, QTy, QualCtx,
+    ArgsOf, Dir, ELabel, ERow, OpSlot, QArg, QArgs, QRow, QTy, QualCtx, UseArgs,
 };
 use super::sub::{link_effect_row, sub, sub_effect_row, AmbientRow};
 use super::summary::{
@@ -993,27 +994,27 @@ impl<'a> BodyWalker<'a> {
         let Some(collections) = self.t.prop_collections.get(&def) else {
             return;
         };
-        let mut ctx = QualCtx {
-            r: self.r,
-            t: self.t,
-            gen_map: &self.gen_map,
-            must_finish: self.must_finish,
-            source: self.source,
-            span: prop_span,
-            line: self.line(prop_span),
-            decl_args: None,
+        let Some(ord_tr) = self.r.trait_named("Ord") else {
+            self.note_unsupported("missing_trait", prop_span);
+            return;
         };
         for coll in collections {
             let key_ty = match coll {
-                Ty::Con(_, args) if !args.is_empty() => &args[0],
+                Ty::Con(_, args) if !args.is_empty() => zonk_ty(self.t, &args[0]),
                 _ => {
                     // Net: no program is known to reach this.
                     self.note_unsupported("malformed_prop_collection", prop_span);
                     return;
                 }
             };
-            if let Err(u) = meet_goal_at_ty(key_ty, &mut ctx, self.g) {
-                self.unsupported.push(u);
+            let prev_unsup = self.unsupported.len();
+            let key_qty = self.qualify(&key_ty, None, prop_span);
+            if self.unsupported.len() > prev_unsup {
+                return;
+            }
+            let goal = Goal { tr: ord_tr, ty: key_ty, at: key_qty, assoc: Vec::new() };
+            self.meet_goals(vec![goal], self.must_finish, prop_span);
+            if self.unsupported.len() > prev_unsup {
                 return;
             }
         }
@@ -1183,20 +1184,20 @@ impl<'a> BodyWalker<'a> {
             decl_args: None,
         };
         let rec = &self.group.callables[callee.0];
-        let is_generic = !rec.own_params.is_empty();
+        let own_params = rec.own_params.clone();
+        let is_generic = !own_params.is_empty();
         let scheme = match rec.origin {
             SummaryOrigin::Def(d) => self.t.schemes.get(&d),
             SummaryOrigin::Local(binder) => self.t.local_fn_schemes.get(&binder),
             SummaryOrigin::Value(v) => self.t.scheme_of(v),
         };
-        match allocate_copy(&rec.interface, &rec.slots, &rec.own_params, inst_args, &mut ctx, self.g)
-        {
-            Ok((qty, fresh_slots, _use_args)) => {
+        match allocate_copy(&rec.interface, &rec.slots, &own_params, inst_args, &mut ctx, self.g) {
+            Ok((qty, fresh_slots, use_args)) => {
                 self.group.callables[callee.0].has_use = true;
                 self.group.uses.push(RecordedUse { callee, fresh_slots, sink: use_sink, span });
                 match scheme {
                     Some(sc) => {
-                        self.meet_scheme_goals(sc, Some(inst_args), span);
+                        self.meet_scheme_goals(sc, &own_params, inst_args, &use_args, use_sink, span);
                     }
                     None if is_generic => self.note_unsupported("missing_scheme", span),
                     None => {}
@@ -1478,7 +1479,7 @@ impl<'a> BodyWalker<'a> {
                         known => known,
                     };
                     if self.is_indexed_directly(&slot_ty) {
-                        slot = self.step_direct_index(&slot, (&key.0, key.1), k.span);
+                        slot = self.step_direct_index(&slot_ty, &slot, (&key.0, key.1), k.span);
                     } else if let (Some(val_ty), Some(key_ty)) =
                         (&val_ty, self.expr_ty(k.id, k.span))
                     {
@@ -1764,11 +1765,33 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    /// Extract argument 0 (the key type) from the recorded type of a `Dict` or
+    /// `SortedDict`, reporting `malformed_dict_type` if absent.
+    fn dict_key_ty(&mut self, dict_ty: &Ty, span: Span) -> Option<Ty> {
+        match zonk_ty(self.t, dict_ty) {
+            Ty::Con(TyCon::Adt(_), args) if !args.is_empty() => Some(args[0].clone()),
+            _ => {
+                self.note_unsupported("malformed_dict_type", span);
+                None
+            }
+        }
+    }
+
+    /// Meet the `Ord` goal of a `Dict`'s key type at its recorded type and nodes.
+    fn meet_dict_key_goal(&mut self, key_ty: &Ty, dict_key: &QTy, span: Span) {
+        let Some(ord) = self.r.trait_named("Ord") else {
+            self.note_unsupported("missing_trait_method", span);
+            return;
+        };
+        let goal = Goal { tr: ord, ty: key_ty.clone(), at: dict_key.clone(), assoc: Vec::new() };
+        self.meet_goals(vec![goal], self.must_finish, span);
+    }
+
     /// Hand a `Dict` the key of an entry, a lookup or a write. The `Dict` compares
     /// it with the keys it holds, so its key type has an `Ord` goal here.
-    fn fit_dict_key(&mut self, key: (&QTy, Span), dict_key: &QTy, span: Span) {
+    fn fit_dict_key(&mut self, key: (&QTy, Span), key_ty: &Ty, dict_key: &QTy, span: Span) {
         self.fit(key.0, dict_key, EdgeWhy::DictKey(key.1), key.1);
-        self.meet_goal(dict_key, span);
+        self.meet_dict_key_goal(key_ty, dict_key, span);
     }
 
     /// Whether `[k]` on a `ty` goes to a part of it (an array or a prelude `Dict`).
@@ -1813,6 +1836,7 @@ impl<'a> BodyWalker<'a> {
     /// key argument and meets its `Ord` goal via [`Self::fit_dict_key`].
     fn step_direct_index(
         &mut self,
+        base_ty: &Ty,
         base_qty: &QTy,
         key: (&QTy, Span),
         span: Span,
@@ -1823,7 +1847,10 @@ impl<'a> BodyWalker<'a> {
                 let Some((dict_key, val)) = self.dict_key_val(args, span) else {
                     return QTy::Plain;
                 };
-                self.fit_dict_key(key, &dict_key, span);
+                let Some(key_ty) = self.dict_key_ty(base_ty, span) else {
+                    return QTy::Plain;
+                };
+                self.fit_dict_key(key, &key_ty, &dict_key, span);
                 val
             }
             QTy::Plain
@@ -2028,7 +2055,8 @@ impl<'a> BodyWalker<'a> {
 
     fn walk_local_fn(&mut self, f: &FnDecl) {
         if let Some(sc) = self.t.local_fn_schemes.get(&f.id) {
-            if !self.meet_scheme_goals(sc, None, f.name_span) {
+            if names_fn_in_bounds(self.r, self.t, sc) {
+                self.note_unsupported("trait_fn_type", f.name_span);
                 self.env.insert(f.id, QTy::Plain);
                 return;
             }
@@ -2192,7 +2220,7 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 };
                 if self.is_indexed_directly(&base_ty) {
-                    return self.step_direct_index(&base_qty, (&idx_qty, idx.span), e.span);
+                    return self.step_direct_index(&base_ty, &base_qty, (&idx_qty, idx.span), e.span);
                 }
                 let Some(idx_ty) = self.expr_ty(idx.id, idx.span) else {
                     return QTy::Plain;
@@ -2424,14 +2452,17 @@ impl<'a> BodyWalker<'a> {
                 }) else {
                     return QTy::Plain;
                 };
+                let Some(key_ty) = self.dict_key_ty(&res_ty, e.span) else {
+                    return QTy::Plain;
+                };
                 if entries.is_empty() {
                     // Without a key to hand over, the type has the goal by itself.
-                    self.meet_goal(&key_qty, e.span);
+                    self.meet_dict_key_goal(&key_ty, &key_qty, e.span);
                 }
                 for (kx, vx) in entries {
                     let kq = self.walk_expr(kx);
                     let vq = self.walk_expr(vx);
-                    self.fit_dict_key((&kq, kx.span), &key_qty, kx.span);
+                    self.fit_dict_key((&kq, kx.span), &key_ty, &key_qty, kx.span);
                     self.fit(&vq, &val_qty, EdgeWhy::DictVal(vx.span), vx.span);
                 }
                 res
@@ -2481,33 +2512,45 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Meet a trait goal of a use at `at` via [`meet_goal`].
-    fn meet_goal(&mut self, at: &QTy, span: Span) {
-        if let Err(u) = meet_goal(at, self.line(span)) {
+    /// Meet trait goals of a use via [`meet_goals`].
+    fn meet_goals(&mut self, goals: Vec<Goal>, sink: QId, span: Span) {
+        if let Err(u) = meet_goals(goals, sink, self.line(span)) {
             self.unsupported.push(u);
         }
     }
 
-    /// Meet the goals of scheme `sc` via [`check_scheme_goals`]: at a use with
-    /// the type arguments `args`, or as written in `sc` when `args` is `None`.
-    /// Returns whether every goal was met.
-    fn meet_scheme_goals(&mut self, sc: &Scheme, args: Option<&[Ty]>, span: Span) -> bool {
+    /// Build the goals of scheme `sc` at the copy's own arguments (`use_args`)
+    /// and meet them against `use_sink`.
+    fn meet_scheme_goals(
+        &mut self,
+        sc: &Scheme,
+        own_params: &[(u32, Kind)],
+        args: &[Ty],
+        use_args: &UseArgs,
+        use_sink: QId,
+        span: Span,
+    ) {
+        let line = self.line(span);
+        let decl_args = match use_args_to_qargs(own_params, use_args, line, self.g) {
+            Ok(d) => d,
+            Err(u) => {
+                self.unsupported.push(u);
+                return;
+            }
+        };
         let mut ctx = QualCtx {
             r: self.r,
             t: self.t,
             gen_map: &self.gen_map,
-            must_finish: self.must_finish,
+            must_finish: use_sink,
             source: self.source,
             span,
-            line: self.line(span),
+            line,
             decl_args: None,
         };
-        match check_scheme_goals(sc, args, &mut ctx, self.g) {
-            Ok(()) => true,
-            Err(u) => {
-                self.unsupported.push(u);
-                false
-            }
+        match scheme_goals(sc, args, &decl_args, &mut ctx, self.g) {
+            Ok(goals) => self.meet_goals(goals, use_sink, span),
+            Err(u) => self.unsupported.push(u),
         }
     }
 
@@ -2533,10 +2576,10 @@ impl<'a> BodyWalker<'a> {
             decl_args: None,
         };
         match instantiate_summary(summary, args, span, &mut ctx, self.g) {
-            Ok((q, _use_args)) => {
+            Ok((q, use_args)) => {
                 match self.t.scheme_of(target) {
                     Some(sc) => {
-                        self.meet_scheme_goals(sc, Some(args), span);
+                        self.meet_scheme_goals(sc, &summary.params, args, &use_args, use_sink, span);
                     }
                     None if summary.params.is_empty() => {}
                     None => self.note_unsupported("missing_scheme", span),
@@ -3900,69 +3943,6 @@ impl<'a> BodyWalker<'a> {
         }
         QTy::Plain
     }
-}
-
-/// Meet a trait goal at `at`: report `trait_fn_type` if `at` carries a
-/// qualifier (a function type, or an effect-row argument whose type may hold a
-/// function with that row).
-///
-/// A trait method is read by its declaration at every use. The library's impls
-/// and built-in or derived instances are trusted by declaration, and every impl
-/// method and default body of the program is walked and fitted into its trait
-/// declaration. Because a declaration knows nothing of the impl that answers a
-/// goal, and uses are not linked with an impl's head or associated types here,
-/// any goal at a type carrying a qualifier is reported. An instance derived for
-/// a type selects impls at the type's parts, which the goal does not show, so an
-/// impl whose own head carries a qualifier is reported as well.
-pub fn meet_goal(at: &QTy, line: usize) -> Result<(), Unsupported> {
-    if at.contains_fn() {
-        Err(Unsupported::new("trait_fn_type", line))
-    } else {
-        Ok(())
-    }
-}
-
-/// Meet a trait goal at the recorded type `ty`: the type is settled
-/// (`zonk_ty`), a bare row is read as the record made of it, and the qualified
-/// type is passed to [`meet_goal`].
-pub fn meet_goal_at_ty(ty: &Ty, ctx: &mut QualCtx<'_>, g: &mut Graph) -> Result<(), Unsupported> {
-    let ty = match zonk_ty(ctx.t, ty) {
-        row @ (Ty::RowEmpty | Ty::RowExt(..)) => Ty::Record(Box::new(row)),
-        ty => ty,
-    };
-    let at = qualify_ty(&ty, None, ctx, g)?;
-    meet_goal(&at, ctx.line)
-}
-
-/// Check every type named by the bounds and equations of `sc`, instantiated
-/// with `args` at a use or checked as written in `sc` when `args` is `None`,
-/// via [`meet_goal_at_ty`]. Stops at the first report.
-pub fn check_scheme_goals(
-    sc: &Scheme,
-    args: Option<&[Ty]>,
-    ctx: &mut QualCtx<'_>,
-    g: &mut Graph,
-) -> Result<(), Unsupported> {
-    let mut named: Vec<&Ty> = sc.bounds.iter().map(|(_, ty)| ty).collect();
-    for pred in &sc.preds {
-        match pred {
-            Pred::Trait(_, ty) => named.push(ty),
-            Pred::AssocEq(_, subject, _, ty) => named.extend([subject, ty]),
-            Pred::OneShot(_)
-            | Pred::ThreadSafe(_)
-            | Pred::Pure(_)
-            | Pred::Carries(..)
-            | Pred::Send(_)
-            | Pred::Data(_) => {}
-        }
-    }
-    for ty in named {
-        match args {
-            Some(args) => meet_goal_at_ty(&ty.instantiate(args), ctx, g)?,
-            None => meet_goal_at_ty(ty, ctx, g)?,
-        }
-    }
-    Ok(())
 }
 
 /// An effect label as a value: a handle of the effect, without an instance.
