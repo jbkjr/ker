@@ -21,7 +21,7 @@ use crate::span::{SourceId, SourceMap};
 use crate::types::{Ty, DIVERGE};
 
 use graph::{Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
-use judge::{judge_owner, Objection};
+use judge::{judge_owner, Objection, OwnerKind};
 use qty::{zonk_ty, zonk_tys, QTy};
 use solve::{close_group, NestedSinks};
 use sub::AmbientRow;
@@ -197,11 +197,11 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
     }
 
     out.objections.sort_by(|a, b| {
-        (a.owner_source, a.owner_span.start, a.owner_span.end, a.owner_name.as_str()).cmp(&(
+        (a.owner_source, a.owner_span.start, a.owner_span.end, a.owner_name()).cmp(&(
             b.owner_source,
             b.owner_span.start,
             b.owner_span.end,
-            b.owner_name.as_str(),
+            b.owner_name(),
         ))
     });
 
@@ -256,7 +256,7 @@ fn spec_of_def<'a>(
 
             Ok(CallableSpec {
                 origin: SummaryOrigin::Def(d),
-                name: &f.name,
+                owner: OwnerKind::Fn(f.name.clone()),
                 name_span: f.name_span,
                 source: di.source,
                 params: f.params.iter().map(SpecParam::Decl).collect(),
@@ -362,6 +362,8 @@ fn analyze_scc(
             let_fn_bindings: HashMap::new(),
             resume_handlers: HashMap::new(),
             ctor_field_index: HashMap::new(),
+            direct_check: None,
+            check_local_vars: None,
             unsupported: &mut out.unsupported,
         };
         walker.walk_callable_body(cid, spec, prep);
@@ -389,7 +391,7 @@ fn analyze_scc(
         if let Some(obj) = judge_owner(
             &loops,
             targets,
-            &rec.name,
+            &rec.owner,
             rec.source,
             rec.name_span,
             sources,

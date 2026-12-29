@@ -634,6 +634,14 @@ impl<'a> QualCtx<'a> {
     }
 }
 
+/// Whether an effect row label is ignored when matching or checking effects
+/// (`Diverge`, `Foreign~unsync`, and captured-`var` local state).
+pub fn is_ignored_effect_label(r: &Resolved, label: &str) -> bool {
+    let local_state_base = label_base(&r.effect(r.local_state_effect).label).0;
+    let base = label_base(label).0;
+    base == DIVERGE || base == FOREIGN_UNSYNC || base == local_state_base
+}
+
 /// Read an effect row into its unnamed labels with arguments and its row
 /// variable.
 ///
@@ -655,11 +663,7 @@ pub fn qualify_effect_row(
     g: &mut Graph,
 ) -> Result<ERow, Unsupported> {
     let (mut labels, tail) = row.row_parts();
-    let local_state_base = label_base(&ctx.r.effect(ctx.r.local_state_effect).label).0;
-    labels.retain(|(l, _)| {
-        let base = label_base(l).0;
-        base != DIVERGE && base != FOREIGN_UNSYNC && base != local_state_base
-    });
+    labels.retain(|(l, _)| !is_ignored_effect_label(ctx.r, l));
 
     if let Some(wr) = written {
         if labels.len() < wr.labels.len() {

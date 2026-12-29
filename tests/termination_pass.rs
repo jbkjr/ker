@@ -41,7 +41,7 @@ fn check_with_labels(src: &str) -> (Checked, CheckResult) {
 }
 
 fn owner_names(res: &CheckResult) -> Vec<String> {
-    res.objections.iter().map(|o| o.owner_name.clone()).collect()
+    res.objections.iter().map(|o| o.owner_name().to_string()).collect()
 }
 
 #[test]
@@ -56,7 +56,7 @@ total fn looper() -> Int {
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
     let o = &s.objections[0];
-    assert_eq!(o.owner_name, "looper");
+    assert_eq!(o.owner_name(), "looper");
     assert_eq!(o.owner_line, 1);
     assert_eq!(o.seed.kind, SeedKind::While);
     assert_eq!(o.seed_line, 2);
@@ -92,7 +92,7 @@ total fn run(flag: Bool) -> Int {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "run");
+    assert_eq!(s.objections[0].owner_name(), "run");
     assert_eq!(s.objections[0].owner_line, 5);
     assert_eq!(s.objections[0].seed.kind, SeedKind::While);
     assert_eq!(s.objections[0].seed_line, 2);
@@ -155,7 +155,7 @@ fn caller() {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "caller");
+    assert_eq!(s.objections[0].owner_name(), "caller");
     assert_eq!(s.objections[0].owner_line, 8);
     assert_eq!(s.objections[0].seed.kind, SeedKind::While);
     assert_eq!(s.objections[0].seed_line, 2);
@@ -192,7 +192,7 @@ total fn run(cb: () -> Int) -> Int {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "run");
+    assert_eq!(s.objections[0].owner_name(), "run");
     assert_eq!(s.objections[0].seed.kind, SeedKind::WrittenFn);
     assert_eq!(s.objections[0].seed_line, 1);
 }
@@ -214,7 +214,7 @@ fn caller() {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "caller");
+    assert_eq!(s.objections[0].owner_name(), "caller");
     assert_eq!(s.objections[0].seed.kind, SeedKind::While);
     assert_eq!(s.objections[0].seed_line, 2);
 }
@@ -233,7 +233,7 @@ total fn outer() -> Int {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected only inner to object: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "inner");
+    assert_eq!(s.objections[0].owner_name(), "inner");
     assert_eq!(s.objections[0].owner_line, 2);
     assert_eq!(s.objections[0].seed.kind, SeedKind::While);
     assert_eq!(s.objections[0].seed_line, 3);
@@ -282,7 +282,7 @@ fn caller() {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "caller");
+    assert_eq!(s.objections[0].owner_name(), "caller");
     assert_eq!(s.objections[0].seed.kind, SeedKind::While);
     assert_eq!(s.objections[0].seed_line, 2);
 }
@@ -370,7 +370,7 @@ total fn go() -> Int {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "go");
+    assert_eq!(s.objections[0].owner_name(), "go");
     assert_eq!(s.objections[0].seed.kind, SeedKind::While);
     assert_eq!(s.objections[0].seed_line, 2);
 }
@@ -390,7 +390,7 @@ total fn go() -> Int {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "go");
+    assert_eq!(s.objections[0].owner_name(), "go");
     assert_eq!(s.objections[0].seed.kind, SeedKind::While);
     assert_eq!(s.objections[0].seed_line, 2);
 }
@@ -418,7 +418,7 @@ total fn go() -> Int {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "go");
+    assert_eq!(s.objections[0].owner_name(), "go");
     assert_eq!(s.objections[0].seed.kind, SeedKind::Recursion);
 }
 
@@ -437,7 +437,7 @@ total fn run_pure(t: PureTask) -> Int {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected only run_plain to object: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "run_plain");
+    assert_eq!(s.objections[0].owner_name(), "run_plain");
     assert_eq!(s.objections[0].seed.kind, SeedKind::WrittenFn);
 }
 
@@ -881,7 +881,7 @@ fn objects_when_loop_reaches_closed_total_fn_through_chained_tuple_closures() {
     let (_, res) = check_labels_off(&src);
     assert!(res.unsupported.is_empty(), "unexpected unsupported: {:?}", res.unsupported);
     assert_eq!(res.objections.len(), 1, "expected 1 objection: {:?}", res.objections);
-    assert_eq!(res.objections[0].owner_name, "t");
+    assert_eq!(res.objections[0].owner_name(), "t");
     assert_eq!(res.objections[0].seed.kind, SeedKind::While);
     assert_eq!(res.objections[0].seed_line, 1);
 }
@@ -2491,7 +2491,7 @@ fn go() -> Int {
 fn objections_of(src: &str) -> Vec<(String, usize)> {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}\nfor:\n{src}", s.unsupported);
-    s.objections.iter().map(|o| (o.owner_name.clone(), o.seed_line)).collect()
+    s.objections.iter().map(|o| (o.owner_name().to_string(), o.seed_line)).collect()
 }
 
 /// A `total fn go` whose body is `depth` nested `with`s around `innermost`.
@@ -2824,7 +2824,7 @@ fn assert_accepted(src: &str) {
 fn assert_objection(src: &str, expected_owners: &[&str], expected_seed: Option<SeedKind>) {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported for:\n{src}\ngot {:?}", s);
-    let mut got: Vec<&str> = s.objections.iter().map(|o| o.owner_name.as_str()).collect();
+    let mut got: Vec<&str> = s.objections.iter().map(|o| o.owner_name()).collect();
     got.sort_unstable();
     let mut want: Vec<&str> = expected_owners.to_vec();
     want.sort_unstable();
@@ -3567,19 +3567,15 @@ fn go() -> Int { handle { one() + two() } { one() => { total fn t() -> Int { res
 }
 
 #[test]
-fn effect_recorder_reports_unsupported_for_synthesized_assert() {
+fn effect_recorder_accepts_synthesized_assert_without_loops() {
     // Naming `Asc::record` also synthesizes `Asc::replay` and `Asc::replay_mismatch`,
-    // which contains an `assert` expression.
+    // which contains an `assert` expression; nothing in it loops.
     let src = "\
 effect Asc { ctl asc() -> Int }
 total fn go() -> Int { handle { let (n, t) = Asc::record(fn() { asc() }); n } { asc() => resume(1) } }
 ";
     let (_, s) = check_labels_off(src);
-    assert!(
-        s.unsupported.iter().any(|u| u.kind == "assert_expr"),
-        "expected unsupported `assert_expr`, got {:?}",
-        s
-    );
+    assert!(s.is_accepted(), "expected accepted, got {:?}", s);
 }
 
 #[test]
@@ -5700,18 +5696,18 @@ fn inference_refuses_ambiguous_effect_label_reorders() {
 }
 
 #[test]
-fn synthesized_effect_recorder_for_parametric_effect_reports_deferred_forms() {
+fn synthesized_effect_recorder_for_parametric_effect_checks_assert_and_reports_trait_fn_type() {
     let rec_runs = "\
 effect Bin[a] { put(x: a) -> Int }
 total fn go() -> Int { handle { let (n, t) = Bin::record(fn() { put(fn() { while false {}; 1 }) }); n } { put(x) => resume(x()) } }
 ";
-    assert!(check_labels_off(rec_runs).1.unsupported.iter().any(|u| u.kind == "assert_expr"));
+    assert_objection(rec_runs, &["go"], Some(SeedKind::While));
 
     let rec_dropped = "\
 effect Bin[a] { put(x: a) -> Int }
 total fn go() -> Int { handle { let (n, t) = Bin::record(fn() { while false {}; 1 }); n } { put(x) => resume(1) } }
 ";
-    assert!(check_labels_off(rec_dropped).1.unsupported.iter().any(|u| u.kind == "assert_expr"));
+    assert_objection(rec_dropped, &["go"], Some(SeedKind::While));
 
     let rec_read = "\
 effect Bin[a] { put(x: a) -> Int }
