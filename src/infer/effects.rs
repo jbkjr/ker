@@ -797,14 +797,14 @@ impl<'r> Infer<'r> {
             // A pure tail (`isolate::run`'s `e`) holds only what the
             // arguments put there, and the tail of a declared row, which a
             // closure called in that function's body shares, only what the
-            // body does: it takes nothing from the ambient row,
-            // but its `Diverge` reaches the caller: paid if the ambient row
-            // has it, closed to `{}` where the context can't take it, and
-            // otherwise owed by the ambient row (`Carries`).
+            // body does: it takes nothing from the ambient row. With loop
+            // labels on, its `Diverge` reaches the caller: paid if the
+            // ambient row has it, closed to `{}` where the context can't
+            // take it, and otherwise owed by the ambient row (`Carries`).
+            // With loop labels off, no label can enter a pure tail, so it
+            // stays open under its pending `Pure` obligation.
             Ty::Var(cv) if self.s.is_pure(*cv) => {
-                if self.labels_off() {
-                    drop(self.s.unify(&ct, &Ty::RowEmpty));
-                } else if !al.iter().any(|(l, _)| l == DIVERGE) {
+                if !self.labels_off() && !al.iter().any(|(l, _)| l == DIVERGE) {
                     match at {
                         Ty::Var(_) if !self.forbids_div() => self.deferred_preds.push((Pred::Carries(ct.clone(), at.clone()), span, self.source, self.def)),
                         _ => drop(self.s.unify(&ct, &Ty::RowEmpty)),
