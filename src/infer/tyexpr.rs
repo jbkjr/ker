@@ -132,16 +132,13 @@ impl<'r> Infer<'r> {
         mode: Mode,
     ) -> SplitBound {
         let (subject, wsubject) = subject;
-        let is_builtin = self.r.trait_(tr).builtin_pred.is_some();
         let mut preds = Vec::new();
         let mut equations = Vec::new();
         for (n, te, sp) in &b.assoc_eqs {
             // `where` bound associated-type equation has no AST node id.
             let (et, wet) = self.texpr_in_written(te, m, scope, mode);
             if let Some(owner) = self.trait_assoc.get(&tr).and_then(|v| v.iter().find(|(x, _)| x == n).map(|(_, o)| *o)) {
-                if !is_builtin {
-                    equations.push(WrittenEquation { owner, name: n.clone(), ty: et.clone(), written: wet, span: te.span() });
-                }
+                equations.push(WrittenEquation { owner, name: n.clone(), ty: et.clone(), written: wet, span: te.span() });
                 preds.push((Pred::AssocEq(owner, subject.clone(), n.clone(), et), *sp));
             }
         }
