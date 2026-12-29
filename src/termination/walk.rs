@@ -2679,10 +2679,11 @@ impl<'a> BodyWalker<'a> {
 
     /// Build declaration arguments for an operation's scheme as seen from a
     /// handler clause or a `resume` mention: the effect's parameters come from
-    /// `label_args`, and the operation's own variables get `Plain` (for types)
-    /// or fresh row nodes (unseeded in an operand, directed into the holding
-    /// function's sink in a `resume` result) paired with `op_own_tys`, which has
-    /// one type for each of them (`clause_op_tys`).
+    /// `label_args`, and the operation's own variables get `Plain` (for types),
+    /// fresh row nodes (unseeded in an operand, directed into the holding
+    /// function's sink in a `resume` result) for effect rows, or empty record
+    /// rows (no further fields) for record rows, paired with `op_own_tys`,
+    /// which has one type for each of them (`clause_op_tys`).
     fn op_clause_decl_args(
         &mut self,
         op: OpId,
@@ -2705,8 +2706,7 @@ impl<'a> BodyWalker<'a> {
                     nodes.push(QArg::EffectRow(q, Rc::new(ERow::default())));
                 }
                 Kind::RecordRow => {
-                    self.note_unsupported("op_own_record_row", span);
-                    return None;
+                    nodes.push(QArg::RecordRow(QRow { fields: BTreeMap::new(), tail: None }));
                 }
             }
         }

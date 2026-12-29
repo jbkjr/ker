@@ -3626,22 +3626,26 @@ fn go() -> Int {{
 }
 
 #[test]
-fn operations_with_a_record_row_variable_or_a_default_operand_report_unsupported() {
-    // Each is reported whether or not the operation is performed.
+fn operations_with_a_record_row_variable_are_checked_and_default_operands_report_unsupported() {
     let record_row = "effect Rec { ctl touch(r: { x: Int | s }) -> { x: Int | s } }";
+    for handled in ["touch({ x: 1, y: 2 }).x", "1"] {
+        let src = format!(
+            "{record_row}\nfn go() -> Int {{ handle {{ {handled} }} {{ touch(r) => resume(r) }} }}\n"
+        );
+        let (_, s) = check_labels_off(&src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
     let default = "effect D { ctl op(x: Int = 1) -> Int }";
-    for (effect, handled, clause, kind) in [
-        (record_row, "touch({ x: 1, y: 2 }).x", "touch(r) => resume(r)", "op_own_record_row"),
-        (record_row, "1", "touch(r) => resume(r)", "op_own_record_row"),
-        (default, "op(2)", "op(x) => resume(x)", "default_param"),
-        (default, "1", "op(x) => resume(x)", "default_param"),
-    ] {
-        let src = format!("{effect}\nfn go() -> Int {{ handle {{ {handled} }} {{ {clause} }} }}\n");
+    for handled in ["op(2)", "1"] {
+        let src = format!(
+            "{default}\nfn go() -> Int {{ handle {{ {handled} }} {{ op(x) => resume(x) }} }}\n"
+        );
         let (_, s) = check_labels_off(&src);
         let kinds: Vec<&str> = s.unsupported.iter().map(|u| u.kind).collect();
         assert!(
-            !kinds.is_empty() && kinds.iter().all(|&k| k == kind),
-            "expected only unsupported `{kind}` for:\n{src}\ngot {s:?}"
+            !kinds.is_empty() && kinds.iter().all(|&k| k == "default_param"),
+            "expected only unsupported `default_param` for:\n{src}\ngot {s:?}"
         );
     }
 }
