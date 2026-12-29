@@ -257,8 +257,9 @@ pub fn contracts_not_walked(
     out
 }
 
-/// A validated callable definition walked by the termination pass (a top-level
-/// `fn`, a `test`, an impl method, or a trait default method body).
+/// A callable definition walked by the termination pass: a top-level `fn`, a
+/// `test`, or an impl method, each validated in [`check`], or a trait default
+/// method body.
 #[derive(Clone, Copy)]
 enum WalkedDef<'a> {
     Fn(DefId, &'a FnDecl),
@@ -267,8 +268,9 @@ enum WalkedDef<'a> {
     TraitDefault { tr: &'a TraitInfo, mi: u32, m: &'a OpSig, body: &'a Block },
 }
 
-/// Build the [`CallableSpec`] for any top-level definition, impl method, or
-/// trait default body validated in [`check`].
+/// Build the [`CallableSpec`] for a top-level definition or impl method that
+/// [`check`] validated, or for a trait default body, whose tables are looked
+/// up here.
 fn spec_of_def<'a>(
     r: &'a Resolved,
     t: &Typed,
