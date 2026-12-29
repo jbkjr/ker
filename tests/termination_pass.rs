@@ -8705,9 +8705,7 @@ struct P[e] { k: () -> Int ! e } spec invariant need(k)
 let k = fn(n: Int) { while false {}; n > 0 }
 struct P { n: Int } spec invariant k(n)
 ";
-    let (_, s2) = check_labels_off(top_let);
-    let kinds2: Vec<&str> = s2.unsupported.iter().map(|u| u.kind).collect();
-    assert_eq!(kinds2, vec!["top_level_let"], "unexpected unsupported: {s2:?}");
+    assert_objection(top_let, &["<invariant>"], Some(SeedKind::While));
 }
 
 #[test]
