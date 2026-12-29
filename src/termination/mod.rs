@@ -412,7 +412,7 @@ fn spec_of_def<'a>(
         }
         WalkedDef::TraitDefault { tr, mi, m, body } => {
             let source = r.modules[tr.module].source;
-            let line = sources.get(source).line_col(m.span.start).line;
+            let line = sources.get(source).line_col(m.name_span.start).line;
             let ms = t
                 .method_schemes
                 .get(&(tr.id, mi))
@@ -432,7 +432,7 @@ fn spec_of_def<'a>(
                 .iter()
                 .enumerate()
                 .map(|(k, &id)| {
-                    SpecParam::Binder(id, m.params.get(k).map_or(m.span, |(_, te)| te.span()))
+                    SpecParam::Binder(id, m.params.get(k).map_or(m.name_span, |(_, te)| te.span()))
                 })
                 .collect();
             let written_row = t.written_methods.get(&(tr.id, mi)).and_then(|wm| wm.row.as_ref());
@@ -440,7 +440,7 @@ fn spec_of_def<'a>(
             Ok(CallableSpec {
                 origin: SummaryOrigin::Value(ValueRef::Method(tr.id, mi)),
                 owner: OwnerKind::method(&tr.name, &m.name),
-                name_span: m.span,
+                name_span: m.name_span,
                 source,
                 params,
                 fields_of: None,
@@ -816,7 +816,7 @@ impl<'a> PassCtx<'a> {
                 false,
                 |sink, g| {
                     let ms = &t.method_schemes[&(tr.id, mi)];
-                    Ok(init_decl_params(&ms.kinds, Some((sink, m.span)), g).1)
+                    Ok(init_decl_params(&ms.kinds, Some((sink, m.name_span)), g).1)
                 },
             )?;
             if !self.out.unsupported.is_empty() {

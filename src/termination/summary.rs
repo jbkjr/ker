@@ -847,7 +847,7 @@ pub fn build_op_summary(
         gen_map: &empty_gen,
         must_finish: sink,
         source: r.modules[eff.module].source,
-        span: op_info.sig.span,
+        span: op_info.sig.name_span,
         line,
         decl_args: None,
     };
@@ -918,7 +918,7 @@ fn method_decl_spec<'a>(
         return Err(Unsupported::new("callable_param_arity_mismatch", line));
     }
     let param_spans = m.params.iter().map(|(_, te)| te.span()).collect();
-    let row_span = m.row.as_ref().map_or(m.span, |rw| rw.span);
+    let row_span = m.row.as_ref().map_or(m.name_span, |rw| rw.span);
     Ok(FnDeclSpec {
         origin: SummaryOrigin::Value(ValueRef::Method(tr, mi)),
         param_kinds: &sc.kinds,
@@ -935,7 +935,7 @@ fn method_decl_spec<'a>(
         row_span,
         gen_map: HashMap::new(),
         source: r.modules[ti.module].source,
-        name_span: m.span,
+        name_span: m.name_span,
     })
 }
 

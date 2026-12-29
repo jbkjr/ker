@@ -233,6 +233,7 @@ fn core_trait_methods(name: &str) -> Vec<OpSig> {
     let ty = |t: &str, next: &mut u32| crate::parser::parse_type_str(t, next).expect("core trait signature");
     vec![OpSig {
         name: m.into(),
+        name_span: Span::DUMMY,
         params: params.iter().map(|(n, t)| (n.to_string(), ty(t, &mut next))).collect(),
         ret: ty(ret, &mut next),
         row: row.map(|rw| crate::parser::parse_row_str(rw, &mut next).expect("core trait row")),
