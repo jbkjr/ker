@@ -5889,11 +5889,19 @@ fn operation_on_a_handle_that_never_arrives_reads_recorded_handle_type() {
     // report.
     let (_, s_after) = check_labels_off(
         "effect Bin[a] { put(x: a) -> Int }\n\
+         type W[t] = W(t)\n\
+         impl Show[W[t]] { fn show(x) { \"w\" } }\n\
+         fn pass(u: Unit, cb: () -> a) -> a { cb() }\n\
+         fn go() -> Int { handle { let k = { with pass({ let _ = show([W(fn() { 1 })]); () }); h }; k.put(fn() { 1 }) } as h { put(x) => resume(x()) } }\n",
+    );
+    let kinds_after: Vec<&str> = s_after.unsupported.iter().map(|u| u.kind).collect();
+    assert_eq!(kinds_after, vec!["trait_fn_type"]);
+    let (_, s_for_bound) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
          fn pass(u: Unit, cb: () -> a) -> a { cb() }\n\
          fn go(xs: c) -> Int where Iterable[c] { handle { let k = { with pass({ for _ in xs {} }); h }; k.put(fn() { 1 }) } as h { put(x) => resume(x()) } }\n",
     );
-    let kinds_after: Vec<&str> = s_after.unsupported.iter().map(|u| u.kind).collect();
-    assert_eq!(kinds_after, vec!["for_item"]);
+    assert!(s_for_bound.is_accepted(), "expected accepted, got {s_for_bound:?}");
 
     // Named arguments on a capability operation reorder into the right parameter.
     let (_, s_named) = check_labels_off(
