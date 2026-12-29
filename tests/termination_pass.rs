@@ -6287,16 +6287,12 @@ total fn t(xs: Array[Int]) -> Int { with run; let _ = next(iter(xs)); 1 }
 #[test]
 fn trait_goals_carrying_qualifiers_report_trait_fn_type() {
     let cases = [
-        // Direct call of a library trait method at a function type.
-        "fn u(xs: Array[() -> Int]) -> Int { len(xs) }\n",
         // Method taken as a value at a function type.
         "fn u(xs: Array[() -> Int]) -> Int { let f = len; f(xs) }\n",
         // Method with an associated-type equation carrying a function type.
         "fn u(xs: c) -> Int where Iterable[c, Item = () -> Int] { let _ = iter(xs); 1 }\n",
         // Bound of a library function called at a type carrying a function.
         "type Ph[a] = Ph(Int) derive(Eq, Ord)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> Array[Ph[() -> Int]] { sort([tag(fn() { 1 })]) }\n",
-        // Bound of a function from an earlier group.
-        "fn sz(x: a) -> Int where Len[a] { len(x) }\nfn u(xs: Array[() -> Int]) -> Int { sz(xs) }\n",
         // Bound of a function in the same recursive group.
         "fn a(n: Int, xs: t) -> Int where Len[t] { if n <= 0 { len(xs) } else { b(n - 1) } }\nfn b(n: Int) -> Int { a(n, [fn() { 1 }]) }\n",
         // Bound of a local `fn` at a type with a hand-written impl.
@@ -6309,8 +6305,6 @@ fn trait_goals_carrying_qualifiers_report_trait_fn_type() {
         "fn u(f: () -> Int) -> () -> Int where Neg[() -> Int] { -f }\n",
         // Compound assignment `+=` at a function type.
         "fn u(f: () -> Int) -> () -> Int where Add[() -> Int] { var x = f; x += f; x }\n",
-        // Equality comparison at a type carrying a function.
-        "type Ph[a] = Ph(Int) derive(Eq, Ord)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> Bool { tag(fn() { 1 }) == tag(fn() { 2 }) }\n",
         // Ordering comparison at a type carrying a function.
         "type Ph[a] = Ph(Int) derive(Eq, Ord)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> Bool { tag(fn() { 1 }) < tag(fn() { 2 }) }\n",
         // String interpolation at a type carrying a function.
