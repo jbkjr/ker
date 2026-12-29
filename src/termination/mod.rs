@@ -403,6 +403,7 @@ fn spec_of_def<'a>(
                 name_span: l.name_span,
                 source: di.source,
                 params: Vec::new(),
+                fields_of: None,
                 contracts: &[],
                 body: SpecBody::Expr(&l.value),
                 param_types: SpecParamTypes::Tys(Vec::new()),
