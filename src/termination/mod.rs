@@ -1610,6 +1610,11 @@ pub fn any_diverge_label_in_typed(t: &Typed) -> bool {
         || t.fn_rows.values().any(zonked_has_div)
         || t.written_types.values().any(|w| wty_has_div(t, w))
         || t.written_rows.values().any(|r| wrow_has_div(t, r))
+        || t.written_where.values().flatten().any(|wb| {
+            zonked_has_div(&wb.ty)
+                || wty_has_div(t, &wb.written)
+                || wb.equations.iter().any(|eq| zonked_has_div(&eq.ty) || wty_has_div(t, &eq.written))
+        })
         || t.written_methods.values().any(|wm| {
             wm.params.iter().any(|p| wty_has_div(t, p))
                 || wty_has_div(t, &wm.ret)

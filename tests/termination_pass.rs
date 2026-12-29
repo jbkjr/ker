@@ -640,10 +640,40 @@ fn with_div(f: () -> Int ! {Diverge}) -> Int ! {Diverge} {
     checked.typed.def_types.remove(&def_key);
     assert!(!termination::any_diverge_label_in_typed(&checked.typed));
 
-    checked.typed.prop_collections.insert(def_key, vec![div_ty]);
+    checked.typed.prop_collections.insert(def_key, vec![div_ty.clone()]);
     assert!(termination::any_diverge_label_in_typed(&checked.typed));
     checked.typed.prop_collections.remove(&def_key);
     assert!(!termination::any_diverge_label_in_typed(&checked.typed));
+
+    use ker::infer::{WhereKey, WrittenBound, WrittenEquation};
+    use ker::span::Span;
+    let where_key = WhereKey::Fn(NodeId(u32::MAX));
+    let sp = Span::new(0, 0);
+    let make_bound = |ty: Ty, written: WrittenTy, equations: Vec<WrittenEquation>| WrittenBound {
+        tr: TraitId(u32::MAX),
+        ty,
+        written,
+        span: sp,
+        equations,
+    };
+    let make_eq = |ty: Ty, written: WrittenTy| WrittenEquation {
+        owner: TraitId(u32::MAX),
+        name: "Out".to_string(),
+        ty,
+        written,
+        span: sp,
+    };
+    for wb in [
+        make_bound(div_ty.clone(), WrittenTy::Infer, vec![]),
+        make_bound(Ty::int(), WrittenTy::Opaque(div_ty.clone()), vec![]),
+        make_bound(Ty::int(), WrittenTy::Infer, vec![make_eq(div_ty.clone(), WrittenTy::Infer)]),
+        make_bound(Ty::int(), WrittenTy::Infer, vec![make_eq(Ty::int(), WrittenTy::Opaque(div_ty))]),
+    ] {
+        checked.typed.written_where.insert(where_key, vec![wb]);
+        assert!(termination::any_diverge_label_in_typed(&checked.typed));
+        checked.typed.written_where.remove(&where_key);
+        assert!(!termination::any_diverge_label_in_typed(&checked.typed));
+    }
 }
 
 fn user_scheme<'a>(checked: &'a Checked, name: &str) -> &'a ker::types::Scheme {

@@ -140,6 +140,48 @@ pub enum WrittenKey {
     Ascribe(NodeId),
 }
 
+/// Whose `where` clause it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WhereKey {
+    /// A top-level or local `fn` (`FnDecl.id`).
+    Fn(NodeId),
+    /// An impl's head.
+    Impl(ImplId),
+}
+
+/// One bound of a `where` clause as it is written: its types with their marks.
+#[derive(Clone, Debug)]
+pub struct WrittenBound {
+    pub tr: TraitId,
+    pub ty: Ty,
+    pub written: WrittenTy,
+    /// Where the subject is written.
+    pub span: Span,
+    pub equations: Vec<WrittenEquation>,
+}
+
+/// `Name = T` in a bound, with the trait that declares `Name` (the bound's own or a supertrait).
+#[derive(Clone, Debug)]
+pub struct WrittenEquation {
+    pub owner: TraitId,
+    pub name: String,
+    pub ty: Ty,
+    pub written: WrittenTy,
+    /// Where `T` is written.
+    pub span: Span,
+}
+
+impl WrittenBound {
+    pub(super) fn zonk(&mut self, z: &mut impl FnMut(&Ty) -> Ty) {
+        self.ty = z(&self.ty);
+        self.written.zonk(z);
+        for eq in &mut self.equations {
+            eq.ty = z(&eq.ty);
+            eq.written.zonk(z);
+        }
+    }
+}
+
 /// A written type expression after alias expansion, keeping the surface marks
 /// (`total`, whether an effect row was written, whether `Diverge` was written,
 /// and whether an effect row has an open tail) that [`Ty`] erases.
@@ -492,6 +534,12 @@ pub struct Typed {
     pub written_impl_heads: HashMap<ImplId, WrittenTy>,
     /// Written associated type for each impl (`(ImplId, name)`, over `Gen`).
     pub written_impl_assoc: HashMap<(ImplId, String), WrittenTy>,
+    /// Written `where` clauses lowered during inference, in source order. The
+    /// types of a `fn` are over the definition's body variables, those of an
+    /// impl over `Gen`; bounds of built-in predicate traits (`Send`, `Pure`,
+    /// `Data`, `OneShot`, `ThreadSafe`) are left out. The entries are those
+    /// of top-level functions, local functions and impl heads.
+    pub written_where: HashMap<WhereKey, Vec<WrittenBound>>,
     /// Loop sites recorded by `require_div` and `require_div_in` during inference.
     pub loop_sites: Vec<LoopSite>,
     /// Instantiation arguments (in scheme order) for uses whose `Inst.args`
@@ -2062,22 +2110,29 @@ impl<'r> Infer<'r> {
                         // The built-in predicates are kind-general: a bare
                         // variable keeps the kind the signature gave it
                         // (`OneShot[e]` over a row, `Send[a]` over a type).
-                        let t = self.bound_subject(tr, &b.ty, m, &mut scope, mode);
-                        subjects.push((tr, t, b));
+                        let subj = self.bound_subject(tr, &b.ty, m, &mut scope, mode);
+                        subjects.push((tr, subj, b));
                     }
                 }
-                self.givens = self.with_supers(subjects.iter().map(|(tr, t, _)| (*tr, t.clone())).collect());
+                self.givens = self.with_supers(subjects.iter().map(|(tr, (t, _), _)| (*tr, t.clone())).collect());
                 let mut givens = Vec::new();
                 let mut wanted_bounds = Vec::new();
                 let mut preds = Vec::new();
-                for (tr, t, b) in subjects {
-                    let (bound, ps) = self.split_bound(tr, t, b, m, &mut scope, mode);
+                let mut written = Vec::new();
+                for (tr, subj, b) in subjects {
+                    let tyexpr::SplitBound { bound, preds: ps, written: wb } = self.split_bound(tr, subj, b, m, &mut scope, mode);
+                    if let Some(wb) = wb {
+                        written.push(wb);
+                    }
                     preds.extend(ps.into_iter().map(|(p, _)| p));
                     match bound {
                         Some(g) if rigid => givens.push(g),
                         Some((tr, t)) => wanted_bounds.push((tr, t, b.span)),
                         None => {}
                     }
+                }
+                if !written.is_empty() {
+                    self.out.written_where.insert(WhereKey::Fn(f.id), written);
                 }
                 self.pred_givens = preds.clone();
                 let params: Vec<Ty> = f
@@ -3456,6 +3511,11 @@ impl<'r> Infer<'r> {
         }
         for wr in self.out.written_rows.values_mut() {
             wr.zonk(&mut z);
+        }
+        for wbs in self.out.written_where.values_mut() {
+            for wb in wbs {
+                wb.zonk(&mut z);
+            }
         }
         let index = self.r.trait_named("Index");
         for (id, t) in std::mem::take(&mut self.element_reads) {

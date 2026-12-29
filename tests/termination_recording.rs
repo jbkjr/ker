@@ -5,9 +5,10 @@
 
 use ker::ast::{Block, Expr, ExprKind, ItemKind, NodeId, Stmt};
 use ker::driver;
+use ker::ids::TraitId;
 use ker::infer::{
-    HandlerPart, HandlerPlace, LoopKind, LoopOwner, ParamFlow, Typed, WrittenArg, WrittenKey,
-    WrittenTy,
+    HandlerPart, HandlerPlace, LoopKind, LoopOwner, ParamFlow, Typed, WhereKey, WrittenArg,
+    WrittenBound, WrittenKey, WrittenTy,
 };
 use ker::resolve::{DefId, DefKind};
 use ker::span::Span;
@@ -1054,5 +1055,245 @@ fn go(n: Int) -> Int {
             off.typed.local_fn_schemes[&local_fn_binder(&off, name)],
             "the scheme of `{name}` depends on the loop labels"
         );
+    }
+}
+
+fn user_trait(checked: &driver::Checked, name: &str) -> TraitId {
+    checked
+        .resolved
+        .traits
+        .iter()
+        .find(|t| t.name == name && !checked.resolved.modules[t.module].is_std())
+        .unwrap_or_else(|| panic!("missing user trait `{name}`"))
+        .id
+}
+
+fn assert_pack_bound(wb: &WrittenBound, pack: TraitId) {
+    assert_eq!(wb.tr, pack);
+    assert_eq!(wb.equations.len(), 3);
+    for (eq, expected_name, expected_total, expect_open_row) in [
+        (&wb.equations[0], "TotalFn", true, false),
+        (&wb.equations[1], "PlainFn", false, false),
+        (&wb.equations[2], "OpenFn", false, true),
+    ] {
+        assert_eq!(eq.owner, pack);
+        assert_eq!(eq.name, expected_name);
+        let WrittenTy::Fn { is_total, row, .. } = &eq.written else {
+            panic!("expected WrittenTy::Fn for `{expected_name}`, got {:?}", eq.written);
+        };
+        assert_eq!(*is_total, expected_total, "is_total mismatch for `{expected_name}`");
+        if expect_open_row {
+            let rw = row.as_ref().expect("expected an open written row");
+            assert!(rw.tail.is_some() && rw.labels.is_empty() && !rw.has_diverge, "unexpected row: {rw:?}");
+        } else {
+            assert!(row.is_none(), "expected no written row for `{expected_name}`, got {row:?}");
+        }
+    }
+}
+
+#[test]
+fn where_clause_marks_are_recorded_for_fns_local_fns_and_impls() {
+    let src = r#"
+trait Pack[a] {
+    type TotalFn
+    type PlainFn
+    type OpenFn
+    total fn ping(x: a) -> Int
+}
+trait WrapRun[a] { total fn run_wrap(x: a) -> Int }
+type Wrap[a, e] = Wrap(a, () -> Int ! e)
+
+fn full_fn(x: a, k: () -> Int ! e) -> Int
+    where Pack[a, TotalFn = total () -> Int, PlainFn = () -> Int, OpenFn = () -> Int ! e]
+{
+    ping(x)
+}
+
+fn inferred_ret_fn(x: a, k: () -> Int ! e)
+    where Pack[a, TotalFn = total () -> Int, PlainFn = () -> Int, OpenFn = () -> Int ! e]
+{
+    ping(x)
+}
+
+fn go(x: a, k: () -> Int ! e) -> Int
+    where Pack[a, TotalFn = total () -> Int, PlainFn = () -> Int, OpenFn = () -> Int ! e]
+{
+    fn local_gen(y: b, g: () -> Int ! e2) -> Int
+        where Pack[b, TotalFn = total () -> Int, PlainFn = () -> Int, OpenFn = () -> Int ! e2]
+    {
+        ping(y)
+    }
+    fn local_ground(y: a) -> Int
+        where Pack[a, TotalFn = total () -> Int, PlainFn = () -> Int, OpenFn = () -> Int ! e]
+    {
+        ping(y)
+    }
+    local_gen(x, k) + local_ground(x)
+}
+
+impl WrapRun[Wrap[a, e]]
+    where Pack[a, TotalFn = total () -> Int, PlainFn = () -> Int, OpenFn = () -> Int ! e]
+{
+    fn run_wrap(w) { let Wrap(x, _) = w; ping(x) }
+}
+"#;
+    for checked in [driver::check(parse_one(src)), driver::check_labels_off(parse_one(src))] {
+        assert!(!checked.diagnostics.iter().any(|d| d.is_error()), "{:?}", checked.diagnostics);
+        let (r, t) = (&checked.resolved, &checked.typed);
+        let pack = user_trait(&checked, "Pack");
+        let wrap_run = user_trait(&checked, "WrapRun");
+
+        let full_id = r.fn_decl(user_def(&checked, "full_fn")).unwrap().id;
+        let inferred_id = r.fn_decl(user_def(&checked, "inferred_ret_fn")).unwrap().id;
+        let local_gen_id = local_fn_binder(&checked, "local_gen");
+        let local_ground_id = local_fn_binder(&checked, "local_ground");
+        assert!(t.local_fn_schemes.contains_key(&local_gen_id));
+        assert!(!t.local_fn_schemes.contains_key(&local_ground_id));
+
+        let imp_id = r
+            .impls
+            .iter()
+            .find(|imp| imp.trait_id == Some(wrap_run) && !r.modules[imp.module].is_std())
+            .expect("WrapRun impl")
+            .id;
+
+        for key in [
+            WhereKey::Fn(full_id),
+            WhereKey::Fn(inferred_id),
+            WhereKey::Fn(local_gen_id),
+            WhereKey::Fn(local_ground_id),
+            WhereKey::Impl(imp_id),
+        ] {
+            let wbs = t.written_where.get(&key).unwrap_or_else(|| panic!("missing written_where for {key:?}"));
+            assert_eq!(wbs.len(), 1, "expected 1 bound for {key:?}");
+            assert_pack_bound(&wbs[0], pack);
+        }
+    }
+}
+
+#[test]
+fn where_clause_records_bounds_differing_only_in_total_in_source_order() {
+    let src = r#"
+trait Run[a] { total fn run(x: a) -> Int }
+fn f(k: () -> Int) -> Int where Run[total () -> Int], Run[() -> Int] { run(k) }
+"#;
+    for checked in [driver::check(parse_one(src)), driver::check_labels_off(parse_one(src))] {
+        assert!(!checked.diagnostics.iter().any(|d| d.is_error()), "{:?}", checked.diagnostics);
+        let run = user_trait(&checked, "Run");
+        let f_id = checked.resolved.fn_decl(user_def(&checked, "f")).unwrap().id;
+        let wbs = &checked.typed.written_where[&WhereKey::Fn(f_id)];
+        assert_eq!(wbs.len(), 2);
+        assert_eq!(wbs[0].tr, run);
+        assert_eq!(wbs[1].tr, run);
+        assert!(wbs[0].span.start < wbs[1].span.start);
+        assert!(matches!(wbs[0].written, WrittenTy::Fn { is_total: true, row: None, .. }));
+        assert!(matches!(wbs[1].written, WrittenTy::Fn { is_total: false, row: None, .. }));
+    }
+}
+
+#[test]
+fn where_clause_records_supertrait_equation_with_owner() {
+    let src = r#"
+trait Origin[a] {
+    type Product
+    total fn fetch(x: a) -> Product
+}
+trait Derived[a] : Origin[a] {
+    total fn again(x: a) -> Product
+}
+total fn t(x: a) -> Int where Derived[a, Product = total () -> Int] { fetch(x)() }
+"#;
+    for checked in [driver::check(parse_one(src)), driver::check_labels_off(parse_one(src))] {
+        assert!(!checked.diagnostics.iter().any(|d| d.is_error()), "{:?}", checked.diagnostics);
+        let origin = user_trait(&checked, "Origin");
+        let derived = user_trait(&checked, "Derived");
+        let t_id = checked.resolved.fn_decl(user_def(&checked, "t")).unwrap().id;
+        let wbs = &checked.typed.written_where[&WhereKey::Fn(t_id)];
+        assert_eq!(wbs.len(), 1);
+        assert_eq!(wbs[0].tr, derived);
+        assert_eq!(wbs[0].equations.len(), 1);
+        let eq = &wbs[0].equations[0];
+        assert_eq!(eq.owner, origin);
+        assert_eq!(eq.name, "Product");
+        assert!(matches!(eq.written, WrittenTy::Fn { is_total: true, row: None, .. }));
+    }
+}
+
+#[test]
+fn where_clause_types_are_settled_after_inference() {
+    let src = r#"
+trait Src[a] {
+    type Out
+    total fn make(x: a) -> Out
+}
+fn f(x: a, y: b) where Src[a, Out = total () -> c], Src[b] {
+    let _ = if true { x } else { y };
+    make(x)() + 1
+}
+"#;
+    for checked in [driver::check(parse_one(src)), driver::check_labels_off(parse_one(src))] {
+        assert!(!checked.diagnostics.iter().any(|d| d.is_error()), "{:?}", checked.diagnostics);
+        let f_def = user_def(&checked, "f");
+        let f_id = checked.resolved.fn_decl(f_def).unwrap().id;
+        let scheme = &checked.typed.schemes[&f_def];
+        let gvars = &checked.typed.generic_vars[&f_def];
+        assert_eq!(scheme.bounds.len(), 1);
+        let expected_subj = scheme.bounds[0].1.instantiate(gvars);
+
+        let wbs = &checked.typed.written_where[&WhereKey::Fn(f_id)];
+        assert_eq!(wbs.len(), 2);
+        for wb in wbs {
+            assert_eq!(wb.ty, expected_subj);
+            assert!(matches!(&wb.written, WrittenTy::Var(ty) if *ty == expected_subj));
+        }
+        let eq = &wbs[0].equations[0];
+        let Ty::Fn(_, ret, _) = &eq.ty else { panic!("expected Fn eq.ty, got {:?}", eq.ty) };
+        assert_eq!(**ret, Ty::int());
+        let WrittenTy::Fn { ret: wret, is_total: true, .. } = &eq.written else {
+            panic!("expected total Fn eq.written, got {:?}", eq.written);
+        };
+        assert!(matches!(wret.as_ref(), WrittenTy::Var(ty) if *ty == Ty::int()));
+    }
+}
+
+#[test]
+fn builtin_predicates_and_impl_method_where_have_no_entry() {
+    let src = r#"
+trait Tag[a] { total fn tag(x: a) -> Int }
+trait Run[a] { total fn run(x: a) -> Int }
+type W[t] = W(t)
+
+fn send_fn(k: total () -> Int) -> Int where Send[total () -> Int] { k() }
+fn pure_fn(k: () -> Int ! e) -> Int ! e where Pure[e], OneShot[e], ThreadSafe[e] { k() }
+fn data_fn(x: a) -> a where Data[a] { x }
+
+impl Run[W[a]] {
+    fn run(x) where Tag[a] { 1 }
+}
+"#;
+    for checked in [driver::check(parse_one(src)), driver::check_labels_off(parse_one(src))] {
+        assert!(!checked.diagnostics.iter().any(|d| d.is_error()), "{:?}", checked.diagnostics);
+        let (r, t) = (&checked.resolved, &checked.typed);
+        for name in ["send_fn", "pure_fn", "data_fn"] {
+            let id = r.fn_decl(user_def(&checked, name)).unwrap().id;
+            assert!(!t.written_where.contains_key(&WhereKey::Fn(id)), "unexpected entry for `{name}`");
+        }
+        let run = user_trait(&checked, "Run");
+        let imp_id = r
+            .impls
+            .iter()
+            .find(|imp| imp.trait_id == Some(run) && !r.modules[imp.module].is_std())
+            .expect("Run impl")
+            .id;
+        assert!(!t.written_where.contains_key(&WhereKey::Impl(imp_id)));
+
+        let method_def = r
+            .defs
+            .iter()
+            .find(|d| d.kind == DefKind::ImplMethod && d.name.ends_with(".run") && !r.modules[d.module].is_std())
+            .expect("Run.run method")
+            .id;
+        let method_id = r.fn_decl(method_def).unwrap().id;
+        assert!(!t.written_where.contains_key(&WhereKey::Fn(method_id)));
     }
 }
