@@ -1026,7 +1026,9 @@ impl<'a> BodyWalker<'a> {
                 self.group.callables[callee.0].has_use = true;
                 self.group.uses.push(RecordedUse { callee, fresh_slots, sink: use_sink, span });
                 match scheme {
-                    Some(sc) => self.meet_scheme_goals(sc, inst_args, span),
+                    Some(sc) => {
+                        self.meet_scheme_goals(sc, Some(inst_args), span);
+                    }
                     None if is_generic => self.note_unsupported("missing_scheme", span),
                     None => {}
                 }
@@ -1859,18 +1861,7 @@ impl<'a> BodyWalker<'a> {
 
     fn walk_local_fn(&mut self, f: &FnDecl) {
         if let Some(sc) = self.t.local_fn_schemes.get(&f.id) {
-            let mut ctx = QualCtx {
-                r: self.r,
-                t: self.t,
-                gen_map: &self.gen_map,
-                must_finish: self.must_finish,
-                source: self.source,
-                span: f.name_span,
-                line: self.line(f.name_span),
-                decl_args: None,
-            };
-            if let Err(u) = check_scheme_goals(sc, None, &mut ctx, self.g) {
-                self.unsupported.push(u);
+            if !self.meet_scheme_goals(sc, None, f.name_span) {
                 self.env.insert(f.id, QTy::Plain);
                 return;
             }
@@ -2328,9 +2319,10 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Meet the goals of scheme `sc` at a use with the type arguments `args`
-    /// via [`check_scheme_goals`].
-    fn meet_scheme_goals(&mut self, sc: &Scheme, args: &[Ty], span: Span) {
+    /// Meet the goals of scheme `sc` via [`check_scheme_goals`]: at a use with
+    /// the type arguments `args`, or as written in `sc` when `args` is `None`.
+    /// Returns whether every goal was met.
+    fn meet_scheme_goals(&mut self, sc: &Scheme, args: Option<&[Ty]>, span: Span) -> bool {
         let mut ctx = QualCtx {
             r: self.r,
             t: self.t,
@@ -2341,8 +2333,12 @@ impl<'a> BodyWalker<'a> {
             line: self.line(span),
             decl_args: None,
         };
-        if let Err(u) = check_scheme_goals(sc, Some(args), &mut ctx, self.g) {
-            self.unsupported.push(u);
+        match check_scheme_goals(sc, args, &mut ctx, self.g) {
+            Ok(()) => true,
+            Err(u) => {
+                self.unsupported.push(u);
+                false
+            }
         }
     }
 
@@ -2370,7 +2366,9 @@ impl<'a> BodyWalker<'a> {
         match instantiate_summary(summary, args, span, &mut ctx, self.g) {
             Ok(q) => {
                 match self.t.scheme_of(target) {
-                    Some(sc) => self.meet_scheme_goals(sc, args, span),
+                    Some(sc) => {
+                        self.meet_scheme_goals(sc, Some(args), span);
+                    }
                     None => self.note_unsupported("missing_scheme", span),
                 }
                 q
