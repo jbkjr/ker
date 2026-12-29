@@ -163,7 +163,11 @@ fn run() -> i32 {
                 let j = if show_steps {
                     termination::check_with_ways(&cm.resolved, &cm.typed, &cm.sources, false)
                 } else {
-                    termination::check(&cm.resolved, &cm.typed, &cm.sources, false)
+                    let Some(j) = cm.termination.take() else {
+                        println!("J missing");
+                        return 3;
+                    };
+                    j
                 };
                 print_pass_result("J", &j, &cm.sources, entry_m, show_files, show_steps);
             } else {
@@ -193,36 +197,51 @@ fn run() -> i32 {
                     driver::check_backend(&mut cs);
                     println!("S skipped");
                 } else {
+                    let show_units = std::env::var_os("KER_TERM_UNITS").is_some();
                     let dump_edges = show_steps && std::env::var_os("KER_TERM_EDGES").is_some();
                     let mut dumped_edges = Vec::new();
-                    let (s, run) = if dump_edges {
-                        termination::check_with_units_and_ways_edges(
-                            &cs.resolved,
-                            &cs.typed,
-                            &cs.sources,
-                            true,
-                            Some(&mut dumped_edges),
-                        )
-                    } else if show_steps {
-                        termination::check_with_units_and_ways(
-                            &cs.resolved,
-                            &cs.typed,
-                            &cs.sources,
-                            true,
-                        )
+                    let s = if dump_edges || show_steps || show_units {
+                        let (s, run) = if dump_edges {
+                            termination::check_with_units_and_ways_edges(
+                                &cs.resolved,
+                                &cs.typed,
+                                &cs.sources,
+                                true,
+                                Some(&mut dumped_edges),
+                            )
+                        } else if show_steps {
+                            termination::check_with_units_and_ways(
+                                &cs.resolved,
+                                &cs.typed,
+                                &cs.sources,
+                                true,
+                            )
+                        } else {
+                            termination::check_with_units(
+                                &cs.resolved,
+                                &cs.typed,
+                                &cs.sources,
+                                true,
+                            )
+                        };
+                        if show_units {
+                            eprintln!(
+                                "S-UNITS nodes={} limit={} units={}",
+                                run.type_nodes, run.limit, run.used
+                            );
+                            eprintln!(
+                                "S-BYTES requested={} peak={} limit_requested={} limit_peak={}",
+                                run.requested, run.peak, run.limit_requested, run.limit_peak
+                            );
+                        }
+                        s
                     } else {
-                        termination::check_with_units(&cs.resolved, &cs.typed, &cs.sources, true)
+                        let Some(s) = cs.termination.clone() else {
+                            println!("S missing");
+                            return 3;
+                        };
+                        s
                     };
-                    if std::env::var_os("KER_TERM_UNITS").is_some() {
-                        eprintln!(
-                            "S-UNITS nodes={} limit={} units={}",
-                            run.type_nodes, run.limit, run.used
-                        );
-                        eprintln!(
-                            "S-BYTES requested={} peak={} limit_requested={} limit_peak={}",
-                            run.requested, run.peak, run.limit_requested, run.limit_peak
-                        );
-                    }
                     if dump_edges {
                         for line in &dumped_edges {
                             eprintln!("S-EDGE {line}");

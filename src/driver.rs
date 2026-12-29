@@ -13,6 +13,7 @@ use crate::parser;
 use crate::resolve::{self, LoadedModule, Resolved, STD_MODULE};
 pub use crate::resolve::Origin;
 use crate::span::{SourceId, SourceMap, Span};
+use crate::termination;
 use crate::totality::{self, DivKey, DivReason};
 
 /// The standard prelude, written in Ker.
@@ -250,6 +251,10 @@ pub struct Checked {
     pub device_names: Vec<String>,
     /// The verified `ker.caps` pins of its non-reference devices.
     pub device_pins: Vec<crate::device::DevicePin>,
+    /// Verdict of the termination pass on this program. `None` when the pass
+    /// was not run because resolution or inference reported an error. No
+    /// command reads this field.
+    pub termination: Option<termination::CheckResult>,
 }
 
 impl Checked {
@@ -352,6 +357,25 @@ pub fn check_labels_off(front: Frontend) -> Checked {
     check_with_foreign_labels_off(front, CheckOptions::default(), &crate::ffi::ForeignPolicy::default())
 }
 
+/// The termination pass's stack. It takes more stack for each nested expression
+/// or statement than inference does, so on a stack of its own, larger than any
+/// that inference runs on, it does not overflow its stack on a program that
+/// inference took.
+const TERMINATION_STACK_BYTES: usize = 256 << 20;
+
+/// Run the termination pass, on a thread with a stack of [`TERMINATION_STACK_BYTES`].
+fn run_termination(resolved: &Resolved, typed: &Typed, sources: &SourceMap, labels_off: bool) -> termination::CheckResult {
+    let pass = || termination::check(resolved, typed, sources, labels_off);
+    std::thread::scope(|s| {
+        let own = std::thread::Builder::new().name("ker-termination".into()).stack_size(TERMINATION_STACK_BYTES);
+        match own.spawn_scoped(s, pass) {
+            Ok(h) => h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            // The system gives no thread: the caller's stack does for all but extreme programs.
+            Err(_) => pass(),
+        }
+    })
+}
+
 fn check_with_foreign_mode(front: Frontend, opts: CheckOptions, policy: &crate::ffi::ForeignPolicy, labels_off: bool) -> Checked {
     let Frontend { sources, modules, diagnostics: mut diags, entry } = front;
     infer::register_sources(&sources);
@@ -427,6 +451,10 @@ fn check_with_foreign_mode(front: Frontend, opts: CheckOptions, policy: &crate::
     }
     late.extend(resolve::check_invariants_of_own_type(&resolved));
     resolve::check_cyclic_constants(&resolved, &mut diags);
+    // The termination pass reads settled types and calls, so it runs only on a program that resolution and inference
+    // accept. What the checks above collect in `late` doesn't stop it: those programs are well typed.
+    let settled = !diags.iter().chain(&typed.diagnostics).any(|d| d.is_error());
+    let termination = settled.then(|| run_termination(&resolved, &typed, &sources, labels_off));
     late.extend(crate::tco::check_program(&resolved, &typed));
     late.extend(crate::tensor_attrs::check_program(&resolved, &typed));
     diags.append(&mut typed.diagnostics);
@@ -469,7 +497,7 @@ fn check_with_foreign_mode(front: Frontend, opts: CheckOptions, policy: &crate::
     }
     diag::sort_diagnostics(&mut diags);
     diags.dedup_by(|a, b| a.code == b.code && a.source == b.source && a.span == b.span && a.message == b.message);
-    Checked { sources, entry, resolved, div, typed, contracts: contract_reports, invariants, obligations, opts, diagnostics: diags, device_names: dev.names, device_pins: dev.pins }
+    Checked { sources, entry, resolved, div, typed, contracts: contract_reports, invariants, obligations, opts, diagnostics: diags, device_names: dev.names, device_pins: dev.pins, termination }
 }
 
 /// The back-end half of `ker check`, which every tool that shows check
