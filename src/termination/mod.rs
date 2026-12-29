@@ -14,12 +14,12 @@ pub mod walk;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::ast::{Block, FnDecl, ItemKind, OpSig, TestDecl};
-use crate::ids::{DefId, TraitId};
+use crate::ast::{Block, FnDecl, Invariant, ItemKind, OpSig, TestDecl};
+use crate::ids::{DefId, TraitId, TypeId};
 use crate::infer::{By, LoopOwner, LoopSite, Typed, WrittenArg, WrittenKey, WrittenRow, WrittenTy};
 use crate::resolve::{
-    DefKind, ImplInfo, LoadedModule, MustFinish, Resolved, TraitInfo, ValueRef, DEFAULT_PREFIX,
-    STD_MODULE,
+    type_invariants, DefKind, ImplInfo, LoadedModule, MustFinish, Resolved, TraitInfo, ValueRef,
+    DEFAULT_PREFIX, STD_MODULE,
 };
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{Kind, Pred, Scheme, Ty, DIVERGE};
@@ -119,6 +119,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
 
     // Check every non-library top-level definition is handled.
     let mut walked_defs: HashMap<DefId, WalkedDef<'_>> = HashMap::new();
+    let mut type_inv_defs: HashMap<DefId, (TypeId, &[Invariant])> = HashMap::new();
     let mut impl_method_decls: HashMap<DefId, &FnDecl> = HashMap::new();
     for def in &r.defs {
         if is_library_module(&r.modules[def.module]) {
@@ -144,13 +145,15 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
             // Type and row aliases are already expanded into `Typed.written_*`.
             DefKind::Alias => {}
             DefKind::Type => {
-                let has_invariant = match &r.item(def.id).kind {
-                    ItemKind::Type(td) => !td.invariants.is_empty(),
-                    ItemKind::Struct(sd) => !sd.invariants.is_empty(),
-                    _ => false,
-                };
-                if has_invariant {
-                    out.unsupported.push(Unsupported::new("type_invariant", line));
+                let invs = type_invariants(r, def.id);
+                if !invs.is_empty() {
+                    // Defensive net: no program that passed inference is known
+                    // to lack a `type_id` on a `DefKind::Type`.
+                    let Some(tid) = def.type_id else {
+                        out.unsupported.push(Unsupported::new("missing_type_id", line));
+                        continue;
+                    };
+                    type_inv_defs.insert(def.id, (tid, invs));
                 }
             }
             DefKind::Effect => {}
@@ -190,7 +193,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         summaries: HashMap::new(),
         out,
     };
-    if let Err(u) = pass.run(&walked_defs, &impl_method_decls) {
+    if let Err(u) = pass.run(&walked_defs, &type_inv_defs, &impl_method_decls) {
         pass.out.unsupported.push(u);
         return pass.out;
     }
@@ -218,9 +221,10 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
     out
 }
 
-/// The contract clauses of the walked functions that no check was walked for:
-/// one report at each, in the order of their lines. Only what was walked is
-/// in `visited`, so a function of the library is never asked about.
+/// The contract clauses of the walked functions and the invariants of the
+/// non-library types that no check was walked for: one report at each, in the
+/// order of their lines. Only walked functions are in `visited`, and library
+/// types are skipped, so nothing in the standard library is asked about.
 pub fn contracts_not_walked(
     r: &Resolved,
     sources: &SourceMap,
@@ -246,6 +250,16 @@ pub fn contracts_not_walked(
         if visited.contains(&LoopOwner::LocalFn(binder)) {
             if let Some(f) = r.local_fn(binder) {
                 check_fn(f, r.def(owner_def).source);
+            }
+        }
+    }
+    for def in &r.defs {
+        if def.kind == DefKind::Type && !is_library_module(&r.modules[def.module]) {
+            for inv in type_invariants(r, def.id) {
+                if !visited.contains(&LoopOwner::Check(inv.expr.id)) {
+                    let line = sources.get(def.source).line_col(inv.span.start).line;
+                    out.push(Unsupported::new("invariant_not_walked", line));
+                }
             }
         }
     }
@@ -307,6 +321,7 @@ fn spec_of_def<'a>(
                 name_span: f.name_span,
                 source: di.source,
                 params: f.params.iter().map(SpecParam::Decl).collect(),
+                fields_of: None,
                 contracts: &f.contracts,
                 body: SpecBody::Block(&f.body),
                 param_types: SpecParamTypes::Tys(param_tys),
@@ -337,6 +352,7 @@ fn spec_of_def<'a>(
                 name_span: di.span,
                 source: di.source,
                 params: Vec::new(),
+                fields_of: None,
                 contracts: &[],
                 body: SpecBody::Block(&td.body),
                 param_types: SpecParamTypes::Tys(Vec::new()),
@@ -388,6 +404,7 @@ fn spec_of_def<'a>(
                 name_span: m.span,
                 source,
                 params,
+                fields_of: None,
                 contracts: &[],
                 body: SpecBody::Block(body),
                 param_types: SpecParamTypes::Tys(param_tys),
@@ -508,15 +525,20 @@ impl<'a> PassCtx<'a> {
     fn run(
         &mut self,
         walked_defs: &HashMap<DefId, WalkedDef<'a>>,
+        type_inv_defs: &HashMap<DefId, (TypeId, &'a [Invariant])>,
         impl_method_decls: &HashMap<DefId, &'a FnDecl>,
     ) -> Result<(), Unsupported> {
         for scc in &self.r.graph_with_dispatch().sccs {
             let members: Vec<WalkedDef<'a>> =
                 scc.iter().filter_map(|d| walked_defs.get(d).copied()).collect();
-            if members.is_empty() {
+            let inv_types: Vec<(DefId, TypeId, &'a [Invariant])> = scc
+                .iter()
+                .filter_map(|d| type_inv_defs.get(d).map(|&(tid, invs)| (*d, tid, invs)))
+                .collect();
+            if members.is_empty() && inv_types.is_empty() {
                 continue;
             }
-            self.analyze_scc(&members)?;
+            self.analyze_scc(&members, &inv_types)?;
             if !self.out.unsupported.is_empty() {
                 return Ok(());
             }
@@ -582,10 +604,22 @@ impl<'a> PassCtx<'a> {
         Ok(Some(WalkedGroup { g, group, entries }))
     }
 
-    fn analyze_scc(&mut self, members: &[WalkedDef<'a>]) -> Result<(), Unsupported> {
-        let Some(WalkedGroup { mut g, group, entries }) = self.walk_group(members)? else {
+    fn analyze_scc(
+        &mut self,
+        members: &[WalkedDef<'a>],
+        inv_types: &[(DefId, TypeId, &'a [Invariant])],
+    ) -> Result<(), Unsupported> {
+        let Some(WalkedGroup { mut g, mut group, entries }) = self.walk_group(members)? else {
             return Ok(());
         };
+        for &(def_id, tid, invs) in inv_types {
+            let source = self.r.def(def_id).source;
+            self.walker(source, &mut group, &mut g, QId::FINISHES)
+                .walk_type_invariants(tid, invs);
+            if !self.out.unsupported.is_empty() {
+                return Ok(());
+            }
+        }
         let (sinks, loops) = self.close_and_judge(&group, &mut g);
         for &(cid, ref spec, _) in &entries {
             let SummaryOrigin::Def(d) = spec.origin else { continue };
@@ -981,6 +1015,7 @@ pub fn any_diverge_label_in_typed(t: &Typed) -> bool {
         || t.local_fn_schemes.values().any(scheme_has_div)
         || t.generic_vars.values().flatten().any(zonked_has_div)
         || t.default_generic_vars.values().flatten().any(zonked_has_div)
+        || t.invariant_vars.values().flatten().any(zonked_has_div)
         || t.expr_types.values().any(ty_has_div)
         || t.binder_types.values().any(ty_has_div)
         || t.pat_types.values().any(ty_has_div)

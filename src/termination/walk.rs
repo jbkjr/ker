@@ -1,13 +1,14 @@
 //! AST walk and shared callable analysis for the termination pass.
 //!
 //! Top-level `fn`, `test`, impl methods, trait default bodies, local `fn`,
-//! `let`-bound lambdas, anonymous lambdas, checks (`assert` and contract
-//! clauses), the rest of a `with` statement, and the operation clauses and
-//! `return` clause of a `handle` all go through the same preparation, body
-//! walk, and group-level summary closure. Each is judged by itself except a
-//! clause of a `handle`, whose marks belong to the function around it. Every
-//! match over `ExprKind`, `Stmt`, and `PatKind` is exhaustive with no wildcard
-//! arm so every unhandled construct reports an explicit `Unsupported`.
+//! `let`-bound lambdas, anonymous lambdas, checks (`assert`, contract clauses,
+//! and type invariants), the rest of a `with` statement, and the operation
+//! clauses and `return` clause of a `handle` all go through the same
+//! preparation, body walk, and group-level summary closure. Each is judged by
+//! itself except a clause of a `handle`, whose marks belong to the function
+//! around it. Every match over `ExprKind`, `Stmt`, and `PatKind` is exhaustive
+//! with no wildcard arm so every unhandled construct reports an explicit
+//! `Unsupported`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -24,9 +25,9 @@ use crate::types::{field_label, label_base, Kind, Pred, Scheme, Ty, TyCon};
 use super::graph::{EdgeWhy, Graph, HandlerPart, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::judge::{CheckKind, OwnerKind};
 use super::qty::{
-    classify_written_mark, declared_field, declared_op_type, head_ty, is_ignored_effect_label,
-    qualify_args, qualify_effect_row, qualify_ty, zonk_ty, zonk_tys, ArgsOf, Dir, ELabel, ERow,
-    OpSlot, QArg, QArgs, QRow, QTy, QualCtx,
+    classify_written_mark, declared_field, declared_op_type, head_ty, identity,
+    is_ignored_effect_label, qualify_args, qualify_effect_row, qualify_ty, zonk_ty, zonk_tys,
+    ArgsOf, Dir, ELabel, ERow, OpSlot, QArg, QArgs, QRow, QTy, QualCtx,
 };
 use super::sub::{link_effect_row, sub, sub_effect_row, AmbientRow};
 use super::summary::{
@@ -42,9 +43,8 @@ pub struct CallableId(pub usize);
 
 /// Recorded callable in the current recursive group (top-level `fn`, `test`,
 /// impl method, trait default body, local `fn`, `let`-bound lambda, anonymous
-/// lambda, check (`assert` or contract clause), rest of a `with`, or operation
-/// or `return` clause of a
-/// `handle`).
+/// lambda, check (`assert`, contract clause, or type invariant), rest of a
+/// `with`, or operation or `return` clause of a `handle`).
 pub struct CallableRecord {
     pub id: CallableId,
     pub origin: SummaryOrigin,
@@ -189,7 +189,7 @@ pub enum SpecBody<'a> {
 pub enum Returns {
     Own,
     Enclosing,
-    /// A check (`assert` or contract clause): `return` cannot leave it.
+    /// A check (`assert`, contract clause, or type invariant): `return` cannot leave it.
     Check,
 }
 
@@ -211,14 +211,20 @@ pub enum SpecRow {
 
 /// Description of one callable (top-level `fn`, `test`, impl method, trait
 /// default body, local `fn`, `let`-bound lambda, anonymous lambda, check
-/// (`assert` or contract clause), rest of a `with`, or operation or `return`
-/// clause of a `handle`) fed into the shared analysis pipeline.
+/// (`assert`, contract clause, or type invariant), rest of a `with`, or
+/// operation or `return` clause of a `handle`) fed into the shared analysis
+/// pipeline.
 pub struct CallableSpec<'a> {
     pub origin: SummaryOrigin,
     pub owner: OwnerKind,
     pub name_span: Span,
     pub source: SourceId,
     pub params: Vec<SpecParam<'a>>,
+    /// When `Some(tid)`, `walk_callable_body` opens and binds the named fields
+    /// of type `tid` against this callable's own `must_finish` sink after
+    /// registration, so they are not interface parameters and do not enter
+    /// `handed_in`.
+    pub fields_of: Option<TypeId>,
     /// Contract clauses walked as nested checks before the body. Every
     /// callable kind must state its clauses explicitly when building a spec.
     pub contracts: &'a [Contract],
@@ -486,6 +492,15 @@ pub struct ResumeInfo {
     pub outer_row: Rc<ERow>,
     /// Recorded identities of the operation's own quantified variables in this clause.
     pub op_own_tys: Vec<Ty>,
+}
+
+/// Target of a check walked by [`BodyWalker::walk_check`], pairing a type
+/// invariant with the type whose declared fields are bound inside it.
+#[derive(Clone, Copy)]
+enum CheckOf {
+    Assert,
+    Contract(ContractKind),
+    Invariant(TypeId),
 }
 
 /// State tracked while walking directly inside a check (`walk_check`) to detect
@@ -763,14 +778,23 @@ impl<'a> BodyWalker<'a> {
             }
         }
 
-        self.walk_contracts(spec.contracts, &prep.ret);
+        // Type invariant fields are bound here, after registration, so they
+        // open against this check's `must_finish` sink without becoming
+        // interface parameters or entering `handed_in`.
+        let prev_unsup = self.unsupported.len();
+        if let Some(tid) = spec.fields_of {
+            self.bind_invariant_fields(tid, spec.name_span, &mut saved_params);
+        }
+        if self.unsupported.len() == prev_unsup {
+            self.walk_contracts(spec.contracts, &prep.ret);
 
-        let (body_qty, body_span) = match spec.body {
-            SpecBody::Block(b) => (self.walk_block(b), b.span),
-            SpecBody::Rest(b, start) => (self.walk_block_from(b, start), b.span),
-            SpecBody::Expr(ex) => (self.walk_expr(ex), ex.span),
-        };
-        self.fit(&body_qty, &prep.ret, EdgeWhy::Ret(body_span), body_span);
+            let (body_qty, body_span) = match spec.body {
+                SpecBody::Block(b) => (self.walk_block(b), b.span),
+                SpecBody::Rest(b, start) => (self.walk_block_from(b, start), b.span),
+                SpecBody::Expr(ex) => (self.walk_expr(ex), ex.span),
+            };
+            self.fit(&body_qty, &prep.ret, EdgeWhy::Ret(body_span), body_span);
+        }
 
         for (id, old) in saved_params {
             match old {
@@ -849,6 +873,76 @@ impl<'a> BodyWalker<'a> {
         Some(cid)
     }
 
+    /// Bind the named fields of a single-constructor type `tid` into `self.env`
+    /// for one invariant check (recording prior bindings in `saved`), opening
+    /// each field via `open_ctor_field` against the active `self.must_finish`.
+    /// Called from `walk_callable_body` after registration so fields are not
+    /// parameters and do not enter `handed_in`. Type parameters are plain,
+    /// record-row parameters have no further fields, and effect-row parameters
+    /// are seeded as may-loop. `missing_invariant_vars` and
+    /// `missing_field_binder` are defensive nets: no program that passed
+    /// inference is known to reach them.
+    fn bind_invariant_fields(
+        &mut self,
+        tid: TypeId,
+        span: Span,
+        saved: &mut Vec<(NodeId, Option<QTy>)>,
+    ) {
+        let ti = self.r.ty(tid);
+        let [ctor] = ti.ctors.as_slice() else { return };
+        let ctor = *ctor;
+        let Some(field_names) = self.r.ctor(ctor).field_names.as_deref() else { return };
+        let Some(rig) = self.t.invariant_vars.get(&tid).filter(|vs| vs.len() == ti.param_kinds.len())
+        else {
+            self.note_unsupported("missing_invariant_vars", span);
+            return;
+        };
+        let ctor_span = self.r.ctor(ctor).span;
+        let mut nodes = Vec::with_capacity(ti.param_kinds.len());
+        let mut tys = Vec::with_capacity(ti.param_kinds.len());
+        for (i, &kind) in ti.param_kinds.iter().enumerate() {
+            tys.push(identity(&zonk_ty(self.t, &rig[i])));
+            let arg = match kind {
+                Kind::Type => QArg::Ty(QTy::Plain),
+                Kind::EffectRow => {
+                    let q = self.g.fresh();
+                    let seed =
+                        SeedInfo { kind: SeedKind::WrittenFn, source: self.source, span: ctor_span };
+                    self.g.seed(q, seed);
+                    QArg::EffectRow(q, Rc::new(ERow::default()))
+                }
+                Kind::RecordRow => QArg::RecordRow(QRow { fields: BTreeMap::new(), tail: None }),
+            };
+            nodes.push(arg);
+        }
+        let type_args = QArgs { nodes, tys: Rc::from(tys) };
+        let prev_unsup = self.unsupported.len();
+        saved.reserve(field_names.len());
+        for fi in 0..field_names.len() {
+            let Some(&binder_id) = self.r.field_binders.get(&(ctor, fi)) else {
+                self.note_unsupported("missing_field_binder", span);
+                break;
+            };
+            let field_qty = self.open_ctor_field(ctor, fi, &type_args, span);
+            if self.unsupported.len() > prev_unsup {
+                break;
+            }
+            saved.push((binder_id, self.env.insert(binder_id, field_qty)));
+        }
+    }
+
+    /// Walk each `invariant` or `spec invariant` clause of type `tid` as an
+    /// independent closed check over the type's declared fields.
+    pub fn walk_type_invariants(&mut self, tid: TypeId, invs: &[Invariant]) {
+        let prev_unsup = self.unsupported.len();
+        for inv in invs {
+            self.walk_check(&inv.expr, CheckOf::Invariant(tid), inv.expr.span);
+            if self.unsupported.len() > prev_unsup {
+                return;
+            }
+        }
+    }
+
     /// Walk each contract clause of a function as a check. `ret` is the value
     /// the function gives back, which an `ensures` reads as `result`. Each
     /// clause has a `result` id of its own, so the name can stay bound.
@@ -857,25 +951,33 @@ impl<'a> BodyWalker<'a> {
             if c.kind.is_ensures() {
                 self.env.insert(c.result_id, ret.clone());
             }
-            self.walk_check(&c.expr, CheckKind::Contract(c.kind), c.expr.span);
+            self.walk_check(&c.expr, CheckOf::Contract(c.kind), c.expr.span);
         }
     }
 
     /// Walk `e` as a check: a callable of its own that runs where it stands
     /// and must finish, whoever calls.
-    fn walk_check(&mut self, e: &Expr, what: CheckKind, span: Span) {
+    fn walk_check(&mut self, e: &Expr, what: CheckOf, span: Span) {
         let Some(ret_ty) = self.expr_ty(e.id, span) else {
             return;
         };
-        let enclosing = self
-            .current_callable
-            .map(|c| Box::new(self.group.callables[c.0].owner.clone()));
+        let (kind, fields_of, enclosing) = match what {
+            CheckOf::Assert => (CheckKind::Assert, None, None),
+            CheckOf::Contract(k) => (CheckKind::Contract(k), None, None),
+            CheckOf::Invariant(tid) => {
+                (CheckKind::Invariant, Some(tid), Some(OwnerKind::Type(self.r.ty(tid).name.clone())))
+            }
+        };
+        let enclosing = enclosing
+            .or_else(|| self.current_callable.map(|c| self.group.callables[c.0].owner.clone()))
+            .map(Box::new);
         let spec = CallableSpec {
             origin: SummaryOrigin::Local(e.id),
-            owner: OwnerKind::Check { kind: what, enclosing },
+            owner: OwnerKind::Check { kind, enclosing },
             name_span: span,
             source: self.source,
             params: Vec::new(),
+            fields_of,
             contracts: &[],
             body: SpecBody::Expr(e),
             param_types: SpecParamTypes::Tys(Vec::new()),
@@ -1139,6 +1241,7 @@ impl<'a> BodyWalker<'a> {
             name_span: span,
             source: self.source,
             params,
+            fields_of: None,
             contracts: &[],
             body: SpecBody::Rest(block, rest),
             param_types: SpecParamTypes::Tys(param_tys),
@@ -1850,6 +1953,7 @@ impl<'a> BodyWalker<'a> {
             name_span: lam_expr.span,
             source: self.source,
             params: params.iter().map(SpecParam::Decl).collect(),
+            fields_of: None,
             contracts: &[],
             body: SpecBody::Block(body),
             param_types: SpecParamTypes::Tys(param_tys),
@@ -1912,6 +2016,7 @@ impl<'a> BodyWalker<'a> {
             name_span: f.name_span,
             source: self.source,
             params: f.params.iter().map(SpecParam::Decl).collect(),
+            fields_of: None,
             contracts: &f.contracts,
             body: SpecBody::Block(&f.body),
             param_types: SpecParamTypes::Tys(param_tys),
@@ -2218,7 +2323,7 @@ impl<'a> BodyWalker<'a> {
             ExprKind::Hole(_) => self.never_arrives(e),
             ExprKind::Handle(body, h) => self.walk_handle(e, body, h),
             ExprKind::Assert(cond) => {
-                self.walk_check(cond, CheckKind::Assert, cond.span);
+                self.walk_check(cond, CheckOf::Assert, cond.span);
                 QTy::Plain
             }
             ExprKind::Resume(args) => self.walk_resume(e, args),
@@ -3278,6 +3383,7 @@ impl<'a> BodyWalker<'a> {
                 name_span: ret_span,
                 source: self.source,
                 params: vec![SpecParam::Pat(pat)],
+                fields_of: None,
                 contracts: &[],
                 body: SpecBody::Expr(ret_expr),
                 param_types: SpecParamTypes::Tys(vec![info.body_ty.clone()]),
@@ -3341,6 +3447,7 @@ impl<'a> BodyWalker<'a> {
                 name_span: c.span,
                 source: self.source,
                 params,
+                fields_of: None,
                 contracts: &[],
                 body: SpecBody::Expr(&c.body),
                 param_types: SpecParamTypes::Qtys(param_qtys),

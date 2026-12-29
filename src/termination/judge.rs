@@ -6,13 +6,14 @@ use crate::span::{SourceId, SourceMap, Span};
 
 use super::graph::{LoopReach, QId, SeedInfo};
 
-/// Kind of check expression owned by an [`Objection`]: an `assert` or a
+/// Kind of check expression owned by an [`Objection`]: an `assert`, a
 /// contract clause (`requires`, `ensures`, `decreases`, `spec requires`, or
-/// `spec ensures`).
+/// `spec ensures`), or a type `invariant` (`invariant` or `spec invariant`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckKind {
     Assert,
     Contract(ContractKind),
+    Invariant,
 }
 
 impl CheckKind {
@@ -25,6 +26,7 @@ impl CheckKind {
             }
             CheckKind::Contract(ContractKind::Ensures | ContractKind::SpecEnsures) => "<ensures>",
             CheckKind::Contract(ContractKind::Decreases) => "<decreases>",
+            CheckKind::Invariant => "<invariant>",
         }
     }
 }
@@ -38,12 +40,14 @@ pub enum OwnerKind {
     Method(String),
     /// A `test` block, carrying its written name.
     Test(String),
+    /// A named type or struct, used as the enclosing owner of its invariants.
+    Type(String),
     /// An anonymous or `let`-bound lambda.
     Lambda,
     /// The remainder of a `with` statement.
     With,
-    /// A check expression (`assert` or contract clause), carrying its kind and
-    /// the enclosing owner if any.
+    /// A check expression (`assert`, contract clause, or type invariant),
+    /// carrying its kind and the enclosing owner if any.
     Check { kind: CheckKind, enclosing: Option<Box<OwnerKind>> },
     /// A handler `return` or operation clause (shares the enclosing sink and is
     /// not judged on its own).
@@ -59,9 +63,10 @@ impl OwnerKind {
     /// Single-word owner name used in tool output and objection sorting.
     pub fn name(&self) -> &str {
         match self {
-            OwnerKind::Fn(name) | OwnerKind::Method(name) | OwnerKind::HandlerClause(name) => {
-                name.as_str()
-            }
+            OwnerKind::Fn(name)
+            | OwnerKind::Method(name)
+            | OwnerKind::Type(name)
+            | OwnerKind::HandlerClause(name) => name.as_str(),
             OwnerKind::Test(_) => "<test>",
             OwnerKind::Lambda => "<lambda>",
             OwnerKind::With => "<with>",
