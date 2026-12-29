@@ -14,14 +14,14 @@ pub mod walk;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::ast::{Block, FnDecl, Invariant, ItemKind, LetDecl, NodeId, OpSig, TestDecl};
+use crate::ast::{Block, FnDecl, Invariant, ItemKind, LetDecl, NodeId, OpSig, PropDecl, TestDecl};
 use crate::ids::{DefId, TraitId, TypeId};
 use crate::infer::{
     By, HandlerPart, LoopOwner, LoopSite, Typed, WrittenArg, WrittenKey, WrittenRow, WrittenTy,
 };
 use crate::resolve::{
-    type_invariants, DefKind, ImplInfo, LoadedModule, MustFinish, Resolved, TraitInfo, ValueRef,
-    STD_MODULE,
+    law_of, type_invariants, DefKind, ImplInfo, LoadedModule, MustFinish, Resolved, TraitInfo,
+    ValueRef, STD_MODULE,
 };
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{Kind, Pred, Scheme, Ty, DIVERGE};
@@ -214,7 +214,13 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
                 };
                 walked_defs.insert(def.id, WalkedDef::Test(def.id, td));
             }
-            DefKind::Prop => out.unsupported.push(Unsupported::new("prop_decl", line)),
+            DefKind::Prop => {
+                let ItemKind::Prop(pd) = &r.item(def.id).kind else {
+                    out.unsupported.push(Unsupported::new("missing_prop_decl", line));
+                    continue;
+                };
+                walked_defs.insert(def.id, WalkedDef::Prop(def.id, pd));
+            }
         }
     }
 
@@ -308,14 +314,16 @@ pub fn contracts_not_walked(
     out
 }
 
-/// A callable definition walked by the termination pass: a top-level `fn`, a
-/// top-level `let`, a `test`, or an impl method, each validated in [`check`],
-/// or a trait default method body.
+/// A callable definition walked by the termination pass: a top-level `fn`
+/// (including a law's hidden function), a top-level `let`, a `test`, a
+/// property (including a law's property), or an impl method, each validated in
+/// [`check`], or a trait default method body.
 #[derive(Clone, Copy)]
 enum WalkedDef<'a> {
     Fn(DefId, &'a FnDecl),
     Let(DefId, &'a LetDecl),
     Test(DefId, &'a TestDecl),
+    Prop(DefId, &'a PropDecl),
     ImplMethod { def: DefId, f: &'a FnDecl, tr: &'a TraitInfo },
     TraitDefault { tr: &'a TraitInfo, mi: u32, m: &'a OpSig, body: &'a Block },
 }
@@ -346,8 +354,11 @@ fn spec_of_def<'a>(
             let is_total = r.must_finish(f).is_some();
             let owner = match walked {
                 WalkedDef::ImplMethod { tr, .. } => OwnerKind::method(&tr.name, &f.name),
-                _ => OwnerKind::default_of_helper(&f.name)
-                    .unwrap_or_else(|| OwnerKind::Fn(f.name.clone())),
+                _ => match law_of(&f.name).as_deref().and_then(|s| s.split_once("::")) {
+                    Some((owner, law)) => OwnerKind::law(owner, law),
+                    None => OwnerKind::default_of_helper(&f.name)
+                        .unwrap_or_else(|| OwnerKind::Fn(f.name.clone())),
+                },
             };
             let implicit_seed = (matches!(walked, WalkedDef::Fn(..))
                 && !is_total
@@ -426,20 +437,53 @@ fn spec_of_def<'a>(
                 shares_sink: None,
             })
         }
-        WalkedDef::Test(d, td) => {
+        WalkedDef::Test(..) | WalkedDef::Prop(..) => {
+            let (d, owner, params, param_tys, ret_ty, row_ty, body) = match walked {
+                WalkedDef::Test(d, td) => (
+                    d,
+                    OwnerKind::Test(td.name.clone()),
+                    Vec::new(),
+                    Vec::new(),
+                    Ty::unit(),
+                    Ty::RowEmpty,
+                    &td.body,
+                ),
+                WalkedDef::Prop(d, pd) => {
+                    let di = r.def(d);
+                    let line = sources.get(di.source).line_col(di.span.start).line;
+                    let Some(Ty::Fn(param_tys, ret_ty, row_ty)) = t.def_types.get(&d).cloned()
+                    else {
+                        return Err(Unsupported::new("missing_prop_type", line));
+                    };
+                    let owner = match &pd.law {
+                        Some(meta) => OwnerKind::law(&meta.owner, &meta.law),
+                        None => OwnerKind::Test(pd.name.clone()),
+                    };
+                    (
+                        d,
+                        owner,
+                        pd.params.iter().map(SpecParam::Decl).collect(),
+                        param_tys,
+                        *ret_ty,
+                        *row_ty,
+                        &pd.body,
+                    )
+                }
+                _ => unreachable!(),
+            };
             let di = r.def(d);
             Ok(CallableSpec {
                 origin: SummaryOrigin::Def(d),
-                owner: OwnerKind::Test(td.name.clone()),
+                owner,
                 name_span: di.span,
                 source: di.source,
-                params: Vec::new(),
+                params,
                 fields_of: None,
                 contracts: &[],
-                body: SpecBody::Block(&td.body),
-                param_types: SpecParamTypes::Tys(Vec::new()),
-                ret_ty: Ty::unit(),
-                row: SpecRow::Own(Ty::RowEmpty),
+                body: SpecBody::Block(body),
+                param_types: SpecParamTypes::Tys(param_tys),
+                ret_ty,
+                row: SpecRow::Own(row_ty),
                 ret_written: None,
                 row_written: None,
                 is_total: false,
@@ -669,7 +713,7 @@ impl<'a> PassCtx<'a> {
             )?;
             let cid =
                 group.register_callable(&spec, &prep, None, HashSet::new(), &self.t.param_flow);
-            if let WalkedDef::Fn(d, _) | WalkedDef::Test(d, _) = walked {
+            if let WalkedDef::Fn(d, _) | WalkedDef::Test(d, _) | WalkedDef::Prop(d, _) = walked {
                 group.scc_defs.insert(d, cid);
             }
             entries.push((cid, spec, prep));
