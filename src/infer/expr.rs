@@ -441,7 +441,9 @@ impl<'r> Infer<'r> {
                 self.assert_outer_ambient.push(saved.clone());
                 self.contract_marks.push((self.scope.len(), self.active_conts.len()));
                 self.ctx.push(EffCtx::Assert);
+                self.callable_stack.push(super::LoopOwner::Check(x.id));
                 self.expr(x, Some(&Ty::bool()));
+                self.callable_stack.pop();
                 self.ctx.pop();
                 self.contract_marks.pop();
                 self.assert_outer_ambient.pop();

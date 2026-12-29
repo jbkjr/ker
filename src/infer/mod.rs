@@ -259,7 +259,7 @@ pub enum LoopKind {
     SccCall,
 }
 
-/// The innermost callable enclosing a [`LoopSite`].
+/// The innermost callable or check enclosing a [`LoopSite`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LoopOwner {
     Def(DefId),
@@ -267,10 +267,13 @@ pub enum LoopOwner {
     LocalFn(NodeId),
     Lambda(NodeId),
     With(NodeId),
+    /// A contract clause, an `assert` or an invariant, by its expression.
+    Check(NodeId),
 }
 
 /// A loop site recorded at `require_div` / `require_div_in` before any early
-/// return, with its location, kind, enclosing callable, reason, and fix hint.
+/// return, with its location, kind, enclosing callable or check, reason, and
+/// fix hint.
 #[derive(Clone, Debug)]
 pub struct LoopSite {
     pub source: SourceId,
@@ -1286,8 +1289,9 @@ pub struct Infer<'r> {
     pub(super) local_unsync: HashSet<NodeId>,
     /// The local `fn`s whose bodies are being checked, innermost last.
     pub(super) open_local_fns: Vec<NodeId>,
-    /// Active nested callables (local `fn`s, lambdas, `with` continuations),
-    /// innermost last, for recording [`LoopSite::owner`].
+    /// Active nested callables and checks (local `fn`s, lambdas, `with`
+    /// continuations, contract clauses, `assert`s, invariants), innermost
+    /// last, for recording [`LoopSite::owner`].
     pub(super) callable_stack: Vec<LoopOwner>,
     /// Temporary owner override during [`Infer::require_div_in`].
     pub(super) loop_owner_override: Option<Option<LoopOwner>>,
@@ -2502,6 +2506,7 @@ impl<'r> Infer<'r> {
             let saved = std::mem::replace(&mut self.ambient, Ty::RowEmpty);
             self.contract_marks.push((self.scope.len(), self.active_conts.len()));
             self.ctx.push(EffCtx::Contract(c.kind));
+            self.callable_stack.push(LoopOwner::Check(c.expr.id));
             match c.kind {
                 ContractKind::Requires | ContractKind::SpecRequires => {
                     self.expr(&c.expr, Some(&Ty::bool()));
@@ -2516,6 +2521,7 @@ impl<'r> Infer<'r> {
                     self.expr(&c.expr, Some(&Ty::int()));
                 }
             }
+            self.callable_stack.pop();
             self.ctx.pop();
             self.contract_marks.pop();
             self.ambient = saved;

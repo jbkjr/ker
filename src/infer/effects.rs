@@ -276,7 +276,7 @@ impl<'r> Infer<'r> {
         self.refused_rows.push(row);
     }
 
-    /// The innermost callable enclosing the current expression.
+    /// The innermost callable or check enclosing the current expression.
     pub(super) fn current_loop_owner(&self) -> Option<super::LoopOwner> {
         if let Some(ov) = self.loop_owner_override {
             return ov;

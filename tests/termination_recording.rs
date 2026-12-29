@@ -3,9 +3,11 @@
 //! Exercises `driver`, `ast`, `infer`, and `types` directly without importing
 //! `ker::termination`.
 
-use ker::ast::{ExprKind, ItemKind, NodeId, Stmt};
+use ker::ast::{Block, Expr, ExprKind, ItemKind, NodeId, Stmt};
 use ker::driver;
 use ker::infer::{LoopKind, LoopOwner, ParamFlow, Typed, WrittenArg, WrittenKey, WrittenTy};
+use ker::resolve::{DefId, DefKind};
+use ker::span::Span;
 use ker::types::{Pred, Ty, TyCon, DIVERGE};
 
 fn parse_one(src: &str) -> driver::Frontend {
@@ -111,6 +113,343 @@ fn main() { outer() }
         "expected Lambda owner in {:?}",
         while_owners
     );
+}
+
+fn user_def(checked: &driver::Checked, name: &str) -> DefId {
+    checked
+        .resolved
+        .defs
+        .iter()
+        .find(|d| d.name == name && !checked.resolved.modules[d.module].is_std())
+        .unwrap_or_else(|| panic!("missing user def `{name}`"))
+        .id
+}
+
+fn entry_site_owner(checked: &driver::Checked, span: Span) -> Option<LoopOwner> {
+    let matches: Vec<_> = checked
+        .typed
+        .loop_sites
+        .iter()
+        .filter(|s| s.source == checked.entry && span.start <= s.span.start && s.span.end <= span.end)
+        .collect();
+    assert_eq!(matches.len(), 1, "expected one loop site in {span:?}, got {matches:?}");
+    matches[0].owner
+}
+
+fn first_assert_expr(b: &Block) -> &Expr {
+    for stmt in &b.stmts {
+        if let Stmt::Expr(e) = stmt {
+            if let ExprKind::Assert(inner) = &e.kind {
+                return inner;
+            }
+        }
+    }
+    if let Some(e) = &b.tail {
+        if let ExprKind::Assert(inner) = &e.kind {
+            return inner;
+        }
+    }
+    panic!("expected an `assert` expression in block")
+}
+
+#[test]
+fn loop_sites_in_contract_clauses_record_check_owner() {
+    let src = r#"
+type Neg = Neg((Neg) -> Bool)
+
+fn top(x: Neg) -> Neg
+    requires match x { Neg(_) => true }
+    ensures match result { Neg(_) => true }
+{
+    fn helper(n: Int) -> Int
+        spec requires { while false {}; n >= 0 }
+    {
+        n
+    }
+    let _ = helper(0);
+    x
+}
+
+trait Check[a] {
+    fn check_it(x: a) -> a
+}
+
+impl Check[Neg] {
+    fn check_it(x: Neg) -> Neg
+        ensures match result { Neg(_) => true }
+    {
+        x
+    }
+}
+"#;
+    let ordinary = driver::check(parse_one(src));
+    assert!(
+        ordinary.diagnostics.iter().any(|d| d.code == "E_IMPURE_CONTRACT"),
+        "expected loop-labeled check to refuse diverging contract clauses: {:?}",
+        ordinary.diagnostics
+    );
+
+    let off = driver::check_labels_off(parse_one(src));
+    assert!(
+        !off.diagnostics.iter().any(|d| d.is_error()),
+        "unexpected errors without loop labels: {:?}",
+        off.diagnostics
+    );
+
+    let top_fn = off.resolved.fn_decl(user_def(&off, "top")).expect("top FnDecl");
+    let req_expr = &top_fn.contracts[0].expr;
+    let ens_expr = &top_fn.contracts[1].expr;
+    assert_ne!(req_expr.id, ens_expr.id);
+
+    let local_fn = top_fn
+        .body
+        .stmts
+        .iter()
+        .find_map(|s| match s {
+            Stmt::Fn(f) if f.name == "helper" => Some(f),
+            _ => None,
+        })
+        .expect("local fn helper");
+    let local_req_expr = &local_fn.contracts[0].expr;
+
+    let impl_def = off
+        .resolved
+        .defs
+        .iter()
+        .find(|d| d.kind == DefKind::ImplMethod && d.name.ends_with(".check_it") && !off.resolved.modules[d.module].is_std())
+        .expect("impl method check_it")
+        .id;
+    let impl_ens_expr = &off.resolved.fn_decl(impl_def).expect("impl FnDecl").contracts[0].expr;
+
+    assert_eq!(entry_site_owner(&off, req_expr.span), Some(LoopOwner::Check(req_expr.id)));
+    assert_eq!(entry_site_owner(&off, ens_expr.span), Some(LoopOwner::Check(ens_expr.id)));
+    assert_eq!(entry_site_owner(&off, local_req_expr.span), Some(LoopOwner::Check(local_req_expr.id)));
+    assert_eq!(entry_site_owner(&off, impl_ens_expr.span), Some(LoopOwner::Check(impl_ens_expr.id)));
+}
+
+#[test]
+fn loop_sites_in_asserts_record_check_owner() {
+    let src = r#"
+effect Ask { ask() -> Int }
+
+fn in_fn() {
+    assert { while false {}; true }
+}
+
+fn in_lambda() {
+    let f = fn() {
+        assert { while false {}; true }
+    };
+    f()
+}
+
+fn in_handler() -> Int {
+    handle { ask() } {
+        ask() => {
+            assert { while false {}; true };
+            resume(1)
+        }
+    }
+}
+
+test "in test" {
+    assert { while false {}; true }
+}
+"#;
+    let ordinary = driver::check(parse_one(src));
+    assert!(
+        ordinary.diagnostics.iter().any(|d| d.code == "E_IMPURE_CONTRACT"),
+        "expected loop-labeled check to refuse diverging assertions: {:?}",
+        ordinary.diagnostics
+    );
+
+    let off = driver::check_labels_off(parse_one(src));
+    assert!(
+        !off.diagnostics.iter().any(|d| d.is_error()),
+        "unexpected errors without loop labels: {:?}",
+        off.diagnostics
+    );
+
+    let fn_assert = first_assert_expr(&off.resolved.fn_decl(user_def(&off, "in_fn")).expect("in_fn").body);
+
+    let lam_assert = off
+        .resolved
+        .fn_decl(user_def(&off, "in_lambda"))
+        .expect("in_lambda")
+        .body
+        .stmts
+        .iter()
+        .find_map(|s| match s {
+            Stmt::Let { value, .. } => match &value.kind {
+                ExprKind::Lambda(_, body) => Some(first_assert_expr(body)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("assert inside lambda");
+
+    let handler_tail = off
+        .resolved
+        .fn_decl(user_def(&off, "in_handler"))
+        .expect("in_handler")
+        .body
+        .tail
+        .as_ref()
+        .expect("handle expr");
+    let ExprKind::Handle(_, handler) = &handler_tail.kind else {
+        panic!("expected handle expression");
+    };
+    let ExprKind::Block(clause_body) = &handler.clauses[0].body.kind else {
+        panic!("expected block in handler clause");
+    };
+    let handler_assert = first_assert_expr(clause_body);
+
+    let test_def = off
+        .resolved
+        .defs
+        .iter()
+        .find(|d| d.kind == DefKind::Test && !off.resolved.modules[d.module].is_std())
+        .expect("test def")
+        .id;
+    let ItemKind::Test(test_decl) = &off.resolved.item(test_def).kind else {
+        panic!("expected test item");
+    };
+    let test_assert = first_assert_expr(&test_decl.body);
+
+    for expr in [fn_assert, lam_assert, handler_assert, test_assert] {
+        assert_eq!(entry_site_owner(&off, expr.span), Some(LoopOwner::Check(expr.id)));
+    }
+}
+
+#[test]
+fn loop_sites_in_type_invariants_record_check_owner() {
+    let src = r#"
+type Neg = Neg((Neg) -> Bool)
+
+struct Hold { n: Neg }
+    invariant match n { Neg(_) => true }
+    spec invariant { while false {}; true }
+"#;
+    let ordinary = driver::check(parse_one(src));
+    assert!(
+        ordinary.diagnostics.iter().any(|d| d.code == "E_IMPURE_CONTRACT"),
+        "expected loop-labeled check to refuse diverging invariants: {:?}",
+        ordinary.diagnostics
+    );
+
+    let off = driver::check_labels_off(parse_one(src));
+    assert!(
+        !off.diagnostics.iter().any(|d| d.is_error()),
+        "unexpected errors without loop labels: {:?}",
+        off.diagnostics
+    );
+
+    let hold_def = user_def(&off, "Hold");
+    let ItemKind::Struct(st) = &off.resolved.item(hold_def).kind else {
+        panic!("expected struct Hold");
+    };
+    assert_eq!(st.invariants.len(), 2);
+    let inv0 = &st.invariants[0].expr;
+    let inv1 = &st.invariants[1].expr;
+    assert_ne!(inv0.id, inv1.id);
+
+    let owner0 = entry_site_owner(&off, inv0.span);
+    let owner1 = entry_site_owner(&off, inv1.span);
+    assert_eq!(owner0, Some(LoopOwner::Check(inv0.id)));
+    assert_eq!(owner1, Some(LoopOwner::Check(inv1.id)));
+}
+
+#[test]
+fn loop_sites_nest_checks_and_callables_on_owner_stack() {
+    let src = r#"
+fn go() {
+    while false {}
+    assert {
+        let _ = fn() {
+            while false {}
+        };
+        true
+    };
+    while false {}
+    let outer = fn() {
+        assert {
+            while false {};
+            true
+        }
+    };
+    outer()
+}
+"#;
+    let ordinary = driver::check(parse_one(src));
+    assert!(
+        ordinary.diagnostics.iter().any(|d| d.code == "E_IMPURE_CONTRACT"),
+        "expected loop-labeled check to refuse diverging assertion inside lambda: {:?}",
+        ordinary.diagnostics
+    );
+
+    let off = driver::check_labels_off(parse_one(src));
+    assert!(
+        !off.diagnostics.iter().any(|d| d.is_error()),
+        "unexpected errors without loop labels: {:?}",
+        off.diagnostics
+    );
+
+    let go_def = user_def(&off, "go");
+    let stmts = &off.resolved.fn_decl(go_def).expect("go FnDecl").body.stmts;
+
+    let Stmt::Expr(before_while) = &stmts[0] else { panic!("expected first while") };
+    let Stmt::Expr(first_assert) = &stmts[1] else { panic!("expected first assert") };
+    let ExprKind::Assert(first_assert_inner) = &first_assert.kind else { panic!("expected Assert") };
+    let ExprKind::Block(first_assert_block) = &first_assert_inner.kind else { panic!("expected Block in assert") };
+    let Stmt::Let { value: inner_lam, .. } = &first_assert_block.stmts[0] else { panic!("expected lambda in assert") };
+    let Stmt::Expr(after_while) = &stmts[2] else { panic!("expected while after assert") };
+    let Stmt::Let { value: outer_lam, .. } = &stmts[3] else { panic!("expected outer lambda") };
+    let ExprKind::Lambda(_, outer_body) = &outer_lam.kind else { panic!("expected Lambda") };
+    let nested_assert = first_assert_expr(outer_body);
+
+    assert_eq!(entry_site_owner(&off, before_while.span), Some(LoopOwner::Def(go_def)));
+    assert_eq!(entry_site_owner(&off, inner_lam.span), Some(LoopOwner::Lambda(inner_lam.id)));
+    assert_eq!(entry_site_owner(&off, after_while.span), Some(LoopOwner::Def(go_def)));
+    assert_eq!(entry_site_owner(&off, nested_assert.span), Some(LoopOwner::Check(nested_assert.id)));
+
+    // When the check itself does not loop, the program is accepted with the loop
+    // labels and without, and both runs record these owners.
+    let accepted_src = r#"
+fn both_ways() {
+    while false {}
+    assert {
+        let _ = fn() {
+            while false {}
+        };
+        true
+    };
+    while false {}
+}
+"#;
+    let ord_ok = driver::check(parse_one(accepted_src));
+    let off_ok = driver::check_labels_off(parse_one(accepted_src));
+    for checked in [&ord_ok, &off_ok] {
+        assert!(
+            !checked.diagnostics.iter().any(|d| d.is_error()),
+            "unexpected errors: {:?}",
+            checked.diagnostics
+        );
+        let def = user_def(checked, "both_ways");
+        let body = &checked.resolved.fn_decl(def).expect("both_ways FnDecl").body;
+        let Stmt::Expr(before) = &body.stmts[0] else { panic!("expected before while") };
+        let Stmt::Expr(assert_stmt) = &body.stmts[1] else { panic!("expected assert") };
+        let ExprKind::Assert(assert_inner) = &assert_stmt.kind else { panic!("expected Assert") };
+        let ExprKind::Block(assert_block) = &assert_inner.kind else { panic!("expected Block") };
+        let Stmt::Let { value: inner_lam, .. } = &assert_block.stmts[0] else { panic!("expected inner lambda") };
+        let after = body.tail.as_ref().expect("expected after while");
+
+        let owners = [
+            entry_site_owner(checked, before.span),
+            entry_site_owner(checked, inner_lam.span),
+            entry_site_owner(checked, after.span),
+        ];
+        assert_eq!(owners, [Some(LoopOwner::Def(def)), Some(LoopOwner::Lambda(inner_lam.id)), Some(LoopOwner::Def(def))]);
+    }
 }
 
 #[test]
