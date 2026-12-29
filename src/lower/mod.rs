@@ -18,6 +18,7 @@ use crate::span::Span;
 use crate::types::{label_display, Kind, Ty, TyCon};
 use crate::infer::Inst;
 
+mod invariant;
 mod mono;
 mod expr;
 mod matching;
@@ -345,6 +346,9 @@ pub struct Lowerer<'r> {
     /// The `decreases` measure of each instance asked for by a call at
     /// other type arguments ([`Lowerer::measure_instance`]).
     measure_instances: HashMap<FnId, FnId>,
+    /// The function of each invariant clause (its expression's id) at
+    /// `canon`ical type arguments, with the fields it takes.
+    invariant_fns: HashMap<(NodeId, Vec<Ty>), (FnId, Vec<usize>)>,
     /// Closure wrappers, by value and `canon`ical use.
     wrappers: HashMap<(ValueRef, Ty, Vec<Ty>), FnId>,
     globals: HashMap<DefId, GlobalId>,
@@ -472,6 +476,7 @@ impl<'r> Lowerer<'r> {
             call_spans: HashMap::new(),
             instances: HashMap::new(),
             measure_instances: HashMap::new(),
+            invariant_fns: HashMap::new(),
             wrappers: HashMap::new(),
             globals: HashMap::new(),
             queue: VecDeque::new(),

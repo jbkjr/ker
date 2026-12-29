@@ -1,6 +1,11 @@
 //! A type's `invariant`: where it is checked, what its clauses may do, what
 //! the prover makes of them, and what `ker test` generates for the type.
 
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
 use ker::diag::Diagnostic;
 use ker::driver::{self, Checked};
 use ker::resolve::CallableId;
@@ -42,6 +47,106 @@ fn invariants_run_by(c: &Checked, name: &str) -> Vec<String> {
     let mut out: Vec<String> = r.callables.calls(CallableId::Def(f)).iter().filter_map(|(x, _)| if let CallableId::Def(d) = x { types(*d) } else { None }).collect();
     out.sort();
     out
+}
+
+/// A directory of the test's own, removed at the end.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> TempDir {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!("ker-type-invariants-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p.canonicalize().unwrap())
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let p = self.0.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Run `program` in `dir`, for a minute at most.
+fn run_in(dir: &Path, program: &Path, args: &[&str]) -> Output {
+    let mut child = Command::new(program).args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{} {args:?} did not finish", program.display());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn ker(dir: &Path, args: &[&str]) -> Output {
+    run_in(dir, Path::new(env!("CARGO_BIN_EXE_ker")), args)
+}
+
+fn code(o: &Output) -> i32 {
+    o.status.code().unwrap_or(-1)
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// `src` run by the evaluator, as a debug build and as a `--release` build.
+fn run_three_ways(src: &str) -> [(&'static str, Output); 3] {
+    let t = TempDir::new("run");
+    t.write("p.ker", src);
+    let eval = ker(&t.0, &["run", "--eval", "p.ker"]);
+    let built = |out: &str, extra: &[&str]| {
+        let o = ker(&t.0, &[&["build", "-o", out][..], extra, &["p.ker"]].concat());
+        assert_eq!(code(&o), 0, "build {extra:?}:\n{src}\n{}{}", stdout(&o), stderr(&o));
+        run_in(&t.0, &t.0.join(out), &[])
+    };
+    [("the evaluator", eval), ("a debug build", built("debug", &[])), ("a release build", built("release", &["--release"]))]
+}
+
+/// `src` prints `want` and ends well, all three ways.
+fn prints(src: &str, want: &str) {
+    for (how, o) in run_three_ways(src) {
+        assert_eq!((code(&o), stdout(&o).as_str()), (0, want), "{how}:\n{src}\n{}", stderr(&o));
+    }
+}
+
+/// `src` prints `printed` and stops in `o` because `clause` (what the
+/// message says after "invariant of") fails, at the text `points_at`.
+fn stopped(how: &str, o: &Output, src: &str, printed: &str, clause: &str, points_at: &str) {
+    let err = stderr(o);
+    assert_eq!((code(o), stdout(o).as_str()), (3, printed), "{how}:\n{src}\n{err}");
+    assert!(err.contains(&format!("invariant of {clause}")), "{how}: expected {clause}:\n{src}\n{err}");
+    let start = src.rfind(points_at).unwrap_or_else(|| panic!("no `{points_at}` in:\n{src}"));
+    let shown = if how == "the evaluator" {
+        let line = src[..start].matches('\n').count() + 1;
+        assert!(err.contains("E_CONTRACT_INVARIANT"), "{how}:\n{src}\n{err}");
+        format!("p.ker:{line}:{}", start - src[..start].rfind('\n').map_or(0, |n| n + 1) + 1)
+    } else {
+        format!("[p.ker:{start}..{}]", start + points_at.len())
+    };
+    assert!(err.contains(&shown), "{how}: expected it at {shown}:\n{src}\n{err}");
+}
+
+/// [`stopped`], all three ways.
+fn stops(src: &str, printed: &str, clause: &str, points_at: &str) {
+    for (how, o) in run_three_ways(src) {
+        stopped(how, &o, src, printed, clause, points_at);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -196,4 +301,183 @@ total fn small(xs: Array[Int]) -> Bool { len(xs) < 9 }
     ok(&format!("{helpers}struct S {{ xs: Array[Int], ys: Array[Int] }}\n  invariant small(xs) and len(xs) == len(ys)\n"));
     // A helper may read other values of the type.
     ok("struct P { n: Int, kids: Array[P] }\n  invariant first(kids)\ntotal fn first(ps: Array[P]) -> Bool { if len(ps) > 0 { ps[0].n > 0 } else { true } }\n");
+}
+
+// ---------------------------------------------------------------------------
+// The check
+
+/// `Pos`, and a number the prover does not know.
+const POS: &str = "struct Pos { n: Int }\n  invariant n > 0\nfn id(x: Int) -> Int { x }\n";
+const POS_FAILS: &str = "`Pos` failed: invariant n > 0";
+
+fn main_of(body: &str) -> String {
+    format!("fn main() ! Console {{ {body} }}\n")
+}
+
+#[test]
+fn a_struct_literal_checks_the_invariant() {
+    prints(&format!("{POS}{}", main_of("println(show(Pos { n: id(5) }.n))")), "5\n");
+    stops(&format!("{POS}{}", main_of("println(show(Pos { n: id(0) }.n))")), "", POS_FAILS, "Pos { n: id(0) }");
+    stops(&format!("{POS}{}", main_of("let p = Pos { n: id(2) }; println(show(p.n)); println(show(Pos { ..p, n: id(0) }.n))")), "2\n", POS_FAILS, "Pos { ..p, n: id(0) }");
+}
+
+#[test]
+fn a_constructor_checks_the_invariant() {
+    let t = "type T = Mk { n: Int }\n  invariant n > 0\nfn id(x: Int) -> Int { x }\nfn num(t: T) -> Int { match t { Mk { n } => n } }\n";
+    let fails = "`T` failed: invariant n > 0";
+    prints(&format!("{t}{}", main_of("println(show(num(Mk(id(1))) + num(id(2) |> Mk)))")), "3\n");
+    stops(&format!("{t}{}", main_of("println(show(num(Mk(id(0)))))")), "", fails, "Mk(id(0))");
+    stops(&format!("{t}{}", main_of("println(show(num(id(0) |> Mk)))")), "", fails, "id(0) |> Mk");
+}
+
+#[test]
+fn a_constructor_used_as_a_value_checks_the_invariant() {
+    // Its uses share one function, so the message points at the clause.
+    let t = "type T = Mk { n: Int, m: Int }\n  invariant n > 0\n  invariant m > n\nfn id(x: Int) -> Int { x }\nfn num(t: T) -> Int { match t { Mk { n, .. } => n } }\nfn call(f: (Int, Int) -> T, x: Int) -> Int { num(f(x, 7)) }\n";
+    prints(&format!("{t}{}", main_of("println(show(call(Mk, id(3))))")), "3\n");
+    stops(&format!("{t}{}", main_of("println(show(call(Mk, id(0))))")), "", "`T` failed: invariant n > 0", "invariant n > 0");
+    stops(&format!("{t}{}", main_of("println(show(call(Mk, id(8))))")), "", "`T` failed: invariant m > n", "invariant m > n");
+}
+
+#[test]
+fn a_constructor_without_fields_checks_the_invariant() {
+    let t = "let limit: Int = 0\ntype T = Alone | With(Int)\n  invariant limit > 0\nfn name(t: T) -> String { \"made\" }\n";
+    stops(&format!("{t}{}", main_of("println(name(Alone))")), "", "`T` failed: invariant limit > 0", "Alone");
+}
+
+#[test]
+fn a_field_assignment_checks_the_invariant() {
+    prints(&format!("{POS}{}", main_of("var p = Pos { n: id(1) }; p.n = id(4); p.n += 1; println(show(p.n))")), "5\n");
+    stops(&format!("{POS}{}", main_of("var p = Pos { n: id(1) }; p.n = id(0); println(show(p.n))")), "", POS_FAILS, "p.n = id(0)");
+    stops(&format!("{POS}{}", main_of("var p = Pos { n: id(1) }; p.n -= 1; println(show(p.n))")), "", POS_FAILS, "p.n -= 1");
+    stops(&format!("{POS}{}", main_of("var a = [Pos { n: id(1) }]; a[0].n = id(0); println(show(a[0].n))")), "", POS_FAILS, "a[0].n = id(0)");
+}
+
+#[test]
+fn a_field_assignment_checks_every_type_around_the_field() {
+    let q = format!("{POS}struct Q {{ p: Pos, m: Int }}\n  invariant m >= p.n\n");
+    let set = |v: &str| format!("{q}{}", main_of(&format!("var q = Q {{ p: Pos {{ n: id(3) }}, m: 5 }}; q.p.n = id({v}); println(show(q.p.n))")));
+    prints(&set("4"), "4\n");
+    stops(&set("9"), "", "`Q` failed: invariant m >= p.n", "q.p.n = id(9)");
+    // The inner value is made first.
+    stops(&set("0"), "", POS_FAILS, "q.p.n = id(0)");
+}
+
+#[test]
+fn two_field_assignments_make_two_values() {
+    let r = "struct R { lo: Int, hi: Int }\n  invariant lo <= hi\nfn id(x: Int) -> Int { x }\n";
+    let from = "let r = R { lo: id(1), hi: 2 }; ";
+    stops(&format!("{r}{}", main_of(&format!("{from}var q = r; q.lo = id(5); q.hi = 9; println(show(q.hi))"))), "", "`R` failed: invariant lo <= hi", "q.lo = id(5)");
+    prints(&format!("{r}{}", main_of(&format!("{from}println(show(R {{ ..r, lo: id(5), hi: 9 }}.hi))"))), "9\n");
+}
+
+#[test]
+fn every_field_is_computed_before_the_check() {
+    let src = format!("struct P {{ n: Int, m: Int }}\n  invariant n > 0\nfn say(x: Int) -> Int ! Console {{ println(\"{{x}}\"); x }}\n{}", main_of("println(show(P { n: say(0), m: say(1) }.m))"));
+    stops(&src, "0\n1\n", "`P` failed: invariant n > 0", "P { n: say(0), m: say(1) }");
+}
+
+#[test]
+fn a_default_is_checked_where_the_value_is_made() {
+    let p = "fn id(x: Int) -> Int { x }\nstruct P { n: Int = id(0), m: Int = 1 }\n  invariant n > 0\nfn get(p: P = P { n: id(0 - 1) }) -> Int { p.n }\n";
+    prints(&format!("{p}{}", main_of("println(show(get(P { n: 2 })))")), "2\n");
+    stops(&format!("{p}{}", main_of("println(show(P { m: 3 }.m))")), "", "`P` failed: invariant n > 0", "P { m: 3 }");
+    stops(&format!("{p}{}", main_of("println(show(get()))")), "", "`P` failed: invariant n > 0", "P { n: id(0 - 1) }");
+}
+
+#[test]
+fn a_generic_type_is_checked_at_each_instance() {
+    let b = "struct B[a] { xs: Array[a], cap: Int }\n  invariant len(xs) <= cap\nfn mk(xs: Array[a], cap: Int) -> B[a] { B { xs, cap } }\n";
+    stops(&format!("{b}{}", main_of("println(show(mk([\"a\", \"b\"], 2).cap)); println(show(mk([1, 2, 3], 2).cap))")), "2\n", "`B` failed: invariant len(xs) <= cap", "B { xs, cap }");
+}
+
+#[test]
+fn a_constant_is_computed_before_an_invariant_reads_it() {
+    // `first` is written before `limit`, which its type's invariant reads.
+    let p = "let first: P = P { n: 5 }\nstruct P { n: Int }\n  invariant n <= limit\nlet limit: Int = small(3)\nfn small(n: Int) -> Int { n * 2 }\n";
+    prints(&format!("{p}{}", main_of("println(show(first.n))")), "5\n");
+    let set = p.replace("P { n: 5 }", "{ var q = P { n: 1 }; q.n = 7; q }");
+    stops(&format!("{set}{}", main_of("println(show(first.n))")), "", "`P` failed: invariant n <= limit", "q.n = 7");
+}
+
+#[test]
+fn the_values_of_an_index_enum_are_checked() {
+    let s = "let limit: Int = 0\ntype S = A | B derive(Ix)\n  invariant limit > 0\n";
+    stops(&format!("{s}{}", main_of("let t: Tensor[Float, S] = [i => 1.0]; println(show(tensor::sum_strict(t)))")), "", "`S` failed: invariant limit > 0", "[i => 1.0]");
+}
+
+#[test]
+fn a_spec_invariant_is_checked_except_in_a_release_build() {
+    let src = format!("{}{}", POS.replace("  invariant", "  spec invariant"), main_of("println(show(Pos { n: id(0) }.n))"));
+    let [eval, debug, release] = run_three_ways(&src);
+    for (how, o) in [&eval, &debug] {
+        stopped(how, o, &src, "", "`Pos` failed: spec invariant n > 0", "Pos { n: id(0) }");
+    }
+    assert_eq!((code(&release.1), stdout(&release.1).as_str()), (0, "0\n"), "{}", stderr(&release.1));
+
+    let t = TempDir::new("spec-test");
+    t.write("t.ker", &format!("{}test \"zero\" {{ assert(Pos {{ n: id(0) }}.n == 0) }}\n", POS.replace("  invariant", "  spec invariant")));
+    let o = ker(&t.0, &["test", "--no-cache", "t.ker"]);
+    assert!(code(&o) == 1 && stdout(&o).contains("`Pos` failed: spec invariant n > 0"), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(code(&ker(&t.0, &["test", "--no-cache", "--release", "t.ker"])), 0);
+}
+
+#[test]
+fn an_exact_function_answers_for_the_invariants_of_the_values_it_makes() {
+    let t = "total fn pos(t: Tensor[Float, Fin[2]]) -> Bool { tensor::reduce_sum(t) > 0.0 }\nstruct W { t: Tensor[Float, Fin[2]] }\n  spec invariant pos(t)\n";
+    rejects(&format!("{t}@exact\nfn make(t: Tensor[Float, Fin[2]]) -> W {{ W {{ t }} }}\n"), "E_EXACT_FAST_OP");
+    rejects(&format!("{t}@exact\nfn set(w: W, t: Tensor[Float, Fin[2]]) -> W {{ var x = w; x.t = t; x }}\n"), "E_EXACT_FAST_OP");
+    ok(&format!("{t}@exact\nfn get(w: W) -> Tensor[Float, Fin[2]] {{ w.t }}\n"));
+    ok("total fn pos(x: Float) -> Bool { x * 2.0 >= 0.0 }\nstruct W { x: Float }\n  invariant pos(x)\n@exact\nfn make(x: Float) -> W { W { x } }\n");
+}
+
+#[test]
+fn a_recursive_call_inside_a_checked_constructor_is_not_a_tail_call() {
+    // `up` is never called, so only the source can say so.
+    let up = "type L = E | N { v: Int, next: L }\n  invariant limit > 0\nlet limit: Int = 1\n@tco\nfn up(k: Int) -> L { if k <= 0 { E } else { N(k, up(k - 1)) } }\n";
+    let d = rejects(up, "E_TCO");
+    assert_eq!(at(up, &d), "up(k - 1)");
+    ok(&up.replace("  invariant limit > 0\n", ""));
+    // `--release` erases a `spec` clause, and then the call is a loop.
+    ok(&up.replace("  invariant", "  spec invariant"));
+}
+
+// ---------------------------------------------------------------------------
+// Across packages
+
+#[test]
+fn a_package_checks_the_invariants_of_the_types_it_imports() {
+    let t = TempDir::new("packages");
+    let manifest = |name: &str, deps: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n{deps}");
+    let lib = "total fn fits(n: Int) -> Bool { n > 0 }\npub struct Pos { n: Int }\n  invariant fits(n)\npub fn mk(n: Int) -> Pos { Pos { n } }\n";
+    t.write("dep/ker.toml", &manifest("dep", ""));
+    t.write("dep/src/lib.ker", lib);
+    t.write("app/ker.toml", &manifest("app", "dep = { path = \"../dep\" }\n"));
+    let app = |make: &str| {
+        // `app` has a type of the same name, with a clause of its own.
+        t.write(
+            "app/src/main.ker",
+            &format!("use dep\nstruct Pos {{ n: Int }}\n  invariant n > 1\nfn id(x: Int) -> Int {{ x }}\nfn main() ! Console {{ println(show(Pos {{ n: id(2) }}.n)); println(show({make}.n)) }}\ntest \"made\" {{ let n = {make}.n; assert(n == 1) }}\n"),
+        );
+    };
+    let built = |release: bool| {
+        let o = ker(&t.0, &[&["build", "-o", "bin"][..], if release { &["--release"] } else { &[] }, &["app"]].concat());
+        assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+        run_in(&t.0, &t.0.join("bin"), &[])
+    };
+    let test = || ker(&t.0, &["test", "app"]);
+    for make in ["dep::Pos { n: id(1) }", "dep::mk(id(1))"] {
+        t.write("dep/src/lib.ker", lib);
+        app(make);
+        for o in [ker(&t.0, &["run", "app"]), built(false), built(true)] {
+            assert_eq!((code(&o), stdout(&o).as_str()), (0, "2\n1\n"), "{make}: {}", stderr(&o));
+        }
+        assert_eq!(code(&test()), 0, "{make}");
+        // A private helper of `dep` changes what `app` may make.
+        t.write("dep/src/lib.ker", &lib.replace("n > 0", "n > 5"));
+        for o in [ker(&t.0, &["run", "app"]), built(false), built(true)] {
+            assert!(code(&o) == 3 && stdout(&o) == "2\n" && stderr(&o).contains("`Pos` failed: invariant fits(n)"), "{make}: {}{}", stdout(&o), stderr(&o));
+        }
+        assert_eq!(code(&test()), 1, "{make}: the passing test ran with the old helper");
+    }
 }

@@ -1048,6 +1048,15 @@ impl TcoWalk<'_> {
         }
     }
 
+    /// Whether the constructor `callee` checks an `invariant` of its type,
+    /// which runs once its arguments are computed: none of them is in tail
+    /// position.
+    fn checks_invariant(&self, callee: &Expr) -> bool {
+        let Some(Res::Value(ValueRef::Ctor(c))) = self.r.res.get(&callee.id) else { return false };
+        let d = self.r.ty(self.r.ctor(*c).type_id).def;
+        d.is_some_and(|d| crate::resolve::type_invariants(self.r, d).iter().any(|i| !i.is_spec))
+    }
+
     fn is_self(&self, callee: &Expr) -> bool {
         match self.me {
             TcoSelf::Def(me) => {
@@ -1128,7 +1137,7 @@ impl TcoWalk<'_> {
             args.iter().for_each(|a| self.expr(a, Pos::Other));
             return;
         }
-        if matches!(callee.kind, ExprKind::Ctor(_)) && matches!(pos, Pos::Tail | Pos::VarScope(_)) {
+        if matches!(callee.kind, ExprKind::Ctor(_)) && matches!(pos, Pos::Tail | Pos::VarScope(_)) && !self.checks_invariant(callee) {
             let last = args.len().saturating_sub(1);
             for (i, a) in args.iter().enumerate() {
                 // Tail recursion modulo cons compiles direct self calls

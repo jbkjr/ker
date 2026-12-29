@@ -595,6 +595,8 @@ pub enum FnKind {
     Prop,
     /// A `decreases` measure.
     Measure,
+    /// A clause of a type's `invariant`, over the fields it names.
+    Invariant,
     /// A lifted `finally` clause.
     HandlerFinally,
 }

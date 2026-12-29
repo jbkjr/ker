@@ -502,6 +502,14 @@ impl<'r> Lowerer<'r> {
         let params: Vec<(LocalId, IrType)> = ptys.iter().map(|t| (wcx.fresh_typed(t.clone()), t.clone())).collect();
         let args: Vec<Atom> = params.iter().map(|(l, _)| Atom::Local(*l)).collect();
         let rhs = match v {
+            ValueRef::Ctor(c) if self.has_invariants(c) => {
+                let mut wb: Binds = Vec::new();
+                let made = self.constructed(cx, inst);
+                // Every use of the constructor as a value at this type runs
+                // this wrapper, so a failed check points at the clause.
+                let a = self.construct(&mut wcx, c, &made, ret.clone(), args, None, &mut wb);
+                IrRhs::Expr(Box::new(wrap(wb, IrExpr::Atom(a))))
+            }
             ValueRef::Ctor(c) => {
                 let (ty, tag, _) = self.ctor_info(c);
                 IrRhs::Construct { ty, tag, args }

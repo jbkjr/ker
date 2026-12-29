@@ -102,8 +102,7 @@ impl<'r> Lowerer<'r> {
                 let ety = self.ir(ax);
                 let mut vals = Vec::new();
                 for c in ctors {
-                    let (ty, tag, _) = self.ctor_info(c);
-                    vals.push(self.bind_rhs(cx, IrRhs::Construct { ty, tag, args: vec![] }, ety.clone(), b));
+                    vals.push(self.construct(cx, c, ax, ety.clone(), vec![], Some(span), b));
                 }
                 return self.bind_rhs(cx, IrRhs::ArrayLit(vals), IrType::Array(Box::new(ety)), b);
             }

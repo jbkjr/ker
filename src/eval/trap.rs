@@ -93,6 +93,7 @@ impl TrapCategory {
         match self {
             TrapCategory::Contract(ContractKind::Requires) => Some("A caller passed arguments that break this precondition; check the call site."),
             TrapCategory::Contract(ContractKind::Ensures) => Some("This function returned a value that breaks its own postcondition."),
+            TrapCategory::Contract(ContractKind::Invariant) => Some("A type's invariant is checked each time a value of the type is made. To change several fields together, make the value once: `P { ..p, a: 1, b: 2 }`."),
             TrapCategory::Contract(ContractKind::Decreases) => Some("A recursive call did not make the termination measure smaller (or it went negative)."),
             TrapCategory::Hole => Some("Fill the hole; `ker check` lists ranked candidates for it."),
             TrapCategory::Key => Some("Use `dict::get` (an `Option`) or `dict::get_or` when the key may be absent."),
