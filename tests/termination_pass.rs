@@ -7089,3 +7089,77 @@ fn remaining_deferred_contract_and_law_forms_report_unsupported() {
     let kinds: Vec<_> = s.unsupported.iter().map(|u| u.kind).collect();
     assert_eq!(kinds, ["total_fn_type_open_row"]);
 }
+
+#[test]
+fn contracts_not_walked_reports_omitted_clauses_on_walked_functions() {
+    use std::collections::HashSet;
+    use ker::infer::LoopOwner;
+    use ker::termination::Unsupported;
+
+    let src = "\
+fn top(x: Int) -> Int
+    requires x > 0
+{
+    fn inner(y: Int) -> Int
+        ensures result == y
+    { y }
+    inner(x)
+}
+";
+    let front = driver::load("test.ker", src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+    let r = &checked.resolved;
+
+    let top_def = r.defs.iter().find(|d| d.name == "top").expect("top def").id;
+    let top_clause = r.fn_decl(top_def).expect("top decl").contracts[0].expr.id;
+    let (&local_binder, _) = r
+        .local_fns
+        .iter()
+        .find(|(&b, _)| r.local_fn(b).is_some_and(|f| f.name == "inner"))
+        .expect("local fn");
+    let local_clause = r.local_fn(local_binder).expect("local decl").contracts[0].expr.id;
+
+    let full: HashSet<LoopOwner> = [
+        LoopOwner::Def(top_def),
+        LoopOwner::Check(top_clause),
+        LoopOwner::LocalFn(local_binder),
+        LoopOwner::Check(local_clause),
+    ]
+    .into_iter()
+    .collect();
+    assert!(termination::contracts_not_walked(r, &checked.sources, &full).is_empty());
+
+    let mut no_top_clause = full.clone();
+    no_top_clause.remove(&LoopOwner::Check(top_clause));
+    assert_eq!(
+        termination::contracts_not_walked(r, &checked.sources, &no_top_clause),
+        vec![Unsupported::new("contract_not_walked", 2)]
+    );
+
+    let mut no_local_clause = full.clone();
+    no_local_clause.remove(&LoopOwner::Check(local_clause));
+    assert_eq!(
+        termination::contracts_not_walked(r, &checked.sources, &no_local_clause),
+        vec![Unsupported::new("contract_not_walked", 5)]
+    );
+
+    let mut neither_clause = full.clone();
+    neither_clause.remove(&LoopOwner::Check(top_clause));
+    neither_clause.remove(&LoopOwner::Check(local_clause));
+    assert_eq!(
+        termination::contracts_not_walked(r, &checked.sources, &neither_clause),
+        vec![
+            Unsupported::new("contract_not_walked", 2),
+            Unsupported::new("contract_not_walked", 5),
+        ]
+    );
+
+    let mut no_top_owner = no_top_clause;
+    no_top_owner.remove(&LoopOwner::Def(top_def));
+    assert!(termination::contracts_not_walked(r, &checked.sources, &no_top_owner).is_empty());
+
+    let mut no_local_owner = no_local_clause;
+    no_local_owner.remove(&LoopOwner::LocalFn(local_binder));
+    assert!(termination::contracts_not_walked(r, &checked.sources, &no_local_owner).is_empty());
+}

@@ -204,6 +204,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
             out.unsupported.push(Unsupported::new("loop_site_unvisited_owner", line));
         }
     }
+    out.unsupported.extend(contracts_not_walked(r, sources, &visited_owners));
 
     out.objections.sort_by(|a, b| {
         (a.owner_source, a.owner_span.start, a.owner_span.end, a.owner_name()).cmp(&(
@@ -214,6 +215,42 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         ))
     });
 
+    out
+}
+
+/// The contract clauses of the walked functions that no check was walked for:
+/// one report at each.
+pub fn contracts_not_walked(
+    r: &Resolved,
+    sources: &SourceMap,
+    visited: &HashSet<LoopOwner>,
+) -> Vec<Unsupported> {
+    let mut out = Vec::new();
+    let mut check_fn = |f: &FnDecl, source: SourceId| {
+        for c in &f.contracts {
+            if !visited.contains(&LoopOwner::Check(c.expr.id)) {
+                let line = sources.get(source).line_col(c.span.start).line;
+                out.push(Unsupported::new("contract_not_walked", line));
+            }
+        }
+    };
+    for def in &r.defs {
+        if !is_library_module(&r.modules[def.module]) && visited.contains(&LoopOwner::Def(def.id)) {
+            if let Some(f) = r.fn_decl(def.id) {
+                check_fn(f, def.source);
+            }
+        }
+    }
+    for (&binder, &owner_def) in &r.local_fns {
+        let di = r.def(owner_def);
+        if !is_library_module(&r.modules[di.module]) && visited.contains(&LoopOwner::LocalFn(binder))
+        {
+            if let Some(f) = r.local_fn(binder) {
+                check_fn(f, di.source);
+            }
+        }
+    }
+    out.sort_by_key(|u| u.line);
     out
 }
 
