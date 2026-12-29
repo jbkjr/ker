@@ -19,6 +19,18 @@ pub fn zonk_ty(t: &Typed, ty: &Ty) -> Ty {
     t.subst.zonk(ty)
 }
 
+/// `ty` with the variables at its top followed through `Typed.subst`. Nothing
+/// is copied, and what stands under the top is as recorded.
+pub fn head_ty<'t>(t: &'t Typed, mut ty: &'t Ty) -> &'t Ty {
+    while let Ty::Var(v) = ty {
+        match t.subst.binding(*v) {
+            Some(bound) => ty = bound,
+            None => break,
+        }
+    }
+    ty
+}
+
 /// Resolve a slice of recorded types through `Typed.subst`.
 pub fn zonk_tys(t: &Typed, tys: &[Ty]) -> Vec<Ty> {
     tys.iter().map(|ty| zonk_ty(t, ty)).collect()
