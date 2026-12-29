@@ -1,6 +1,6 @@
 //! Declaration-level checks: feature gates, kind inference and clashes for
-//! type variables, undeclared variables, alias and row-alias cycles, and
-//! cyclic constants.
+//! type variables, undeclared variables, alias and row-alias cycles, cyclic
+//! constants, and invariants that make values of their own type.
 
 use std::collections::{HashMap, HashSet};
 
@@ -10,6 +10,7 @@ use crate::ids::*;
 use crate::span::{SourceId, Span};
 use crate::types::Kind;
 
+use super::callgraph::CallableId;
 use super::model::*;
 
 /// The diagnostic for syntax that parses (and formats) but that the checker
@@ -617,4 +618,39 @@ pub fn check_cyclic_constants(r: &Resolved, diags: &mut Vec<Diagnostic>) {
             .with_hint("Make it a function (`fn name() { ... }`) or break the cycle."),
         );
     }
+}
+
+/// A type whose `invariant` (or `spec invariant`) leads to making a value of
+/// that type. Making a value checks its type's invariant, so checking the
+/// invariant would make another value and check that one, forever.
+pub fn check_invariants_of_own_type(r: &Resolved) -> Vec<Diagnostic> {
+    let g = &r.callables;
+    let mut out = Vec::new();
+    for t in &r.types {
+        let Some(d) = t.def.filter(|d| g.is_recursive(CallableId::Def(*d))) else { continue };
+        let me = CallableId::Def(d);
+        let leads_back = |from: CallableId| {
+            let (mut seen, mut work) = (HashSet::from([from]), vec![from]);
+            while let Some(x) = work.pop() {
+                if x == me {
+                    return true;
+                }
+                work.extend(g.calls(x).iter().map(|(y, _)| *y).filter(|y| seen.insert(*y)));
+            }
+            false
+        };
+        // The first thing the invariant's own code does that leads back.
+        let Some(&(x, span)) = g.calls(me).iter().find(|(x, _)| leads_back(*x)) else { continue };
+        let makes = if g.calls(x).iter().any(|(y, _)| *y == me) { "makes" } else { "leads to making" };
+        let name = r.callable_name(x);
+        let how = match x {
+            _ if x == me => "makes".to_string(),
+            CallableId::Def(d) if r.def(d).kind == DefKind::Type => format!("makes a value of `{name}`, whose invariant {makes}"),
+            CallableId::Def(d) if r.def(d).kind == DefKind::Let => format!("reads `{name}`, which {makes}"),
+            _ => format!("calls `{name}`, which {makes}"),
+        };
+        let msg = format!("The invariant of `{0}` {how} a value of `{0}`. Making a value checks its type's invariant, so checking it could make another `{0}` and check that one, forever.", t.name);
+        out.push(Diagnostic::error("E_IMPURE_CONTRACT", r.def(d).source, span, msg).with_hint("Compute what the invariant needs from the fields, without making a value of the type."));
+    }
+    out
 }

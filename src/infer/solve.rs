@@ -2354,6 +2354,10 @@ pub fn costly_invariants(r: &Resolved) -> Vec<crate::diag::Diagnostic> {
     let mut out = Vec::new();
     for ti in &r.types {
         let Some(d) = ti.def else { continue };
+        // The driver refuses an invariant that makes a value of its own type.
+        if r.callables.is_recursive(crate::resolve::CallableId::Def(d)) {
+            continue;
+        }
         let invs = match &r.item(d).kind {
             ItemKind::Type(t) => &t.invariants,
             ItemKind::Struct(st) => &st.invariants,
