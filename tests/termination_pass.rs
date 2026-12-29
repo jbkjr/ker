@@ -2395,6 +2395,166 @@ fn callback_builtins_report_function_in_unlinked_position() {
     }
 }
 
+/// Pins the compiler refusals that allow `RunFirstInCall` and `RunInResult` in
+/// `instantiate_callback_builtin` to leave the callback's effect row unlinked.
+#[test]
+fn a_differentiated_or_compiled_function_that_performs_is_refused_by_the_compiler() {
+    let cases = [
+        (
+            "ad::grad outer effect",
+            "E_AD_OUTER_EFFECT",
+            "\
+effect Give { multi give(k: () -> Int) -> Int }
+fn loss(x: Float) -> Float ! Give {
+  let _ = give(fn() { 1 })
+  x * x
+}
+fn main() -> Int {
+  handle {
+    let _ = ad::grad(loss)(2.0)
+    0
+  } {
+    give(f) => { let _ = f(); resume(1) }
+  }
+}
+",
+        ),
+        (
+            "ad::vjp outer effect",
+            "E_AD_OUTER_EFFECT",
+            "\
+effect Give { multi give(k: () -> Int) -> Int }
+fn loss(x: Float) -> Float ! Give {
+  let _ = give(fn() { 1 })
+  x * x
+}
+fn main() -> Int {
+  handle {
+    let _ = ad::vjp(loss, 2.0, 1.0)
+    0
+  } {
+    give(f) => { let _ = f(); resume(1) }
+  }
+}
+",
+        ),
+        (
+            "ad::jvp outer effect",
+            "E_AD_OUTER_EFFECT",
+            "\
+effect Give { multi give(k: () -> Int) -> Int }
+fn loss(x: Float) -> Float ! Give {
+  let _ = give(fn() { 1 })
+  x * x
+}
+fn main() -> Int {
+  handle {
+    let _ = ad::jvp(loss, 2.0, 1.0)
+    0
+  } {
+    give(f) => { let _ = f(); resume(1) }
+  }
+}
+",
+        ),
+        (
+            "ad::grad function parameter",
+            "E_AD_UNSUPPORTED",
+            "\
+fn call_pair(p: (Float, () -> Int)) -> Float {
+  let (x, k) = p
+  let _ = k()
+  x * x
+}
+fn main() -> Int {
+  let _ = ad::grad(call_pair)((2.0, fn() { 1 }))
+  0
+}
+",
+        ),
+        (
+            "device::compile kernel with effect",
+            "E_KERNEL_NOT_PURE",
+            "\
+effect Give { multi give(k: () -> Int) -> Int }
+@kernel
+total fn step(x: Tensor[Float, Fin[2]]) -> Tensor[Float, Fin[2]] ! Give {
+  let _ = give(fn() { 1 })
+  x
+}
+fn main() -> Int ! {DeviceOpen, Throw[DeviceError]} {
+  handle {
+    with gpu <- device::open(\"reference\")
+    let k = device::compile(gpu, step)
+    let x: Tensor[Float, Fin[2]] = tensor::ones()
+    let _ = device::to_host(gpu, k(device::to_device(gpu, x)))
+    0
+  } {
+    give(f) => { let _ = f(); resume(1) }
+  }
+}
+",
+        ),
+        (
+            "device::compile non-kernel function",
+            "E_DEVICE_KERNEL_VALUE",
+            "\
+effect Give { multi give(k: () -> Int) -> Int }
+total fn step(x: Tensor[Float, Fin[2]]) -> Tensor[Float, Fin[2]] ! Give {
+  let _ = give(fn() { 1 })
+  x
+}
+fn main() -> Int ! {DeviceOpen, Throw[DeviceError]} {
+  handle {
+    with gpu <- device::open(\"reference\")
+    let k = device::compile(gpu, step)
+    let x: Tensor[Float, Fin[2]] = tensor::ones()
+    let _ = device::to_host(gpu, k(device::to_device(gpu, x)))
+    0
+  } {
+    give(f) => { let _ = f(); resume(1) }
+  }
+}
+",
+        ),
+        (
+            "device::compile gradient with outer effect",
+            "E_AD_OUTER_EFFECT",
+            "\
+effect Give { multi give(k: () -> Int) -> Int }
+total fn loss(x: Tensor[Float, Fin[2]]) -> Float ! Give {
+  let _ = give(fn() { 1 })
+  x[0] * x[0]
+}
+fn main() -> Int ! {DeviceOpen, Throw[DeviceError]} {
+  handle {
+    with gpu <- device::open(\"reference\")
+    let k = device::compile(gpu, ad::grad(loss))
+    let x: Tensor[Float, Fin[2]] = tensor::ones()
+    let _ = device::to_host(gpu, k(device::to_device(gpu, x)))
+    0
+  } {
+    give(f) => { let _ = f(); resume(1) }
+  }
+}
+",
+        ),
+    ];
+
+    for (label, want_code, src) in cases {
+        let mut checked = ker::driver::check_str("t.ker", src);
+        ker::driver::check_backend(&mut checked);
+        let codes: Vec<&str> = checked.errors().map(|d| d.code.as_str()).collect();
+        assert!(
+            codes.contains(&want_code),
+            "{label}: expected compiler refusal `{want_code}`, got {codes:?}; \
+             if the compiler accepts this form, link the callback's effect row in \
+             the RunFirstInCall and RunInResult arms of instantiate_callback_builtin \
+             as RunLastInCall does"
+        );
+    }
+}
+
 #[test]
 fn a_declaration_read_without_its_body_reports_a_type_variable_it_does_not_name() {
     let (checked, _) = check_labels_off("fn main() -> Int { 0 }\n");

@@ -2439,9 +2439,10 @@ impl<'a> BodyWalker<'a> {
     /// - `Identity`: sole parameter flows into the result.
     /// - `NoCallback`: no callback edges.
     ///
-    /// Every position of the qualified use type that `rule` leaves unlinked
-    /// must hold no function type (`QTy::contains_fn`); otherwise the call
-    /// reports `callback_builtin_shape`.
+    /// Every parameter or result position of the qualified use type that `rule`
+    /// leaves unlinked (not including the callback's effect row) must hold no
+    /// function type (`QTy::contains_fn`); otherwise the call reports
+    /// `callback_builtin_shape`.
     fn instantiate_callback_builtin(
         &mut self,
         rule: CallbackBuiltin,
@@ -2486,6 +2487,13 @@ impl<'a> BodyWalker<'a> {
                 other_params.iter().chain(cb_params.iter()).collect()
             }
             CallbackBuiltin::RunFirstInCall => {
+                // The callback's effect row is deliberately not linked: `ad::jvp`
+                // and `ad::vjp` leave it out of the built-in's type, and lowering
+                // refuses every live use whose differentiated function performs an
+                // outer effect (`E_AD_OUTER_EFFECT`) or takes or calls a function
+                // not known at compile time (`E_AD_UNSUPPORTED`). If lowering ever
+                // stops refusing such uses, this arm must link the callback's row
+                // as `RunLastInCall` does.
                 let Some((
                     QTy::Fn { params: cb_params, ret: cb_ret, own: cb_own, .. },
                     other_params,
@@ -2502,6 +2510,18 @@ impl<'a> BodyWalker<'a> {
                     .collect()
             }
             CallbackBuiltin::RunInResult(idx) => {
+                // The callback's effect row is deliberately not linked. For
+                // `ad::grad` and `ad::value_and_grad`, lowering refuses every live
+                // use whose differentiated function performs an outer effect
+                // (`E_AD_OUTER_EFFECT`) or takes or calls a function not known at
+                // compile time (`E_AD_UNSUPPORTED`). For `device::compile`,
+                // inference requires a statically named `@kernel` or gradient of a
+                // `total fn` (`E_DEVICE_KERNEL_VALUE`), `@kernel` declarations
+                // must be pure (`E_KERNEL_NOT_PURE`), and compiled gradients are
+                // refused on outer effects at lowering (`E_AD_OUTER_EFFECT`,
+                // `E_STABLEHLO_UNSUPPORTED`). If the compiler ever stops refusing
+                // such uses, this arm must link the callback's row as
+                // `RunLastInCall` does.
                 let (
                     Some(QTy::Fn { params: cb_params, ret: cb_ret, own: cb_own, .. }),
                     QTy::Fn { params: ret_params, ret: ret_ret, own: ret_own, .. },
@@ -2533,6 +2553,10 @@ impl<'a> BodyWalker<'a> {
                 params.iter().chain(std::iter::once(ret.as_ref())).collect()
             }
         };
+        // Reject a function type in any parameter or result part of the use
+        // type that no arm linked. The callback's effect row is not among
+        // `unlinked`: `RunLastInCall` links it, while `RunFirstInCall` and
+        // `RunInResult` leave it unlinked under the compiler refusals above.
         if unlinked.into_iter().any(QTy::contains_fn) {
             self.note_unsupported("callback_builtin_shape", span);
             return QTy::Plain;

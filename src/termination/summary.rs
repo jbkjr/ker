@@ -649,10 +649,14 @@ pub enum CallbackBuiltin {
     /// `refine_shape`, `window`; `fs::open_read_dir`, `open_write_dir`;
     /// `device::open`).
     RunLastInCall,
-    /// Runs its first parameter during the call (`ad::jvp`, `ad::vjp`).
+    /// Runs its first parameter during the call (`ad::jvp`, `ad::vjp`), without
+    /// linking the callback's effect row because lowering refuses outer effects
+    /// on differentiated functions.
     RunFirstInCall,
     /// Returns a function whose execution counts as running parameter `usize`
-    /// (`ad::grad`, `ad::value_and_grad` for `0`; `device::compile` for `1`).
+    /// (`ad::grad`, `ad::value_and_grad` for `0`; `device::compile` for `1`),
+    /// without linking the callback's effect row because lowering and kernel
+    /// checks refuse outer effects on differentiated or compiled functions.
     RunInResult(usize),
     /// Runs no callback and returns its sole argument unchanged
     /// (`ad::stop_gradient`).
