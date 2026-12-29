@@ -2552,8 +2552,8 @@ fn go(d: Dict[Ph[total () -> Int], Int]) -> (Int, Dict[Ph[total () -> Int], Int]
     for src in cases {
         let (_, s) = check_labels_off(src);
         assert!(
-            s.unsupported.iter().any(|u| u.kind == "trait_fn_type"),
-            "expected trait_fn_type for:\n{src}\ngot {:?}",
+            s.unsupported.iter().any(|u| u.kind == "derived_fn_instance"),
+            "expected derived_fn_instance for:\n{src}\ngot {:?}",
             s
         );
     }
@@ -7399,8 +7399,11 @@ fn trait_goals_carrying_qualifiers_report_trait_fn_type() {
     for src in cases {
         let (_, s) = check_labels_off(src);
         assert!(
-            s.unsupported.iter().any(|u| u.kind == "trait_fn_type"),
-            "expected `trait_fn_type` for:\n{src}\ngot {:?}",
+            s.unsupported.iter().any(|u| matches!(
+                u.kind,
+                "trait_fn_type" | "bound_fn_type" | "derived_fn_instance"
+            )),
+            "expected goal report for:\n{src}\ngot {:?}",
             s
         );
     }
@@ -7418,23 +7421,23 @@ fn an_impl_whose_head_names_a_function_type_reports_trait_fn_type() {
     // show. So the impl is reported at its head, whatever its methods do.
     let cases = [
         // A plain or a `total` function type, run or not.
-        ("trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[() -> Int] { fn run(x) { x() } }\n", 2),
-        ("trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[() -> Int] { fn run(x) { 2 } }\n", 2),
-        ("trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\n", 2),
-        ("trait Go[a] { fn go(x: a) -> Int }\nimpl Go[() -> Int] { total fn go(x) { x() } }\n", 2),
+        ("trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[() -> Int] { fn run(x) { x() } }\n", "trait_fn_type", 2),
+        ("trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[() -> Int] { fn run(x) { 2 } }\n", "trait_fn_type", 2),
+        ("trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\n", "trait_fn_type", 2),
+        ("trait Go[a] { fn go(x: a) -> Int }\nimpl Go[() -> Int] { total fn go(x) { x() } }\n", "trait_fn_type", 2),
         // A function type with a row variable, and a data type that takes a row.
-        ("trait Choose[a] { total fn choose(x: a, y: a) -> a }\nimpl Choose[() -> Int ! e] { fn choose(x, y) { x } }\n", 2),
-        ("type Task[e] = Task(() -> Int ! e)\ntrait Src[a] { type Out\n  total fn make(x: a) -> Out }\nimpl Src[Task[e]] { type Out = Task[e]\n  fn make(x) { x } }\n", 4),
+        ("trait Choose[a] { total fn choose(x: a, y: a) -> a }\nimpl Choose[() -> Int ! e] { fn choose(x, y) { x } }\n", "trait_fn_type", 2),
+        ("type Task[e] = Task(() -> Int ! e)\ntrait Src[a] { type Out\n  total fn make(x: a) -> Out }\nimpl Src[Task[e]] { type Out = Task[e]\n  fn make(x) { x } }\n", "trait_fn_type", 4),
         // A function type inside the head, and an impl without a method of its own.
-        ("type W[t] = W(t)\nimpl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }\n", 2),
-        ("trait T[a] { total fn go(x: a) -> Int { 1 } }\nimpl T[() -> Int] { }\n", 2),
+        ("type W[t] = W(t)\nimpl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }\n", "trait_fn_type", 2),
+        ("trait T[a] { total fn go(x: a) -> Int { 1 } }\nimpl T[() -> Int] { }\n", "trait_fn_type", 2),
         // An impl that only a part of `T` reaches: by the instance derived for `T`,
-        ("type W[t] = W(t)\nimpl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }\ntype T = T(W[() -> Int])\nfn u(t: T) -> String { show(t) }\n", 2),
+        ("type W[t] = W(t)\nimpl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }\ntype T = T(W[() -> Int])\nfn u(t: T) -> String { show(t) }\n", "derived_fn_instance", 4),
         // and by the bound of the impl which that instance runs.
-        ("trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(f) { f() } }\ntype W[t] = W(t)\nimpl Show[W[t]] where Run[t] { fn show(x) { let W(a) = x; \"{run(a)}\" } }\ntype T = T(W[() -> Int])\nfn u(t: T) -> String { show(t) }\n", 2),
+        ("trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(f) { f() } }\ntype W[t] = W(t)\nimpl Show[W[t]] where Run[t] { fn show(x) { let W(a) = x; \"{run(a)}\" } }\ntype T = T(W[() -> Int])\nfn u(t: T) -> String { show(t) }\n", "derived_fn_instance", 6),
     ];
-    for (src, line) in cases {
-        assert_eq!(reports(src), [("trait_fn_type", line)], "for:\n{src}");
+    for (src, kind, line) in cases {
+        assert_eq!(reports(src), [(kind, line)], "for:\n{src}");
     }
     // The same programs at a head without a function type are answered.
     assert_accepted("type W[t] = W(t)\nimpl Show[W[Int]] { fn show(x) { \"w\" } }\ntype T = T(W[Int])\ntotal fn u(t: T) -> String { show(t) }\n");
@@ -7517,11 +7520,11 @@ total fn tag(f: a) -> Ph[a] { Ph(1) }
 ";
     // Each body, the bound it needs, and arguments with and without a function type.
     let methods = [
-        ("(x: a, y: a) -> Int where Len[a] { len(x) }", "len(X)", "[fn() { 1 }]", "[1]"),
-        ("(x: a, y: a) -> Int where Eq[a] { if x == y { 1 } else { 0 } }", "if X == X { 1 } else { 0 }", "tag(fn() { 1 })", "tag(1)"),
+        ("(x: a, y: a) -> Int where Len[a] { len(x) }", "len(X)", "[fn() { 1 }]", "[1]", "trait_fn_type"),
+        ("(x: a, y: a) -> Int where Eq[a] { if x == y { 1 } else { 0 } }", "if X == X { 1 } else { 0 }", "tag(fn() { 1 })", "tag(1)", "derived_fn_instance"),
     ];
-    for (helper, direct, names_fn, names_none) in methods {
-        for (arg, expected) in [(names_fn, vec!["trait_fn_type"]), (names_none, vec![])] {
+    for (helper, direct, names_fn, names_none, kind) in methods {
+        for (arg, expected) in [(names_fn, vec![kind]), (names_none, vec![])] {
             let direct = direct.replace('X', arg);
             for src in [
                 format!("{prelude}total fn go() -> Int {{ {direct} }}\n"),
@@ -7542,7 +7545,7 @@ fn a_goal_is_reported_where_an_equation_alone_names_a_function_type() {
     // `go`'s own equation names a function type, so its scheme is reported before its body is read.
     let get = "fn get(x: a, k: j) -> v where Index[a, Key = j, Val = v] { index(x, k) }";
     for (val, local_expected, top_expected) in [
-        ("() -> Int", vec![("trait_fn_type", 1)], vec![("trait_fn_type", 2)]),
+        ("() -> Int", vec![("bound_fn_type", 1)], vec![("bound_fn_type", 2)]),
         ("Int", vec![], vec![]),
     ] {
         let go = format!("fn go(m: c) -> {val} where Index[c, Key = Int, Val = {val}] {{");
@@ -7555,7 +7558,7 @@ fn a_goal_is_reported_where_an_equation_alone_names_a_function_type() {
 fn a_bound_on_a_record_row_is_read_as_one_on_the_record_made_of_it() {
     let same = "fn same(p: {x: Int | r}, q: {x: Int | r}) { p == q }";
     let ph = "type Ph[a] = Ph(Int) derive(Eq)\nfn tag(f: a) -> Ph[a] { Ph(1) }";
-    for (arg, expected) in [("fn() { 1 }", vec![("trait_fn_type", 5)]), ("1", vec![])] {
+    for (arg, expected) in [("fn() { 1 }", vec![("derived_fn_instance", 5)]), ("1", vec![])] {
         let call = format!("same({{x: 1, y: tag({arg})}}, {{x: 1, y: tag({arg})}})");
         assert_eq!(reports(&format!("{ph}\n{same}\nfn go() -> Bool {{\n  {call}\n}}\n")), expected, "{call}");
         assert_eq!(reports(&format!("{ph}\nfn go() -> Bool {{\n  {same}\n  {call}\n}}\n")), expected, "{call}");
@@ -7572,7 +7575,7 @@ fn a_goal_of_a_local_fn_reads_a_type_settled_after_it() {
             "fn go() -> Int {{\n  let r = fn(xs) {{\n    fn known(k) {{ has(xs, k) }}\n    if known(0) {{ 1 }} else {{ 0 }}\n  }}\n  r([{elem}])\n}}\n"
         )
     };
-    assert_eq!(reports(&program("fn() { 1 }")), [("trait_fn_type", 3)]);
+    assert_eq!(reports(&program("fn() { 1 }")), [("bound_fn_type", 3)]);
     assert!(check_labels_off(&program("1")).1.is_accepted());
 }
 
@@ -7729,7 +7732,7 @@ type Ph[a] = Ph(Int) derive(Eq, Ord)
 fn tag(f: a) -> Ph[a] { Ph(1) }
 fn u() -> SortedDict[Ph[() -> Int], Int] { [tag(fn() { 1 }): 1] }
 ";
-    assert!(check_labels_off(key_fn).1.unsupported.iter().any(|u| u.kind == "trait_fn_type"));
+    assert!(check_labels_off(key_fn).1.unsupported.iter().any(|u| u.kind == "derived_fn_instance"));
 }
 
 #[test]
@@ -10085,4 +10088,64 @@ test \"calls total impl method\" { let _ = run(1) }
     assert_eq!(s.objections[0].owner_name(), "Run.run");
     assert_eq!(s.objections[0].owner, OwnerKind::method("Run", "run"));
     assert_eq!(s.objections[0].seed.kind, SeedKind::While);
+}
+
+#[test]
+fn bound_goal_limit_stops_goal_meeting_and_unseen_impl_search() {
+    use std::collections::HashMap;
+    use ker::span::Span;
+    use ker::termination::goals::{
+        may_run_marked_impl_with_limit, meet_goals_with_limit, Goal, GoalState,
+    };
+    use ker::termination::graph::Graph;
+    use ker::termination::qty::{qualify_ty, QTy, QualCtx};
+    use ker::types::{Ty, TyCon};
+
+    let src = "\
+type A[x] = A(x)
+type B[x] = B(x)
+trait Run[a] { total fn run(x: a) -> Int }
+impl Run[total () -> Int] { fn run(f) { f() } }
+impl Run[A[x]] where Run[x] { fn run(v) { let A(y) = v; run(y) } }
+impl Run[B[x]] where Run[x] { fn run(v) { let B(y) = v; run(y) } }
+type T = T(A[B[Int]])
+impl Show[A[x]] where Show[x] { fn show(v) { let A(y) = v; show(y) } }
+impl Show[B[x]] where Show[x] { fn show(v) { let B(y) = v; show(y) } }
+fn main() -> Int { 0 }
+";
+    let (checked, _) = check_labels_off(src);
+    let (r, t) = (&checked.resolved, &checked.typed);
+    let run_tr = r.traits.iter().find(|tr| tr.name == "Run").unwrap().id;
+    let show_tr = r.trait_named("Show").unwrap();
+    let a_tid = r.types.iter().find(|ti| ti.name == "A").unwrap().id;
+    let b_tid = r.types.iter().find(|ti| ti.name == "B").unwrap().id;
+    let t_tid = r.types.iter().find(|ti| ti.name == "T").unwrap().id;
+
+    let fn_ty = Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty));
+    let nested_ty = Ty::Con(TyCon::Adt(a_tid), vec![Ty::Con(TyCon::Adt(b_tid), vec![fn_ty])]);
+    let mut g = Graph::new();
+    let sink = g.fresh();
+    let empty_gen = HashMap::new();
+    let source = r.modules[r.entry_module()].source;
+    let mut ctx = QualCtx {
+        r,
+        t,
+        gen_map: &empty_gen,
+        must_finish: sink,
+        source,
+        span: Span::DUMMY,
+        line: 1,
+        decl_args: None,
+    };
+    let nested_qty: QTy = qualify_ty(&nested_ty, None, &mut ctx, &mut g).unwrap();
+    let mut state = GoalState::new(r, t);
+    let goal = Goal { tr: run_tr, ty: nested_ty, at: nested_qty, assoc: Vec::new() };
+    let err = meet_goals_with_limit(vec![goal], sink, None, false, 2, &ctx, &mut state, &mut g)
+        .unwrap_err();
+    assert_eq!(err.kind, "bound_goal_limit");
+
+    let t_ty = Ty::Con(TyCon::Adt(t_tid), vec![]);
+    let err_e = may_run_marked_impl_with_limit(r, t, &state.marked_impls, show_tr, &t_ty, 2)
+        .unwrap_err();
+    assert_eq!(err_e, "bound_goal_limit");
 }

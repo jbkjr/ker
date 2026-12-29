@@ -27,10 +27,12 @@ use crate::resolve::{
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{Kind, Pred, Scheme, Ty, DIVERGE};
 
-use goals::{names_fn_in_bounds, ty_carries_fn};
+use goals::{
+    check_proof_nets, names_fn_in_bounds, read_impl_assoc, read_impl_head, ty_carries_fn, GoalState,
+};
 use graph::{EdgeWhy, Graph, LoopReach, QId, SeedInfo, SeedKind, SummaryOrigin};
 use judge::{judge_owner, Objection, OwnerKind};
-use qty::{identity, qualify_ty, zonk_ty, zonk_tys, QArg, QArgs, QTy, QualCtx};
+use qty::{identity, zonk_ty, zonk_tys, QArg, QArgs, QTy};
 use solve::{close_group, NestedSinks};
 use summary::{init_decl_params, read_method_decl, solve_summary, Summary};
 use walk::{
@@ -241,6 +243,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         loop_sites: &loop_sites,
         visited_owners: HashSet::new(),
         summaries: HashMap::new(),
+        goals: GoalState::new(r, t),
         out,
     };
     if let Err(u) = pass.run(&walked_defs, &type_inv_defs, &impl_method_decls) {
@@ -251,13 +254,14 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         return pass.out;
     }
 
-    let PassCtx { visited_owners, mut out, .. } = pass;
+    let PassCtx { visited_owners, goals, mut out, .. } = pass;
     for (owner, line) in user_seed_sites {
         if !visited_owners.contains(&owner) {
             out.unsupported.push(Unsupported::new("loop_site_unvisited_owner", line));
         }
     }
     out.unsupported.extend(contracts_not_walked(r, sources, &visited_owners));
+    out.unsupported.extend(check_proof_nets(r, t, sources, &goals));
 
     out.objections.sort_by(|a, b| {
         (a.owner_source, a.owner_span.start, a.owner_span.end, a.owner_name()).cmp(&(
@@ -349,7 +353,7 @@ fn spec_of_def<'a>(
                 .get(&d)
                 .ok_or_else(|| Unsupported::new("missing_scheme", name_line))?;
             if matches!(walked, WalkedDef::Fn(..)) && names_fn_in_bounds(r, t, sc) {
-                return Err(Unsupported::new("trait_fn_type", name_line));
+                return Err(Unsupported::new("bound_fn_type", name_line));
             }
             let gvs = def_generic_vars(t, d);
             let BodySig { param_tys, ret_ty, row_ty, own_params } =
@@ -573,6 +577,7 @@ struct PassCtx<'a> {
     loop_sites: &'a LoopSites<'a>,
     visited_owners: HashSet<LoopOwner>,
     summaries: HashMap<ValueRef, Summary>,
+    goals: GoalState,
     out: CheckResult,
 }
 
@@ -597,6 +602,7 @@ impl<'a> PassCtx<'a> {
             group,
             self.loop_sites,
             &mut self.visited_owners,
+            &mut self.goals,
             g,
             must_finish,
             &mut self.out.unsupported,
@@ -772,7 +778,7 @@ impl<'a> PassCtx<'a> {
             // The copy's type arguments are the method's own body variables, so
             // the method's `gen_map` must be active while allocating the copy.
             walker.gen_map = prep.gen_map.clone();
-            let copy = walker.use_group_callable(*cid, &gvs, prep.must_finish, spec.name_span);
+            let copy = walker.use_group_callable(*cid, &gvs, prep.must_finish, None, spec.name_span);
             if !walker.unsupported.is_empty() {
                 return Ok(());
             }
@@ -806,7 +812,7 @@ impl<'a> PassCtx<'a> {
             .impl_heads
             .get(&imp.id)
             .ok_or_else(|| Unsupported::new("missing_impl_head", imp_line))?;
-        let whead = self
+        let _ = self
             .t
             .written_impl_heads
             .get(&imp.id)
@@ -814,10 +820,12 @@ impl<'a> PassCtx<'a> {
         let ItemKind::Impl(impl_decl) = &self.r.item(imp.def).kind else {
             return Err(Unsupported::new("missing_impl_decl", imp_line));
         };
-        // Check the impl's head and its own bounds and equations before reading any method.
+        // Check the impl's own bounds and equations (and, for now, its head) before reading any method.
         let head_line = self.line(imp_source, impl_decl.ty.span());
-        if ty_carries_fn(self.r, self.t, &head_sc.ty) || names_fn_in_bounds(self.r, self.t, head_sc)
-        {
+        if names_fn_in_bounds(self.r, self.t, head_sc) {
+            return Err(Unsupported::new("bound_fn_type", head_line));
+        }
+        if ty_carries_fn(self.r, self.t, &head_sc.ty) {
             return Err(Unsupported::new("trait_fn_type", head_line));
         }
 
@@ -826,10 +834,8 @@ impl<'a> PassCtx<'a> {
             r: self.r,
             t: self.t,
             imp,
-            impl_decl,
             impl_trait: tr,
             head_sc,
-            whead,
         };
         for (method_name, d) in &imp.methods {
             let d = *d;
@@ -939,10 +945,8 @@ struct ImplDeclCtx<'a> {
     r: &'a Resolved,
     t: &'a Typed,
     imp: &'a ImplInfo,
-    impl_decl: &'a crate::ast::ImplDecl,
     impl_trait: TraitId,
     head_sc: &'a Scheme,
-    whead: &'a WrittenTy,
 }
 
 impl<'a> ImplDeclCtx<'a> {
@@ -950,9 +954,9 @@ impl<'a> ImplDeclCtx<'a> {
     /// qualified parameters `head_params`.
     ///
     /// When `owner == self.impl_trait`, reads the impl's own written associated
-    /// type and returns `(qualified_ty, recorded_identity)`. When `owner` is
-    /// another trait, reports `inherited_assoc_type` at `method_line` because
-    /// the written type stands in the owner's impl.
+    /// type via [`read_impl_assoc`]. When `owner` is another trait, reports
+    /// `inherited_assoc_type` at `method_line` until the inherited lookup is
+    /// enabled.
     fn read_assoc_by_owner(
         &self,
         owner: TraitId,
@@ -965,35 +969,7 @@ impl<'a> ImplDeclCtx<'a> {
         if owner != self.impl_trait {
             return Err(Unsupported::new("inherited_assoc_type", method_line));
         }
-        let assoc_ty = self
-            .t
-            .impl_assoc
-            .get(&(self.imp.id, name.to_string()))
-            .ok_or_else(|| Unsupported::new("missing_impl_assoc", method_line))?;
-        let wassoc = self
-            .t
-            .written_impl_assoc
-            .get(&(self.imp.id, name.to_string()))
-            .ok_or_else(|| Unsupported::new("missing_written_type", method_line))?;
-        let assoc_span = self
-            .impl_decl
-            .assoc_types
-            .iter()
-            .find(|(n, _, _)| n == name)
-            .map_or(self.r.def(self.imp.def).span, |(_, te, _)| te.span());
-        let empty_gen = HashMap::new();
-        let mut ctx = QualCtx {
-            r: self.r,
-            t: self.t,
-            gen_map: &empty_gen,
-            must_finish: sink,
-            source: self.r.modules[self.imp.module].source,
-            span: assoc_span,
-            line: method_line,
-            decl_args: Some(head_params),
-        };
-        let q_assoc = qualify_ty(assoc_ty, Some(wassoc), &mut ctx, g)?;
-        Ok((q_assoc, identity(assoc_ty)))
+        read_impl_assoc(self.r, self.t, self.imp.id, name, head_params, sink, method_line, g)
     }
 
     /// Build the declaration arguments for trait method scheme `ms` on the
@@ -1010,22 +986,8 @@ impl<'a> ImplDeclCtx<'a> {
         method_line: usize,
         g: &mut Graph,
     ) -> Result<QArgs, Unsupported> {
-        let empty_gen = HashMap::new();
-        let imp_source = self.r.modules[self.imp.module].source;
         let (_, p_args) = init_decl_params(&method_sc.kinds, Some((sink, method_span)), g);
-        let head_q = {
-            let mut ctx = QualCtx {
-                r: self.r,
-                t: self.t,
-                gen_map: &empty_gen,
-                must_finish: sink,
-                source: imp_source,
-                span: self.impl_decl.ty.span(),
-                line: method_line,
-                decl_args: Some(&p_args),
-            };
-            qualify_ty(&self.head_sc.ty, Some(self.whead), &mut ctx, g)?
-        };
+        let head_q = read_impl_head(self.r, self.t, self.imp.id, &p_args, sink, method_line, g)?;
         let assoc_eqs: Vec<(TraitId, &str, u32)> = ms
             .preds
             .iter()

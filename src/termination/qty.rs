@@ -731,6 +731,8 @@ pub enum ArgsOf {
     Data,
     /// The type of `resume` as a value.
     Cont,
+    /// The head arguments of an `impl` answering a goal.
+    ImplHead,
 }
 
 impl ArgsOf {
@@ -741,6 +743,7 @@ impl ArgsOf {
             ArgsOf::Cap => "malformed_cap_type",
             ArgsOf::Data => "malformed_adt_type",
             ArgsOf::Cont => "malformed_cont_type",
+            ArgsOf::ImplHead => "malformed_impl_head",
         }
     }
 }
