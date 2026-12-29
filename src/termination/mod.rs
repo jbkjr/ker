@@ -135,10 +135,6 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
                     out.unsupported.push(Unsupported::new("extern_fn", line));
                     continue;
                 }
-                if !f.contracts.is_empty() {
-                    out.unsupported.push(Unsupported::new("contract", line));
-                    continue;
-                }
                 walked_defs.insert(def.id, WalkedDef::Fn(f));
             }
             // Type and row aliases are already expanded into `Typed.written_*`.
@@ -204,6 +200,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
             out.unsupported.push(Unsupported::new("loop_site_unvisited_owner", line));
         }
     }
+    out.unsupported.extend(contracts_not_walked(r, sources, &visited_owners));
 
     out.objections.sort_by(|a, b| {
         (a.owner_source, a.owner_span.start, a.owner_span.end, a.owner_name()).cmp(&(
@@ -214,6 +211,41 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         ))
     });
 
+    out
+}
+
+/// The contract clauses of the walked functions that no check was walked for:
+/// one report at each, in the order of their lines. Only what was walked is
+/// in `visited`, so a function of the library is never asked about.
+pub fn contracts_not_walked(
+    r: &Resolved,
+    sources: &SourceMap,
+    visited: &HashSet<LoopOwner>,
+) -> Vec<Unsupported> {
+    let mut out = Vec::new();
+    let mut check_fn = |f: &FnDecl, source: SourceId| {
+        for c in &f.contracts {
+            if !visited.contains(&LoopOwner::Check(c.expr.id)) {
+                let line = sources.get(source).line_col(c.span.start).line;
+                out.push(Unsupported::new("contract_not_walked", line));
+            }
+        }
+    };
+    for def in &r.defs {
+        if visited.contains(&LoopOwner::Def(def.id)) {
+            if let Some(f) = r.fn_decl(def.id) {
+                check_fn(f, def.source);
+            }
+        }
+    }
+    for (&binder, &owner_def) in &r.local_fns {
+        if visited.contains(&LoopOwner::LocalFn(binder)) {
+            if let Some(f) = r.local_fn(binder) {
+                check_fn(f, r.def(owner_def).source);
+            }
+        }
+    }
+    out.sort_by_key(|u| u.line);
     out
 }
 
@@ -273,6 +305,7 @@ fn spec_of_def<'a>(
                 name_span: f.name_span,
                 source: di.source,
                 params: f.params.iter().map(SpecParam::Decl).collect(),
+                contracts: &f.contracts,
                 body: SpecBody::Block(&f.body),
                 param_types: SpecParamTypes::Tys(param_tys),
                 ret_ty,
@@ -296,6 +329,7 @@ fn spec_of_def<'a>(
             name_span: di.span,
             source: di.source,
             params: Vec::new(),
+            contracts: &[],
             body: SpecBody::Block(&td.body),
             param_types: SpecParamTypes::Tys(Vec::new()),
             ret_ty: Ty::unit(),

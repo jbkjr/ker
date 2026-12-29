@@ -477,7 +477,6 @@ total fn runs() -> Int ! {Stdout} {
 fn reports_unsupported_for_deferred_forms() {
     let cases = [
         ("trait Boxed[a] { fn id(self: a) -> Int }\nfn f() -> Int { 1 }", "trait_decl"),
-        ("total fn f(x: Int) -> Int requires (x > 0) { x }", "contract"),
         ("type W = W(Int)\ntrait Show2[a] { fn s(self: a) -> Int }\nimpl Show2[W] { fn s(self: W) -> Int { 1 } }\nfn go() -> Int { 1 }", "impl_decl"),
         ("fn go(xs: Array[Int]) -> Int { xs.len() }", "dot_call"),
         ("effect E { op(x: Int, y: Int) -> Int }\nfn go() -> Int { handle { h.op(y: 2, x: 1) } as h { op(x, y) => resume(x + y) } }", "default_or_named_args"),
@@ -7067,11 +7066,11 @@ fn disallowed_forms_standing_directly_in_a_check_report_disagreement() {
 }
 
 #[test]
-fn remaining_deferred_contract_and_law_forms_report_unsupported() {
+fn deferred_impl_law_and_default_contract_forms_report_unsupported() {
     let cases = [
-        ("fn outer() -> Int { fn inner(x: Int) -> Int requires (x > 0) { x }; inner(1) }\n", "contract"),
         ("type W = W(Int)\ntrait Check[a] { fn c(x: a) -> a }\nimpl Check[W] { fn c(x: W) -> W ensures true { x } }\n", "impl_decl"),
         ("effect Ask { ask() -> Int  law same() { ask() } == { ask() } }\nfn run(body: () -> a ! {Ask | e}) -> a ! e { handle body() { ask() => resume(1) } }\ntest laws Ask for run\n", "prop_decl"),
+        ("fn low(n: Int) -> Bool { while false {}; n > 0 }\nfn f(a: Int = 1) -> Int spec requires low(a) { a }\nfn g() -> Int { f() }\n", "default_param"),
     ];
     for (src, expected_kind) in cases {
         let (_, s) = check_labels_off(src);
@@ -7088,4 +7087,286 @@ fn remaining_deferred_contract_and_law_forms_report_unsupported() {
     );
     let kinds: Vec<_> = s.unsupported.iter().map(|u| u.kind).collect();
     assert_eq!(kinds, ["total_fn_type_open_row"]);
+}
+
+#[test]
+fn contracts_not_walked_reports_omitted_clauses_on_walked_functions() {
+    use std::collections::HashSet;
+    use ker::infer::LoopOwner;
+    use ker::termination::Unsupported;
+
+    let src = "\
+fn top(x: Int) -> Int
+    requires x > 0
+{
+    fn inner(y: Int) -> Int
+        ensures result == y
+    { y }
+    inner(x)
+}
+fn bottom(z: Int) -> Int
+    requires z > 0
+{ z }
+";
+    let front = driver::load("test.ker", src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+    let r = &checked.resolved;
+
+    let top_def = r.defs.iter().find(|d| d.name == "top").expect("top def").id;
+    let top_clause = r.fn_decl(top_def).expect("top decl").contracts[0].expr.id;
+    let bottom_def = r.defs.iter().find(|d| d.name == "bottom").expect("bottom def").id;
+    let bottom_clause = r.fn_decl(bottom_def).expect("bottom decl").contracts[0].expr.id;
+    let (&local_binder, _) = r
+        .local_fns
+        .iter()
+        .find(|(&b, _)| r.local_fn(b).is_some_and(|f| f.name == "inner"))
+        .expect("local fn");
+    let local_clause = r.local_fn(local_binder).expect("local decl").contracts[0].expr.id;
+
+    let full: HashSet<LoopOwner> = [
+        LoopOwner::Def(top_def),
+        LoopOwner::Check(top_clause),
+        LoopOwner::LocalFn(local_binder),
+        LoopOwner::Check(local_clause),
+        LoopOwner::Def(bottom_def),
+        LoopOwner::Check(bottom_clause),
+    ]
+    .into_iter()
+    .collect();
+    assert!(termination::contracts_not_walked(r, &checked.sources, &full).is_empty());
+
+    let mut no_top_clause = full.clone();
+    no_top_clause.remove(&LoopOwner::Check(top_clause));
+    assert_eq!(
+        termination::contracts_not_walked(r, &checked.sources, &no_top_clause),
+        vec![Unsupported::new("contract_not_walked", 2)]
+    );
+
+    let mut no_local_clause = full.clone();
+    no_local_clause.remove(&LoopOwner::Check(local_clause));
+    assert_eq!(
+        termination::contracts_not_walked(r, &checked.sources, &no_local_clause),
+        vec![Unsupported::new("contract_not_walked", 5)]
+    );
+
+    // The local function's clause stands between the two top-level ones.
+    let mut no_clause = full.clone();
+    no_clause.remove(&LoopOwner::Check(top_clause));
+    no_clause.remove(&LoopOwner::Check(local_clause));
+    no_clause.remove(&LoopOwner::Check(bottom_clause));
+    assert_eq!(
+        termination::contracts_not_walked(r, &checked.sources, &no_clause),
+        vec![
+            Unsupported::new("contract_not_walked", 2),
+            Unsupported::new("contract_not_walked", 5),
+            Unsupported::new("contract_not_walked", 10),
+        ]
+    );
+
+    let mut no_top_owner = no_top_clause;
+    no_top_owner.remove(&LoopOwner::Def(top_def));
+    assert!(termination::contracts_not_walked(r, &checked.sources, &no_top_owner).is_empty());
+
+    let mut no_local_owner = no_local_clause;
+    no_local_owner.remove(&LoopOwner::LocalFn(local_binder));
+    assert!(termination::contracts_not_walked(r, &checked.sources, &no_local_owner).is_empty());
+}
+
+#[test]
+fn contract_clauses_are_independent_checks() {
+    use ker::ast::ContractKind;
+    use ker::termination::judge::{CheckKind, OwnerKind};
+
+    for src in [
+        "fn f(n: Int) -> Int requires n > 0 { n }\n",
+        "fn f(n: Int) -> Int requires n > 0 { while false {}; n }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let cases: &[(&str, &[&str], SeedKind)] = &[
+        ("fn f(n: Int) -> Int spec requires { while false {}; n > 0 } { n }\n", &["<requires>"], SeedKind::While),
+        ("fn low(n: Int) -> Bool { while false {}; n > 0 }\nfn mid(n: Int) -> Bool { low(n) }\nfn f(n: Int) -> Int spec requires mid(n) { n }\n", &["<requires>"], SeedKind::While),
+        ("fn low(n: Int) -> Bool { while false {}; n > 0 }\nfn f(n: Int) -> Int spec ensures low(result) { n }\n", &["<ensures>"], SeedKind::While),
+        ("fn low(n: Int) -> Bool { while false {}; n > 0 }\nfn f(n: Int) -> Int spec requires low(n) spec ensures low(result) { n }\n", &["<requires>", "<ensures>"], SeedKind::While),
+        ("fn low(n: Int) -> Bool { while false {}; n > 0 }\ntotal fn f(n: Int) -> Int spec requires low(n) { n }\n", &["<requires>"], SeedKind::While),
+        ("total fn f(n: Int) -> Int requires n > 0 { while false {}; n }\n", &["f"], SeedKind::While),
+        ("fn low(n: Int) -> Bool { while false {}; n > 0 }\nfn f(n: Int) -> Int spec requires low(n) { n }\ntotal fn go() -> Int { f(1) }\n", &["<requires>"], SeedKind::While),
+        ("fn low() -> Bool { while false {}; true }\nfn f() -> Int spec requires low() { 1 }\n", &["<requires>"], SeedKind::While),
+    ];
+    for &(src, owners, seed) in cases {
+        assert_objection(src, owners, Some(seed));
+    }
+
+    let (_, s) = check_labels_off(cases[0].0);
+    assert_eq!(
+        s.objections[0].owner,
+        OwnerKind::Check {
+            kind: CheckKind::Contract(ContractKind::SpecRequires),
+            enclosing: Some(Box::new(OwnerKind::Fn("f".to_string()))),
+        }
+    );
+}
+
+#[test]
+fn contract_clauses_of_a_recursive_group_are_each_named_at_their_expression() {
+    let src = "\
+fn low(n: Int) -> Bool { while false {}; n > 0 }
+fn a(n: Int) -> Int
+    spec requires
+        low(n)
+{ if n <= 0 { 0 } else { b(n - 1) } }
+fn b(n: Int) -> Int
+    spec requires
+        low(n)
+{ if n <= 0 { 0 } else { a(n - 1) } }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "{s:?}");
+    assert_eq!(owner_names(&s), vec!["<requires>", "<requires>"]);
+    let lines: Vec<_> = s.objections.iter().map(|o| o.owner_line).collect();
+    assert_eq!(lines, [4, 8]);
+}
+
+#[test]
+fn contract_clauses_check_nested_closures_handlers_and_inner_checks() {
+    for src in [
+        "fn f(n: Int) -> Int spec requires { let g = fn() { while false {}; true }; n > 0 } { n }\n",
+        "fn f(n: Int) -> Int requires n > 0 { n }\ntest \"t\" { let r = f(1); assert r == 1 }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let cases: &[(&str, &[&str], SeedKind)] = &[
+        ("fn f(n: Int) -> Int spec requires { let g = fn() { while false {}; true }; g() } { n }\n", &["<requires>"], SeedKind::While),
+        ("fn f(n: Int) -> Int spec requires { fn down(m: Int) -> Bool { if m <= 0 { true } else { down(m - 1) } }; down(n) } { n }\n", &["<requires>"], SeedKind::LocalFn),
+        ("pub fn ok(n: Int) -> Bool { n > 0 }\nfn f(n: Int) -> Int spec requires ok(n) { n }\n", &["<requires>"], SeedKind::PubFn),
+        ("effect Ask { ask() -> Int }\nfn f(n: Int) -> Int spec requires (handle ask() { ask() => { while false {}; resume(1) } }) == 1 { n }\n", &["<requires>"], SeedKind::While),
+        ("fn f(n: Int) -> Int spec requires { assert { while false {}; true }; n > 0 } { n }\n", &["<assert>"], SeedKind::While),
+        ("total fn low(n: Int) -> Bool { while false {}; n > 0 }\nfn f(n: Int) -> Int spec requires low(n) { n }\n", &["low"], SeedKind::While),
+    ];
+    for &(src, owners, seed) in cases {
+        assert_objection(src, owners, Some(seed));
+    }
+}
+
+#[test]
+fn contract_clause_running_parameter_propagates_demand_to_caller() {
+    for src in [
+        "fn f(k) -> Int spec requires k() == 1 { 2 }\nfn h() -> Int { f(fn() { 1 }) }\n",
+        "fn f(k, n: Int) -> Int requires n > 0 { k() }\nfn h() -> Int { f(fn() { while false {}; 1 }, 1) }\n",
+        "fn f(k) -> Int spec requires k() == 1 { 2 }\nfn h() -> Int { let g = f; let l = fn() { while false {}; 1 }; 1 }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let cases: &[(&str, &[&str], SeedKind)] = &[
+        ("fn f(k) -> Int spec requires k() == 1 { 2 }\nfn h() -> Int { f(fn() { while false {}; 1 }) }\n", &["h"], SeedKind::While),
+        ("fn f(k) -> Int spec requires k() == 1 { 2 }\nfn mid(k) -> Int { f(k) }\nfn h() -> Int { mid(fn() { while false {}; 1 }) }\n", &["h"], SeedKind::While),
+        ("fn f(k, x) spec requires k(x) { x }\nfn h() -> Int { f(fn(n: Int) { while false {}; n > 0 }, 1) }\nfn ok() -> Int { f(fn(n: Int) { n > 0 }, 1) }\n", &["h"], SeedKind::While),
+        ("fn a(n: Int, k) -> Int spec requires k() == 1 { if n <= 0 { 0 } else { b(n - 1, k) } }\nfn b(n: Int, k) -> Int { if n <= 0 { 0 } else { a(n - 1, k) } }\nfn h() -> Int { b(2, fn() { while false {}; 1 }) }\n", &["h"], SeedKind::While),
+        ("total fn run(k) -> Int spec requires k() == 1 { k() }\nfn h() -> Int { run(fn() { while false {}; 1 }) }\n", &["h"], SeedKind::While),
+        ("fn f(a, b, n: Int) -> Int spec requires a() == 1 { if n <= 0 { 1 } else { f(b, a, n - 1) } }\nfn h() -> Int { f(fn() { 1 }, fn() { while false {}; 1 }, 2) }\n", &["h"], SeedKind::While),
+        ("fn f(k) -> Int spec requires k() == 1 { 2 }\nfn run(g, k) { g(k) }\nfn h() -> Int { run(f, fn() { while false {}; 1 }) }\n", &["h"], SeedKind::While),
+        ("fn f(k) -> Int spec requires k() == 1 { 2 }\nfn h() -> Int { let g = f; g(fn() { while false {}; 1 }) }\n", &["h"], SeedKind::While),
+        ("fn f(k) -> Int spec requires k() == 1 { 2 }\nfn h() -> Int { var n = 0; for g in [f] { n = n + g(fn() { while false {}; 1 }) }; n }\n", &["h"], SeedKind::While),
+    ];
+    for &(src, owners, seed) in cases {
+        assert_objection(src, owners, Some(seed));
+    }
+}
+
+#[test]
+fn contract_clause_honors_written_parameter_and_result_marks() {
+    for src in [
+        "fn f(k: total () -> Int) -> Int spec requires k() == 1 { 2 }\n",
+        "fn f() -> total () -> Int spec ensures result() == 1 { fn() { 1 } }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let cases: &[(&str, &[&str], SeedKind)] = &[
+        ("fn f(k: () -> Int) -> Int spec requires k() == 1 { 2 }\n", &["<requires>"], SeedKind::WrittenFn),
+        ("fn f(k: total () -> Int) -> Int spec requires k() == 1 { 2 }\nfn h() -> Int { f(fn() { while false {}; 1 }) }\n", &["h"], SeedKind::While),
+        ("fn f() -> () -> Int spec ensures result() == 1 { fn() { 1 } }\n", &["<ensures>"], SeedKind::WrittenFn),
+    ];
+    for &(src, owners, seed) in cases {
+        assert_objection(src, owners, Some(seed));
+    }
+
+    // Plain parameter mark names the clause, and a looping argument also names the caller.
+    let (_, s) = check_labels_off(
+        "fn f(k: () -> Int) -> Int spec requires k() == 1 { 2 }\nfn h() -> Int { f(fn() { while false {}; 1 }) }\n",
+    );
+    assert!(s.unsupported.is_empty(), "{s:?}");
+    assert_eq!(owner_names(&s), vec!["<requires>", "h"]);
+    assert_eq!(s.objections[0].seed.kind, SeedKind::WrittenFn);
+    assert_eq!(s.objections[1].seed.kind, SeedKind::While);
+}
+
+#[test]
+fn ensures_binds_result_to_return_target() {
+    for src in [
+        "fn f(n: Int) -> Int ensures result == n { while false {}; n }\n",
+        "fn f() spec ensures result() == 1 { fn() { 1 } }\n",
+        "fn f(n: Int) -> Int ensures result == n { if n > 3 { return n }; n }\n",
+        "fn later() spec ensures result() == 1 { let f: total () -> Int = ?later; f }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let cases: &[(&str, &[&str], SeedKind)] = &[
+        ("fn f() spec ensures result() == 1 { fn() { while false {}; 1 } }\n", &["<ensures>"], SeedKind::While),
+        ("fn f(k) spec ensures result() == 1 { k }\nfn h() -> Int { let g = f(fn() { while false {}; 1 }); 1 }\n", &["h"], SeedKind::While),
+        ("fn f(b: Bool) spec ensures result() == 1 { if b { return fn() { while false {}; 1 } }; fn() { 1 } }\n", &["<ensures>"], SeedKind::While),
+        ("fn f(k) spec ensures result() == 1 { k() }\nfn h() -> Int { let g = f(fn() { fn() { while false {}; 1 } }); 1 }\n", &["h"], SeedKind::While),
+        ("fn once(k) { k(2) }\nfn pick(b: Bool) spec ensures result() == 2 { with n <- once(); if b { return fn() { while false {}; n } }; fn() { n } }\n", &["<ensures>"], SeedKind::While),
+        ("fn f() -> total () -> Int spec ensures result() == 1 { fn() { while false {}; 1 } }\n", &["f", "<ensures>"], SeedKind::While),
+    ];
+    for &(src, owners, seed) in cases {
+        assert_objection(src, owners, Some(seed));
+    }
+}
+
+#[test]
+fn decreases_checks_measure_termination_separately_from_recursion() {
+    for src in [
+        "total fn down(n: Int) -> Int decreases n { if n <= 0 { 0 } else { down(n - 1) } }\n",
+        "fn f(n: Int) -> Int decreases n { n }\n",
+        "fn count(n: Int) -> Int spec requires n >= 0 { if n <= 0 { 0 } else { count(n - 1) } }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let cases: &[(&str, &[&str], SeedKind)] = &[
+        ("fn size(n: Int) -> Int { while false {}; n }\nfn down(n: Int) -> Int decreases size(n) { if n <= 0 { 0 } else { down(n - 1) } }\n", &["<decreases>"], SeedKind::While),
+        ("fn down(n: Int, m) -> Int decreases m(n) { if n <= 0 { 0 } else { 1 } }\nfn h() -> Int { down(3, fn(n) { while false {}; n }) }\n", &["h"], SeedKind::While),
+        ("total fn down(n: Int) -> Int decreases n { while false {}; if n <= 0 { 0 } else { down(n - 1) } }\n", &["down"], SeedKind::While),
+        ("fn f(k) -> Int { fn down(n: Int) -> Int decreases k(n) { if n <= 0 { 0 } else { 1 } }; down(2) }\nfn h() -> Int { f(fn(n) { while false {}; n }) }\n", &["h"], SeedKind::While),
+        ("fn count(n: Int) -> Bool { if n <= 0 { true } else { count(n - 1) } }\nfn f(n: Int) -> Int spec requires count(n) { n }\n", &["<requires>"], SeedKind::Recursion),
+    ];
+    for &(src, owners, seed) in cases {
+        assert_objection(src, owners, Some(seed));
+    }
+}
+
+#[test]
+fn local_fn_contracts_are_checked_and_propagate_captured_demand() {
+    let cases: &[(&str, &[&str], SeedKind)] = &[
+        ("fn f(n: Int) -> Int { fn low(m: Int) -> Bool { while false {}; m > 0 }; fn g(m: Int) -> Int spec requires low(m) { m }; g(n) }\n", &["<requires>"], SeedKind::LocalFn),
+        ("fn f(k) -> Int { fn g(m: Int) -> Int spec requires k() == m { m }; g(1) }\nfn h() -> Int { f(fn() { while false {}; 1 }) }\n", &["h"], SeedKind::While),
+        ("fn f() -> Int { fn g(k) -> Int spec requires k() == 1 { 2 }; g(fn() { while false {}; 1 }) }\n", &["f"], SeedKind::While),
+        ("fn f(k) -> Int { let c = fn() { k() }; fn g(n: Int) -> Int spec requires c() == n { n }; g(1) }\nfn h() -> Int { f(fn() { while false {}; 1 }) }\n", &["h"], SeedKind::While),
+        ("test \"t\" { fn g(n: Int) -> Int spec requires { while false {}; n > 0 } { n }; let _ = g(1); () }\n", &["<requires>"], SeedKind::While),
+    ];
+    for &(src, owners, seed) in cases {
+        assert_objection(src, owners, Some(seed));
+    }
 }

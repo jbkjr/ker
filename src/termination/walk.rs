@@ -1,12 +1,13 @@
 //! AST walk and shared callable analysis for the termination pass.
 //!
 //! Top-level `fn`, `test`, local `fn`, `let`-bound lambda, anonymous lambda,
-//! checks (`assert`), the rest of a `with` statement, and the operation clauses
-//! and `return` clause of a `handle` all go through the same preparation, body
-//! walk, and group-level summary closure. Each is judged by itself except a
-//! clause of a `handle`, whose marks belong to the function around it. Every
-//! match over `ExprKind`, `Stmt`, and `PatKind` is exhaustive with no wildcard
-//! arm so every unhandled construct reports an explicit `Unsupported`.
+//! checks (`assert` and contract clauses), the rest of a `with` statement, and
+//! the operation clauses and `return` clause of a `handle` all go through the
+//! same preparation, body walk, and group-level summary closure. Each is judged
+//! by itself except a clause of a `handle`, whose marks belong to the function
+//! around it. Every match over `ExprKind`, `Stmt`, and `PatKind` is exhaustive
+//! with no wildcard arm so every unhandled construct reports an explicit
+//! `Unsupported`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -38,8 +39,9 @@ use super::{is_library_def, Unsupported};
 pub struct CallableId(pub usize);
 
 /// Recorded callable in the current recursive group (top-level `fn`, `test`,
-/// local `fn`, `let`-bound lambda, anonymous lambda, check, rest of a `with`,
-/// or operation or `return` clause of a `handle`).
+/// local `fn`, `let`-bound lambda, anonymous lambda, check (`assert` or
+/// contract clause), rest of a `with`, or operation or `return` clause of a
+/// `handle`).
 pub struct CallableRecord {
     pub id: CallableId,
     pub origin: SummaryOrigin,
@@ -178,7 +180,7 @@ pub enum SpecBody<'a> {
 pub enum Returns {
     Own,
     Enclosing,
-    /// A check (`assert`): `return` cannot leave it.
+    /// A check (`assert` or contract clause): `return` cannot leave it.
     Check,
 }
 
@@ -199,14 +201,18 @@ pub enum SpecRow {
 }
 
 /// Description of one callable (top-level `fn`, `test`, local `fn`, `let`-bound
-/// lambda, anonymous lambda, check, rest of a `with`, or operation or `return`
-/// clause of a `handle`) fed into the shared analysis pipeline.
+/// lambda, anonymous lambda, check (`assert` or contract clause), rest of a
+/// `with`, or operation or `return` clause of a `handle`) fed into the shared
+/// analysis pipeline.
 pub struct CallableSpec<'a> {
     pub origin: SummaryOrigin,
     pub owner: OwnerKind,
     pub name_span: Span,
     pub source: SourceId,
     pub params: Vec<SpecParam<'a>>,
+    /// Contract clauses walked as nested checks before the body. Every
+    /// callable kind must state its clauses explicitly when building a spec.
+    pub contracts: &'a [Contract],
     pub body: SpecBody<'a>,
     /// Final parameter types (in body variable space) or pre-qualified
     /// parameter types for operation clauses.
@@ -600,8 +606,9 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Walk `spec.body` in the prepared callable's environment, fit its tail
-    /// into `prep.ret`, and restore the enclosing walker state.
+    /// Walk `spec.contracts` and `spec.body` in the prepared callable's
+    /// environment, fit its tail into `prep.ret`, and restore the enclosing
+    /// walker state.
     pub fn walk_callable_body(
         &mut self,
         cid: CallableId,
@@ -678,6 +685,8 @@ impl<'a> BodyWalker<'a> {
                 SpecParam::Label => {}
             }
         }
+
+        self.walk_contracts(spec.contracts, &prep.ret);
 
         let (body_qty, body_span) = match spec.body {
             SpecBody::Block(b) => (self.walk_block(b), b.span),
@@ -763,6 +772,18 @@ impl<'a> BodyWalker<'a> {
         Some(cid)
     }
 
+    /// Walk each contract clause of a function as a check. `ret` is the value
+    /// the function gives back, which an `ensures` reads as `result`. Each
+    /// clause has a `result` id of its own, so the name can stay bound.
+    fn walk_contracts(&mut self, contracts: &[Contract], ret: &QTy) {
+        for c in contracts {
+            if c.kind.is_ensures() {
+                self.env.insert(c.result_id, ret.clone());
+            }
+            self.walk_check(&c.expr, CheckKind::Contract(c.kind), c.expr.span);
+        }
+    }
+
     /// Walk `e` as a check: a callable of its own that runs where it stands
     /// and must finish, whoever calls.
     fn walk_check(&mut self, e: &Expr, what: CheckKind, span: Span) {
@@ -778,6 +799,7 @@ impl<'a> BodyWalker<'a> {
             name_span: span,
             source: self.source,
             params: Vec::new(),
+            contracts: &[],
             body: SpecBody::Expr(e),
             param_types: SpecParamTypes::Tys(Vec::new()),
             ret_ty,
@@ -1038,6 +1060,7 @@ impl<'a> BodyWalker<'a> {
             name_span: span,
             source: self.source,
             params,
+            contracts: &[],
             body: SpecBody::Rest(block, rest),
             param_types: SpecParamTypes::Tys(param_tys),
             ret_ty,
@@ -1740,6 +1763,7 @@ impl<'a> BodyWalker<'a> {
             name_span: lam_expr.span,
             source: self.source,
             params: params.iter().map(SpecParam::Decl).collect(),
+            contracts: &[],
             body: SpecBody::Block(body),
             param_types: SpecParamTypes::Tys(param_tys),
             ret_ty,
@@ -1760,11 +1784,6 @@ impl<'a> BodyWalker<'a> {
     }
 
     fn walk_local_fn(&mut self, f: &FnDecl) {
-        if !f.contracts.is_empty() {
-            self.note_unsupported("contract", f.span);
-            return;
-        }
-
         let Some(bty) = self.t.binder_types.get(&f.id).cloned() else {
             self.note_unsupported("missing_binder_type", f.name_span);
             return;
@@ -1799,6 +1818,7 @@ impl<'a> BodyWalker<'a> {
             name_span: f.name_span,
             source: self.source,
             params: f.params.iter().map(SpecParam::Decl).collect(),
+            contracts: &f.contracts,
             body: SpecBody::Block(&f.body),
             param_types: SpecParamTypes::Tys(param_tys),
             ret_ty,
@@ -3033,6 +3053,7 @@ impl<'a> BodyWalker<'a> {
                 name_span: ret_span,
                 source: self.source,
                 params: vec![SpecParam::Pat(pat)],
+                contracts: &[],
                 body: SpecBody::Expr(ret_expr),
                 param_types: SpecParamTypes::Tys(vec![info.body_ty.clone()]),
                 ret_ty: info.result_ty.clone(),
@@ -3095,6 +3116,7 @@ impl<'a> BodyWalker<'a> {
                 name_span: c.span,
                 source: self.source,
                 params,
+                contracts: &[],
                 body: SpecBody::Expr(&c.body),
                 param_types: SpecParamTypes::Qtys(param_qtys),
                 ret_ty: info.result_ty.clone(),

@@ -1,14 +1,18 @@
 //! The single judge function for the termination pass: an objection is a path
 //! from `QId::MAY_LOOP` to a must-finish target.
 
+use crate::ast::ContractKind;
 use crate::span::{SourceId, SourceMap, Span};
 
 use super::graph::{LoopReach, QId, SeedInfo};
 
-/// Kind of check expression owned by an [`Objection`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Kind of check expression owned by an [`Objection`]: an `assert` or a
+/// contract clause (`requires`, `ensures`, `decreases`, `spec requires`, or
+/// `spec ensures`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckKind {
     Assert,
+    Contract(ContractKind),
 }
 
 impl CheckKind {
@@ -16,6 +20,11 @@ impl CheckKind {
     pub fn as_str(self) -> &'static str {
         match self {
             CheckKind::Assert => "<assert>",
+            CheckKind::Contract(ContractKind::Requires | ContractKind::SpecRequires) => {
+                "<requires>"
+            }
+            CheckKind::Contract(ContractKind::Ensures | ContractKind::SpecEnsures) => "<ensures>",
+            CheckKind::Contract(ContractKind::Decreases) => "<decreases>",
         }
     }
 }
@@ -31,8 +40,8 @@ pub enum OwnerKind {
     Lambda,
     /// The remainder of a `with` statement.
     With,
-    /// A check expression (`assert`), carrying its kind and the enclosing
-    /// owner if any.
+    /// A check expression (`assert` or contract clause), carrying its kind and
+    /// the enclosing owner if any.
     Check { kind: CheckKind, enclosing: Option<Box<OwnerKind>> },
     /// A handler `return` or operation clause (shares the enclosing sink and is
     /// not judged on its own).
