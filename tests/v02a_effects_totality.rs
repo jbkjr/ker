@@ -4040,6 +4040,84 @@ fn main() ! Console {{
     prints(&program("e", "Put[String]", "Throw[String]"), want);
 }
 
+/// A trait's method `m` with the effects `Ask[L]`, `Ping` and `Ask[R]`, an
+/// impl for `Pair[a, b]` that is `method` and stands beside `beside`, and a
+/// use at `Pair[Int, Int]`, where the two `Ask`s are one effect: 12 answers
+/// the `Ask[L]`, 27 the `Ask[R]`, and 5 the `ping`.
+fn at_equal_asks(method: &str, beside: &str) -> String {
+    format!(
+        "effect Ask[a] {{ ask() -> a }}
+effect Ping {{ ping() -> Int }}
+fn ask_of(x: t) -> t ! Ask[t] {{ ask() }}
+struct Pair[a, b] {{ fst: a, snd: b }}
+trait Two[p] {{ type L; type R; fn m(x: p, n: Int) -> String ! {{Ask[L], Ping, Ask[R]}} }}
+{beside}
+impl Two[Pair[a, b]] where Show[a], Show[b] {{ type L = a; type R = b
+  {method}
+}}
+fn left(body: () -> String ! {{Ask[Int] | e}}) -> String ! e {{ handle body() {{ ask() => resume(12) }} }}
+fn pings(body: () -> String ! {{Ping | e}}) -> String ! e {{ handle body() {{ ping() => resume(5) }} }}
+fn right(body: () -> String ! {{Ask[Int] | e}}) -> String ! e {{ handle body() {{ ask() => resume(27) }} }}
+fn use_m() -> String ! {{Ask[Int], Ping, Ask[Int]}} {{ m(Pair {{ fst: 1, snd: 2 }}, 3) }}
+fn use_left() -> String ! {{Ping, Ask[Int]}} {{ left(use_m) }}
+fn use_pings() -> String ! {{Ask[Int]}} {{ pings(use_left) }}
+fn main() ! Console {{ println(right(use_pings)) }}
+"
+    )
+}
+
+/// The names of the functions that `src`'s impl methods `m` are compiled to.
+fn functions_of_m(src: &str) -> Vec<String> {
+    let c = ok(src);
+    let p = ker::lower::lower_program(&c).unwrap_or_else(|ds| panic!("{:?}", ds.iter().map(|d| &d.message).collect::<Vec<_>>()));
+    p.functions.iter().filter(|f| f.kind == ker::core_ir::FnKind::Method && f.name.contains("].m")).map(|f| f.name.clone()).collect()
+}
+
+const BOTH_ASKS: &str = "show(ask_of(x.snd)) ++ \"|\" ++ show(ask_of(x.fst))";
+
+#[test]
+fn a_method_that_reorders_its_traits_effects_is_one_function_whose_calls_of_itself_loop() {
+    // The order in which the labels are written says nothing, also where two
+    // of them turn out to be one effect.
+    for row in ["{Ask[a], Ping, Ask[b]}", "{Ask[b], Ask[a], Ping}", "{Ping, Ask[b], Ask[a]}"] {
+        let method = |attr: &str| format!("{attr}fn m(x: Pair[a, b], n: Int) -> String ! {row} {{ if n <= 0 {{ {BOTH_ASKS} }} else {{ m(x, n - 1) }} }}");
+        for attr in ["", "@tco "] {
+            let src = at_equal_asks(&method(attr), "");
+            assert_eq!(functions_of_m(&src).len(), 1, "{row}: {:?}", functions_of_m(&src));
+            prints(&src, "27|12\n");
+        }
+        // The same code in a function that the method calls.
+        let own = format!("fn own(x: Pair[a, b], n: Int) -> String ! {row} where Show[a], Show[b] {{ if n <= 0 {{ {BOTH_ASKS} }} else {{ own(x, n - 1) }} }}");
+        prints(&at_equal_asks("fn m(x, n) { own(x, n) }", &own), "27|12\n");
+    }
+}
+
+#[test]
+fn a_method_that_reorders_its_traits_effects_is_one_function_in_a_cycle_with_another() {
+    let back = "fn back(x: Pair[a, b], n: Int) -> String ! {Ask[a], Ping, Ask[b]} where Show[a], Show[b] { m(x, n) }";
+    let src = at_equal_asks(&format!("fn m(x: Pair[a, b], n: Int) -> String ! {{Ask[b], Ping, Ask[a]}} {{ if n <= 0 {{ {BOTH_ASKS} }} else {{ back(x, n - 1) }} }}"), back);
+    assert_eq!(functions_of_m(&src).len(), 1, "{:?}", functions_of_m(&src));
+    prints(&src, "27|12\n");
+}
+
+#[test]
+fn a_method_that_leaves_out_an_effect_reaches_the_right_one_of_two_that_are_equal() {
+    let (l, r, ping) = ("show(ask_of(x.fst))", "show(ask_of(x.snd))", "show(ping())");
+    // Behind the `Ask` that a row leaves out, the other one is reached
+    // through a second function.
+    for (row, body, want, functions) in [
+        ("{Ask[b]}", r.to_string(), "27\n", 2),
+        ("{Ask[b], Ping}", format!("{r} ++ \"|\" ++ {ping}"), "27|5\n", 2),
+        ("{Ping, Ask[b]}", format!("{r} ++ \"|\" ++ {ping}"), "27|5\n", 2),
+        ("{Ask[b], Ask[a]}", format!("{r} ++ \"|\" ++ {l}"), "27|12\n", 1),
+        ("{Ping, Ask[a]}", format!("{l} ++ \"|\" ++ {ping}"), "12|5\n", 1),
+    ] {
+        let src = at_equal_asks(&format!("fn m(x: Pair[a, b], n: Int) -> String ! {row} {{ {body} }}"), "");
+        assert_eq!(functions_of_m(&src).len(), functions, "{row}: {:?}", functions_of_m(&src));
+        prints(&src, want);
+    }
+}
+
 #[test]
 fn the_row_a_method_writes_decides_what_its_body_throws() {
     // As in a function, an error becomes an `Error` where that is the only

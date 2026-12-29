@@ -2240,10 +2240,10 @@ impl<'r> Infer<'r> {
                         let own = Ty::row(labels.into_iter().filter(|(l, _)| !(f.is_total && l == DIVERGE)).collect(), tail);
                         // One that can't be read is that mistake alone.
                         let read = self.diags.len() == errors && !own.has_error();
-                        if let Some(tr) = imp.trait_id.filter(|_| of_trait && read) {
-                            self.fit_method_row(tr, f, &own, &row, rw.span);
+                        match imp.trait_id.filter(|_| of_trait && read) {
+                            Some(tr) => self.fit_method_row(tr, f, &own, &row, rw.span),
+                            None => own,
                         }
-                        own
                     }
                     None => Ty::row(labels.into_iter().filter(|(l, _)| l != DIVERGE).collect(), tail),
                 };
