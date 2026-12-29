@@ -618,6 +618,8 @@ fn a_total_fn_may_not_make_a_value_whose_invariant_may_trap() {
         ("total fn u(q: Q, y: Int) -> Q { var p = q; if y != 0 { p.m = y }; p }", "p.m = y"),
         ("total fn u(q: One, x: Int) -> One { var p = q; if x != 0 { p.n += x }; p }", "p.n += x"),
         ("total fn u(x0: Int, y: Int) -> One { var x = x0; if x != 0 { x = y; Only(x) } else { Only(1) } }", "Only(x)"),
+        // The 5 is written when the first field has been read.
+        ("total fn u(x0: Int) -> Q { var x = x0; Mk(x, { x = 5; 1 }) }", "Mk(x, { x = 5; 1 })"),
     ] {
         let src = format!("{DIVIDES}{body}\n");
         assert_eq!(at(&src, &rejects(&src, "E_TOTAL_OBLIGATION")), points_at, "{src}");
@@ -628,6 +630,30 @@ fn a_total_fn_may_not_make_a_value_whose_invariant_may_trap() {
     // A function of a clause traps like the clause, and a broken `requires` traps.
     rejects("fn divides(n: Int) -> Bool { 10 % n == 0 }\nstruct A { n: Int }\n  invariant divides(n)\ntotal fn u(x: Int) -> A { A { n: x } }\n", "E_TOTAL_OBLIGATION");
     rejects("fn need(n: Int) -> Bool\n  requires n > 0\n{ true }\nstruct A { n: Int }\n  invariant need(n)\ntotal fn u(x: Int) -> A { A { n: x } }\n", "E_TOTAL_OBLIGATION");
+}
+
+/// `n` types, each of whose invariants makes `values` values of the one
+/// before; `first` is the invariant of `A0`.
+fn nested_types(n: usize, first: &str, values: usize) -> String {
+    let made = |k: usize| (0..values).map(|i| format!("A{k} {{ n: n + {i} }}.n > {i}")).collect::<Vec<_>>().join(" or ");
+    let rest: String = (1..n).map(|k| format!("struct A{k} {{ n: Int }}\n  invariant {}\n", made(k - 1))).collect();
+    format!("struct A0 {{ n: Int }}\n  invariant {first}\n{rest}")
+}
+
+#[test]
+fn a_total_fn_may_make_a_value_whose_invariant_traps_for_no_fields() {
+    // That `A10` traps for none is known when `g` asks, or the types would
+    // nest too deep to follow for an `x` of which something is known.
+    let types = nested_types(20, "n != 0 and 10 % n == 0", 1);
+    ok(&format!("{types}total fn f(x: Int) -> A10 {{ A10 {{ n: x }} }}\ntotal fn g(x: Int) -> A19\n  requires x > 3\n{{ A19 {{ n: x }} }}\n"));
+}
+
+#[test]
+fn types_that_make_several_of_each_other_are_checked_in_little_time() {
+    let t = TempDir::new("nested");
+    t.write("p.ker", &format!("{}total fn f(x: Int) -> A14\n  requires x > 3\n{{ A14 {{ n: x }} }}\n", nested_types(15, "10 % (n + 1) != 11", 6)));
+    let o = ker(&t.0, &["check", "p.ker"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
 }
 
 #[test]

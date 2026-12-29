@@ -351,6 +351,9 @@ struct Prover<'r> {
     /// (see [`Prover::domain_traps`]), and where it first may, keyed by
     /// `(FnDecl id, allow_kernel_gather)`.
     domain_cache: HashMap<(NodeId, bool), Option<Span>>,
+    /// Whether computing an invariant may trap for fields of which something
+    /// is known, keyed as `domain_cache` is, with what is known.
+    invariant_cache: HashMap<(NodeId, bool), Vec<(Env, bool)>>,
     /// Functions whose bodies are being probed for domain traps.
     domain_probing: Vec<NodeId>,
     /// A probe reached a function already being probed: its result is
@@ -480,6 +483,7 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
         fn_defs,
         aliases: std::cell::RefCell::new(HashMap::new()),
         domain_cache: HashMap::new(),
+        invariant_cache: HashMap::new(),
         domain_probing: Vec::new(),
         domain_cycle: false,
         kernel_only: kernel_only_fns(r),

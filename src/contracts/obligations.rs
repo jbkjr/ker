@@ -701,8 +701,10 @@ impl<'r> Prover<'r> {
         for inv in invs.iter().filter(|inv| !inv.is_spec) {
             let (v, _, domain_trap) = self.eval_callee_cond(&inv.expr, &mut fields.clone());
             let broken = v == AV::Bool(Some(false));
-            // In a `total fn`, computing it may trap neither for some fields
-            // (the answer is kept) nor, if it may, for these.
+            // In a `total fn`, computing it must not trap. The answer for any
+            // fields at all comes first: it is one for all facts, so when it
+            // is no, types nested deeper than a walk can follow are no
+            // obstacle. When it is yes, what is known of these decides.
             if !broken && !(self.ctx.in_total && domain_trap && self.invariant_traps(d, inv, None) && self.invariant_traps(d, inv, Some(&fields))) {
                 continue;
             }
@@ -730,7 +732,9 @@ impl<'r> Prover<'r> {
     /// Whether computing the clause `inv` of the type `d` may trap on a
     /// domain obligation, for some fields that `known` allows (for some
     /// fields at all when `None`): it is read as the body of a `total fn`
-    /// over them.
+    /// over them. The answers are remembered: a clause that makes two values
+    /// of a type whose clause makes two of another would double the work with
+    /// each such type.
     fn invariant_traps(&mut self, d: DefId, inv: &'r Invariant, known: Option<&Env>) -> bool {
         let di = self.r.def(d);
         let ctx = Ctx::total(di.name.clone(), di.source, Vec::new(), None);
@@ -738,11 +742,16 @@ impl<'r> Prover<'r> {
         let walk = |p: &mut Self| {
             p.eval_cond(&inv.expr, &mut fields);
         };
-        match known {
-            None => self.probe_traps(inv.expr.id, inv.span, ctx, walk),
-            Some(_) => self.probe_once(inv.expr.id, inv.span, ctx, walk).0,
+        let Some(known) = known else { return self.probe_traps(inv.expr.id, inv.span, ctx, walk).is_some() };
+        let key = (inv.expr.id, self.allow_kernel_gather);
+        if let Some((_, traps)) = self.invariant_cache.get(&key).into_iter().flatten().find(|(facts, _)| facts.same_facts(known)) {
+            return *traps;
         }
-        .is_some()
+        let (first, settled) = self.probe_once(inv.expr.id, inv.span, ctx, walk);
+        if settled {
+            self.invariant_cache.entry(key).or_default().push((known.clone(), first.is_some()));
+        }
+        first.is_some()
     }
 
     /// The fields an invariant of the type `d` can name, each of any value.

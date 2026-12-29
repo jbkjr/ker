@@ -658,6 +658,12 @@ impl Env {
         Env::default()
     }
 
+    /// Whether `self` and `o` say the same of the same places. What walking
+    /// code has written down besides is left out.
+    pub(super) fn same_facts(&self, o: &Env) -> bool {
+        self.map == o.map && self.field_vals == o.field_vals && self.edges == o.edges && self.neq_zero == o.neq_zero && self.has_key == o.has_key
+    }
+
     pub(super) fn get(&self, k: &NodeId) -> Option<&AV> {
         self.map.get(k)
     }
