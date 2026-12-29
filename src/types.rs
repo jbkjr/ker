@@ -592,6 +592,30 @@ pub const MAX_TYPE_DEPTH: usize = 1_024;
 pub const MAX_DISPLAY_NODES: usize = 256;
 pub const MAX_DISPLAY_DEPTH: usize = 32;
 
+/// Thread-safe interior-mutable boolean flag for [`Subst::too_large`].
+#[derive(Debug, Default)]
+struct TooLarge(std::sync::atomic::AtomicBool);
+
+impl TooLarge {
+    fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn set(&self, v: bool) {
+        self.0.store(v, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn replace(&self, v: bool) -> bool {
+        self.0.swap(v, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Clone for TooLarge {
+    fn clone(&self) -> Self {
+        Self(std::sync::atomic::AtomicBool::new(self.get()))
+    }
+}
+
 /// The substitution / unifier state.
 #[derive(Clone, Debug, Default)]
 pub struct Subst {
@@ -603,7 +627,7 @@ pub struct Subst {
     label_arity: HashMap<String, usize>,
     /// Set when a type exceeded [`MAX_TYPE_NODES`] / [`MAX_TYPE_DEPTH`]
     /// (it was replaced by `Ty::Error`); the checker reports it.
-    too_large: std::cell::Cell<bool>,
+    too_large: TooLarge,
     /// While a local `fn` is being checked: every variable bound since,
     /// so generalization can tell which new variables escaped into older
     /// types (review S13). `None` when no local `fn` is in progress.

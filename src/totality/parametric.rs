@@ -109,7 +109,7 @@ pub struct Parametric {
     /// error or function type occurs in it: what such an expression is,
     /// when the recursion check knows nothing else of it. A function, or
     /// a value holding one, tells the check nothing.
-    pub closed: HashMap<NodeId, std::rc::Rc<Ty>>,
+    pub closed: HashMap<NodeId, std::sync::Arc<Ty>>,
     /// The data type each impl method's impl is for, when its head is one.
     pub impl_types: HashMap<DefId, TypeId>,
     /// Whether each parameter of each data type is held as plain data
@@ -172,7 +172,7 @@ pub fn build(r: &Resolved, t: &Typed) -> Parametric {
         })
         .collect();
     let code: HashMap<DefId, Code> = r.defs.iter().filter_map(|d| Some((d.id, Walker::code(r, t, &plain, d.id)?))).collect();
-    let closed = t.expr_types.iter().filter(|(_, ty)| !open(ty)).map(|(id, ty)| (*id, std::rc::Rc::new(ty.clone()))).collect();
+    let closed = t.expr_types.iter().filter(|(_, ty)| !open(ty)).map(|(id, ty)| (*id, std::sync::Arc::new(ty.clone()))).collect();
     let tainted = tainted(&code);
     let mut fns = HashMap::new();
     for d in &r.defs {

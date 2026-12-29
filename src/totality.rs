@@ -155,6 +155,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::ast::*;
 use crate::resolve::{DefId, DefKind, DispatchUse, LocalId, Res, Resolved, TraitId, UseAt, ValueRef};
@@ -773,7 +774,7 @@ enum Frag {
     /// anything read above one is fresh. Its type is never a variable
     /// alone: a value made as one is what that variable holds
     /// ([`Frag::of`]).
-    Fresh { ty: Rc<crate::types::Ty>, vars: Rc<Vec<Option<Frag>>> },
+    Fresh { ty: Arc<crate::types::Ty>, vars: Rc<Vec<Option<Frag>>> },
     /// No value at all: what a variable of a value [`Walk::maker`] makes
     /// holds when no parameter's type mentions it, as the element of
     /// `Nil` or of `[]`, what `return`, `break` and `continue` hand on, and
@@ -797,7 +798,7 @@ impl Frag {
                 } else {
                     Rc::new(vars.iter().enumerate().map(|(k, v)| v.clone().filter(|_| held(k))).collect())
                 };
-                Some(Frag::Fresh { ty: Rc::new(ty.clone()), vars })
+                Some(Frag::Fresh { ty: Arc::new(ty.clone()), vars })
             }
         }
     }
