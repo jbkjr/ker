@@ -1467,7 +1467,9 @@ impl<'a> BodyWalker<'a> {
                 self.open_struct_field(*tid, args, name, span)
             }
             QTy::Plain | QTy::Param(_) | QTy::Fn { .. } | QTy::Array(_) | QTy::Con { .. } => {
-                self.note_unsupported("field_access_mismatch", span);
+                if self.unsupported.is_empty() {
+                    self.note_unsupported("field_access_mismatch", span);
+                }
                 QTy::Plain
             }
         }
@@ -1554,7 +1556,9 @@ impl<'a> BodyWalker<'a> {
             | QTy::Tuple(_)
             | QTy::Record(_)
             | QTy::Con { .. } => {
-                self.note_unsupported("index_shape_mismatch", span);
+                if self.unsupported.is_empty() {
+                    self.note_unsupported("index_shape_mismatch", span);
+                }
                 QTy::Plain
             }
         }
@@ -1893,7 +1897,7 @@ impl<'a> BodyWalker<'a> {
             }
             ExprKind::Index(base, idx) => {
                 let prev_unsup = self.unsupported.len();
-                let mut base_qty = self.walk_expr(base);
+                let base_qty = self.walk_expr(base);
                 let idx_qty = self.walk_expr(idx);
                 if self.unsupported.len() > prev_unsup {
                     return QTy::Plain;
@@ -1902,14 +1906,6 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 };
                 if self.is_indexed_directly(&base_ty) {
-                    if matches!(base_qty, QTy::Plain) {
-                        // A base with parts that never arrives (`(return 1)["k"]`,
-                        // `(return 1)[0]`) is read through the type recorded for it.
-                        base_qty = self.qualify(&base_ty, None, e.span);
-                        if self.unsupported.len() > prev_unsup {
-                            return QTy::Plain;
-                        }
-                    }
                     return self.step_direct_index(&base_qty, (&idx_qty, idx.span), e.span);
                 }
                 let Some(idx_ty) = self.expr_ty(idx.id, idx.span) else {
@@ -1942,27 +1938,13 @@ impl<'a> BodyWalker<'a> {
                 if self.unsupported.len() > prev_unsup {
                     return QTy::Plain;
                 }
-                let mut base_qty = self.walk_expr(base);
+                let base_qty = self.walk_expr(base);
                 if self.unsupported.len() > prev_unsup {
                     return QTy::Plain;
                 }
                 if !self.t.part_reads.contains(&e.id) {
                     self.note_unsupported("field_not_part_read", e.span);
                     return QTy::Plain;
-                }
-                if matches!(base_qty, QTy::Plain) {
-                    // A base with parts that never arrives (`(return 1).x`)
-                    // is read through the type recorded for it.
-                    let Some(base_ty @ (Ty::Tuple(_) | Ty::Record(_) | Ty::Con(TyCon::Adt(_), _))) =
-                        self.t.expr_types.get(&base.id).cloned()
-                    else {
-                        self.note_unsupported("field_access_mismatch", e.span);
-                        return QTy::Plain;
-                    };
-                    base_qty = self.qualify(&base_ty, None, e.span);
-                    if self.unsupported.len() > prev_unsup {
-                        return QTy::Plain;
-                    }
                 }
                 self.step_field(&base_qty, name, e.span)
             }
@@ -3199,15 +3181,7 @@ impl<'a> BodyWalker<'a> {
     /// where the table recorded for the `?` says (`link_row`) and nowhere else.
     fn walk_try(&mut self, e: &Expr, x: &Expr) -> QTy {
         let prev_unsup = self.unsupported.len();
-        let mut operand = self.walk_expr(x);
-        if matches!(operand, QTy::Plain) && self.unsupported.len() == prev_unsup {
-            // A `Result` that never arrives (`(return 1)?`) is read through the
-            // type recorded for it.
-            let Some(operand_ty) = self.expr_ty(x.id, x.span) else {
-                return QTy::Plain;
-            };
-            operand = self.qualify(&operand_ty, None, x.span);
-        }
+        let operand = self.walk_expr(x);
         if self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
@@ -3227,7 +3201,9 @@ impl<'a> BodyWalker<'a> {
             | QTy::Record(_) => None,
         };
         let Some((ok, err, err_ty)) = parts else {
-            self.note_unsupported("try_non_result", e.span);
+            if self.unsupported.is_empty() {
+                self.note_unsupported("try_non_result", e.span);
+            }
             return QTy::Plain;
         };
         let Some(&effect) = self.r.scopes[self.r.std_module].effects.get("Throw") else {
@@ -3246,7 +3222,7 @@ impl<'a> BodyWalker<'a> {
 
     fn walk_for(&mut self, e: &Expr, pat: &Pat, iter: &Expr, body: &Block) -> QTy {
         let prev_unsup = self.unsupported.len();
-        let mut iter_qty = self.walk_expr(iter);
+        let iter_qty = self.walk_expr(iter);
         if self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
@@ -3258,28 +3234,20 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("error_type", iter.span);
                 return QTy::Plain;
             }
-            Ty::Con(TyCon::Array, _) => {
-                if matches!(iter_qty, QTy::Plain) {
-                    // An array value that never arrives (`for f in return 1 { .. }`)
-                    // is opened from the type recorded for the iterated expression.
-                    iter_qty = self.qualify(&iter_ty, None, iter.span);
-                    if self.unsupported.len() > prev_unsup {
-                        return QTy::Plain;
-                    }
-                }
-                match iter_qty {
-                    QTy::Array(el) => *el,
-                    QTy::Plain
-                    | QTy::Param(_)
-                    | QTy::Fn { .. }
-                    | QTy::Tuple(_)
-                    | QTy::Con { .. }
-                    | QTy::Record(_) => {
+            Ty::Con(TyCon::Array, _) => match iter_qty {
+                QTy::Array(el) => *el,
+                QTy::Plain
+                | QTy::Param(_)
+                | QTy::Fn { .. }
+                | QTy::Tuple(_)
+                | QTy::Con { .. }
+                | QTy::Record(_) => {
+                    if self.unsupported.is_empty() {
                         self.note_unsupported("for_array_mismatch", iter.span);
-                        return QTy::Plain;
                     }
+                    return QTy::Plain;
                 }
-            }
+            },
             Ty::Con(TyCon::Adt(tid), _) if is_prelude_finite_collection(self.r, *tid) => {
                 let Some(raw_item_ty) = self.t.for_items.get(&e.id) else {
                     self.note_unsupported("missing_for_item", e.span);
