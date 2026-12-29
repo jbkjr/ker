@@ -2315,22 +2315,15 @@ impl<'a> BodyWalker<'a> {
         match op {
             BinOp::And | BinOp::Or | BinOp::Mod => QTy::Plain,
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                let is_compare = self
-                    .t
-                    .insts
-                    .get(&e.id)
-                    .is_some_and(|inst| matches!(inst.target, Target::Compare(_)));
-                if !is_compare {
-                    self.note_unsupported("compare_missing_inst", e.span);
-                    return QTy::Plain;
-                }
-                let Some(lhs_ty) = self.expr_ty(lhs.id, lhs.span) else {
+                // Both sides have the one type they were compared at.
+                let Some(Ty::Fn(sides, _, _)) = self.t.insts.get(&e.id).map(|inst| &inst.ty) else {
+                    self.note_unsupported("op_missing_trait_inst", e.span);
                     return QTy::Plain;
                 };
-                let (tr_name, m_name) =
+                let (tr, method) =
                     if matches!(op, BinOp::Eq | BinOp::Ne) { ("Eq", "eq") } else { ("Ord", "cmp") };
                 let operands = [(lq, lhs.span), (rq, rhs.span)];
-                self.call_std_method(tr_name, m_name, &[lhs_ty], &operands, Some(e.id), e.span);
+                self.call_std_method(tr, method, &sides[..1], &operands, Some(e.id), e.span);
                 QTy::Plain
             }
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Concat => {
