@@ -482,7 +482,6 @@ fn reports_unsupported_for_deferred_forms() {
         ("fn go(xs: Array[Int]) -> Int { xs.len() }", "dot_call"),
         ("effect E { op(x: Int, y: Int) -> Int }\nfn go() -> Int { handle { h.op(y: 2, x: 1) } as h { op(x, y) => resume(x + y) } }", "default_or_named_args"),
         ("let top = 1\nfn go() -> Int { 1 }", "top_level_let"),
-        ("test \"t\" { () }\nfn go() -> Int { 1 }", "test_decl"),
     ];
     for (src, expected_kind) in cases {
         let (_, s) = check_labels_off(src);
@@ -492,6 +491,8 @@ fn reports_unsupported_for_deferred_forms() {
             s
         );
     }
+    let (_, s_test) = check_labels_off("test \"t\" { () }\nfn go() -> Int { 1 }");
+    assert!(s_test.is_accepted(), "expected plain test to be accepted, got {s_test:?}");
 }
 
 #[test]

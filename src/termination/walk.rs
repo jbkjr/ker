@@ -1,8 +1,8 @@
 //! AST walk and shared callable analysis for the termination pass.
 //!
-//! Top-level `fn`, local `fn`, `let`-bound lambda, anonymous lambda, checks
-//! (`assert`), the rest of a `with` statement, and the operation clauses and
-//! `return` clause of a `handle` all go through the same preparation, body
+//! Top-level `fn`, `test`, local `fn`, `let`-bound lambda, anonymous lambda,
+//! checks (`assert`), the rest of a `with` statement, and the operation clauses
+//! and `return` clause of a `handle` all go through the same preparation, body
 //! walk, and group-level summary closure. Each is judged by itself except a
 //! clause of a `handle`, whose marks belong to the function around it. Every
 //! match over `ExprKind`, `Stmt`, and `PatKind` is exhaustive with no wildcard
@@ -37,9 +37,9 @@ use super::{is_library_def, Unsupported};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CallableId(pub usize);
 
-/// Recorded callable in the current recursive group (top-level `fn`, local
-/// `fn`, `let`-bound lambda, anonymous lambda, check, rest of a `with`, or
-/// operation or `return` clause of a `handle`).
+/// Recorded callable in the current recursive group (top-level `fn`, `test`,
+/// local `fn`, `let`-bound lambda, anonymous lambda, check, rest of a `with`,
+/// or operation or `return` clause of a `handle`).
 pub struct CallableRecord {
     pub id: CallableId,
     pub origin: SummaryOrigin,
@@ -198,7 +198,7 @@ pub enum SpecRow {
     Of(Rc<ERow>),
 }
 
-/// Description of one callable (top-level `fn`, local `fn`, `let`-bound
+/// Description of one callable (top-level `fn`, `test`, local `fn`, `let`-bound
 /// lambda, anonymous lambda, check, rest of a `with`, or operation or `return`
 /// clause of a `handle`) fed into the shared analysis pipeline.
 pub struct CallableSpec<'a> {

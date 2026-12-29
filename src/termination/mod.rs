@@ -115,7 +115,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
     }
 
     // Check every non-library top-level definition is handled.
-    let mut user_fns: HashSet<DefId> = HashSet::new();
+    let mut walked_defs: HashSet<DefId> = HashSet::new();
     for def in &r.defs {
         if is_library_module(&r.modules[def.module]) {
             continue;
@@ -139,7 +139,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
                     out.unsupported.push(Unsupported::new("contract", line));
                     continue;
                 }
-                user_fns.insert(def.id);
+                walked_defs.insert(def.id);
             }
             // Type and row aliases are already expanded into `Typed.written_*`.
             DefKind::Alias => {}
@@ -158,7 +158,9 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
             DefKind::Impl => out.unsupported.push(Unsupported::new("impl_decl", line)),
             DefKind::ImplMethod => out.unsupported.push(Unsupported::new("impl_method", line)),
             DefKind::Let => out.unsupported.push(Unsupported::new("top_level_let", line)),
-            DefKind::Test => out.unsupported.push(Unsupported::new("test_decl", line)),
+            DefKind::Test => {
+                walked_defs.insert(def.id);
+            }
             DefKind::Prop => out.unsupported.push(Unsupported::new("prop_decl", line)),
         }
     }
@@ -171,7 +173,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
     let mut summaries: HashMap<ValueRef, Summary> = HashMap::new();
     let mut visited_owners: HashSet<LoopOwner> = HashSet::new();
     for scc in &r.graph_with_dispatch().sccs {
-        let members: Vec<DefId> = scc.iter().copied().filter(|d| user_fns.contains(d)).collect();
+        let members: Vec<DefId> = scc.iter().copied().filter(|d| walked_defs.contains(d)).collect();
         if members.is_empty() {
             continue;
         }
@@ -277,8 +279,34 @@ fn spec_of_def<'a>(
                 shares_sink: None,
             })
         }
-        DefKind::Test
-        | DefKind::Prop
+        DefKind::Test => {
+            let ItemKind::Test(td) = &r.item(d).kind else {
+                return Err(Unsupported::new("missing_test_decl", def_line));
+            };
+            Ok(CallableSpec {
+                origin: SummaryOrigin::Def(d),
+                owner: OwnerKind::Test(td.name.clone()),
+                name_span: di.span,
+                source: di.source,
+                params: Vec::new(),
+                body: SpecBody::Block(&td.body),
+                param_types: SpecParamTypes::Tys(Vec::new()),
+                ret_ty: Ty::unit(),
+                row: SpecRow::Own(Ty::RowEmpty),
+                ret_written: None,
+                row_written: None,
+                is_total: false,
+                closed: false,
+                implicit_seed: None,
+                loop_owner: Some(LoopOwner::Def(d)),
+                own_params: Vec::new(),
+                next_param_idx: 0,
+                capture_mark: 2,
+                returns: Returns::Own,
+                shares_sink: None,
+            })
+        }
+        DefKind::Prop
         | DefKind::Let
         | DefKind::Type
         | DefKind::Alias
