@@ -1,16 +1,18 @@
 //! Trait goals of a use and of an impl's head: building goals from a scheme's
 //! bounds and equations, reading impl heads and associated types, linking uses
-//! with selected impls and built-in instances, checking unseen marked impls,
-//! and checking both proof nets against `Typed::proofs`.
+//! with selected impls and built-in instances, following derived instances into
+//! their parts, checking unseen marked impls, and checking both proof nets
+//! against `Typed::proofs`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use crate::ast::{ItemKind, NodeId};
 use crate::ids::{ImplId, TraitId, TypeId};
+use crate::infer::payload::hides_contents;
 use crate::infer::{
-    answer, assoc_gives, builtin_assoc, builtin_instance, shows_with, with_supers, Answer, By,
-    Reach, SiteProof, Typed, MAX_GOAL_STEPS,
+    answer, assoc_gives, builtin_assoc, builtin_instance, on_parts, shows_with, with_supers,
+    Answer, By, Reach, SiteProof, Typed, MAX_GOAL_STEPS,
 };
 use crate::resolve::{Resolved, UseAt};
 use crate::span::{SourceId, SourceMap, Span};
@@ -18,7 +20,8 @@ use crate::types::{Kind, Pred, Scheme, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, QId};
 use super::qty::{
-    identity, qualify_args, qualify_ty, zonk_ty, ArgsOf, Dir, QArg, QArgs, QTy, QualCtx, UseArgs,
+    declared_field, identity, qualify_args, qualify_ty, zonk_ty, ArgsOf, Dir, QArg, QArgs, QTy,
+    QualCtx, UseArgs,
 };
 use super::sub::sub;
 use super::{is_library_def, is_library_module, Unsupported};
@@ -566,11 +569,144 @@ impl From<Goal> for WorkGoal {
     }
 }
 
+/// The goals of the parts of a value that a derived instance of `tr` at `ty`
+/// runs on (part trait `shows_with(ctx.r, tr)`, empty `assoc`).
+///
+/// Nested data types report `derived_fn_instance`; other data types emit each
+/// field of each constructor via [`declared_field`] with marks held against
+/// `sink`, copying only nodes newly allocated by `declared_field` (`>= before`)
+/// and fitting declared into part (`Dir::Forward` if [`on_parts`], else
+/// `Dir::Both`), plus type/record-row arguments when [`hides_contents`] holds.
+/// Tuples, arrays, records, and bare rows emit their own nodes; non-derived or
+/// qualifier-free constructors report `derived_fn_instance` as a net; shape or
+/// label mismatches report `derived_goal_mismatch`.
+fn derived_parts(
+    tr: TraitId,
+    ty: &Ty,
+    at: &QTy,
+    sink: QId,
+    ctx: &QualCtx<'_>,
+    g: &mut Graph,
+) -> Result<Vec<Goal>, Unsupported> {
+    let part_tr = shows_with(ctx.r, tr);
+    let mut out = Vec::new();
+    let part_goal = |ty: Ty, at: QTy| Goal { tr: part_tr, ty, at, assoc: Vec::new() };
+    match (ty, at) {
+        (Ty::Con(TyCon::Adt(tid), ty_args), QTy::Con { con: TyCon::Adt(qtid), args: qargs })
+            if tid == qtid && ty_args.len() == qargs.nodes.len() =>
+        {
+            if ctx.t.nested_types.contains_key(tid) {
+                return Err(Unsupported::new("derived_fn_instance", ctx.line));
+            }
+            let ti = ctx.r.ty(*tid);
+            if ty_args.len() != ti.param_kinds.len() {
+                return Err(Unsupported::new("derived_goal_mismatch", ctx.line));
+            }
+            let field_ctx = QualCtx {
+                r: ctx.r, t: ctx.t, gen_map: ctx.gen_map, must_finish: sink,
+                source: ctx.source, span: ctx.span, line: ctx.line, decl_args: None,
+            };
+            let dir = if on_parts(ctx.r, tr) { Dir::Forward } else { Dir::Both };
+            for &ctor in &ti.ctors {
+                if ctx.r.ctor(ctor).fields.is_empty() {
+                    continue;
+                }
+                let sc = ctx.t.ctor_schemes.get(ctor.index())
+                    .ok_or_else(|| Unsupported::new("missing_ctor_scheme", ctx.line))?;
+                let Ty::Fn(fields, _, _) = &sc.ty else {
+                    return Err(Unsupported::new("missing_ctor_field", ctx.line));
+                };
+                for (i, field_ty) in fields.iter().enumerate() {
+                    let before = g.len();
+                    let declared = declared_field(ctor, i, qargs, &field_ctx, g)?;
+                    let mut slots = Vec::new();
+                    declared.collect_slots(Dir::Forward, &ctx.t.param_flow, &mut slots);
+                    let mut copy = HashMap::new();
+                    for (q, _) in slots {
+                        // Keep nodes from the use's arguments shared so a
+                        // self-containing type reaches the same key in `opened`.
+                        if q.0 >= before {
+                            copy.entry(q).or_insert_with(|| g.fresh());
+                        }
+                    }
+                    let part = declared.instantiate(&copy, &UseArgs::default(), &[], ctx.line)?;
+                    sub(&declared, &part, dir, &ctx.t.param_flow, EdgeWhy::WrittenMark(ctx.span), g)
+                        .map_err(|kind| Unsupported::new(kind, ctx.line))?;
+                    out.push(part_goal(zonk_ty(ctx.t, &field_ty.instantiate(ty_args)), part));
+                }
+            }
+            if hides_contents(ti) {
+                for ((arg_ty, qarg), kind) in ty_args.iter().zip(&qargs.nodes).zip(&ti.param_kinds) {
+                    match (kind, qarg) {
+                        (Kind::Type, QArg::Ty(q)) => out.push(part_goal(zonk_ty(ctx.t, arg_ty), q.clone())),
+                        (Kind::RecordRow, QArg::RecordRow(qrow)) => out.push(part_goal(
+                            Ty::Record(Box::new(zonk_ty(ctx.t, arg_ty))),
+                            QTy::Record(Rc::new(qrow.clone())),
+                        )),
+                        (Kind::EffectRow, QArg::EffectRow(..)) => {}
+                        _ => return Err(Unsupported::new("derived_goal_mismatch", ctx.line)),
+                    }
+                }
+            }
+            Ok(out)
+        }
+        (Ty::Tuple(items), QTy::Tuple(qitems)) if items.len() == qitems.len() => {
+            for (item_ty, item_q) in items.iter().zip(qitems) {
+                out.push(part_goal(zonk_ty(ctx.t, item_ty), item_q.clone()));
+            }
+            Ok(out)
+        }
+        (Ty::Con(TyCon::Array, ty_args), QTy::Array(qelem)) if ty_args.len() == 1 => {
+            out.push(part_goal(zonk_ty(ctx.t, &ty_args[0]), (**qelem).clone()));
+            Ok(out)
+        }
+        (Ty::Record(_) | Ty::RowExt(..) | Ty::RowEmpty, QTy::Record(qrow)) => {
+            let row = match ty { Ty::Record(r) => &**r, r => r };
+            let (labels, tail) = row.row_parts();
+            if labels.len() != qrow.fields.len() {
+                return Err(Unsupported::new("derived_goal_mismatch", ctx.line));
+            }
+            for (label, args) in labels {
+                let Some(fq) = (args.len() == 1).then(|| qrow.fields.get(&label)).flatten() else {
+                    return Err(Unsupported::new("derived_goal_mismatch", ctx.line));
+                };
+                out.push(part_goal(zonk_ty(ctx.t, &args[0]), fq.clone()));
+            }
+            match tail {
+                Ty::RowEmpty | Ty::Var(_) | Ty::Rigid(_) => Ok(out),
+                _ => Err(Unsupported::new("derived_goal_mismatch", ctx.line)),
+            }
+        }
+        // Net: inference gives no derived instance here, or the type never carries a qualifier.
+        (
+            Ty::Fn(..)
+            | Ty::Con(
+                TyCon::Cont | TyCon::Cap(_) | TyCon::Tensor | TyCon::DynFin | TyCon::Int
+                | TyCon::Float | TyCon::I8 | TyCon::I16 | TyCon::I32 | TyCon::F32 | TyCon::U8
+                | TyCon::U16 | TyCon::U32 | TyCon::U64 | TyCon::Char | TyCon::Bytes | TyCon::Never
+                | TyCon::Bool | TyCon::String | TyCon::Unit | TyCon::Fin(_) | TyCon::BF16
+                | TyCon::F16,
+                _,
+            ),
+            _,
+        ) => Err(Unsupported::new("derived_fn_instance", ctx.line)),
+        (Ty::Tuple(items), QTy::Plain) if items.is_empty() => {
+            Err(Unsupported::new("derived_fn_instance", ctx.line))
+        }
+        (
+            Ty::Con(TyCon::Adt(_) | TyCon::Array, _) | Ty::Tuple(_) | Ty::Record(_)
+            | Ty::RowExt(..) | Ty::RowEmpty | Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::Error,
+            _,
+        ) => Err(Unsupported::new("derived_goal_mismatch", ctx.line)),
+    }
+}
+
 /// Meet the trait goals of a use against `sink`, linking each carrying goal
 /// with the selected impl's written head and associated types (or built-in
-/// instance), following the impl's own scheme goals and every goal an
-/// answering instance gives at one of its associated types (`assoc_gives`),
-/// and checking unseen marked impls.
+/// instance), following derived instances into their parts, following each
+/// selected impl's own scheme goals and every goal an answering instance gives
+/// at one of its associated types (`assoc_gives`), and checking unseen marked
+/// impls.
 ///
 /// Every impl of the program is walked and held to its declaration whether
 /// used or not, and every use reads the trait declaration. What use and impl
@@ -594,7 +730,10 @@ impl From<Goal> for WorkGoal {
 ///   forward from the given trait's instance into the giving instance's.
 /// - A built-in instance links its associated types (`read_builtin_assoc`) and
 ///   queues the goals it needs (`builtin_instance`) at `at`'s own nodes.
-/// - A derived instance at a carrying type reports `derived_fn_instance`.
+/// - A derived instance queues the goals of its parts ([`derived_parts`]) once
+///   per `(trait, type, nodes)` in this meeting, reporting `derived_fn_instance`
+///   for nested data types and `derived_goal_mismatch` on a shape mismatch or
+///   non-empty `assoc`.
 /// - A goal with no single instance answer (met by an enclosing bound) reports
 ///   `bound_fn_type` when carrying, and gives nothing when not carrying.
 /// - Exceeding `state.limit` reports `bound_goal_limit`.
@@ -612,6 +751,7 @@ pub fn meet_goals(
 ) -> Result<(), Unsupported> {
     let mut work: VecDeque<WorkGoal> = goals.into_iter().map(WorkGoal::from).collect();
     let mut linked_impls: HashSet<ImplId> = HashSet::new();
+    let mut opened: HashSet<(TraitId, Ty, Vec<QId>)> = HashSet::new();
     let mut steps = 0usize;
 
     while let Some(goal) = work.pop_front() {
@@ -853,7 +993,19 @@ pub fn meet_goals(
                         Err(kind) => return Err(Unsupported::new(kind, ctx.line)),
                     }
                 }
-                return Err(Unsupported::new("derived_fn_instance", ctx.line));
+                if !goal.assoc.is_empty() {
+                    return Err(Unsupported::new("derived_goal_mismatch", ctx.line));
+                }
+                let mut slots = Vec::new();
+                goal.at.collect_slots(Dir::Forward, &ctx.t.param_flow, &mut slots);
+                let nodes: Vec<QId> = slots.into_iter().map(|(q, _)| q).collect();
+                if opened.insert((goal.tr, goal_ty.clone(), nodes)) {
+                    work.extend(
+                        derived_parts(goal.tr, &goal_ty, &goal.at, sink, ctx, g)?
+                            .into_iter()
+                            .map(WorkGoal::from),
+                    );
+                }
             }
         }
     }

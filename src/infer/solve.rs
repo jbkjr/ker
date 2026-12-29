@@ -178,7 +178,7 @@ pub(crate) fn method_runs(r: &Resolved, tr: TraitId, called: TraitId, m: u32) ->
 /// back ends pass the parts of each argument in that argument's position
 /// (`Machine::cmp_hooked` and `Machine::shown`, native's compare and show
 /// helpers). `Arbitrary` makes its values instead.
-fn on_parts(r: &Resolved, tr: TraitId) -> bool {
+pub(crate) fn on_parts(r: &Resolved, tr: TraitId) -> bool {
     let ti = r.trait_(tr);
     let is_a = |t: &TypeExpr| matches!(t, TypeExpr::Var(v, _) if *v == ti.param);
     ti.structural && ti.methods.iter().all(|m| !m.params.is_empty() && m.params.iter().all(|(_, t)| is_a(t)) && !is_a(&m.ret))
