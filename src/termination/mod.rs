@@ -160,10 +160,6 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
                     out.unsupported.push(Unsupported::new("missing_fn_decl", line));
                     continue;
                 };
-                if !f.contracts.is_empty() {
-                    out.unsupported.push(Unsupported::new("contract", line));
-                    continue;
-                }
                 impl_method_decls.insert(def.id, f);
             }
             DefKind::Let => out.unsupported.push(Unsupported::new("top_level_let", line)),

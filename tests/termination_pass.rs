@@ -7177,9 +7177,8 @@ fn disallowed_forms_standing_directly_in_a_check_report_disagreement() {
 }
 
 #[test]
-fn deferred_impl_law_and_default_contract_forms_report_unsupported() {
+fn deferred_law_and_default_contract_forms_report_unsupported() {
     let cases = [
-        ("type W = W(Int)\ntrait Check[a] { fn c(x: a) -> a }\nimpl Check[W] { fn c(x: W) -> W ensures true { x } }\n", "contract"),
         ("effect Ask { ask() -> Int  law same() { ask() } == { ask() } }\nfn run(body: () -> a ! {Ask | e}) -> a ! e { handle body() { ask() => resume(1) } }\ntest laws Ask for run\n", "prop_decl"),
         ("fn low(n: Int) -> Bool { while false {}; n > 0 }\nfn f(a: Int = 1) -> Int spec requires low(a) { a }\nfn g() -> Int { f() }\n", "default_param"),
     ];
@@ -7339,6 +7338,82 @@ fn b(n: Int) -> Int
     assert_eq!(owner_names(&s), vec!["<requires>", "<requires>"]);
     let lines: Vec<_> = s.objections.iter().map(|o| o.owner_line).collect();
     assert_eq!(lines, [4, 8]);
+}
+
+#[test]
+fn contract_clauses_of_an_impl_method_are_checks_enclosed_in_the_method() {
+    use std::collections::HashSet;
+    use ker::ast::ContractKind;
+    use ker::infer::LoopOwner;
+    use ker::termination::judge::{CheckKind, OwnerKind};
+    use ker::termination::Unsupported;
+
+    // A clause that runs a loop objects by its own name, at its expression,
+    // enclosed in its method.
+    let two = "\
+fn spin() -> Int { while false {}; 1 }
+trait R[a] {
+  fn p(x: a) -> Int
+  fn q(x: a) -> Int
+}
+impl R[Int] {
+  fn p(x)
+    spec requires
+      spin() == 1
+  { x }
+  fn q(x)
+    spec ensures
+      spin() == result
+  { x }
+}
+";
+    let (checked, s) = check_labels_off(two);
+    assert!(s.unsupported.is_empty(), "{s:?}");
+    assert_eq!(owner_names(&s), vec!["<requires>", "<ensures>"]);
+    let lines: Vec<_> = s.objections.iter().map(|o| o.owner_line).collect();
+    assert_eq!(lines, [9, 13]);
+    assert_eq!(
+        s.objections[0].owner,
+        OwnerKind::Check {
+            kind: CheckKind::Contract(ContractKind::SpecRequires),
+            enclosing: Some(Box::new(OwnerKind::method("R", "p"))),
+        }
+    );
+
+    // A walked method whose clause no check was walked for is reported.
+    let r = &checked.resolved;
+    let p_def = r
+        .defs
+        .iter()
+        .find(|d| r.fn_decl(d.id).is_some_and(|f| f.name == "p"))
+        .expect("method p")
+        .id;
+    let walked: HashSet<LoopOwner> = [LoopOwner::Def(p_def)].into_iter().collect();
+    assert_eq!(
+        termination::contracts_not_walked(r, &checked.sources, &walked),
+        vec![Unsupported::new("contract_not_walked", 8)]
+    );
+
+    // A clause that runs a parameter asks it to finish. The trait writes the
+    // parameter plain, so the method asks more than its trait promises.
+    assert_objection(
+        "trait R[a] { fn r(x: a, k: () -> Int) -> Int }\nimpl R[Int] { fn r(x, k) spec requires k() == 1 { x } }\n",
+        &["R.r"],
+        Some(SeedKind::WrittenFn),
+    );
+    assert_accepted(
+        "trait R[a] { fn r(x: a, k: total () -> Int) -> Int }\nimpl R[Int] { fn r(x, k) spec requires k() == 1 { x } }\n",
+    );
+
+    // `result` is the value the method gives back.
+    assert_accepted(
+        "trait R[a] { fn r(x: a) -> () -> Int }\nimpl R[Int] { fn r(x) spec ensures result() == 1 { fn() { 1 } } }\n",
+    );
+    assert_objection(
+        "trait R[a] { fn r(x: a) -> () -> Int }\nimpl R[Int] { fn r(x) spec ensures result() == 1 { fn() { while false {}; 1 } } }\n",
+        &["<ensures>"],
+        Some(SeedKind::While),
+    );
 }
 
 #[test]
