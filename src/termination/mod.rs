@@ -27,9 +27,7 @@ use crate::resolve::{
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{Kind, Pred, Scheme, Ty, DIVERGE};
 
-use goals::{
-    check_proof_nets, names_fn_in_bounds, read_impl_assoc, read_impl_head, ty_carries_fn, GoalState,
-};
+use goals::{check_proof_nets, names_fn_in_bounds, read_impl_assoc, read_impl_head, GoalState};
 use graph::{EdgeWhy, Graph, LoopReach, QId, SeedInfo, SeedKind, SummaryOrigin};
 use judge::{judge_owner, Objection, OwnerKind};
 use qty::{identity, zonk_ty, zonk_tys, QArg, QArgs, QTy};
@@ -820,13 +818,10 @@ impl<'a> PassCtx<'a> {
         let ItemKind::Impl(impl_decl) = &self.r.item(imp.def).kind else {
             return Err(Unsupported::new("missing_impl_decl", imp_line));
         };
-        // Check the impl's own bounds and equations (and, for now, its head) before reading any method.
+        // Check the impl's own bounds and equations before reading any method.
         let head_line = self.line(imp_source, impl_decl.ty.span());
         if names_fn_in_bounds(self.r, self.t, head_sc) {
             return Err(Unsupported::new("bound_fn_type", head_line));
-        }
-        if ty_carries_fn(self.r, self.t, &head_sc.ty) {
-            return Err(Unsupported::new("trait_fn_type", head_line));
         }
 
         let ti = self.r.trait_(tr);

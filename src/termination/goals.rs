@@ -33,6 +33,14 @@ pub struct Goal {
     pub assoc: Vec<(String, QTy)>,
 }
 
+/// Proof-site tracking entry recorded during goal meeting for the proof nets.
+pub struct MetProof {
+    pub linked: HashSet<ImplId>,
+    pub saw_carrying: bool,
+    pub source: SourceId,
+    pub span: Span,
+}
+
 /// Shared state for goal meeting, unseen-impl queries, and proof nets across
 /// one termination pass run.
 pub struct GoalState {
@@ -46,7 +54,7 @@ pub struct GoalState {
     /// For each proof site met during the walk, the impls linked for it,
     /// whether any goal at the site carried a qualifier, and the source
     /// location of the use that met it.
-    pub met_proofs: HashMap<(NodeId, UseAt), (HashSet<ImplId>, bool, SourceId, Span)>,
+    pub met_proofs: HashMap<(NodeId, UseAt), MetProof>,
 }
 
 impl GoalState {
@@ -265,49 +273,52 @@ pub fn scheme_goals(
 
     let mut add_bound = |tr: TraitId,
                          bty: &Ty,
+                         assoc: Option<(String, QTy)>,
                          goal_ctx: &mut QualCtx<'_>,
                          g: &mut Graph|
      -> Result<(), Unsupported> {
         let bty_z = zonk_ty(goal_ctx.t, bty);
+        if let Some(pos) = keys.iter().position(|(kt, kty)| *kt == tr && *kty == bty_z) {
+            if let Some(entry) = assoc {
+                goals[pos].assoc.push(entry);
+            }
+            return Ok(());
+        }
         let ty = zonk_ty(goal_ctx.t, &bty_z.instantiate(args_ty));
         let at = qualify_goal_ty(&bty_z, goal_ctx, g)?;
+        let mut own_pos = 0;
         for s in with_supers(goal_ctx.r, tr) {
-            if !keys.iter().any(|(kt, kty)| *kt == s && *kty == bty_z) {
+            let pos = if let Some(p) = keys.iter().position(|(kt, kty)| *kt == s && *kty == bty_z) {
+                p
+            } else {
+                let p = goals.len();
                 keys.push((s, bty_z.clone()));
                 goals.push(Goal { tr: s, ty: ty.clone(), at: at.clone(), assoc: Vec::new() });
+                p
+            };
+            if s == tr {
+                own_pos = pos;
             }
+        }
+        if let Some(entry) = assoc {
+            goals[own_pos].assoc.push(entry);
         }
         Ok(())
     };
 
     for (tr, bty) in &sc.bounds {
-        add_bound(*tr, bty, &mut goal_ctx, g)?;
+        add_bound(*tr, bty, None, &mut goal_ctx, g)?;
     }
     for pred in &sc.preds {
         if let Pred::Trait(tr, bty) = pred {
-            add_bound(*tr, bty, &mut goal_ctx, g)?;
+            add_bound(*tr, bty, None, &mut goal_ctx, g)?;
         }
     }
-
     for pred in &sc.preds {
         let Pred::AssocEq(owner, subj, name, val) = pred else { continue };
-        let subj_z = zonk_ty(goal_ctx.t, subj);
         let val_z = zonk_ty(goal_ctx.t, val);
         let val_q = qualify_goal_ty(&val_z, &mut goal_ctx, g)?;
-        if let Some(pos) = keys.iter().position(|(kt, kty)| *kt == *owner && *kty == subj_z) {
-            goals[pos].assoc.push((name.clone(), val_q));
-        } else {
-            let ty = zonk_ty(goal_ctx.t, &subj_z.instantiate(args_ty));
-            let at = qualify_goal_ty(&subj_z, &mut goal_ctx, g)?;
-            for s in with_supers(goal_ctx.r, *owner) {
-                if !keys.iter().any(|(kt, kty)| *kt == s && *kty == subj_z) {
-                    let assoc =
-                        if s == *owner { vec![(name.clone(), val_q.clone())] } else { Vec::new() };
-                    keys.push((s, subj_z.clone()));
-                    goals.push(Goal { tr: s, ty: ty.clone(), at: at.clone(), assoc });
-                }
-            }
-        }
+        add_bound(*owner, subj, Some((name.clone(), val_q)), &mut goal_ctx, g)?;
     }
 
     Ok(goals)
@@ -356,6 +367,7 @@ pub fn read_impl_head(
 ///
 /// Shared by the impl-side method declaration reader and the use-side goal
 /// linker so both read an impl's associated type through one path.
+#[allow(clippy::too_many_arguments)]
 pub fn read_impl_assoc(
     r: &Resolved,
     t: &Typed,
@@ -450,12 +462,16 @@ pub fn meet_goals(
     goals: Vec<Goal>,
     sink: QId,
     proof_key: Option<(NodeId, UseAt)>,
-    report_carrying: bool,
     ctx: &QualCtx<'_>,
     state: &mut GoalState,
     g: &mut Graph,
 ) -> Result<(), Unsupported> {
-    meet_goals_with_limit(goals, sink, proof_key, report_carrying, MAX_GOAL_STEPS, ctx, state, g)
+    meet_goals_with_limit(goals, sink, proof_key, MAX_GOAL_STEPS, ctx, state, g)
+}
+
+fn link_both(a: &QTy, b: &QTy, ctx: &QualCtx<'_>, g: &mut Graph) -> Result<(), Unsupported> {
+    sub(a, b, Dir::Both, &ctx.t.param_flow, EdgeWhy::WrittenMark(ctx.span), g)
+        .map_err(|kind| Unsupported::new(kind, ctx.line))
 }
 
 /// Same as [`meet_goals`] with an explicit goal-step limit (used directly by
@@ -465,7 +481,6 @@ pub fn meet_goals_with_limit(
     goals: Vec<Goal>,
     sink: QId,
     proof_key: Option<(NodeId, UseAt)>,
-    report_carrying: bool,
     limit: usize,
     ctx: &QualCtx<'_>,
     state: &mut GoalState,
@@ -530,29 +545,11 @@ pub fn meet_goals_with_limit(
                     g,
                 )?;
                 let head_q = read_impl_head(ctx.r, ctx.t, imp, &imp_qargs, sink, ctx.line, g)?;
-                if let Err(kind) = sub(
-                    &head_q,
-                    &goal.at,
-                    Dir::Both,
-                    &ctx.t.param_flow,
-                    EdgeWhy::WrittenMark(ctx.span),
-                    g,
-                ) {
-                    return Err(Unsupported::new(kind, ctx.line));
-                }
+                link_both(&head_q, &goal.at, ctx, g)?;
                 for (name, assoc_q) in &goal.assoc {
                     let (written_assoc, _) =
                         read_impl_assoc(ctx.r, ctx.t, imp, name, &imp_qargs, sink, ctx.line, g)?;
-                    if let Err(kind) = sub(
-                        &written_assoc,
-                        assoc_q,
-                        Dir::Both,
-                        &ctx.t.param_flow,
-                        EdgeWhy::WrittenMark(ctx.span),
-                        g,
-                    ) {
-                        return Err(Unsupported::new(kind, ctx.line));
-                    }
+                    link_both(&written_assoc, assoc_q, ctx, g)?;
                 }
                 linked_impls.insert(imp);
 
@@ -586,16 +583,7 @@ pub fn meet_goals_with_limit(
                             return Err(Unsupported::new("missing_builtin_assoc", ctx.line));
                         };
                         let q_assoc = qualify_ty(&tmpl_assoc, None, &mut tmpl_ctx, g)?;
-                        if let Err(kind) = sub(
-                            &q_assoc,
-                            assoc_q,
-                            Dir::Both,
-                            &ctx.t.param_flow,
-                            EdgeWhy::WrittenMark(ctx.span),
-                            g,
-                        ) {
-                            return Err(Unsupported::new(kind, ctx.line));
-                        }
+                        link_both(&q_assoc, assoc_q, ctx, g)?;
                     }
                     if !needs.is_empty() {
                         let Some(tmpl_needs) = builtin_instance(ctx.r, goal.tr, &tmpl_ty) else {
@@ -631,16 +619,14 @@ pub fn meet_goals_with_limit(
     }
 
     if let Some(key) = proof_key {
-        let entry = state
-            .met_proofs
-            .entry(key)
-            .or_insert_with(|| (HashSet::new(), false, ctx.source, ctx.span));
-        entry.0.extend(linked_impls);
-        entry.1 |= saw_carrying;
-    }
-
-    if report_carrying && saw_carrying {
-        return Err(Unsupported::new("trait_fn_type", ctx.line));
+        let entry = state.met_proofs.entry(key).or_insert_with(|| MetProof {
+            linked: HashSet::new(),
+            saw_carrying: false,
+            source: ctx.source,
+            span: ctx.span,
+        });
+        entry.linked.extend(linked_impls);
+        entry.saw_carrying |= saw_carrying;
     }
 
     Ok(())
@@ -681,15 +667,15 @@ fn impl_scheme_type_goals(t: &Typed, imp: ImplId, args: &[Ty]) -> Vec<(TraitId, 
     out
 }
 
-/// Select every impl of `tr` whose head is of data type `u`, queueing its own
-/// scheme goals at the variables of its head. Returns `true` immediately if
-/// any selected impl is marked.
-fn enqueue_adt_impls(
+/// Select every impl of `tr` (filtered to data type `adt` when `Some`),
+/// queueing its own scheme goals at the variables of its head. Returns `true`
+/// immediately if any selected impl is marked.
+fn enqueue_impls(
     r: &Resolved,
     t: &Typed,
     marked: &HashSet<ImplId>,
     tr: TraitId,
-    u: TypeId,
+    adt: Option<TypeId>,
     proved: bool,
     work: &mut VecDeque<(TraitId, Ty, bool)>,
 ) -> bool {
@@ -697,45 +683,50 @@ fn enqueue_adt_impls(
         if imp.trait_id != Some(tr) {
             continue;
         }
-        let Some(head_sc) = t.impl_heads.get(&imp.id) else {
-            continue;
-        };
-        if !matches!(&head_sc.ty, Ty::Con(TyCon::Adt(v), _) if *v == u) {
-            continue;
+        let head_sc = t.impl_heads.get(&imp.id);
+        if let Some(u) = adt {
+            if !matches!(head_sc.map(|s| &s.ty), Some(Ty::Con(TyCon::Adt(v), _)) if *v == u) {
+                continue;
+            }
         }
         if marked.contains(&imp.id) {
             return true;
         }
-        let rigids = head_var_rigids(&head_sc.kinds);
-        for (bt, bty) in impl_scheme_type_goals(t, imp.id, &rigids) {
-            work.push_back((bt, bty, proved));
+        if let Some(head_sc) = head_sc {
+            let rigids = head_var_rigids(&head_sc.kinds);
+            for (bt, bty) in impl_scheme_type_goals(t, imp.id, &rigids) {
+                work.push_back((bt, bty, proved));
+            }
         }
     }
     false
 }
 
-/// Select every impl of `tr`, queueing its own scheme goals at the variables
-/// of its head. Returns `true` immediately if any selected impl is marked.
-fn enqueue_trait_impls(
+/// Queue the two `Display`-specific unseen-impl follow-ups when a goal of
+/// `tr` (with `shows_with(r, tr) != tr`) at `ty` is answered by `imp`:
+/// - `Display` answered by an impl of `Display`: queue `Show` at `ty`, unproved.
+/// - `Display` answered by an impl of `Show` at a type with a variable: select
+///   every `Display` impl of that data type, unproved.
+///
+/// Returns `true` immediately if a selected impl is marked.
+fn enqueue_display_extra(
     r: &Resolved,
     t: &Typed,
     marked: &HashSet<ImplId>,
     tr: TraitId,
-    proved: bool,
+    ty: &Ty,
+    imp: ImplId,
     work: &mut VecDeque<(TraitId, Ty, bool)>,
 ) -> bool {
-    for imp in &r.impls {
-        if imp.trait_id != Some(tr) {
-            continue;
-        }
-        if marked.contains(&imp.id) {
-            return true;
-        }
-        if let Some(head_sc) = t.impl_heads.get(&imp.id) {
-            let rigids = head_var_rigids(&head_sc.kinds);
-            for (bt, bty) in impl_scheme_type_goals(t, imp.id, &rigids) {
-                work.push_back((bt, bty, proved));
-            }
+    let field_tr = shows_with(r, tr);
+    if field_tr == tr {
+        return false;
+    }
+    if r.impls[imp.index()].trait_id == Some(tr) {
+        work.push_back((field_tr, ty.clone(), false));
+    } else if ty_has_var(ty) {
+        if let Ty::Con(TyCon::Adt(u), _) = ty {
+            return enqueue_impls(r, t, marked, tr, Some(*u), false, work);
         }
     }
     false
@@ -755,14 +746,11 @@ pub fn may_run_marked_impl_with_limit(
     if marked.is_empty() {
         return Ok(false);
     }
-    search_marked_impls(r, t, marked, vec![(tr, zonk_ty(t, ty), true)], limit)
+    search_marked_impls(r, t, marked, VecDeque::from([(tr, zonk_ty(t, ty), true)]), limit)
 }
 
-/// The two `Display`-specific unseen-impl checks asked at a carrying goal of
-/// `Display` answered by `imp`:
-/// - `Display` answered by `Display`: check `Show` at `ty`, unproved.
-/// - `Display` answered by `Show` at a type with a variable: select every
-///   `Display` impl of that data type, unproved.
+/// Ask the `Display`-specific unseen-impl follow-ups for a carrying goal of
+/// `Display` answered by `imp`.
 fn display_may_run_marked_impl(
     r: &Resolved,
     t: &Typed,
@@ -772,53 +760,40 @@ fn display_may_run_marked_impl(
     imp: ImplId,
     limit: usize,
 ) -> Result<bool, &'static str> {
-    let field_tr = shows_with(r, tr);
-    if field_tr == tr || marked.is_empty() {
+    if marked.is_empty() {
         return Ok(false);
     }
-    let mut initial = Vec::new();
-    if r.impls[imp.index()].trait_id == Some(tr) {
-        initial.push((field_tr, ty.clone(), false));
-    } else if ty_has_var(ty) {
-        if let Ty::Con(TyCon::Adt(u), _) = ty {
-            let mut work = VecDeque::new();
-            if enqueue_adt_impls(r, t, marked, tr, *u, false, &mut work) {
-                return Ok(true);
-            }
-            initial.extend(work);
-        }
+    let mut work = VecDeque::new();
+    if enqueue_display_extra(r, t, marked, tr, ty, imp, &mut work) {
+        return Ok(true);
     }
-    if initial.is_empty() {
+    if work.is_empty() {
         return Ok(false);
     }
-    search_marked_impls(r, t, marked, initial, limit)
+    search_marked_impls(r, t, marked, work, limit)
 }
 
 /// Core type-only reachability search for unseen marked impls.
 ///
 /// Follows:
-/// 1. The impl, built-in needs, or derived impls and needs of [`answer`],
-///    along with each selected impl's bounds and equation owners.
-/// 2. The trait's supertraits (`with_supers`) at the same type.
-/// 3. Behind a derived answer at a type with a variable: every impl of that
-///    data type (for `tr` and `shows_with(tr)` at the goal's own type; for
-///    `shows_with(tr)` at each data type `reach_core` reaches with a variable
-///    or in approximation mode).
-/// 4. `Display` answered by an impl of `Show` at a type with a variable: every
-///    impl of `Display` of that data type, unproved.
-/// 5. `Display` answered by an impl of `Display`: `Show` at the same type,
-///    unproved.
-/// 6. A goal with no answer: ends if proved by a bound; if unproved, selects
-///    every impl of a structural trait (and `shows_with`) unproved, or answers
-///    `true` for a non-structural trait.
+/// - The impl, built-in needs, or derived impls and needs of [`answer`],
+///   along with each selected impl's bounds and equation owners.
+/// - The trait's supertraits (`with_supers`) at the same type.
+/// - Behind a derived answer at a type with a variable: every impl of that
+///   data type (for `tr` and `shows_with(tr)` at the goal's own type; for
+///   `shows_with(tr)` at each data type `reach_core` reaches with a variable
+///   or in approximation mode).
+/// - The `Display`-specific follow-ups ([`enqueue_display_extra`]).
+/// - A goal with no answer: ends if proved by a bound; if unproved, selects
+///   every impl of a structural trait (and `shows_with`) unproved, or answers
+///   `true` for a non-structural trait.
 fn search_marked_impls(
     r: &Resolved,
     t: &Typed,
     marked: &HashSet<ImplId>,
-    initial: Vec<(TraitId, Ty, bool)>,
+    mut work: VecDeque<(TraitId, Ty, bool)>,
     limit: usize,
 ) -> Result<bool, &'static str> {
-    let mut work: VecDeque<(TraitId, Ty, bool)> = initial.into();
     let mut seen: HashSet<(TraitId, Ty, bool)> = HashSet::new();
     let mut steps = 0usize;
 
@@ -846,16 +821,8 @@ fn search_marked_impls(
                 for (bt, bty) in impl_scheme_type_goals(t, imp, &args) {
                     work.push_back((bt, bty, proved));
                 }
-                if field_tr != tr {
-                    if r.impls[imp.index()].trait_id == Some(tr) {
-                        work.push_back((field_tr, ty.clone(), false));
-                    } else if ty_has_var(&ty) {
-                        if let Ty::Con(TyCon::Adt(u), _) = &ty {
-                            if enqueue_adt_impls(r, t, marked, tr, *u, false, &mut work) {
-                                return Ok(true);
-                            }
-                        }
-                    }
+                if enqueue_display_extra(r, t, marked, tr, &ty, imp, &mut work) {
+                    return Ok(true);
                 }
             }
             Some(Answer::Builtin(subs)) => {
@@ -874,11 +841,11 @@ fn search_marked_impls(
                 }
                 if ty_has_var(&ty) {
                     if let Ty::Con(TyCon::Adt(u), _) = &ty {
-                        if enqueue_adt_impls(r, t, marked, tr, *u, proved, &mut work) {
+                        if enqueue_impls(r, t, marked, tr, Some(*u), proved, &mut work) {
                             return Ok(true);
                         }
                         if field_tr != tr
-                            && enqueue_adt_impls(r, t, marked, field_tr, *u, proved, &mut work)
+                            && enqueue_impls(r, t, marked, field_tr, Some(*u), proved, &mut work)
                         {
                             return Ok(true);
                         }
@@ -894,7 +861,7 @@ fn search_marked_impls(
                 });
                 reached_var_adts.extend(unknown);
                 for u in reached_var_adts {
-                    if enqueue_adt_impls(r, t, marked, field_tr, u, proved, &mut work) {
+                    if enqueue_impls(r, t, marked, field_tr, Some(u), proved, &mut work) {
                         return Ok(true);
                     }
                 }
@@ -902,11 +869,11 @@ fn search_marked_impls(
             None => {
                 if !proved {
                     if r.trait_(tr).structural {
-                        if enqueue_trait_impls(r, t, marked, tr, false, &mut work) {
+                        if enqueue_impls(r, t, marked, tr, None, false, &mut work) {
                             return Ok(true);
                         }
                         if field_tr != tr
-                            && enqueue_trait_impls(r, t, marked, field_tr, false, &mut work)
+                            && enqueue_impls(r, t, marked, field_tr, None, false, &mut work)
                         {
                             return Ok(true);
                         }
@@ -961,15 +928,15 @@ pub fn check_proof_nets(
     state: &GoalState,
 ) -> Vec<Unsupported> {
     let mut use_reports: Vec<(usize, u32)> = Vec::new();
-    for (key, (linked, saw_carrying, source, span)) in &state.met_proofs {
+    for (key, met) in &state.met_proofs {
         let Some(sp) = t.proofs.get(key) else { continue };
         let missed = sp.steps.iter().any(|st| match &st.by {
             By::Impl(imp, ty) => {
-                if !ty_carries_fn(r, t, ty) || linked.contains(imp) {
+                if !ty_carries_fn(r, t, ty) || met.linked.contains(imp) {
                     return false;
                 }
                 if !state.marked_impls.contains(imp)
-                    && (!*saw_carrying || st.reach == Reach::Parts)
+                    && (!met.saw_carrying || st.reach == Reach::Parts)
                 {
                     return false;
                 }
@@ -978,7 +945,7 @@ pub fn check_proof_nets(
             By::Given(..) | By::Index(..) => false,
         });
         if missed {
-            let line = sources.get(*source).line_col(span.start).line;
+            let line = sources.get(met.source).line_col(met.span.start).line;
             use_reports.push((line, key.0.0));
         }
     }

@@ -1020,7 +1020,7 @@ impl<'a> BodyWalker<'a> {
                 return;
             }
             let goal = Goal { tr: ord_tr, ty: key_ty, at: key_qty, assoc: Vec::new() };
-            self.meet_goals(vec![goal], self.must_finish, None, true, prop_span);
+            self.meet_goals(vec![goal], self.must_finish, None, prop_span);
             if self.unsupported.len() > prev_unsup {
                 return;
             }
@@ -1835,7 +1835,7 @@ impl<'a> BodyWalker<'a> {
             return;
         };
         let goal = Goal { tr: ord, ty: key_ty.clone(), at: dict_key.clone(), assoc: Vec::new() };
-        self.meet_goals(vec![goal], self.must_finish, proof_key, true, span);
+        self.meet_goals(vec![goal], self.must_finish, proof_key, span);
     }
 
     /// Hand a `Dict` the key of an entry, a lookup or a write. The `Dict` compares
@@ -2593,7 +2593,6 @@ impl<'a> BodyWalker<'a> {
         goals: Vec<Goal>,
         sink: QId,
         proof_key: Option<(NodeId, UseAt)>,
-        report_carrying: bool,
         span: Span,
     ) {
         let ctx = QualCtx {
@@ -2606,8 +2605,7 @@ impl<'a> BodyWalker<'a> {
             line: self.line(span),
             decl_args: None,
         };
-        if let Err(u) = meet_goals(goals, sink, proof_key, report_carrying, &ctx, self.goals, self.g)
-        {
+        if let Err(u) = meet_goals(goals, sink, proof_key, &ctx, self.goals, self.g) {
             self.unsupported.push(u);
         }
     }
@@ -2644,7 +2642,7 @@ impl<'a> BodyWalker<'a> {
             decl_args: None,
         };
         match scheme_goals(sc, args, &decl_args, &mut ctx, self.g) {
-            Ok(goals) => self.meet_goals(goals, use_sink, proof_key, true, span),
+            Ok(goals) => self.meet_goals(goals, use_sink, proof_key, span),
             Err(u) => self.unsupported.push(u),
         }
     }
@@ -4012,7 +4010,6 @@ impl<'a> BodyWalker<'a> {
                             vec![goal],
                             self.must_finish,
                             Some((e.id, UseAt::Expr)),
-                            false,
                             e.span,
                         );
                     }
