@@ -215,7 +215,8 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
 }
 
 /// The contract clauses of the walked functions that no check was walked for:
-/// one report at each.
+/// one report at each, in the order of their lines. Only what was walked is
+/// in `visited`, so a function of the library is never asked about.
 pub fn contracts_not_walked(
     r: &Resolved,
     sources: &SourceMap,
@@ -231,18 +232,16 @@ pub fn contracts_not_walked(
         }
     };
     for def in &r.defs {
-        if !is_library_module(&r.modules[def.module]) && visited.contains(&LoopOwner::Def(def.id)) {
+        if visited.contains(&LoopOwner::Def(def.id)) {
             if let Some(f) = r.fn_decl(def.id) {
                 check_fn(f, def.source);
             }
         }
     }
     for (&binder, &owner_def) in &r.local_fns {
-        let di = r.def(owner_def);
-        if !is_library_module(&r.modules[di.module]) && visited.contains(&LoopOwner::LocalFn(binder))
-        {
+        if visited.contains(&LoopOwner::LocalFn(binder)) {
             if let Some(f) = r.local_fn(binder) {
-                check_fn(f, di.source);
+                check_fn(f, r.def(owner_def).source);
             }
         }
     }
