@@ -2109,7 +2109,7 @@ impl<'r> Infer<'r> {
         let (sc, quantified) = self.quantify(&ty, fv, &|v| v < n0 || esc.contains(&v), None);
         let vars: Vec<u32> = quantified.iter().filter_map(|t| if let Ty::Var(v) = t { Some(*v) } else { None }).collect();
         self.drop_quantified_constraints(&vars, &|_, _| Some((sc.clone(), quantified.clone())));
-        self.local_fn_schemes.insert(f.id, sc);
+        self.out.local_fn_schemes.insert(f.id, sc);
         self.out.local_schemes.insert(f.id, vars);
     }
 
@@ -2131,7 +2131,7 @@ impl<'r> Infer<'r> {
         if self.open_local_fns.contains(&b) && !self.unsync_assumed.contains(&owner) {
             self.unsync_early.insert(e.id, owner);
         }
-        let Some(sc) = self.local_fn_schemes.get(&b).cloned() else { return t };
+        let Some(sc) = self.out.local_fn_schemes.get(&b).cloned() else { return t };
         if self.s.is_too_large() {
             return Ty::Error;
         }

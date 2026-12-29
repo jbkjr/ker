@@ -3,10 +3,10 @@
 //! Exercises `driver`, `ast`, `infer`, and `types` directly without importing
 //! `ker::termination`.
 
-use ker::ast::{ExprKind, ItemKind, Stmt};
+use ker::ast::{ExprKind, ItemKind, NodeId, Stmt};
 use ker::driver;
 use ker::infer::{LoopKind, LoopOwner, ParamFlow, Typed, WrittenArg, WrittenKey, WrittenTy};
-use ker::types::{Ty, TyCon, DIVERGE};
+use ker::types::{Pred, Ty, TyCon, DIVERGE};
 
 fn parse_one(src: &str) -> driver::Frontend {
     driver::load("test.ker", src, &driver::no_loader)
@@ -314,4 +314,79 @@ type B[a] = MkB(A[a], (a) -> Int)
     assert_eq!(flow_of("B", false), &[takes]);
     assert_eq!(flow_of("Dict", true), &[gives, gives]);
     assert_eq!(flow_of("Shared", true), &[both]);
+}
+
+/// The binder of the local `fn` called `name`, a statement of the program's
+/// function `go`.
+fn local_fn_binder(checked: &driver::Checked, name: &str) -> NodeId {
+    let r = &checked.resolved;
+    let go = r
+        .defs
+        .iter()
+        .find(|d| d.name == "go" && !r.modules[d.module].is_std())
+        .expect("the program has `go`")
+        .id;
+    let body = &r.fn_decl(go).expect("`go` is a function").body;
+    body.stmts
+        .iter()
+        .find_map(|s| match s {
+            Stmt::Fn(f) if f.name == name => Some(f.id),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("`go` has a local `fn` called `{name}`"))
+}
+
+#[test]
+fn a_generalized_local_fn_records_its_scheme_with_or_without_loop_labels() {
+    // `at` infers its bound, `size` writes one, `pair` needs none, and the type
+    // of `add` has no variable of its own.
+    let src = r#"
+fn go(n: Int) -> Int {
+    total fn at(xs, k) { if has(xs, k) { Some(index(xs, k)) } else { None } }
+    total fn size(xs: c) -> Int where Len[c] { len(xs) }
+    total fn pair(x) { (x, x) }
+    total fn add(m: Int) -> Int { n + m }
+    match at([1], 0) { Some(x) => x + size([x]) + add(1) + pair(1).0, None => 0 }
+}
+"#;
+    let ordinary = driver::check(parse_one(src));
+    let off = driver::check_labels_off(parse_one(src));
+    for checked in [&ordinary, &off] {
+        assert!(
+            !checked.diagnostics.iter().any(|d| d.is_error()),
+            "unexpected errors: {:?}",
+            checked.diagnostics
+        );
+        let (r, t) = (&checked.resolved, &checked.typed);
+        let index = r.trait_named("Index").expect("the library has `Index`");
+        let len = r.trait_named("Len").expect("the library has `Len`");
+
+        let at = &t.local_fn_schemes[&local_fn_binder(checked, "at")];
+        let Ty::Fn(params, ret, _) = &at.ty else { panic!("expected a function, got {:?}", at.ty) };
+        let Ty::Con(TyCon::Adt(_), found) = &**ret else { panic!("expected an `Option`, got {ret:?}") };
+        assert_eq!(at.bounds, [(index, params[0].clone())]);
+        for (name, ty) in [("Key", &params[1]), ("Val", &found[0])] {
+            let eq = Pred::AssocEq(index, params[0].clone(), name.to_string(), ty.clone());
+            assert!(at.preds.contains(&eq), "expected {eq:?} in {:?}", at.preds);
+        }
+
+        let size = &t.local_fn_schemes[&local_fn_binder(checked, "size")];
+        assert_eq!(size.bounds, [(len, Ty::Gen(0))]);
+
+        let pair = &t.local_fn_schemes[&local_fn_binder(checked, "pair")];
+        assert!(pair.bounds.is_empty() && pair.preds.is_empty(), "{pair:?}");
+
+        assert!(!t.local_fn_schemes.contains_key(&local_fn_binder(checked, "add")));
+        for (binder, scheme) in &t.local_fn_schemes {
+            assert_eq!(scheme.kinds.len(), t.local_schemes[binder].len());
+        }
+        assert_eq!(t.local_fn_schemes.len(), t.local_schemes.len());
+    }
+    for name in ["at", "size", "pair"] {
+        assert_eq!(
+            ordinary.typed.local_fn_schemes[&local_fn_binder(&ordinary, name)],
+            off.typed.local_fn_schemes[&local_fn_binder(&off, name)],
+            "the scheme of `{name}` depends on the loop labels"
+        );
+    }
 }
