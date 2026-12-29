@@ -381,6 +381,33 @@ pub(crate) fn builtin_assoc(r: &Resolved, tr: TraitId, name: &str, ty: &Ty) -> O
     }
 }
 
+/// Hand-written `Eq` impls without type parameters that an effect law's
+/// structural comparison (`Machine::law_equal_for`) may run, when the program
+/// defines at least one non-library effect law. Empty when the program has no
+/// effect law.
+pub(crate) fn effect_law_eq_impls(r: &Resolved, t: &Typed) -> Vec<ImplId> {
+    let has_effect_law = r.defs.iter().any(|d| {
+        !d.is_std
+            && !r.modules[d.module].path.first().is_some_and(|s| s == STD_MODULE)
+            && d.kind == DefKind::Prop
+            && matches!(
+                &r.item(d.id).kind,
+                ItemKind::Prop(p) if p.law.as_ref().is_some_and(|l| l.is_effect)
+            )
+    });
+    if !has_effect_law {
+        return Vec::new();
+    }
+    let Some(eq) = r.trait_named("Eq") else {
+        return Vec::new();
+    };
+    r.impls
+        .iter()
+        .filter(|i| i.trait_id == Some(eq))
+        .filter(|i| t.impl_heads.get(&i.id).is_some_and(|h| h.kinds.is_empty()))
+        .map(|i| i.id)
+        .collect()
+}
 
 /// The predicate of a built-in predicate trait applied to `t`.
 pub(super) fn builtin_pred(bp: BuiltinPred, t: Ty) -> Pred {

@@ -224,9 +224,9 @@ impl<'r> Lowerer<'r> {
         // An effect law compares its values with every hand-written `Eq`
         // impl that has no type parameters (`Machine::law_equal_for`),
         // whatever else the program compares.
-        if let (true, Some(eq)) = (self.prog.props.iter().any(|p| p.law.as_ref().is_some_and(|l| l.is_effect)), r.trait_named("Eq")) {
-            for i in r.impls.iter().filter(|i| i.trait_id == Some(eq)) {
-                if let Some(head) = self.t.impl_heads.get(&i.id).filter(|h| h.kinds.is_empty()) {
+        if let Some(eq) = r.trait_named("Eq") {
+            for imp in crate::infer::effect_law_eq_impls(r, self.t) {
+                if let Some(head) = self.t.impl_heads.get(&imp) {
                     self.core_site(eq, CoreTrait::Eq, &head.ty, false);
                 }
             }

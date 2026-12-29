@@ -18,8 +18,8 @@ use std::rc::Rc;
 use crate::ast::{Block, FnDecl, Invariant, ItemKind, LetDecl, NodeId, OpSig, PropDecl, TestDecl};
 use crate::ids::{DefId, TraitId, TypeId};
 use crate::infer::{
-    answer, Answer, By, HandlerPart, LoopOwner, LoopSite, Typed, WrittenArg, WrittenKey,
-    WrittenRow, WrittenTy,
+    answer, effect_law_eq_impls, Answer, By, HandlerPart, LoopOwner, LoopSite, Typed, WrittenArg,
+    WrittenKey, WrittenRow, WrittenTy,
 };
 use crate::resolve::{
     law_of, type_invariants, DefKind, ImplInfo, LoadedModule, MustFinish, Resolved, TraitInfo,
@@ -238,6 +238,24 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         return out;
     }
 
+    let goals = GoalState::new(r, t);
+    // An effect law's structural comparison may run any hand-written `Eq` impl
+    // without type parameters (`effect_law_eq_impls`). When such an impl's head
+    // carries a function type, report every effect law of the program.
+    if effect_law_eq_impls(r, t).into_iter().any(|imp| goals.marked_impls.contains(&imp)) {
+        for def in &r.defs {
+            if let Some(WalkedDef::Prop(_, pd)) = walked_defs.get(&def.id) {
+                if pd.law.as_ref().is_some_and(|l| l.is_effect) {
+                    let line = sources.get(def.source).line_col(def.span.start).line;
+                    out.unsupported.push(Unsupported::new("law_eq_fn_impl", line));
+                }
+            }
+        }
+        if !out.unsupported.is_empty() {
+            return out;
+        }
+    }
+
     // Walk SCCs of the final call graph in dependency order (callees first),
     // then impl methods and trait default bodies (uses read the declaration, so
     // no group waits for them).
@@ -248,7 +266,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         loop_sites: &loop_sites,
         visited_owners: HashSet::new(),
         summaries: HashMap::new(),
-        goals: GoalState::new(r, t),
+        goals,
         out,
     };
     if let Err(u) = pass.run(&walked_defs, &type_inv_defs, &impl_method_decls) {

@@ -11191,3 +11191,167 @@ fn go() -> Int { walk_all(Box1(1)) }
 ";
     assert!(check_labels_off(unmarked_ok).1.is_accepted(), "expected accepted for unmarked iterator");
 }
+
+#[test]
+fn effect_law_reports_unparameterized_eq_impl_carrying_fn() {
+    // Effect law in a program with an unparameterized Eq impl whose head carries a function type.
+    let result_law = "\
+fn one() -> Int { 1 }
+type W[t] = W(t)
+impl Eq[W[total () -> Int]] {
+  fn eq(a: W[total () -> Int], b: W[total () -> Int]) -> Bool {
+    let W(f) = a
+    f() == 0
+  }
+}
+effect Ask {
+  ask() -> W[() -> Int]
+  law same() { ask() } == { ask() }
+}
+fn run(body: () -> a ! {Ask | e}) -> a ! e {
+  handle body() { ask() => resume(W(one)) }
+}
+test laws Ask for run
+";
+    assert_eq!(reports(result_law), [("law_eq_fn_impl", 16)]);
+
+    // Handler state holding the value reports the same kind at the effect law.
+    let state_law = "\
+fn one() -> Int { 1 }
+type W[t] = W(t)
+impl Eq[W[total () -> Int]] {
+  fn eq(a: W[total () -> Int], b: W[total () -> Int]) -> Bool {
+    let W(f) = a
+    f() == 0
+  }
+}
+effect Tick {
+  tick() -> Int
+  law same() { tick() } == { tick() }
+}
+fn run(body: () -> a ! {Tick | e}) -> a ! e {
+  handle { body() } state s = W(one) {
+    tick() => resume(1)
+  }
+}
+test laws Tick for run
+";
+    assert_eq!(reports(state_law), [("law_eq_fn_impl", 18)]);
+
+    // Every effect law in the program reports `law_eq_fn_impl`.
+    let two_laws = "\
+fn one() -> Int { 1 }
+type W[t] = W(t)
+impl Eq[W[total () -> Int]] {
+  fn eq(a: W[total () -> Int], b: W[total () -> Int]) -> Bool {
+    let W(f) = a
+    f() == 0
+  }
+}
+effect Ask {
+  ask() -> W[() -> Int]
+  law first() { ask() } == { ask() }
+  law second() { ask() } == { ask() }
+}
+fn run(body: () -> a ! {Ask | e}) -> a ! e {
+  handle body() { ask() => resume(W(one)) }
+}
+test laws Ask for run
+";
+    assert_eq!(reports(two_laws), [("law_eq_fn_impl", 17), ("law_eq_fn_impl", 17)]);
+
+    // Plain unparameterized Eq impl (no function type in head): accepted.
+    let plain_eq = "\
+type P = P(Int)
+impl Eq[P] {
+  fn eq(a: P, b: P) -> Bool {
+    let P(x) = a
+    let P(y) = b
+    x == y
+  }
+}
+effect Ask {
+  ask() -> P
+  law same() { ask() } == { ask() }
+}
+fn run(body: () -> a ! {Ask | e}) -> a ! e {
+  handle body() { ask() => resume(P(1)) }
+}
+test laws Ask for run
+";
+    assert!(check_labels_off(plain_eq).1.is_accepted(), "expected accepted for plain Eq impl");
+
+    // Parameterized Eq impl is never selected by an effect law: no `law_eq_fn_impl`.
+    let generic_eq = "\
+fn one() -> Int { 1 }
+type W[t] = W(t)
+impl Eq[W[t]] {
+  fn eq(a: W[t], b: W[t]) -> Bool { true }
+}
+effect Ask {
+  ask() -> W[() -> Int]
+  law same() { ask() } == { ask() }
+}
+fn run(body: () -> a ! {Ask | e}) -> a ! e {
+  handle body() { ask() => resume(W(one)) }
+}
+test laws Ask for run
+";
+    assert!(
+        check_labels_off(generic_eq).1.is_accepted(),
+        "expected accepted for parameterized Eq impl"
+    );
+
+    // Parameterized Eq impl whose head also mentions a function type is still excluded.
+    let generic_marked_eq = "\
+fn one() -> Int { 1 }
+type Pair2[t, u] = Pair2(t, u)
+impl Eq[Pair2[t, total () -> Int]] {
+  fn eq(a: Pair2[t, total () -> Int], b: Pair2[t, total () -> Int]) -> Bool {
+    let Pair2(_, f) = a
+    f() == 0
+  }
+}
+effect Ask {
+  ask() -> Int
+  law same() { ask() } == { ask() }
+}
+fn run(body: () -> a ! {Ask | e}) -> a ! e {
+  handle body() { ask() => resume(one()) }
+}
+test laws Ask for run
+";
+    assert!(
+        check_labels_off(generic_marked_eq).1.is_accepted(),
+        "expected accepted for parameterized Eq impl carrying fn"
+    );
+
+    // Marked Eq impl in a program whose only laws are trait laws or properties: no `law_eq_fn_impl`.
+    let trait_law_only = "\
+type W[t] = W(t)
+impl Eq[W[total () -> Int]] {
+  fn eq(a: W[total () -> Int], b: W[total () -> Int]) -> Bool {
+    let W(f) = a
+    f() == 0
+  }
+}
+trait Zero[a] { fn zero() -> a  law id(x: a) { true } }
+impl Zero[Int] { fn zero() { 0 } }
+";
+    assert!(
+        check_labels_off(trait_law_only).1.is_accepted(),
+        "expected accepted for trait law only"
+    );
+
+    let prop_only = "\
+type W[t] = W(t)
+impl Eq[W[total () -> Int]] {
+  fn eq(a: W[total () -> Int], b: W[total () -> Int]) -> Bool {
+    let W(f) = a
+    f() == 0
+  }
+}
+test \"trivial\" (x: Int) { x == x }
+";
+    assert!(check_labels_off(prop_only).1.is_accepted(), "expected accepted for property only");
+}
