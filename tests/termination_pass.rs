@@ -4243,6 +4243,76 @@ fn go() -> Int { handle { h.put(1) } as h { put(x) => resume(x) } }
 }
 
 #[test]
+fn loop_site_with_absent_handle_part_reports_unsupported() {
+    use ker::infer::{HandlerPart, HandlerPlace, LoopKind};
+
+    let src = "\
+effect Ask { ctl ask() -> Int }
+fn go() -> Int {
+    handle { while false {}; ask() } { ask() => resume(1) }
+}
+";
+    let front = driver::load("test.ker", src, &driver::no_loader);
+    let mut checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+    assert!(
+        termination::check(&checked.resolved, &checked.typed, &checked.sources, true)
+            .unsupported
+            .is_empty()
+    );
+
+    let site = checked
+        .typed
+        .loop_sites
+        .iter_mut()
+        .find(|s| s.source == checked.entry && s.kind == LoopKind::While)
+        .expect("while loop site");
+    let handle = site.part.expect("recorded handle place").handle;
+    let site_line = checked.sources.get(site.source).line_col(site.span.start).line;
+    site.part = Some(HandlerPlace { handle, part: HandlerPart::Finally });
+
+    let res = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+    let kinds: Vec<(&'static str, usize)> =
+        res.unsupported.iter().map(|u| (u.kind, u.line)).collect();
+    assert_eq!(kinds, vec![("handle_part_not_found", site_line)]);
+}
+
+#[test]
+fn handler_within_cycle_reports_unsupported() {
+    use ker::infer::LoopKind;
+
+    let src = "\
+effect Ask { ctl ask() -> Int }
+fn go() -> Int {
+    handle { while false {}; ask() } { ask() => resume(1) }
+}
+";
+    let front = driver::load("test.ker", src, &driver::no_loader);
+    let mut checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+    assert!(
+        termination::check(&checked.resolved, &checked.typed, &checked.sources, true)
+            .unsupported
+            .is_empty()
+    );
+
+    let site = checked
+        .typed
+        .loop_sites
+        .iter()
+        .find(|s| s.source == checked.entry && s.kind == LoopKind::While)
+        .expect("while loop site");
+    let place = site.part.expect("recorded handle place");
+    let site_line = checked.sources.get(site.source).line_col(site.span.start).line;
+    checked.typed.handlers.get_mut(&place.handle).expect("handler info").within = Some(place);
+
+    let res = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+    let kinds: Vec<(&'static str, usize)> =
+        res.unsupported.iter().map(|u| (u.kind, u.line)).collect();
+    assert_eq!(kinds, vec![("handler_within_cycle", site_line)]);
+}
+
+#[test]
 fn adt_effect_row_arg_with_parametric_label_keeps_row_labels() {
     use ker::termination::qty::QArg;
 

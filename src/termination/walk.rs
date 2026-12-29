@@ -3083,6 +3083,8 @@ impl<'a> BodyWalker<'a> {
     ///
     /// The sites are taken in the order they were recorded, whatever part they
     /// are in: of loops equally far away, the first one seeded is reported.
+    /// A recorded part that matches no node in `parts` reports
+    /// `handle_part_not_found` as a safety net; no program is known to reach it.
     fn handler_parts(
         &mut self,
         handle_id: NodeId,
@@ -3106,8 +3108,11 @@ impl<'a> BodyWalker<'a> {
                     HandlerPart::Whole => Some(handler),
                     other => map.get(&other).copied(),
                 };
-                if let Some(node) = target {
-                    self.g.seed(node, SeedInfo { kind, source: site.source, span: site.span });
+                match target {
+                    Some(node) => {
+                        self.g.seed(node, SeedInfo { kind, source: site.source, span: site.span });
+                    }
+                    None => self.note_unsupported("handle_part_not_found", site.span),
                 }
             }
         }
