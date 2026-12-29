@@ -471,10 +471,13 @@ pub struct ResumeInfo {
 /// control transfers or unhandled effects that inference refuses in checks.
 pub struct DirectCheck {
     loop_depth: usize,
-    /// Effect labels handled by a `handle` inside this check:
+    /// Effect labels handled inside this check, by a `handle` or by the function
+    /// of a `with`:
     /// `(effect_base_label, None)` for unnamed handlers, or
     /// `(effect_base_label, Some(skolem))` for named handlers.
     handled: Vec<(String, Option<Ty>)>,
+    /// Row variables of the rests of the `with`s around this place in the check.
+    tails: Vec<Ty>,
 }
 
 /// Walk the body of one definition (and any nested local `fn`s, lambdas, or
@@ -620,12 +623,13 @@ impl<'a> BodyWalker<'a> {
             Returns::Check => Some(self.direct_check.replace(DirectCheck {
                 loop_depth: 0,
                 handled: Vec::new(),
+                tails: Vec::new(),
             })),
             Returns::Enclosing => None,
         };
         let saved_handled_len = match (self.direct_check.is_some(), spec.returns, &spec.row) {
             (true, Returns::Enclosing, SpecRow::Own(row_ty)) => {
-                let (labels, _) = zonk_ty(self.t, row_ty).row_parts();
+                let (labels, tail) = zonk_ty(self.t, row_ty).row_parts();
                 let added: Vec<_> = labels
                     .iter()
                     .filter_map(|(label, args)| self.direct_effect_key(label, args))
@@ -633,6 +637,7 @@ impl<'a> BodyWalker<'a> {
                 let dc = self.direct_check.as_mut().expect("checked above");
                 let len = dc.handled.len();
                 dc.handled.extend(added);
+                dc.tails.push(tail);
                 Some(len)
             }
             _ => None,
@@ -701,6 +706,7 @@ impl<'a> BodyWalker<'a> {
         }
         if let (Some(dc), Some(len)) = (&mut self.direct_check, saved_handled_len) {
             dc.handled.truncate(len);
+            dc.tails.pop();
         }
         if let Some(dc) = saved_direct_check {
             self.direct_check = dc;
@@ -838,14 +844,14 @@ impl<'a> BodyWalker<'a> {
     /// performs no effect that the check does not handle; report
     /// `disallowed_in_check` if it does.
     fn check_direct_effects(&mut self, callee_id: NodeId, span: Span) -> bool {
-        if self.direct_check.is_none() {
+        let Some(dc) = &self.direct_check else {
             return true;
-        }
+        };
         let Some((_, row)) = self.callee_fn_parts(callee_id) else {
             return true;
         };
         let (labels, tail) = zonk_ty(self.t, &row).row_parts();
-        if matches!(tail, Ty::Rigid(_)) {
+        if matches!(tail, Ty::Rigid(_)) && !dc.tails.contains(&tail) {
             self.note_unsupported("disallowed_in_check", span);
             return false;
         }
