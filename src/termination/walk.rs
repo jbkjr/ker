@@ -16,7 +16,8 @@ use std::rc::Rc;
 use crate::ast::*;
 use crate::ids::{CtorId, DefId, OpId, TraitId, TypeId};
 use crate::infer::{
-    HandlerPart, LoopOwner, ParamFlow, Target, Typed, WrittenKey, WrittenRow, WrittenTy,
+    ArgSource, DefaultArg, HandlerPart, LoopOwner, ParamFlow, Target, Typed, WrittenKey,
+    WrittenRow, WrittenTy,
 };
 use crate::resolve::{DefKind, LocalId, Res, Resolved, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
@@ -308,13 +309,6 @@ pub fn prepare_callable(
         visited_owners.insert(owner);
     }
     let line_of = |span: Span| sources.get(spec.source).line_col(span.start).line;
-    for p in &spec.params {
-        if let SpecParam::Decl(p) = p {
-            if p.default.is_some() {
-                return Err(Unsupported::new("default_param", line_of(p.span)));
-            }
-        }
-    }
     let must_finish = spec.shares_sink.unwrap_or_else(|| g.fresh());
     let mut gen_map = base_gen_map.clone();
     let mut own_params = Vec::with_capacity(spec.own_params.len());
@@ -1192,14 +1186,6 @@ impl<'a> BodyWalker<'a> {
         block: &Block,
         rest: usize,
     ) -> QTy {
-        if self.t.dot_calls.contains_key(&expr.id) {
-            self.note_unsupported("dot_call", expr.span);
-            return QTy::Plain;
-        }
-        if self.t.dot_args.contains_key(&expr.id) {
-            self.note_unsupported("default_or_named_args", expr.span);
-            return QTy::Plain;
-        }
         let (callee, args): (&Expr, &[Expr]) = if let ExprKind::Call(f, a) = &expr.kind {
             (f, a.as_slice())
         } else {
@@ -1207,10 +1193,8 @@ impl<'a> BodyWalker<'a> {
         };
         let prev_unsup = self.unsupported.len();
         let callee_qty = self.walk_expr(callee);
-        let mut arg_qtys: Vec<(QTy, Span)> = Vec::with_capacity(args.len() + 1);
-        for a in args {
-            arg_qtys.push((self.walk_expr(a), a.span));
-        }
+        let arg_refs: Vec<&Expr> = args.iter().collect();
+        let mut arg_qtys = self.plan_args(expr.id, None, &arg_refs, expr.span);
         if self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
@@ -1531,17 +1515,23 @@ impl<'a> BodyWalker<'a> {
     /// The function an expression names, if it names one this pass has a
     /// summary, callback rule, or record for: a definition of an earlier
     /// group, a library function, a built-in, a constructor with fields, an
-    /// effect operation (`op`, or `h.op` on a named handler), a trait method, a
-    /// member of the current group, a local `fn`, or a `let` bound to one of
-    /// these or to a lambda. Both a use of the name and a `let` that aliases
-    /// it read this.
+    /// effect operation (`op`, or `h.op` on a named handler), a trait method,
+    /// a dot-call target (`x.f`), a member of the current group, a local `fn`,
+    /// or a `let` bound to one of these or to a lambda. Both a use of the name
+    /// and a `let` that aliases it read this.
     ///
-    /// For `h.op` the base `h` is walked here, once, so a caller that gets a
-    /// binding must not walk it again.
+    /// For `h.op` the handle `h` is walked here, once, so a caller that gets a
+    /// binding must not walk it again. For any other dot-call `x.f`, the
+    /// receiver `x` is not walked here; [`Self::walk_call`] walks it once as
+    /// argument 0. A `Field` without an entry in `Typed.insts` is a field read
+    /// and returns `None`.
     fn fn_named_by(&mut self, value: &Expr) -> Option<FnBinding> {
         if let ExprKind::Field(base, ..) = &value.kind {
-            let op @ ValueRef::Op(op_id) = self.cap_op(value)? else {
+            let Target::Value(v) = self.t.insts.get(&value.id)?.target else {
                 return None;
+            };
+            let ValueRef::Op(op_id) = v else {
+                return self.fn_of_value(v, value.id, value.span, None);
             };
             let prev_unsup = self.unsupported.len();
             let base_qty = self.walk_expr(base);
@@ -1551,13 +1541,13 @@ impl<'a> BodyWalker<'a> {
             let expected_eff = self.r.op(op_id).effect;
             return match base_qty {
                 QTy::Con { con: TyCon::Cap(eff), .. } if eff == expected_eff => {
-                    self.fn_of_value(op, value.id, value.span, Some(base_qty))
+                    self.fn_of_value(v, value.id, value.span, Some(base_qty))
                 }
                 // A value that never arrives carries nothing, whatever type a
                 // later use settles for it: `let k = { return 1 }; [h, k]; k.op(x)`.
                 // Whether the operation needs a handle is settled where its
                 // label is handed over (`op_at_handle`).
-                QTy::Plain => self.fn_of_value(op, value.id, value.span, Some(base_qty)),
+                QTy::Plain => self.fn_of_value(v, value.id, value.span, Some(base_qty)),
                 _ => {
                     self.note_unsupported("cap_op_mismatch", value.span);
                     None
@@ -1581,15 +1571,6 @@ impl<'a> BodyWalker<'a> {
                 }
                 self.let_fn_bindings.get(&b).cloned()
             }
-        }
-    }
-
-    /// The operation that the field expression `e` names, if it is `h.op` on a
-    /// named handler `h`.
-    fn cap_op(&self, e: &Expr) -> Option<ValueRef> {
-        match self.t.insts.get(&e.id)?.target {
-            Target::Value(v @ ValueRef::Op(_)) => Some(v),
-            _ => None,
         }
     }
 
@@ -2375,10 +2356,7 @@ impl<'a> BodyWalker<'a> {
                 }
                 res
             }
-            ExprKind::NamedArg { .. } => {
-                self.note_unsupported("named_arg", e.span);
-                QTy::Plain
-            }
+            ExprKind::NamedArg { value, .. } => self.walk_expr(value),
             ExprKind::Comprehension { .. } => {
                 self.note_unsupported("comprehension", e.span);
                 QTy::Plain
@@ -2787,10 +2765,6 @@ impl<'a> BodyWalker<'a> {
     }
 
     fn walk_pipe(&mut self, e: &Expr, lhs: &Expr, rhs: &Expr) -> QTy {
-        if self.t.dot_calls.contains_key(&e.id) {
-            self.note_unsupported("dot_call", e.span);
-            return QTy::Plain;
-        }
         if self.r.pipe_placeholders.contains(&e.id) {
             if let ExprKind::Call(f, args) = &rhs.kind {
                 let all: Vec<&Expr> = args
@@ -2811,17 +2785,97 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    /// Call the default-value helper for one omitted argument (`ArgSource::Default`)
+    /// with its recorded type arguments (`d.callee`), direct-in-check guard, and
+    /// effect coercions (`d.call`).
+    fn call_default_arg(&mut self, d: DefaultArg) -> QTy {
+        let prev_unsup = self.unsupported.len();
+        let Some(binding) = self.fn_of_value(ValueRef::Def(d.helper), d.callee, d.span, None)
+        else {
+            if self.unsupported.len() == prev_unsup {
+                // No program gets here: `graph_with_dispatch` places every
+                // default helper in an earlier group or this one via
+                // `Typed.default_args`.
+                self.note_unsupported("default_helper_without_summary", d.span);
+            }
+            return QTy::Plain;
+        };
+        let callee_qty = self.instantiate_fn_binding(&binding, d.span);
+        if self.unsupported.len() > prev_unsup {
+            return QTy::Plain;
+        }
+        // No program gets here: every default helper is created with the closed
+        // empty row `! {}`, so an impure default is refused before the pass.
+        if !self.check_direct_effects(d.callee, d.span) {
+            return QTy::Plain;
+        }
+        self.finish_call(Some(d.call), callee_qty, &[], d.span)
+    }
+
+    /// The qualified arguments of call `id`, in the order of the callee's
+    /// parameters.
+    ///
+    /// Walks `receiver` (if any: argument 0 for a dot-call of a function,
+    /// built-in, or trait method; absent for a capability operation, whose
+    /// handle is not an argument), followed by `args` in call-parts order.
+    /// Without an entry in `Typed.dot_args` those are the arguments; with one,
+    /// each `Arg(i)` takes the `i`-th walked value and each `Default(d)` calls
+    /// the default helper. For `with`, the continuation callback is not listed
+    /// and is appended afterwards by the caller.
+    fn plan_args(
+        &mut self,
+        id: NodeId,
+        receiver: Option<(QTy, Span)>,
+        args: &[&Expr],
+        call_span: Span,
+    ) -> Vec<(QTy, Span)> {
+        let mut written: Vec<(QTy, Span)> =
+            Vec::with_capacity(usize::from(receiver.is_some()) + args.len());
+        if let Some(recv) = receiver {
+            written.push(recv);
+        }
+        for a in args {
+            written.push((self.walk_expr(a), a.span));
+        }
+        let Some(plan) = self.t.dot_args.get(&id).cloned() else {
+            return written;
+        };
+        let mut ordered = Vec::with_capacity(plan.len());
+        for src in plan {
+            match src {
+                ArgSource::Arg(i) => match written.get(i) {
+                    Some(arg) => ordered.push(arg.clone()),
+                    None => {
+                        // No program gets here: `Typed.dot_args` is recorded
+                        // only for an unfailed match whose `Arg(i)` indices
+                        // come from the receiver and arguments list.
+                        self.note_unsupported("dot_arg_index_out_of_bounds", call_span);
+                        ordered.push((QTy::Plain, call_span));
+                    }
+                },
+                ArgSource::Default(d) => {
+                    let val = self.call_default_arg(d);
+                    ordered.push((val, d.span));
+                }
+            }
+        }
+        ordered
+    }
+
     fn walk_call(&mut self, e: &Expr, callee: &Expr, args: &[&Expr]) -> QTy {
-        if self.t.dot_calls.contains_key(&e.id) {
-            self.note_unsupported("dot_call", e.span);
-            return QTy::Plain;
-        }
-        if self.t.dot_args.contains_key(&e.id) {
-            self.note_unsupported("default_or_named_args", e.span);
-            return QTy::Plain;
-        }
+        let receiver = if self.t.dot_calls.contains_key(&e.id) {
+            let ExprKind::Field(base, ..) = &callee.kind else {
+                // No program gets here: `Typed.dot_calls` is recorded only
+                // where `Expr::as_method` matched a field expression.
+                self.note_unsupported("dot_call_not_field", e.span);
+                return QTy::Plain;
+            };
+            Some((self.walk_expr(base), base.span))
+        } else {
+            None
+        };
         let callee_qty = self.walk_expr(callee);
-        let arg_qtys: Vec<(QTy, Span)> = args.iter().map(|a| (self.walk_expr(a), a.span)).collect();
+        let arg_qtys = self.plan_args(e.id, receiver, args, e.span);
         if !self.check_direct_effects(callee.id, e.span) {
             return QTy::Plain;
         }
@@ -2832,11 +2886,12 @@ impl<'a> BodyWalker<'a> {
         ret
     }
 
-    /// Shared tail of a call (direct call, pipe, `resume`, `with`, a method
-    /// spelling via `call_method`, or the one use of a handler clause): unwrap
-    /// a continuation value if needed, check arity, fit each argument into its
-    /// parameter, link the callee's effect row with the ambient row, add the
-    /// callee's own qualifier into the ambient, and return the result type.
+    /// Shared tail of a call (direct call, dot-call, pipe, default-value helper
+    /// call, `resume`, `with`, a method spelling via `call_method`, or the one
+    /// use of a handler clause): unwrap a continuation value if needed, check
+    /// arity, fit each argument into its parameter, link the callee's effect
+    /// row with the ambient row, add the callee's own qualifier into the
+    /// ambient, and return the result type.
     fn finish_call(
         &mut self,
         call_id: Option<NodeId>,

@@ -20,7 +20,7 @@ pub use checks::*;
 pub use laws::{is_law_fn, law_of};
 pub use model::*;
 pub(crate) use sugar::{match_args, needs_match, ArgMatch, Slot};
-pub use sugar::{default_value_name, is_synthetic_name, DEFAULT_PREFIX};
+pub use sugar::{default_value_name, is_synthetic_name, split_default_helper_name, DEFAULT_PREFIX};
 pub use walk::check_type_names;
 
 pub const STD_MODULE: &str = "std";

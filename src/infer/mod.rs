@@ -2109,10 +2109,9 @@ impl<'r> Infer<'r> {
                 // from its body (D1 within the module); `total fn` adds
                 // none and D1 must prove termination.
                 let total = r.must_finish(f).is_some();
-                let is_default = di.name.starts_with(crate::resolve::DEFAULT_PREFIX);
-                let boundary_pub = di.is_pub || di.vis.is_pkg_visible();
-                let div_infer = !self.labels_off() && !total && (!boundary_pub || is_default);
-                if !self.labels_off() && !total && ((boundary_pub && !is_default) || scc_div) {
+                let declares_loop = r.declares_that_it_may_loop(d);
+                let div_infer = !self.labels_off() && !total && !declares_loop;
+                if !self.labels_off() && !total && (declares_loop || scc_div) {
                     if !row.row_parts().0.iter().any(|(l, _)| l == DIVERGE) {
                         row = Ty::RowExt(DIVERGE.into(), vec![], Box::new(row));
                     }

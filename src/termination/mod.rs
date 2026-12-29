@@ -21,7 +21,7 @@ use crate::infer::{
 };
 use crate::resolve::{
     type_invariants, DefKind, ImplInfo, LoadedModule, MustFinish, Resolved, TraitInfo, ValueRef,
-    DEFAULT_PREFIX, STD_MODULE,
+    STD_MODULE,
 };
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{Kind, Pred, Scheme, Ty, DIVERGE};
@@ -167,10 +167,6 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         let line = sources.get(def.source).line_col(def.span.start).line;
         match def.kind {
             DefKind::Fn => {
-                if def.name.starts_with(DEFAULT_PREFIX) {
-                    out.unsupported.push(Unsupported::new("default_param", line));
-                    continue;
-                }
                 let Some(f) = r.fn_decl(def.id) else {
                     out.unsupported.push(Unsupported::new("missing_fn_decl", line));
                     continue;
@@ -343,11 +339,12 @@ fn spec_of_def<'a>(
             let is_total = r.must_finish(f).is_some();
             let owner = match walked {
                 WalkedDef::ImplMethod { tr, .. } => OwnerKind::method(&tr.name, &f.name),
-                _ => OwnerKind::Fn(f.name.clone()),
+                _ => OwnerKind::default_of_helper(&f.name)
+                    .unwrap_or_else(|| OwnerKind::Fn(f.name.clone())),
             };
             let implicit_seed = (matches!(walked, WalkedDef::Fn(..))
                 && !is_total
-                && (di.is_pub || di.vis.is_pkg_visible()))
+                && r.declares_that_it_may_loop(d))
             .then_some(SeedInfo {
                 kind: SeedKind::PubFn,
                 source: di.source,
