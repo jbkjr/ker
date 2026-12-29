@@ -503,6 +503,7 @@ impl OpMod {
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpSig {
     pub name: String,
+    pub name_span: Span,
     pub params: Vec<(String, TypeExpr)>,
     pub ret: TypeExpr,
     pub row: Option<RowExpr>,

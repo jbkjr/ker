@@ -8400,6 +8400,41 @@ fn trait_default_bodies_and_local_marks_in_methods() {
 }
 
 #[test]
+fn trait_method_reports_use_method_name_line() {
+    let default_body = "\
+trait Run[a] {
+  total
+  fn
+  run(x: a) -> Int { while false {}; 1 }
+}
+";
+    let (_, s) = check_labels_off(default_body);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
+    let o = &s.objections[0];
+    assert_eq!(o.owner_name(), "Run.run");
+    assert_eq!(o.owner_line, 4);
+    assert_eq!(o.seed.kind, SeedKind::While);
+    assert_eq!(o.seed_line, 4);
+
+    let non_total_sig = "\
+trait Run[a] {
+  fn
+  run(x: a) -> Int
+}
+total fn go(x: a) -> Int where Run[a] { run(x) }
+";
+    let (_, s) = check_labels_off(non_total_sig);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
+    let o = &s.objections[0];
+    assert_eq!(o.owner_name(), "go");
+    assert_eq!(o.owner_line, 5);
+    assert_eq!(o.seed.kind, SeedKind::TraitMethod);
+    assert_eq!(o.seed_line, 3);
+}
+
+#[test]
 fn impl_declared_type_at_parameters_and_results() {
     assert_objection(
         "trait Ta[a] { total fn ta(x: a, k: () -> Int) -> Int }\nimpl Ta[Int] { fn ta(x, k) { k() } }\n",

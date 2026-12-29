@@ -1114,7 +1114,7 @@ impl<'a> Parser<'a> {
     /// An effect operation or trait method signature. `start` is where its
     /// attributes / modifier began.
     fn op_sig(&mut self, start: usize, attrs: Vec<Attr>, modifier: Option<OpMod>, is_total: bool) -> PResult<OpSig> {
-        let (name, _) = self.expect_lower("for an operation name")?;
+        let (name, name_span) = self.expect_lower("for an operation name")?;
         self.expect(&Tok::LParen, "after the operation name")?;
         let mut params = Vec::new();
         let mut defaults = Vec::new();
@@ -1139,7 +1139,7 @@ impl<'a> Parser<'a> {
         self.expect(&Tok::Arrow, "before the result type")?;
         let ret = self.ty()?;
         let row = if self.eat(&Tok::Bang) { Some(self.row()?) } else { None };
-        Ok(OpSig { name, params, ret, row, span: Span::new(start, self.prev_end()), modifier, attrs, is_total, default_body: None, defaults })
+        Ok(OpSig { name, name_span, params, ret, row, span: Span::new(start, self.prev_end()), modifier, attrs, is_total, default_body: None, defaults })
     }
 
     /// `ctl` / `multi` before an operation name. Bare is call-like
@@ -3083,6 +3083,35 @@ test "p" (xs: Array[Int]) { len(xs) >= 0 }
 "#,
         );
         assert_eq!(m.items.len(), 7);
+    }
+
+    #[test]
+    fn op_sig_records_name_span_for_methods_and_operations() {
+        let src = "\
+trait Run[a] {
+  @tco
+  total
+  fn
+  run(x: a) -> Int { 1 }
+}
+effect Yield {
+  ctl yield_val(x: Int) -> Int
+}
+";
+        let m = parse_ok(src);
+        let ItemKind::Trait(t) = &m.items[0].kind else { panic!("expected trait") };
+        let meth = &t.methods[0];
+        assert_eq!(meth.name, "run");
+        assert_eq!(&src[meth.name_span.start..meth.name_span.end], "run");
+        assert!(meth.name_span.start > meth.span.start);
+        assert!(meth.name_span.end < meth.span.end);
+
+        let ItemKind::Effect(e) = &m.items[1].kind else { panic!("expected effect") };
+        let op = &e.ops[0];
+        assert_eq!(op.name, "yield_val");
+        assert_eq!(&src[op.name_span.start..op.name_span.end], "yield_val");
+        assert!(op.name_span.start > op.span.start);
+        assert!(op.name_span.end < op.span.end);
     }
 
     #[test]

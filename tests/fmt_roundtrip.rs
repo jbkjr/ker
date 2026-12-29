@@ -332,6 +332,7 @@ fn strip_op_sig(op: &mut ast::OpSig) {
     if let Some(r) = &mut op.row {
         strip_row(r);
     }
+    op.name_span = Span::new(0, 0);
     op.span = Span::new(0, 0);
     for a in &mut op.attrs {
         a.span = Span::new(0, 0);
