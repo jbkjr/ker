@@ -10461,6 +10461,58 @@ impl Emit[Int] { fn emit(x: Int) -> Int ! Throw[total () -> Int] { throw(spin) }
 }
 
 #[test]
+fn impl_method_written_row_differing_from_trait_reports_shape_mismatch() {
+    // An effect left out of a closed or open row reports `written_shape_mismatch`.
+    let left_out_closed = "\
+effect E1 { op1() -> Int }
+effect E2 { op2() -> Int }
+trait Both[a] { total fn run(x: a) -> Int ! {E1, E2} }
+impl Both[Int] { fn run(x: Int) -> Int ! {E1} { op1() } }
+";
+    assert_eq!(reports(left_out_closed), [("written_shape_mismatch", 4)]);
+
+    let left_out_open = "\
+effect E1 { op1() -> Int }
+effect E2 { op2() -> Int }
+trait Both[a] { total fn run(x: a) -> Int ! {E1, E2 | e} }
+impl Both[Int] { fn run(x: Int) -> Int ! {E1 | e} { op1() } }
+";
+    assert_eq!(reports(left_out_open), [("written_shape_mismatch", 4)]);
+
+    // Effects written in another order report `written_shape_mismatch`, both for
+    // distinct effect names and for same-named labels with swapped type arguments.
+    let reordered_names = "\
+effect E1 { op1() -> Int }
+effect E2 { op2() -> Int }
+trait Both[a] { total fn run(x: a) -> Int ! {E1, E2} }
+impl Both[Int] { fn run(x: Int) -> Int ! {E2, E1} { op1() + op2() } }
+";
+    assert_eq!(reports(reordered_names), [("written_shape_mismatch", 4)]);
+
+    let reordered_same_name = "\
+effect Call[f] { call(cb: f) -> Int }
+trait Pair[a] { total fn run(x: a, y: b, z: c) -> Int ! {Call[total () -> b], Call[() -> c]} }
+impl Pair[Int] { fn run(x: Int, y: b, z: c) -> Int ! {Call[() -> c], Call[total () -> b]} { call(fn() { y }) } }
+";
+    assert_eq!(reports(reordered_same_name), [("written_shape_mismatch", 3)]);
+
+    // An effect named twice reports `written_shape_mismatch`.
+    let repeated = "\
+effect E1 { op1() -> Int }
+trait Once[a] { total fn run(x: a) -> Int ! {E1} }
+impl Once[Int] { fn run(x: Int) -> Int ! {E1, E1} { op1() } }
+";
+    assert_eq!(reports(repeated), [("written_shape_mismatch", 3)]);
+
+    let repeated_dropping_other = "\
+effect Call[f] { call(cb: f) -> Int }
+trait Pair[a] { total fn run(x: a, y: b, z: c) -> Int ! {Call[() -> b], Call[() -> c]} }
+impl Pair[Int] { fn run(x: Int, y: b, z: c) -> Int ! {Call[() -> b], Call[() -> b]} { call(fn() { y }) } }
+";
+    assert_eq!(reports(repeated_dropping_other), [("written_shape_mismatch", 3)]);
+}
+
+#[test]
 fn asserts_in_methods_and_tests_calling_program_impl_methods() {
     use ker::termination::judge::{CheckKind, OwnerKind};
 

@@ -720,6 +720,149 @@ pub fn qualify_effect_row(
     Ok(ERow { labels: elabels, tail: qtail })
 }
 
+/// Whether `wr` matches `row` label for label in order (after dropping ignored
+/// labels), with the same label count, names, and argument types. Used for an
+/// impl method's written row against its trait's declared row so a method that
+/// omits, reorders, or repeats labels never pairs a written label with a
+/// different effect by position.
+pub fn written_row_matches_exact(r: &Resolved, t: &Typed, row: &Ty, wr: &WrittenRow) -> bool {
+    written_row_matches_shape(r, t, row, wr, true)
+}
+
+fn written_row_matches_shape(
+    r: &Resolved,
+    t: &Typed,
+    row: &Ty,
+    wr: &WrittenRow,
+    exact: bool,
+) -> bool {
+    let (mut labels, tail) = zonk_ty(t, row).row_parts();
+    labels.retain(|(l, _)| !is_ignored_effect_label(r, l));
+    if exact {
+        if labels.len() != wr.labels.len() {
+            return false;
+        }
+    } else if labels.len() < wr.labels.len()
+        || (wr.tail.is_none() && labels.len() > wr.labels.len())
+    {
+        return false;
+    }
+    for ((l, args), (wl, wargs)) in labels.iter().zip(&wr.labels) {
+        if l != wl || args.len() != wargs.len() {
+            return false;
+        }
+        if !args.iter().zip(wargs).all(|(a, wa)| written_arg_matches_ty(r, t, a, wa)) {
+            return false;
+        }
+    }
+    if exact {
+        if let Some(wtail) = &wr.tail {
+            let ztail = zonk_ty(t, wtail);
+            if ztail.has_error() || identity(&ztail) != identity(&tail) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn written_arg_matches_ty(r: &Resolved, t: &Typed, ty: &Ty, warg: &WrittenArg) -> bool {
+    match warg {
+        WrittenArg::Ty(wty) => written_ty_matches_ty(r, t, ty, wty),
+        WrittenArg::Row(wt) => {
+            let zw = zonk_ty(t, wt);
+            let zt = zonk_ty(t, ty);
+            !zw.has_error() && !zt.has_error() && identity(&zw) == identity(&zt)
+        }
+    }
+}
+
+fn written_ty_matches_ty(r: &Resolved, t: &Typed, ty: &Ty, wty: &WrittenTy) -> bool {
+    let zt = zonk_ty(t, ty);
+    if zt.has_error() {
+        return false;
+    }
+    match wty {
+        WrittenTy::Var(wt) | WrittenTy::Opaque(wt) => {
+            let zw = zonk_ty(t, wt);
+            !zw.has_error() && identity(&zw) == identity(&zt)
+        }
+        WrittenTy::Infer => false,
+        WrittenTy::Tuple(ws) if ws.is_empty() => {
+            matches!(&zt, Ty::Con(TyCon::Unit, _)) || matches!(&zt, Ty::Tuple(ts) if ts.is_empty())
+        }
+        WrittenTy::Tuple(ws) => match &zt {
+            Ty::Tuple(ts) if ts.len() == ws.len() => {
+                ts.iter().zip(ws).all(|(a, b)| written_ty_matches_ty(r, t, a, b))
+            }
+            _ => false,
+        },
+        WrittenTy::Con(TyCon::Unit, _) => {
+            matches!(&zt, Ty::Con(TyCon::Unit, _)) || matches!(&zt, Ty::Tuple(ts) if ts.is_empty())
+        }
+        WrittenTy::Con(wc, wargs) => match &zt {
+            Ty::Con(c, args) if c == wc && args.len() == wargs.len() => {
+                args.iter().zip(wargs).all(|(a, wa)| written_arg_matches_ty(r, t, a, wa))
+            }
+            _ => false,
+        },
+        WrittenTy::Fn { params: wp, ret: wr, row: wrow, .. } => match &zt {
+            Ty::Fn(ps, rt, row) if ps.len() == wp.len() => {
+                if !ps.iter().zip(wp).all(|(p, wp)| written_ty_matches_ty(r, t, p, wp)) {
+                    return false;
+                }
+                if !written_ty_matches_ty(r, t, rt, wr) {
+                    return false;
+                }
+                match wrow {
+                    Some(wr_inner) => written_row_matches_shape(r, t, row, wr_inner, false),
+                    None => {
+                        let (mut labels, tail) = zonk_ty(t, row).row_parts();
+                        labels.retain(|(l, _)| !is_ignored_effect_label(r, l));
+                        labels.is_empty() && matches!(tail, Ty::RowEmpty)
+                    }
+                }
+            }
+            _ => false,
+        },
+        WrittenTy::Record { fields, rest } => match &zt {
+            Ty::Record(row) => {
+                let (rlabels, rtail) = row.row_parts();
+                let mut rmap: HashMap<&str, &Ty> = HashMap::with_capacity(rlabels.len());
+                for (label, args) in &rlabels {
+                    if args.len() != 1 || rmap.insert(label.as_str(), &args[0]).is_some() {
+                        return false;
+                    }
+                }
+                for (name, wft) in fields {
+                    let key = field_label(name);
+                    let Some(ft) = rmap.remove(key.as_str()) else {
+                        return false;
+                    };
+                    if !written_ty_matches_ty(r, t, ft, wft) {
+                        return false;
+                    }
+                }
+                match rest {
+                    None => rmap.is_empty() && matches!(rtail, Ty::RowEmpty),
+                    Some(wrest) => {
+                        let zw = zonk_ty(t, wrest);
+                        if zw.has_error() {
+                            return false;
+                        }
+                        let mut rem = rtail;
+                        for (label, ft) in rmap {
+                            rem = Ty::RowExt(label.to_string(), vec![ft.clone()], Box::new(rem));
+                        }
+                        identity(&zw) == identity(&rem)
+                    }
+                }
+            }
+            _ => false,
+        },
+    }
+}
+
 /// What a list of type arguments belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArgsOf {

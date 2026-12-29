@@ -32,8 +32,9 @@ use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::judge::{CheckKind, OwnerKind};
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, head_ty, identity,
-    is_ignored_effect_label, qualify_args, qualify_effect_row, qualify_ty, zonk_ty, zonk_tys,
-    ArgsOf, Dir, ELabel, ERow, OpSlot, QArg, QArgs, QRow, QTy, QualCtx, UseArgs,
+    is_ignored_effect_label, qualify_args, qualify_effect_row, qualify_ty,
+    written_row_matches_exact, zonk_ty, zonk_tys, ArgsOf, Dir, ELabel, ERow, OpSlot, QArg, QArgs,
+    QRow, QTy, QualCtx, UseArgs,
 };
 use super::sub::{link_effect_row, sub, sub_effect_row, AmbientRow};
 use super::summary::{
@@ -419,6 +420,13 @@ pub fn prepare_callable(
         SpecRow::Of(erow) => Rc::clone(erow),
         SpecRow::Own(row_ty) => {
             let row_span = written_row.map(|(_, sp)| sp).unwrap_or(spec.name_span);
+            if let Some((wr, _)) = written_row {
+                if matches!(spec.origin, SummaryOrigin::Def(d) if r.def(d).kind == DefKind::ImplMethod)
+                    && !written_row_matches_exact(r, t, row_ty, wr)
+                {
+                    return Err(Unsupported::new("written_shape_mismatch", line_of(row_span)));
+                }
+            }
             let mut ctx = QualCtx {
                 r,
                 t,
