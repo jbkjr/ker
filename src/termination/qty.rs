@@ -220,7 +220,7 @@ pub fn con_param_dir(con: TyCon, idx: usize, param_flow: &[Vec<ParamFlow>]) -> D
 /// Qualified record row mirroring a zonked record row (`Ty::RowExt` /
 /// `Ty::RowEmpty` / row tail parameter). Field keys keep the `field_label`
 /// prefix (`.x`) used by `Ty::Record`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QRow {
     pub fields: BTreeMap<String, QTy>,
     pub tail: Option<u32>,
@@ -279,7 +279,7 @@ impl QRow {
 }
 
 /// An effect label with arguments (nodes and recorded type identities).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ELabel {
     pub effect: EffectId,
     pub args: QArgs,
@@ -287,7 +287,7 @@ pub struct ELabel {
 
 /// An effect row: its unnamed labels that carry arguments, innermost first,
 /// and its open row variable parameter index if any.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ERow {
     pub labels: Vec<ELabel>,
     pub tail: Option<u32>,
@@ -339,7 +339,7 @@ impl ERow {
 
 /// One argument of a qualified type constructor (`QTy::Con`) or effect label,
 /// classified by parameter kind.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QArg {
     Ty(QTy),
     EffectRow(QId, Rc<ERow>),
@@ -364,7 +364,7 @@ impl QArg {
 
 /// Type arguments: a node for each, and the recorded type identity each was
 /// read from.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QArgs {
     pub nodes: Vec<QArg>,
     /// `QualCtx::recorded` of each argument. In the type of a named handler the
@@ -435,7 +435,7 @@ fn instantiate_tys(tys: &Rc<[Ty]>, use_args: &UseArgs) -> Rc<[Ty]> {
 ///
 /// Function type occurrences always carry their own [`QId`] allocated per
 /// source occurrence, never keyed by inference unification variables.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QTy {
     /// Primitive or non-function value with no embedded qualifiers.
     Plain,

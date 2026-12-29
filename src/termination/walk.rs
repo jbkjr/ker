@@ -25,7 +25,8 @@ use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{field_label, label_base, Kind, Scheme, Ty, TyCon};
 
 use super::goals::{
-    meet_goals, names_fn_in_bounds, scheme_goals, use_args_to_qargs, Goal, GoalState,
+    goal_proved_in_scope, meet_goals, names_fn_in_bounds, scheme_goals, scheme_scope_bounds,
+    ty_has_var, use_args_to_qargs, Goal, GoalState,
 };
 use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::judge::{CheckKind, OwnerKind};
@@ -255,6 +256,8 @@ pub struct CallableSpec<'a> {
     /// Quantified variables owned by this callable: `(body_var, param_idx, kind)`.
     pub own_params: Vec<(Option<Ty>, u32, Kind)>,
     pub next_param_idx: u32,
+    /// Trait bounds introduced by this callable's scheme in body-variable space.
+    pub scope_bounds: Vec<(TraitId, Ty)>,
     /// Watermark below which nodes are captured outer nodes (`2` for top-level
     /// definitions, `g.len()` before preparation for local callables).
     pub capture_mark: u32,
@@ -535,6 +538,7 @@ pub struct BodyWalker<'a> {
     pub active_local_fns: HashMap<CallableId, NodeId>,
     pub gen_map: HashMap<Ty, u32>,
     pub next_param_idx: u32,
+    pub scope_bounds: Vec<(TraitId, Ty)>,
     pub ambient: QId,
     pub ambient_row: AmbientRow,
     pub ret_target: QTy,
@@ -580,6 +584,7 @@ impl<'a> BodyWalker<'a> {
             active_local_fns: HashMap::new(),
             gen_map: HashMap::new(),
             next_param_idx: 0,
+            scope_bounds: Vec::new(),
             ambient: QId::FINISHES,
             ambient_row: AmbientRow::default(),
             ret_target: QTy::Plain,
@@ -748,6 +753,8 @@ impl<'a> BodyWalker<'a> {
         let saved_must_finish = self.must_finish;
         let saved_gen_map = std::mem::replace(&mut self.gen_map, prep.gen_map.clone());
         let saved_next_param = self.next_param_idx;
+        let saved_bounds_len = self.scope_bounds.len();
+        self.scope_bounds.extend(spec.scope_bounds.iter().cloned());
 
         self.current_callable = Some(cid);
         for slot in &self.group.callables[cid.0].slots {
@@ -800,7 +807,21 @@ impl<'a> BodyWalker<'a> {
                 let (body_qty, body_span) = match spec.body {
                     SpecBody::Block(b) => (self.walk_block(b), b.span),
                     SpecBody::Rest(b, start) => (self.walk_block_from(b, start), b.span),
-                    SpecBody::Expr(ex) => (self.walk_expr(ex), ex.span),
+                    SpecBody::Expr(ex) => {
+                        let qty = if matches!(
+                            spec.owner,
+                            OwnerKind::Check { kind: CheckKind::Assert, .. }
+                        ) {
+                            if let ExprKind::Binary(BinOp::Eq, lhs, rhs) = &ex.kind {
+                                self.walk_assert_eq(ex, lhs, rhs)
+                            } else {
+                                self.walk_expr(ex)
+                            }
+                        } else {
+                            self.walk_expr(ex)
+                        };
+                        (qty, ex.span)
+                    }
                 };
                 self.fit(&body_qty, &prep.ret, EdgeWhy::Ret(body_span), body_span);
             }
@@ -836,6 +857,7 @@ impl<'a> BodyWalker<'a> {
         self.must_finish = saved_must_finish;
         self.gen_map = saved_gen_map;
         self.next_param_idx = saved_next_param;
+        self.scope_bounds.truncate(saved_bounds_len);
     }
 
     /// Shared preparation, registration, and body walk for any local callable
@@ -1063,6 +1085,7 @@ impl<'a> BodyWalker<'a> {
             loop_owner: Some(LoopOwner::Check(e.id)),
             own_params: Vec::new(),
             next_param_idx: self.next_param_idx,
+            scope_bounds: Vec::new(),
             capture_mark: self.g.len(),
             returns: Returns::Check,
             shares_sink: None,
@@ -1326,6 +1349,7 @@ impl<'a> BodyWalker<'a> {
             loop_owner: Some(LoopOwner::With(expr.id)),
             own_params: Vec::new(),
             next_param_idx: self.next_param_idx,
+            scope_bounds: Vec::new(),
             capture_mark: self.g.len(),
             returns: Returns::Enclosing,
             shares_sink: None,
@@ -2105,6 +2129,7 @@ impl<'a> BodyWalker<'a> {
             loop_owner: Some(LoopOwner::Lambda(lam_expr.id)),
             own_params: Vec::new(),
             next_param_idx: self.next_param_idx,
+            scope_bounds: Vec::new(),
             capture_mark: self.g.len(),
             returns: Returns::Own,
             shares_sink: None,
@@ -2134,14 +2159,23 @@ impl<'a> BodyWalker<'a> {
         };
 
         let mut own_params = Vec::new();
+        let mut local_gvs = Vec::new();
         let mut next_param_idx = self.next_param_idx;
         if let Some(gens) = self.t.local_schemes.get(&f.id) {
             for &var_id in gens {
                 let kind = self.t.subst.var_kind(var_id);
-                own_params.push((Some(zonk_ty(self.t, &Ty::Var(var_id))), next_param_idx, kind));
+                let var_ty = zonk_ty(self.t, &Ty::Var(var_id));
+                local_gvs.push(var_ty.clone());
+                own_params.push((Some(var_ty), next_param_idx, kind));
                 next_param_idx += 1;
             }
         }
+        let scope_bounds = self
+            .t
+            .local_fn_schemes
+            .get(&f.id)
+            .map(|sc| scheme_scope_bounds(self.r, self.t, sc, &local_gvs))
+            .unwrap_or_default();
 
         let is_total = self.r.must_finish(f).is_some();
         let implicit_seed = (!is_total).then_some(SeedInfo {
@@ -2173,6 +2207,7 @@ impl<'a> BodyWalker<'a> {
             loop_owner: Some(LoopOwner::LocalFn(f.id)),
             own_params,
             next_param_idx,
+            scope_bounds,
             capture_mark: self.g.len(),
             returns: Returns::Own,
             shares_sink: None,
@@ -3193,29 +3228,133 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    fn walk_compare(
+        &mut self,
+        e: &Expr,
+        op: BinOp,
+        lhs: (QTy, Span),
+        rhs: (QTy, Span),
+    ) -> Option<Ty> {
+        // Both sides have the one type they were compared at.
+        let Some(Ty::Fn(sides, _, _)) = self.t.insts.get(&e.id).map(|inst| &inst.ty) else {
+            self.note_unsupported("op_missing_trait_inst", e.span);
+            return None;
+        };
+        let (tr, method) =
+            if matches!(op, BinOp::Eq | BinOp::Ne) { ("Eq", "eq") } else { ("Ord", "cmp") };
+        let operands = [lhs, rhs];
+        self.call_std_method(
+            tr,
+            method,
+            &sides[..1],
+            &operands,
+            Some(e.id),
+            Some((e.id, UseAt::Expr)),
+            e.span,
+        );
+        Some(sides[0].clone())
+    }
+
+    /// Walk `x == y` at the top of an `assert`, meeting its `Eq` goal and
+    /// applying [`Self::meet_assert_eq_ord`] for the key `Ord` that `Dict`
+    /// equality assertions may run.
+    fn walk_assert_eq(&mut self, e: &Expr, lhs: &Expr, rhs: &Expr) -> QTy {
+        let lq = self.walk_expr(lhs);
+        let rq = self.walk_expr(rhs);
+        if let Some(cmp_ty) =
+            self.walk_compare(e, BinOp::Eq, (lq.clone(), lhs.span), (rq.clone(), rhs.span))
+        {
+            self.meet_assert_eq_ord(
+                e,
+                (&lq, lhs.span),
+                (&rq, rhs.span),
+                &cmp_ty,
+                Some((e.id, UseAt::Expr)),
+            );
+        }
+        QTy::Plain
+    }
+
+    /// Meet the `Ord` goal of a `Dict` key at an `assert x == y`:
+    /// - When the compared type is a prelude `Dict` whose key type holds no
+    ///   type variable, or a bound in scope gives `Ord` for that key type,
+    ///   meet `Ord` of the key as proved through [`Self::meet_dict_key_goal`].
+    /// - Otherwise, when the compared type is a type variable or a prelude
+    ///   `Dict` whose key type holds one, ask `Ord` as unproved (unless a
+    ///   bound in scope gives `Ord` for the compared variable).
+    /// - Any other compared type (including a `Dict` nested in a tuple,
+    ///   record, or `Option`) needs no extra `Ord` goal.
+    fn meet_assert_eq_ord(
+        &mut self,
+        e: &Expr,
+        lhs: (&QTy, Span),
+        rhs: (&QTy, Span),
+        cmp_ty: &Ty,
+        proof_key: Option<(NodeId, UseAt)>,
+    ) {
+        let cmp_ty = zonk_ty(self.t, cmp_ty);
+        match &cmp_ty {
+            Ty::Con(TyCon::Adt(tid), _) if is_prelude_dict(self.r, *tid) => {
+                let Some(key_ty) = self.dict_key_ty(&cmp_ty, e.span) else {
+                    return;
+                };
+                let Some(ord) = self.r.trait_named("Ord") else {
+                    self.note_unsupported("missing_trait_method", e.span);
+                    return;
+                };
+                let proved = !ty_has_var(&key_ty)
+                    || goal_proved_in_scope(self.r, self.t, ord, &key_ty, &self.scope_bounds);
+                if proved {
+                    let prev_unsup = self.unsupported.len();
+                    let key_qty = self.qualify(&key_ty, None, e.span);
+                    if self.unsupported.len() > prev_unsup {
+                        return;
+                    }
+                    for (side_q, side_span) in [lhs, rhs] {
+                        if let QTy::Con { con: TyCon::Adt(_), args } = side_q {
+                            if let Some((side_key, _)) = self.dict_key_val(args, side_span) {
+                                self.fit(
+                                    &side_key,
+                                    &key_qty,
+                                    EdgeWhy::DictKey(side_span),
+                                    side_span,
+                                );
+                            }
+                        }
+                    }
+                    self.meet_dict_key_goal(&key_ty, &key_qty, proof_key, e.span);
+                } else {
+                    match self.goals.may_run_marked_unproved(self.r, self.t, ord, &key_ty) {
+                        Ok(true) => self.note_unsupported("derived_fn_instance", e.span),
+                        Ok(false) => {}
+                        Err(kind) => self.note_unsupported(kind, e.span),
+                    }
+                }
+            }
+            Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) => {
+                let Some(ord) = self.r.trait_named("Ord") else {
+                    self.note_unsupported("missing_trait_method", e.span);
+                    return;
+                };
+                if !goal_proved_in_scope(self.r, self.t, ord, &cmp_ty, &self.scope_bounds) {
+                    match self.goals.may_run_marked_unproved(self.r, self.t, ord, &cmp_ty) {
+                        Ok(true) => self.note_unsupported("derived_fn_instance", e.span),
+                        Ok(false) => {}
+                        Err(kind) => self.note_unsupported(kind, e.span),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn walk_binary(&mut self, e: &Expr, op: BinOp, lhs: &Expr, rhs: &Expr) -> QTy {
         let lq = self.walk_expr(lhs);
         let rq = self.walk_expr(rhs);
         match op {
             BinOp::And | BinOp::Or | BinOp::Mod => QTy::Plain,
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                // Both sides have the one type they were compared at.
-                let Some(Ty::Fn(sides, _, _)) = self.t.insts.get(&e.id).map(|inst| &inst.ty) else {
-                    self.note_unsupported("op_missing_trait_inst", e.span);
-                    return QTy::Plain;
-                };
-                let (tr, method) =
-                    if matches!(op, BinOp::Eq | BinOp::Ne) { ("Eq", "eq") } else { ("Ord", "cmp") };
-                let operands = [(lq, lhs.span), (rq, rhs.span)];
-                self.call_std_method(
-                    tr,
-                    method,
-                    &sides[..1],
-                    &operands,
-                    Some(e.id),
-                    Some((e.id, UseAt::Expr)),
-                    e.span,
-                );
+                let _ = self.walk_compare(e, op, (lq, lhs.span), (rq, rhs.span));
                 QTy::Plain
             }
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Concat => {
@@ -3657,6 +3796,7 @@ impl<'a> BodyWalker<'a> {
                 loop_owner: None,
                 own_params: Vec::new(),
                 next_param_idx: self.next_param_idx,
+                scope_bounds: Vec::new(),
                 capture_mark: self.g.len(),
                 returns: Returns::Enclosing,
                 shares_sink: Some(self.must_finish),
@@ -3724,6 +3864,7 @@ impl<'a> BodyWalker<'a> {
                 loop_owner: None,
                 own_params: Vec::new(),
                 next_param_idx: self.next_param_idx,
+                scope_bounds: Vec::new(),
                 capture_mark,
                 returns: Returns::Enclosing,
                 shares_sink: Some(self.must_finish),
@@ -3987,7 +4128,7 @@ impl<'a> BodyWalker<'a> {
         let Some(iter_ty) = self.expr_ty(iter.id, iter.span) else {
             return QTy::Plain;
         };
-        let elem_qty = match &iter_ty {
+        let (elem_qty, finite_collection) = match &iter_ty {
             Ty::Error => {
                 self.note_unsupported("error_type", iter.span);
                 return QTy::Plain;
@@ -3996,25 +4137,8 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("row_in_value_position", iter.span);
                 return QTy::Plain;
             }
-            Ty::Con(TyCon::Array, _) => match iter_qty {
-                QTy::Array(el) => {
-                    let elem = *el;
-                    if let Some(tr) = self.r.trait_named("Iterable") {
-                        let goal = Goal {
-                            tr,
-                            ty: zonk_ty(self.t, &iter_ty),
-                            at: QTy::Array(Box::new(elem.clone())),
-                            assoc: vec![("Item".to_string(), elem.clone())],
-                        };
-                        self.meet_goals(
-                            vec![goal],
-                            self.must_finish,
-                            Some((e.id, UseAt::Expr)),
-                            e.span,
-                        );
-                    }
-                    elem
-                }
+            Ty::Con(TyCon::Array, _) => match &iter_qty {
+                QTy::Array(el) => ((**el).clone(), Some(iter_qty)),
                 QTy::Plain
                 | QTy::Param(_)
                 | QTy::Fn { .. }
@@ -4027,44 +4151,18 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 }
             },
-            Ty::Con(TyCon::Adt(tid), _) => {
-                if prelude_finite_collection(self.r, *tid).is_some() {
-                    let Some(raw_item_ty) = self.t.for_items.get(&e.id) else {
-                        self.note_unsupported("missing_for_item", e.span);
-                        return QTy::Plain;
-                    };
-                    // `for_items` is not resolved at the end of inference.
-                    let item_ty = zonk_ty(self.t, raw_item_ty);
-                    let item_qty = self.qualify(&item_ty, None, e.span);
-                    if self.unsupported.len() > prev_unsup {
-                        return QTy::Plain;
-                    }
-                    let Some(tr) = self.r.trait_named("Iterable") else {
-                        self.note_unsupported("missing_trait", e.span);
-                        return QTy::Plain;
-                    };
-                    let goal = Goal {
-                        tr,
-                        ty: zonk_ty(self.t, &iter_ty),
-                        at: iter_qty,
-                        assoc: vec![("Item".to_string(), item_qty.clone())],
-                    };
-                    self.meet_goals(
-                        vec![goal],
-                        self.must_finish,
-                        Some((e.id, UseAt::Expr)),
-                        e.span,
-                    );
-                    if self.unsupported.len() > prev_unsup {
-                        return QTy::Plain;
-                    }
-                    item_qty
-                } else {
-                    let Some(elem) = self.walk_for_loop(e, iter, &iter_ty, iter_qty) else {
-                        return QTy::Plain;
-                    };
-                    elem
+            Ty::Con(TyCon::Adt(tid), _) if prelude_finite_collection(self.r, *tid).is_some() => {
+                let Some(raw_item_ty) = self.t.for_items.get(&e.id) else {
+                    self.note_unsupported("missing_for_item", e.span);
+                    return QTy::Plain;
+                };
+                // `for_items` is not resolved at the end of inference.
+                let item_ty = zonk_ty(self.t, raw_item_ty);
+                let item_qty = self.qualify(&item_ty, None, e.span);
+                if self.unsupported.len() > prev_unsup {
+                    return QTy::Plain;
                 }
+                (item_qty, Some(iter_qty))
             }
             Ty::Var(_)
             | Ty::Rigid(_)
@@ -4089,6 +4187,7 @@ impl<'a> BodyWalker<'a> {
                 | TyCon::BF16
                 | TyCon::F16
                 | TyCon::Fin(_)
+                | TyCon::Adt(_)
                 | TyCon::Cont
                 | TyCon::Cap(_)
                 | TyCon::Tensor
@@ -4101,9 +4200,25 @@ impl<'a> BodyWalker<'a> {
                 let Some(elem) = self.walk_for_loop(e, iter, &iter_ty, iter_qty) else {
                     return QTy::Plain;
                 };
-                elem
+                (elem, None)
             }
         };
+        if let Some(at) = finite_collection {
+            let Some(tr) = self.r.trait_named("Iterable") else {
+                self.note_unsupported("missing_trait", e.span);
+                return QTy::Plain;
+            };
+            let goal = Goal {
+                tr,
+                ty: zonk_ty(self.t, &iter_ty),
+                at,
+                assoc: vec![("Item".to_string(), elem_qty.clone())],
+            };
+            self.meet_goals(vec![goal], self.must_finish, Some((e.id, UseAt::Expr)), e.span);
+            if self.unsupported.len() > prev_unsup {
+                return QTy::Plain;
+            }
+        }
         self.bind_pat(pat, &elem_qty);
         if let Some(dc) = &mut self.direct_check {
             dc.loop_depth += 1;

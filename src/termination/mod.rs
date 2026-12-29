@@ -12,30 +12,31 @@ pub mod sub;
 pub mod summary;
 pub mod walk;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::{Block, FnDecl, Invariant, ItemKind, LetDecl, NodeId, OpSig, PropDecl, TestDecl};
 use crate::ids::{DefId, TraitId, TypeId};
 use crate::infer::{
-    answer, builtin_assoc, Answer, By, HandlerPart, LoopOwner, LoopSite, Typed, WrittenArg,
-    WrittenKey, WrittenRow, WrittenTy,
+    answer, Answer, By, HandlerPart, LoopOwner, LoopSite, Typed, WrittenArg, WrittenKey,
+    WrittenRow, WrittenTy,
 };
 use crate::resolve::{
     law_of, type_invariants, DefKind, ImplInfo, LoadedModule, MustFinish, Resolved, TraitInfo,
     ValueRef, STD_MODULE,
 };
 use crate::span::{SourceId, SourceMap, Span};
-use crate::types::{Kind, Pred, Scheme, Ty, TyCon, DIVERGE};
+use crate::types::{label_base, Kind, Pred, Scheme, Ty, TyCon, DIVERGE};
 
 use goals::{
-    builtin_template, check_proof_nets, names_fn_in_bounds, read_impl_assoc, read_impl_head,
-    ty_carries_fn, GoalState,
+    check_proof_nets, names_fn_in_bounds, read_builtin_assoc, read_impl_assoc, read_impl_head,
+    scheme_scope_bounds, ty_carries_fn, GoalState,
 };
 use graph::{EdgeWhy, Graph, LoopReach, QId, SeedInfo, SeedKind, SummaryOrigin};
 use judge::{judge_owner, Objection, OwnerKind};
 use qty::{
-    identity, qualify_args, qualify_ty, zonk_ty, zonk_tys, ArgsOf, QArg, QArgs, QTy, QualCtx,
+    identity, qualify_args, qualify_ty, zonk_ty, zonk_tys, ArgsOf, ERow, QArg, QArgs, QRow, QTy,
+    QualCtx,
 };
 use solve::{close_group, NestedSinks};
 use summary::{init_decl_params, read_method_decl, solve_summary, Summary};
@@ -404,6 +405,7 @@ fn spec_of_def<'a>(
                 loop_owner: Some(LoopOwner::Def(d)),
                 own_params,
                 next_param_idx: sc.kinds.len() as u32,
+                scope_bounds: scheme_scope_bounds(r, t, sc, &gvs),
                 capture_mark: 2,
                 returns: Returns::Own,
                 shares_sink: None,
@@ -443,6 +445,7 @@ fn spec_of_def<'a>(
                 loop_owner: Some(LoopOwner::Def(d)),
                 own_params: Vec::new(),
                 next_param_idx: 0,
+                scope_bounds: Vec::new(),
                 capture_mark: 2,
                 returns: Returns::Own,
                 shares_sink: None,
@@ -504,6 +507,7 @@ fn spec_of_def<'a>(
                 loop_owner: Some(LoopOwner::Def(d)),
                 own_params: Vec::new(),
                 next_param_idx: 0,
+                scope_bounds: Vec::new(),
                 capture_mark: 2,
                 returns: Returns::Own,
                 shares_sink: None,
@@ -557,6 +561,7 @@ fn spec_of_def<'a>(
                 loop_owner: Some(LoopOwner::Default(tr.id, mi)),
                 own_params,
                 next_param_idx: ms.kinds.len() as u32,
+                scope_bounds: scheme_scope_bounds(r, t, ms, &gvs),
                 capture_mark: 2,
                 returns: Returns::Own,
                 shares_sink: None,
@@ -816,11 +821,6 @@ impl<'a> PassCtx<'a> {
             .impl_heads
             .get(&imp.id)
             .ok_or_else(|| Unsupported::new("missing_impl_head", imp_line))?;
-        let _ = self
-            .t
-            .written_impl_heads
-            .get(&imp.id)
-            .ok_or_else(|| Unsupported::new("missing_written_type", imp_line))?;
         let ItemKind::Impl(impl_decl) = &self.r.item(imp.def).kind else {
             return Err(Unsupported::new("missing_impl_decl", imp_line));
         };
@@ -950,38 +950,285 @@ struct ImplDeclCtx<'a> {
     head_sc: &'a Scheme,
 }
 
-/// Overlay any function-carrying `Kind::Type` argument of an owner impl's head
-/// directly from the subtrait impl's already-read written head `head_q`,
-/// preserving the subtrait impl's written marks without linking the two heads.
-fn overlay_matched_type_args(pat: &Ty, q: &QTy, kinds: &[Kind], nodes: &mut [QArg]) {
-    match (pat, q) {
-        (Ty::Gen(i), q) if kinds.get(*i as usize) == Some(&Kind::Type) && q.contains_fn() => {
-            nodes[*i as usize] = QArg::Ty(q.clone());
+/// Record `arg` for parameter `idx` of an owner impl's head, reporting
+/// `owner_head_arg_conflict` if the same parameter is met twice with different
+/// nodes.
+fn bind_matched_arg(
+    idx: u32,
+    expected: Kind,
+    arg: QArg,
+    kinds: &[Kind],
+    matched: &mut [Option<QArg>],
+    line: usize,
+) -> Result<(), Unsupported> {
+    let i = idx as usize;
+    if kinds.get(i) != Some(&expected) {
+        return Err(Unsupported::new("owner_head_shape_mismatch", line));
+    }
+    match &matched[i] {
+        None => {
+            matched[i] = Some(arg);
+            Ok(())
         }
-        (Ty::Con(c1, a1), QTy::Con { con: c2, args: a2 })
-            if c1 == c2 && a1.len() == a2.nodes.len() =>
-        {
-            for (t, qa) in a1.iter().zip(&a2.nodes) {
-                if let QArg::Ty(qt) = qa {
-                    overlay_matched_type_args(t, qt, kinds, nodes);
+        Some(prev) if *prev == arg => Ok(()),
+        Some(_) => Err(Unsupported::new("owner_head_arg_conflict", line)),
+    }
+}
+
+/// Match an owner impl's head `pat` against a subtrait impl's already-read
+/// written head `q`, binding the owner's parameters directly to `q`'s nodes so
+/// written marks on a more specific subtrait head are preserved without
+/// re-qualifying unwritten function types. Reports any shape mismatch or
+/// duplicate variable bound to different nodes.
+fn match_head_args(
+    r: &Resolved,
+    pat: &Ty,
+    q: &QTy,
+    kinds: &[Kind],
+    matched: &mut [Option<QArg>],
+    line: usize,
+) -> Result<(), Unsupported> {
+    match pat {
+        Ty::Gen(i) => bind_matched_arg(*i, Kind::Type, QArg::Ty(q.clone()), kinds, matched, line),
+        Ty::Con(TyCon::Array, a1) => match q {
+            QTy::Array(q_elem) if a1.len() == 1 => {
+                match_head_args(r, &a1[0], q_elem, kinds, matched, line)
+            }
+            _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
+        },
+        Ty::Con(
+            TyCon::Unit
+            | TyCon::Int
+            | TyCon::Float
+            | TyCon::I8
+            | TyCon::I16
+            | TyCon::I32
+            | TyCon::F32
+            | TyCon::U8
+            | TyCon::U16
+            | TyCon::U32
+            | TyCon::U64
+            | TyCon::Char
+            | TyCon::Bytes
+            | TyCon::Never
+            | TyCon::Bool
+            | TyCon::String
+            | TyCon::BF16
+            | TyCon::F16
+            | TyCon::Fin(_),
+            a1,
+        ) => {
+            if a1.is_empty() && matches!(q, QTy::Plain) {
+                Ok(())
+            } else {
+                Err(Unsupported::new("owner_head_shape_mismatch", line))
+            }
+        }
+        Ty::Con(TyCon::Cap(eff), a1) => match q {
+            QTy::Con { con: TyCon::Cap(eff2), args: a2 }
+                if eff == eff2 && a1.len() == a2.nodes.len() + 1 =>
+            {
+                for (t, qa) in a1.iter().zip(&a2.nodes) {
+                    match_head_qarg(r, t, qa, kinds, matched, line)?;
                 }
+                Ok(())
+            }
+            _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
+        },
+        Ty::Con(c1 @ (TyCon::Adt(_) | TyCon::Cont | TyCon::Tensor | TyCon::DynFin), a1) => {
+            match q {
+                QTy::Con { con: c2, args: a2 } if c1 == c2 && a1.len() == a2.nodes.len() => {
+                    for (t, qa) in a1.iter().zip(&a2.nodes) {
+                        match_head_qarg(r, t, qa, kinds, matched, line)?;
+                    }
+                    Ok(())
+                }
+                _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
             }
         }
-        (Ty::Con(TyCon::Array, a1), QTy::Array(q_elem)) if a1.len() == 1 => {
-            overlay_matched_type_args(&a1[0], q_elem, kinds, nodes);
-        }
-        (Ty::Tuple(a1), QTy::Tuple(q_elems)) if a1.len() == q_elems.len() => {
-            for (t, qt) in a1.iter().zip(q_elems) {
-                overlay_matched_type_args(t, qt, kinds, nodes);
+        Ty::Tuple(a1) => {
+            if a1.is_empty() {
+                if matches!(q, QTy::Plain) {
+                    return Ok(());
+                }
+                return Err(Unsupported::new("owner_head_shape_mismatch", line));
+            }
+            match q {
+                QTy::Tuple(q_elems) if a1.len() == q_elems.len() => {
+                    for (t, qt) in a1.iter().zip(q_elems) {
+                        match_head_args(r, t, qt, kinds, matched, line)?;
+                    }
+                    Ok(())
+                }
+                _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
             }
         }
-        (Ty::Fn(p1, r1, _), QTy::Fn { params: p2, ret: r2, .. }) if p1.len() == p2.len() => {
-            for (t, qt) in p1.iter().zip(p2) {
-                overlay_matched_type_args(t, qt, kinds, nodes);
+        Ty::Fn(p1, r1, row1) => match q {
+            QTy::Fn { params: p2, ret: r2, own, row: qrow } if p1.len() == p2.len() => {
+                for (t, qt) in p1.iter().zip(p2) {
+                    match_head_args(r, t, qt, kinds, matched, line)?;
+                }
+                match_head_args(r, r1, r2, kinds, matched, line)?;
+                match_head_effect_row(r, row1, Some(*own), qrow, kinds, matched, line)
             }
-            overlay_matched_type_args(r1, r2, kinds, nodes);
+            _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
+        },
+        Ty::Record(row1) => match q {
+            QTy::Record(qrow) => match_head_record_row(r, row1, qrow, kinds, matched, line),
+            _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
+        },
+        Ty::Var(_) | Ty::Rigid(_) | Ty::RowEmpty | Ty::RowExt(..) | Ty::Error => {
+            Err(Unsupported::new("owner_head_shape_mismatch", line))
         }
-        _ => {}
+    }
+}
+
+fn match_head_qarg(
+    r: &Resolved,
+    pat: &Ty,
+    qa: &QArg,
+    kinds: &[Kind],
+    matched: &mut [Option<QArg>],
+    line: usize,
+) -> Result<(), Unsupported> {
+    match qa {
+        QArg::Ty(qt) => match_head_args(r, pat, qt, kinds, matched, line),
+        QArg::EffectRow(qid, erow) => {
+            match_head_effect_row(r, pat, Some(*qid), erow, kinds, matched, line)
+        }
+        QArg::RecordRow(qrow) => match_head_record_row(r, pat, qrow, kinds, matched, line),
+    }
+}
+
+fn match_head_effect_row(
+    r: &Resolved,
+    pat_row: &Ty,
+    own: Option<QId>,
+    qrow: &Rc<ERow>,
+    kinds: &[Kind],
+    matched: &mut [Option<QArg>],
+    line: usize,
+) -> Result<(), Unsupported> {
+    if let Ty::Gen(i) = pat_row {
+        let Some(qid) = own else {
+            return Err(Unsupported::new("owner_head_shape_mismatch", line));
+        };
+        return bind_matched_arg(
+            *i,
+            Kind::EffectRow,
+            QArg::EffectRow(qid, Rc::clone(qrow)),
+            kinds,
+            matched,
+            line,
+        );
+    }
+    let (labels, tail) = pat_row.row_parts();
+    let arg_labels: Vec<_> = labels
+        .iter()
+        .filter(|(l, args)| !args.is_empty() && !label_base(l).1)
+        .collect();
+    if arg_labels.len() != qrow.labels.len() {
+        return Err(Unsupported::new("owner_head_shape_mismatch", line));
+    }
+    let mut used = vec![false; qrow.labels.len()];
+    for (l, args) in arg_labels {
+        let Some(eff) = r.effect_by_label(l) else {
+            return Err(Unsupported::new("owner_head_shape_mismatch", line));
+        };
+        let candidates: Vec<usize> = qrow
+            .labels
+            .iter()
+            .enumerate()
+            .filter(|&(idx, el)| !used[idx] && el.effect == eff)
+            .map(|(idx, _)| idx)
+            .collect();
+        match candidates.as_slice() {
+            [] => return Err(Unsupported::new("owner_head_shape_mismatch", line)),
+            &[idx] => {
+                let el = &qrow.labels[idx];
+                if args.len() != el.args.nodes.len() {
+                    return Err(Unsupported::new("owner_head_shape_mismatch", line));
+                }
+                for (t, qa) in args.iter().zip(&el.args.nodes) {
+                    match_head_qarg(r, t, qa, kinds, matched, line)?;
+                }
+                used[idx] = true;
+            }
+            _ => {
+                let mut fitting: Vec<(usize, Vec<Option<QArg>>)> = Vec::new();
+                for &idx in &candidates {
+                    let el = &qrow.labels[idx];
+                    if args.len() != el.args.nodes.len() {
+                        continue;
+                    }
+                    let mut trial = matched.to_vec();
+                    let ok = args
+                        .iter()
+                        .zip(&el.args.nodes)
+                        .try_for_each(|(t, qa)| {
+                            match_head_qarg(r, t, qa, kinds, &mut trial, line)
+                        })
+                        .is_ok();
+                    if ok {
+                        fitting.push((idx, trial));
+                    }
+                }
+                if fitting.len() != 1 {
+                    return Err(Unsupported::new("owner_head_shape_mismatch", line));
+                }
+                let (idx, committed) = fitting.pop().unwrap();
+                matched.clone_from_slice(&committed);
+                used[idx] = true;
+            }
+        }
+    }
+    match tail {
+        Ty::RowEmpty if qrow.tail.is_none() => Ok(()),
+        // Open tail behind explicit labels: leave unbound so the caller
+        // qualifies it from `owner_args` under `head_params`.
+        Ty::Gen(i) if kinds.get(i as usize) == Some(&Kind::EffectRow) => Ok(()),
+        _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
+    }
+}
+
+fn match_head_record_row(
+    r: &Resolved,
+    pat_row: &Ty,
+    qrow: &QRow,
+    kinds: &[Kind],
+    matched: &mut [Option<QArg>],
+    line: usize,
+) -> Result<(), Unsupported> {
+    let (labels, tail) = pat_row.row_parts();
+    let mut seen: HashSet<&str> = HashSet::with_capacity(labels.len());
+    for (label, args) in &labels {
+        if args.len() != 1 || !seen.insert(label.as_str()) {
+            return Err(Unsupported::new("owner_head_shape_mismatch", line));
+        }
+        let Some(fq) = qrow.fields.get(label) else {
+            return Err(Unsupported::new("owner_head_shape_mismatch", line));
+        };
+        match_head_args(r, &args[0], fq, kinds, matched, line)?;
+    }
+    match tail {
+        Ty::RowEmpty => {
+            if qrow.tail.is_none() && qrow.fields.len() == seen.len() {
+                Ok(())
+            } else {
+                Err(Unsupported::new("owner_head_shape_mismatch", line))
+            }
+        }
+        Ty::Gen(i) => {
+            let rest_fields: BTreeMap<String, QTy> = qrow
+                .fields
+                .iter()
+                .filter(|(k, _)| !seen.contains(k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let rest = QRow { fields: rest_fields, tail: qrow.tail };
+            bind_matched_arg(i, Kind::RecordRow, QArg::RecordRow(rest), kinds, matched, line)
+        }
+        _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
     }
 }
 
@@ -1052,21 +1299,40 @@ impl<'a> ImplDeclCtx<'a> {
                     .impl_heads
                     .get(&owner_imp)
                     .ok_or_else(|| Unsupported::new("missing_impl_head", method_line))?;
-                let mut owner_qargs = qualify_args(
-                    ArgsOf::ImplHead,
-                    &owner_args,
-                    &owner_head.kinds,
-                    None,
-                    &mut head_ctx,
-                    g,
-                )?;
+                if owner_args.len() != owner_head.kinds.len() {
+                    return Err(Unsupported::new("malformed_impl_head", method_line));
+                }
                 let owner_head_ty = zonk_ty(self.t, &owner_head.ty);
-                overlay_matched_type_args(
+                let mut matched = vec![None; owner_head.kinds.len()];
+                match_head_args(
+                    self.r,
                     &owner_head_ty,
                     head_q,
                     &owner_head.kinds,
-                    &mut owner_qargs.nodes,
-                );
+                    &mut matched,
+                    method_line,
+                )?;
+                let mut nodes = Vec::with_capacity(owner_head.kinds.len());
+                let mut tys = Vec::with_capacity(owner_args.len());
+                for (i, (arg_ty, &kind)) in owner_args.iter().zip(&owner_head.kinds).enumerate() {
+                    let node = match matched[i].take() {
+                        Some(qa) => qa,
+                        None => {
+                            let one = qualify_args(
+                                ArgsOf::ImplHead,
+                                std::slice::from_ref(arg_ty),
+                                &[kind],
+                                None,
+                                &mut head_ctx,
+                                g,
+                            )?;
+                            one.nodes.into_iter().next().unwrap()
+                        }
+                    };
+                    nodes.push(node);
+                    tys.push(head_ctx.recorded(arg_ty));
+                }
+                let owner_qargs = QArgs { nodes, tys: Rc::from(tys) };
                 read_impl_assoc(
                     self.r,
                     self.t,
@@ -1078,28 +1344,19 @@ impl<'a> ImplDeclCtx<'a> {
                     g,
                 )
             }
-            Some(Answer::Builtin(_)) => {
-                let Some((tmpl_ty, at_args)) = builtin_template(&head_ty, head_q) else {
-                    return Err(Unsupported::new("missing_impl_assoc", method_line));
-                };
-                let Some(tmpl_assoc) = builtin_assoc(self.r, owner, name, &tmpl_ty) else {
-                    return Err(Unsupported::new("missing_impl_assoc", method_line));
-                };
-                let concrete = builtin_assoc(self.r, owner, name, &head_ty)
-                    .ok_or_else(|| Unsupported::new("missing_impl_assoc", method_line))?;
-                let mut tmpl_ctx = QualCtx {
-                    r: self.r,
-                    t: self.t,
-                    gen_map: &empty_gen,
-                    must_finish: sink,
-                    source: imp_source,
-                    span: imp_span,
-                    line: method_line,
-                    decl_args: Some(&at_args),
-                };
-                let q_assoc = qualify_ty(&tmpl_assoc, None, &mut tmpl_ctx, g)?;
-                Ok((q_assoc, identity(&concrete)))
-            }
+            Some(Answer::Builtin(_)) => read_builtin_assoc(
+                self.r,
+                self.t,
+                owner,
+                name,
+                &head_ty,
+                head_q,
+                sink,
+                imp_source,
+                imp_span,
+                method_line,
+                g,
+            ),
             Some(Answer::Derived(..)) => Err(Unsupported::new("missing_impl_assoc", method_line)),
             None => Ok((QTy::Plain, Ty::unit())),
         }
