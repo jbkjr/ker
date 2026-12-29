@@ -500,6 +500,9 @@ pub struct DispatchUse {
     /// The inherited trait default methods the use may run, by the impl
     /// that inherits each: `(impl, trait, method index)`.
     pub defaults: Vec<(ImplId, TraitId, u32)>,
+    /// The `derive(Ix)` enums with an invariant that are among the index
+    /// sets the code it runs may list (`Ix`): listing one makes its values.
+    pub lists: Vec<TypeId>,
 }
 
 impl Resolved {

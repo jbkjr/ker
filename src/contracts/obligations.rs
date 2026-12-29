@@ -1066,6 +1066,8 @@ impl<'r> Prover<'r> {
                         return;
                     }
                     self.check_dispatch_obligations(e.span, None, e.id, UseAt::Expr, &[], &[], &[], &Env::new());
+                } else {
+                    self.check_listed(e.span, e.id, UseAt::Expr, &Env::new());
                 }
                 match self.r.fn_decl(*d) {
                     Some(f) => (f, self.r.def(*d).source),
@@ -2247,6 +2249,7 @@ impl<'r> Prover<'r> {
     ) {
         let r = self.r;
         let Some(u) = r.dispatch_at(site_id, at) else { return };
+        self.check_listed(span, site_id, at, env);
         let mut checked_direct = None;
         if let (Some(e), Some(d)) = (call_expr, u.direct) {
             if let Some(f) = r.fn_decl(d) {
@@ -2266,6 +2269,18 @@ impl<'r> Prover<'r> {
             }
             if !r.def(md).is_std && !matches!(r.must_finish(f), Some(MustFinish::ByTrait(_))) {
                 self.check_total_callee(span, f, r.def(md).source);
+            }
+        }
+    }
+
+    /// The use at `id` may list the values of index sets
+    /// ([`crate::resolve::DispatchUse::lists`]), which makes them. An
+    /// invariant of such an enum names no field, so one value stands for all.
+    pub(super) fn check_listed(&mut self, span: Span, id: NodeId, at: UseAt, env: &Env) {
+        let r = self.r;
+        for t in r.dispatch_at(id, at).into_iter().flat_map(|u| &u.lists) {
+            if let Some(&c) = r.ty(*t).ctors.first() {
+                self.check_construct(span, c, &[], env);
             }
         }
     }

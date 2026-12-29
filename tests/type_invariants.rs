@@ -303,6 +303,44 @@ total fn small(xs: Array[Int]) -> Bool { len(xs) < 9 }
     ok("struct P { n: Int, kids: Array[P] }\n  invariant first(kids)\ntotal fn first(ps: Array[P]) -> Bool { if len(ps) > 0 { ps[0].n > 0 } else { true } }\n");
 }
 
+/// An index set whose invariant calls `count`, code that lists index sets
+/// for a caller, and `count`.
+fn index_set(count: &str) -> String {
+    format!(
+        "type S = A | B derive(Ix)
+  invariant count(1) > 0
+trait All[s]: Ix[s] {{
+  fn all(x: s) -> Tensor[Float, s] {{ [i => 1.0] }}
+}}
+impl All[S] {{}}
+fn ones(k: Int) -> Tensor[Float, s] where Ix[s] {{ [i => 1.0] }}
+fn more(k: Int, x: s) -> Tensor[Float, s] where All[s] {{ ones(k) }}
+fn count(n: Int) -> Int {{ {count} }}
+"
+    )
+}
+
+#[test]
+fn listing_an_index_set_makes_its_values() {
+    for lists in [
+        "let t: Tensor[Float, S] = [i => 1.0]; n",
+        "let t: Tensor[Float, (Fin[2], S)] = [i, j => 1.0]; n",
+        "let x: Option[S] = ix::from_int(n); n",
+        "let t: Tensor[Float, S] = ones(n); n",
+        "let f: (Int) -> Tensor[Float, S] = ones; n",
+        "let f: (S) -> Tensor[Float, S] = all; n",
+        "let f: (Int, S) -> Tensor[Float, S] = more; n",
+    ] {
+        let src = index_set(lists);
+        assert_eq!(at(&src, &rejects(&src, "E_IMPURE_CONTRACT")), "count", "{src}");
+    }
+    ok(&index_set("let t: Tensor[Float, Fin[2]] = ones(n); n"));
+    ok(&format!("{}fn f(x: S) -> Tensor[Float, S] {{ more(1, x) }}\n", index_set("n")));
+
+    let c = ok(&format!("{}fn at_enum(k: Int) -> Option[S] {{ ix::from_int(k) }}\nfn at_fin(k: Int) -> Option[Fin[2]] {{ ix::from_int(k) }}\n", index_set("n")));
+    assert_eq!([invariants_run_by(&c, "at_enum"), invariants_run_by(&c, "at_fin")], [vec!["S".to_string()], vec![]]);
+}
+
 // ---------------------------------------------------------------------------
 // The check
 
@@ -404,6 +442,14 @@ fn a_constant_is_computed_before_an_invariant_reads_it() {
 fn the_values_of_an_index_enum_are_checked() {
     let s = "let limit: Int = 0\ntype S = A | B derive(Ix)\n  invariant limit > 0\n";
     stops(&format!("{s}{}", main_of("let t: Tensor[Float, S] = [i => 1.0]; println(show(tensor::sum_strict(t)))")), "", "`S` failed: invariant limit > 0", "[i => 1.0]");
+}
+
+#[test]
+fn a_generic_function_that_lists_an_index_set_checks_its_values() {
+    let t = "type S = A | B derive(Ix)\n  invariant limit > 0\nfn ones(k: Int) -> Tensor[Float, s] where Ix[s] { [i => 1.0] }\n";
+    let main = main_of("let t: Tensor[Float, S] = ones(1); println(show(tensor::sum_strict(t)))");
+    prints(&format!("let limit: Int = 1\n{t}{main}"), "2.0\n");
+    stops(&format!("let limit: Int = 0\n{t}{main}"), "", "`S` failed: invariant limit > 0", "[i => 1.0]");
 }
 
 #[test]
@@ -562,6 +608,24 @@ fn a_total_fn_may_make_a_value_whose_invariant_can_be_computed() {
     ok("fn need(n: Int) -> Bool\n  requires n > 0\n{ true }\nstruct A { n: Int }\n  invariant n > 0 and need(n)\ntotal fn u(x: Int) -> A { A { n: x } }\n");
     // A `spec` clause is no part of a `total fn`'s promise, as in a signature.
     ok(&format!("{}total fn u(x: Int) -> One {{ Only(x) }}\n", DIVIDES.replace("  invariant", "  spec invariant")));
+}
+
+#[test]
+fn a_total_fn_may_not_list_an_index_set_whose_invariant_may_trap() {
+    let t = "type S = A | B derive(Ix)\n  invariant 10 % low(1) == 0\nfn low(n: Int) -> Int { n }\ntotal fn ones(k: Int) -> Tensor[Float, s] where Ix[s] { [i => 1.0] }\ntotal fn same(t: Tensor[Float, s]) -> Tensor[Float, s] { t }\n";
+    for (body, points_at) in [
+        ("total fn u() -> S { A }", "A"),
+        ("total fn u(x: Float) -> Tensor[Float, S] { [i => x] }", "[i => x]"),
+        ("total fn u(x: Float) -> Tensor[Float, (S, Fin[2])] { [i, j => x] }", "[i, j => x]"),
+        ("total fn u(k: Int) -> Option[S] { ix::from_int(k) }", "ix::from_int(k)"),
+        ("total fn u(k: Int) -> Tensor[Float, S] { ones(k) }", "ones(k)"),
+        ("total fn u(ks: Array[Int]) -> Array[Option[S]] { ks.map(ix::from_int) }", "ix::from_int"),
+        ("total fn u(ks: Array[Int]) -> Array[Tensor[Float, S]] { ks.map(ones) }", "ones"),
+    ] {
+        let src = format!("{t}{body}\n");
+        assert_eq!(at(&src, &rejects(&src, "E_TOTAL_OBLIGATION")), points_at, "{src}");
+    }
+    ok(&format!("{t}total fn u(t: Tensor[Float, S]) -> Tensor[Float, S] {{ same(t) }}\ntotal fn v(k: Int) -> Tensor[Float, Fin[2]] {{ ones(k) }}\n"));
 }
 
 #[test]

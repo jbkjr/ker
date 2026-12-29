@@ -569,6 +569,7 @@ fn calls_of(r: &Resolved, t: &Typed, c: CallableId, params: &HashSet<u32>) -> (V
         piece.visit_own_dispatches(r, &mut |span, u| {
             out.extend(u.all.iter().filter_map(|d| Some((def(*d)?, span))));
             out.extend(u.defaults.iter().map(|&(imp, _, i)| (CallableId::Inherited(imp, i), span)));
+            out.extend(u.lists.iter().filter_map(|t| Some((def(r.ty(*t).def?)?, span))));
             for p in &u.poly {
                 let mut runs = Vec::new();
                 let methods = r.trait_(p.tr).methods.iter().enumerate().filter(|(_, m)| p.only.as_ref().is_none_or(|n| *n == m.name));

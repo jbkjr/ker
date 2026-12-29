@@ -3187,7 +3187,7 @@ impl<'r> Prover<'r> {
             Some(ValueRef::Def(d)) if self.r.def(d).is_std => {
                 self.check_dispatch_obligations(e.span, None, callee.id, UseAt::Expr, &[], &[], &[], env);
             }
-            _ => {}
+            _ => self.check_listed(e.span, callee.id, UseAt::Expr, env),
         }
 
         // Check collection membership predicates (`d.contains(k)`, `c.has(k)`, `xs.has(i)`).

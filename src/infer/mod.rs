@@ -760,15 +760,32 @@ pub(super) struct Site {
 }
 
 /// A step of a trait proof that can run user code: a hand-written impl,
-/// or a given (a bound of the enclosing signature, or a trait default's
-/// own trait), whose impl the caller chooses. Each with the type of the
-/// goal as the solver saw it, whose unknown parts settle later.
+/// a given (a bound of the enclosing signature, or a trait default's
+/// own trait), whose impl the caller chooses, or an index set whose values
+/// have invariants. Each with the type of the goal as the solver saw it,
+/// whose unknown parts settle later.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum By {
     /// A hand-written impl.
     Impl(ImplId, Ty),
     /// A given of the trait.
     Given(TraitId, Ty),
+    /// The built-in `Ix` of an index set with enums whose type has an
+    /// invariant ([`checked_index_enums`]).
+    Index(Ty),
+}
+
+/// The enums in the index set `ty` whose type has an invariant, when `tr` is
+/// `Ix`: code given `Ix[ty]` may list the index set, which makes their
+/// values.
+fn checked_index_enums(r: &Resolved, tr: TraitId, ty: &Ty) -> Vec<TypeId> {
+    let ti = r.trait_(tr);
+    if ti.name != "Ix" || !r.modules[ti.module].is_std() {
+        return Vec::new();
+    }
+    let axes = if let Ty::Tuple(axes) = ty { &axes[..] } else { std::slice::from_ref(ty) };
+    let checked = |t: &TypeId| crate::tensor::lang::is_ix_enum(r, *t) && r.ty(*t).def.is_some_and(|d| !crate::resolve::type_invariants(r, d).is_empty());
+    axes.iter().filter_map(|t| if let Ty::Con(TyCon::Adt(t), _) = t { Some(*t).filter(checked) } else { None }).collect()
 }
 
 /// How a use reaches a goal of its trait proofs.
