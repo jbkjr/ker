@@ -20,8 +20,8 @@ use crate::types::{Kind, Pred, Scheme, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, QId};
 use super::qty::{
-    declared_field, identity, qualify_args, qualify_ty, zonk_ty, ArgsOf, Dir, QArg, QArgs, QTy,
-    QualCtx, UseArgs,
+    declared_field_with_ty, identity, qualify_args, qualify_ty, zonk_ty, ArgsOf, Dir, QArg, QArgs,
+    QTy, QualCtx, UseArgs,
 };
 use super::sub::sub;
 use super::{is_library_def, is_library_module, Unsupported};
@@ -53,7 +53,8 @@ pub struct GoalState {
     limit: usize,
     /// Cached answers of unseen-impl reachability per `(tr, ty, proved)`.
     marked_cache: HashMap<(TraitId, Ty, bool), Result<bool, &'static str>>,
-    /// Cached answers of [`standin_may_run_marked_impl`] per `(tr, ty)`.
+    /// Cached answers of [`standin_may_run_marked_impl`] per `(tr, ty)`; no
+    /// `proved` flag is needed because a stand-in impl's bounds are never proved.
     standin_marked_cache: HashMap<(TraitId, Ty), Result<bool, &'static str>>,
     /// `(tr, ty)` pairs already known to be answered by `Answer::Derived`,
     /// avoiding repeated reachability walks inside [`answer`] during
@@ -597,14 +598,20 @@ fn derived_part_dir(r: &Resolved, tr: TraitId) -> Dir {
 /// The goals of the parts of a value that a derived instance of `tr` at `ty`
 /// runs on (part trait `shows_with(ctx.r, tr)`, empty `assoc`).
 ///
-/// Nested data types report `derived_fn_instance`; other data types emit each
-/// field of each constructor via [`declared_field`] with marks held against
-/// `sink`, copying only nodes newly allocated by `declared_field` (`>= before`)
-/// and fitting declared into part (`Dir::Forward` if [`on_parts`], else
-/// `Dir::Both`), plus type/record-row arguments when [`hides_contents`] holds.
-/// Tuples, arrays, records, and bare rows emit their own nodes; non-derived or
-/// qualifier-free constructors report `derived_fn_instance` as a net; shape or
-/// label mismatches report `derived_goal_mismatch`.
+/// - Nested data types report `derived_fn_instance`.
+/// - Other data types emit each field of each constructor via
+///   [`declared_field_with_ty`] with marks held against `sink`. Only nodes
+///   allocated for the field declaration (`>= before`) are copied and fitted
+///   against the part in [`derived_part_dir`]—one way because structural
+///   methods either only take values of the type (`Dir::Forward`) or only give
+///   them (`Dir::Back`), while nodes from the use's arguments stay shared.
+/// - When [`hides_contents`] holds, the type's fields do not show what it
+///   holds, so its type and record-row arguments are also emitted with their
+///   own nodes.
+/// - Tuples, arrays, tensors (first argument only), records, and bare rows
+///   emit their own nodes; `DynFin` has no parts.
+/// - Non-derived or qualifier-free constructors report `derived_fn_instance`
+///   as a net; shape or label mismatches report `derived_goal_mismatch`.
 fn derived_parts(
     tr: TraitId,
     ty: &Ty,
@@ -633,17 +640,9 @@ fn derived_parts(
             };
             let dir = derived_part_dir(ctx.r, tr);
             for &ctor in &ti.ctors {
-                if ctx.r.ctor(ctor).fields.is_empty() {
-                    continue;
-                }
-                let sc = ctx.t.ctor_schemes.get(ctor.index())
-                    .ok_or_else(|| Unsupported::new("missing_ctor_scheme", ctx.line))?;
-                let Ty::Fn(fields, _, _) = &sc.ty else {
-                    return Err(Unsupported::new("missing_ctor_field", ctx.line));
-                };
-                for (i, field_ty) in fields.iter().enumerate() {
+                for i in 0..ctx.r.ctor(ctor).fields.len() {
                     let before = g.len();
-                    let declared = declared_field(ctor, i, qargs, &field_ctx, g)?;
+                    let (declared, field_ty) = declared_field_with_ty(ctor, i, qargs, &field_ctx, g)?;
                     let mut slots = Vec::new();
                     declared.collect_slots(Dir::Forward, &ctx.t.param_flow, &mut slots);
                     let mut copy = HashMap::new();
@@ -1249,9 +1248,6 @@ fn standin_may_run_marked_impl(
     ans: &Answer,
     limit: usize,
 ) -> Result<bool, &'static str> {
-    if marked.is_empty() {
-        return Ok(false);
-    }
     let mut work = VecDeque::new();
     if enqueue_standins(r, t, marked, tr, ty, ans, &mut work) {
         return Ok(true);

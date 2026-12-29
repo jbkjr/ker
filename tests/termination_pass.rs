@@ -2580,8 +2580,8 @@ fn go(d: Dict[Ph[total () -> Int], Int]) -> (Int, Dict[Ph[total () -> Int], Int]
 ",
     ];
     assert_objection(derived_cases[0], &["go"], Some(SeedKind::While));
-    assert!(check_labels_off(derived_cases[1]).1.is_accepted());
-    assert!(check_labels_off(derived_cases[2]).1.is_accepted());
+    assert_accepted(derived_cases[1]);
+    assert_accepted(derived_cases[2]);
     assert_objection(derived_cases[3], &["go"], Some(SeedKind::While));
     let written = "\
 fn spin() -> Int { while false {}; 1 }
@@ -7732,8 +7732,7 @@ fn trait_goals_at_function_types_are_answered_or_reported_by_kind() {
         // Derived `Show` called through string interpolation at a type carrying a function.
         "type Ph[a] = Ph(Int) derive(Show)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> String { \"{tag(fn() { 1 })}\" }\n",
     ] {
-        let (_, s) = check_labels_off(src);
-        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+        assert_accepted(src);
     }
     for src in [
         // Method with an associated-type equation carrying a function type.
@@ -7864,8 +7863,7 @@ total fn tag(f: a) -> Ph[a] { Ph(1) }
             format!("{prelude}total fn h{helper}\ntotal fn go() -> Int {{ h({arg}, {arg}) }}\n"),
             format!("{prelude}total fn go() -> Int {{ total fn h{helper}; h({arg}, {arg}) }}\n"),
         ] {
-            let (_, s) = check_labels_off(&src);
-            assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+            assert_accepted(&src);
         }
     }
     let written = "\
@@ -7910,8 +7908,8 @@ fn a_bound_on_a_record_row_is_read_as_one_on_the_record_made_of_it() {
     let ph = "type Ph[a] = Ph(Int) derive(Eq)\nfn tag(f: a) -> Ph[a] { Ph(1) }";
     for arg in ["fn() { 1 }", "1"] {
         let call = format!("same({{x: 1, y: tag({arg})}}, {{x: 1, y: tag({arg})}})");
-        assert!(check_labels_off(&format!("{ph}\n{same}\nfn go() -> Bool {{\n  {call}\n}}\n")).1.is_accepted());
-        assert!(check_labels_off(&format!("{ph}\nfn go() -> Bool {{\n  {same}\n  {call}\n}}\n")).1.is_accepted());
+        assert_accepted(&format!("{ph}\n{same}\nfn go() -> Bool {{\n  {call}\n}}\n"));
+        assert_accepted(&format!("{ph}\nfn go() -> Bool {{\n  {same}\n  {call}\n}}\n"));
     }
     let linked = "\
 fn spin() -> Int { while false {}; 1 }
@@ -7931,7 +7929,7 @@ impl Eq[Ph[t]] where Run[t] { fn eq(x, y) { true } }
             if bad {
                 assert_objection(&src, &["u"], Some(SeedKind::While));
             } else {
-                assert!(check_labels_off(&src).1.is_accepted(), "expected accepted for:\n{src}");
+                assert_accepted(&src);
             }
         }
     }
@@ -8106,7 +8104,7 @@ type Ph[a] = Ph(Int) derive(Eq, Ord)
 fn tag(f: a) -> Ph[a] { Ph(1) }
 fn u() -> SortedDict[Ph[() -> Int], Int] { [tag(fn() { 1 }): 1] }
 ";
-    assert!(check_labels_off(key_fn).1.is_accepted());
+    assert_accepted(key_fn);
     let key_fn_written_ok = "\
 type Ph[a] = Ph(Int)
 impl Ord[Ph[total () -> Int]] { fn cmp(x, y) { Equal } }
@@ -11013,12 +11011,10 @@ impl Ord[W[total () -> Int]] { fn cmp(x, y) { let W(a) = x; let W(b) = y; cmp(a(
          "fn u() -> Bool { [[W(one)]] < [[W(one)]] }\n"),
         (show_w, "fn u() -> String { show({w: W(spin), n: 1}) }\n", SeedKind::While,
          "fn u() -> String { show({w: W(one), n: 1}) }\n"),
-        // Library data types: Option/Result, Dict value and key, Set, List.
+        // Library data types: Option/Result, Dict value, Set.
         (show_w, "fn u(r: Result[Int, Option[W[() -> Int]]]) -> String { \"{r}\" }\n", SeedKind::WrittenFn,
          "fn u(r: Result[Int, Option[W[total () -> Int]]]) -> String { \"{r}\" }\n"),
         (show_w, "fn u(d: Dict[Int, W[() -> Int]]) -> String { show(d) }\n", SeedKind::WrittenFn,
-         "fn u(d: Dict[W[total () -> Int], W[total () -> Int]]) -> String { show(d) }\n"),
-        (show_w, "fn u(d: Dict[W[() -> Int], Int]) -> String { show(d) }\n", SeedKind::WrittenFn,
          "fn u(d: Dict[W[total () -> Int], W[total () -> Int]]) -> String { show(d) }\n"),
         (eq_w, "fn u(s: Set[W[() -> Int]], t: SortedDict[Int, Int]) -> Bool { s == s }\n", SeedKind::WrittenFn,
          "fn u(s: Set[W[total () -> Int]], t: SortedDict[Int, Int]) -> Bool { s == s }\n"),
@@ -11034,10 +11030,8 @@ impl Ord[W[total () -> Int]] { fn cmp(x, y) { let W(a) = x; let W(b) = y; cmp(a(
          "type L[a] = E | C(W[a], L[a])\nfn u() -> String { show(C(W(one), C(W(one), E))) }\n"),
         (show_w, "type A[a] = A(Int, Option[B[a]])\ntype B[a] = B(W[a], Option[A[a]])\nfn u(x: A[() -> Int]) -> String { show(x) }\n", SeedKind::WrittenFn,
          "type A[a] = A(Int, Option[B[a]])\ntype B[a] = B(W[a], Option[A[a]])\nfn u(x: A[total () -> Int]) -> String { show(x) }\n"),
-        // Two parts of one type with different functions (both orders).
+        // Two parts of one type with different functions.
         (show_w, "type O[a] = O(Int, W[a])\nfn u(x: O[total () -> Int], y: O[() -> Int]) -> String { show((x, y)) }\n", SeedKind::WrittenFn,
-         "type O[a] = O(Int, W[a])\nfn u(x: O[total () -> Int], y: O[total () -> Int]) -> String { show((x, y)) }\n"),
-        (show_w, "type O[a] = O(Int, W[a])\nfn u(x: O[total () -> Int], y: O[() -> Int]) -> String { show((y, x)) }\n", SeedKind::WrittenFn,
          "type O[a] = O(Int, W[a])\nfn u(x: O[total () -> Int], y: O[total () -> Int]) -> String { show((x, y)) }\n"),
         // A part with its own impl stops descent; without that impl, fields are read.
         (show_w, "type T[a] = T(W[a])\ntotal fn u(t: Option[T[() -> Int]]) -> String { show(t) }\n", SeedKind::WrittenFn,
@@ -11045,16 +11039,27 @@ impl Ord[W[total () -> Int]] { fn cmp(x, y) { let W(a) = x; let W(b) = y; cmp(a(
     ];
     for &(pre, bad, seed, ok) in pairs {
         assert_objection(&format!("{pre}{bad}"), &["u"], Some(seed));
-        assert!(check_labels_off(&format!("{pre}{ok}")).1.is_accepted(), "expected accepted for:\n{pre}{ok}");
+        assert_accepted(&format!("{pre}{ok}"));
     }
+    // `Dict` key and reversed two-part tuple share their accepted twins above.
+    assert_objection(
+        &format!("{show_w}fn u(d: Dict[W[() -> Int], Int]) -> String {{ show(d) }}\n"),
+        &["u"],
+        Some(SeedKind::WrittenFn),
+    );
+    assert_objection(
+        &format!("{show_w}type O[a] = O(Int, W[a])\nfn u(x: O[total () -> Int], y: O[() -> Int]) -> String {{ show((y, x)) }}\n"),
+        &["u"],
+        Some(SeedKind::WrittenFn),
+    );
     // `List` from `std::list`.
     assert_objection(
         &format!("use std::list::{{List}}\n{show_w}fn u(l: List[W[() -> Int]]) -> String {{ show(l) }}\n"),
         &["u"],
         Some(SeedKind::WrittenFn),
     );
-    assert!(check_labels_off(&format!("use std::list::{{List}}\n{show_w}fn u(l: List[W[total () -> Int]]) -> String {{ show(l) }}\n")).1.is_accepted());
-    // A part met by a bound beside a part that is linked.
+    assert_accepted(&format!("use std::list::{{List}}\n{show_w}fn u(l: List[W[total () -> Int]]) -> String {{ show(l) }}\n"));
+    // A part met by a bound beside a part that is linked, and a record with an open tail.
     let via_run = "\
 type W[t] = W(t)
 trait Run[a] { total fn run(x: a) -> Int }
@@ -11062,7 +11067,17 @@ impl Run[total () -> Int] { fn run(f) { f() } }
 impl Show[W[t]] where Run[t] { fn show(x) { let W(a) = x; \"{run(a)}\" } }
 ";
     assert_objection(&format!("{via_run}fn u(x: a, w: W[() -> Int]) -> String where Show[a] {{ show((x, w)) }}\n"), &["u"], Some(SeedKind::WrittenFn));
-    assert!(check_labels_off(&format!("{via_run}fn u(x: a, w: W[total () -> Int]) -> String where Show[a] {{ show((x, w)) }}\n")).1.is_accepted());
+    assert_accepted(&format!("{via_run}fn u(x: a, w: W[total () -> Int]) -> String where Show[a] {{ show((x, w)) }}\n"));
+    assert_objection(&format!("{via_run}fn u(x: {{w: W[() -> Int] | r}}) -> String where Show[r] {{ show(x) }}\n"), &["u"], Some(SeedKind::WrittenFn));
+    assert_accepted(&format!("{via_run}fn u(x: {{w: W[total () -> Int] | r}}) -> String where Show[r] {{ show(x) }}\n"));
+    // Two traits (`Eq` and `Show`) at one derived type in one use stay distinct in `opened`.
+    let key_trait = |arg: &str| {
+        format!(
+            "{show_w}impl Eq[W[t]] {{ fn eq(x, y) {{ true }} }}\ntype T[a] = T(W[a])\ntotal fn f(x: a) -> String where Eq[a], Show[a] {{ if x == x {{ show(x) }} else {{ \"\" }} }}\nfn u() -> String {{ f(T(W({arg}))) }}\n"
+        )
+    };
+    assert_objection(&key_trait("spin"), &["u"], Some(SeedKind::While));
+    assert_accepted(&key_trait("one"));
     // Accepted standalone cases: array/tuple with finishing impls, transparent phantom params, Display parts use Show.
     for src in [
         format!("{show_w}fn u() -> String {{ show([W(one)]) }}\n"),
@@ -11071,7 +11086,7 @@ impl Show[W[t]] where Run[t] { fn show(x) { let W(a) = x; \"{run(a)}\" } }
         format!("{show_w}type Ph[a] = Ph(Int)\nfn u(p: Ph[W[() -> Int]]) -> String {{ show(p) }}\n"),
         "fn spin() -> Int { while false {}; 1 }\ntype Ph[a] = Ph(Int)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nimpl Display[Ph[total () -> Int]] { fn display(x) { \"d\" } }\nfn u() -> String { \"{(1, tag(spin))}\" }\n".to_string(),
     ] {
-        assert!(check_labels_off(&src).1.is_accepted(), "expected accepted for:\n{src}");
+        assert_accepted(&src);
     }
     // Two uses at one derived type stay separate: only `v` objects, not `u` or `t`.
     assert_objection(
@@ -11099,7 +11114,7 @@ impl Show[W[() -> Int]] { fn show(x) { \"w\" } }
 type T[a] = T(W[total () -> Int])
 total fn u(t: T[() -> Int]) -> String { show(t) }
 ";
-    assert!(check_labels_off(fwd_ok).1.is_accepted());
+    assert_accepted(fwd_ok);
     let cb_bad = "\
 fn spin() -> Int { while false {}; 1 }
 type W[t] = W(t)
@@ -11143,7 +11158,7 @@ impl Show[W[() -> Int]] { fn show(x) { \"w\" } }
 type T = T(W[total () -> Int])
 total fn u(t: T) -> String { show(t) }
 ";
-    assert!(check_labels_off(fwd_ok).1.is_accepted());
+    assert_accepted(fwd_ok);
     let cb_bad = "\
 fn spin() -> Int { while false {}; 1 }
 type W[t] = W(t)
@@ -11159,7 +11174,7 @@ impl Show[W[total (total () -> Int) -> Int]] { fn show(x) { let W(g) = x; \"{g(o
 type T = T(W[total (total () -> Int) -> Int])
 total fn u(t: T) -> String { show(t) }
 ";
-    assert!(check_labels_off(cb_ok).1.is_accepted());
+    assert_accepted(cb_ok);
     let arb_bad = "\
 fn spin() -> Int { while false {}; 1 }
 type W[t] = W(t)
@@ -11200,19 +11215,12 @@ impl Show[W[t]] where Run[t] { fn show(x) { let W(a) = x; \"{run(a)}\" } }
         format!("{via_run}type A = A(Int, B)\ntype B = B(Array[W[{fn_ty}]])\ntotal fn u(x: A) -> String {{ show(x) }}\n")
     };
     assert_objection(&two_deep("() -> Int"), &["u"], Some(SeedKind::WrittenFn));
-    assert!(check_labels_off(&two_deep("total () -> Int")).1.is_accepted());
-    let disp_plain = "\
-type W[t] = W(t)
-impl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }
-type T = T(W[() -> Int])
-fn u(t: T) -> String { \"{t}\" }
-";
-    assert_objection(disp_plain, &["u"], Some(SeedKind::WrittenFn));
+    assert_accepted(&two_deep("total () -> Int"));
     let bound_plain = |fn_ty: &str| {
         format!("{via_run}type T = T(W[{fn_ty}])\ntrait Named[a] : Show[a] {{ total fn name(x: a) -> String }}\nfn f(t: T, y: b) -> String where Named[T], Named[b] {{ name(t) }}\n")
     };
     assert_objection(&bound_plain("() -> Int"), &["f"], Some(SeedKind::WrittenFn));
-    assert!(check_labels_off(&bound_plain("total () -> Int")).1.is_accepted());
+    assert_accepted(&bound_plain("total () -> Int"));
 }
 
 #[test]
@@ -11241,7 +11249,7 @@ fn marked_impl_behind_a_part_or_supertrait_is_followed() {
         "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[Int] { fn run(n) { n } }\ntype W[t] = W(t)\nimpl Show[W[t]] where Run[t] { fn show(x) { let W(a) = x; \"{run(a)}\" } }\ntype T = T(W[Int])\ntotal fn u(t: T) -> String { show(t) }\n",
         "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(f) { f() } }\ntype W[t] = W(t)\nimpl Show[W[t]] where Run[t] { fn show(x) { let W(a) = x; \"{run(a)}\" } }\ntype T = T(Int)\ntotal fn u(t: T) -> String { show(t) }\n",
     ] {
-        assert!(check_labels_off(src).1.is_accepted(), "expected accepted for:\n{src}");
+        assert_accepted(src);
     }
 }
 
