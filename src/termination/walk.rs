@@ -212,6 +212,9 @@ pub struct CallableSpec<'a> {
     pub ret_written: Option<(WrittenKey, Span)>,
     pub row_written: Option<(WrittenKey, Span)>,
     pub is_total: bool,
+    /// Whether this owner's promise is unconditional (adds `own -> sink`),
+    /// as for a closed `total fn` or a check.
+    pub closed: bool,
     /// Unconditional seed on the callable's own qualifier (e.g. an unmarked
     /// `pub fn` or unmarked local `fn`).
     pub implicit_seed: Option<SeedInfo>,
@@ -255,6 +258,20 @@ fn recorded_seeds<'s>(
         let kind = SeedKind::from_loop_kind(site.kind)?;
         Some(SeedInfo { kind, source: site.source, span: site.span })
     })
+}
+
+/// Whether a `fn` declaration is a closed must-finish owner: marked `total`,
+/// with a written return type and no open `! e` row tail.
+pub fn fn_is_closed(t: &Typed, f: &FnDecl, is_total: bool) -> bool {
+    if !is_total || f.ret.is_none() {
+        return false;
+    }
+    match &f.row {
+        None => true,
+        Some(_) => t.written_rows.get(&WrittenKey::FnRow(f.id)).is_some_and(|wr| {
+            classify_written_mark(true, Some(wr), true).is_ok_and(|mark| !mark.is_open)
+        }),
+    }
 }
 
 /// Prepare a callable's qualified interface, `must_finish` sink, own
@@ -361,8 +378,6 @@ pub fn prepare_callable(
     };
 
     let qown = g.fresh();
-    // Stays true without a written row: nothing is left open.
-    let mut row_is_closed = true;
     let written_row = match spec.row_written {
         Some((key, rw_span)) => {
             let wr = t
@@ -374,7 +389,6 @@ pub fn prepare_callable(
             if let Some(kind) = mark.seed {
                 g.seed(qown, SeedInfo { kind, source: spec.source, span: rw_span });
             }
-            row_is_closed = !mark.is_open;
             Some((wr, rw_span))
         }
         None => None,
@@ -405,9 +419,7 @@ pub fn prepare_callable(
             g.seed(qown, seed);
         }
     }
-    // A closed must-finish owner: `total`, a written return type, and no open
-    // `! e` row tail.
-    if spec.is_total && spec.ret_written.is_some() && row_is_closed {
+    if spec.closed {
         g.edge(qown, must_finish, EdgeWhy::ClosedOwner(spec.name_span));
     }
 
@@ -852,6 +864,7 @@ impl<'a> BodyWalker<'a> {
             ret_written: None,
             row_written: None,
             is_total: false,
+            closed: false,
             implicit_seed: None,
             loop_owner: Some(LoopOwner::With(expr.id)),
             own_params: Vec::new(),
@@ -1536,6 +1549,7 @@ impl<'a> BodyWalker<'a> {
             ret_written: None,
             row_written: None,
             is_total: false,
+            closed: false,
             implicit_seed: None,
             loop_owner: Some(LoopOwner::Lambda(lam_expr.id)),
             own_params: Vec::new(),
@@ -1594,6 +1608,7 @@ impl<'a> BodyWalker<'a> {
             ret_written: f.ret.as_ref().map(|t| (WrittenKey::FnRet(f.id), t.span())),
             row_written: f.row.as_ref().map(|rw| (WrittenKey::FnRow(f.id), rw.span)),
             is_total,
+            closed: fn_is_closed(self.t, f, is_total),
             implicit_seed,
             loop_owner: Some(LoopOwner::LocalFn(f.id)),
             own_params,
@@ -2793,6 +2808,7 @@ impl<'a> BodyWalker<'a> {
                 ret_written: None,
                 row_written: None,
                 is_total: false,
+                closed: false,
                 implicit_seed: None,
                 loop_owner: None,
                 own_params: Vec::new(),
@@ -2854,6 +2870,7 @@ impl<'a> BodyWalker<'a> {
                 ret_written: None,
                 row_written: None,
                 is_total: false,
+                closed: false,
                 implicit_seed: None,
                 loop_owner: None,
                 own_params: Vec::new(),

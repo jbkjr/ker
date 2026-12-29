@@ -27,8 +27,8 @@ use solve::{close_group, NestedSinks};
 use sub::AmbientRow;
 use summary::{solve_summary, Summary};
 use walk::{
-    prepare_callable, BodyWalker, CallableId, CallableSpec, GroupState, PreparedCallable, Returns,
-    SpecBody, SpecParam, SpecParamTypes, SpecRow,
+    fn_is_closed, prepare_callable, BodyWalker, CallableId, CallableSpec, GroupState,
+    PreparedCallable, Returns, SpecBody, SpecParam, SpecParamTypes, SpecRow,
 };
 
 /// A language construct that the termination pass does not yet have a rule for.
@@ -278,6 +278,7 @@ fn analyze_scc(
             ret_written: f.ret.as_ref().map(|te| (WrittenKey::FnRet(f.id), te.span())),
             row_written: f.row.as_ref().map(|rw| (WrittenKey::FnRow(f.id), rw.span)),
             is_total,
+            closed: fn_is_closed(t, f, is_total),
             implicit_seed,
             loop_owner: Some(LoopOwner::Def(d)),
             own_params,
