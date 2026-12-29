@@ -1073,6 +1073,7 @@ impl<'a> BodyWalker<'a> {
             }
         }
 
+        let prev_unsup = self.unsupported.len();
         let val_qty = self.walk_expr(value);
         let bound_qty = if let Some(te) = ty {
             let Some(pat_ty) = self.t.pat_types.get(&pat.id).cloned() else {
@@ -1084,7 +1085,9 @@ impl<'a> BodyWalker<'a> {
                 return;
             };
             let ann_qty = self.qualify(&pat_ty, Some(&written), te.span());
-            self.fit(&val_qty, &ann_qty, EdgeWhy::WrittenMark(span), span);
+            if self.unsupported.len() == prev_unsup {
+                self.fit(&val_qty, &ann_qty, EdgeWhy::WrittenMark(span), span);
+            }
             ann_qty
         } else {
             val_qty

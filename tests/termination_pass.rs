@@ -7061,4 +7061,12 @@ fn remaining_deferred_contract_and_law_forms_report_unsupported() {
             "expected unsupported `{expected_kind}` for:\n{src}\ngot {s:?}"
         );
     }
+
+    // A value that never arrives bound to an unsupported annotation reports
+    // only the annotation's unsupported kind, with no follow-on shape error.
+    let (_, s) = check_labels_off(
+        "fn f(k: () -> Int ! e) -> Int ! e { let g: total () -> Int ! e = ?todo; g() }\n",
+    );
+    let kinds: Vec<_> = s.unsupported.iter().map(|u| u.kind).collect();
+    assert_eq!(kinds, ["total_fn_type_open_row"]);
 }
