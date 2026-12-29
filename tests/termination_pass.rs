@@ -11177,7 +11177,17 @@ type T = T(W[total () -> Int])
 fn need(x: a) -> Int where Arbitrary[a] { 1 }
 total fn u(t: T) -> Int { need(t) }
 ";
-    assert!(check_labels_off(arb_ok).1.is_accepted());
+    assert_accepted(arb_ok);
+    // `Arbitrary` only gives a value, so a total impl fits an unmarked field.
+    let arb_giving_ok = "\
+fn one() -> Int { 1 }
+type W[t] = W(t)
+impl Arbitrary[W[total () -> Int]] { fn arbitrary(size) { W(one) } }
+type T = T(W[() -> Int])
+fn need(x: a) -> Int where Arbitrary[a] { 1 }
+total fn u(t: T) -> Int { need(t) }
+";
+    assert_accepted(arb_giving_ok);
 
     // A plain type with a function further down, through Show and Display, and a closed-type bound.
     let via_run = "\

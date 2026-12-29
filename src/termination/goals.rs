@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
-use crate::ast::{ItemKind, NodeId};
+use crate::ast::{ItemKind, NodeId, TypeExpr};
 use crate::ids::{ImplId, TraitId, TypeId};
 use crate::infer::payload::hides_contents;
 use crate::infer::{
@@ -574,6 +574,26 @@ impl From<Goal> for WorkGoal {
     }
 }
 
+/// Flow direction from a constructor's declared field into the part goal for a
+/// derived structural trait `tr`: `Dir::Forward` when methods only take values
+/// of the type ([`on_parts`]), `Dir::Back` when methods only return values of
+/// the type (`Arbitrary`), and `Dir::Both` when a trait both takes and gives
+/// values of the type.
+fn derived_part_dir(r: &Resolved, tr: TraitId) -> Dir {
+    if on_parts(r, tr) {
+        return Dir::Forward;
+    }
+    let ti = r.trait_(tr);
+    let is_a = |t: &TypeExpr| matches!(t, TypeExpr::Var(v, _) if *v == ti.param);
+    if ti.structural
+        && ti.methods.iter().all(|m| m.params.iter().all(|(_, t)| !is_a(t)) && is_a(&m.ret))
+    {
+        Dir::Back
+    } else {
+        Dir::Both
+    }
+}
+
 /// The goals of the parts of a value that a derived instance of `tr` at `ty`
 /// runs on (part trait `shows_with(ctx.r, tr)`, empty `assoc`).
 ///
@@ -611,7 +631,7 @@ fn derived_parts(
                 r: ctx.r, t: ctx.t, gen_map: ctx.gen_map, must_finish: sink,
                 source: ctx.source, span: ctx.span, line: ctx.line, decl_args: None,
             };
-            let dir = if on_parts(ctx.r, tr) { Dir::Forward } else { Dir::Both };
+            let dir = derived_part_dir(ctx.r, tr);
             for &ctor in &ti.ctors {
                 if ctx.r.ctor(ctor).fields.is_empty() {
                     continue;
