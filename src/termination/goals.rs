@@ -713,11 +713,12 @@ fn derived_parts(
 /// communicate beyond the declaration stands in the impl's written head and
 /// written associated types:
 /// - A goal whose type and associated types carry no qualifier is dropped
-///   unless an unseen marked impl could run behind it (`derived_fn_instance`),
-///   except that a goal whose trait gives another trait at an associated type
-///   (`assoc_gives`) still queues that given goal whenever an impl or built-in
-///   instance answers, while treating the giving goal itself as a non-carrying
-///   goal.
+///   unless an unseen marked impl could run behind it ([`GoalState::may_run_marked`]),
+///   in which case it is followed like a carrying goal and dropped if answered
+///   by an enclosing bound, except that a goal whose trait gives another trait
+///   at an associated type (`assoc_gives`) still queues that given goal
+///   whenever an impl or built-in instance answers, while treating the giving
+///   goal itself as a non-carrying goal.
 /// - For every goal with an instance answer, [`GoalState::standin_may_run_marked`]
 ///   checks whether a stand-in impl that may be selected once more is known about
 ///   the type or trait could reach a marked impl (`derived_fn_instance`).
@@ -734,8 +735,8 @@ fn derived_parts(
 ///   per `(trait, type, nodes)` in this meeting, reporting `derived_fn_instance`
 ///   for nested data types and `derived_goal_mismatch` on a shape mismatch or
 ///   non-empty `assoc`.
-/// - A goal with no single instance answer (met by an enclosing bound) reports
-///   `bound_fn_type` when carrying, and gives nothing when not carrying.
+/// - A carrying goal with no single instance answer (met by an enclosing bound)
+///   reports `bound_fn_type`, and a non-carrying one is dropped.
 /// - Exceeding `state.limit` reports `bound_goal_limit`.
 ///
 /// Records every linked impl under `proof_key` in `state.met_proofs` for the
@@ -762,19 +763,21 @@ pub fn meet_goals(
         let goal_ty = zonk_ty(ctx.t, &goal.ty);
         let carries = goal.at.contains_fn() || goal.assoc.iter().any(|(_, q, _)| q.contains_fn());
         let gives_assoc = assoc_gives(ctx.r, goal.tr);
-        if !carries && gives_assoc.is_empty() {
+        let follow_plain = if !carries && gives_assoc.is_empty() {
             match state.may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty) {
-                Ok(true) => return Err(Unsupported::new("derived_fn_instance", ctx.line)),
+                Ok(true) => true,
                 Ok(false) => continue,
                 Err(kind) => return Err(Unsupported::new(kind, ctx.line)),
             }
-        }
+        } else {
+            false
+        };
 
         let Some(ans) = answer(ctx.r, ctx.t, goal.tr, &goal_ty) else {
-            if !carries {
-                continue;
+            if carries {
+                return Err(Unsupported::new("bound_fn_type", ctx.line));
             }
-            return Err(Unsupported::new("bound_fn_type", ctx.line));
+            continue;
         };
         match state.standin_may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty, &ans) {
             Ok(true) => return Err(Unsupported::new("derived_fn_instance", ctx.line)),
@@ -818,7 +821,7 @@ pub fn meet_goals(
                     Ok(q)
                 };
 
-                if carries {
+                if carries || follow_plain {
                     let head_q =
                         read_impl_head(ctx.r, ctx.t, imp, &imp_qargs, sink, ctx.line, g)?;
                     link_both(&head_q, &goal.at, ctx, g)?;
@@ -909,13 +912,14 @@ pub fn meet_goals(
                     Ok(q)
                 };
 
-                if carries {
+                if carries || follow_plain {
                     for (name, assoc_q, dir) in &goal.assoc {
                         let q_assoc = read_assoc(name, g)?;
                         link_dir(&q_assoc, assoc_q, *dir, ctx, g)?;
                     }
                     if !needs.is_empty() {
-                        let Some((tmpl_ty, at_args)) = builtin_template(&goal_ty, &goal.at) else {
+                        let Some((tmpl_ty, at_args)) = builtin_template(&goal_ty, &at_for_builtin)
+                        else {
                             return Err(Unsupported::new("builtin_goal_mismatch", ctx.line));
                         };
                         let empty_gen = HashMap::new();
@@ -986,7 +990,7 @@ pub fn meet_goals(
                 }
             }
             Answer::Derived(..) => {
-                if !carries {
+                if !carries && !follow_plain {
                     match state.may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty) {
                         Ok(true) => return Err(Unsupported::new("derived_fn_instance", ctx.line)),
                         Ok(false) => continue,
