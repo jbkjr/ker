@@ -30,8 +30,8 @@ use qty::{identity, qualify_ty, zonk_ty, zonk_tys, QArg, QArgs, QTy, QualCtx};
 use solve::{close_group, NestedSinks};
 use summary::{init_decl_params, read_method_decl, solve_summary, Summary};
 use walk::{
-    check_scheme_goals, owner_is_closed, prepare_callable, BodyWalker, CallableId, CallableSpec,
-    GroupState, PreparedCallable, Returns, SpecBody, SpecParam, SpecParamTypes, SpecRow,
+    check_scheme_goals, meet_goal_at_ty, owner_is_closed, prepare_callable, BodyWalker, CallableId,
+    CallableSpec, GroupState, PreparedCallable, Returns, SpecBody, SpecParam, SpecParamTypes, SpecRow,
 };
 
 /// A language construct that the termination pass does not yet have a rule for.
@@ -282,7 +282,7 @@ fn spec_of_def<'a>(
                 .get(&d)
                 .ok_or_else(|| Unsupported::new("missing_scheme", name_line))?;
             if matches!(walked, WalkedDef::Fn(..)) {
-                check_own_scheme_goals(r, t, sources, sc, di.source, f.name_span)?;
+                check_own_scheme_goals(r, t, sources, sc, None, di.source, f.name_span)?;
             }
             let gvs = def_generic_vars(t, d);
             let BodySig { param_tys, ret_ty, row_ty, own_params } =
@@ -410,13 +410,15 @@ fn spec_of_def<'a>(
     }
 }
 
-/// Check that a scheme's own bounds and equations name no function type or
-/// effect-row argument before the callable's body is read.
+/// Check that a scheme's own bounds and equations, and `impl_head` where the
+/// scheme is an impl's, name no function type or effect-row argument before a
+/// body is read.
 fn check_own_scheme_goals(
     r: &Resolved,
     t: &Typed,
     sources: &SourceMap,
     sc: &Scheme,
+    impl_head: Option<&Ty>,
     source: SourceId,
     span: Span,
 ) -> Result<(), Unsupported> {
@@ -431,7 +433,11 @@ fn check_own_scheme_goals(
         line: sources.get(source).line_col(span.start).line,
         decl_args: None,
     };
-    check_scheme_goals(sc, None, &mut ctx, &mut Graph::new())
+    let mut g = Graph::new();
+    if let Some(head) = impl_head {
+        meet_goal_at_ty(head, &mut ctx, &mut g)?;
+    }
+    check_scheme_goals(sc, None, &mut ctx, &mut g)
 }
 
 /// Result of preparing, registering, and walking one group of callables.
@@ -674,8 +680,9 @@ impl<'a> PassCtx<'a> {
         let ItemKind::Impl(impl_decl) = &self.r.item(imp.def).kind else {
             return Err(Unsupported::new("missing_impl_decl", imp_line));
         };
-        // Check the impl's own bounds and equations before reading any method.
-        check_own_scheme_goals(self.r, self.t, self.sources, head_sc, imp_source, impl_decl.ty.span())?;
+        // Check the impl's head and its own bounds and equations before reading any method.
+        let head = Some(&head_sc.ty);
+        check_own_scheme_goals(self.r, self.t, self.sources, head_sc, head, imp_source, impl_decl.ty.span())?;
 
         let ti = self.r.trait_(tr);
         let impl_ctx = ImplDeclCtx {

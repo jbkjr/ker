@@ -6406,7 +6406,7 @@ fn trait_goals_carrying_qualifiers_report_trait_fn_type() {
         // Scheme whose own bound names a compound type containing a function.
         "type W[t] = W(t)\ntrait Run[a] { total fn run(x: a) -> Int }\nfn f(x: W[() -> c]) -> Int where Run[W[() -> c]] { run(x) }\n",
         // Impl whose own equation names a function type.
-        "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\ntrait Run[a] { total fn run(x: a) -> Int }\ntype W[t] = W(t)\nimpl Src[Int] { type Out = () -> Int\n  fn make(x) { fn() { while false {}; x } } }\nimpl Run[total () -> Int] { fn run(x) { x() } }\nimpl Run[W[a]] where Src[a, Out = total () -> Int] { fn run(x) { let W(y) = x; make(y)() } }\n",
+        "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\ntrait Run[a] { total fn run(x: a) -> Int }\ntype W[t] = W(t)\nimpl Src[Int] { type Out = () -> Int\n  fn make(x) { fn() { while false {}; x } } }\nimpl Run[W[a]] where Src[a, Out = total () -> Int] { fn run(x) { let W(y) = x; make(y)() } }\n",
         // Local `fn` whose own equation names a function type.
         "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\nfn go() -> Int { fn inner(x: a) -> Int where Src[a, Out = () -> Int] { make(x)() }; 1 }\n",
         // Unused function whose own bound names a function type without calling any method.
@@ -6416,7 +6416,7 @@ fn trait_goals_carrying_qualifiers_report_trait_fn_type() {
         // Unused local `fn` whose own equation names a function type without calling any method.
         "total fn t() -> Int { fn g(x: a, y: Int) -> Int where Index[a, Key = Int, Val = () -> Int] { y }; 1 }\n",
         // Empty impl whose own bound names a function type without any method body.
-        "trait Run[a] { total fn run(x: a) -> Int }\ntrait T[a] { total fn go(x: a) -> Int { 1 } }\nimpl Run[total () -> Int] { fn run(x) { x() } }\ntype W[t] = W(t)\nimpl T[W[a]] where Run[(a, () -> Int)] { }\n",
+        "trait Run[a] { total fn run(x: a) -> Int }\ntrait T[a] { total fn go(x: a) -> Int { 1 } }\ntype W[t] = W(t)\nimpl T[W[a]] where Run[(a, () -> Int)] { }\n",
     ];
     for src in cases {
         let (_, s) = check_labels_off(src);
@@ -6431,6 +6431,36 @@ fn trait_goals_carrying_qualifiers_report_trait_fn_type() {
 /// The kind and line of everything the pass reports for `src`.
 fn reports(src: &str) -> Vec<(&'static str, usize)> {
     check_labels_off(src).1.unsupported.iter().map(|u| (u.kind, u.line)).collect()
+}
+
+#[test]
+fn an_impl_whose_head_names_a_function_type_reports_trait_fn_type() {
+    // A use is not linked with an impl's head, and an instance derived for a
+    // type reaches impls at the type's parts, which a goal at the type does not
+    // show. So the impl is reported at its head, whatever its methods do.
+    let cases = [
+        // A plain or a `total` function type, run or not.
+        ("trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[() -> Int] { fn run(x) { x() } }\n", 2),
+        ("trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[() -> Int] { fn run(x) { 2 } }\n", 2),
+        ("trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\n", 2),
+        ("trait Go[a] { fn go(x: a) -> Int }\nimpl Go[() -> Int] { total fn go(x) { x() } }\n", 2),
+        // A function type with a row variable, and a data type that takes a row.
+        ("trait Choose[a] { total fn choose(x: a, y: a) -> a }\nimpl Choose[() -> Int ! e] { fn choose(x, y) { x } }\n", 2),
+        ("type Task[e] = Task(() -> Int ! e)\ntrait Src[a] { type Out\n  total fn make(x: a) -> Out }\nimpl Src[Task[e]] { type Out = Task[e]\n  fn make(x) { x } }\n", 4),
+        // A function type inside the head, and an impl without a method of its own.
+        ("type W[t] = W(t)\nimpl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }\n", 2),
+        ("trait T[a] { total fn go(x: a) -> Int { 1 } }\nimpl T[() -> Int] { }\n", 2),
+        // An impl that only a part of `T` reaches: by the instance derived for `T`,
+        ("type W[t] = W(t)\nimpl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }\ntype T = T(W[() -> Int])\nfn u(t: T) -> String { show(t) }\n", 2),
+        // and by the bound of the impl which that instance runs.
+        ("trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(f) { f() } }\ntype W[t] = W(t)\nimpl Show[W[t]] where Run[t] { fn show(x) { let W(a) = x; \"{run(a)}\" } }\ntype T = T(W[() -> Int])\nfn u(t: T) -> String { show(t) }\n", 2),
+    ];
+    for (src, line) in cases {
+        assert_eq!(reports(src), [("trait_fn_type", line)], "for:\n{src}");
+    }
+    // The same programs at a head without a function type are answered.
+    assert_accepted("type W[t] = W(t)\nimpl Show[W[Int]] { fn show(x) { \"w\" } }\ntype T = T(W[Int])\ntotal fn u(t: T) -> String { show(t) }\n");
+    assert_accepted("trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[Int] { fn run(n) { n } }\ntype W[t] = W(t)\nimpl Show[W[t]] where Run[t] { fn show(x) { let W(a) = x; \"{run(a)}\" } }\ntype T = T(W[Int])\ntotal fn u(t: T) -> String { show(t) }\n");
 }
 
 #[test]
@@ -7588,14 +7618,9 @@ fn impl_is_held_to_total_trait_method_and_written_total() {
         assert_objection(src, &[owner], Some(SeedKind::While));
     }
     // An impl that writes `total` on a non-total trait method is also held
-    // against plain callbacks and plain function heads from the declaration.
+    // against plain callbacks from the declaration.
     assert_objection(
         "trait Go[a] { fn go(x: a, k: () -> Int) -> Int }\nimpl Go[Int] { total fn go(x, k) { k() } }\n",
-        &["Go.go"],
-        Some(SeedKind::WrittenFn),
-    );
-    assert_objection(
-        "trait Go[a] { fn go(x: a) -> Int }\nimpl Go[() -> Int] { total fn go(x) { x() } }\n",
         &["Go.go"],
         Some(SeedKind::WrittenFn),
     );
@@ -7733,15 +7758,10 @@ fn trait_default_bodies_and_local_marks_in_methods() {
 }
 
 #[test]
-fn impl_declared_type_at_head_parameters_and_results() {
+fn impl_declared_type_at_parameters_and_results() {
     assert_objection(
         "trait Ta[a] { total fn ta(x: a, k: () -> Int) -> Int }\nimpl Ta[Int] { fn ta(x, k) { k() } }\n",
         &["Ta.ta"],
-        Some(SeedKind::WrittenFn),
-    );
-    assert_objection(
-        "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[() -> Int] { fn run(x) { x() } }\n",
-        &["Run.run"],
         Some(SeedKind::WrittenFn),
     );
     assert_objection(
@@ -7760,11 +7780,6 @@ fn impl_declared_type_at_head_parameters_and_results() {
         Some(SeedKind::While),
     );
     assert_objection(
-        "fn spin() -> Int { while false {}; 1 }\ntrait Choose[a] { total fn choose(x: a, y: a) -> a }\nimpl Choose[total () -> Int] { fn choose(x, y) { spin } }\n",
-        &["Choose.choose"],
-        Some(SeedKind::While),
-    );
-    assert_objection(
         "fn spin() -> Int { while false {}; 1 }\ntrait Src[a] { type Out\n  total fn make(x: a) -> Out }\nimpl Src[Int] { type Out = total () -> Int\n  fn make(x) { spin } }\n",
         &["Src.make"],
         Some(SeedKind::While),
@@ -7772,10 +7787,7 @@ fn impl_declared_type_at_head_parameters_and_results() {
     for src in [
         "fn spin() -> Int { while false {}; 1 }\ntrait Ta[a] { total fn ta(x: a, k: () -> Int) -> Int }\nimpl Ta[Int] { fn ta(x, k) { x } }\ntotal fn t() -> Int { ta(1, spin) }\n",
         "trait Tb[a] { total fn tb(x: a, k: total () -> Int) -> Int }\nimpl Tb[Int] { fn tb(x, k) { k() } }\ntotal fn t() -> Int { tb(1, fn() { 2 }) }\n",
-        "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[() -> Int] { fn run(x) { 2 } }\n",
-        "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\n",
         "fn spin() -> Int { while false {}; 1 }\ntrait Pl[a] { total fn pl(x: a) -> (() -> Int) }\nimpl Pl[Int] { fn pl(x) { spin } }\n",
-        "fn spin() -> Int { while false {}; 1 }\ntrait Choose[a] { total fn choose(x: a, y: a) -> a }\nimpl Choose[() -> Int] { fn choose(x, y) { spin } }\n",
     ] {
         let (_, s) = check_labels_off(src);
         assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
@@ -7794,18 +7806,6 @@ fn impl_row_variable_in_result_or_given_to_callback() {
             "Mt.mt",
         ),
         (
-            "fn spin() -> Int { while false {}; 1 }\ntrait Choose[a] { total fn choose(x: a, y: a) -> a }\nimpl Choose[() -> Int ! e] { fn choose(x, y) { spin } }\n",
-            "Choose.choose",
-        ),
-        (
-            "fn spin() -> Int { while false {}; 1 }\ntrait Src[a] { type Out\n  total fn make(x: a) -> Out }\nimpl Src[() -> Int ! e] { type Out = () -> Int ! e\n  fn make(x) { spin } }\n",
-            "Src.make",
-        ),
-        (
-            "fn spin() -> Int { while false {}; 1 }\ntype Task[e] = Task(() -> Int ! e)\ntrait Src[a] { type Out\n  total fn make(x: a) -> Out }\nimpl Src[Task[e]] { type Out = Task[e]\n  fn make(x) { Task(spin) } }\n",
-            "Src.make",
-        ),
-        (
             "fn spin() -> Int { while false {}; 1 }\ntrait Cb[a] { total fn cb(x: a, k: (() -> Int ! e) -> Int ! e) -> Int ! e }\nimpl Cb[Int] { fn cb(x, k) { k(spin) } }\n",
             "Cb.cb",
         ),
@@ -7814,8 +7814,6 @@ fn impl_row_variable_in_result_or_given_to_callback() {
     }
     for src in [
         "trait Mk[a] { total fn mk(x: a, k: () -> Int ! e) -> (() -> Int ! e) }\nimpl Mk[Int] { fn mk(x, k) { fn() { k() + x } } }\ntotal fn t() -> Int { mk(1, fn() { 1 })() }\n",
-        "trait Choose[a] { total fn choose(x: a, y: a) -> a }\nimpl Choose[() -> Int ! e] { fn choose(x, y) { x } }\n",
-        "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\nimpl Src[() -> Int ! e] { type Out = () -> Int ! e\n  fn make(x) { x } }\n",
         "trait Cb[a] { total fn cb(x: a, k: (() -> Int ! e) -> Int ! e) -> Int ! e }\nimpl Cb[Int] { fn cb(x, k) { k(fn() { x }) } }\ntotal fn t() -> Int { cb(1, fn(g) { g() }) }\n",
     ] {
         let (_, s) = check_labels_off(src);

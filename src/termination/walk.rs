@@ -3430,7 +3430,9 @@ impl<'a> BodyWalker<'a> {
 /// method and default body of the program is walked and fitted into its trait
 /// declaration. Because a declaration knows nothing of the impl that answers a
 /// goal, and uses are not linked with an impl's head or associated types here,
-/// any goal at a type carrying a qualifier is reported.
+/// any goal at a type carrying a qualifier is reported. An instance derived for
+/// a type selects impls at the type's parts, which the goal does not show, so an
+/// impl whose own head carries a qualifier is reported as well.
 pub fn meet_goal(at: &QTy, line: usize) -> Result<(), Unsupported> {
     if at.contains_fn() {
         Err(Unsupported::new("trait_fn_type", line))
@@ -3439,11 +3441,21 @@ pub fn meet_goal(at: &QTy, line: usize) -> Result<(), Unsupported> {
     }
 }
 
+/// Meet a trait goal at the recorded type `ty`: the type is settled
+/// (`zonk_ty`), a bare row is read as the record made of it, and the qualified
+/// type is passed to [`meet_goal`].
+pub fn meet_goal_at_ty(ty: &Ty, ctx: &mut QualCtx<'_>, g: &mut Graph) -> Result<(), Unsupported> {
+    let ty = match zonk_ty(ctx.t, ty) {
+        row @ (Ty::RowEmpty | Ty::RowExt(..)) => Ty::Record(Box::new(row)),
+        ty => ty,
+    };
+    let at = qualify_ty(&ty, None, ctx, g)?;
+    meet_goal(&at, ctx.line)
+}
+
 /// Check every type named by the bounds and equations of `sc`, instantiated
-/// with `args` at a use or checked as written in `sc` when `args` is `None`.
-/// Each type is settled (`zonk_ty`), a bare row is read as the record made of
-/// it, and the qualified type is passed to [`meet_goal`]. Stops at the first
-/// report.
+/// with `args` at a use or checked as written in `sc` when `args` is `None`,
+/// via [`meet_goal_at_ty`]. Stops at the first report.
 pub fn check_scheme_goals(
     sc: &Scheme,
     args: Option<&[Ty]>,
@@ -3464,20 +3476,10 @@ pub fn check_scheme_goals(
         }
     }
     for ty in named {
-        let inst;
-        let raw = match args {
-            Some(args) => {
-                inst = ty.instantiate(args);
-                &inst
-            }
-            None => ty,
-        };
-        let ty = match zonk_ty(ctx.t, raw) {
-            row @ (Ty::RowEmpty | Ty::RowExt(..)) => Ty::Record(Box::new(row)),
-            ty => ty,
-        };
-        let at = qualify_ty(&ty, None, ctx, g)?;
-        meet_goal(&at, ctx.line)?;
+        match args {
+            Some(args) => meet_goal_at_ty(&ty.instantiate(args), ctx, g)?,
+            None => meet_goal_at_ty(ty, ctx, g)?,
+        }
     }
     Ok(())
 }
