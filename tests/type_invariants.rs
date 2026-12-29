@@ -1,9 +1,12 @@
 //! A type's `invariant`: where it is checked, what its clauses may do, what
 //! the prover makes of them, and what `ker test` generates for the type.
 
+use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ker::diag::Diagnostic;
@@ -74,19 +77,32 @@ impl Drop for TempDir {
     }
 }
 
-/// Run `program` in `dir`, for a minute at most.
+/// Run `program` in `dir`, for a minute at most: then it is stopped, with
+/// every program it started (a C compiler, what that compiled).
 fn run_in(dir: &Path, program: &Path, args: &[&str]) -> Output {
-    let mut child = Command::new(program).args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = Command::new(program).args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn().unwrap();
+    // A pipe that nobody reads holds only so much, and then its writer waits.
+    let (out, err) = (read_all(child.stdout.take().unwrap()), read_all(child.stderr.take().unwrap()));
     let deadline = Instant::now() + Duration::from_secs(60);
-    while child.try_wait().unwrap().is_none() {
+    while child.try_wait().unwrap().is_none() || !out.is_finished() || !err.is_finished() {
         if Instant::now() >= deadline {
-            let _ = child.kill();
+            // The group has the number of the child that started it.
+            let _ = Command::new("/bin/kill").args(["-KILL", &format!("-{}", child.id())]).status();
             let _ = child.wait();
             panic!("{} {args:?} did not finish", program.display());
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    child.wait_with_output().unwrap()
+    Output { status: child.wait().unwrap(), stdout: out.join().unwrap(), stderr: err.join().unwrap() }
+}
+
+/// Read `pipe` to its end on a thread of its own.
+fn read_all(mut pipe: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).unwrap();
+        bytes
+    })
 }
 
 fn ker(dir: &Path, args: &[&str]) -> Output {
