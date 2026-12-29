@@ -924,6 +924,14 @@ impl Resolved {
         }
     }
 
+    /// Whether top-level definition `d` declares by its visibility that it may
+    /// loop (visible outside its module and not a default-value helper).
+    /// Inference and the termination pass both ask here.
+    pub fn declares_that_it_may_loop(&self, d: DefId) -> bool {
+        let di = self.def(d);
+        (di.is_pub || di.vis.is_pkg_visible()) && !di.name.starts_with(super::DEFAULT_PREFIX)
+    }
+
     pub fn ctor(&self, c: CtorId) -> &CtorInfo {
         &self.ctors[c.index()]
     }

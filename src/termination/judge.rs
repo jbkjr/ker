@@ -2,6 +2,7 @@
 //! from `QId::MAY_LOOP` to a must-finish target.
 
 use crate::ast::ContractKind;
+use crate::resolve::DEFAULT_PREFIX;
 use crate::span::{SourceId, SourceMap, Span};
 
 use super::graph::{LoopReach, QId, SeedInfo};
@@ -38,6 +39,9 @@ pub enum OwnerKind {
     Fn(String),
     /// A trait impl method or default method body, formatted as `Trait.method`.
     Method(String),
+    /// A default-value helper, naming its owner (`f`, `Trait.method`,
+    /// `Effect.op`, or `Struct`).
+    Default(String),
     /// A `test` block, carrying its written name.
     Test(String),
     /// A named type or struct, used as the enclosing owner of its invariants.
@@ -60,11 +64,23 @@ impl OwnerKind {
         Self::Method(format!("{trait_name}.{method}"))
     }
 
+    /// Construct the owner of a default-value helper (`$default:owner.param`)
+    /// in one place: `f`, `Trait.method`, `Effect.op`, or `Struct`.
+    pub fn default_of_helper(name: &str) -> Option<Self> {
+        let rest = name.strip_prefix(DEFAULT_PREFIX)?;
+        let owner = match rest.rsplit_once('.') {
+            Some((owner, _)) => owner,
+            None => rest,
+        };
+        Some(Self::Default(owner.to_string()))
+    }
+
     /// Single-word owner name used in tool output and objection sorting.
     pub fn name(&self) -> &str {
         match self {
             OwnerKind::Fn(name)
             | OwnerKind::Method(name)
+            | OwnerKind::Default(name)
             | OwnerKind::Type(name)
             | OwnerKind::HandlerClause(name) => name.as_str(),
             OwnerKind::Test(_) => "<test>",

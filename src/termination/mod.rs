@@ -343,11 +343,12 @@ fn spec_of_def<'a>(
             let is_total = r.must_finish(f).is_some();
             let owner = match walked {
                 WalkedDef::ImplMethod { tr, .. } => OwnerKind::method(&tr.name, &f.name),
-                _ => OwnerKind::Fn(f.name.clone()),
+                _ => OwnerKind::default_of_helper(&f.name)
+                    .unwrap_or_else(|| OwnerKind::Fn(f.name.clone())),
             };
             let implicit_seed = (matches!(walked, WalkedDef::Fn(..))
                 && !is_total
-                && (di.is_pub || di.vis.is_pkg_visible()))
+                && r.declares_that_it_may_loop(d))
             .then_some(SeedInfo {
                 kind: SeedKind::PubFn,
                 source: di.source,
