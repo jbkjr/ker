@@ -1318,7 +1318,7 @@ fn certified_calls_records_verified_wrapper_calls_identically_with_labels_on_and
     .unwrap();
     fs::write(pkg.join("csrc/x.h"), "#include <stdint.h>\nint64_t c_val(void);\n").unwrap();
     fs::write(pkg.join("csrc/x.c"), "#include \"x.h\"\nint64_t c_val(void) { return 1; }\n").unwrap();
-    let wrapper_src = "pub total fn safe_val() -> Int {\n  c_val()\n}";
+    let wrapper_src = "pub total fn safe_val() -> Int {\n  let _ = c_val\n  c_val()\n}";
     let lib = format!(
         "pub extern \"C\" {{\n  fn c_val() -> Int ! Foreign\n}}\n\n{wrapper_src}\n\npub fn raw_val() -> Int ! {{Foreign, Diverge}} {{\n  c_val()\n}}\n\npub fn as_val() -> (() -> Int ! {{Foreign, Diverge}}) {{\n  c_val\n}}\n"
     );

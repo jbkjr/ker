@@ -310,6 +310,9 @@ fn apply_summary_edges(
 ) {
     let why = EdgeWhy::Summary(solved.origin, use_span);
     for &(j, seed) in &solved.from_may_loop {
+        // Net: `certified` is only true for a copy of an extern's summary,
+        // whose sole seed is `ExternFn`; checking the kind ensures no other
+        // seed is dropped on a certified copy.
         if certified && seed.kind == SeedKind::ExternFn {
             continue;
         }
@@ -563,12 +566,48 @@ fn build_fn_decl_summary(
     )
 }
 
+struct FnDeclHead<'a> {
+    f: &'a crate::ast::FnDecl,
+    sc: &'a crate::types::Scheme,
+    param_tys: Vec<Ty>,
+    ret_ty: Ty,
+    row_ty: Ty,
+}
+
+/// Read the declaration, resolved function scheme, and parameter/return/row
+/// types of a bodyless top-level function (`extern "C"` or library function),
+/// checking that parameter arity matches the declaration.
+fn fn_decl_head<'a>(
+    r: &'a Resolved,
+    t: &'a Typed,
+    d: DefId,
+    line: usize,
+) -> Result<FnDeclHead<'a>, Unsupported> {
+    let Some(f) = r.fn_decl(d) else {
+        return Err(Unsupported::new("missing_fn_decl", line));
+    };
+    let Some(sc) = t.schemes.get(&d) else {
+        return Err(Unsupported::new("missing_scheme", line));
+    };
+    // `schemes` and `generic_vars` are not resolved at the end of inference.
+    let Ty::Fn(param_tys, ret_ty, row_ty) = zonk_ty(t, &sc.ty) else {
+        return Err(Unsupported::new("non_fn_scheme", line));
+    };
+    if f.params.len() != param_tys.len() {
+        return Err(Unsupported::new("callable_param_arity_mismatch", line));
+    }
+    Ok(FnDeclHead { f, sc, param_tys, ret_ty: *ret_ty, row_ty: *row_ty })
+}
+
 /// Build the solved summary of an `extern "C"` function from its declared
 /// scheme. An extern has no Ker body and may run for ever unless its certified
 /// wrapper calls it, so its own qualifier carries a [`SeedKind::ExternFn`] seed
-/// at its declaration name. Written types and rows are omitted because an `out`
-/// parameter reshapes the scheme's parameter and return types, and externs
-/// carry no function types or written marks.
+/// at its declaration name. The C destructor named in `type T drop f` is
+/// trusted to return (declaring the handle is its certificate), so dropping a
+/// foreign handle adds no seed and a `total fn`, check, or certified wrapper
+/// may hold a handle and let it go. Written types and rows are omitted because
+/// an `out` parameter reshapes the scheme's parameter and return types, and
+/// externs carry no function types or written marks.
 pub fn build_extern_fn_summary(
     r: &Resolved,
     t: &Typed,
@@ -576,20 +615,8 @@ pub fn build_extern_fn_summary(
     line: usize,
 ) -> Result<Summary, Unsupported> {
     let di = r.def(d);
-    let Some(f) = r.fn_decl(d) else {
-        return Err(Unsupported::new("missing_fn_decl", line));
-    };
-    let Some(sc) = t.schemes.get(&d) else {
-        return Err(Unsupported::new("missing_scheme", line));
-    };
-    let sc_ty = zonk_ty(t, &sc.ty);
-    let (param_tys, ret_ty, row_ty) = match &sc_ty {
-        Ty::Fn(ps, rt, row) => (ps.as_slice(), rt.as_ref(), row.as_ref()),
-        _ => return Err(Unsupported::new("non_fn_scheme", line)),
-    };
-    if f.params.len() != param_tys.len() {
-        return Err(Unsupported::new("callable_param_arity_mismatch", line));
-    }
+    let head = fn_decl_head(r, t, d, line)?;
+    let f = head.f;
     let param_spans = f.params.iter().map(|p| p.span).collect();
     let ret_span = f.ret.as_ref().map_or(f.name_span, |te| te.span());
     let row_span = f.row.as_ref().map_or(f.name_span, |rw| rw.span);
@@ -598,13 +625,13 @@ pub fn build_extern_fn_summary(
         t,
         FnDeclSpec {
             origin: SummaryOrigin::Def(d),
-            param_kinds: &sc.kinds,
-            param_tys,
+            param_kinds: &head.sc.kinds,
+            param_tys: &head.param_tys,
             param_spans,
-            ret_ty,
+            ret_ty: &head.ret_ty,
             ret_span,
-            row_ty,
-            wparams: vec![None; param_tys.len()],
+            row_ty: &head.row_ty,
+            wparams: vec![None; head.param_tys.len()],
             wret: None,
             is_total: false,
             non_total_seed: SeedKind::ExternFn,
@@ -627,23 +654,13 @@ pub fn build_lib_fn_summary(
     line: usize,
 ) -> Result<Summary, Unsupported> {
     let di = r.def(d);
-    let Some(f) = r.fn_decl(d) else {
-        return Err(Unsupported::new("missing_fn_decl", line));
-    };
+    let head = fn_decl_head(r, t, d, line)?;
+    let f = head.f;
+    // Net: no standard-library module declares an `extern "C"` block; if one
+    // did, this hands it to `build_extern_fn_summary` so it is summarized like
+    // any other extern.
     if f.ext.is_some() {
         return build_extern_fn_summary(r, t, d, line);
-    }
-    let Some(sc) = t.schemes.get(&d) else {
-        return Err(Unsupported::new("missing_scheme", line));
-    };
-    // `schemes` and `generic_vars` are not resolved at the end of inference.
-    let sc_ty = zonk_ty(t, &sc.ty);
-    let (param_tys, ret_ty, row_ty) = match &sc_ty {
-        Ty::Fn(ps, rt, row) => (ps.as_slice(), rt.as_ref(), row.as_ref()),
-        _ => return Err(Unsupported::new("non_fn_scheme", line)),
-    };
-    if f.params.len() != param_tys.len() {
-        return Err(Unsupported::new("callable_param_arity_mismatch", line));
     }
 
     let mut gen_map = HashMap::new();
@@ -702,12 +719,12 @@ pub fn build_lib_fn_summary(
         t,
         FnDeclSpec {
             origin: SummaryOrigin::Def(d),
-            param_kinds: &sc.kinds,
-            param_tys,
+            param_kinds: &head.sc.kinds,
+            param_tys: &head.param_tys,
             param_spans,
-            ret_ty,
+            ret_ty: &head.ret_ty,
             ret_span,
-            row_ty,
+            row_ty: &head.row_ty,
             wparams,
             wret,
             is_total,

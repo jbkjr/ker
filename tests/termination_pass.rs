@@ -3312,6 +3312,47 @@ fn extern_fn_certified_wrapper_is_accepted_and_caller_total_fn_is_accepted() {
 }
 
 #[test]
+fn extern_fn_value_inside_certified_wrapper_keeps_seed() {
+    let t = ExternTemp::new("cert-val");
+    let h = "#include <stdint.h>\nint64_t ext_inc(int64_t x);\n";
+    let c = "#include \"x.h\"\nint64_t ext_inc(int64_t x) { return x + 1; }\n";
+
+    // The direct call `ext_inc(x)` is exempt inside its certified wrapper,
+    // while mentioning `ext_inc` as a value (`let g = ext_inc`) keeps the seed.
+    let wrap_val = "pub total fn safe(x: Int) -> Int ! Foreign {\n  let g = ext_inc\n  g(ext_inc(x))\n}";
+    let lib = format!(
+        "pub extern \"C\" {{\n  fn ext_inc(x: Int) -> Int ! Foreign\n}}\n\n{wrap_val}\n"
+    );
+    t.write_native_pkg("p_cert_val", &lib, h, c);
+    t.certify("p_cert_val", &[("safe", "ext_inc", wrap_val, true)]);
+    let (_, s) = t.check_pkg_labels_off("p_cert_val");
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["safe"]);
+    assert_eq!(s.objections[0].seed.kind, SeedKind::ExternFn);
+    assert_eq!(s.objections[0].seed_line, 2);
+}
+
+#[test]
+fn extern_handle_drop_is_accepted_in_total_fn() {
+    let t = ExternTemp::new("handle-drop");
+    let h = "#include <stdint.h>\nvoid ext_free(void *p);\n";
+    let c = "#include \"x.h\"\nvoid ext_free(void *p) { (void)p; }\n";
+
+    let lib = "\
+pub extern \"C\" {
+  type Handle drop ext_free
+}
+
+total fn let_go(h: Handle) -> Int {
+  0
+}
+";
+    t.write_native_pkg("p_drop", lib, h, c);
+    let (_, s) = t.check_pkg_labels_off("p_drop");
+    assert!(s.is_accepted(), "expected total fn dropping a foreign handle to be accepted, got {:?}", s);
+}
+
+#[test]
 fn extern_fn_as_value_handed_to_total_param_objects() {
     let t = ExternTemp::new("value");
     let h = "#include <stdint.h>\nint64_t ext_zero(void);\n";
