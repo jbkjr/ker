@@ -350,6 +350,11 @@ pub struct Typed {
     /// Generalized local `fn` binder → its quantified variables (review
     /// S13). Each use instantiates them afresh.
     pub local_schemes: HashMap<NodeId, Vec<u32>>,
+    /// Generalized local `fn` binder → its scheme, over the variables that
+    /// `local_schemes` lists, in that order: the bounds and predicates every
+    /// use must meet, written or inferred. It may name variables of the
+    /// function around it, which `subst` settles.
+    pub local_fn_schemes: HashMap<NodeId, Scheme>,
     /// Use of a generalized local `fn` (expression id) → the types its
     /// quantified variables take there (in `local_schemes` order).
     pub local_insts: HashMap<NodeId, Vec<Ty>>,
@@ -1167,9 +1172,6 @@ pub struct Infer<'r> {
     /// closure argument's captures can be seen (`closure_captures`).
     pub(super) let_values: HashMap<NodeId, &'r Expr>,
     pub(super) local_fn_bodies: HashMap<NodeId, &'r FnDecl>,
-    /// The scheme of each generalized local `fn`, over the variables
-    /// `out.local_schemes` lists, in that order.
-    pub(super) local_fn_schemes: HashMap<NodeId, Scheme>,
     /// The recursive group's `div_infer` definitions whose body is checked
     /// against its declared row with an open tail, and that tail
     /// ([`Subst::fresh_declared_tail`]): the body's `Diverge` is inferred
@@ -1449,7 +1451,6 @@ impl<'r> Infer<'r> {
             cont_pos: HashMap::new(),
             let_values: HashMap::new(),
             local_fn_bodies: HashMap::new(),
-            local_fn_schemes: HashMap::new(),
             declared_tails: Vec::new(),
             var_rows: HashMap::new(),
             fn_values: 0,
