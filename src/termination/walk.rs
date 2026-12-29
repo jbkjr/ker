@@ -398,17 +398,16 @@ pub fn prepare_callable(
     let qown = g.fresh();
     let written_row = match spec.row_written {
         Some((key, rw_span)) => {
-            let wr = t.written_rows.get(&key).ok_or_else(|| {
-                let kind = if matches!(
-                    spec.origin,
-                    SummaryOrigin::Def(d) if r.def(d).kind == DefKind::ImplMethod
-                ) {
-                    "impl_method_written_row"
-                } else {
-                    "missing_written_row"
-                };
-                Unsupported::new(kind, line_of(rw_span))
-            })?;
+            // The row of an impl's method is read only where the impl says
+            // `total` itself.
+            let plain_method = |d: DefId| r.def(d).kind == DefKind::ImplMethod && r.fn_decl(d).is_some_and(|f| !f.is_total);
+            if matches!(spec.origin, SummaryOrigin::Def(d) if plain_method(d)) {
+                return Err(Unsupported::new("impl_method_written_row", line_of(rw_span)));
+            }
+            let wr = t
+                .written_rows
+                .get(&key)
+                .ok_or_else(|| Unsupported::new("missing_written_row", line_of(rw_span)))?;
             let mark = classify_written_mark(spec.is_total, Some(wr), true)
                 .map_err(|kind| Unsupported::new(kind, line_of(rw_span)))?;
             if let Some(kind) = mark.seed {
