@@ -1101,7 +1101,9 @@ fn impl_scheme_type_goals(t: &Typed, imp: ImplId, args: &[Ty]) -> Vec<(TraitId, 
 }
 
 /// Select every impl of `tr` (filtered to data type `adt` when `Some`),
-/// queueing its own scheme goals at the variables of its head. Returns `true`
+/// queueing its own scheme goals at the variables of its head as unproved:
+/// the enclosing function only proved what the selected answer needs, not the
+/// `where` bounds of an impl that may stand in for it later. Returns `true`
 /// immediately if any selected impl is marked.
 fn enqueue_impls(
     r: &Resolved,
@@ -1109,7 +1111,6 @@ fn enqueue_impls(
     marked: &HashSet<ImplId>,
     tr: TraitId,
     adt: Option<TypeId>,
-    proved: bool,
     work: &mut VecDeque<(TraitId, Ty, bool)>,
 ) -> bool {
     for imp in &r.impls {
@@ -1128,7 +1129,7 @@ fn enqueue_impls(
         if let Some(head_sc) = head_sc {
             let rigids = head_var_rigids(&head_sc.kinds);
             for (bt, bty) in impl_scheme_type_goals(t, imp.id, &rigids) {
-                work.push_back((bt, bty, proved));
+                work.push_back((bt, bty, false));
             }
         }
     }
@@ -1136,12 +1137,13 @@ fn enqueue_impls(
 }
 
 /// Queue the impls that may answer `(tr, ty)` in place of `ans` once more is
-/// known about the type or the trait. Returns `true` if one of them is marked.
+/// known about the type or the trait, with their bounds unproved via
+/// [`enqueue_impls`]. Returns `true` if one of them is marked.
 ///
 /// - `Answer::Impl(imp, _)` when `shows_with(r, tr) != tr` (`Display`):
 ///   - answered by an impl of `tr`: queue `shows_with(r, tr)` at `ty`, unproved;
 ///   - answered by an impl of `shows_with(r, tr)` at a type with a variable:
-///     select every impl of `tr` for that data type, unproved.
+///     select every impl of `tr` for that data type.
 /// - `Answer::Derived(..)` at a data type with a variable: select every impl
 ///   of that data type for `tr` and for `shows_with(r, tr)`.
 /// - `Answer::Builtin(_)`: nothing.
@@ -1153,7 +1155,6 @@ fn enqueue_standins(
     tr: TraitId,
     ty: &Ty,
     ans: &Answer,
-    proved: bool,
     work: &mut VecDeque<(TraitId, Ty, bool)>,
 ) -> bool {
     let field_tr = shows_with(r, tr);
@@ -1166,7 +1167,7 @@ fn enqueue_standins(
                 work.push_back((field_tr, ty.clone(), false));
             } else if ty_has_var(ty) {
                 if let Ty::Con(TyCon::Adt(u), _) = ty {
-                    return enqueue_impls(r, t, marked, tr, Some(*u), false, work);
+                    return enqueue_impls(r, t, marked, tr, Some(*u), work);
                 }
             }
             false
@@ -1174,12 +1175,10 @@ fn enqueue_standins(
         Answer::Derived(..) => {
             if ty_has_var(ty) {
                 if let Ty::Con(TyCon::Adt(u), _) = ty {
-                    if enqueue_impls(r, t, marked, tr, Some(*u), proved, work) {
+                    if enqueue_impls(r, t, marked, tr, Some(*u), work) {
                         return true;
                     }
-                    if field_tr != tr
-                        && enqueue_impls(r, t, marked, field_tr, Some(*u), proved, work)
-                    {
+                    if field_tr != tr && enqueue_impls(r, t, marked, field_tr, Some(*u), work) {
                         return true;
                     }
                 }
@@ -1205,7 +1204,7 @@ fn standin_may_run_marked_impl(
         return Ok(false);
     }
     let mut work = VecDeque::new();
-    if enqueue_standins(r, t, marked, tr, ty, ans, true, &mut work) {
+    if enqueue_standins(r, t, marked, tr, ty, ans, &mut work) {
         return Ok(true);
     }
     if work.is_empty() {
@@ -1269,7 +1268,7 @@ fn search_marked_impls(
                             work.push_back((given_tr, zonk_ty(t, &assoc_ty), proved));
                         }
                     }
-                    if enqueue_standins(r, t, marked, tr, &ty, &ans, proved, &mut work) {
+                    if enqueue_standins(r, t, marked, tr, &ty, &ans, &mut work) {
                         return Ok(true);
                     }
                 }
@@ -1292,7 +1291,7 @@ fn search_marked_impls(
                     for (st, sty) in subs {
                         work.push_back((*st, zonk_ty(t, sty), proved));
                     }
-                    if enqueue_standins(r, t, marked, tr, &ty, &ans, proved, &mut work) {
+                    if enqueue_standins(r, t, marked, tr, &ty, &ans, &mut work) {
                         return Ok(true);
                     }
                     let mut reached_var_adts: HashSet<TypeId> = HashSet::new();
@@ -1305,7 +1304,7 @@ fn search_marked_impls(
                     });
                     reached_var_adts.extend(unknown);
                     for u in reached_var_adts {
-                        if enqueue_impls(r, t, marked, field_tr, Some(u), proved, &mut work) {
+                        if enqueue_impls(r, t, marked, field_tr, Some(u), &mut work) {
                             return Ok(true);
                         }
                     }
@@ -1314,11 +1313,11 @@ fn search_marked_impls(
             None => {
                 if !proved {
                     if r.trait_(tr).structural {
-                        if enqueue_impls(r, t, marked, tr, None, false, &mut work) {
+                        if enqueue_impls(r, t, marked, tr, None, &mut work) {
                             return Ok(true);
                         }
                         if field_tr != tr
-                            && enqueue_impls(r, t, marked, field_tr, None, false, &mut work)
+                            && enqueue_impls(r, t, marked, field_tr, None, &mut work)
                         {
                             return Ok(true);
                         }
