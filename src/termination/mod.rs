@@ -1077,6 +1077,7 @@ pub fn any_diverge_label_in_typed(t: &Typed) -> bool {
                 || ty_has_div(&h.result_ty)
                 || ty_has_div(&h.outer_row)
         })
+        || t.clause_op_vars.values().flatten().any(ty_has_div)
         || t.coercions.values().flatten().any(|c| {
             c.amb
                 .iter()

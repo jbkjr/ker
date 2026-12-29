@@ -507,6 +507,7 @@ impl<'r> Infer<'r> {
                 op_sks.push(sk.clone());
                 args.push(sk);
             }
+            self.out.clause_op_vars.insert(c.resume_id, op_sks.clone());
             let (ptys, ret_b) = match sc.ty.instantiate(&args) {
                 Ty::Fn(p, rt, _) => (p, *rt),
                 _ => (vec![], Ty::Error),

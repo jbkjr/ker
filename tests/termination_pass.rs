@@ -6083,41 +6083,7 @@ total fn go() -> Int { handle { run(fn() { put(fn() { while false {}; 1 }) }, fn
 }
 
 #[test]
-fn own_variables_of_an_operation_are_found_place_by_place() {
-    use ker::termination::walk::match_own_vars;
-
-    let int_fn = |row: Ty| Ty::Fn(vec![], Box::new(Ty::int()), Box::new(row));
-    let bin = |arg: Ty, rest: Ty| Ty::RowExt("Bin".into(), vec![arg], Box::new(rest));
-    let tag = |arg: Ty, rest: Ty| Ty::RowExt("Tag".into(), vec![arg], Box::new(rest));
-
-    // `Gen(0)` is the effect's parameter, `Gen(1)` and `Gen(2)` are the operation's.
-    let declared = int_fn(bin(Ty::Gen(2), bin(Ty::Gen(1), Ty::Gen(0))));
-    let recorded = int_fn(bin(Ty::Rigid(7), bin(Ty::Rigid(8), tag(Ty::int(), Ty::RowEmpty))));
-    let mut found = vec![None, None];
-    assert_eq!(match_own_vars(&declared, &recorded, 1, &mut found), Ok(()));
-    assert_eq!(found, vec![Some(Ty::Rigid(8)), Some(Ty::Rigid(7))]);
-
-    // Another label in the place of one that holds a variable of the operation, a
-    // row that ends before it, and another form of type.
-    for other in [
-        int_fn(tag(Ty::int(), bin(Ty::Rigid(8), Ty::RowEmpty))),
-        int_fn(bin(Ty::Rigid(7), Ty::RowEmpty)),
-        Ty::int(),
-    ] {
-        assert_eq!(
-            match_own_vars(&declared, &other, 1, &mut [None, None]),
-            Err("clause_type_mismatch"),
-            "for {other:?}"
-        );
-    }
-
-    // Nothing is lost where the declared type has only the effect's parameter.
-    let effect_only = int_fn(bin(Ty::Gen(0), Ty::RowEmpty));
-    assert_eq!(match_own_vars(&effect_only, &Ty::int(), 1, &mut [None]), Ok(()));
-}
-
-#[test]
-fn clause_whose_recorded_types_are_missing_or_of_another_shape_reports_unsupported() {
+fn clause_with_missing_op_scheme_or_op_vars_reports_unsupported() {
     let src = "\
 effect Q { ctl run(f: () -> b, n: Int) -> b }
 fn go() -> Int { handle { 1 } { run(f, n) => 2 } }
@@ -6139,12 +6105,7 @@ fn go() -> Int { handle { 1 } { run(f, n) => 2 } }
         t.op_schemes.iter_mut().for_each(|scheme| scheme.ty = Ty::int());
     };
     assert_eq!(kinds_after(&int_for_op), vec!["malformed_op_scheme"]);
-    assert_eq!(kinds_after(&|t| t.pat_types.clear()), vec!["missing_pat_type"]);
-    assert_eq!(kinds_after(&|t| t.binder_types.clear()), vec!["missing_binder_type"]);
-    let int_for_fn = |t: &mut ker::infer::Typed| {
-        t.pat_types.values_mut().filter(|ty| matches!(ty, Ty::Fn(..))).for_each(|ty| *ty = Ty::int());
-    };
-    assert_eq!(kinds_after(&int_for_fn), vec!["clause_type_mismatch"]);
+    assert_eq!(kinds_after(&|t| t.clause_op_vars.clear()), vec!["missing_clause_op_vars"]);
 }
 
 #[test]

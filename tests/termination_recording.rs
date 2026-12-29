@@ -667,6 +667,58 @@ fn f() -> Int { handle { 1 } { src() => resume(fn() { 1 }) } }
 }
 
 #[test]
+fn handler_clauses_record_operation_own_type_variables() {
+    let src = r#"
+effect Q[p] { multi run(f: () -> b, g: () -> c, w: p) -> b, ctl stop(n: Int) -> Int }
+fn go() -> Int { handle { stop(1) } { run(f, g, w) => resume(f()), stop(n) => 2 } }
+"#;
+    for checked in [driver::check(parse_one(src)), driver::check_labels_off(parse_one(src))] {
+        assert!(
+            !checked.diagnostics.iter().any(|d| d.is_error()),
+            "unexpected errors: {:?}",
+            checked.diagnostics
+        );
+        let go_def = user_def(&checked, "go");
+        let handle_expr = checked
+            .resolved
+            .fn_decl(go_def)
+            .expect("go FnDecl")
+            .body
+            .tail
+            .as_ref()
+            .expect("handle");
+        let ExprKind::Handle(_, handler) = &handle_expr.kind else {
+            panic!("expected handle");
+        };
+        let run_clause = &handler.clauses[0];
+        let stop_clause = &handler.clauses[1];
+
+        let run_vars = checked
+            .typed
+            .clause_op_vars
+            .get(&run_clause.resume_id)
+            .expect("clause_op_vars entry for run");
+        let ret_of_pat = |pat_id| match checked.typed.pat_types.get(&pat_id) {
+            Some(Ty::Fn(_, ret, _)) => (**ret).clone(),
+            other => panic!("expected Fn pat type, got {other:?}"),
+        };
+        let f_ret = ret_of_pat(run_clause.params[0].id);
+        let g_ret = ret_of_pat(run_clause.params[1].id);
+        assert!(matches!(f_ret, Ty::Rigid(_)), "expected rigid var, got {f_ret:?}");
+        assert!(matches!(g_ret, Ty::Rigid(_)), "expected rigid var, got {g_ret:?}");
+        assert_ne!(f_ret, g_ret);
+        assert_eq!(run_vars, &[f_ret, g_ret]);
+
+        let stop_vars = checked
+            .typed
+            .clause_op_vars
+            .get(&stop_clause.resume_id)
+            .expect("clause_op_vars entry for stop");
+        assert!(stop_vars.is_empty(), "expected empty vars for stop, got {stop_vars:?}");
+    }
+}
+
+#[test]
 fn default_param_written_type_keeps_owners_type_variable() {
     let src = r#"
 fn keep(items: Array[t] = []) -> Array[t] {

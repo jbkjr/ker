@@ -388,6 +388,10 @@ pub struct Typed {
     /// variable → the operation. Only the code performing the operation
     /// knows what such a variable stands for.
     pub op_vars: HashMap<u32, OpId>,
+    /// The rigid variables that an operation's own type variables stand for in one of its clauses, in the order of
+    /// the operation's scheme (after the effect's parameters), keyed by the clause's `resume_id`. Every clause has
+    /// an entry; it is empty where the operation has no variable of its own.
+    pub clause_op_vars: HashMap<NodeId, Vec<Ty>>,
     /// The rigid variables that mark a scope, made by
     /// [`Infer::scope_var`]: a device session (`d` in `Device[d]` and
     /// `DeviceTensor[t, s, d]`), a named handler (`s` in `E@s`), a directory
