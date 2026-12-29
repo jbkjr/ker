@@ -32,7 +32,7 @@ fn print_pass_result(tag: &str, res: &CheckResult) {
         for o in &res.objections {
             println!(
                 "{tag}-OBJECTION {} {} {} {}",
-                o.owner_name,
+                o.owner_name(),
                 o.owner_line,
                 o.seed.kind.as_str(),
                 o.seed_line

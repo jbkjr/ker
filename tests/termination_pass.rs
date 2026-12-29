@@ -41,7 +41,7 @@ fn check_with_labels(src: &str) -> (Checked, CheckResult) {
 }
 
 fn owner_names(res: &CheckResult) -> Vec<String> {
-    res.objections.iter().map(|o| o.owner_name.clone()).collect()
+    res.objections.iter().map(|o| o.owner_name().to_string()).collect()
 }
 
 #[test]
@@ -56,7 +56,7 @@ total fn looper() -> Int {
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
     let o = &s.objections[0];
-    assert_eq!(o.owner_name, "looper");
+    assert_eq!(o.owner_name(), "looper");
     assert_eq!(o.owner_line, 1);
     assert_eq!(o.seed.kind, SeedKind::While);
     assert_eq!(o.seed_line, 2);
@@ -92,7 +92,7 @@ total fn run(flag: Bool) -> Int {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "run");
+    assert_eq!(s.objections[0].owner_name(), "run");
     assert_eq!(s.objections[0].owner_line, 5);
     assert_eq!(s.objections[0].seed.kind, SeedKind::While);
     assert_eq!(s.objections[0].seed_line, 2);
@@ -155,7 +155,7 @@ fn caller() {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "caller");
+    assert_eq!(s.objections[0].owner_name(), "caller");
     assert_eq!(s.objections[0].owner_line, 8);
     assert_eq!(s.objections[0].seed.kind, SeedKind::While);
     assert_eq!(s.objections[0].seed_line, 2);
@@ -192,7 +192,7 @@ total fn run(cb: () -> Int) -> Int {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "run");
+    assert_eq!(s.objections[0].owner_name(), "run");
     assert_eq!(s.objections[0].seed.kind, SeedKind::WrittenFn);
     assert_eq!(s.objections[0].seed_line, 1);
 }
@@ -214,7 +214,7 @@ fn caller() {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "caller");
+    assert_eq!(s.objections[0].owner_name(), "caller");
     assert_eq!(s.objections[0].seed.kind, SeedKind::While);
     assert_eq!(s.objections[0].seed_line, 2);
 }
@@ -233,7 +233,7 @@ total fn outer() -> Int {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected only inner to object: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "inner");
+    assert_eq!(s.objections[0].owner_name(), "inner");
     assert_eq!(s.objections[0].owner_line, 2);
     assert_eq!(s.objections[0].seed.kind, SeedKind::While);
     assert_eq!(s.objections[0].seed_line, 3);
@@ -282,7 +282,7 @@ fn caller() {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "caller");
+    assert_eq!(s.objections[0].owner_name(), "caller");
     assert_eq!(s.objections[0].seed.kind, SeedKind::While);
     assert_eq!(s.objections[0].seed_line, 2);
 }
@@ -370,7 +370,7 @@ total fn go() -> Int {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "go");
+    assert_eq!(s.objections[0].owner_name(), "go");
     assert_eq!(s.objections[0].seed.kind, SeedKind::While);
     assert_eq!(s.objections[0].seed_line, 2);
 }
@@ -390,7 +390,7 @@ total fn go() -> Int {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "go");
+    assert_eq!(s.objections[0].owner_name(), "go");
     assert_eq!(s.objections[0].seed.kind, SeedKind::While);
     assert_eq!(s.objections[0].seed_line, 2);
 }
@@ -418,7 +418,7 @@ total fn go() -> Int {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "go");
+    assert_eq!(s.objections[0].owner_name(), "go");
     assert_eq!(s.objections[0].seed.kind, SeedKind::Recursion);
 }
 
@@ -437,7 +437,7 @@ total fn run_pure(t: PureTask) -> Int {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
     assert_eq!(s.objections.len(), 1, "expected only run_plain to object: {:?}", s.objections);
-    assert_eq!(s.objections[0].owner_name, "run_plain");
+    assert_eq!(s.objections[0].owner_name(), "run_plain");
     assert_eq!(s.objections[0].seed.kind, SeedKind::WrittenFn);
 }
 
@@ -482,7 +482,6 @@ fn reports_unsupported_for_deferred_forms() {
         ("fn go(xs: Array[Int]) -> Int { xs.len() }", "dot_call"),
         ("effect E { op(x: Int, y: Int) -> Int }\nfn go() -> Int { handle { h.op(y: 2, x: 1) } as h { op(x, y) => resume(x + y) } }", "default_or_named_args"),
         ("let top = 1\nfn go() -> Int { 1 }", "top_level_let"),
-        ("test \"t\" { () }\nfn go() -> Int { 1 }", "test_decl"),
     ];
     for (src, expected_kind) in cases {
         let (_, s) = check_labels_off(src);
@@ -881,7 +880,7 @@ fn objects_when_loop_reaches_closed_total_fn_through_chained_tuple_closures() {
     let (_, res) = check_labels_off(&src);
     assert!(res.unsupported.is_empty(), "unexpected unsupported: {:?}", res.unsupported);
     assert_eq!(res.objections.len(), 1, "expected 1 objection: {:?}", res.objections);
-    assert_eq!(res.objections[0].owner_name, "t");
+    assert_eq!(res.objections[0].owner_name(), "t");
     assert_eq!(res.objections[0].seed.kind, SeedKind::While);
     assert_eq!(res.objections[0].seed_line, 1);
 }
@@ -2491,7 +2490,7 @@ fn go() -> Int {
 fn objections_of(src: &str) -> Vec<(String, usize)> {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}\nfor:\n{src}", s.unsupported);
-    s.objections.iter().map(|o| (o.owner_name.clone(), o.seed_line)).collect()
+    s.objections.iter().map(|o| (o.owner_name().to_string(), o.seed_line)).collect()
 }
 
 /// A `total fn go` whose body is `depth` nested `with`s around `innermost`.
@@ -2824,7 +2823,7 @@ fn assert_accepted(src: &str) {
 fn assert_objection(src: &str, expected_owners: &[&str], expected_seed: Option<SeedKind>) {
     let (_, s) = check_labels_off(src);
     assert!(s.unsupported.is_empty(), "unexpected unsupported for:\n{src}\ngot {:?}", s);
-    let mut got: Vec<&str> = s.objections.iter().map(|o| o.owner_name.as_str()).collect();
+    let mut got: Vec<&str> = s.objections.iter().map(|o| o.owner_name()).collect();
     got.sort_unstable();
     let mut want: Vec<&str> = expected_owners.to_vec();
     want.sort_unstable();
@@ -3567,19 +3566,15 @@ fn go() -> Int { handle { one() + two() } { one() => { total fn t() -> Int { res
 }
 
 #[test]
-fn effect_recorder_reports_unsupported_for_synthesized_assert() {
+fn effect_recorder_accepts_synthesized_assert_without_loops() {
     // Naming `Asc::record` also synthesizes `Asc::replay` and `Asc::replay_mismatch`,
-    // which contains an `assert` expression.
+    // which contains an `assert` expression; nothing in it loops.
     let src = "\
 effect Asc { ctl asc() -> Int }
 total fn go() -> Int { handle { let (n, t) = Asc::record(fn() { asc() }); n } { asc() => resume(1) } }
 ";
     let (_, s) = check_labels_off(src);
-    assert!(
-        s.unsupported.iter().any(|u| u.kind == "assert_expr"),
-        "expected unsupported `assert_expr`, got {:?}",
-        s
-    );
+    assert!(s.is_accepted(), "expected accepted, got {:?}", s);
 }
 
 #[test]
@@ -3629,22 +3624,26 @@ fn go() -> Int {{
 }
 
 #[test]
-fn operations_with_a_record_row_variable_or_a_default_operand_report_unsupported() {
-    // Each is reported whether or not the operation is performed.
+fn operations_with_a_record_row_variable_are_checked_and_default_operands_report_unsupported() {
     let record_row = "effect Rec { ctl touch(r: { x: Int | s }) -> { x: Int | s } }";
+    for handled in ["touch({ x: 1, y: 2 }).x", "1"] {
+        let src = format!(
+            "{record_row}\nfn go() -> Int {{ handle {{ {handled} }} {{ touch(r) => resume(r) }} }}\n"
+        );
+        let (_, s) = check_labels_off(&src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
     let default = "effect D { ctl op(x: Int = 1) -> Int }";
-    for (effect, handled, clause, kind) in [
-        (record_row, "touch({ x: 1, y: 2 }).x", "touch(r) => resume(r)", "op_own_record_row"),
-        (record_row, "1", "touch(r) => resume(r)", "op_own_record_row"),
-        (default, "op(2)", "op(x) => resume(x)", "default_param"),
-        (default, "1", "op(x) => resume(x)", "default_param"),
-    ] {
-        let src = format!("{effect}\nfn go() -> Int {{ handle {{ {handled} }} {{ {clause} }} }}\n");
+    for handled in ["op(2)", "1"] {
+        let src = format!(
+            "{default}\nfn go() -> Int {{ handle {{ {handled} }} {{ op(x) => resume(x) }} }}\n"
+        );
         let (_, s) = check_labels_off(&src);
         let kinds: Vec<&str> = s.unsupported.iter().map(|u| u.kind).collect();
         assert!(
-            !kinds.is_empty() && kinds.iter().all(|&k| k == kind),
-            "expected only unsupported `{kind}` for:\n{src}\ngot {s:?}"
+            !kinds.is_empty() && kinds.iter().all(|&k| k == "default_param"),
+            "expected only unsupported `default_param` for:\n{src}\ngot {s:?}"
         );
     }
 }
@@ -4802,9 +4801,9 @@ fn named_parametric_handlers_and_unnamed_coexistence() {
 }
 
 #[test]
-fn operation_on_a_handle_that_never_arrives_is_reported_where_it_has_a_label() {
-    // `k` has the type of a handle only because it stands beside `h`. Its value
-    // never arrives, so there is no handle whose clauses the operation reaches.
+fn operation_on_a_handle_that_never_arrives_reads_recorded_handle_type() {
+    // `k` never arrives; it is qualified from its recorded handle type with no
+    // flow into it, so performing on `k` works without reporting a missing handle.
     for body in [
         "let f = fn() { let k = { return 2 }; let both = [h, k]; k.put(fn() { 1 }) }; f()",
         "let f = fn() { let t = ({ return 2 }, 1); let both = [t, (h, 1)]; t.0.put(fn() { 1 }) }; f()",
@@ -4816,8 +4815,7 @@ fn operation_on_a_handle_that_never_arrives_is_reported_where_it_has_a_label() {
              fn go() -> Int ! Throw[String] {{ handle {{ {body} }} as h {{ put(x) => resume(x()) }} }}\n"
         );
         let (_, s) = check_labels_off(&src);
-        let kinds: Vec<&str> = s.unsupported.iter().map(|u| u.kind).collect();
-        assert_eq!(kinds, vec!["cap_op_without_handle"], "for:\n{src}");
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
     }
 
     // A handle that is plain because of a form reported earlier gets no second
@@ -5700,18 +5698,18 @@ fn inference_refuses_ambiguous_effect_label_reorders() {
 }
 
 #[test]
-fn synthesized_effect_recorder_for_parametric_effect_reports_deferred_forms() {
+fn synthesized_effect_recorder_for_parametric_effect_checks_assert_and_reports_trait_fn_type() {
     let rec_runs = "\
 effect Bin[a] { put(x: a) -> Int }
 total fn go() -> Int { handle { let (n, t) = Bin::record(fn() { put(fn() { while false {}; 1 }) }); n } { put(x) => resume(x()) } }
 ";
-    assert!(check_labels_off(rec_runs).1.unsupported.iter().any(|u| u.kind == "assert_expr"));
+    assert_objection(rec_runs, &["go"], Some(SeedKind::While));
 
     let rec_dropped = "\
 effect Bin[a] { put(x: a) -> Int }
 total fn go() -> Int { handle { let (n, t) = Bin::record(fn() { while false {}; 1 }); n } { put(x) => resume(1) } }
 ";
-    assert!(check_labels_off(rec_dropped).1.unsupported.iter().any(|u| u.kind == "assert_expr"));
+    assert_objection(rec_dropped, &["go"], Some(SeedKind::While));
 
     let rec_read = "\
 effect Bin[a] { put(x: a) -> Int }
@@ -6202,7 +6200,6 @@ fn unsupported_forms_report_their_kinds() {
         ("type W = W(Int)\nimpl Display[W] { fn display(self) { while false {}; \"w\" } }\ntotal fn go() -> String { \"{W(1)}\" }", "impl_decl"),
         ("test \"p\" (x: Int) { x == x }\nfn go() -> Int { 1 }", "prop_decl"),
         ("fn go(x: a, y: a::Item) -> Int where Iterable[a] { let _ = (x, y); 1 }", "opaque_written_type"),
-        ("fn go() -> Int { ?x }", "hole_expr"),
         ("fn go(r: {f: (Int, () -> Int) -> Int}) -> Int { with r.f(x: 1); 2 }", "named_arg"),
     ];
     for (src, expected_kind) in cases {
@@ -6615,4 +6612,480 @@ fn tag(f: a) -> Ph[a] { Ph(1) }
 fn u() -> SortedDict[Ph[() -> Int], Int] { [tag(fn() { 1 }): 1] }
 ";
     assert!(check_labels_off(key_fn).1.unsupported.iter().any(|u| u.kind == "trait_fn_type"));
+}
+
+#[test]
+fn tests_may_loop_and_run_looping_code() {
+    for src in [
+        "test \"t\" { }\n",
+        "test \"t\" { while false {}; assert 1 == 1 }\n",
+        "fn slow(n: Int) -> Int { while false {}; n }\ntest \"t\" { let r = slow(3); assert r == 3 }\n",
+        "test \"t\" { fn inner() -> Int { while false {}; 1 }; let r = inner(); assert r == 1 }\n",
+        "effect Ask { ask() -> Int }\ntest \"t\" { let r = handle ask() { ask() => { while false {}; resume(1) } }; assert r == 1 }\n",
+        "test \"t\" { if 1 < 2 { return () }; while false {} }\n",
+        "fn down(n: Int) -> Int { if n == 0 { 0 } else { down(n - 1) } }\ntest \"t\" { let r = down(3); assert r == 0 }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+}
+
+#[test]
+fn tests_are_judged_for_written_marks_and_values_handed_to_must_finish_owners() {
+    use ker::termination::judge::OwnerKind;
+
+    for src in [
+        "total fn twice(k) { k() + k() }\ntest \"t\" { let r = twice(fn() { while false {}; 1 }); assert r == 2 }\n",
+        "test \"t\" { let s = \"{1 + 1}\"; assert s == \"2\" }\n",
+        "test \"t\" { let k: () -> Int = fn() { while false {}; 1 }; let r = k(); assert r == 1 }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let cases: &[(&str, &[&str], SeedKind)] = &[
+        (
+            "total fn twice(k) -> Int { k() + k() }\ntest \"t\" { let r = twice(fn() { while false {}; 1 }); assert r == 2 }\n",
+            &["<test>"],
+            SeedKind::While,
+        ),
+        (
+            "fn hold(k: total () -> Int) -> Int { 1 }\nfn slow() -> Int { while false {}; 1 }\ntest \"t\" { let r = hold(slow); assert r == 1 }\n",
+            &["<test>"],
+            SeedKind::While,
+        ),
+        (
+            "test \"t\" { let k: total () -> Int = fn() { while false {}; 1 }; let r = k(); assert r == 1 }\n",
+            &["<test>"],
+            SeedKind::While,
+        ),
+        (
+            "test \"t\" { total fn inner() -> Int { while false {}; 1 }; let r = inner(); assert r == 1 }\n",
+            &["inner"],
+            SeedKind::While,
+        ),
+        (
+            "test \"t\" { total fn inner(k) -> Int { k() }; let r = inner(fn() { while false {}; 1 }); assert r == 1 }\n",
+            &["<test>"],
+            SeedKind::While,
+        ),
+        (
+            "fn hold(k: total () -> Int) -> Int { 1 }\ntest \"t\" { let xs = [fn() { while false {}; 1 }]; let r = hold(xs[0]); assert r == 1 }\n",
+            &["<test>"],
+            SeedKind::While,
+        ),
+        (
+            "fn hold(k: total () -> Int) -> Int { 1 }\ntest \"t\" { var f = fn() { 1 }; let r = hold(f); f = fn() { while false {}; 1 }; assert r == 1 }\n",
+            &["<test>"],
+            SeedKind::While,
+        ),
+        (
+            "effect Put { put(k: () -> Int) -> Int }\nfn hold(k: total () -> Int) -> Int { 1 }\ntest \"t\" { let r = handle put(fn() { while false {}; 1 }) { put(k) => resume(hold(k)) }; assert r == 1 }\n",
+            &["<test>"],
+            SeedKind::WrittenFn,
+        ),
+        (
+            "struct Job { run: total () -> Int }\ntest \"t\" { let j = Job { run: fn() { while false {}; 1 } }; assert 1 == 1 }\n",
+            &["<test>"],
+            SeedKind::While,
+        ),
+        (
+            "total fn use2(k: total (Int) -> Int) -> Int { k(1) }\ntest \"t\" { let r = { with x <- use2(); while false {}; x }; assert r == 1 }\n",
+            &["<test>"],
+            SeedKind::While,
+        ),
+        (
+            "fn hold(k: total (Int) -> Int) -> Int { 1 }\nfn down(n: Int) -> Int { if n == 0 { 0 } else { down(n - 1) } }\ntest \"t\" { let r = hold(down); assert r == 1 }\n",
+            &["<test>"],
+            SeedKind::Recursion,
+        ),
+        (
+            "fn f(k) -> Int { assert k() == 1; 2 }\ntest \"t\" { let r = f(fn() { while false {}; 1 }); assert r == 2 }\n",
+            &["<test>"],
+            SeedKind::While,
+        ),
+    ];
+    for &(src, owners, seed) in cases {
+        assert_objection(src, owners, Some(seed));
+    }
+
+    let (_, s) = check_labels_off(cases[0].0);
+    assert_eq!(s.objections[0].owner, OwnerKind::Test("t".to_string()));
+    assert_eq!(s.objections[0].owner_line, 2);
+}
+
+#[test]
+fn multiple_tests_and_test_beside_total_fn_are_judged_independently() {
+    let two = "\
+fn hold(k: total () -> Int) -> Int { 1 }
+test \"one\" { let r = hold(fn() { 1 }); assert r == 1 }
+test \"two\" { let r = hold(fn() { while false {}; 1 }); assert r == 1 }
+";
+    let (_, s) = check_labels_off(two);
+    assert!(s.unsupported.is_empty(), "{s:?}");
+    assert_eq!(owner_names(&s), vec!["<test>"]);
+    assert_eq!(s.objections[0].owner_line, 3);
+
+    let beside = "\
+total fn go() -> Int { while false {}; 1 }
+test \"t\" { let r = go(); assert r == 1 }
+";
+    assert_objection(beside, &["go"], Some(SeedKind::While));
+}
+
+#[test]
+fn assert_checks_must_finish_wherever_they_stand() {
+    use ker::termination::judge::{CheckKind, OwnerKind};
+
+    for src in [
+        "fn f(n: Int) -> Int { assert n == n; n }\n",
+        "fn f(n: Int) -> Int { while false {}; assert n == n; n }\n",
+        "fn low() -> Int { while false {}; 1 }\nfn f() -> Int { let v = low(); assert v == 1; v }\n",
+        "fn f(n: Int) -> Int { assert n == n; n }\ntotal fn h() -> Int { f(1) }\n",
+        "fn f(n: Int) -> Int { assert \"{n}\" == \"1\"; n }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let cases: &[(&str, SeedKind)] = &[
+        ("fn f(n: Int) -> Int { assert { while false {}; n == n }; n }\n", SeedKind::While),
+        (
+            "fn low(n: Int) -> Bool { while false {}; n > 0 }\nfn mid(n: Int) -> Bool { low(n) }\nfn f(n: Int) -> Int { assert mid(n); n }\n",
+            SeedKind::While,
+        ),
+        (
+            "fn low() -> Bool { while false {}; true }\nfn f() -> Int { let g = fn() { assert low(); 1 }; 2 }\n",
+            SeedKind::While,
+        ),
+        (
+            "effect Ask { ask() -> Int }\nfn low() -> Bool { while false {}; true }\nfn f() -> Int { handle ask() { ask() => { assert low(); resume(1) } } }\n",
+            SeedKind::While,
+        ),
+        ("test \"t\" { assert { while false {}; true } }\n", SeedKind::While),
+        (
+            "fn f() -> Int { fn low() -> Bool { while false {}; true }; assert low(); 1 }\n",
+            SeedKind::LocalFn,
+        ),
+        (
+            "effect Ask { ask() -> Int }\nfn f() -> Int { assert (handle ask() { ask() => { while false {}; resume(1) } }) == 1; 2 }\n",
+            SeedKind::While,
+        ),
+        (
+            "effect Ask { ask() -> Int }\nfn low() -> Bool { while false {}; true }\nfn go() -> Int { handle ask() { ask() => resume(1), finally => { assert low() } } }\n",
+            SeedKind::While,
+        ),
+        ("fn f() -> Int { assert { while false {}; true }; 1 }\nfn go() -> Int { 1 }\n", SeedKind::While),
+        ("fn f() -> Int { fn g() -> Int { assert { while false {}; true }; 1 }; 2 }\n", SeedKind::While),
+    ];
+    for &(src, seed) in cases {
+        assert_objection(src, &["<assert>"], Some(seed));
+    }
+
+    let (_, s) = check_labels_off(cases[0].0);
+    assert_eq!(
+        s.objections[0].owner,
+        OwnerKind::Check {
+            kind: CheckKind::Assert,
+            enclosing: Some(Box::new(OwnerKind::Fn("f".to_string()))),
+        }
+    );
+    let (_, s_test) = check_labels_off("test \"f\" { assert { while false {}; true } }\n");
+    assert_eq!(
+        s_test.objections[0].owner,
+        OwnerKind::Check {
+            kind: CheckKind::Assert,
+            enclosing: Some(Box::new(OwnerKind::Test("f".to_string()))),
+        }
+    );
+}
+
+#[test]
+fn assert_check_propagates_demand_on_parameters_and_honors_written_marks() {
+    for src in [
+        "fn f(k) -> Int { assert k() == 1; 2 }\nfn h() -> Int { f(fn() { 1 }) }\n",
+        "fn f(k) -> Int { assert { let g = k; true }; k() }\nfn h() -> Int { f(fn() { while false {}; 1 }) }\n",
+        "fn f(a, b) -> Int { assert a() == 1; b() }\nfn h() -> Int { f(fn() { 1 }, fn() { while false {}; 1 }) }\n",
+        "fn f(k: total () -> Int) -> Int { assert k() == 1; 2 }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let cases: &[(&str, &[&str], SeedKind)] = &[
+        ("fn f(k) -> Int { assert k() == 1; 2 }\nfn h() -> Int { f(fn() { while false {}; 1 }) }\n", &["h"], SeedKind::While),
+        ("fn f(k) -> Int { assert k() == 1; 2 }\nfn mid(k) -> Int { f(k) }\nfn h() -> Int { mid(fn() { while false {}; 1 }) }\n", &["h"], SeedKind::While),
+        ("fn f(k) -> Int { let g = fn() { assert k() == 1; 2 }; g() }\nfn h() -> Int { f(fn() { while false {}; 1 }) }\n", &["h"], SeedKind::While),
+        ("effect Put { put(k: total () -> Int) -> Int }\nfn f() -> Int { handle put(fn() { while false {}; 1 }) { put(k) => { assert k() == 1; resume(1) } } }\n", &["f"], SeedKind::While),
+        ("fn f(mk) -> Int { let g = mk(); assert g() == 1; 2 }\nfn h() -> Int { f(fn() { fn() { while false {}; 1 } }) }\n", &["h"], SeedKind::While),
+        ("effect Ask { ask() -> Int }\nfn go() -> Int { handle { let n = ask(); fn() { while false {}; n } } { ask() => resume(1), return(g) => { assert g() == 1; 1 } } }\n", &["go"], SeedKind::While),
+        ("total fn run(k) { let n = k(); n }\nfn f(k) -> Int { assert run(k) == 1; 2 }\nfn h() -> Int { f(fn() { while false {}; 1 }) }\n", &["h"], SeedKind::While),
+        ("fn f(a, b) -> Int { assert a() == 1; b() }\nfn h() -> Int { f(fn() { while false {}; 1 }, fn() { 1 }) }\n", &["h"], SeedKind::While),
+        ("fn f(a, b, n: Int) -> Int { assert a() == 1; if n <= 0 { 1 } else { f(b, a, n - 1) } }\nfn h() -> Int { f(fn() { 1 }, fn() { while false {}; 1 }, 2) }\n", &["h"], SeedKind::While),
+        ("fn f(k: () -> Int) -> Int { assert k() == 1; 2 }\n", &["<assert>"], SeedKind::WrittenFn),
+        ("fn f(k: total () -> Int) -> Int { assert k() == 1; 2 }\nfn h() -> Int { f(fn() { while false {}; 1 }) }\n", &["h"], SeedKind::While),
+        ("effect Put { put(k: () -> Int) -> Int }\nfn f() -> Int { handle put(fn() { 1 }) { put(k) => { assert k() == 1; resume(1) } } }\n", &["<assert>"], SeedKind::WrittenFn),
+    ];
+    for &(src, owners, seed) in cases {
+        assert_objection(src, owners, Some(seed));
+    }
+}
+
+#[test]
+fn assert_check_owner_nesting_and_multiple_checks() {
+    assert_objection(
+        "total fn f(n: Int) -> Int { if n > 0 { assert { while false {}; n > 0 }; 1 } else { 2 } }\n",
+        &["<assert>"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn low() -> Bool { while false {}; true }\nfn f() -> Int { assert low(); assert low(); 1 }\n",
+        &["<assert>", "<assert>"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn low() -> Bool { while false {}; true }\nfn f() -> Int { assert low(); 1 }\ntotal fn go() -> Int { while false {}; 1 }\n",
+        &["<assert>", "go"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn f() -> Int { total fn low() -> Bool { while false {}; true }; assert low(); 1 }\n",
+        &["low"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn f() -> Int { assert { assert { while false {}; true }; true }; 1 }\n",
+        &["<assert>"],
+        Some(SeedKind::While),
+    );
+}
+
+#[test]
+fn assert_check_reads_from_vars_state_choices_handlers_and_thrown_values() {
+    for src in [
+        "fn f() -> Int { let g = fn() { while false {}; 1 }; let h = fn() { 1 }; assert h() == 1; g() }\n",
+        "fn f() -> Int { var g = fn() { 1 }; var h = fn() { 1 }; assert g() == 1; h = fn() { while false {}; 1 }; 2 }\n",
+        "effect Ask { ask() -> Int }\nfn go() -> Int { handle ask() state s = fn() { 1 } { ask() => { assert s() == 1; s = fn() { 2 }; resume(1) } } }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let cases: &[(&str, SeedKind)] = &[
+        ("fn f() -> Int { let g = fn() { while false {}; 1 }; assert g() == 1; 2 }\n", SeedKind::While),
+        ("fn f() -> Int { var g = fn() { 1 }; assert g() == 1; g = fn() { while false {}; 1 }; 2 }\n", SeedKind::While),
+        ("fn f(b: Bool) -> Int { let g = if b { fn() { 1 } } else { fn() { while false {}; 1 } }; assert g() == 1; 2 }\n", SeedKind::While),
+        ("effect Ask { ask() -> Int }\nfn go() -> Int { handle ask() state s = fn() { 1 } { ask() => { assert s() == 1; s = fn() { while false {}; 1 }; resume(1) } } }\n", SeedKind::While),
+        ("fn f() -> Int { var g = fn() { 1 }; for k in [fn() { while false {}; 1 }] { g = k }; assert g() == 1; 2 }\n", SeedKind::While),
+        ("effect Get { get() -> (() -> Int) }\nfn f() -> Int { let g = handle get() { get() => resume(fn() { while false {}; 1 }) }; assert g() == 1; 2 }\n", SeedKind::WrittenFn),
+        ("type Bad = Bad(() -> Int)\nfn low() -> Int ! {Throw[Bad]} { throw(Bad(fn() { while false {}; 1 })) }\nfn f() -> Int { match attempt(low) { Ok(n) => n, Err(Bad(g)) => { assert g() == 1; 2 } } }\n", SeedKind::WrittenFn),
+    ];
+    for &(src, seed) in cases {
+        assert_objection(src, &["<assert>"], Some(seed));
+    }
+}
+
+#[test]
+fn assert_check_calls_open_public_library_and_recursive_functions() {
+    for src in [
+        "fn run(k) { k() }\nfn f() -> Int { let v = run(fn() { while false {}; 1 }); assert run(fn() { true }); v }\n",
+        "pub total fn ok(n: Int) -> Bool { n > 0 }\nfn f(n: Int) -> Int { assert ok(n); 1 }\n",
+        "effect Ask { ask() -> Int }\nfn f() -> Int { assert (handle ask() { ask() => resume(1) }) == 1; 2 }\n",
+        "total fn run(k) { k() }\nfn f() -> Int { let v = run(fn() { while false {}; 1 }); assert v == 1; 2 }\n",
+        "fn f(xs: Array[Int]) -> Int { assert len(tabulate(3, fn(i) { i })) == 3; 1 }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let cases: &[(&str, SeedKind)] = &[
+        ("fn down(n: Int) -> Bool { if n == 0 { true } else { down(n - 1) } }\nfn f(n: Int) -> Int { assert down(n); 1 }\n", SeedKind::Recursion),
+        ("fn down(n: Int) -> Bool { if n <= 0 { true } else { assert down(n - 1); n > 0 } }\n", SeedKind::Recursion),
+        ("fn run(k) { k() }\nfn f() -> Int { assert run(fn() { while false {}; true }); 1 }\n", SeedKind::While),
+        ("pub fn ok(n: Int) -> Bool { n > 0 }\nfn f(n: Int) -> Int { assert ok(n); 1 }\n", SeedKind::PubFn),
+        ("total fn run(k) { k() }\nfn f() -> Int { assert run(fn() { while false {}; 1 }) == 1; 2 }\n", SeedKind::While),
+        ("fn f(xs: Array[Int]) -> Int { assert len(tabulate(3, fn(i) { while false {}; i })) == 3; 1 }\n", SeedKind::While),
+    ];
+    for &(src, seed) in cases {
+        assert_objection(src, &["<assert>"], Some(seed));
+    }
+}
+
+#[test]
+fn effect_recorder_and_replay_propagate_loops_and_accept_finishing() {
+    let (_, s) = check_labels_off(
+        "effect Asc { ctl asc() -> Int }\nfn go() -> Int { handle { let (n, t) = Asc::record(fn() { asc() }); n } { asc() => resume(1) } }\n",
+    );
+    assert!(s.is_accepted(), "expected accepted, got {s:?}");
+
+    for src in [
+        "effect Asc { ctl asc() -> Int }\ntotal fn go() -> Int { handle { let (n, t) = Asc::record(fn() { while false {}; asc() }); n } { asc() => resume(1) } }\n",
+        "effect Bin[a] { put(x: a) -> Int }\ntotal fn go() -> Int { let t = handle { let (_, t) = Bin::record(fn() { put(fn() { while false {}; 1 }) }); t } { put(x) => resume(1) }; var n = 0; for (c, _) in t { match c { Bin::Call::Put(f) => { n = f() } } }; n }\n",
+    ] {
+        assert_objection(src, &["go"], Some(SeedKind::While));
+    }
+}
+
+#[test]
+fn expressions_that_never_arrive_keep_recorded_type_without_incoming_flow() {
+    for src in [
+        "total fn f() -> Int { ?n }\n",
+        "total fn f() -> Int { let g = ?g; g() }\n",
+        "total fn f() -> Int { let g: total () -> Int = ?g; g() }\n",
+        "total fn run(k) -> Int { k() }\nfn f() -> Int { run(?k) }\n",
+        "fn mk() { ?later }\ntotal fn f() -> Int { let g = mk(); g() }\n",
+        "test \"t\" { let n: Int = ?n; assert n == 1 }\n",
+        "fn f() -> Int { assert ?ok; 1 }\n",
+        "fn hold(k: total () -> Int) -> Int { 1 }\nfn f() -> Int { hold(?k) }\n",
+        "total fn go() -> Int { let run = ?run; run(fn() { while false {}; 1 }) }\n",
+        "fn go() -> Int { let f = { return 2 }; f() }\n",
+        "total fn go() -> Int { let f = { return 2 }; f() }\n",
+        "fn go() -> Int { while false { let f = { break }; f() }; 1 }\n",
+        "fn go() -> Int { while false { let f = { continue }; f() }; 1 }\n",
+        "total fn go(b: Option[Int]) -> Int { let f = match b { Some(n) => return n, None => return 1 }; f() }\n",
+        "fn need(k: total () -> Int) -> Int { k() }\nfn go() -> Int { need({ return 2 }) }\n",
+        "total fn go() -> Int ! Throw[String] { let k = throw(\"x\"); k() }\n",
+        "total fn go() -> Int ! Throw[String] { let k = \"x\" |> throw; k() }\n",
+        "effect Bin[a] { put(x: a) -> Int }\nfn go() -> Int { handle { let f = fn() { let k = { return 2 }; let both = [h, k]; k.put(fn() { 1 }) }; f() } as h { put(x) => resume(x()) } }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let cases: &[(&str, &[&str], SeedKind)] = &[
+        ("total fn f(b: Bool) -> Int { let g = if b { ?g } else { fn() { while false {}; 1 } }; g() }\n", &["f"], SeedKind::While),
+        ("total fn f() -> Int { let g: () -> Int = ?g; g() }\n", &["f"], SeedKind::WrittenFn),
+        ("total fn f() -> Int { while false {}; ?n }\n", &["f"], SeedKind::While),
+        ("total fn f() -> Int { let xs = [?a, fn() { while false {}; 1 }]; xs[0]() }\n", &["f"], SeedKind::While),
+        ("total fn go() -> Int { var g = ?g; g = fn() { while false {}; 1 }; g() }\n", &["go"], SeedKind::While),
+        ("total fn go(b: Bool) -> Int { let f = if b { return 2 } else { fn() { while false {}; 1 } }; f() }\n", &["go"], SeedKind::While),
+        ("total fn go() -> Int { let f = { while false {}; return 2 }; f() }\n", &["go"], SeedKind::While),
+        ("fn mk() { let f = { return fn() { while false {}; 1 } }; f }\ntotal fn go() -> Int { let k = mk(); k() }\n", &["go"], SeedKind::While),
+        ("total fn go(b: Bool) -> Int ! Throw[String] { let k = if b { throw(\"x\") } else { fn() { while false {}; 1 } }; k() }\n", &["go"], SeedKind::While),
+        ("effect Bin[a] { put(x: a) -> Int }\ntotal fn go() -> Int { handle { let f = fn() { let k = { return 2 }; let both = [h, k]; h.put(fn() { while false {}; 1 }) }; f() } as h { put(x) => resume(x()) } }\n", &["go"], SeedKind::While),
+        ("effect Bin[a] { put(x: a) -> Int }\ntotal fn go() -> Int { handle { let f = fn() { let k = { return 2 }; let both = [h, k]; both[0].put(fn() { while false {}; 1 }) }; f() } as h { put(x) => resume(x()) } }\n", &["go"], SeedKind::While),
+    ];
+    for &(src, owners, seed) in cases {
+        assert_objection(src, owners, Some(seed));
+    }
+}
+
+#[test]
+fn operations_with_own_record_row_track_fields_per_use_and_hide_tail_in_clause() {
+    for src in [
+        "effect Look { look(x: {n: Int | r}) -> Int }\ntotal fn go() -> Int { handle look({n: 1, m: 2}) { look(x) => resume(x.n) } }\n",
+        "effect Look { look(x: {n: Int | r}) -> {n: Int | r} }\ntotal fn go() -> Int { let y = handle look({n: 1, f: fn() { while false {}; 1 }}) { look(x) => resume(x) }; y.n }\n",
+        "effect Look { look(x: {n: Int | r}) -> Int }\ntotal fn go() -> Int { handle 1 { look(x) => resume(x.n) } }\n",
+        "effect Look { look(x: {n: Int | r}) -> {n: Int | r} }\ntotal fn go() -> Int { let y = handle { let z = look({n: 1, f: fn() { while false {}; 1 }}); look({n: z.n, f: fn() { 2 }}) } { look(x) => resume(x) }; let f = y.f; f() }\n",
+        "effect Look { look(x: {n: Int | r}) -> {n: Int | r} }\ntotal fn go() -> Int { let y = handle look({n: 1, g: fn() { 1 }}) { look(x) => { let picked = if x.n > 0 { x } else { x }; resume(picked) } }; y.n }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let cases: &[(&str, &[&str], SeedKind)] = &[
+        ("effect Look { look(x: {n: Int | r}) -> Int }\ntotal fn go() -> Int { handle look({n: 1, m: 2}) { look(x) => { while false {}; resume(x.n) } } }\n", &["go"], SeedKind::While),
+        ("effect Look { look(x: {k: total () -> Int | r}) -> Int }\ntotal fn go() -> Int { handle look({k: fn() { while false {}; 1 }, m: 2}) { look(x) => { let k = x.k; resume(k()) } } }\n", &["go"], SeedKind::While),
+        ("effect Look { look(x: {n: Int | r}) -> {n: Int | r} }\ntotal fn go() -> Int { let y = handle look({n: 1, f: fn() { while false {}; 1 }}) { look(x) => resume(x) }; let f = y.f; f() }\n", &["go"], SeedKind::While),
+        ("effect Look { look(x: {n: Int | r}) -> {n: Int | r} }\ntotal fn ask1() -> Int ! {Look} { let y = look({n: 1, f: fn() { while false {}; 1 }}); let f = y.f; f() }\nfn go() -> Int { handle ask1() { look(x) => resume(x) } }\n", &["ask1"], SeedKind::While),
+        ("effect Look { look(x: {k: () -> Int | r}) -> Int }\ntotal fn go() -> Int { handle look({k: fn() { 1 }, m: 2}) { look(x) => { let k = x.k; resume(k()) } } }\n", &["go"], SeedKind::WrittenFn),
+        ("effect Look { look(x: {n: Int | r}) -> {n: Int | r} }\neffect Pass { pass(x: {n: Int | r}) -> {n: Int | r} }\nfn keep(x: {n: Int | r}) -> {n: Int | r} { x }\ntotal fn go() -> Int { let y = handle handle look({n: 1, g: fn() { while false {}; 1 }}) { look(x) => resume(pass(keep(x))) } { pass(x) => resume(keep(x)) }; let g = y.g; g() }\n", &["go"], SeedKind::While),
+    ];
+    for &(src, owners, seed) in cases {
+        assert_objection(src, owners, Some(seed));
+    }
+}
+
+#[test]
+fn unvisited_check_loop_site_is_reported() {
+    use ker::ast::NodeId;
+    use ker::infer::LoopOwner;
+
+    let (mut checked, s) = check_labels_off("fn f() -> Int { assert { while false {}; true }; 1 }\n");
+    assert_eq!(owner_names(&s), vec!["<assert>"]);
+    let site = checked
+        .typed
+        .loop_sites
+        .iter_mut()
+        .find(|site| matches!(site.owner, Some(LoopOwner::Check(_))))
+        .expect("recorded check loop site");
+    site.owner = Some(LoopOwner::Check(NodeId(999_999)));
+    let s = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+    let kinds: Vec<_> = s.unsupported.iter().map(|u| u.kind).collect();
+    assert_eq!(kinds, ["loop_site_unvisited_owner"]);
+}
+
+#[test]
+fn disallowed_forms_standing_directly_in_a_check_report_disagreement() {
+    // Inference refuses these forms in checks; if the pass meets them on
+    // unchecked tables it reports `disallowed_in_check` rather than guessing.
+    let disallowed = [
+        "fn f() -> Int { assert { return 1; true }; 2 }\n",
+        "fn f() -> Int { while false { assert { break; true } }; 1 }\n",
+        "fn f() -> Int { while false { assert { continue; true } }; 1 }\n",
+        "fn f() -> Int { var x = 0; assert { x = 1; true }; x }\n",
+        "effect Ask { ask() -> Int }\nfn f() -> Int ! {Ask} { assert ask() == 1; 1 }\n",
+        "fn f(k: () -> Int ! e) -> Int ! e { assert k() == 1; 2 }\n",
+        "fn skip(body: () -> Bool ! e) -> Bool { true }\nfn f(k: () -> Int ! e) -> Int ! e { assert { let x = { with skip(); k() == 1 }; k() == 1 }; 1 }\n",
+        "fn f() -> Int ! {Throw[Int]} { assert Err(1)? == 1; 1 }\n",
+        "effect Ask { ask() -> Int }\nfn with_ask(body: () -> a ! {Ask | e}) -> a ! e { handle body() { ask() => resume(1) } }\nfn f() -> Int ! {Ask} { assert { let r = { with with_ask(); ask() }; r == ask() }; 1 }\n",
+        "effect Ask { ask() -> Int }\nfn f() -> Int { handle { assert h.ask() == 1; 1 } as h { ask() => resume(1) } }\n",
+        "effect Ask { ask() -> Int }\nfn f() -> Int { handle { assert (handle h1.ask() as h2 { ask() => resume(2) }) == 1; 1 } as h1 { ask() => resume(1) } }\n",
+        "effect Ask { ask() -> Int }\nfn with_ask(body: () -> Bool) -> Bool ! {Ask} { let _ = ask(); body() }\nfn f() -> Int ! {Ask} { assert { with with_ask(); true }; 1 }\n",
+        "effect Ask { ask() -> Int }\nfn f() -> Int { assert { for x in [1, 2] { let _ = handle { break; ask() } { ask() => resume(1) } }; true }; 1 }\n",
+        "effect Log { log(x: Int) -> Unit }\nfn with_log(body: () -> Bool ! {Log | e}) -> Bool ! e { handle body() { log(x) => resume(()) } }\nfn f() -> Int { assert { with with_log(); return 1 }; 2 }\n",
+        "effect Log { log(x: Int) -> Unit }\nfn with_log(body: () -> Bool ! {Log | e}) -> Bool ! e { handle body() { log(x) => resume(()) } }\nfn f() -> Int { while false { assert { with with_log(); break } }; 1 }\n",
+        "effect Log { log(x: Int) -> Unit }\nfn with_log(body: () -> Bool ! {Log | e}) -> Bool ! e { handle body() { log(x) => resume(()) } }\nfn f() -> Int { var x = 0; assert { with with_log(); x = 1; true }; x }\n",
+    ];
+    for src in disallowed {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(!checked.ok(), "expected inference to refuse:\n{src}");
+        let s = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(
+            s.unsupported.iter().any(|u| u.kind == "disallowed_in_check"),
+            "expected `disallowed_in_check` for:\n{src}\ngot {s:?}"
+        );
+    }
+
+    // Local control flow, local vars, handler state, `with` rows, and locally
+    // handled effects inside a check are allowed.
+    let allowed = [
+        "fn f() -> Int { assert { let g = fn() { return 1 }; g() == 1 }; 1 }\n",
+        "fn f() -> Int { assert { for x in [1, 2] { if x == 1 { break } else { continue } }; true }; 1 }\n",
+        "fn f() -> Int { assert { var x = 0; x = 1; x == 1 }; 1 }\n",
+        "fn skip(body: () -> Bool ! e) -> Bool { true }\nfn f(k: () -> Int ! e) -> Int { assert { with skip(); k() == 1 }; 1 }\n",
+        "effect Ask { ask() -> Int }\nfn f() -> Int { assert (handle h.ask() as h { ask() => resume(1) }) == 1; 1 }\n",
+        "effect Log { log(x: Int) -> Unit }\nfn f() -> Int { assert (handle { log(1); true } state count = 0 { log(x) => { count = count + x; resume(()) } }); 1 }\n",
+        "fn check_pos(n: Int) -> Int ! {Throw[String]} { if n > 0 { n } else { throw(\"no\") } }\nfn f() -> Int { assert { let r = { with attempt(); check_pos(1) }; match r { Ok(n) => n == 1, Err(_) => false } }; 1 }\n",
+        "effect Log { log(x: Int) -> Unit }\nfn with_log(body: () -> Bool ! {Log | e}) -> Bool ! e { handle body() { log(x) => resume(()) } }\nfn f() -> Int { assert { with with_log(); log(1); true }; 1 }\n",
+    ];
+    for src in allowed {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+}
+
+#[test]
+fn remaining_deferred_contract_and_law_forms_report_unsupported() {
+    let cases = [
+        ("fn outer() -> Int { fn inner(x: Int) -> Int requires (x > 0) { x }; inner(1) }\n", "contract"),
+        ("type W = W(Int)\ntrait Check[a] { fn c(x: a) -> a }\nimpl Check[W] { fn c(x: W) -> W ensures true { x } }\n", "impl_decl"),
+        ("effect Ask { ask() -> Int  law same() { ask() } == { ask() } }\nfn run(body: () -> a ! {Ask | e}) -> a ! e { handle body() { ask() => resume(1) } }\ntest laws Ask for run\n", "prop_decl"),
+    ];
+    for (src, expected_kind) in cases {
+        let (_, s) = check_labels_off(src);
+        assert!(
+            s.unsupported.iter().any(|u| u.kind == expected_kind),
+            "expected unsupported `{expected_kind}` for:\n{src}\ngot {s:?}"
+        );
+    }
+
+    // A value that never arrives bound to an unsupported annotation reports
+    // only the annotation's unsupported kind, with no follow-on shape error.
+    let (_, s) = check_labels_off(
+        "fn f(k: () -> Int ! e) -> Int ! e { let g: total () -> Int ! e = ?todo; g() }\n",
+    );
+    let kinds: Vec<_> = s.unsupported.iter().map(|u| u.kind).collect();
+    assert_eq!(kinds, ["total_fn_type_open_row"]);
 }

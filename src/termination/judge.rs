@@ -5,11 +5,58 @@ use crate::span::{SourceId, SourceMap, Span};
 
 use super::graph::{LoopReach, QId, SeedInfo};
 
+/// Kind of check expression owned by an [`Objection`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CheckKind {
+    Assert,
+}
+
+impl CheckKind {
+    /// Single-word owner label for this check kind.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CheckKind::Assert => "<assert>",
+        }
+    }
+}
+
+/// What callable or check owns an [`Objection`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerKind {
+    /// A named function (top-level or local).
+    Fn(String),
+    /// A `test` block, carrying its written name.
+    Test(String),
+    /// An anonymous or `let`-bound lambda.
+    Lambda,
+    /// The remainder of a `with` statement.
+    With,
+    /// A check expression (`assert`), carrying its kind and the enclosing
+    /// owner if any.
+    Check { kind: CheckKind, enclosing: Option<Box<OwnerKind>> },
+    /// A handler `return` or operation clause (shares the enclosing sink and is
+    /// not judged on its own).
+    HandlerClause(String),
+}
+
+impl OwnerKind {
+    /// Single-word owner name used in tool output and objection sorting.
+    pub fn name(&self) -> &str {
+        match self {
+            OwnerKind::Fn(name) | OwnerKind::HandlerClause(name) => name.as_str(),
+            OwnerKind::Test(_) => "<test>",
+            OwnerKind::Lambda => "<lambda>",
+            OwnerKind::With => "<with>",
+            OwnerKind::Check { kind, .. } => kind.as_str(),
+        }
+    }
+}
+
 /// An objection found by the termination pass: a must-finish owner reached by
 /// a `MayLoop` seed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Objection {
-    pub owner_name: String,
+    pub owner: OwnerKind,
     pub owner_source: SourceId,
     pub owner_span: Span,
     pub owner_line: usize,
@@ -17,16 +64,23 @@ pub struct Objection {
     pub seed_line: usize,
 }
 
+impl Objection {
+    /// Single-word name of the objected owner.
+    pub fn owner_name(&self) -> &str {
+        self.owner.name()
+    }
+}
+
 /// Judge one owner against the reachability from `QId::MAY_LOOP`.
 ///
-/// `targets` holds the node(s) that must finish for this owner (for a `total fn`,
-/// its own qualifier first and its `must_finish` sink second; for a plain `fn`,
-/// only its `must_finish` sink for written closed obligations). Returns at most
-/// one objection for the owner.
+/// `targets` holds the node(s) that must finish for this owner (for a `total fn`
+/// or check, its own qualifier first and its `must_finish` sink second; for a
+/// plain `fn` or `test`, only its `must_finish` sink for written closed
+/// obligations). Returns at most one objection for the owner.
 pub fn judge_owner(
     loops: &LoopReach,
     targets: &[QId],
-    owner_name: &str,
+    owner: &OwnerKind,
     owner_source: SourceId,
     owner_span: Span,
     sources: &SourceMap,
@@ -36,7 +90,7 @@ pub fn judge_owner(
             let owner_line = sources.get(owner_source).line_col(owner_span.start).line;
             let seed_line = sources.get(seed.source).line_col(seed.span.start).line;
             return Some(Objection {
-                owner_name: owner_name.to_string(),
+                owner: owner.clone(),
                 owner_source,
                 owner_span,
                 owner_line,

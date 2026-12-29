@@ -1,12 +1,12 @@
 //! AST walk and shared callable analysis for the termination pass.
 //!
-//! Top-level `fn`, local `fn`, `let`-bound lambda, anonymous lambda, the rest
-//! of a `with` statement, and the operation clauses and `return` clause of a
-//! `handle` all go through the same preparation, body walk, and group-level
-//! summary closure. Each is judged by itself except a clause of a `handle`,
-//! whose marks belong to the function around it. Every match over
-//! `ExprKind`, `Stmt`, and `PatKind` is exhaustive with no wildcard arm so
-//! every unhandled construct reports an explicit `Unsupported`.
+//! Top-level `fn`, `test`, local `fn`, `let`-bound lambda, anonymous lambda,
+//! checks (`assert`), the rest of a `with` statement, and the operation clauses
+//! and `return` clause of a `handle` all go through the same preparation, body
+//! walk, and group-level summary closure. Each is judged by itself except a
+//! clause of a `handle`, whose marks belong to the function around it. Every
+//! match over `ExprKind`, `Stmt`, and `PatKind` is exhaustive with no wildcard
+//! arm so every unhandled construct reports an explicit `Unsupported`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -16,13 +16,14 @@ use crate::ids::{CtorId, DefId, OpId, TraitId, TypeId};
 use crate::infer::{LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenTy};
 use crate::resolve::{DefKind, LocalId, Res, Resolved, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
-use crate::types::{field_label, Kind, Pred, Scheme, Ty, TyCon};
+use crate::types::{field_label, label_base, Kind, Pred, Scheme, Ty, TyCon};
 
 use super::graph::{EdgeWhy, Graph, HandlerPart, QId, SeedInfo, SeedKind, SummaryOrigin};
+use super::judge::{CheckKind, OwnerKind};
 use super::qty::{
-    classify_written_mark, declared_field, declared_op_type, qualify_args, qualify_effect_row,
-    qualify_ty, zonk_ty, zonk_tys, ArgsOf, Dir, ELabel, ERow, OpSlot, QArg, QArgs,
-    QRow, QTy, QualCtx,
+    classify_written_mark, declared_field, declared_op_type, is_ignored_effect_label,
+    qualify_args, qualify_effect_row, qualify_ty, zonk_ty, zonk_tys, ArgsOf, Dir, ELabel, ERow,
+    OpSlot, QArg, QArgs, QRow, QTy, QualCtx,
 };
 use super::sub::{link_effect_row, sub, AmbientRow};
 use super::summary::{
@@ -36,13 +37,13 @@ use super::{is_library_def, Unsupported};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CallableId(pub usize);
 
-/// Recorded callable in the current recursive group (top-level `fn`, local
-/// `fn`, `let`-bound lambda, anonymous lambda, rest of a `with`, or operation
-/// or `return` clause of a `handle`).
+/// Recorded callable in the current recursive group (top-level `fn`, `test`,
+/// local `fn`, `let`-bound lambda, anonymous lambda, check, rest of a `with`,
+/// or operation or `return` clause of a `handle`).
 pub struct CallableRecord {
     pub id: CallableId,
     pub origin: SummaryOrigin,
-    pub name: String,
+    pub owner: OwnerKind,
     pub name_span: Span,
     pub source: SourceId,
     pub is_total: bool,
@@ -101,7 +102,7 @@ impl GroupState {
         self.callables.push(CallableRecord {
             id,
             origin: spec.origin,
-            name: spec.name.to_string(),
+            owner: spec.owner.clone(),
             name_span: spec.name_span,
             source: spec.source,
             is_total: spec.is_total,
@@ -164,7 +165,8 @@ pub enum SpecParam<'a> {
 }
 
 /// Body walked for a callable: a whole block, the remainder of a block
-/// starting after a `with` statement, or a single expression (handler clauses).
+/// starting after a `with` statement, or a single expression (checks and
+/// handler clauses).
 pub enum SpecBody<'a> {
     Block(&'a Block),
     Rest(&'a Block, usize),
@@ -176,6 +178,8 @@ pub enum SpecBody<'a> {
 pub enum Returns {
     Own,
     Enclosing,
+    /// A check (`assert`): `return` cannot leave it.
+    Check,
 }
 
 /// Parameter types of a callable analyzed by [`prepare_callable`]: either
@@ -194,12 +198,12 @@ pub enum SpecRow {
     Of(Rc<ERow>),
 }
 
-/// Description of one callable (top-level `fn`, local `fn`, `let`-bound
-/// lambda, anonymous lambda, rest of a `with`, or operation or `return` clause
-/// of a `handle`) fed into the shared analysis pipeline.
+/// Description of one callable (top-level `fn`, `test`, local `fn`, `let`-bound
+/// lambda, anonymous lambda, check, rest of a `with`, or operation or `return`
+/// clause of a `handle`) fed into the shared analysis pipeline.
 pub struct CallableSpec<'a> {
     pub origin: SummaryOrigin,
-    pub name: &'a str,
+    pub owner: OwnerKind,
     pub name_span: Span,
     pub source: SourceId,
     pub params: Vec<SpecParam<'a>>,
@@ -212,6 +216,9 @@ pub struct CallableSpec<'a> {
     pub ret_written: Option<(WrittenKey, Span)>,
     pub row_written: Option<(WrittenKey, Span)>,
     pub is_total: bool,
+    /// Whether this owner's promise is unconditional (adds `own -> sink`),
+    /// as for a closed `total fn` or a check.
+    pub closed: bool,
     /// Unconditional seed on the callable's own qualifier (e.g. an unmarked
     /// `pub fn` or unmarked local `fn`).
     pub implicit_seed: Option<SeedInfo>,
@@ -255,6 +262,13 @@ fn recorded_seeds<'s>(
         let kind = SeedKind::from_loop_kind(site.kind)?;
         Some(SeedInfo { kind, source: site.source, span: site.span })
     })
+}
+
+/// Whether a `fn` declaration is a closed must-finish owner: marked `total`,
+/// with a written return type and no open `! e` row tail.
+pub fn fn_is_closed(t: &Typed, f: &FnDecl, is_total: bool) -> bool {
+    let open = t.written_rows.get(&WrittenKey::FnRow(f.id)).is_some_and(|wr| wr.tail.is_some());
+    is_total && f.ret.is_some() && !open
 }
 
 /// Prepare a callable's qualified interface, `must_finish` sink, own
@@ -361,8 +375,6 @@ pub fn prepare_callable(
     };
 
     let qown = g.fresh();
-    // Stays true without a written row: nothing is left open.
-    let mut row_is_closed = true;
     let written_row = match spec.row_written {
         Some((key, rw_span)) => {
             let wr = t
@@ -374,7 +386,6 @@ pub fn prepare_callable(
             if let Some(kind) = mark.seed {
                 g.seed(qown, SeedInfo { kind, source: spec.source, span: rw_span });
             }
-            row_is_closed = !mark.is_open;
             Some((wr, rw_span))
         }
         None => None,
@@ -405,9 +416,7 @@ pub fn prepare_callable(
             g.seed(qown, seed);
         }
     }
-    // A closed must-finish owner: `total`, a written return type, and no open
-    // `! e` row tail.
-    if spec.is_total && spec.ret_written.is_some() && row_is_closed {
+    if spec.closed {
         g.edge(qown, must_finish, EdgeWhy::ClosedOwner(spec.name_span));
     }
 
@@ -458,8 +467,21 @@ pub struct ResumeInfo {
     pub op_own_tys: Vec<Ty>,
 }
 
-/// Walk the body of one definition (and any nested local `fn`s or lambdas)
-/// within the current SCC's graph.
+/// State tracked while walking directly inside a check (`walk_check`) to detect
+/// control transfers or unhandled effects that inference refuses in checks.
+pub struct DirectCheck {
+    loop_depth: usize,
+    /// Effect labels handled inside this check, by a `handle` or by the function
+    /// of a `with`:
+    /// `(effect_base_label, None)` for unnamed handlers, or
+    /// `(effect_base_label, Some(skolem))` for named handlers.
+    handled: Vec<(String, Option<Ty>)>,
+    /// Row variables of the rests of the `with`s around this place in the check.
+    tails: Vec<Ty>,
+}
+
+/// Walk the body of one definition (and any nested local `fn`s, lambdas, or
+/// checks) within the current SCC's graph.
 pub struct BodyWalker<'a> {
     pub r: &'a Resolved,
     pub t: &'a Typed,
@@ -484,6 +506,8 @@ pub struct BodyWalker<'a> {
     pub let_fn_bindings: HashMap<NodeId, FnBinding>,
     pub resume_handlers: HashMap<NodeId, ResumeInfo>,
     pub ctor_field_index: HashMap<CtorId, HashMap<&'a str, usize>>,
+    pub direct_check: Option<DirectCheck>,
+    pub check_local_vars: Option<HashSet<NodeId>>,
     pub unsupported: &'a mut Vec<Unsupported>,
 }
 
@@ -592,7 +616,35 @@ impl<'a> BodyWalker<'a> {
             std::mem::replace(&mut self.ambient_row, AmbientRow::of(Rc::clone(&prep.row)));
         let saved_ret = match spec.returns {
             Returns::Own => Some(std::mem::replace(&mut self.ret_target, prep.ret.clone())),
+            Returns::Enclosing | Returns::Check => None,
+        };
+        let saved_direct_check = match spec.returns {
+            Returns::Own => Some(self.direct_check.take()),
+            Returns::Check => Some(self.direct_check.replace(DirectCheck {
+                loop_depth: 0,
+                handled: Vec::new(),
+                tails: Vec::new(),
+            })),
             Returns::Enclosing => None,
+        };
+        let saved_handled_len = match (self.direct_check.is_some(), spec.returns, &spec.row) {
+            (true, Returns::Enclosing, SpecRow::Own(row_ty)) => {
+                let (labels, tail) = zonk_ty(self.t, row_ty).row_parts();
+                let added: Vec<_> = labels
+                    .iter()
+                    .filter_map(|(label, args)| self.direct_effect_key(label, args))
+                    .collect();
+                let dc = self.direct_check.as_mut().expect("checked above");
+                let len = dc.handled.len();
+                dc.handled.extend(added);
+                dc.tails.push(tail);
+                Some(len)
+            }
+            _ => None,
+        };
+        let saved_check_vars = match spec.returns {
+            Returns::Check => Some(self.check_local_vars.replace(HashSet::new())),
+            Returns::Own | Returns::Enclosing => None,
         };
         let saved_must_finish = self.must_finish;
         let saved_gen_map = std::mem::replace(&mut self.gen_map, prep.gen_map.clone());
@@ -652,15 +704,25 @@ impl<'a> BodyWalker<'a> {
         if let Some(ret) = saved_ret {
             self.ret_target = ret;
         }
+        if let (Some(dc), Some(len)) = (&mut self.direct_check, saved_handled_len) {
+            dc.handled.truncate(len);
+            dc.tails.pop();
+        }
+        if let Some(dc) = saved_direct_check {
+            self.direct_check = dc;
+        }
+        if let Some(vars) = saved_check_vars {
+            self.check_local_vars = vars;
+        }
         self.must_finish = saved_must_finish;
         self.gen_map = saved_gen_map;
         self.next_param_idx = saved_next_param;
     }
 
     /// Shared preparation, registration, and body walk for any local callable
-    /// (local `fn`, `let`-bound lambda, anonymous lambda, rest of a `with`, or
-    /// operation or `return` clause of a `handle`). Returns its recorded
-    /// [`CallableId`]; the caller decides when copies are allocated.
+    /// (local `fn`, `let`-bound lambda, anonymous lambda, check, rest of a
+    /// `with`, or operation or `return` clause of a `handle`). Returns its
+    /// recorded [`CallableId`]; the caller decides when copies are allocated.
     fn analyze_local_callable(
         &mut self,
         spec: &CallableSpec<'_>,
@@ -699,6 +761,127 @@ impl<'a> BodyWalker<'a> {
             self.active_local_fns.remove(&cid);
         }
         Some(cid)
+    }
+
+    /// Walk `e` as a check: a callable of its own that runs where it stands
+    /// and must finish, whoever calls.
+    fn walk_check(&mut self, e: &Expr, what: CheckKind, span: Span) {
+        let Some(ret_ty) = self.expr_ty(e.id, span) else {
+            return;
+        };
+        let enclosing = self
+            .current_callable
+            .map(|c| Box::new(self.group.callables[c.0].owner.clone()));
+        let spec = CallableSpec {
+            origin: SummaryOrigin::Local(e.id),
+            owner: OwnerKind::Check { kind: what, enclosing },
+            name_span: span,
+            source: self.source,
+            params: Vec::new(),
+            body: SpecBody::Expr(e),
+            param_types: SpecParamTypes::Tys(Vec::new()),
+            ret_ty,
+            row: SpecRow::Own(Ty::RowEmpty),
+            ret_written: None,
+            row_written: None,
+            is_total: true,
+            closed: true,
+            implicit_seed: None,
+            loop_owner: Some(LoopOwner::Check(e.id)),
+            own_params: Vec::new(),
+            next_param_idx: self.next_param_idx,
+            capture_mark: self.g.len(),
+            returns: Returns::Check,
+            shares_sink: None,
+        };
+        let _ = self.analyze_local_callable(&spec, None);
+    }
+
+    /// Extract `(ret, row)` from `callee_id`'s recorded function or continuation
+    /// type, if present.
+    fn callee_fn_parts(&self, callee_id: NodeId) -> Option<(Ty, Ty)> {
+        let ty = zonk_ty(self.t, self.t.expr_types.get(&callee_id)?);
+        match ty {
+            Ty::Fn(_, ret, row) => Some((*ret, *row)),
+            Ty::Con(TyCon::Cont, mut args) => match args.drain(..).next()? {
+                Ty::Fn(_, ret, row) => Some((*ret, *row)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `callee_id`'s recorded type at this use has result `Never`
+    /// (including a polymorphic callee whose result type variable settled to
+    /// `Never` at this call site).
+    fn callee_returns_never(&self, callee_id: NodeId) -> bool {
+        self.callee_fn_parts(callee_id)
+            .is_some_and(|(ret, _)| matches!(zonk_ty(self.t, &ret), Ty::Con(TyCon::Never, _)))
+    }
+
+    /// Qualify an expression that never produces a value (`?name`, `return`,
+    /// `break`, `continue`, or a call whose callee has result `Never`) from its
+    /// recorded type, with no flow into it.
+    fn never_arrives(&mut self, e: &Expr) -> QTy {
+        let Some(ty) = self.expr_ty(e.id, e.span) else {
+            return QTy::Plain;
+        };
+        self.qualify(&ty, None, e.span)
+    }
+
+    /// Normalize an effect label for direct-in-check checking, returning
+    /// `None` for labels ignored by the termination pass.
+    fn direct_effect_key(&self, label: &str, args: &[Ty]) -> Option<(String, Option<Ty>)> {
+        if is_ignored_effect_label(self.r, label) {
+            return None;
+        }
+        let (base, is_instanced) = label_base(label);
+        let inst = is_instanced.then(|| args.last().map(|a| zonk_ty(self.t, a))).flatten();
+        Some((base.to_string(), inst))
+    }
+
+    /// When standing directly inside a check, verify that calling `callee_id`
+    /// performs no effect that the check does not handle; report
+    /// `disallowed_in_check` if it does.
+    fn check_direct_effects(&mut self, callee_id: NodeId, span: Span) -> bool {
+        let Some(dc) = &self.direct_check else {
+            return true;
+        };
+        let Some((_, row)) = self.callee_fn_parts(callee_id) else {
+            return true;
+        };
+        let (labels, tail) = zonk_ty(self.t, &row).row_parts();
+        if matches!(tail, Ty::Rigid(_)) && !dc.tails.contains(&tail) {
+            self.note_unsupported("disallowed_in_check", span);
+            return false;
+        }
+        for (label, args) in labels {
+            if !self.check_direct_effect_label(&label, &args, span) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// When standing directly inside a check, verify that performing `label`
+    /// with `args` is handled inside the check; report `disallowed_in_check`
+    /// otherwise.
+    fn check_direct_effect_label(&mut self, label: &str, args: &[Ty], span: Span) -> bool {
+        if self.direct_check.is_none() {
+            return true;
+        }
+        let Some((base, inst)) = self.direct_effect_key(label, args) else {
+            return true;
+        };
+        let handled = self
+            .direct_check
+            .as_ref()
+            .is_some_and(|dc| dc.handled.iter().any(|(b, h_inst)| b == &base && h_inst == &inst));
+        if !handled {
+            self.note_unsupported("disallowed_in_check", span);
+            return false;
+        }
+        true
     }
 
     /// Allocate a fresh interface copy for a callable in the current group,
@@ -841,7 +1024,7 @@ impl<'a> BodyWalker<'a> {
         let params: Vec<SpecParam<'_>> = pat.into_iter().map(SpecParam::Pat).collect();
         let spec = CallableSpec {
             origin: SummaryOrigin::Local(expr.id),
-            name: "<with>",
+            owner: OwnerKind::With,
             name_span: span,
             source: self.source,
             params,
@@ -852,6 +1035,7 @@ impl<'a> BodyWalker<'a> {
             ret_written: None,
             row_written: None,
             is_total: false,
+            closed: false,
             implicit_seed: None,
             loop_owner: Some(LoopOwner::With(expr.id)),
             own_params: Vec::new(),
@@ -865,6 +1049,9 @@ impl<'a> BodyWalker<'a> {
         };
         let rest_qty = self.use_group_callable(cid, &[], self.must_finish, span);
         arg_qtys.push((rest_qty, span));
+        if !self.check_direct_effects(callee.id, expr.span) {
+            return QTy::Plain;
+        }
         self.finish_call(Some(expr.id), callee_qty, &arg_qtys, expr.span)
     }
 
@@ -920,6 +1107,7 @@ impl<'a> BodyWalker<'a> {
             }
         }
 
+        let prev_unsup = self.unsupported.len();
         let val_qty = self.walk_expr(value);
         let bound_qty = if let Some(te) = ty {
             let Some(pat_ty) = self.t.pat_types.get(&pat.id).cloned() else {
@@ -931,7 +1119,9 @@ impl<'a> BodyWalker<'a> {
                 return;
             };
             let ann_qty = self.qualify(&pat_ty, Some(&written), te.span());
-            self.fit(&val_qty, &ann_qty, EdgeWhy::WrittenMark(span), span);
+            if self.unsupported.len() == prev_unsup {
+                self.fit(&val_qty, &ann_qty, EdgeWhy::WrittenMark(span), span);
+            }
             ann_qty
         } else {
             val_qty
@@ -962,6 +1152,9 @@ impl<'a> BodyWalker<'a> {
             return;
         }
         self.fit(&val_qty, &cell_qty, EdgeWhy::VarInit(span), span);
+        if let Some(vars) = &mut self.check_local_vars {
+            vars.insert(id);
+        }
         self.env.insert(id, cell_qty);
     }
 
@@ -984,6 +1177,10 @@ impl<'a> BodyWalker<'a> {
                 return;
             }
         };
+        if self.check_local_vars.as_ref().is_some_and(|vars| !vars.contains(&root_binder)) {
+            self.note_unsupported("disallowed_in_check", target.name_span);
+            return;
+        }
         let Some(mut slot) = self.env.get(&root_binder).cloned() else {
             self.note_unsupported("unknown_local", target.name_span);
             return;
@@ -1271,7 +1468,9 @@ impl<'a> BodyWalker<'a> {
                 self.open_struct_field(*tid, args, name, span)
             }
             QTy::Plain | QTy::Param(_) | QTy::Fn { .. } | QTy::Array(_) | QTy::Con { .. } => {
-                self.note_unsupported("field_access_mismatch", span);
+                if self.unsupported.is_empty() {
+                    self.note_unsupported("field_access_mismatch", span);
+                }
                 QTy::Plain
             }
         }
@@ -1358,7 +1557,9 @@ impl<'a> BodyWalker<'a> {
             | QTy::Tuple(_)
             | QTy::Record(_)
             | QTy::Con { .. } => {
-                self.note_unsupported("index_shape_mismatch", span);
+                if self.unsupported.is_empty() {
+                    self.note_unsupported("index_shape_mismatch", span);
+                }
                 QTy::Plain
             }
         }
@@ -1525,7 +1726,7 @@ impl<'a> BodyWalker<'a> {
         };
         let spec = CallableSpec {
             origin: SummaryOrigin::Local(lam_expr.id),
-            name: "<lambda>",
+            owner: OwnerKind::Lambda,
             name_span: lam_expr.span,
             source: self.source,
             params: params.iter().map(SpecParam::Decl).collect(),
@@ -1536,6 +1737,7 @@ impl<'a> BodyWalker<'a> {
             ret_written: None,
             row_written: None,
             is_total: false,
+            closed: false,
             implicit_seed: None,
             loop_owner: Some(LoopOwner::Lambda(lam_expr.id)),
             own_params: Vec::new(),
@@ -1583,7 +1785,7 @@ impl<'a> BodyWalker<'a> {
         });
         let spec = CallableSpec {
             origin: SummaryOrigin::Local(f.id),
-            name: &f.name,
+            owner: OwnerKind::Fn(f.name.clone()),
             name_span: f.name_span,
             source: self.source,
             params: f.params.iter().map(SpecParam::Decl).collect(),
@@ -1594,6 +1796,7 @@ impl<'a> BodyWalker<'a> {
             ret_written: f.ret.as_ref().map(|t| (WrittenKey::FnRet(f.id), t.span())),
             row_written: f.row.as_ref().map(|rw| (WrittenKey::FnRow(f.id), rw.span)),
             is_total,
+            closed: fn_is_closed(self.t, f, is_total),
             implicit_seed,
             loop_owner: Some(LoopOwner::LocalFn(f.id)),
             own_params,
@@ -1615,7 +1818,20 @@ impl<'a> BodyWalker<'a> {
                 }
             }
             ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Unit => QTy::Plain,
-            ExprKind::Break | ExprKind::Continue => QTy::Plain,
+            ExprKind::Break => {
+                if self.direct_check.as_ref().is_some_and(|dc| dc.loop_depth == 0) {
+                    self.note_unsupported("disallowed_in_check", e.span);
+                    return QTy::Plain;
+                }
+                self.never_arrives(e)
+            }
+            ExprKind::Continue => {
+                if self.direct_check.as_ref().is_some_and(|dc| dc.loop_depth == 0) {
+                    self.note_unsupported("disallowed_in_check", e.span);
+                    return QTy::Plain;
+                }
+                self.never_arrives(e)
+            }
             ExprKind::Var(_) | ExprKind::Ctor(_) => self.walk_var(e),
             ExprKind::Call(callee, args) => {
                 let arg_refs: Vec<&Expr> = args.iter().collect();
@@ -1682,7 +1898,7 @@ impl<'a> BodyWalker<'a> {
             }
             ExprKind::Index(base, idx) => {
                 let prev_unsup = self.unsupported.len();
-                let mut base_qty = self.walk_expr(base);
+                let base_qty = self.walk_expr(base);
                 let idx_qty = self.walk_expr(idx);
                 if self.unsupported.len() > prev_unsup {
                     return QTy::Plain;
@@ -1691,14 +1907,6 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 };
                 if self.is_indexed_directly(&base_ty) {
-                    if matches!(base_qty, QTy::Plain) {
-                        // A base with parts that never arrives (`(return 1)["k"]`,
-                        // `(return 1)[0]`) is read through the type recorded for it.
-                        base_qty = self.qualify(&base_ty, None, e.span);
-                        if self.unsupported.len() > prev_unsup {
-                            return QTy::Plain;
-                        }
-                    }
                     return self.step_direct_index(&base_qty, (&idx_qty, idx.span), e.span);
                 }
                 let Some(idx_ty) = self.expr_ty(idx.id, idx.span) else {
@@ -1731,27 +1939,13 @@ impl<'a> BodyWalker<'a> {
                 if self.unsupported.len() > prev_unsup {
                     return QTy::Plain;
                 }
-                let mut base_qty = self.walk_expr(base);
+                let base_qty = self.walk_expr(base);
                 if self.unsupported.len() > prev_unsup {
                     return QTy::Plain;
                 }
                 if !self.t.part_reads.contains(&e.id) {
                     self.note_unsupported("field_not_part_read", e.span);
                     return QTy::Plain;
-                }
-                if matches!(base_qty, QTy::Plain) {
-                    // A base with parts that never arrives (`(return 1).x`)
-                    // is read through the type recorded for it.
-                    let Some(base_ty @ (Ty::Tuple(_) | Ty::Record(_) | Ty::Con(TyCon::Adt(_), _))) =
-                        self.t.expr_types.get(&base.id).cloned()
-                    else {
-                        self.note_unsupported("field_access_mismatch", e.span);
-                        return QTy::Plain;
-                    };
-                    base_qty = self.qualify(&base_ty, None, e.span);
-                    if self.unsupported.len() > prev_unsup {
-                        return QTy::Plain;
-                    }
                 }
                 self.step_field(&base_qty, name, e.span)
             }
@@ -1852,17 +2046,27 @@ impl<'a> BodyWalker<'a> {
             ExprKind::While { cond, body } => {
                 // Loop seed comes from `Typed.loop_sites`, not re-derived here.
                 let _ = self.walk_expr(cond);
+                if let Some(dc) = &mut self.direct_check {
+                    dc.loop_depth += 1;
+                }
                 let _ = self.walk_block(body);
+                if let Some(dc) = &mut self.direct_check {
+                    dc.loop_depth -= 1;
+                }
                 QTy::Plain
             }
             ExprKind::For { pat, iter, body } => self.walk_for(e, pat, iter, body),
             ExprKind::Return(val) => {
+                if self.direct_check.is_some() {
+                    self.note_unsupported("disallowed_in_check", e.span);
+                    return QTy::Plain;
+                }
                 if let Some(x) = val {
                     let xq = self.walk_expr(x);
                     let target = self.ret_target.clone();
                     self.fit(&xq, &target, EdgeWhy::Return(e.span), e.span);
                 }
-                QTy::Plain
+                self.never_arrives(e)
             }
             ExprKind::Ascribe(x, te) => {
                 let xq = self.walk_expr(x);
@@ -1883,13 +2087,10 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("big_int", e.span);
                 QTy::Plain
             }
-            ExprKind::Hole(_) => {
-                self.note_unsupported("hole_expr", e.span);
-                QTy::Plain
-            }
+            ExprKind::Hole(_) => self.never_arrives(e),
             ExprKind::Handle(body, h) => self.walk_handle(e, body, h),
-            ExprKind::Assert(_) => {
-                self.note_unsupported("assert_expr", e.span);
+            ExprKind::Assert(cond) => {
+                self.walk_check(cond, CheckKind::Assert, cond.span);
                 QTy::Plain
             }
             ExprKind::Resume(args) => self.walk_resume(e, args),
@@ -2088,8 +2289,9 @@ impl<'a> BodyWalker<'a> {
     ///
     /// An operation of an effect without parameters has no label to hand over
     /// and asks nothing of `h`. One that has a label needs a handle to take it:
-    /// a plain `handle` (a value that never arrives) has none, which is reported
-    /// unless an earlier report already explains why the value is plain.
+    /// a plain `handle` here means the pass and inference disagree on the
+    /// handle's type, which is reported (`cap_op_without_handle`) unless an
+    /// earlier report already explains why the value is plain.
     fn op_at_handle(&mut self, op_copy: QTy, handle: &QTy, span: Span) -> QTy {
         match op_copy {
             QTy::Fn { row, .. } if !row.labels.is_empty() && matches!(handle, QTy::Plain) => {
@@ -2269,7 +2471,14 @@ impl<'a> BodyWalker<'a> {
         }
         let callee_qty = self.walk_expr(callee);
         let arg_qtys: Vec<(QTy, Span)> = args.iter().map(|a| (self.walk_expr(a), a.span)).collect();
-        self.finish_call(Some(e.id), callee_qty, &arg_qtys, e.span)
+        if !self.check_direct_effects(callee.id, e.span) {
+            return QTy::Plain;
+        }
+        let ret = self.finish_call(Some(e.id), callee_qty, &arg_qtys, e.span);
+        if self.callee_returns_never(callee.id) {
+            return self.never_arrives(e);
+        }
+        ret
     }
 
     /// Shared tail of a call (direct call, pipe, `resume`, `with`, a method
@@ -2489,10 +2698,11 @@ impl<'a> BodyWalker<'a> {
 
     /// Build declaration arguments for an operation's scheme as seen from a
     /// handler clause or a `resume` mention: the effect's parameters come from
-    /// `label_args`, and the operation's own variables get `Plain` (for types)
-    /// or fresh row nodes (unseeded in an operand, directed into the holding
-    /// function's sink in a `resume` result) paired with `op_own_tys`, which has
-    /// one type for each of them (`clause_op_tys`).
+    /// `label_args`, and the operation's own variables get `Plain` (for types),
+    /// fresh row nodes (unseeded in an operand, directed into the holding
+    /// function's sink in a `resume` result) for effect rows, or empty record
+    /// rows (no further fields) for record rows, paired with `op_own_tys`,
+    /// which has one type for each of them (`clause_op_tys`).
     fn op_clause_decl_args(
         &mut self,
         op: OpId,
@@ -2515,8 +2725,7 @@ impl<'a> BodyWalker<'a> {
                     nodes.push(QArg::EffectRow(q, Rc::new(ERow::default())));
                 }
                 Kind::RecordRow => {
-                    self.note_unsupported("op_own_record_row", span);
-                    return None;
+                    nodes.push(QArg::RecordRow(QRow { fields: BTreeMap::new(), tail: None }));
                 }
             }
         }
@@ -2742,6 +2951,12 @@ impl<'a> BodyWalker<'a> {
             self.env.insert(*as_id, handle);
         }
         if let Some((state_id, cell)) = state_cell {
+            if let Some(vars) = &mut self.check_local_vars {
+                vars.insert(state_id);
+                for c in &h.clauses {
+                    vars.insert(c.state_id);
+                }
+            }
             for c in &h.clauses {
                 self.env.insert(c.state_id, cell.clone());
             }
@@ -2775,14 +2990,36 @@ impl<'a> BodyWalker<'a> {
             }
             _ => Rc::clone(&outer_row),
         };
+        let handled_in_check = info.effect.map(|effect| {
+            let base = self.r.effect(effect).label.clone();
+            let inst = h.as_name.as_ref().and_then(|(as_id, _, _)| {
+                match self.t.binder_types.get(as_id) {
+                    Some(Ty::Con(TyCon::Cap(_), args)) => args.last().map(|a| zonk_ty(self.t, a)),
+                    _ => None,
+                }
+            });
+            (base, inst)
+        });
+        let saved_check_loop = self.direct_check.as_mut().map(|dc| {
+            let prev = std::mem::replace(&mut dc.loop_depth, 0);
+            if let Some(entry) = handled_in_check.clone() {
+                dc.handled.push(entry);
+            }
+            prev
+        });
         let body_qty = self
             .in_row(body_row, |w| w.in_part(parts[&HandlerPart::Body], |w| w.walk_expr(body)));
+        if let Some(dc) = &mut self.direct_check {
+            if handled_in_check.is_some() {
+                dc.handled.pop();
+            }
+        }
 
         // `return` clause as a small callable used once, or fit the body into the result.
         if let (Some((pat, ret_expr)), Some(ret_span)) = (&h.ret, ret_span) {
             let spec = CallableSpec {
                 origin: SummaryOrigin::Local(pat.id),
-                name: "<return>",
+                owner: OwnerKind::HandlerClause("<return>".to_string()),
                 name_span: ret_span,
                 source: self.source,
                 params: vec![SpecParam::Pat(pat)],
@@ -2793,6 +3030,7 @@ impl<'a> BodyWalker<'a> {
                 ret_written: None,
                 row_written: None,
                 is_total: false,
+                closed: false,
                 implicit_seed: None,
                 loop_owner: None,
                 own_params: Vec::new(),
@@ -2843,7 +3081,7 @@ impl<'a> BodyWalker<'a> {
             args.push((label_value(ELabel { effect, args: handler_label_args.clone() }), c.span));
             let spec = CallableSpec {
                 origin: SummaryOrigin::Local(c.resume_id),
-                name: &self.r.op(op).name,
+                owner: OwnerKind::HandlerClause(self.r.op(op).name.clone()),
                 name_span: c.span,
                 source: self.source,
                 params,
@@ -2854,6 +3092,7 @@ impl<'a> BodyWalker<'a> {
                 ret_written: None,
                 row_written: None,
                 is_total: false,
+                closed: false,
                 implicit_seed: None,
                 loop_owner: None,
                 own_params: Vec::new(),
@@ -2870,6 +3109,9 @@ impl<'a> BodyWalker<'a> {
 
         if let Some(fin) = &h.finally {
             let _ = self.in_part(parts[&HandlerPart::Finally], |w| w.walk_expr(&fin.body));
+        }
+        if let (Some(dc), Some(prev)) = (&mut self.direct_check, saved_check_loop) {
+            dc.loop_depth = prev;
         }
 
         r_qty
@@ -2940,15 +3182,7 @@ impl<'a> BodyWalker<'a> {
     /// where the table recorded for the `?` says (`link_row`) and nowhere else.
     fn walk_try(&mut self, e: &Expr, x: &Expr) -> QTy {
         let prev_unsup = self.unsupported.len();
-        let mut operand = self.walk_expr(x);
-        if matches!(operand, QTy::Plain) && self.unsupported.len() == prev_unsup {
-            // A `Result` that never arrives (`(return 1)?`) is read through the
-            // type recorded for it.
-            let Some(operand_ty) = self.expr_ty(x.id, x.span) else {
-                return QTy::Plain;
-            };
-            operand = self.qualify(&operand_ty, None, x.span);
-        }
+        let operand = self.walk_expr(x);
         if self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
@@ -2968,13 +3202,19 @@ impl<'a> BodyWalker<'a> {
             | QTy::Record(_) => None,
         };
         let Some((ok, err, err_ty)) = parts else {
-            self.note_unsupported("try_non_result", e.span);
+            if self.unsupported.is_empty() {
+                self.note_unsupported("try_non_result", e.span);
+            }
             return QTy::Plain;
         };
         let Some(&effect) = self.r.scopes[self.r.std_module].effects.get("Throw") else {
             self.note_unsupported("missing_throw_effect", e.span);
             return QTy::Plain;
         };
+        let throw_label = self.r.effect(effect).label.clone();
+        if !self.check_direct_effect_label(&throw_label, &[], e.span) {
+            return QTy::Plain;
+        }
         let thrown = QArgs { nodes: vec![err.clone()], tys: Rc::from([err_ty.clone()]) };
         let row = ERow { labels: vec![ELabel { effect, args: thrown }], tail: None };
         self.link_row(Some(e.id), &row, e.span);
@@ -2983,7 +3223,7 @@ impl<'a> BodyWalker<'a> {
 
     fn walk_for(&mut self, e: &Expr, pat: &Pat, iter: &Expr, body: &Block) -> QTy {
         let prev_unsup = self.unsupported.len();
-        let mut iter_qty = self.walk_expr(iter);
+        let iter_qty = self.walk_expr(iter);
         if self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
@@ -2995,28 +3235,20 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("error_type", iter.span);
                 return QTy::Plain;
             }
-            Ty::Con(TyCon::Array, _) => {
-                if matches!(iter_qty, QTy::Plain) {
-                    // An array value that never arrives (`for f in return 1 { .. }`)
-                    // is opened from the type recorded for the iterated expression.
-                    iter_qty = self.qualify(&iter_ty, None, iter.span);
-                    if self.unsupported.len() > prev_unsup {
-                        return QTy::Plain;
-                    }
-                }
-                match iter_qty {
-                    QTy::Array(el) => *el,
-                    QTy::Plain
-                    | QTy::Param(_)
-                    | QTy::Fn { .. }
-                    | QTy::Tuple(_)
-                    | QTy::Con { .. }
-                    | QTy::Record(_) => {
+            Ty::Con(TyCon::Array, _) => match iter_qty {
+                QTy::Array(el) => *el,
+                QTy::Plain
+                | QTy::Param(_)
+                | QTy::Fn { .. }
+                | QTy::Tuple(_)
+                | QTy::Con { .. }
+                | QTy::Record(_) => {
+                    if self.unsupported.is_empty() {
                         self.note_unsupported("for_array_mismatch", iter.span);
-                        return QTy::Plain;
                     }
+                    return QTy::Plain;
                 }
-            }
+            },
             Ty::Con(TyCon::Adt(tid), _) if is_prelude_finite_collection(self.r, *tid) => {
                 let Some(raw_item_ty) = self.t.for_items.get(&e.id) else {
                     self.note_unsupported("missing_for_item", e.span);
@@ -3074,7 +3306,13 @@ impl<'a> BodyWalker<'a> {
             }
         };
         self.bind_pat(pat, &elem_qty);
+        if let Some(dc) = &mut self.direct_check {
+            dc.loop_depth += 1;
+        }
         let _ = self.walk_block(body);
+        if let Some(dc) = &mut self.direct_check {
+            dc.loop_depth -= 1;
+        }
         QTy::Plain
     }
 }
