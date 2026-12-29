@@ -1362,13 +1362,10 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Meet the `Ord` goal of a `Dict`'s key type and, when a key expression is
-    /// given (a literal entry, a lookup, or a write), fit it into the `Dict`'s
-    /// key argument.
-    fn fit_dict_key(&mut self, dict_key: &QTy, key: Option<(&QTy, Span)>, span: Span) {
-        if let Some((kq, kspan)) = key {
-            self.fit(kq, dict_key, EdgeWhy::DictKey(kspan), kspan);
-        }
+    /// Hand a `Dict` the key of an entry, a lookup or a write. The `Dict` compares
+    /// it with the keys it holds, so its key type has an `Ord` goal here.
+    fn fit_dict_key(&mut self, key: (&QTy, Span), dict_key: &QTy, span: Span) {
+        self.fit(key.0, dict_key, EdgeWhy::DictKey(key.1), key.1);
         self.meet_goal(dict_key, span);
     }
 
@@ -1464,7 +1461,7 @@ impl<'a> BodyWalker<'a> {
                 let Some((dict_key, val)) = self.dict_key_val(args, span) else {
                     return QTy::Plain;
                 };
-                self.fit_dict_key(&dict_key, Some(key), span);
+                self.fit_dict_key(key, &dict_key, span);
                 val
             }
             QTy::Plain
@@ -2059,12 +2056,13 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 };
                 if entries.is_empty() {
-                    self.fit_dict_key(&key_qty, None, e.span);
+                    // Without a key to hand over, the type has the goal by itself.
+                    self.meet_goal(&key_qty, e.span);
                 }
                 for (kx, vx) in entries {
                     let kq = self.walk_expr(kx);
                     let vq = self.walk_expr(vx);
-                    self.fit_dict_key(&key_qty, Some((&kq, kx.span)), kx.span);
+                    self.fit_dict_key((&kq, kx.span), &key_qty, kx.span);
                     self.fit(&vq, &val_qty, EdgeWhy::DictVal(vx.span), vx.span);
                 }
                 res
