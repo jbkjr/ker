@@ -689,6 +689,25 @@ test \"sum\" (s: Shape) { match s { Dot => true, Line(p) => p.n > 0, Box { w, h 
 }
 
 #[test]
+fn a_property_gets_values_that_few_fields_make() {
+    let src = "\
+struct Counted { xs: Array[Int], n: Int }
+  invariant len(xs) == n
+struct Four { a: Int, b: Int, c: Int, d: Int }
+  invariant a > 0 and b > 0 and c > 0 and d > 0
+struct Rising { a: Int, b: Int, c: Int }
+  invariant a > 0 and b > 0 and c > a
+test \"counted\" (x: Counted) { len(x.xs) == x.n }
+test \"four\" (x: Four) { x.a > 0 and x.b > 0 and x.c > 0 and x.d > 0 }
+test \"rising\" (x: Rising) { x.a > 0 and x.b > 0 and x.c > x.a }
+";
+    for seed in ["1", "7", "42"] {
+        let (code, out) = tested(src, &["--seed", seed]);
+        assert!(code == 0 && out.contains("3 passed, 0 failed"), "seed {seed}:\n{out}");
+    }
+}
+
+#[test]
 fn a_counterexample_keeps_the_invariants_of_its_types() {
     let t = "struct Pos { n: Int }\n  invariant n > 0\ntype S = Zero | One(Pos) | Two { a: Int, p: Pos }\n";
     for (prop, shrunk) in [
@@ -709,7 +728,7 @@ fn a_counterexample_keeps_the_invariants_of_its_types() {
 fn a_property_of_a_type_whose_values_are_rare_gives_up() {
     let rare = "struct Rare { n: Int, m: Int }\n  invariant n == m * 1000 + 7\ntest \"rare\" (p: Rare) { p.n != 1 }\n";
     let (code, out) = tested(rare, &[]);
-    assert!(code == 1 && out.contains("gave up generating a value of `Rare`: 100 tries in a row") && out.contains("E_PROP_GEN"), "{out}");
+    assert!(code == 1 && out.contains("gave up generating a value of `Rare`: 1000 tries in a row") && out.contains("E_PROP_GEN"), "{out}");
     let never = "let limit: Int = 0\ntype T = A | B(Int)\n  invariant limit > 0\ntest \"never\" (t: T) { true }\n";
     let (code, out) = tested(never, &[]);
     assert!(code == 1 && out.contains("gave up generating a value of `T`: its type's `invariant` never holds"), "{out}");

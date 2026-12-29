@@ -448,7 +448,10 @@ const STRING_EXOTIC: &[char] = &['é', 'λ', 'ß', '中', '🙂', '\n', '\t'];
 
 /// How many values in a row that break their type's invariant are generated
 /// before giving up.
-const GEN_TRIES: u32 = 100;
+const GEN_TRIES: u32 = 1000;
+
+/// How many of those tries it takes their size to grow to [`MAX_SIZE`].
+const GROW_TRIES: u32 = 100;
 
 /// The clauses that a value made with constructor `tag` of `ty` keeps, each
 /// with the fields it takes.
@@ -847,7 +850,7 @@ impl<'p> Gen<'p, '_, '_> {
                 return Err(format!("`prop` gave up generating a value of `{shown}`: {broke}. Take the fields as inputs, and make the `{shown}` inside the property from ones that keep it."));
             }
             for &i in takes {
-                fields[i] = field(self, i, size.max(tries * MAX_SIZE / GEN_TRIES))?;
+                fields[i] = field(self, i, size.max((tries * MAX_SIZE / GROW_TRIES).min(MAX_SIZE)))?;
             }
             tries += 1;
         }
