@@ -1,27 +1,28 @@
 //! Development-only target that prints the three termination-pass answers
-//! (`M`, `J`, `S`) for one `.ker` file.
+//! (`M`, `J`, `S`) for one `.ker` file or a package directory (`ker.toml`).
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ker::driver::{self, Checked};
+use ker::pkg::kiface::BuildCoordinator;
+use ker::pkg::manifest::MANIFEST_FILE;
+use ker::span::{SourceId, SourceMap};
 use ker::termination::{self, CheckResult};
 
-fn headings(c: &Checked) -> String {
-    let mut hs: BTreeSet<String> = BTreeSet::new();
-    for d in c.errors() {
-        let trimmed = d
-            .code
-            .trim_start_matches("E_")
-            .trim_start_matches("W_")
-            .trim_start_matches("H_")
-            .trim_start_matches("I_");
-        hs.insert(trimmed.replace('_', " "));
-    }
-    hs.into_iter().collect::<Vec<_>>().join("|")
+fn code_heading(code: &str) -> String {
+    code.trim_start_matches("E_")
+        .trim_start_matches("W_")
+        .trim_start_matches("H_")
+        .trim_start_matches("I_")
+        .replace('_', " ")
 }
 
-fn print_pass_result(tag: &str, res: &CheckResult) {
+fn headings(c: &Checked) -> String {
+    c.errors().map(|d| code_heading(&d.code)).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join("|")
+}
+
+fn print_pass_result(tag: &str, res: &CheckResult, sources: &SourceMap, show_files: bool) {
     if res.is_unsupported() {
         println!("{tag} unsupported");
         for u in &res.unsupported {
@@ -29,13 +30,16 @@ fn print_pass_result(tag: &str, res: &CheckResult) {
         }
     } else if !res.objections.is_empty() {
         println!("{tag} objection");
+        let loc = |src: SourceId, line: usize| {
+            if show_files { format!("{}:{line}", sources.get(src).name) } else { line.to_string() }
+        };
         for o in &res.objections {
             println!(
                 "{tag}-OBJECTION {} {} {} {}",
                 o.owner_name(),
-                o.owner_line,
+                loc(o.owner_source, o.owner_line),
                 o.seed.kind.as_str(),
-                o.seed_line
+                loc(o.seed.source, o.seed_line)
             );
         }
     } else {
@@ -43,59 +47,113 @@ fn print_pass_result(tag: &str, res: &CheckResult) {
     }
 }
 
-fn main() {
-    let path_str = match std::env::args().nth(1) {
-        Some(p) => p,
-        None => {
-            eprintln!("usage: term_answers <file.ker>");
-            std::process::exit(2);
+struct TempTarget(PathBuf);
+
+impl Drop for TempTarget {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+enum CheckOutcome {
+    Checked(Box<Checked>),
+    Refused(String),
+    IoError(String),
+}
+
+fn check_target(path: &Path, target: Option<&Path>, labels_off: bool) -> CheckOutcome {
+    if let Some(t) = target {
+        let mut coord = BuildCoordinator::new(t);
+        coord.root_mode.labels_off = labels_off;
+        match coord.check_root(path) {
+            Ok((_, c, _)) => CheckOutcome::Checked(Box::new(c)),
+            Err(e) if e.code == "E_IO" => CheckOutcome::IoError(e.to_string()),
+            Err(e) => CheckOutcome::Refused(code_heading(e.code)),
         }
+    } else {
+        match driver::load_path(path) {
+            Ok(f) => CheckOutcome::Checked(Box::new(if labels_off {
+                driver::check_labels_off(f)
+            } else {
+                driver::check(f)
+            })),
+            Err(e) => CheckOutcome::IoError(e),
+        }
+    }
+}
+
+fn run() -> i32 {
+    let Some(path_str) = std::env::args().nth(1) else {
+        eprintln!("usage: term_answers <file.ker|package_dir>");
+        return 2;
     };
     let path = Path::new(&path_str);
+    let tmp = if path.is_dir() {
+        if !path.join(MANIFEST_FILE).is_file() {
+            eprintln!("error: `{}` is a directory without a {}", path.display(), MANIFEST_FILE);
+            return 2;
+        }
+        let dir = std::env::temp_dir().join(format!("ker-term-answers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Some(TempTarget(dir))
+    } else {
+        None
+    };
+    let target = tmp.as_ref().map(|t| t.0.as_path());
+    let show_files = target.is_some();
 
     // M: standard inference and backend checks.
-    let front_m = match driver::load_path(path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(2);
+    match check_target(path, target, false) {
+        CheckOutcome::Checked(mut cm) => {
+            driver::check_backend(&mut cm);
+            if cm.ok() {
+                println!("M ok");
+                let j = termination::check(&cm.resolved, &cm.typed, &cm.sources, false);
+                print_pass_result("J", &j, &cm.sources, show_files);
+            } else {
+                println!("M refused {}", headings(&cm));
+                println!("J skipped");
+            }
         }
-    };
-    let mut cm = driver::check(front_m);
-    driver::check_backend(&mut cm);
-
-    if cm.ok() {
-        println!("M ok");
-        let j = termination::check(&cm.resolved, &cm.typed, &cm.sources, false);
-        print_pass_result("J", &j);
-    } else {
-        println!("M refused {}", headings(&cm));
-        println!("J skipped");
+        CheckOutcome::Refused(h) => {
+            println!("M refused {h}");
+            println!("J skipped");
+        }
+        CheckOutcome::IoError(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
     }
 
     // S: inference with Diverge labels omitted from effect rows, the pass, then backend checks.
-    let front_s = match driver::load_path(path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }
-    };
-    let mut cs = driver::check_labels_off(front_s);
-    if cs.ok() {
-        let s = termination::check(&cs.resolved, &cs.typed, &cs.sources, true);
-        if !s.is_unsupported() && !s.objections.is_empty() {
-            print_pass_result("S", &s);
-        } else {
-            driver::check_backend(&mut cs);
+    match check_target(path, target, true) {
+        CheckOutcome::Checked(mut cs) => {
             if cs.ok() {
-                print_pass_result("S", &s);
+                let s = termination::check(&cs.resolved, &cs.typed, &cs.sources, true);
+                if !s.is_unsupported() && !s.objections.is_empty() {
+                    print_pass_result("S", &s, &cs.sources, show_files);
+                } else {
+                    driver::check_backend(&mut cs);
+                    if cs.ok() {
+                        print_pass_result("S", &s, &cs.sources, show_files);
+                    } else {
+                        println!("S refused {}", headings(&cs));
+                    }
+                }
             } else {
+                driver::check_backend(&mut cs);
                 println!("S refused {}", headings(&cs));
             }
         }
-    } else {
-        driver::check_backend(&mut cs);
-        println!("S refused {}", headings(&cs));
+        CheckOutcome::Refused(h) => println!("S refused {h}"),
+        CheckOutcome::IoError(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
     }
+    0
+}
+
+fn main() {
+    std::process::exit(run());
 }
