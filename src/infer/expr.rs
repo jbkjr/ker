@@ -2032,6 +2032,7 @@ impl<'r> Infer<'r> {
             ret_span: f.ret.as_ref().map(|t| t.span()),
             ret_wrap_parens: f.ret.as_ref().is_some_and(|t| t.needs_row_parens()),
             row: f.row.clone(),
+            boundary: None,
             local: true,
             must_finish,
         });

@@ -262,7 +262,7 @@ test "inner `finally` runs before the outer `-> Never` clause" {
 
 ### Typed errors: `Throw`, `?`, and `attempt`
 - `?` turns `Result[a, e]` into `a ! Throw[e]`.
-- Inside a function declaring `Throw[Error]`, any `Throw[t]` with a `ToError[t]` impl converts automatically at the function boundary.
+- Inside a function or method whose row has `Throw[Error]`, any `Throw[t]` with a `ToError[t]` impl converts automatically at the boundary.
 - `with attempt()` is the exact inverse of `?`: it converts `Throw[e]` back into `Result[a, e]`.
 - Unhandled `Throw` in `main` prints a clean message and exits with code **`1`**; fatal traps (e.g. out-of-bounds or integer overflow) exit with **`3`**.
 

@@ -606,17 +606,14 @@ impl<'r> Infer<'r> {
                 .any(|t| matches!(self.s.shallow(t), Ty::Fn(_, _, r) if self.s.zonk(&r).row_parts().1 == *tail))
     }
 
-    /// Whether checking is directly in a named function's body: the nearest
-    /// function context is the definition itself, not a lambda or a local
-    /// `fn`.
-    fn at_fn_boundary(&self) -> bool {
-        self.boundary_row.is_some()
-            && self
-                .ctx
-                .iter()
-                .rev()
-                .find(|c| matches!(c, EffCtx::Fn { .. } | EffCtx::Lambda(_)))
-                .is_some_and(|c| matches!(c, EffCtx::Fn { local: false, .. }))
+    /// The boundary row of the named function, impl method or trait default
+    /// body being checked, when directly in its body (not inside a lambda,
+    /// local `fn`, contract or assertion).
+    fn boundary_row(&self) -> Option<&Ty> {
+        match self.ctx.iter().rev().find(|c| matches!(c, EffCtx::Fn { .. } | EffCtx::Lambda(_) | EffCtx::Contract(_) | EffCtx::Assert(_))) {
+            Some(EffCtx::Fn { local: false, boundary, .. }) => boundary.as_ref(),
+            _ => None,
+        }
     }
 
     /// Row weakening `row <= ambient` with effect elaboration (PLAN_V1 §1.2):
@@ -662,13 +659,13 @@ impl<'r> Infer<'r> {
                     })
                 });
                 // Fable Twist C: `Throw[t]` converts through `ToError[t]`
-                // only at a named function's boundary: directly in its body
-                // (not in a lambda or local `fn`, whose throws may escape
-                // it), into the `Throw[Error]` its declared row carries (not
-                // one an inner `handle` adds).
-                let at_boundary = self.at_fn_boundary();
-                let own_from = self.boundary_row.as_ref().map(|b| al.len().saturating_sub(self.s.zonk(b).row_parts().0.len()));
-                let err_j = if at_boundary && Some(l) == throw_label.as_ref() && args.len() == 1 {
+                // only at the boundary of a named function, impl method or
+                // trait default body: directly in its body (not in a lambda,
+                // local `fn`, contract or assertion), into the `Throw[Error]`
+                // its boundary row carries (never one an inner `handle` adds).
+                let boundary = self.boundary_row().cloned();
+                let own_from = boundary.as_ref().map(|b| al.len().saturating_sub(self.s.zonk(b).row_parts().0.len()));
+                let err_j = if Some(l) == throw_label.as_ref() && args.len() == 1 {
                     if let (Some(err_ty), Some(from)) = (&error_ty, own_from) {
                         cands.iter().copied().find(|j| *j >= from && al[*j].1.len() == 1 && self.s.zonk(&al[*j].1[0]) == *err_ty)
                     } else {

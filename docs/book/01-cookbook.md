@@ -19,7 +19,7 @@ The tool reads a JSON settings file and a CSV of orders, and prints a total. Eve
 The rules that make this short:
 
 - `expr?` on a `Result[a, e]` gives the `a`, or performs `throw(err)` with the error.
-- A function that declares `Throw[Error]` accepts any `Throw[t]` in its body for which `ToError[t]` exists, converting at the boundary. The prelude has `ToError` for `Error`, `IoError` and `String`, so `fs::read_text` (which throws `IoError`) and `str::parse_int` (which returns `Result[Int, Error]`) both work with `?` here.
+- A function or method whose row has `Throw[Error]` accepts any `Throw[t]` in its body for which `ToError[t]` exists, converting at the boundary. The prelude has `ToError` for `Error`, `IoError` and `String`, so `fs::read_text` (which throws `IoError`) and `str::parse_int` (which returns `Result[Int, Error]`) both work with `?` here.
 - `attempt(body)` is the inverse of `?`: it turns `Throw[e]` back into `Result[a, e]`.
 
 ```ker

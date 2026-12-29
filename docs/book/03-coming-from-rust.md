@@ -123,7 +123,7 @@ Ok(2)
 
 Differences worth knowing:
 
-- **Conversion.** Rust's `?` converts errors through `From`. Ker's converts through the single-parameter trait `ToError[t]`, and only into the standard `Error` type: a function declaring `Throw[Error]` accepts any `Throw[t]` that has a `ToError[t]` impl. Different error types can also coexist in one signature (`! {Throw[IoError], Throw[ParseError]}`) and be handled separately, without an enum that wraps them all.
+- **Conversion.** Rust's `?` converts errors through `From`. Ker's converts through the single-parameter trait `ToError[t]`, and only into the standard `Error` type: a function or method whose row has `Throw[Error]` accepts any `Throw[t]` that has a `ToError[t]` impl. Different error types can also coexist in one signature (`! {Throw[IoError], Throw[ParseError]}`) and be handled separately, without an enum that wraps them all.
 - **Panics.** Rust's `panic!` and Ker's *traps* (overflow, an index out of range, a failed contract, `panic(...)`) both stop the computation. Ker has no `catch_unwind`: a trap ends the program with exit code 3 and runs no cleanup code. To survive one, run the code in an isolate (`isolate::run`), which returns the trap as an `Err` at a boundary you chose.
 - **Overflow.** Rust checks integer overflow in debug builds and wraps silently in release builds unless you opt in. Ker checks `Int` arithmetic in every build.
 
