@@ -11079,6 +11079,15 @@ impl Show[W[t]] where Run[t] { fn show(x) { let W(a) = x; \"{run(a)}\" } }
         &["v"],
         Some(SeedKind::While),
     );
+    // `Tensor` has only its first (element) type argument as a part; its shape index is phantom.
+    assert_accepted(
+        "\
+type P[t] = A | B derive(Ix)
+struct M[i] { m: Tensor[Float, i], n: Int }
+total fn u(n: M[P[() -> Int]]) -> String { show(n) }
+total fn v(n: (Tensor[Float, P[() -> Int]], Int)) -> Bool { n == n }
+",
+    );
 }
 
 #[test]

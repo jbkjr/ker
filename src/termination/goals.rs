@@ -665,6 +665,22 @@ fn derived_parts(
             out.push(part_goal(zonk_ty(ctx.t, &ty_args[0]), (**qelem).clone()));
             Ok(out)
         }
+        (Ty::Con(TyCon::Tensor, ty_args), QTy::Con { con: TyCon::Tensor, args: qargs })
+            if ty_args.len() == qargs.nodes.len() =>
+        {
+            if let Some(elem_ty) = ty_args.first() {
+                let Some(QArg::Ty(qelem)) = qargs.nodes.first() else {
+                    return Err(Unsupported::new("derived_goal_mismatch", ctx.line));
+                };
+                out.push(part_goal(zonk_ty(ctx.t, elem_ty), qelem.clone()));
+            }
+            Ok(out)
+        }
+        (Ty::Con(TyCon::DynFin, ty_args), QTy::Con { con: TyCon::DynFin, args: qargs })
+            if ty_args.len() == qargs.nodes.len() =>
+        {
+            Ok(out)
+        }
         (Ty::Record(_) | Ty::RowExt(..) | Ty::RowEmpty, QTy::Record(qrow)) => {
             let row = match ty { Ty::Record(r) => &**r, r => r };
             let (labels, tail) = row.row_parts();
@@ -686,11 +702,10 @@ fn derived_parts(
         (
             Ty::Fn(..)
             | Ty::Con(
-                TyCon::Cont | TyCon::Cap(_) | TyCon::Tensor | TyCon::DynFin | TyCon::Int
-                | TyCon::Float | TyCon::I8 | TyCon::I16 | TyCon::I32 | TyCon::F32 | TyCon::U8
-                | TyCon::U16 | TyCon::U32 | TyCon::U64 | TyCon::Char | TyCon::Bytes | TyCon::Never
-                | TyCon::Bool | TyCon::String | TyCon::Unit | TyCon::Fin(_) | TyCon::BF16
-                | TyCon::F16,
+                TyCon::Cont | TyCon::Cap(_) | TyCon::Int | TyCon::Float | TyCon::I8 | TyCon::I16
+                | TyCon::I32 | TyCon::F32 | TyCon::U8 | TyCon::U16 | TyCon::U32 | TyCon::U64
+                | TyCon::Char | TyCon::Bytes | TyCon::Never | TyCon::Bool | TyCon::String
+                | TyCon::Unit | TyCon::Fin(_) | TyCon::BF16 | TyCon::F16,
                 _,
             ),
             _,
@@ -699,8 +714,9 @@ fn derived_parts(
             Err(Unsupported::new("derived_fn_instance", ctx.line))
         }
         (
-            Ty::Con(TyCon::Adt(_) | TyCon::Array, _) | Ty::Tuple(_) | Ty::Record(_)
-            | Ty::RowExt(..) | Ty::RowEmpty | Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::Error,
+            Ty::Con(TyCon::Adt(_) | TyCon::Array | TyCon::Tensor | TyCon::DynFin, _)
+            | Ty::Tuple(_) | Ty::Record(_) | Ty::RowExt(..) | Ty::RowEmpty | Ty::Var(_)
+            | Ty::Rigid(_) | Ty::Gen(_) | Ty::Error,
             _,
         ) => Err(Unsupported::new("derived_goal_mismatch", ctx.line)),
     }
