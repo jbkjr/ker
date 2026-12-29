@@ -14,7 +14,7 @@ use super::graph::{EdgeWhy, Graph, LoopReach, QId, Reached, Search, SeedInfo, Se
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, qualify_effect_row, qualify_ty,
     qualify_type_args, zonk_ty, zonk_tys, Dir, ELabel, ERow, OpSlot, QArg, QArgs, QRow, QTy,
-    QualCtx, UseArgs,
+    QualCtx,
 };
 use super::Unsupported;
 
@@ -260,7 +260,7 @@ pub fn solve_summary(
 }
 
 /// Allocate fresh qualifier nodes for a use of a callable, qualify its
-/// instantiation arguments once, and return `(instantiated_qty, fresh_slots, use_args)`.
+/// instantiation arguments once, and return `(instantiated_qty, fresh_slots)`.
 pub fn allocate_copy(
     interface: &QTy,
     slots: &[Slot],
@@ -268,13 +268,13 @@ pub fn allocate_copy(
     inst_args: &[Ty],
     ctx: &mut QualCtx<'_>,
     g: &mut Graph,
-) -> Result<(QTy, Vec<QId>, UseArgs), Unsupported> {
+) -> Result<(QTy, Vec<QId>), Unsupported> {
     let use_args = qualify_type_args(params, inst_args, ctx, g)?;
     let fresh: Vec<QId> = slots.iter().map(|_| g.fresh()).collect();
     let slot_map: HashMap<QId, QId> =
         slots.iter().map(|s| s.q).zip(fresh.iter().copied()).collect();
     let qty = interface.instantiate(&slot_map, &use_args, params, ctx.line)?;
-    Ok((qty, fresh, use_args))
+    Ok((qty, fresh))
 }
 
 /// Apply a callable's solved summary edges to a previously allocated copy.
@@ -855,16 +855,15 @@ pub fn build_method_summary(
 }
 
 /// Instantiate a finalized [`Summary`] from an earlier group at a use site by
-/// allocating its copy and immediately applying its edges, returning both the
-/// instantiated type and the qualified instantiation arguments.
+/// allocating its copy and immediately applying its edges.
 pub fn instantiate_summary(
     summary: &Summary,
     inst_args: &[Ty],
     use_span: Span,
     ctx: &mut QualCtx<'_>,
     g: &mut Graph,
-) -> Result<(QTy, UseArgs), Unsupported> {
-    let (qty, fresh, use_args) = allocate_copy(
+) -> Result<QTy, Unsupported> {
+    let (qty, fresh) = allocate_copy(
         &summary.interface,
         &summary.slots,
         &summary.params,
@@ -873,5 +872,5 @@ pub fn instantiate_summary(
         g,
     )?;
     apply_summary(&summary.solved, &fresh, ctx.must_finish, use_span, g);
-    Ok((qty, use_args))
+    Ok(qty)
 }

@@ -13,8 +13,8 @@ use std::rc::Rc;
 
 use crate::ast::*;
 use crate::ids::{CtorId, DefId, OpId, TraitId, TypeId};
-use crate::infer::{with_supers, By, LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenTy};
-use crate::resolve::{DefKind, LocalId, Res, Resolved, UseAt, ValueRef};
+use crate::infer::{LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenTy};
+use crate::resolve::{DefKind, LocalId, Res, Resolved, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{field_label, Kind, Pred, Scheme, Ty, TyCon};
 
@@ -22,7 +22,7 @@ use super::graph::{EdgeWhy, Graph, HandlerPart, QId, SeedInfo, SeedKind, Summary
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, qualify_args, qualify_effect_row,
     qualify_ty, zonk_ty, zonk_tys, ArgsOf, Dir, ELabel, ERow, OpSlot, QArg, QArgs,
-    QRow, QTy, QualCtx, UseArgs,
+    QRow, QTy, QualCtx,
 };
 use super::sub::{link_effect_row, sub, AmbientRow};
 use super::summary::{
@@ -431,14 +431,6 @@ pub fn prepare_callable(
     })
 }
 
-/// A trait that must hold of a type at a use. `at` is the type as it stands
-/// there; `assoc` gives the qualified types of any associated-type equations
-/// attached to it by the scheme.
-struct Goal {
-    at: QTy,
-    assoc: Vec<QTy>,
-}
-
 /// Pending `IndexSet.set_at` write-back for a place index segment that goes
 /// through a trait method rather than an array or `Dict`.
 struct IndexWriteBack {
@@ -715,12 +707,13 @@ impl<'a> BodyWalker<'a> {
 
     /// Allocate a fresh interface copy for a callable in the current group,
     /// record the use so iterative closure applies its summary edges, and meet
-    /// any trait goals of its scheme (or proof steps for a local `fn`).
+    /// the goals of its scheme. Only a callable without type variables of its own
+    /// may have none (a lambda, a local `fn` that is not generalized): its body
+    /// stands at final types, and what it uses meets its goals there.
     fn use_group_callable(
         &mut self,
         callee: CallableId,
         inst_args: &[Ty],
-        val_expr_id: Option<NodeId>,
         use_sink: QId,
         span: Span,
     ) -> QTy {
@@ -736,36 +729,21 @@ impl<'a> BodyWalker<'a> {
             decl_args: None,
         };
         let rec = &self.group.callables[callee.0];
-        let origin = rec.origin;
+        let is_generic = !rec.own_params.is_empty();
+        let scheme = match rec.origin {
+            SummaryOrigin::Def(d) => self.t.schemes.get(&d),
+            SummaryOrigin::Local(binder) => self.t.local_fn_schemes.get(&binder),
+            SummaryOrigin::Value(_) => None,
+        };
         match allocate_copy(&rec.interface, &rec.slots, &rec.own_params, inst_args, &mut ctx, self.g)
         {
-            Ok((qty, fresh_slots, use_args)) => {
+            Ok((qty, fresh_slots)) => {
                 self.group.callables[callee.0].has_use = true;
                 self.group.uses.push(RecordedUse { callee, fresh_slots, sink: use_sink, span });
-                match origin {
-                    SummaryOrigin::Def(d) => {
-                        if let Some(sc) = self.t.schemes.get(&d) {
-                            let own_params = self.group.callables[callee.0].own_params.clone();
-                            self.meet_scheme_goals(sc, &own_params, &use_args, use_sink, span);
-                        }
-                    }
-                    SummaryOrigin::Local(_) => {
-                        if let Some(eid) = val_expr_id {
-                            if let Some(proof) = self.t.proofs.get(&(eid, UseAt::Expr)) {
-                                let mut goals = Vec::new();
-                                for step in &proof.steps {
-                                    let raw = match &step.by {
-                                        By::Impl(_, ty) | By::Given(_, ty) => ty,
-                                    };
-                                    let ty = zonk_ty(self.t, raw);
-                                    let at = self.qualify(&ty, None, span);
-                                    goals.push(Goal { at, assoc: Vec::new() });
-                                }
-                                self.meet_goals(&goals, span);
-                            }
-                        }
-                    }
-                    SummaryOrigin::Value(_) => {}
+                match scheme {
+                    Some(sc) => self.meet_scheme_goals(sc, inst_args, span),
+                    None if is_generic => self.note_unsupported("missing_scheme", span),
+                    None => {}
                 }
                 qty
             }
@@ -889,7 +867,7 @@ impl<'a> BodyWalker<'a> {
         let Some(cid) = self.analyze_local_callable(&spec, None) else {
             return QTy::Plain;
         };
-        let rest_qty = self.use_group_callable(cid, &[], None, self.must_finish, span);
+        let rest_qty = self.use_group_callable(cid, &[], self.must_finish, span);
         arg_qtys.push((rest_qty, span));
         self.finish_call(Some(expr.id), callee_qty, &arg_qtys, expr.span)
     }
@@ -1391,7 +1369,7 @@ impl<'a> BodyWalker<'a> {
         if let Some((kq, kspan)) = key {
             self.fit(kq, dict_key, EdgeWhy::DictKey(kspan), kspan);
         }
-        self.meet_goals(&[Goal { at: dict_key.clone(), assoc: Vec::new() }], span);
+        self.meet_goal(dict_key, span);
     }
 
     /// If `ty` is indexed directly by parts (`Array` or prelude `Dict`), return
@@ -1762,7 +1740,7 @@ impl<'a> BodyWalker<'a> {
             ExprKind::Binary(op, lhs, rhs) => self.walk_binary(e, *op, lhs, rhs),
             ExprKind::Unary(op, inner) => self.walk_unary(e, *op, inner),
             ExprKind::Lambda(params, body) => match self.walk_lambda_def(e, params, body) {
-                Some(cid) => self.use_group_callable(cid, &[], None, self.must_finish, e.span),
+                Some(cid) => self.use_group_callable(cid, &[], self.must_finish, e.span),
                 None => QTy::Plain,
             },
             ExprKind::If(cond, then_b, else_e) => {
@@ -2139,100 +2117,24 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Meet the trait goals of a use: drop any goal whose subject and
-    /// associated types carry no qualifier, and report `trait_fn_type` for any
-    /// that does.
-    fn meet_goals(&mut self, goals: &[Goal], span: Span) {
-        for goal in goals {
-            if !goal.at.contains_fn() && !goal.assoc.iter().any(QTy::contains_fn) {
-                continue;
-            }
+    /// Meet a trait goal of a use at the type `at`: it is reported if that type
+    /// names a function type.
+    fn meet_goal(&mut self, at: &QTy, span: Span) {
+        if at.contains_fn() {
             self.note_unsupported("trait_fn_type", span);
-            return;
         }
     }
 
-    /// Read a type from a scheme's bound or associated-type equation at the
-    /// copy's arguments `use_args`, reusing the copy's own nodes for its
-    /// variables.
-    fn qualify_goal_ty(
-        &mut self,
-        raw: &Ty,
-        owned_params: &[(u32, Kind)],
-        use_args: &UseArgs,
-        use_sink: QId,
-        span: Span,
-    ) -> Option<QTy> {
-        let ty = zonk_ty(self.t, raw);
-        if let Ty::Gen(i) = ty {
-            if let Some(arg) = use_args.nodes.get(&i) {
-                return Some(match arg {
-                    QArg::Ty(qt) => qt.clone(),
-                    QArg::RecordRow(row) => QTy::Record(Rc::new(row.clone())),
-                    QArg::EffectRow(q, row) => QTy::Fn {
-                        params: Vec::new(),
-                        ret: Box::new(QTy::Plain),
-                        own: *q,
-                        row: Rc::clone(row),
-                    },
-                });
-            }
-        }
-        // A structural bound over a record row (`where Eq[r]` on `{x: Int | r}`)
-        // names a row directly; wrap it as a record type so `qualify_ty` reads
-        // its fields and tail.
-        let ty = match ty {
-            Ty::RowEmpty | Ty::RowExt(..) => Ty::Record(Box::new(ty)),
-            other => other,
-        };
-        let empty_gen = HashMap::new();
-        let line = self.line(span);
-        let mut ctx = QualCtx {
-            r: self.r,
-            t: self.t,
-            gen_map: &empty_gen,
-            must_finish: use_sink,
-            source: self.source,
-            span,
-            line,
-            decl_args: None,
-        };
-        let empty_slots = HashMap::new();
-        match qualify_ty(&ty, None, &mut ctx, self.g)
-            .and_then(|q| q.instantiate(&empty_slots, use_args, owned_params, line))
-        {
-            Ok(q) => Some(q),
-            Err(u) => {
-                self.unsupported.push(u);
-                None
-            }
-        }
-    }
-
-    /// Build the trait goals of `sc` at the copy's arguments `use_args` and
-    /// pass them to [`Self::meet_goals`].
-    fn meet_scheme_goals(
-        &mut self,
-        sc: &Scheme,
-        owned_params: &[(u32, Kind)],
-        use_args: &UseArgs,
-        use_sink: QId,
-        span: Span,
-    ) {
-        let has_pred_goal =
-            sc.preds.iter().any(|p| matches!(p, Pred::Trait(..) | Pred::AssocEq(..)));
-        if sc.bounds.is_empty() && !has_pred_goal {
-            return;
-        }
-        let mut trait_bounds: Vec<(TraitId, Ty)> =
-            sc.bounds.iter().map(|(tr, ty)| (*tr, zonk_ty(self.t, ty))).collect();
-        let mut assoc_eqs: Vec<(TraitId, Ty, Ty)> = Vec::new();
+    /// Meet the goals of scheme `sc` at a use with the type arguments `args`: one
+    /// at each type that a bound or an equation names, read as it stands there. A
+    /// bound on a record row is read as one on the record made of it. The first
+    /// report speaks for the use.
+    fn meet_scheme_goals(&mut self, sc: &Scheme, args: &[Ty], span: Span) {
+        let mut named: Vec<&Ty> = sc.bounds.iter().map(|(_, ty)| ty).collect();
         for pred in &sc.preds {
             match pred {
-                Pred::Trait(tr, ty) => trait_bounds.push((*tr, zonk_ty(self.t, ty))),
-                Pred::AssocEq(owner, subj, _, rhs) => {
-                    assoc_eqs.push((*owner, zonk_ty(self.t, subj), zonk_ty(self.t, rhs)));
-                }
+                Pred::Trait(_, ty) => named.push(ty),
+                Pred::AssocEq(_, subject, _, ty) => named.extend([subject, ty]),
                 Pred::OneShot(_)
                 | Pred::ThreadSafe(_)
                 | Pred::Pure(_)
@@ -2241,44 +2143,22 @@ impl<'a> BodyWalker<'a> {
                 | Pred::Data(_) => {}
             }
         }
-        let mut attached = vec![false; assoc_eqs.len()];
-        let mut goals = Vec::with_capacity(trait_bounds.len());
-        for (tr, bty) in &trait_bounds {
-            let Some(at) = self.qualify_goal_ty(bty, owned_params, use_args, use_sink, span)
-            else {
-                return;
+        let prev_unsup = self.unsupported.len();
+        for ty in named {
+            let ty = match zonk_ty(self.t, &ty.instantiate(args)) {
+                row @ (Ty::RowEmpty | Ty::RowExt(..)) => Ty::Record(Box::new(row)),
+                ty => ty,
             };
-            let supers = with_supers(self.r, *tr);
-            let mut assoc = Vec::new();
-            for (idx, (owner, subj, rhs)) in assoc_eqs.iter().enumerate() {
-                if subj == bty && supers.contains(owner) {
-                    attached[idx] = true;
-                    let Some(rq) =
-                        self.qualify_goal_ty(rhs, owned_params, use_args, use_sink, span)
-                    else {
-                        return;
-                    };
-                    assoc.push(rq);
-                }
-            }
-            goals.push(Goal { at, assoc });
-        }
-        for (idx, (_, subj, rhs)) in assoc_eqs.iter().enumerate() {
-            if !attached[idx] {
-                let Some(at) = self.qualify_goal_ty(subj, owned_params, use_args, use_sink, span)
-                else {
-                    return;
-                };
-                let Some(rq) = self.qualify_goal_ty(rhs, owned_params, use_args, use_sink, span)
-                else {
-                    return;
-                };
-                goals.push(Goal { at, assoc: vec![rq] });
+            let at = self.qualify(&ty, None, span);
+            self.meet_goal(&at, span);
+            if self.unsupported.len() > prev_unsup {
+                return;
             }
         }
-        self.meet_goals(&goals, span);
     }
 
+    /// A copy of `summary`, that of `target`, for a use with the type arguments
+    /// `args`, with the goals of its scheme met.
     fn inst_summary(
         &mut self,
         target: ValueRef,
@@ -2299,9 +2179,9 @@ impl<'a> BodyWalker<'a> {
             decl_args: None,
         };
         match instantiate_summary(summary, args, span, &mut ctx, self.g) {
-            Ok((q, use_args)) => {
+            Ok(q) => {
                 if let Some(sc) = self.t.scheme_of(target) {
-                    self.meet_scheme_goals(sc, &summary.params, &use_args, use_sink, span);
+                    self.meet_scheme_goals(sc, args, span);
                 }
                 q
             }
@@ -2385,7 +2265,7 @@ impl<'a> BodyWalker<'a> {
                         .unwrap_or_default(),
                     (None, _) => Vec::new(),
                 };
-                self.use_group_callable(id, &args, val_expr_id, copy_sink, use_span)
+                self.use_group_callable(id, &args, copy_sink, use_span)
             }
         };
         for ann in &binding.anns {
@@ -2870,7 +2750,7 @@ impl<'a> BodyWalker<'a> {
         r_qty: &QTy,
         span: Span,
     ) {
-        let copy = self.use_group_callable(cid, &[], None, self.must_finish, span);
+        let copy = self.use_group_callable(cid, &[], self.must_finish, span);
         let value = self.in_part(part, |w| w.finish_call(None, copy, args, span));
         self.fit(&value, r_qty, EdgeWhy::Ret(span), span);
     }

@@ -6294,7 +6294,7 @@ fn trait_goals_carrying_qualifiers_report_trait_fn_type() {
         "fn sz(x: a) -> Int where Len[a] { len(x) }\nfn u(xs: Array[() -> Int]) -> Int { sz(xs) }\n",
         // Bound of a function in the same recursive group.
         "fn a(n: Int, xs: t) -> Int where Len[t] { if n <= 0 { len(xs) } else { b(n - 1) } }\nfn b(n: Int) -> Int { a(n, [fn() { 1 }]) }\n",
-        // Bound of a local `fn` whose proof step carries a function type.
+        // Bound of a local `fn` at a type with a hand-written impl.
         "use std::list::{List}\nfn u(xs: List[() -> Int]) -> Int { fn inner(x: a) -> Int where Len[a] { len(x) }; inner(xs) }\n",
         // Data type parameterized by an effect row (no direct Fn type in its arguments).
         "type Task[e] = Task(() -> Int ! e)\nfn u() -> Int { len([Task(fn() { 1 })]) }\n",
@@ -6314,10 +6314,6 @@ fn trait_goals_carrying_qualifiers_report_trait_fn_type() {
         "fn u(d: SortedDict[String, () -> Int]) -> () -> Int { d[\"a\"] }\n",
         // Trait index write (`IndexSet.set_at`) at a type carrying a function.
         "fn u(d: SortedDict[String, () -> Int]) -> SortedDict[String, () -> Int] { var m = d; m[\"a\"] = fn() { 1 }; m }\n",
-        // `Dict` key carrying a qualifier on literal, read, and write.
-        "type Ph[a] = Ph(Int) derive(Eq, Ord)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> Dict[Ph[() -> Int], Int] { [tag(fn() { 1 }): 1] }\n",
-        "type Ph[a] = Ph(Int) derive(Eq, Ord)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u(d: Dict[Ph[() -> Int], Int]) -> Int { d[tag(fn() { 1 })] }\n",
-        "type Ph[a] = Ph(Int) derive(Eq, Ord)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u(d: Dict[Ph[() -> Int], Int]) -> Dict[Ph[() -> Int], Int] { var m = d; m[tag(fn() { 1 })] = 2; m }\n",
     ];
     for src in cases {
         let (_, s) = check_labels_off(src);
@@ -6327,6 +6323,132 @@ fn trait_goals_carrying_qualifiers_report_trait_fn_type() {
             s
         );
     }
+}
+
+/// The kind and line of everything the pass reports for `src`.
+fn reports(src: &str) -> Vec<(&'static str, usize)> {
+    check_labels_off(src).1.unsupported.iter().map(|u| (u.kind, u.line)).collect()
+}
+
+#[test]
+fn a_use_of_a_generic_local_fn_meets_the_goals_of_its_scheme() {
+    let pick = "total fn pick(xs, k) { if has(xs, k) { Some(index(xs, k)) } else { None } }";
+    let pick_written = "total fn pick(xs: c, k: k) -> Option[v] where Index[c, Key = k, Val = v] { if has(xs, k) { Some(index(xs, k)) } else { None } }";
+    let put = "total fn put(xs, k, x) { if has(xs, k) { set_at(xs, k, x) } else { xs } }";
+    let run = "match pick([spin], 0) { Some(f) => f(), None => 0 }";
+    let read = "match pick([1], 0) { Some(n) => n, None => 0 }";
+    // The goals are met at the use, on line 5: a type there that names a
+    // function type is reported, once.
+    let program = |local_fn: &str, use_line: &str| {
+        format!(
+            "effect Ask {{ ask() -> Int }}\nfn spin() -> Int {{ while false {{}}; 1 }}\ntotal fn go() -> Int {{\n  {local_fn}\n  {use_line}\n}}\n"
+        )
+    };
+    let cases = [
+        (program(pick, run), program(pick, read)),
+        (program(pick_written, run), program(pick_written, read)),
+        (
+            program(put, "let ys = put([fn() { 0 }], 0, spin); for f in ys { let _ = f() }; 1"),
+            program(put, "let ys = put([0], 0, 1); for n in ys { let _ = n }; 1"),
+        ),
+        // The scheme's subject has no function type here, only its `Val` has.
+        (
+            program(pick, "let d = [0: spin]; match pick(d, 0) { Some(f) => f(), None => 0 }"),
+            program(pick, "let d = [0: 1]; match pick(d, 0) { Some(n) => n, None => 0 }"),
+        ),
+        (
+            program(put, "let d = put([0: fn() { 0 }], 0, spin); match dict::get(d, 0) { Some(f) => f(), None => 0 }"),
+            program(put, "let d = put([0: 0], 0, 1); match dict::get(d, 0) { Some(n) => n, None => 0 }"),
+        ),
+        // An alias of the local `fn`.
+        (
+            program(pick, "let p = pick; match p([spin], 0) { Some(f) => f(), None => 0 }"),
+            program(pick, "let p = pick; match p([1], 0) { Some(n) => n, None => 0 }"),
+        ),
+        // The local `fn` in a lambda and in a clause of a `handle`.
+        (
+            program("let r = fn() {", &format!("{pick}; {run} }}; r()")),
+            program("let r = fn() {", &format!("{pick}; {read} }}; r()")),
+        ),
+        (
+            program("handle { ask() } { ask() => {", &format!("{pick}; let n = {run}; resume(n) }} }}")),
+            program("handle { ask() } { ask() => {", &format!("{pick}; let n = {read}; resume(n) }} }}")),
+        ),
+        // A goal that a second local `fn` takes over from `pick`: the use of
+        // `pick` in it is at a type variable, so only the outer use reports.
+        (
+            program(&format!("{pick}; total fn first(xs) {{ pick(xs, 0) }}"), &run.replace("pick([spin], 0)", "first([spin])")),
+            program(&format!("{pick}; total fn first(xs) {{ pick(xs, 0) }}"), &read.replace("pick([1], 0)", "first([1])")),
+        ),
+        // Two uses, of which one names a function type.
+        (
+            program(&format!("{pick}; let n = {read}"), &format!("n + {run}")),
+            program(&format!("{pick}; let n = {read}"), &format!("n + {read}")),
+        ),
+        // A use in the local `fn` itself is at its own type variables.
+        (
+            program("fn size(xs, n) { if n <= 0 { len(xs) } else { size(xs, n - 1) } }", "let _ = fn() { size([spin], 1) }; 1"),
+            program("fn size(xs, n) { if n <= 0 { len(xs) } else { size(xs, n - 1) } }", "let _ = fn() { size([1], 1) }; 1"),
+        ),
+    ];
+    for (names_fn, names_none) in &cases {
+        assert_eq!(reports(names_fn), [("trait_fn_type", 5)], "for:\n{names_fn}");
+        let (_, s) = check_labels_off(names_none);
+        assert!(s.is_accepted(), "expected accepted for:\n{names_none}\ngot {s:?}");
+    }
+}
+
+#[test]
+fn a_goal_is_reported_alike_from_a_direct_use_a_top_level_fn_and_a_local_fn() {
+    let prelude = "\
+type Ph[a] = Ph(Int) derive(Eq, Ord)
+total fn tag(f: a) -> Ph[a] { Ph(1) }
+";
+    // Each body, the bound it needs, and arguments with and without a function type.
+    let methods = [
+        ("(x: a, y: a) -> Int where Len[a] { len(x) }", "len(X)", "[fn() { 1 }]", "[1]"),
+        ("(x: a, y: a) -> Int where Eq[a] { if x == y { 1 } else { 0 } }", "if X == X { 1 } else { 0 }", "tag(fn() { 1 })", "tag(1)"),
+    ];
+    for (helper, direct, names_fn, names_none) in methods {
+        for (arg, expected) in [(names_fn, vec!["trait_fn_type"]), (names_none, vec![])] {
+            let direct = direct.replace('X', arg);
+            for src in [
+                format!("{prelude}total fn go() -> Int {{ {direct} }}\n"),
+                format!("{prelude}total fn h{helper}\ntotal fn go() -> Int {{ h({arg}, {arg}) }}\n"),
+                format!("{prelude}total fn go() -> Int {{ total fn h{helper}; h({arg}, {arg}) }}\n"),
+            ] {
+                let (_, s) = check_labels_off(&src);
+                assert!(s.objections.is_empty(), "for:\n{src}\ngot {s:?}");
+                let kinds: Vec<_> = s.unsupported.iter().map(|u| u.kind).collect();
+                assert_eq!(kinds, expected, "for:\n{src}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_goal_of_a_local_fn_reads_a_type_settled_after_it() {
+    // `xs` belongs to the lambda around `known`, which is generic in the key alone.
+    // The last line settles what `xs` is, so both the use of `has` on line 3 and the
+    // use of `known` on line 4 have a goal at that type.
+    let program = |elem: &str| {
+        format!(
+            "fn go() -> Int {{\n  let r = fn(xs) {{\n    fn known(k) {{ has(xs, k) }}\n    if known(0) {{ 1 }} else {{ 0 }}\n  }}\n  r([{elem}])\n}}\n"
+        )
+    };
+    assert_eq!(reports(&program("fn() { 1 }")), [("trait_fn_type", 3), ("trait_fn_type", 4)]);
+    assert!(check_labels_off(&program("1")).1.is_accepted());
+}
+
+#[test]
+fn a_generic_local_fn_without_a_recorded_scheme_is_reported() {
+    // Inference records one for each, so the table is changed by hand.
+    let (mut checked, s) = check_labels_off("total fn go() -> Int { total fn size(xs) { len(xs) }; size([1]) }\n");
+    assert!(s.is_accepted(), "{s:?}");
+    checked.typed.local_fn_schemes.clear();
+    let s = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+    let kinds: Vec<_> = s.unsupported.iter().map(|u| u.kind).collect();
+    assert_eq!(kinds, ["missing_scheme"]);
 }
 
 #[test]
