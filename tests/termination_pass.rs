@@ -7296,6 +7296,24 @@ fn named_arguments_reorder_parameters_and_pass_through_unused_names() {
 }
 
 #[test]
+fn capability_operation_named_function_arguments_follow_declared_parameter_order() {
+    let accepted = "\
+fn spin() -> Int { while false {}; 1 }
+cap effect Gate { check(must: total () -> Int, free: () -> Int) -> Int }
+fn go() -> Int { handle c.check(free: spin, must: fn() { 2 }) as c { check(must, free) => resume(must()) } }
+";
+    let (_, s) = check_labels_off(accepted);
+    assert!(s.is_accepted(), "expected accepted for:\n{accepted}\ngot {s:?}");
+
+    let objection = "\
+fn spin() -> Int { while false {}; 1 }
+cap effect Gate { check(must: total () -> Int, free: () -> Int) -> Int }
+fn go() -> Int { handle c.check(free: fn() { 2 }, must: spin) as c { check(must, free) => resume(must()) } }
+";
+    assert_objection(objection, &["go"], Some(SeedKind::While));
+}
+
+#[test]
 fn default_arguments_run_at_call_sites_that_omit_them() {
     for src in [
         "fn spin() -> Int { while false {}; 1 }\nfn f(n: Int = spin()) -> Int { n }\n",

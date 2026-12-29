@@ -2,7 +2,7 @@
 //! from `QId::MAY_LOOP` to a must-finish target.
 
 use crate::ast::ContractKind;
-use crate::resolve::DEFAULT_PREFIX;
+use crate::resolve::split_default_helper_name;
 use crate::span::{SourceId, SourceMap, Span};
 
 use super::graph::{LoopReach, QId, SeedInfo};
@@ -67,11 +67,7 @@ impl OwnerKind {
     /// Construct the owner of a default-value helper (`$default:owner.param`)
     /// in one place: `f`, `Trait.method`, `Effect.op`, or `Struct`.
     pub fn default_of_helper(name: &str) -> Option<Self> {
-        let rest = name.strip_prefix(DEFAULT_PREFIX)?;
-        let owner = match rest.rsplit_once('.') {
-            Some((owner, _)) => owner,
-            None => rest,
-        };
+        let (owner, _) = split_default_helper_name(name)?;
         Some(Self::Default(owner.to_string()))
     }
 

@@ -36,12 +36,23 @@ const SUGAR_BASE: u32 = 0x3000_0000;
 /// Prefix of the hidden function that computes a default value.
 pub const DEFAULT_PREFIX: &str = "$default:";
 
+/// Split a hidden default-value helper name (`$default:owner.param`) into
+/// `(owner, param)`. Returns `None` for any name without [`DEFAULT_PREFIX`].
+pub fn split_default_helper_name(name: &str) -> Option<(&str, Option<&str>)> {
+    let rest = name.strip_prefix(DEFAULT_PREFIX)?;
+    Some(match rest.rsplit_once('.') {
+        Some((owner, param)) => (owner, Some(param)),
+        // No helper gets here: every default helper name is built as `owner.param`.
+        None => (rest, None),
+    })
+}
+
 /// Hidden default-value functions are named for the user, never as
 /// `$default:owner.param`.
 pub fn default_value_name(name: &str) -> Option<String> {
-    let owner = name.strip_prefix(DEFAULT_PREFIX)?;
-    Some(match owner.rsplit_once('.') {
-        Some((f, p)) => format!("the default value of `{p}` in `{f}`"),
+    let (owner, param) = split_default_helper_name(name)?;
+    Some(match param {
+        Some(p) => format!("the default value of `{p}` in `{owner}`"),
         None => format!("the default value of `{owner}`"),
     })
 }

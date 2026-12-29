@@ -2793,6 +2793,9 @@ impl<'a> BodyWalker<'a> {
         let Some(binding) = self.fn_of_value(ValueRef::Def(d.helper), d.callee, d.span, None)
         else {
             if self.unsupported.len() == prev_unsup {
+                // No program gets here: `graph_with_dispatch` places every
+                // default helper in an earlier group or this one via
+                // `Typed.default_args`.
                 self.note_unsupported("default_helper_without_summary", d.span);
             }
             return QTy::Plain;
@@ -2801,6 +2804,8 @@ impl<'a> BodyWalker<'a> {
         if self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
+        // No program gets here: every default helper is created with the closed
+        // empty row `! {}`, so an impure default is refused before the pass.
         if !self.check_direct_effects(d.callee, d.span) {
             return QTy::Plain;
         }
@@ -2812,11 +2817,11 @@ impl<'a> BodyWalker<'a> {
     ///
     /// Walks `receiver` (if any: argument 0 for a dot-call of a function,
     /// built-in, or trait method; absent for a capability operation, whose
-    /// handle is not an argument) and `args` in written order. Without an entry
-    /// in `Typed.dot_args` those are the arguments; with one, each `Arg(i)`
-    /// takes the `i`-th walked value and each `Default(d)` calls the default
-    /// helper. For `with`, the continuation callback is not listed and is
-    /// appended afterwards by the caller.
+    /// handle is not an argument), followed by `args` in call-parts order.
+    /// Without an entry in `Typed.dot_args` those are the arguments; with one,
+    /// each `Arg(i)` takes the `i`-th walked value and each `Default(d)` calls
+    /// the default helper. For `with`, the continuation callback is not listed
+    /// and is appended afterwards by the caller.
     fn plan_args(
         &mut self,
         id: NodeId,
@@ -2841,6 +2846,9 @@ impl<'a> BodyWalker<'a> {
                 ArgSource::Arg(i) => match written.get(i) {
                     Some(arg) => ordered.push(arg.clone()),
                     None => {
+                        // No program gets here: `Typed.dot_args` is recorded
+                        // only for an unfailed match whose `Arg(i)` indices
+                        // come from the receiver and arguments list.
                         self.note_unsupported("dot_arg_index_out_of_bounds", call_span);
                         ordered.push((QTy::Plain, call_span));
                     }
@@ -2857,6 +2865,8 @@ impl<'a> BodyWalker<'a> {
     fn walk_call(&mut self, e: &Expr, callee: &Expr, args: &[&Expr]) -> QTy {
         let receiver = if self.t.dot_calls.contains_key(&e.id) {
             let ExprKind::Field(base, ..) = &callee.kind else {
+                // No program gets here: `Typed.dot_calls` is recorded only
+                // where `Expr::as_method` matched a field expression.
                 self.note_unsupported("dot_call_not_field", e.span);
                 return QTy::Plain;
             };

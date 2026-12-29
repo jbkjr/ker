@@ -6,7 +6,9 @@ use std::rc::Rc;
 
 use crate::ids::{BuiltinId, CtorId, DefId, OpId, TraitId};
 use crate::infer::{ParamFlow, Typed, WrittenKey, WrittenRow, WrittenTy};
-use crate::resolve::{BuiltinFn, Resolved, ValueRef, STD_PRIVATE_SUB};
+use crate::resolve::{
+    split_default_helper_name, BuiltinFn, Resolved, ValueRef, STD_PRIVATE_SUB,
+};
 use crate::span::{SourceId, Span};
 use crate::types::{Kind, Ty, TyCon};
 
@@ -608,6 +610,12 @@ pub fn build_lib_fn_summary(
     };
 
     let is_total = r.must_finish(f).is_some();
+    if !is_total && split_default_helper_name(&di.name).is_some() {
+        // No program gets here: the standard library has no default parameters
+        // or fields, so this net guards against a non-total library default
+        // helper whose body is not walked here.
+        return Err(Unsupported::new("library_default_helper", line));
+    }
     build_fn_decl_summary(
         r,
         t,
