@@ -667,7 +667,9 @@ impl<'r> Infer<'r> {
             self.contract_marks.push((self.scope.len(), self.active_conts.len()));
             self.ctx.push(EffCtx::Assert);
             for inv in invs {
+                self.callable_stack.push(super::LoopOwner::Check(inv.expr.id));
                 self.expr(&inv.expr, Some(&Ty::bool()));
+                self.callable_stack.pop();
                 self.out.invariants.push(InvariantInfo { type_id: ti.id, expr: inv.expr.id, spec: inv.is_spec });
             }
             self.ctx.pop();
