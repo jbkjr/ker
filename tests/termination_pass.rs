@@ -10373,25 +10373,25 @@ fn inherited_associated_type_is_read_from_owner_impl() {
 }
 
 #[test]
-fn a_written_row_is_read_only_on_an_impl_method_that_writes_total() {
-    // An impl method that writes an effect row without `total` reports
-    // `impl_method_written_row`.
+fn a_written_row_is_read_on_every_impl_method() {
+    // An impl method that writes an effect row without `total` has its written
+    // row read and its marks enforced, the same as one that writes `total`.
     let by_trait_throw = "\
 fn spin() -> Int { while false {}; 1 }
 trait Pf[a] { total fn pf(x: a) -> Int ! Throw[() -> Int] }
 impl Pf[Int] { fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
 ";
-    assert_eq!(reports(by_trait_throw), [("impl_method_written_row", 3)]);
+    assert_objection(by_trait_throw, &["Pf.pf"], Some(SeedKind::While));
 
     let plain_trait_throw = "\
 fn spin() -> Int { while false {}; 1 }
 trait Pf[a] { fn pf(x: a) -> Int ! Throw[() -> Int] }
 impl Pf[Int] { fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
 ";
-    assert_eq!(reports(plain_trait_throw), [("impl_method_written_row", 3)]);
+    assert_objection(plain_trait_throw, &["Pf.pf"], Some(SeedKind::While));
 
     // When the impl method writes `total`, the marks of its written row are
-    // enforced.
+    // enforced as well.
     let written_total_throw = "\
 fn spin() -> Int { while false {}; 1 }
 trait Pf[a] { fn pf(x: a) -> Int ! Throw[() -> Int] }
@@ -10411,13 +10411,53 @@ impl Pf[Int] { total fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
 trait Run[a] { total fn run(x: a) -> Int }
 impl Run[Int] { fn run(x) -> Int ! {Diverge} { x } }
 ";
-    assert_eq!(reports(by_trait_diverge), [("impl_method_written_row", 2)]);
+    assert_objection(by_trait_diverge, &["Run.run"], Some(SeedKind::WrittenDiverge));
 
     let written_total_diverge = "\
 trait Run[a] { total fn run(x: a) -> Int }
 impl Run[Int] { total fn run(x) -> Int ! {Diverge} { x } }
 ";
     assert_objection(written_total_diverge, &["Run.run"], Some(SeedKind::WrittenDiverge));
+}
+
+#[test]
+fn plain_impl_method_with_open_row_and_callback() {
+    // A plain impl of a trait's `total fn` that writes the trait's `! e` and
+    // calls its callback is an open total owner and is accepted.
+    let open_ok = "\
+trait Apply[a] { total fn apply(x: a, k: () -> Int ! e) -> Int ! e }
+impl Apply[Int] { fn apply(x: Int, k: () -> Int ! e) -> Int ! e { k() } }
+";
+    let (_, s) = check_labels_off(open_ok);
+    assert!(s.is_accepted(), "{s:?}");
+
+    // Handing a looping callback to it from a closed `total fn go` names `go`.
+    let caller_loops = "\
+fn spin() -> Int { while false {}; 1 }
+trait Apply[a] { total fn apply(x: a, k: () -> Int ! e) -> Int ! e }
+impl Apply[Int] { fn apply(x: Int, k: () -> Int ! e) -> Int ! e { k() } }
+total fn go() -> Int { apply(1, spin) }
+";
+    assert_objection(caller_loops, &["go"], Some(SeedKind::While));
+}
+
+#[test]
+fn plain_impl_method_enforces_total_mark_inside_effect_label() {
+    // A plain impl method whose written row marks a function type inside a
+    // label as `total` accepts a finishing throw and objects on a looping one.
+    let finishing = "\
+trait Emit[a] { fn emit(x: a) -> Int ! Throw[total () -> Int] }
+impl Emit[Int] { fn emit(x: Int) -> Int ! Throw[total () -> Int] { throw(fn() { x }) } }
+";
+    let (_, s) = check_labels_off(finishing);
+    assert!(s.is_accepted(), "{s:?}");
+
+    let looping = "\
+fn spin() -> Int { while false {}; 1 }
+trait Emit[a] { fn emit(x: a) -> Int ! Throw[() -> Int] }
+impl Emit[Int] { fn emit(x: Int) -> Int ! Throw[total () -> Int] { throw(spin) } }
+";
+    assert_objection(looping, &["Emit.emit"], Some(SeedKind::While));
 }
 
 #[test]
