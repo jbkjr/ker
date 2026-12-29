@@ -719,6 +719,67 @@ fn go() -> Int { handle { stop(1) } { run(f, g, w) => resume(f()), stop(n) => 2 
 }
 
 #[test]
+fn row_coercions_record_their_effect() {
+    let src = r#"
+effect Ask { ask() -> Int }
+effect Tag[a] { tag(x: a) -> Int }
+fn lift(body: () -> Int ! e) -> Int ! e {
+    handle { body() } { ask() => resume(1) }
+}
+fn reorder(f: () -> Int ! {Tag[Int], Tag[String]}) -> Int ! {Tag[String], Tag[Int]} {
+    f()
+}
+"#;
+    for checked in [driver::check(parse_one(src)), driver::check_labels_off(parse_one(src))] {
+        assert!(
+            !checked.diagnostics.iter().any(|d| d.is_error()),
+            "unexpected errors: {:?}",
+            checked.diagnostics
+        );
+        let entry_scope = &checked.resolved.scopes[checked.resolved.entry_module()];
+        let ask_eff = entry_scope.effects["Ask"];
+        let tag_eff = entry_scope.effects["Tag"];
+
+        let lift_def = user_def(&checked, "lift");
+        let lift_handle = checked
+            .resolved
+            .fn_decl(lift_def)
+            .expect("lift FnDecl")
+            .body
+            .tail
+            .as_ref()
+            .expect("handle");
+        let ExprKind::Handle(lift_body, _) = &lift_handle.kind else { panic!("expected handle") };
+        let ExprKind::Block(lift_block) = &lift_body.kind else { panic!("expected block") };
+        let body_call = lift_block.tail.as_ref().expect("body() call");
+
+        let reorder_def = user_def(&checked, "reorder");
+        let f_call = checked
+            .resolved
+            .fn_decl(reorder_def)
+            .expect("reorder FnDecl")
+            .body
+            .tail
+            .as_ref()
+            .expect("f() call");
+
+        let lift_coercions = checked.typed.coercions.get(&body_call.id).expect("coercions on body()");
+        assert_eq!(lift_coercions.len(), 1);
+        assert_eq!(lift_coercions[0].effect, ask_eff);
+
+        let reorder_coercions = checked.typed.coercions.get(&f_call.id).expect("coercions on f()");
+        assert_eq!(reorder_coercions.len(), 1);
+        assert_eq!(reorder_coercions[0].effect, tag_eff);
+
+        for entry in checked.typed.coercions.values().flatten() {
+            for label in entry.amb.iter().chain(entry.callee.iter().map(|(l, _)| l)) {
+                assert_eq!(entry.effect, label.effect);
+            }
+        }
+    }
+}
+
+#[test]
 fn default_param_written_type_keeps_owners_type_variable() {
     let src = r#"
 fn keep(items: Array[t] = []) -> Array[t] {

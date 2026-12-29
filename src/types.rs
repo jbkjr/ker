@@ -280,6 +280,8 @@ pub enum CoercionTarget {
 /// either handles the operation (`skip == 0`) or decrements `skip` by 1.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowCoercion {
+    /// The effect whose labels this entry maps.
+    pub effect: EffectId,
     /// Ambient labels of this effect family in innermost-first row order.
     pub amb: Vec<EffectLabel>,
     /// Callee prefix labels of this effect family in innermost-first row order,

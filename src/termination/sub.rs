@@ -328,8 +328,7 @@ impl<'c> CallTable<'c> {
 /// It has at most one entry for an effect, and none where every label of the
 /// effect lands on the one with its own number, which is why number `m` is right
 /// without an entry. Of two entries for one effect neither can be trusted to say
-/// where a label lands: `duplicate_row_coercion`. An entry without any label
-/// names no effect and moves no label.
+/// where a label lands: `duplicate_row_coercion`.
 pub fn link_effect_row(
     callee_row: &ERow,
     ambient: &AmbientRow,
@@ -344,10 +343,8 @@ pub fn link_effect_row(
     }
     let mut tables: HashMap<EffectId, CallTable<'_>> = HashMap::new();
     for entry in coercions {
-        let labels = entry.amb.iter().chain(entry.callee.iter().map(|(l, _)| l));
-        let Some(effect) = labels.map(|l| l.effect).next() else { continue };
-        if callee_row.labels.iter().any(|l| l.effect == effect)
-            && tables.insert(effect, CallTable::of(entry, record_ty)).is_some()
+        if callee_row.labels.iter().any(|l| l.effect == entry.effect)
+            && tables.insert(entry.effect, CallTable::of(entry, record_ty)).is_some()
         {
             return Err("duplicate_row_coercion");
         }

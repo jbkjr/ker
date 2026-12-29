@@ -4622,6 +4622,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let (a_int1, la_int1) = mk_label(&mut g, Ty::int());
     // c.amb lists [Int#0, String, Int#1], whereas ambient_row lists [String, Int#0, Int#1].
     let coercion = RowCoercion {
+        effect: eff,
         amb: vec![mk_el(Ty::int()), mk_el(Ty::string()), mk_el(Ty::int())],
         callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(2))],
         has_tail: false,
@@ -4655,6 +4656,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let (a0, la0) = mk_label(&mut g, Ty::int());
     let conv_el = EffectLabel { effect: eff, args: vec![fn_id.clone()], instance: None };
     let coercion = RowCoercion {
+        effect: eff,
         amb: vec![EffectLabel { effect: eff, args: vec![Ty::string()], instance: None }],
         callee: vec![(conv_el, CoercionTarget::Converted(0))],
         has_tail: false,
@@ -4688,6 +4690,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let (a_int0, la_int0) = mk_label(&mut g, Ty::int());
     let (a_int1, la_int1) = mk_label(&mut g, Ty::int());
     let coercion = RowCoercion {
+        effect: eff,
         amb: vec![mk_el(Ty::int()), mk_el(Ty::string())],
         callee: vec![
             (mk_el(Ty::int()), CoercionTarget::Amb(0)),
@@ -4716,6 +4719,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let (a_int, la_int) = mk_label(&mut g, Ty::int());
     let named = EffectLabel { instance: Some(Ty::Rigid(3)), ..mk_el(Ty::int()) };
     let coercion = RowCoercion {
+        effect: eff,
         amb: vec![named, mk_el(Ty::int())],
         callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(1))],
         has_tail: false,
@@ -4735,6 +4739,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let (_, lc0) = mk_label(&mut g, Ty::int());
     let (_, la0) = mk_label(&mut g, Ty::int());
     let entry = RowCoercion {
+        effect: eff,
         amb: vec![mk_el(Ty::int())],
         callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(0))],
         has_tail: false,
@@ -4752,6 +4757,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let (_, lc_int) = mk_label(&mut g, Ty::int());
     let (_, la_str) = mk_label(&mut g, Ty::string());
     let bad_coercion = RowCoercion {
+        effect: eff,
         amb: vec![mk_el(Ty::string())],
         callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(0))],
         has_tail: false,

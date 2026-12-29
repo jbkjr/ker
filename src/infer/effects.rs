@@ -872,7 +872,7 @@ impl<'r> Infer<'r> {
             let all_ident = callee_e.iter().enumerate().all(|(i, (_, t))| *t == CoercionTarget::Amb(i));
             let trivial = (!has_tail && all_ident) || (has_tail && callee_e.len() == amb_e.len() && all_ident);
             if !trivial {
-                out.push(RowCoercion { amb: amb_e, callee: callee_e, has_tail });
+                out.push(RowCoercion { effect: eff, amb: amb_e, callee: callee_e, has_tail });
             }
         }
         if !out.is_empty() {
