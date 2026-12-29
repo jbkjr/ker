@@ -7341,12 +7341,46 @@ fn b(n: Int) -> Int
 }
 
 #[test]
-fn contract_clauses_of_an_impl_method_are_checks_enclosed_in_the_method() {
+fn contracts_not_walked_reports_an_impl_methods_omitted_clause() {
     use std::collections::HashSet;
-    use ker::ast::ContractKind;
     use ker::infer::LoopOwner;
-    use ker::termination::judge::{CheckKind, OwnerKind};
     use ker::termination::Unsupported;
+
+    let src = "\
+trait R[a] { fn p(x: a) -> Int }
+impl R[Int] {
+  fn p(x)
+    ensures result == x
+  { x }
+}
+";
+    let front = driver::load("test.ker", src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+    let r = &checked.resolved;
+    let p_def = r
+        .defs
+        .iter()
+        .find(|d| r.fn_decl(d.id).is_some_and(|f| f.name == "p"))
+        .expect("method p")
+        .id;
+    let clause = r.fn_decl(p_def).expect("method decl").contracts[0].expr.id;
+
+    let walked: HashSet<LoopOwner> = [LoopOwner::Def(p_def)].into_iter().collect();
+    assert_eq!(
+        termination::contracts_not_walked(r, &checked.sources, &walked),
+        vec![Unsupported::new("contract_not_walked", 4)]
+    );
+    let mut with_clause = walked.clone();
+    with_clause.insert(LoopOwner::Check(clause));
+    assert!(termination::contracts_not_walked(r, &checked.sources, &with_clause).is_empty());
+    assert!(termination::contracts_not_walked(r, &checked.sources, &HashSet::new()).is_empty());
+}
+
+#[test]
+fn contract_clauses_of_an_impl_method_are_checks_enclosed_in_the_method() {
+    use ker::ast::ContractKind;
+    use ker::termination::judge::{CheckKind, OwnerKind};
 
     // A clause that runs a loop objects by its own name, at its expression,
     // enclosed in its method.
@@ -7367,7 +7401,7 @@ impl R[Int] {
   { x }
 }
 ";
-    let (checked, s) = check_labels_off(two);
+    let (_, s) = check_labels_off(two);
     assert!(s.unsupported.is_empty(), "{s:?}");
     assert_eq!(owner_names(&s), vec!["<requires>", "<ensures>"]);
     let lines: Vec<_> = s.objections.iter().map(|o| o.owner_line).collect();
@@ -7378,20 +7412,6 @@ impl R[Int] {
             kind: CheckKind::Contract(ContractKind::SpecRequires),
             enclosing: Some(Box::new(OwnerKind::method("R", "p"))),
         }
-    );
-
-    // A walked method whose clause no check was walked for is reported.
-    let r = &checked.resolved;
-    let p_def = r
-        .defs
-        .iter()
-        .find(|d| r.fn_decl(d.id).is_some_and(|f| f.name == "p"))
-        .expect("method p")
-        .id;
-    let walked: HashSet<LoopOwner> = [LoopOwner::Def(p_def)].into_iter().collect();
-    assert_eq!(
-        termination::contracts_not_walked(r, &checked.sources, &walked),
-        vec![Unsupported::new("contract_not_walked", 8)]
     );
 
     // A clause that runs a parameter asks it to finish. The trait writes the
