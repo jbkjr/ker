@@ -144,8 +144,9 @@ pub enum FnTarget {
     CallbackBuiltin { rule: CallbackBuiltin, val_expr_id: NodeId },
 }
 
-/// Type annotation written on a `let`-bound function or lambda, re-applied
-/// afresh at the `let` and at every use, judged in the callable holding the `let`.
+/// Type annotation written on a `let`-bound function, lambda, or local alias of
+/// a top-level `let` constant, re-applied afresh at the `let` and at every use,
+/// judged in the callable holding the `let`.
 #[derive(Clone, Debug)]
 pub struct LetAnn {
     pub pat_ty: Ty,
@@ -241,7 +242,7 @@ pub struct CallableSpec<'a> {
     pub row_written: Option<(WrittenKey, Span)>,
     pub is_total: bool,
     /// Whether this owner's promise is unconditional (adds `own -> sink`),
-    /// as for a closed `total fn`, a top-level `let`, or a check.
+    /// as for a closed `total fn` or a check.
     pub closed: bool,
     /// Unconditional seed on the callable's own qualifier (e.g. an unmarked
     /// `pub fn` or unmarked local `fn`).
@@ -2461,9 +2462,7 @@ impl<'a> BodyWalker<'a> {
                     Some(sc) => {
                         self.meet_scheme_goals(sc, Some(args), span);
                     }
-                    // A top-level `let` has one settled type in `def_types` and no scheme.
-                    None if matches!(target, ValueRef::Def(d) if self.r.def(d).kind == DefKind::Let) =>
-                        {}
+                    None if summary.params.is_empty() => {}
                     None => self.note_unsupported("missing_scheme", span),
                 }
                 q
@@ -2647,7 +2646,7 @@ impl<'a> BodyWalker<'a> {
     /// lambda/alias, or top-level `let` constant, then apply any `let`
     /// annotations carried by `binding`.
     ///
-    /// A top-level `let` is summarized as a zero-parameter closed callable
+    /// A top-level `let` is summarized as a zero-parameter `total` callable
     /// `() -> T`; each use (direct or through a local `let` alias) gets its
     /// own copy of that summary and takes its result `T` without linking the
     /// constant's own qualifier into the caller.
@@ -2704,20 +2703,17 @@ impl<'a> BodyWalker<'a> {
                 self.instantiate_callback_builtin(*rule, *val_expr_id, use_span)
             }
         };
-        let is_const = match &binding.target {
-            FnTarget::PrevDef { target: ValueRef::Def(d), .. } => {
-                self.r.def(*d).kind == DefKind::Let
-            }
-            FnTarget::Group { id, .. } => matches!(
-                self.group.callables[id.0].origin,
-                SummaryOrigin::Def(d) if self.r.def(d).kind == DefKind::Let
-            ),
-            _ => false,
-        };
+        let is_const = matches!(
+            &binding.target,
+            FnTarget::PrevDef { target: ValueRef::Def(d), .. }
+                if self.r.def(*d).kind == DefKind::Let
+        );
         if is_const {
             cur = match cur {
                 QTy::Fn { params, ret, .. } if params.is_empty() => *ret,
                 _ => {
+                    // Net: every `DefKind::Let` summary is a zero-parameter
+                    // `QTy::Fn`; no program is known to get here.
                     if self.unsupported.len() == prev_unsup {
                         self.note_unsupported("const_summary_shape", use_span);
                     }
@@ -2755,6 +2751,8 @@ impl<'a> BodyWalker<'a> {
     fn walk_value_ref(&mut self, e: &Expr, v: ValueRef) -> QTy {
         match self.value_ref_at(e, v) {
             ValueRef::Def(_) => {
+                // Net: every walked top-level `fn` and `let` is summarized
+                // before use; no program is known to get here.
                 self.note_unsupported("def_without_summary", e.span);
                 QTy::Plain
             }

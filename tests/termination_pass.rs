@@ -8900,19 +8900,53 @@ fn top_level_const_order_independence() {
 }
 
 #[test]
+fn top_level_const_initialiser_run_does_not_constrain_plain_callers() {
+    for src in [
+        "let ap = { let g = (fn(k) { k() + 1 }, 0).0; let warm = g(fn() { 1 }); g }\nfn user() -> Int { ap(fn() { while false {}; 1 }) }\n",
+        "fn mk() { let g = (fn(k) { k() + 1 }, 0).0; let warm = g(fn() { 1 }); g }\nlet ap = mk()\nfn user() -> Int { ap(fn() { while false {}; 1 }) }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+
+    let cases: &[(&str, &[&str], SeedKind)] = &[
+        (
+            "let t = (fn(k) { k() + 1 }, 0)\nlet ap = { let (g, _) = t; let warm = g(fn() { 1 }); g }\nlet bad = ap(fn() { while false {}; 1 })\nfn user() -> Int { ap(fn() { while false {}; 1 }) }\n",
+            &["bad"],
+            SeedKind::While,
+        ),
+        (
+            "let t = (fn(k) { k() + 1 }, 0)\nlet ap = { let (g, _) = t; let warm = g(fn() { 1 }); g }\ntotal fn bad() -> Int { ap(fn() { while false {}; 1 }) }\nfn user() -> Int { ap(fn() { while false {}; 1 }) }\n",
+            &["bad"],
+            SeedKind::While,
+        ),
+    ];
+    for &(src, owners, seed) in cases {
+        assert_objection(src, owners, Some(seed));
+    }
+}
+
+#[test]
 fn top_level_const_purity_refusals_hold_for_per_use_copy() {
     // Per-use copies of a constant rest on the compiler refusing shared
     // mutable state in a constant initialiser and cyclic constants.
     let refused = [
-        "let c = shared::new(0)\n",
-        "let c = { var n = 0; fn() { n = n + 1; n } }\n",
-        "effect E { op() -> Int }\nlet c = handle { op() } state s = 0 { op() => resume(0), return(x) => fn(y: Int) { s = y; s } }\n",
-        "let a = b\nlet b = a\n",
+        ("let c = shared::new(0)\n", "E_IMPURE_CONSTANT"),
+        ("let c = { var n = 0; fn() { n = n + 1; n } }\n", "E_VAR_ESCAPE"),
+        (
+            "effect E { op() -> Int }\nlet c = handle { op() } state s = 0 { op() => resume(0), return(x) => fn(y: Int) { s = y; s } }\n",
+            "E_IMMUTABLE_ASSIGN",
+        ),
+        ("let a: Int = b\nlet b: Int = a\n", "E_CYCLIC_CONSTANT"),
     ];
-    for src in refused {
+    for (src, code) in refused {
         let front = driver::load("test.ker", src, &driver::no_loader);
         let checked = driver::check_labels_off(front);
-        assert!(!checked.ok(), "expected compiler to refuse constant initialiser:\n{src}");
+        assert!(
+            !checked.ok() && checked.errors().any(|d| d.code == code),
+            "expected {code} for:\n{src}\ngot:\n{}",
+            checked.render()
+        );
     }
 }
 

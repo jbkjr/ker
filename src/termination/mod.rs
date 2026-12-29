@@ -390,6 +390,8 @@ fn spec_of_def<'a>(
         WalkedDef::Let(d, l) => {
             let di = r.def(d);
             let name_line = sources.get(di.source).line_col(l.name_span.start).line;
+            // Net: inference inserts every `DefKind::Let` into `def_types`; no
+            // program is known to get here.
             let ret_ty = t
                 .def_types
                 .get(&d)
@@ -409,7 +411,11 @@ fn spec_of_def<'a>(
                 ret_written: l.ty.as_ref().map(|te| (WrittenKey::TopLet(d), te.span())),
                 row_written: None,
                 is_total: true,
-                closed: true,
+                // A constant is handed nothing: `is_total` judges its own
+                // qualifier and written marks reach its sink, whereas an
+                // `own -> sink` edge would export demands from running its
+                // value during initialisation to plain callers.
+                closed: false,
                 implicit_seed: None,
                 loop_owner: Some(LoopOwner::Def(d)),
                 own_params: Vec::new(),
@@ -662,7 +668,7 @@ impl<'a> PassCtx<'a> {
             )?;
             let cid =
                 group.register_callable(&spec, &prep, None, HashSet::new(), &self.t.param_flow);
-            if let WalkedDef::Fn(d, _) | WalkedDef::Let(d, _) | WalkedDef::Test(d, _) = walked {
+            if let WalkedDef::Fn(d, _) | WalkedDef::Test(d, _) = walked {
                 group.scc_defs.insert(d, cid);
             }
             entries.push((cid, spec, prep));
