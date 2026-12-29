@@ -79,20 +79,22 @@ impl<'r> Infer<'r> {
         format!("`{}` is {}", shown, what)
     }
 
-    /// A direct call of extern `d` inside the verified
+    /// A direct call of extern `d` (callee expression `id`) inside the verified
     /// `trusted pure` wrapper that certifies it performs neither `Foreign`
-    /// nor `Diverge` (the review vouches for exactly that call). When the
-    /// certificate does not mark `thread_safe = true`, the call retains
-    /// `Foreign~unsync` so a closure inside the wrapper cannot smuggle it
-    /// across a thread boundary. Everywhere else, and when the extern is
-    /// taken as a first-class value, the row is unchanged.
-    pub(super) fn certified_call(&self, d: DefId, ty: Ty) -> Ty {
+    /// nor `Diverge` (the review vouches for exactly that call), and records
+    /// `id` in [`Typed::certified_calls`] regardless of whether loop labels
+    /// are on. When the certificate does not mark `thread_safe = true`, the
+    /// call retains `Foreign~unsync` so a closure inside the wrapper cannot
+    /// smuggle it across a thread boundary. Everywhere else, and when the
+    /// extern is taken as a first-class value, the row is unchanged.
+    pub(super) fn certified_call(&mut self, id: NodeId, d: DefId, ty: Ty) -> Ty {
         let Some(w) = self.def else { return ty };
         let Some(cert) = self.r.foreign.trusted.get(&w).filter(|c| c.extern_def == d) else {
             return ty;
         };
         match ty {
             Ty::Fn(p, ret, row) => {
+                self.out.certified_calls.insert(id);
                 let (labels, tail) = self.s.zonk(&row).row_parts();
                 let mut kept: Vec<(String, Vec<Ty>)> = labels.into_iter().filter(|(l, _)| l != FOREIGN && l != DIVERGE).collect();
                 let extern_sync = cert.thread_safe && self.r.foreign.certified.get(&cert.extern_def).copied() == Some(true);
