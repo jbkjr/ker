@@ -566,6 +566,9 @@ fn build_fn_decl_summary(
     )
 }
 
+/// The declaration, resolved function scheme, and zonked parameter, return, and
+/// row types of a bodyless top-level function, produced by [`fn_decl_head`] for
+/// [`build_extern_fn_summary`] and [`build_lib_fn_summary`].
 struct FnDeclHead<'a> {
     f: &'a crate::ast::FnDecl,
     sc: &'a crate::types::Scheme,

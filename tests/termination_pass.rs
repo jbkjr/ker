@@ -3333,6 +3333,30 @@ fn extern_fn_value_inside_certified_wrapper_keeps_seed() {
 }
 
 #[test]
+fn extern_fn_certified_wrapper_exempts_only_its_certified_callee() {
+    let t = ExternTemp::new("cert-callee");
+    let h = "#include <stdint.h>\nint64_t ext_inc(int64_t x);\n";
+    let c = "#include \"x.h\"\nint64_t ext_inc(int64_t x) { return x + 1; }\n";
+
+    // `safe` is certified for `ext_inc`; calling `helper(x)` where `helper`
+    // calls `ext_inc` is not the wrapper's own certified call, so `helper`'s
+    // extern seed stays.
+    let helper_src = "fn helper(x: Int) {\n  ext_inc(x)\n}";
+    let wrap_helper = "pub total fn safe(x: Int) -> Int ! Foreign {\n  ext_inc(helper(x))\n}";
+    let lib_helper = format!(
+        "pub extern \"C\" {{\n  fn ext_inc(x: Int) -> Int ! Foreign\n}}\n\n{helper_src}\n\n{wrap_helper}\n"
+    );
+    t.write_native_pkg("p_helper", &lib_helper, h, c);
+    let digest_input = format!("{wrap_helper}\n\0ker.trust.helpers/v1\0p_helper::helper\0{helper_src}\0");
+    t.certify("p_helper", &[("safe", "ext_inc", &digest_input, true)]);
+    let (_, s_helper) = t.check_pkg_labels_off("p_helper");
+    assert!(s_helper.unsupported.is_empty(), "unexpected unsupported: {:?}", s_helper.unsupported);
+    assert_eq!(owner_names(&s_helper), vec!["safe"]);
+    assert_eq!(s_helper.objections[0].seed.kind, SeedKind::ExternFn);
+    assert_eq!(s_helper.objections[0].seed_line, 2);
+}
+
+#[test]
 fn extern_handle_drop_is_accepted_in_total_fn() {
     let t = ExternTemp::new("handle-drop");
     let h = "#include <stdint.h>\nvoid ext_free(void *p);\n";
