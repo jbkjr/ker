@@ -7026,6 +7026,7 @@ fn disallowed_forms_standing_directly_in_a_check_report_disagreement() {
         "fn f() -> Int { var x = 0; assert { x = 1; true }; x }\n",
         "effect Ask { ask() -> Int }\nfn f() -> Int ! {Ask} { assert ask() == 1; 1 }\n",
         "fn f(k: () -> Int ! e) -> Int ! e { assert k() == 1; 2 }\n",
+        "fn skip(body: () -> Bool ! e) -> Bool { true }\nfn f(k: () -> Int ! e) -> Int ! e { assert { let x = { with skip(); k() == 1 }; k() == 1 }; 1 }\n",
         "fn f() -> Int ! {Throw[Int]} { assert Err(1)? == 1; 1 }\n",
         "effect Ask { ask() -> Int }\nfn with_ask(body: () -> a ! {Ask | e}) -> a ! e { handle body() { ask() => resume(1) } }\nfn f() -> Int ! {Ask} { assert { let r = { with with_ask(); ask() }; r == ask() }; 1 }\n",
         "effect Ask { ask() -> Int }\nfn f() -> Int { handle { assert h.ask() == 1; 1 } as h { ask() => resume(1) } }\n",
