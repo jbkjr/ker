@@ -1,11 +1,11 @@
 //! AST walk and shared callable analysis for the termination pass.
 //!
-//! Top-level `fn`, `test`, impl methods, trait default bodies, local `fn`,
-//! `let`-bound lambdas, anonymous lambdas, checks (`assert`, contract clauses,
-//! and type invariants), the rest of a `with` statement, and the operation
-//! clauses and `return` clause of a `handle` all go through the same
-//! preparation, body walk, and group-level summary closure. Each is judged by
-//! itself except a clause of a `handle`, whose marks belong to the function
+//! Top-level `fn`, top-level `let`, `test`, impl methods, trait default bodies,
+//! local `fn`, `let`-bound lambdas, anonymous lambdas, checks (`assert`,
+//! contract clauses, and type invariants), the rest of a `with` statement, and
+//! the operation clauses and `return` clause of a `handle` all go through the
+//! same preparation, body walk, and group-level summary closure. Each is judged
+//! by itself except a clause of a `handle`, whose marks belong to the function
 //! around it. Every match over `ExprKind`, `Stmt`, and `PatKind` is exhaustive
 //! with no wildcard arm so every unhandled construct reports an explicit
 //! `Unsupported`.
@@ -42,9 +42,10 @@ use super::{is_library_def, LoopSites, Unsupported};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CallableId(pub usize);
 
-/// Recorded callable in the current recursive group (top-level `fn`, `test`,
-/// impl method, trait default body, local `fn`, `let`-bound lambda, anonymous
-/// lambda, check (`assert`, contract clause, or type invariant), rest of a
+/// Recorded callable in the current recursive group (top-level `fn`, top-level
+/// `let`, `test`, impl method, trait default body, local `fn`, `let`-bound
+/// lambda, anonymous lambda, check (`assert`, contract clause, or type
+/// invariant), rest of a
 /// `with`, or operation or `return` clause of a `handle`).
 pub struct CallableRecord {
     pub id: CallableId,
@@ -127,7 +128,8 @@ impl GroupState {
     }
 }
 
-/// Target of a `let`-bound function or lambda so each use allocates its own copy.
+/// Target of a `let`-bound function, lambda, or top-level `let` so each use
+/// allocates its own copy.
 #[derive(Clone, Debug)]
 pub enum FnTarget {
     /// Callable with a finalized or declared summary (definition of an earlier
@@ -142,8 +144,9 @@ pub enum FnTarget {
     CallbackBuiltin { rule: CallbackBuiltin, val_expr_id: NodeId },
 }
 
-/// Type annotation written on a `let`-bound function or lambda, re-applied
-/// afresh at the `let` and at every use, judged in the callable holding the `let`.
+/// Type annotation written on a `let`-bound function, lambda, or local alias of
+/// a top-level `let` constant, re-applied afresh at the `let` and at every use,
+/// judged in the callable holding the `let`.
 #[derive(Clone, Debug)]
 pub struct LetAnn {
     pub pat_ty: Ty,
@@ -155,8 +158,8 @@ pub struct LetAnn {
     pub let_gen_map: HashMap<Ty, u32>,
 }
 
-/// A `let`-bound lambda or function alias, optionally wrapped in one or more
-/// `let` annotations.
+/// A `let`-bound lambda, function alias, or top-level `let` alias, optionally
+/// wrapped in one or more `let` annotations.
 #[derive(Clone, Debug)]
 pub struct FnBinding {
     pub target: FnTarget,
@@ -177,8 +180,8 @@ pub enum SpecParam<'a> {
 }
 
 /// Body walked for a callable: a whole block, the remainder of a block
-/// starting after a `with` statement, or a single expression (checks and
-/// handler clauses).
+/// starting after a `with` statement, or a single expression (top-level `let`,
+/// checks, and handler clauses).
 pub enum SpecBody<'a> {
     Block(&'a Block),
     Rest(&'a Block, usize),
@@ -210,11 +213,11 @@ pub enum SpecRow {
     Of(Rc<ERow>),
 }
 
-/// Description of one callable (top-level `fn`, `test`, impl method, trait
-/// default body, local `fn`, `let`-bound lambda, anonymous lambda, check
-/// (`assert`, contract clause, or type invariant), rest of a `with`, or
-/// operation or `return` clause of a `handle`) fed into the shared analysis
-/// pipeline.
+/// Description of one callable (top-level `fn`, top-level `let`, `test`, impl
+/// method, trait default body, local `fn`, `let`-bound lambda, anonymous
+/// lambda, check (`assert`, contract clause, or type invariant), rest of a
+/// `with`, or operation or `return` clause of a `handle`) fed into the shared
+/// analysis pipeline.
 pub struct CallableSpec<'a> {
     pub origin: SummaryOrigin,
     pub owner: OwnerKind,
@@ -1246,10 +1249,11 @@ impl<'a> BodyWalker<'a> {
     }
 
     fn walk_let(&mut self, pat: &Pat, ty: Option<&TypeExpr>, value: &Expr, span: Span) {
-        // A `Var`-pattern `let` bound to a lambda or a function name keeps
-        // per-use copies even when annotated: each use (and the `let` itself
-        // once, when annotated) gets a fresh copy fitted into a fresh reading
-        // of the annotation against the enclosing callable's sink.
+        // A `Var`-pattern `let` bound to a lambda, a function name, or a
+        // top-level `let` keeps per-use copies even when annotated: each use
+        // (and the `let` itself once, when annotated) gets a fresh copy fitted
+        // into a fresh reading of the annotation against the enclosing
+        // callable's sink.
         if let PatKind::Var(_) = &pat.kind {
             let prev_unsup = self.unsupported.len();
             let fn_binding = match &value.kind {
@@ -1512,13 +1516,13 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// The function an expression names, if it names one this pass has a
-    /// summary, callback rule, or record for: a definition of an earlier
-    /// group, a library function, a built-in, a constructor with fields, an
-    /// effect operation (`op`, or `h.op` on a named handler), a trait method,
-    /// a dot-call target (`x.f`), a member of the current group, a local `fn`,
-    /// or a `let` bound to one of these or to a lambda. Both a use of the name
-    /// and a `let` that aliases it read this.
+    /// The function or top-level `let` an expression names, if it names one
+    /// this pass has a summary, callback rule, or record for: a definition of
+    /// an earlier group, a library function, a built-in, a constructor with
+    /// fields, an effect operation (`op`, or `h.op` on a named handler), a
+    /// trait method, a dot-call target (`x.f`), a member of the current group,
+    /// a local `fn`, or a `let` bound to one of these or to a lambda. Both a
+    /// use of the name and a `let` that aliases it read this.
     ///
     /// For `h.op` the handle `h` is walked here, once, so a caller that gets a
     /// binding must not walk it again. For any other dot-call `x.f`, the
@@ -2458,6 +2462,7 @@ impl<'a> BodyWalker<'a> {
                     Some(sc) => {
                         self.meet_scheme_goals(sc, Some(args), span);
                     }
+                    None if summary.params.is_empty() => {}
                     None => self.note_unsupported("missing_scheme", span),
                 }
                 q
@@ -2637,7 +2642,16 @@ impl<'a> BodyWalker<'a> {
         qty
     }
 
+    /// Allocate a fresh copy for a use of a named callable, `let`-bound
+    /// lambda/alias, or top-level `let` constant, then apply any `let`
+    /// annotations carried by `binding`.
+    ///
+    /// A top-level `let` is summarized as a zero-parameter `total` callable
+    /// `() -> T`; each use (direct or through a local `let` alias) gets its
+    /// own copy of that summary and takes its result `T` without linking the
+    /// constant's own qualifier into the caller.
     fn instantiate_fn_binding(&mut self, binding: &FnBinding, use_span: Span) -> QTy {
+        let prev_unsup = self.unsupported.len();
         let copy_sink = binding
             .anns
             .first()
@@ -2689,6 +2703,24 @@ impl<'a> BodyWalker<'a> {
                 self.instantiate_callback_builtin(*rule, *val_expr_id, use_span)
             }
         };
+        let is_const = matches!(
+            &binding.target,
+            FnTarget::PrevDef { target: ValueRef::Def(d), .. }
+                if self.r.def(*d).kind == DefKind::Let
+        );
+        if is_const {
+            cur = match cur {
+                QTy::Fn { params, ret, .. } if params.is_empty() => *ret,
+                _ => {
+                    // Net: every `DefKind::Let` summary is a zero-parameter
+                    // `QTy::Fn`; no program is known to get here.
+                    if self.unsupported.len() == prev_unsup {
+                        self.note_unsupported("const_summary_shape", use_span);
+                    }
+                    QTy::Plain
+                }
+            };
+        }
         for ann in &binding.anns {
             let line = self.sources.get(ann.let_source).line_col(ann.ann_span.start).line;
             let mut ctx = QualCtx {
@@ -2715,19 +2747,13 @@ impl<'a> BodyWalker<'a> {
     }
 
     /// A use of a top-level name that `fn_named_by` does not know as a
-    /// function of this or an earlier group.
+    /// callable or constant of this or an earlier group.
     fn walk_value_ref(&mut self, e: &Expr, v: ValueRef) -> QTy {
         match self.value_ref_at(e, v) {
-            ValueRef::Def(d) => {
-                let di = self.r.def(d);
-                if di.kind == DefKind::Let {
-                    // No program gets here: a `let` of its own is reported
-                    // before any body is walked (`top_level_let`), and the
-                    // library has none.
-                    self.note_unsupported("top_level_let_use", e.span);
-                } else {
-                    self.note_unsupported("def_without_summary", e.span);
-                }
+            ValueRef::Def(_) => {
+                // Net: every walked top-level `fn` and `let` is summarized
+                // before use; no program is known to get here.
+                self.note_unsupported("def_without_summary", e.span);
                 QTy::Plain
             }
             ValueRef::Builtin(_) => {
