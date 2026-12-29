@@ -2369,6 +2369,33 @@ fn stop_gradient_preserves_qualifier_and_all_five_modules_are_covered() {
 }
 
 #[test]
+fn callback_builtins_report_function_in_unlinked_position() {
+    for src in [
+        "fn spin() -> Int { while false {}; 1 }\ntotal fn t() -> Int { tensor::sized([spin], fn(x) { var n = 0; for f in tensor::to_array(x) { n = n + f() }; n }) }\n",
+        "fn spin() -> Int { while false {}; 1 }\ntotal fn t(q: a) -> Float { let (a, _) = ad::jvp(fn(p) { let (x, k) = p; let _ = k(); x }, (1.0, spin), (1.0, spin)); a }\n",
+        "fn spin() -> Int { while false {}; 1 }\ntotal fn t(q: a) -> Float { let (x, _) = ad::grad(fn(p) { let (x, k) = p; let _ = k(); x })((1.0, spin)); x }\n",
+        "fn spin() -> Int { while false {}; 1 }\ntotal fn t() -> Int ! {DeviceOpen, Throw[DeviceError]} {\n  with gpu <- device::open(\"reference\")\n  let x: Tensor[() -> Int, Fin[1]] = tensor::from_array([spin])\n  let d = device::to_device(gpu, x)\n  let y = device::to_host(gpu, d)\n  var n = 0\n  for f in tensor::to_array(y) { n = n + f() }\n  n\n}\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(
+            s.unsupported.iter().any(|u| u.kind == "callback_builtin_shape"),
+            "expected callback_builtin_shape for:\n{src}\ngot {:?}",
+            s
+        );
+    }
+
+    for src in [
+        "total fn t() -> Int { tensor::sized([1.0], fn(x) { len(tensor::to_array(x)) }) }\n",
+        "total fn t(q: a) -> Float { let (a, _) = ad::jvp(fn(p: (Float, Float)) { let (x, _) = p; x }, (1.0, 2.0), (1.0, 2.0)); a }\n",
+        "total fn t(q: a) -> Float { let (x, _) = ad::grad(fn(p: (Float, Float)) { let (x, _) = p; x })((1.0, 2.0)); x }\n",
+        "total fn t() -> Int ! {DeviceOpen, Throw[DeviceError]} {\n  with gpu <- device::open(\"reference\")\n  let x: Tensor[Float, Fin[1]] = tensor::from_array([1.0])\n  let d = device::to_device(gpu, x)\n  let y = device::to_host(gpu, d)\n  len(tensor::to_array(y))\n}\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+    }
+}
+
+#[test]
 fn a_declaration_read_without_its_body_reports_a_type_variable_it_does_not_name() {
     let (checked, _) = check_labels_off("fn main() -> Int { 0 }\n");
     let (r, t) = (&checked.resolved, &checked.typed);

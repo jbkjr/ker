@@ -2438,6 +2438,10 @@ impl<'a> BodyWalker<'a> {
     ///   written `total` on the built-in's declared return type).
     /// - `Identity`: sole parameter flows into the result.
     /// - `NoCallback`: no callback edges.
+    ///
+    /// Every position of the qualified use type that `rule` leaves unlinked
+    /// must hold no function type (`QTy::contains_fn`); otherwise the call
+    /// reports `callback_builtin_shape`.
     fn instantiate_callback_builtin(
         &mut self,
         rule: CallbackBuiltin,
@@ -2457,9 +2461,12 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("builtin_non_fn", span);
             return QTy::Plain;
         };
-        match rule {
+        let unlinked: Vec<&QTy> = match rule {
             CallbackBuiltin::RunLastInCall => {
-                let Some(QTy::Fn { ret: cb_ret, own: cb_own, row: cb_row, .. }) = params.last()
+                let Some((
+                    QTy::Fn { params: cb_params, ret: cb_ret, own: cb_own, row: cb_row },
+                    other_params,
+                )) = params.split_last()
                 else {
                     self.note_unsupported("callback_builtin_shape", span);
                     return QTy::Plain;
@@ -2476,31 +2483,59 @@ impl<'a> BodyWalker<'a> {
                 ) {
                     self.note_unsupported(kind, span);
                 }
+                other_params.iter().chain(cb_params.iter()).collect()
             }
             CallbackBuiltin::RunFirstInCall => {
-                let Some(QTy::Fn { own: cb_own, .. }) = params.first() else {
+                let Some((
+                    QTy::Fn { params: cb_params, ret: cb_ret, own: cb_own, .. },
+                    other_params,
+                )) = params.split_first()
+                else {
                     self.note_unsupported("callback_builtin_shape", span);
                     return QTy::Plain;
                 };
                 self.g.edge(*cb_own, own, EdgeWhy::Call(span));
+                other_params
+                    .iter()
+                    .chain(cb_params.iter())
+                    .chain([cb_ret.as_ref(), ret.as_ref()])
+                    .collect()
             }
             CallbackBuiltin::RunInResult(idx) => {
-                let (Some(QTy::Fn { own: cb_own, .. }), QTy::Fn { own: ret_own, .. }) =
-                    (params.get(idx), ret.as_ref())
+                let (
+                    Some(QTy::Fn { params: cb_params, ret: cb_ret, own: cb_own, .. }),
+                    QTy::Fn { params: ret_params, ret: ret_ret, own: ret_own, .. },
+                ) = (params.get(idx), ret.as_ref())
                 else {
                     self.note_unsupported("callback_builtin_shape", span);
                     return QTy::Plain;
                 };
                 self.g.edge(*cb_own, *ret_own, EdgeWhy::Call(span));
+                params
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i != idx)
+                    .map(|(_, p)| p)
+                    .chain(cb_params.iter())
+                    .chain(ret_params.iter())
+                    .chain([cb_ret.as_ref(), ret_ret.as_ref()])
+                    .collect()
             }
             CallbackBuiltin::Identity => {
-                let Some(arg) = params.first() else {
+                let Some((arg, other_params)) = params.split_first() else {
                     self.note_unsupported("callback_builtin_shape", span);
                     return QTy::Plain;
                 };
                 self.fit(arg, ret, EdgeWhy::Ret(span), span);
+                other_params.iter().collect()
             }
-            CallbackBuiltin::NoCallback => {}
+            CallbackBuiltin::NoCallback => {
+                params.iter().chain(std::iter::once(ret.as_ref())).collect()
+            }
+        };
+        if unlinked.into_iter().any(QTy::contains_fn) {
+            self.note_unsupported("callback_builtin_shape", span);
+            return QTy::Plain;
         }
         qty
     }
