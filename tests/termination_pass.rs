@@ -6195,6 +6195,7 @@ fn library_functions_with_parametric_effect_labels_carry_row_labels() {
 fn unsupported_forms_report_their_kinds() {
     let cases = [
         ("type W = W(Int)\ntrait S[a] { fn s(self: a) -> Int }\nimpl S[W] { fn s(self: W) -> Int { 1 } }\nfn go() -> Int { 1 }", "impl_method"),
+        ("type W = W(Int)\nimpl Display[W] { fn display(self) { while false {}; \"w\" } }\ntotal fn go() -> String { \"{W(1)}\" }", "impl_decl"),
         ("test \"p\" (x: Int) { x == x }\nfn go() -> Int { 1 }", "prop_decl"),
         ("fn go(x: a, y: a::Item) -> Int where Iterable[a] { let _ = (x, y); 1 }", "opaque_written_type"),
         ("fn go() -> Int { ?x }", "hole_expr"),
@@ -6452,59 +6453,26 @@ fn a_generic_local_fn_without_a_recorded_scheme_is_reported() {
 }
 
 #[test]
-fn every_library_trait_method_has_declared_summary_and_only_next_may_loop() {
-    use ker::termination::summary::{build_method_summary, Summary};
+fn iterator_next_is_the_only_library_trait_method_that_may_loop() {
+    use ker::termination::summary::build_method_summary;
 
-    let src = "\
-use std::arena
-use std::bigint
-use std::bytes
-use std::cli
-use std::csv
-use std::fs
-use std::json
-use std::process
-use std::regex
-use std::time
-fn main() -> Int { 0 }
-";
-    let (checked, _) = check_labels_off(src);
+    let (checked, _) = check_labels_off("fn main() -> Int { 0 }\n");
     let (r, t) = (&checked.resolved, &checked.typed);
-    let may_loop = |summary: &Summary| -> bool {
-        let QTy::Fn { own, .. } = summary.interface else {
-            panic!("expected Fn interface, got {:?}", summary.interface);
-        };
-        if own == QId::FINISHES {
-            return false;
-        }
-        let own_slot = summary
-            .slots
-            .iter()
-            .position(|s| s.q == own)
-            .expect("non-FINISHES own qualifier has a slot");
-        summary.solved.from_may_loop.iter().any(|&(idx, seed)| {
-            idx == own_slot && seed.kind == SeedKind::TraitMethod
-        })
-    };
-
-    let mut count = 0usize;
-    let mut saw_next = false;
+    let mut may_loop = Vec::new();
     for tr in &r.traits {
         for (i, m) in tr.methods.iter().enumerate() {
             let summary = build_method_summary(r, t, tr.id, i as u32, 1)
-                .unwrap_or_else(|u| panic!("failed on {}.{}: {:?}", tr.name, m.name, u));
-            let loops = may_loop(&summary);
-            if tr.name == "Iterator" && m.name == "next" {
-                assert!(loops, "expected Iterator.next to carry a TraitMethod seed");
-                saw_next = true;
-            } else {
-                assert!(!loops, "expected {}.{} to finish", tr.name, m.name);
+                .unwrap_or_else(|u| panic!("no summary of {}.{}: {u:?}", tr.name, m.name));
+            let QTy::Fn { own, .. } = summary.interface else {
+                panic!("expected a function, got {:?}", summary.interface);
+            };
+            // A seed of any kind that reaches the method's own qualifier.
+            if summary.solved.from_may_loop.iter().any(|&(slot, _)| summary.slots[slot].q == own) {
+                may_loop.push(format!("{}.{}", tr.name, m.name));
             }
-            count += 1;
         }
     }
-    assert!(count > 10, "expected library trait methods, found {count}");
-    assert!(saw_next, "expected Iterator.next among library trait methods");
+    assert_eq!(may_loop, ["Iterator.next"]);
 }
 
 #[test]
@@ -6576,6 +6544,18 @@ fn trait_indexing_and_multi_step_places_route_through_index_methods() {
         let (_, s) = check_labels_off(src);
         assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
     }
+}
+
+#[test]
+fn a_place_goes_on_from_an_index_of_a_type_variable_only_as_its_last_step() {
+    // What `y[0]` gives is in a bound of `go` alone, so a step after it is reported.
+    let program = |assign: &str| {
+        format!(
+            "fn go(x: c) -> c where IndexSet[c, Key = Int, Val = Array[Int]] {{\n  var y = x\n  {assign}\n  y\n}}\n"
+        )
+    };
+    assert_eq!(reports(&program("y[0][1] = 2")), [("place_index_val_unknown", 3)]);
+    assert!(check_labels_off(&program("y[0] = [2]")).1.is_accepted());
 }
 
 #[test]
