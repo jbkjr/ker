@@ -483,9 +483,23 @@ fn a_recursive_call_inside_a_checked_constructor_is_not_a_tail_call() {
     let up = "type L = E | N { v: Int, next: L }\n  invariant limit > 0\nlet limit: Int = 1\n@tco\nfn up(k: Int) -> L { if k <= 0 { E } else { N(k, up(k - 1)) } }\n";
     let d = rejects(up, "E_TCO");
     assert_eq!(at(up, &d), "up(k - 1)");
+    let why = "this recursive call is not in tail position (the `invariant` of `L` is checked after the call returns): it would use";
+    assert!(d.message.starts_with(&format!("`up` is marked `@tco`, but {why}")), "{}", d.message);
+    assert_eq!(d.hint.as_deref(), Some("Make the recursive call the last thing the function does (pass an accumulator); otherwise remove `@tco`."));
     ok(&up.replace("  invariant limit > 0\n", ""));
     // `--release` erases a `spec` clause, and then the call is a loop.
     ok(&up.replace("  invariant", "  spec invariant"));
+    // In a function with an `ensures`, each call says which check comes after it.
+    let both = up.replace("fn up(k: Int) -> L { if k <= 0 { E } else { N(k, up(k - 1)) } }", "fn up(k: Int) -> L\n  ensures limit > 0\n{ fn step(j: Int) -> L { N(j, up(j - 1)) }; if k <= 0 { E } else { step(k) } }");
+    let c = check(&both);
+    let said: Vec<(&str, bool, bool)> = c.errors().map(|d| (at(&both, d), d.message.contains(why), d.message.contains("(`ensures` is checked after the call returns)"))).collect();
+    assert_eq!(said, [("up(j - 1)", true, false), ("step(k)", false, true)], "{}", c.render());
+    // Before the last argument the call is no loop, invariant or not.
+    let first = "type L = E | N { next: L, v: Int }\n  invariant limit > 0\nlet limit: Int = 1\n@tco\nfn up(k: Int) -> L { if k <= 0 { E } else { N(up(k - 1), k) } }\n";
+    for src in [first.to_string(), first.replace("  invariant limit > 0\n", "")] {
+        let d = rejects(&src, "E_TCO");
+        assert!(d.message.contains("this recursive call is not in tail position: it would use"), "{}", d.message);
+    }
 }
 
 // ---------------------------------------------------------------------------
