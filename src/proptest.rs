@@ -314,9 +314,9 @@ fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, in_
     let max_attempts = samples.saturating_mul(20).max(samples);
     let mut attempts_total = 0u32;
     while accepted < samples && attempts_total < max_attempts {
-        let size = ((attempts_total as u64 * 31) / samples as u64).min(30) as u32;
+        let size = ((attempts_total as u64 * 31) / samples as u64).min(MAX_SIZE.into()) as u32;
         attempts_total += 1;
-        let mut gen = Gen { m, rng: &mut rng, depth: 0, inhabit: &inhabit, collections: &p.collections, trap: None };
+        let mut gen = Gen { m, rng: &mut rng, depth: 0, inhabit: &inhabit, prop: p, trap: None };
         let args: Result<Vec<Value<'p>>, String> = p.params.iter().map(|t| gen.gen(t, size)).collect();
         let args = match args {
             Ok(a) => a,
@@ -343,7 +343,7 @@ fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, in_
         let mut attempts = 0u32;
         'outer: loop {
             for j in 0..cur.len() {
-                for cand in shrink_value(m, &inhabit, &p.collections, &cur[j], &p.params[j]) {
+                for cand in shrink_value(m, &inhabit, p, &cur[j], &p.params[j]) {
                     if attempts >= opts.max_shrinks {
                         break 'outer;
                     }
@@ -438,18 +438,39 @@ fn effect_law_failure<'p>(prog: &'p Program, law: Option<&crate::ast::LawMeta>, 
 
 // ---- generation -----------------------------------------------------------
 
+/// The size of the largest inputs: samples start at 0 and grow to it.
+const MAX_SIZE: u32 = 30;
+
 const STRING_ALPHABET: &[char] = &[
     'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', 'A', 'B', 'Z', '0', '1', '2', '9', ' ', '_', '-', '.', ',', '!', '/', '"', '\\',
 ];
 const STRING_EXOTIC: &[char] = &['é', 'λ', 'ß', '中', '🙂', '\n', '\t'];
+
+/// How many values in a row that break their type's invariant are generated
+/// before giving up.
+const GEN_TRIES: u32 = 100;
+
+/// The clauses that a value made with constructor `tag` of `ty` keeps, each
+/// with the fields it takes.
+fn clauses<'p>(p: &'p PropDef, ty: &IrType, tag: usize) -> &'p [(FnId, Vec<usize>)] {
+    p.invariants.iter().find(|i| i.tag as usize == tag && i.ty == *ty).map_or(&[], |i| &i.clauses)
+}
+
+/// The fields that the first of `clauses` that `fields` break takes. One
+/// that traps is broken: no program can make the value.
+fn broken<'p, 'c>(m: &mut Machine<'p, '_>, clauses: &'c [(FnId, Vec<usize>)], fields: &[Value<'p>]) -> Option<&'c [usize]> {
+    let mut holds = |(f, takes): &&(FnId, Vec<usize>)| matches!(m.call(*f, takes.iter().map(|&i| fields[i].clone()).collect()), Ok(Value::Bool(true)));
+    clauses.iter().find(|c| !holds(c)).map(|(_, takes)| &takes[..])
+}
 
 struct Gen<'p, 'r, 'h> {
     m: &'r mut Machine<'p, 'h>,
     rng: &'r mut SplitMix64,
     depth: u32,
     inhabit: &'r Inhabit<'p>,
-    /// The `from_array` that builds each collection type (`PropDef::collections`).
-    collections: &'p [(IrType, FnId)],
+    /// The property, which knows the `from_array` that builds each
+    /// collection type and the invariants of the types generated.
+    prop: &'p PropDef,
     /// What a collection's `from_array` trapped with (a user's `Ord`).
     trap: Option<EvalError>,
 }
@@ -758,7 +779,7 @@ impl<'p> Gen<'p, '_, '_> {
     /// generated array of entries.
     fn gen_collection(&mut self, ty: &IrType, idx: TypeIdx, args: &[IrType], size: u32) -> Result<Value<'p>, String> {
         let prog = self.m.prog;
-        let (Some(&(_, ctor)), Some(entries)) = (self.collections.iter().find(|(t, _)| t == ty), prog.types[idx.index()].ctors.first().and_then(|c| c.fields.first())) else {
+        let (Some(&(_, ctor)), Some(entries)) = (self.prop.collections.iter().find(|(t, _)| t == ty), prog.types[idx.index()].ctors.first().and_then(|c| c.fields.first())) else {
             return Err(format!("`prop` has no constructor for `{}`.", type_name(prog, ty)));
         };
         let es = self.gen(&entries.subst(args), size)?;
@@ -805,11 +826,30 @@ impl<'p> Gen<'p, '_, '_> {
         let ctor = &td.ctors[choice];
         let r = rec[choice].max(1) as u32;
         self.depth += 1;
-        let mut fields = Vec::with_capacity(ctor.fields.len());
-        for f in &ctor.fields {
-            let ft = f.subst(args);
+        let field = |s: &mut Self, i: usize, size: u32| {
+            let ft = ctor.fields[i].subst(args);
             let fsize = if type_reaches(prog, &ft, idx) { size.saturating_sub(1) / r } else { size };
-            fields.push(self.gen(&ft, fsize)?);
+            s.gen(&ft, fsize)
+        };
+        let mut fields = Vec::with_capacity(ctor.fields.len());
+        for i in 0..ctor.fields.len() {
+            fields.push(field(self, i, size)?);
+        }
+        // Only the fields that a broken clause takes are generated again, at
+        // growing sizes: few small values may keep it (`a > 0 and b > 0`).
+        let ty = IrType::Adt(idx, args.to_vec());
+        let clauses = clauses(self.prop, &ty, choice);
+        let mut tries = 1;
+        while let Some(takes) = broken(self.m, clauses, &fields) {
+            if tries == GEN_TRIES || takes.is_empty() {
+                let shown = type_name(prog, &ty);
+                let broke = if takes.is_empty() { "its type's `invariant` never holds".to_string() } else { format!("{tries} tries in a row broke its type's `invariant`") };
+                return Err(format!("`prop` gave up generating a value of `{shown}`: {broke}. Take the fields as inputs, and make the `{shown}` inside the property from ones that keep it."));
+            }
+            for &i in takes {
+                fields[i] = field(self, i, size.max(tries * MAX_SIZE / GEN_TRIES))?;
+            }
+            tries += 1;
         }
         self.depth -= 1;
         Ok(Value::Ctor(idx, choice as u32, Rc::from(fields)))
@@ -910,9 +950,9 @@ fn shrink_seq<'p>(xs: &[Value<'p>], shrink_elem: &mut dyn FnMut(&Value<'p>) -> V
 }
 
 /// A smallest value of a type (for shrinking a constructor toward a smaller
-/// one): a minimum-rank constructor at every ADT, so it always terminates
-/// and is `None` exactly when the type has no finite value.
-fn minimal<'p>(inh: &Inhabit<'p>, t: &IrType) -> Option<Value<'p>> {
+/// one): a minimum-rank constructor at every ADT, so it always terminates;
+/// `None` when the type has no finite value, or that one breaks an invariant.
+fn minimal<'p>(m: &mut Machine<'p, '_>, inh: &Inhabit<'p>, p: &PropDef, t: &IrType) -> Option<Value<'p>> {
     let prog = inh.prog;
     Some(match t {
         IrType::Int => Value::Int(0),
@@ -925,9 +965,9 @@ fn minimal<'p>(inh: &Inhabit<'p>, t: &IrType) -> Option<Value<'p>> {
         IrType::F32 => Value::F32(0.0),
         IrType::Char => Value::Int('a' as i64),
         IrType::Bytes => Value::Bytes(Rc::from(Vec::new())),
-        IrType::Tuple(ts) => Value::Tuple(Rc::from(ts.iter().map(|t| minimal(inh, t)).collect::<Option<Vec<_>>>()?)),
+        IrType::Tuple(ts) => Value::Tuple(Rc::from(ts.iter().map(|t| minimal(m, inh, p, t)).collect::<Option<Vec<_>>>()?)),
         IrType::Record(fs) => {
-            let vals = fs.iter().map(|(n, t)| Some((program_label(prog, n), minimal(inh, t)?))).collect::<Option<Vec<_>>>()?;
+            let vals = fs.iter().map(|(n, t)| Some((program_label(prog, n), minimal(m, inh, p, t)?))).collect::<Option<Vec<_>>>()?;
             Value::Record(Rc::from(vals))
         }
         IrType::Array(_) => Value::Array(Rc::new(Vec::new())),
@@ -938,15 +978,23 @@ fn minimal<'p>(inh: &Inhabit<'p>, t: &IrType) -> Option<Value<'p>> {
                 .filter_map(|j| ranks.get(j).copied().flatten().map(|r| ((r, td.ctors[j].fields.len(), j), j)))
                 .min_by_key(|(k, _)| *k)?
                 .1;
-            let fields = td.ctors[i].fields.iter().map(|f| minimal(inh, &f.subst(args))).collect::<Option<Vec<_>>>()?;
+            let fields = minimal_fields(m, inh, p, t, args, &td.ctors[i].fields, i)?;
             Value::Ctor(*idx, i as u32, Rc::from(fields))
         }
         _ => return None,
     })
 }
 
-/// Strictly simpler candidates for `v`, most aggressive first.
-fn shrink_value<'p>(m: &mut Machine<'p, '_>, inh: &Inhabit<'p>, cols: &[(IrType, FnId)], v: &Value<'p>, ty: &IrType) -> Vec<Value<'p>> {
+/// The smallest values of the fields `fields` of constructor `tag` of `ty`,
+/// a data type at `args`, when they keep its invariants.
+fn minimal_fields<'p>(m: &mut Machine<'p, '_>, inh: &Inhabit<'p>, p: &PropDef, ty: &IrType, args: &[IrType], fields: &[IrType], tag: usize) -> Option<Vec<Value<'p>>> {
+    let vals = fields.iter().map(|f| minimal(m, inh, p, &f.subst(args))).collect::<Option<Vec<_>>>()?;
+    broken(m, clauses(p, ty, tag), &vals).is_none().then_some(vals)
+}
+
+/// Strictly simpler candidates for `v`, most aggressive first, that keep the
+/// invariants of their types.
+fn shrink_value<'p>(m: &mut Machine<'p, '_>, inh: &Inhabit<'p>, p: &PropDef, v: &Value<'p>, ty: &IrType) -> Vec<Value<'p>> {
     let prog = inh.prog;
     match (v, ty) {
         (Value::Int(n), IrType::Char) => {
@@ -1025,7 +1073,7 @@ fn shrink_value<'p>(m: &mut Machine<'p, '_>, inh: &Inhabit<'p>, cols: &[(IrType,
         (Value::Tuple(xs), IrType::Tuple(ts)) => {
             let mut out = Vec::new();
             for (i, t) in ts.iter().enumerate().take(xs.len()) {
-                for c in shrink_value(m, inh, cols, &xs[i], t) {
+                for c in shrink_value(m, inh, p, &xs[i], t) {
                     let mut v = xs.to_vec();
                     v[i] = c;
                     out.push(Value::Tuple(Rc::from(v)));
@@ -1036,7 +1084,7 @@ fn shrink_value<'p>(m: &mut Machine<'p, '_>, inh: &Inhabit<'p>, cols: &[(IrType,
         (Value::Record(fs), IrType::Record(ts)) => {
             let mut out = Vec::new();
             for (i, (_, t)) in ts.iter().enumerate().take(fs.len()) {
-                for c in shrink_value(m, inh, cols, &fs[i].1, t) {
+                for c in shrink_value(m, inh, p, &fs[i].1, t) {
                     let mut v = fs.to_vec();
                     v[i].1 = c;
                     out.push(Value::Record(Rc::from(v)));
@@ -1046,7 +1094,7 @@ fn shrink_value<'p>(m: &mut Machine<'p, '_>, inh: &Inhabit<'p>, cols: &[(IrType,
         }
         (Value::Array(xs), IrType::Array(t)) => {
             let t: &IrType = t;
-            shrink_seq(xs, &mut |e| shrink_value(m, inh, cols, e, t)).into_iter().map(|v| Value::Array(Rc::new(v))).collect()
+            shrink_seq(xs, &mut |e| shrink_value(m, inh, p, e, t)).into_iter().map(|v| Value::Array(Rc::new(v))).collect()
         }
         (Value::Ctor(_, tag, fields), IrType::Adt(idx, args)) => {
             let Some(td) = prog.types.get(idx.index()) else { return vec![] };
@@ -1076,7 +1124,7 @@ fn shrink_value<'p>(m: &mut Machine<'p, '_>, inh: &Inhabit<'p>, cols: &[(IrType,
                     .collect();
                 smaller.sort_by_key(|(k, _)| *k);
                 for (_, i) in smaller {
-                    if let Some(fs) = td.ctors[i].fields.iter().map(|f| minimal(inh, &f.subst(args))).collect::<Option<Vec<_>>>() {
+                    if let Some(fs) = minimal_fields(m, inh, p, ty, args, &td.ctors[i].fields, i) {
                         out.push(Value::Ctor(*idx, i as u32, Rc::from(fs)));
                     }
                 }
@@ -1091,13 +1139,14 @@ fn shrink_value<'p>(m: &mut Machine<'p, '_>, inh: &Inhabit<'p>, cols: &[(IrType,
             // 3. Shrink one field in place.
             for (i, f) in ctor.fields.iter().enumerate().take(fields.len()) {
                 let ft = f.subst(args);
-                for c in shrink_value(m, inh, cols, &fields[i], &ft) {
+                for c in shrink_value(m, inh, p, &fields[i], &ft) {
                     let mut v = fields.to_vec();
                     v[i] = c;
                     // A collection is rebuilt by its `from_array`.
-                    match cols.iter().find(|(t, _)| t == ty) {
+                    match p.collections.iter().find(|(t, _)| t == ty) {
                         Some(&(_, ctor)) => out.extend(m.call(ctor, v).ok()),
-                        None => out.push(Value::Ctor(*idx, *tag, Rc::from(v))),
+                        None if broken(m, clauses(p, ty, *tag as usize), &v).is_none() => out.push(Value::Ctor(*idx, *tag, Rc::from(v))),
+                        None => {}
                     }
                 }
             }

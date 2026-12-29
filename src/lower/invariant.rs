@@ -50,10 +50,7 @@ impl<'r> Lowerer<'r> {
             return self.internal_error(cx, format!("a value of `{}` is made at no type of its own", ti.name));
         };
         for inv in type_invariants(r, d) {
-            let proved = self.invariant_status.get(&inv.expr.id) == Some(&ContractStatus::Proved);
-            // Erased: a `spec` clause in a release build, and one that is
-            // always true, unless `verify-proved` asks for it.
-            if inv.is_spec && self.release || proved && !self.verify_proved {
+            if self.erased(inv) {
                 continue;
             }
             let (func, fields) = self.invariant_fn(d, c, inv, &targs);
@@ -61,9 +58,41 @@ impl<'r> Lowerer<'r> {
             let (source, blame) = at.map_or((r.def(d).source.0, inv.span), |span| (cx.source, span));
             let kw = if inv.is_spec { "spec invariant" } else { "invariant" };
             let message = format!("invariant of `{}` failed: {kw} {}", ti.name, crate::fmt::expr_to_string(&inv.expr));
+            let proved = self.proved(inv);
             let l = cx.fresh_typed(IrType::Unit);
             b.push((l, IrType::Unit, IrRhs::ContractCheck { kind: ContractKind::Invariant, cond: holds, message, source, blame, caller: None, spec: inv.is_spec, proved }));
         }
+    }
+
+    fn proved(&self, inv: &Invariant) -> bool {
+        self.invariant_status.get(&inv.expr.id) == Some(&ContractStatus::Proved)
+    }
+
+    /// Whether `inv` is not checked in this build: a `spec` clause in a
+    /// release build, and one that always holds unless `verify-proved` asks
+    /// for it.
+    fn erased(&self, inv: &Invariant) -> bool {
+        inv.is_spec && self.release || self.proved(inv) && !self.verify_proved
+    }
+
+    /// The invariants that the values `ker test` generates for the inputs of
+    /// property `d` keep.
+    pub(super) fn input_invariants(&mut self, cx: &FnCx, d: DefId) -> Vec<CtorInvariants> {
+        let (r, t) = (self.r, self.t);
+        let mut out = Vec::new();
+        for ty in t.prop_invariants.get(&d).into_iter().flatten() {
+            let ty = self.conc(cx, ty);
+            let Ty::Con(TyCon::Adt(tid), targs) = &ty else { continue };
+            let Some(def) = r.ty(*tid).def else { continue };
+            for &c in &r.ty(*tid).ctors {
+                let kept: Vec<&Invariant> = type_invariants(r, def).iter().filter(|inv| !self.erased(inv)).collect();
+                let clauses: Vec<_> = kept.into_iter().map(|inv| self.invariant_fn(def, c, inv, targs)).collect();
+                if !clauses.is_empty() {
+                    out.push(CtorInvariants { ty: self.ir(&ty), tag: r.ctor(c).tag, clauses });
+                }
+            }
+        }
+        out
     }
 
     /// The function that computes the clause `inv` of the type `d` defines at

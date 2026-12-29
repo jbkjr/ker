@@ -706,6 +706,15 @@ pub struct TestDef {
     pub itest: bool,
 }
 
+/// The invariants of data type `ty` that a value made with its constructor
+/// `tag` keeps: each clause's function, and the fields it takes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CtorInvariants {
+    pub ty: IrType,
+    pub tag: u32,
+    pub clauses: Vec<(FnId, Vec<usize>)>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PropDef {
     pub name: String,
@@ -719,6 +728,9 @@ pub struct PropDef {
     /// (`Set`, `Dict`, `SortedDict`) among the inputs, so a generated one is
     /// exactly what the library returns for a generated array.
     pub collections: Vec<(IrType, FnId)>,
+    /// The invariants of the data types among the inputs: `ker test` drops a
+    /// value it made up that breaks one.
+    pub invariants: Vec<CtorInvariants>,
     pub source: u32,
     pub span: Span,
     /// Set when the property checks a trait or effect `law` (v0.4 L1).
@@ -1544,6 +1556,7 @@ impl Program {
     pub fn prop_runs(&self, p: &PropDef) -> Runs<'_> {
         let mut roots = vec![p.func];
         roots.extend(p.collections.iter().map(|(_, f)| *f));
+        roots.extend(p.invariants.iter().flat_map(|i| &i.clauses).map(|(f, _)| *f));
         self.runs(&roots)
     }
 }

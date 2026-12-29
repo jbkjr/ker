@@ -435,6 +435,9 @@ pub struct Typed {
     /// `SortedDict`) inside its inputs, which `ker test` builds with their
     /// `from_array`. The checker required `Ord` of each key type.
     pub prop_collections: HashMap<DefId, Vec<Ty>>,
+    /// Property definition → the types with an invariant inside its inputs:
+    /// `ker test` generates only values that keep it.
+    pub prop_invariants: HashMap<DefId, Vec<Ty>>,
     /// The types that goals were unknown in when an instance proved them
     /// (`a` in `T[Array[a]]`, by `impl T[Array[b]]`), except the variables
     /// that schemes quantify. One still unknown when checking is over selects
@@ -2426,13 +2429,14 @@ impl<'r> Infer<'r> {
     /// What `ker test` needs to generate a property's concrete inputs, as
     /// obligations of the declaration: `Arbitrary` of each parameter type,
     /// and `Ord` of the key type of each `std` collection inside one, which
-    /// is built with its own `from_array`. The run time carries `Fin[n]` as
+    /// is built with its own `from_array`; and the types in one that have an
+    /// invariant. The run time carries `Fin[n]` as
     /// an `Int` and `F16` / `BF16` as an `F32`, so inputs holding them are
     /// refused.
     fn require_generators(&mut self, d: DefId, p: &'r PropDecl, params: &[Ty]) {
         let r = self.r;
         let (Some(arb), Some(ord)) = (r.trait_named("Arbitrary"), r.trait_named("Ord")) else { return };
-        let mut collections: Vec<Ty> = Vec::new();
+        let (mut collections, mut checked): (Vec<Ty>, Vec<Ty>) = (Vec::new(), Vec::new());
         for (prm, t) in p.params.iter().zip(params) {
             let t = self.s.zonk(t);
             let mut vars = Vec::new();
@@ -2448,8 +2452,9 @@ impl<'r> Infer<'r> {
             // not a tensor's elements, nor what a function takes or returns.
             // A collection inside a nested data type (declaration mode) has
             // key types the walk doesn't know, which no list of
-            // `from_array`s covers.
-            let (mut erased, mut keys, mut unbounded) = (None, Vec::new(), None);
+            // `from_array`s covers, and a generic type with an invariant has
+            // arguments no list of its instances covers.
+            let (mut erased, mut keys, mut unbounded, mut unchecked) = (None, Vec::new(), None, None);
             payload::walk(self.out.decls(r), t.clone(), (), |n| match &n.ty {
                 Ty::Con(TyCon::Fin(_) | TyCon::DynFin | TyCon::F16 | TyCon::BF16, _) => {
                     erased.get_or_insert_with(|| n.ty.clone());
@@ -2462,6 +2467,14 @@ impl<'r> Infer<'r> {
                     } else if !collections.contains(&n.ty) {
                         collections.push(n.ty.clone());
                         keys.extend(args.first().cloned());
+                    }
+                    Step::Into
+                }
+                Ty::Con(TyCon::Adt(tid), args) if r.ty(*tid).def.is_some_and(|d| !crate::resolve::type_invariants(r, d).is_empty()) => {
+                    if n.approx && !args.is_empty() {
+                        unchecked.get_or_insert_with(|| r.ty(*tid).name.clone());
+                    } else if !checked.contains(&n.ty) {
+                        checked.push(n.ty.clone());
                     }
                     Step::Into
                 }
@@ -2489,6 +2502,12 @@ impl<'r> Infer<'r> {
                 self.error("E_PROP_GEN", prm.span, msg).hint = Some("Take a simpler input and build the value inside the property.".into());
                 continue;
             }
+            if let Some(ty) = unchecked {
+                let shown = self.show(&t);
+                let msg = format!("`ker test` can't generate {what} of type `{shown}`: it holds a `{ty}`, which has an `invariant`, inside a nested data type, and the type arguments of a generated value that is checked must be known before the run, not grow with the nesting.");
+                self.error("E_PROP_GEN", prm.span, msg).hint = Some("Take a simpler input and build the value inside the property.".into());
+                continue;
+            }
             let site = self.site(prm.id, UseAt::Expr, Role::Dict);
             let w = |tr, ty| Wanted { tr, ty, span: prm.span, source: self.source, def: Some(d), origin: Origin::PropInput(what.clone()), site, spent: Default::default() };
             let mut ws = vec![w(arb, t.clone())];
@@ -2497,6 +2516,9 @@ impl<'r> Infer<'r> {
         }
         if !collections.is_empty() {
             self.out.prop_collections.insert(d, collections);
+        }
+        if !checked.is_empty() {
+            self.out.prop_invariants.insert(d, checked);
         }
     }
 

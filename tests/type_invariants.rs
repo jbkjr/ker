@@ -647,6 +647,100 @@ fn a_condition_that_makes_a_value_is_not_proved() {
 }
 
 // ---------------------------------------------------------------------------
+// The values `ker test` generates
+
+/// `ker test` of `src`: its exit code and its report.
+fn tested(src: &str, args: &[&str]) -> (i32, String) {
+    let t = TempDir::new("props");
+    t.write("t.ker", src);
+    let o = ker(&t.0, &[&["test", "--no-cache"][..], args, &["t.ker"]].concat());
+    (code(&o), format!("{}{}", stdout(&o), stderr(&o)))
+}
+
+#[test]
+fn a_property_gets_values_that_keep_their_invariants() {
+    let src = "\
+struct Pos { n: Int }
+  invariant n > 0
+struct Three { a: Int, b: Int, c: Int }
+  invariant a > 0 and b > 0
+  invariant c > a
+struct Bag[a] { xs: Array[a], cap: Int }
+  invariant len(xs) <= cap
+struct Tree { kids: Array[Tree], n: Int }
+  invariant n > 0
+struct Part { n: Int }
+  invariant 10 % n == 0
+type Shape = Dot | Line(Pos) | Box { w: Pos, h: Pos }
+fn holds(t: Tree) -> Bool { t.n > 0 and len(t.kids) >= 0 }
+test \"one\" (p: Pos) { p.n > 0 }
+test \"inside\" (ps: Array[(Pos, Bool)], o: Option[Pos]) {
+  let kept = match o { Some(p) => p.n > 0, None => true }
+  kept and ps.map(fn(q) { q.0.n > 0 }).fold(true, fn(a, b) { a and b })
+}
+test \"three\" (t: Three) { t.a > 0 and t.b > 0 and t.c > t.a }
+test \"generic\" (b: Bag[Pos], c: Bag[Int]) { len(b.xs) <= b.cap and len(c.xs) <= c.cap and b.xs.map(fn(p) { p.n > 0 }).fold(true, fn(a, b) { a and b }) }
+test \"nested\" (t: Tree) { holds(t) and t.kids.map(holds).fold(true, fn(a, b) { a and b }) }
+test \"may trap\" (p: Part) { 10 % p.n == 0 }
+test \"sum\" (s: Shape) { match s { Dot => true, Line(p) => p.n > 0, Box { w, h } => w.n > 0 and h.n > 0 } }
+";
+    let (code, out) = tested(src, &[]);
+    assert!(code == 0 && out.contains("7 passed, 0 failed"), "{out}");
+}
+
+#[test]
+fn a_counterexample_keeps_the_invariants_of_its_types() {
+    let t = "struct Pos { n: Int }\n  invariant n > 0\ntype S = Zero | One(Pos) | Two { a: Int, p: Pos }\n";
+    for (prop, shrunk) in [
+        ("(p: Pos) { p.n < 5 }", "p = Pos { n: 5 }"),
+        ("(p: Pos) { false }", "p = Pos { n: 1 }"),
+        ("(s: S) { match s { Zero => true, _ => false } }", "s = One(Pos { n: 1 })"),
+        ("(ps: Array[Pos]) { len(ps) < 1 }", "ps = [Pos { n: 1 }]"),
+    ] {
+        let (code, out) = tested(&format!("{t}test \"t\" {prop}\n"), &[]);
+        let last = out.lines().find_map(|l| l.trim().strip_prefix("shrunk (")).and_then(|l| l.split_once("): ")).map(|x| x.1);
+        // A sample may be the smallest one already.
+        let last = last.or_else(|| out.lines().find_map(|l| l.trim().strip_prefix("counterexample:")).map(str::trim));
+        assert!(code == 1 && last == Some(shrunk), "{prop}: expected {shrunk}:\n{out}");
+    }
+}
+
+#[test]
+fn a_property_of_a_type_whose_values_are_rare_gives_up() {
+    let rare = "struct Rare { n: Int, m: Int }\n  invariant n == m * 1000 + 7\ntest \"rare\" (p: Rare) { p.n != 1 }\n";
+    let (code, out) = tested(rare, &[]);
+    assert!(code == 1 && out.contains("gave up generating a value of `Rare`: 100 tries in a row") && out.contains("E_PROP_GEN"), "{out}");
+    let never = "let limit: Int = 0\ntype T = A | B(Int)\n  invariant limit > 0\ntest \"never\" (t: T) { true }\n";
+    let (code, out) = tested(never, &[]);
+    assert!(code == 1 && out.contains("gave up generating a value of `T`: its type's `invariant` never holds"), "{out}");
+}
+
+#[test]
+fn a_property_gets_values_that_break_a_spec_invariant_in_a_release_build_only() {
+    let src = "struct Pos { n: Int }\n  spec invariant n > 0\ntest \"kept\" (p: Pos) { p.n > 0 }\n";
+    let (code, out) = tested(src, &[]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = tested(src, &["--release"]);
+    assert!(code == 1 && out.contains("p = Pos { n: 0 }"), "{out}");
+}
+
+#[test]
+fn a_property_of_a_type_that_grows_as_it_nests() {
+    let grows = |held: &str| {
+        format!("struct Pos {{ n: Int }}\n  invariant n > 0\nstruct Box[a] {{ xs: Array[a], n: Int }}\n  invariant n > 0\ntype Tg[a] = W(a) | O({held}) | D(Tg[Array[a]])\ntest \"held\" (x: Tg[Int]) {{ match x {{ O(p) => p.n > 0, _ => true }} }}\n")
+    };
+    let (code, out) = tested(&grows("Pos"), &[]);
+    assert_eq!(code, 0, "{out}");
+    ok(&grows("{ n: Int }"));
+    let src = grows("Box[a]");
+    let d = rejects(&src, "E_PROP_GEN");
+    assert!(d.message.contains("it holds a `Box`, which has an `invariant`"), "{}", d.message);
+    // One whose arguments are known is no obstacle.
+    let (code, out) = tested(&grows("Box[Bool]"), &[]);
+    assert_eq!(code, 0, "{out}");
+}
+
+// ---------------------------------------------------------------------------
 // Across packages
 
 #[test]
