@@ -1797,11 +1797,6 @@ impl<'a> BodyWalker<'a> {
     }
 
     fn walk_local_fn(&mut self, f: &FnDecl) {
-        if !f.contracts.is_empty() {
-            self.note_unsupported("contract", f.span);
-            return;
-        }
-
         let Some(bty) = self.t.binder_types.get(&f.id).cloned() else {
             self.note_unsupported("missing_binder_type", f.name_span);
             return;

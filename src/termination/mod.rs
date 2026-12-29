@@ -135,10 +135,6 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
                     out.unsupported.push(Unsupported::new("extern_fn", line));
                     continue;
                 }
-                if !f.contracts.is_empty() {
-                    out.unsupported.push(Unsupported::new("contract", line));
-                    continue;
-                }
                 walked_defs.insert(def.id, WalkedDef::Fn(f));
             }
             // Type and row aliases are already expanded into `Typed.written_*`.
