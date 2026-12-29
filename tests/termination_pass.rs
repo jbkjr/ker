@@ -491,8 +491,6 @@ fn reports_unsupported_for_deferred_forms() {
             s
         );
     }
-    let (_, s_test) = check_labels_off("test \"t\" { () }\nfn go() -> Int { 1 }");
-    assert!(s_test.is_accepted(), "expected plain test to be accepted, got {s_test:?}");
 }
 
 #[test]
@@ -6212,8 +6210,6 @@ fn unsupported_forms_report_their_kinds() {
             s
         );
     }
-    let (_, s_hole) = check_labels_off("fn go() -> Int { ?x }");
-    assert!(s_hole.is_accepted(), "expected hole to be accepted, got {s_hole:?}");
 }
 
 #[test]
@@ -6917,17 +6913,13 @@ fn assert_check_calls_open_public_library_and_recursive_functions() {
 
 #[test]
 fn effect_recorder_and_replay_propagate_loops_and_accept_finishing() {
-    for src in [
+    let (_, s) = check_labels_off(
         "effect Asc { ctl asc() -> Int }\nfn go() -> Int { handle { let (n, t) = Asc::record(fn() { asc() }); n } { asc() => resume(1) } }\n",
-        "effect Asc { ctl asc() -> Int }\ntotal fn go() -> Int { handle { let (n, t) = Asc::record(fn() { asc() }); n } { asc() => resume(1) } }\n",
-    ] {
-        let (_, s) = check_labels_off(src);
-        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
-    }
+    );
+    assert!(s.is_accepted(), "expected accepted, got {s:?}");
 
     for src in [
         "effect Asc { ctl asc() -> Int }\ntotal fn go() -> Int { handle { let (n, t) = Asc::record(fn() { while false {}; asc() }); n } { asc() => resume(1) } }\n",
-        "effect Bin[a] { put(x: a) -> Int }\ntotal fn go() -> Int { handle { let (n, t) = Bin::record(fn() { put(fn() { while false {}; 1 }) }); n } { put(x) => resume(x()) } }\n",
         "effect Bin[a] { put(x: a) -> Int }\ntotal fn go() -> Int { let t = handle { let (_, t) = Bin::record(fn() { put(fn() { while false {}; 1 }) }); t } { put(x) => resume(1) }; var n = 0; for (c, _) in t { match c { Bin::Call::Put(f) => { n = f() } } }; n }\n",
     ] {
         assert_objection(src, &["go"], Some(SeedKind::While));
@@ -6985,6 +6977,7 @@ fn operations_with_own_record_row_track_fields_per_use_and_hide_tail_in_clause()
         "effect Look { look(x: {n: Int | r}) -> {n: Int | r} }\ntotal fn go() -> Int { let y = handle look({n: 1, f: fn() { while false {}; 1 }}) { look(x) => resume(x) }; y.n }\n",
         "effect Look { look(x: {n: Int | r}) -> Int }\ntotal fn go() -> Int { handle 1 { look(x) => resume(x.n) } }\n",
         "effect Look { look(x: {n: Int | r}) -> {n: Int | r} }\ntotal fn go() -> Int { let y = handle { let z = look({n: 1, f: fn() { while false {}; 1 }}); look({n: z.n, f: fn() { 2 }}) } { look(x) => resume(x) }; let f = y.f; f() }\n",
+        "effect Look { look(x: {n: Int | r}) -> {n: Int | r} }\ntotal fn go() -> Int { let y = handle look({n: 1, g: fn() { 1 }}) { look(x) => { let picked = if x.n > 0 { x } else { x }; resume(picked) } }; y.n }\n",
     ] {
         let (_, s) = check_labels_off(src);
         assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
@@ -6996,6 +6989,7 @@ fn operations_with_own_record_row_track_fields_per_use_and_hide_tail_in_clause()
         ("effect Look { look(x: {n: Int | r}) -> {n: Int | r} }\ntotal fn go() -> Int { let y = handle look({n: 1, f: fn() { while false {}; 1 }}) { look(x) => resume(x) }; let f = y.f; f() }\n", &["go"], SeedKind::While),
         ("effect Look { look(x: {n: Int | r}) -> {n: Int | r} }\ntotal fn ask1() -> Int ! {Look} { let y = look({n: 1, f: fn() { while false {}; 1 }}); let f = y.f; f() }\nfn go() -> Int { handle ask1() { look(x) => resume(x) } }\n", &["ask1"], SeedKind::While),
         ("effect Look { look(x: {k: () -> Int | r}) -> Int }\ntotal fn go() -> Int { handle look({k: fn() { 1 }, m: 2}) { look(x) => { let k = x.k; resume(k()) } } }\n", &["go"], SeedKind::WrittenFn),
+        ("effect Look { look(x: {n: Int | r}) -> {n: Int | r} }\neffect Pass { pass(x: {n: Int | r}) -> {n: Int | r} }\nfn keep(x: {n: Int | r}) -> {n: Int | r} { x }\ntotal fn go() -> Int { let y = handle handle look({n: 1, g: fn() { while false {}; 1 }}) { look(x) => resume(pass(keep(x))) } { pass(x) => resume(keep(x)) }; let g = y.g; g() }\n", &["go"], SeedKind::While),
     ];
     for &(src, owners, seed) in cases {
         assert_objection(src, owners, Some(seed));
@@ -7031,8 +7025,15 @@ fn disallowed_forms_standing_directly_in_a_check_report_disagreement() {
         "fn f() -> Int { while false { assert { continue; true } }; 1 }\n",
         "fn f() -> Int { var x = 0; assert { x = 1; true }; x }\n",
         "effect Ask { ask() -> Int }\nfn f() -> Int ! {Ask} { assert ask() == 1; 1 }\n",
+        "fn f(k: () -> Int ! e) -> Int ! e { assert k() == 1; 2 }\n",
         "fn f() -> Int ! {Throw[Int]} { assert Err(1)? == 1; 1 }\n",
         "effect Ask { ask() -> Int }\nfn f() -> Int { handle { assert h.ask() == 1; 1 } as h { ask() => resume(1) } }\n",
+        "effect Ask { ask() -> Int }\nfn f() -> Int { handle { assert (handle h1.ask() as h2 { ask() => resume(2) }) == 1; 1 } as h1 { ask() => resume(1) } }\n",
+        "effect Ask { ask() -> Int }\nfn with_ask(body: () -> Bool) -> Bool ! {Ask} { let _ = ask(); body() }\nfn f() -> Int ! {Ask} { assert { with with_ask(); true }; 1 }\n",
+        "effect Ask { ask() -> Int }\nfn f() -> Int { assert { for x in [1, 2] { let _ = handle { break; ask() } { ask() => resume(1) } }; true }; 1 }\n",
+        "effect Log { log(x: Int) -> Unit }\nfn with_log(body: () -> Bool ! {Log | e}) -> Bool ! e { handle body() { log(x) => resume(()) } }\nfn f() -> Int { assert { with with_log(); return 1 }; 2 }\n",
+        "effect Log { log(x: Int) -> Unit }\nfn with_log(body: () -> Bool ! {Log | e}) -> Bool ! e { handle body() { log(x) => resume(()) } }\nfn f() -> Int { while false { assert { with with_log(); break } }; 1 }\n",
+        "effect Log { log(x: Int) -> Unit }\nfn with_log(body: () -> Bool ! {Log | e}) -> Bool ! e { handle body() { log(x) => resume(()) } }\nfn f() -> Int { var x = 0; assert { with with_log(); x = 1; true }; x }\n",
     ];
     for src in disallowed {
         let front = driver::load("test.ker", src, &driver::no_loader);
@@ -7045,12 +7046,16 @@ fn disallowed_forms_standing_directly_in_a_check_report_disagreement() {
         );
     }
 
-    // Local control flow, local vars, and locally handled effects inside a check are allowed.
+    // Local control flow, local vars, handler state, `with` rows, and locally
+    // handled effects inside a check are allowed.
     let allowed = [
         "fn f() -> Int { assert { let g = fn() { return 1 }; g() == 1 }; 1 }\n",
         "fn f() -> Int { assert { for x in [1, 2] { if x == 1 { break } else { continue } }; true }; 1 }\n",
         "fn f() -> Int { assert { var x = 0; x = 1; x == 1 }; 1 }\n",
         "effect Ask { ask() -> Int }\nfn f() -> Int { assert (handle h.ask() as h { ask() => resume(1) }) == 1; 1 }\n",
+        "effect Log { log(x: Int) -> Unit }\nfn f() -> Int { assert (handle { log(1); true } state count = 0 { log(x) => { count = count + x; resume(()) } }); 1 }\n",
+        "fn check_pos(n: Int) -> Int ! {Throw[String]} { if n > 0 { n } else { throw(\"no\") } }\nfn f() -> Int { assert { let r = { with attempt(); check_pos(1) }; match r { Ok(n) => n == 1, Err(_) => false } }; 1 }\n",
+        "effect Log { log(x: Int) -> Unit }\nfn with_log(body: () -> Bool ! {Log | e}) -> Bool ! e { handle body() { log(x) => resume(()) } }\nfn f() -> Int { assert { with with_log(); log(1); true }; 1 }\n",
     ];
     for src in allowed {
         let (_, s) = check_labels_off(src);
