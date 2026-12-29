@@ -1313,8 +1313,8 @@ impl<'a> BodyWalker<'a> {
         self.t.assoc_type(self.r, self.r.trait_named("Index")?, "Val", ty)
     }
 
-    /// The type of the field `name` of a `base`, the type beside
-    /// [`Self::step_field`]'s qualified one.
+    /// The type of the field `name` of a `base`. [`Self::step_field`] gives the
+    /// qualified one and reports a field that is not there.
     fn field_ty(&mut self, base: &Ty, name: &str) -> Option<Ty> {
         match base {
             Ty::Tuple(items) => items.get(name.parse::<usize>().ok()?).cloned(),
@@ -2000,6 +2000,13 @@ impl<'a> BodyWalker<'a> {
 
     /// Meet a trait goal of a use at the type `at`: it is reported if that type
     /// names a function type.
+    ///
+    /// A method is read by its declaration in the trait. That is trusted to hold
+    /// for the library's impls, as the declarations of its functions are, and an
+    /// impl of the program is reported before any body is walked. But a declaration
+    /// knows nothing of the impl that answers a goal, and the use is not linked
+    /// with that impl's head: which function inside `at` a method hands out or
+    /// stores is not followed. A type without a function has none to follow.
     fn meet_goal(&mut self, at: &QTy, span: Span) {
         if at.contains_fn() {
             self.note_unsupported("trait_fn_type", span);
