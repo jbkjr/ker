@@ -1095,6 +1095,7 @@ pub fn any_diverge_label_in_typed(t: &Typed) -> bool {
     };
     t.schemes.values().any(scheme_has_div)
         || t.def_types.values().any(ty_has_div)
+        || t.prop_collections.values().flatten().any(zonked_has_div)
         || t.local_fn_schemes.values().any(scheme_has_div)
         || t.generic_vars.values().flatten().any(zonked_has_div)
         || t.default_generic_vars.values().flatten().any(zonked_has_div)
