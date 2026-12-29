@@ -3779,6 +3779,64 @@ total fn size(l: L) -> Int { match l { E => 0, C(t) => handle { asc() + size(t) 
 }
 
 #[test]
+fn handle_parts_propagate_recursion_nested_body_and_finally_to_resume() {
+    assert_objection(
+        "\
+effect Ask { ctl ask() -> Int }
+trait Run[a] { total fn run(x: a) -> Int }
+impl Run[Int] { fn run(x) { f(x + 1) } }
+fn f(n: Int) -> Int {
+    handle { ask() + run(n) } {
+        ask() => { total fn t() -> Int { resume(1) }; t() }
+    }
+}
+",
+        &["Run.run", "t"],
+        Some(SeedKind::Recursion),
+    );
+    assert_objection(
+        "\
+effect Ask { ctl ask() -> Int }
+fn f(n: Int) -> Int {
+    handle { ask() + f(n) } {
+        ask() => { total fn t() -> Int { resume(1) }; t() }
+    }
+}
+",
+        &["t"],
+        Some(SeedKind::Recursion),
+    );
+    assert_objection(
+        "\
+effect Ask { ctl ask() -> Int }
+effect Sub { ctl sub() -> Int }
+fn f() -> Int {
+    handle {
+        handle { while false {}; sub() + ask() } { sub() => resume(1) }
+    } {
+        ask() => { total fn t() -> Int { resume(1) }; t() }
+    }
+}
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "\
+effect Ask { ctl ask() -> Int }
+fn f() -> Int {
+    handle { ask() } {
+        ask() => { total fn t() -> Int { resume(1) }; t() },
+        finally => { while false {}; () }
+    }
+}
+",
+        &["t"],
+        Some(SeedKind::While),
+    );
+}
+
+#[test]
 fn negative_type_sites_on_clause_and_return_patterns_reach_resume() {
     assert_objection(
         "\
@@ -4185,6 +4243,76 @@ fn go() -> Int { handle { h.put(1) } as h { put(x) => resume(x) } }
 }
 
 #[test]
+fn loop_site_with_absent_handle_part_reports_unsupported() {
+    use ker::infer::{HandlerPart, HandlerPlace, LoopKind};
+
+    let src = "\
+effect Ask { ctl ask() -> Int }
+fn go() -> Int {
+    handle { while false {}; ask() } { ask() => resume(1) }
+}
+";
+    let front = driver::load("test.ker", src, &driver::no_loader);
+    let mut checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+    assert!(
+        termination::check(&checked.resolved, &checked.typed, &checked.sources, true)
+            .unsupported
+            .is_empty()
+    );
+
+    let site = checked
+        .typed
+        .loop_sites
+        .iter_mut()
+        .find(|s| s.source == checked.entry && s.kind == LoopKind::While)
+        .expect("while loop site");
+    let handle = site.part.expect("recorded handle place").handle;
+    let site_line = checked.sources.get(site.source).line_col(site.span.start).line;
+    site.part = Some(HandlerPlace { handle, part: HandlerPart::Finally });
+
+    let res = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+    let kinds: Vec<(&'static str, usize)> =
+        res.unsupported.iter().map(|u| (u.kind, u.line)).collect();
+    assert_eq!(kinds, vec![("handle_part_not_found", site_line)]);
+}
+
+#[test]
+fn handler_within_cycle_reports_unsupported() {
+    use ker::infer::LoopKind;
+
+    let src = "\
+effect Ask { ctl ask() -> Int }
+fn go() -> Int {
+    handle { while false {}; ask() } { ask() => resume(1) }
+}
+";
+    let front = driver::load("test.ker", src, &driver::no_loader);
+    let mut checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+    assert!(
+        termination::check(&checked.resolved, &checked.typed, &checked.sources, true)
+            .unsupported
+            .is_empty()
+    );
+
+    let site = checked
+        .typed
+        .loop_sites
+        .iter()
+        .find(|s| s.source == checked.entry && s.kind == LoopKind::While)
+        .expect("while loop site");
+    let place = site.part.expect("recorded handle place");
+    let site_line = checked.sources.get(site.source).line_col(site.span.start).line;
+    checked.typed.handlers.get_mut(&place.handle).expect("handler info").within = Some(place);
+
+    let res = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+    let kinds: Vec<(&'static str, usize)> =
+        res.unsupported.iter().map(|u| (u.kind, u.line)).collect();
+    assert_eq!(kinds, vec![("handler_within_cycle", site_line)]);
+}
+
+#[test]
 fn adt_effect_row_arg_with_parametric_label_keeps_row_labels() {
     use ker::termination::qty::QArg;
 
@@ -4564,6 +4692,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let (a_int1, la_int1) = mk_label(&mut g, Ty::int());
     // c.amb lists [Int#0, String, Int#1], whereas ambient_row lists [String, Int#0, Int#1].
     let coercion = RowCoercion {
+        effect: eff,
         amb: vec![mk_el(Ty::int()), mk_el(Ty::string()), mk_el(Ty::int())],
         callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(2))],
         has_tail: false,
@@ -4597,6 +4726,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let (a0, la0) = mk_label(&mut g, Ty::int());
     let conv_el = EffectLabel { effect: eff, args: vec![fn_id.clone()], instance: None };
     let coercion = RowCoercion {
+        effect: eff,
         amb: vec![EffectLabel { effect: eff, args: vec![Ty::string()], instance: None }],
         callee: vec![(conv_el, CoercionTarget::Converted(0))],
         has_tail: false,
@@ -4630,6 +4760,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let (a_int0, la_int0) = mk_label(&mut g, Ty::int());
     let (a_int1, la_int1) = mk_label(&mut g, Ty::int());
     let coercion = RowCoercion {
+        effect: eff,
         amb: vec![mk_el(Ty::int()), mk_el(Ty::string())],
         callee: vec![
             (mk_el(Ty::int()), CoercionTarget::Amb(0)),
@@ -4658,6 +4789,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let (a_int, la_int) = mk_label(&mut g, Ty::int());
     let named = EffectLabel { instance: Some(Ty::Rigid(3)), ..mk_el(Ty::int()) };
     let coercion = RowCoercion {
+        effect: eff,
         amb: vec![named, mk_el(Ty::int())],
         callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(1))],
         has_tail: false,
@@ -4677,6 +4809,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let (_, lc0) = mk_label(&mut g, Ty::int());
     let (_, la0) = mk_label(&mut g, Ty::int());
     let entry = RowCoercion {
+        effect: eff,
         amb: vec![mk_el(Ty::int())],
         callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(0))],
         has_tail: false,
@@ -4694,6 +4827,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let (_, lc_int) = mk_label(&mut g, Ty::int());
     let (_, la_str) = mk_label(&mut g, Ty::string());
     let bad_coercion = RowCoercion {
+        effect: eff,
         amb: vec![mk_el(Ty::string())],
         callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(0))],
         has_tail: false,
@@ -6025,41 +6159,7 @@ total fn go() -> Int { handle { run(fn() { put(fn() { while false {}; 1 }) }, fn
 }
 
 #[test]
-fn own_variables_of_an_operation_are_found_place_by_place() {
-    use ker::termination::walk::match_own_vars;
-
-    let int_fn = |row: Ty| Ty::Fn(vec![], Box::new(Ty::int()), Box::new(row));
-    let bin = |arg: Ty, rest: Ty| Ty::RowExt("Bin".into(), vec![arg], Box::new(rest));
-    let tag = |arg: Ty, rest: Ty| Ty::RowExt("Tag".into(), vec![arg], Box::new(rest));
-
-    // `Gen(0)` is the effect's parameter, `Gen(1)` and `Gen(2)` are the operation's.
-    let declared = int_fn(bin(Ty::Gen(2), bin(Ty::Gen(1), Ty::Gen(0))));
-    let recorded = int_fn(bin(Ty::Rigid(7), bin(Ty::Rigid(8), tag(Ty::int(), Ty::RowEmpty))));
-    let mut found = vec![None, None];
-    assert_eq!(match_own_vars(&declared, &recorded, 1, &mut found), Ok(()));
-    assert_eq!(found, vec![Some(Ty::Rigid(8)), Some(Ty::Rigid(7))]);
-
-    // Another label in the place of one that holds a variable of the operation, a
-    // row that ends before it, and another form of type.
-    for other in [
-        int_fn(tag(Ty::int(), bin(Ty::Rigid(8), Ty::RowEmpty))),
-        int_fn(bin(Ty::Rigid(7), Ty::RowEmpty)),
-        Ty::int(),
-    ] {
-        assert_eq!(
-            match_own_vars(&declared, &other, 1, &mut [None, None]),
-            Err("clause_type_mismatch"),
-            "for {other:?}"
-        );
-    }
-
-    // Nothing is lost where the declared type has only the effect's parameter.
-    let effect_only = int_fn(bin(Ty::Gen(0), Ty::RowEmpty));
-    assert_eq!(match_own_vars(&effect_only, &Ty::int(), 1, &mut [None]), Ok(()));
-}
-
-#[test]
-fn clause_whose_recorded_types_are_missing_or_of_another_shape_reports_unsupported() {
+fn clause_with_missing_op_scheme_or_op_vars_reports_unsupported() {
     let src = "\
 effect Q { ctl run(f: () -> b, n: Int) -> b }
 fn go() -> Int { handle { 1 } { run(f, n) => 2 } }
@@ -6081,12 +6181,7 @@ fn go() -> Int { handle { 1 } { run(f, n) => 2 } }
         t.op_schemes.iter_mut().for_each(|scheme| scheme.ty = Ty::int());
     };
     assert_eq!(kinds_after(&int_for_op), vec!["malformed_op_scheme"]);
-    assert_eq!(kinds_after(&|t| t.pat_types.clear()), vec!["missing_pat_type"]);
-    assert_eq!(kinds_after(&|t| t.binder_types.clear()), vec!["missing_binder_type"]);
-    let int_for_fn = |t: &mut ker::infer::Typed| {
-        t.pat_types.values_mut().filter(|ty| matches!(ty, Ty::Fn(..))).for_each(|ty| *ty = Ty::int());
-    };
-    assert_eq!(kinds_after(&int_for_fn), vec!["clause_type_mismatch"]);
+    assert_eq!(kinds_after(&|t| t.clause_op_vars.clear()), vec!["missing_clause_op_vars"]);
 }
 
 #[test]

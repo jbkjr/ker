@@ -434,7 +434,9 @@ impl<'r> Infer<'r> {
         if let Some(v) = skolem {
             self.active_skolems.push((v, n0));
         }
+        self.enter_part(e.id, super::HandlerPart::Body);
         let bt = self.expr(body, None);
+        self.leave_part(Some(body.span));
         if let Some(v) = skolem {
             if let Some(pos) = self.active_skolems.iter().rposition(|(rv, _)| *rv == v) {
                 self.active_skolems.remove(pos);
@@ -460,11 +462,14 @@ impl<'r> Infer<'r> {
                     self.scope.push((*id, name.clone()));
                     let _ = st;
                 }
+                self.enter_part(e.id, super::HandlerPart::Return);
                 self.pat(p, &bt);
                 if !p.is_irrefutable_syntax() {
                     self.irrefutable.push(PendingIrrefutable { pat: p, ty: bt.clone(), ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, div: self.div_ctx(), what: "return clause" });
                 }
                 self.expr(rb, Some(&result));
+                let ret_span = Span::new(p.span.start.min(rb.span.start), p.span.end.max(rb.span.end));
+                self.leave_part(Some(ret_span));
                 self.scope.truncate(mark);
             }
             None => {
@@ -502,6 +507,7 @@ impl<'r> Infer<'r> {
                 op_sks.push(sk.clone());
                 args.push(sk);
             }
+            self.out.clause_op_vars.insert(c.resume_id, op_sks.clone());
             let (ptys, ret_b) = match sc.ty.instantiate(&args) {
                 Ty::Fn(p, rt, _) => (p, *rt),
                 _ => (vec![], Ty::Error),
@@ -511,6 +517,7 @@ impl<'r> Infer<'r> {
                 let msg = format!("The operation `{}` takes {} argument(s), but this clause has {}.", r.op(*o).name, ptys.len(), c.params.len());
                 self.error("E_ARITY", c.op.span, msg);
             }
+            self.enter_part(e.id, super::HandlerPart::Clause(*o));
             for (p, t) in c.params.iter().zip(&ptys) {
                 self.pat(p, t);
                 if !p.is_irrefutable_syntax() {
@@ -536,6 +543,7 @@ impl<'r> Infer<'r> {
             }
             self.active_conts.push(c.resume_id);
             self.expr(&c.body, Some(&result));
+            self.leave_part(Some(c.span));
             self.active_conts.pop();
             if modifier != OpMod::Multi {
                 let region = self.collectors.pop().expect("clause collector");
@@ -573,7 +581,9 @@ impl<'r> Infer<'r> {
                 self.bind(*id, name, st.clone());
             }
             self.collectors.push(Collector { what: "A `finally` clause".into(), depth: self.handled.len(), nest: pos, labels: vec![], tails: vec![] });
+            self.enter_part(e.id, super::HandlerPart::Finally);
             self.expr(&fin.body, None);
+            self.leave_part(Some(fin.span));
             let fin_region = self.collectors.pop().expect("finally collector");
             self.scope.truncate(mark);
             if let Some(b) = body_region {
@@ -652,6 +662,7 @@ impl<'r> Infer<'r> {
             // `Src[Int]` loops at `a = Int`, though its own `a` is apart
             // from `Int`. A type variable in a handler's arguments is left
             // to the data-type rule at the code that takes the value apart.
+            self.enter_part(e.id, super::HandlerPart::Whole);
             if self.out.self_ref_effects.contains(&eff) {
                 let msg = format!("Handling `{}` may not terminate: its operations can hand a function performing `{}` to the code that performs it, so a handler can loop forever.", r.effect(eff).name, r.effect(eff).name);
                 self.require_div(super::LoopKind::SelfRefEffect, &msg, e.span, &format!("do without handling `{}` here", r.effect(eff).name));
@@ -666,10 +677,12 @@ impl<'r> Infer<'r> {
                     div: self.div_ctx(),
                 });
             }
+            self.leave_part(None);
         }
+        let within = self.current_loop_owner().1;
         self.out.handlers.insert(
             e.id,
-            HandlerInfo { effect, effect_args: eff_args, state_ty, body_ty: bt, result_ty: result.clone(), outer_row: outer },
+            HandlerInfo { effect, effect_args: eff_args, state_ty, body_ty: bt, result_ty: result.clone(), outer_row: outer, within },
         );
         self.nest -= 1;
         result

@@ -16,13 +16,13 @@ use std::rc::Rc;
 use crate::ast::*;
 use crate::ids::{CtorId, DefId, OpId, TraitId, TypeId};
 use crate::infer::{
-    LoopOwner, LoopSite, ParamFlow, Target, Typed, WrittenKey, WrittenRow, WrittenTy,
+    HandlerPart, LoopOwner, ParamFlow, Target, Typed, WrittenKey, WrittenRow, WrittenTy,
 };
 use crate::resolve::{DefKind, LocalId, Res, Resolved, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{field_label, label_base, Kind, Pred, Scheme, Ty, TyCon};
 
-use super::graph::{EdgeWhy, Graph, HandlerPart, QId, SeedInfo, SeedKind, SummaryOrigin};
+use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::judge::{CheckKind, OwnerKind};
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, head_ty, identity,
@@ -35,7 +35,7 @@ use super::summary::{
     build_method_summary, build_op_summary, callback_builtin, collect_interface_slots,
     instantiate_summary, CallbackBuiltin, Slot, Summary,
 };
-use super::{is_library_def, Unsupported};
+use super::{is_library_def, LoopSites, Unsupported};
 
 /// Index of a callable record inside one SCC's [`GroupState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -276,10 +276,10 @@ pub struct PreparedCallable {
 /// The seeds of the loop sites recorded for the innermost callable `owner`, in
 /// the order they were recorded.
 fn recorded_seeds<'s>(
-    loop_sites_by_owner: &'s HashMap<LoopOwner, Vec<&LoopSite>>,
+    loop_sites: &'s LoopSites<'_>,
     owner: LoopOwner,
 ) -> impl Iterator<Item = SeedInfo> + 's {
-    loop_sites_by_owner.get(&owner).into_iter().flatten().filter_map(|site| {
+    loop_sites.by_owner.get(&owner).into_iter().flatten().filter_map(|site| {
         let kind = SeedKind::from_loop_kind(site.kind)?;
         Some(SeedInfo { kind, source: site.source, span: site.span })
     })
@@ -300,7 +300,7 @@ pub fn prepare_callable(
     r: &Resolved,
     t: &Typed,
     sources: &SourceMap,
-    loop_sites_by_owner: &HashMap<LoopOwner, Vec<&LoopSite>>,
+    loop_sites: &LoopSites<'_>,
     visited_owners: &mut HashSet<LoopOwner>,
     g: &mut Graph,
 ) -> Result<PreparedCallable, Unsupported> {
@@ -439,7 +439,7 @@ pub fn prepare_callable(
         g.seed(qown, seed);
     }
     if let Some(owner) = spec.loop_owner {
-        for seed in recorded_seeds(loop_sites_by_owner, owner) {
+        for seed in recorded_seeds(loop_sites, owner) {
             g.seed(qown, seed);
         }
     }
@@ -490,8 +490,6 @@ pub struct ResumeInfo {
     pub label_args: QArgs,
     /// Outer effect row of the `handle`, shared with the clauses' `ambient_row`.
     pub outer_row: Rc<ERow>,
-    /// Recorded identities of the operation's own quantified variables in this clause.
-    pub op_own_tys: Vec<Ty>,
 }
 
 /// Target of a check walked by [`BodyWalker::walk_check`], pairing a type
@@ -525,11 +523,10 @@ pub struct BodyWalker<'a> {
     pub source: SourceId,
     pub summaries: &'a mut HashMap<ValueRef, Summary>,
     pub group: &'a mut GroupState,
-    pub loop_sites_by_owner: &'a HashMap<LoopOwner, Vec<&'a LoopSite>>,
+    pub loop_sites: &'a LoopSites<'a>,
     pub visited_owners: &'a mut HashSet<LoopOwner>,
     pub g: &'a mut Graph,
     pub current_callable: Option<CallableId>,
-    pub current_owner: Option<LoopOwner>,
     pub current_handed_in: HashSet<QId>,
     pub active_local_fns: HashMap<CallableId, NodeId>,
     pub gen_map: HashMap<Ty, u32>,
@@ -556,7 +553,7 @@ impl<'a> BodyWalker<'a> {
         source: SourceId,
         summaries: &'a mut HashMap<ValueRef, Summary>,
         group: &'a mut GroupState,
-        loop_sites_by_owner: &'a HashMap<LoopOwner, Vec<&'a LoopSite>>,
+        loop_sites: &'a LoopSites<'a>,
         visited_owners: &'a mut HashSet<LoopOwner>,
         g: &'a mut Graph,
         must_finish: QId,
@@ -569,11 +566,10 @@ impl<'a> BodyWalker<'a> {
             source,
             summaries,
             group,
-            loop_sites_by_owner,
+            loop_sites,
             visited_owners,
             g,
             current_callable: None,
-            current_owner: None,
             current_handed_in: HashSet::new(),
             active_local_fns: HashMap::new(),
             gen_map: HashMap::new(),
@@ -705,7 +701,6 @@ impl<'a> BodyWalker<'a> {
         prep: &PreparedCallable,
     ) {
         let saved_callable = self.current_callable;
-        let saved_owner = self.current_owner;
         let saved_handed_in = self.current_handed_in.clone();
         let saved_ambient = self.ambient;
         let saved_ambient_row =
@@ -747,9 +742,6 @@ impl<'a> BodyWalker<'a> {
         let saved_next_param = self.next_param_idx;
 
         self.current_callable = Some(cid);
-        if let Some(owner) = spec.loop_owner {
-            self.current_owner = Some(owner);
-        }
         for slot in &self.group.callables[cid.0].slots {
             if slot.takes {
                 self.current_handed_in.insert(slot.q);
@@ -807,7 +799,6 @@ impl<'a> BodyWalker<'a> {
             }
         }
         self.current_callable = saved_callable;
-        self.current_owner = saved_owner;
         self.current_handed_in = saved_handed_in;
         self.ambient = saved_ambient;
         self.ambient_row = saved_ambient_row;
@@ -844,7 +835,7 @@ impl<'a> BodyWalker<'a> {
             self.r,
             self.t,
             self.sources,
-            self.loop_sites_by_owner,
+            self.loop_sites,
             self.visited_owners,
             self.g,
         ) {
@@ -3000,60 +2991,16 @@ impl<'a> BodyWalker<'a> {
         scheme
     }
 
-    /// What each type variable that `op` has of its own stands for in one clause,
-    /// as a recorded identity, in the order of the scheme.
-    ///
-    /// They are found by walking the declared operand and result types beside the
-    /// types recorded for the clause's patterns and for the parameter of `resume`
-    /// (`match_own_vars`). A variable met in none of them is in no label that the
-    /// clause reads, so nothing asks what it stands for, and it gets `Unit`.
-    /// Returns `None` if this reported an `Unsupported`.
-    fn clause_op_tys(&mut self, op: OpId, clause: &OpClause) -> Option<Vec<Ty>> {
-        let scheme = self.op_scheme(op, clause.span)?;
-        let effect_params = self.r.effect(self.r.op(op).effect).param_kinds.len();
-        let own_count = scheme.kinds.len().saturating_sub(effect_params);
-        let mut found: Vec<Option<Ty>> = vec![None; own_count];
-        if found.is_empty() {
-            return Some(Vec::new());
-        }
-        let Ty::Fn(operands, result, _) = &scheme.ty else {
-            self.note_unsupported("malformed_op_scheme", clause.span);
-            return None;
-        };
-        let mut pairs: Vec<(&Ty, &Ty)> = Vec::with_capacity(operands.len() + 1);
-        for (declared, pat) in operands.iter().zip(&clause.params) {
-            let Some(recorded) = self.t.pat_types.get(&pat.id) else {
-                self.note_unsupported("missing_pat_type", pat.span);
-                return None;
-            };
-            pairs.push((declared, recorded));
-        }
-        let resumed_with = match self.t.binder_types.get(&clause.resume_id) {
-            Some(Ty::Fn(params, _, _)) => params.first(),
-            _ => None,
-        };
-        let Some(recorded) = resumed_with else {
-            self.note_unsupported("missing_binder_type", clause.span);
-            return None;
-        };
-        pairs.push((result.as_ref(), recorded));
-        for (declared, recorded) in pairs {
-            if let Err(kind) = match_own_vars(declared, recorded, effect_params, &mut found) {
-                self.note_unsupported(kind, clause.span);
-                return None;
+    /// What each type variable that an operation has of its own stands for in
+    /// the clause with `resume_id`, from [`Typed::clause_op_vars`].
+    fn clause_op_vars(&mut self, resume_id: NodeId, span: Span) -> Option<&'a [Ty]> {
+        match self.t.clause_op_vars.get(&resume_id) {
+            Some(vars) => Some(vars.as_slice()),
+            None => {
+                self.note_unsupported("missing_clause_op_vars", span);
+                None
             }
         }
-        let ctx = QualCtx {
-            r: self.r,
-            t: self.t,
-            gen_map: &self.gen_map,
-            must_finish: self.must_finish,
-            source: self.source,
-            span: clause.span,
-            line: self.line(clause.span),
-            decl_args: None,
-        };
-        Some(found.into_iter().map(|ty| ty.map_or_else(Ty::unit, |ty| ctx.recorded(&ty))).collect())
     }
 
     /// Build declaration arguments for an operation's scheme as seen from a
@@ -3062,7 +3009,7 @@ impl<'a> BodyWalker<'a> {
     /// fresh row nodes (unseeded in an operand, directed into the holding
     /// function's sink in a `resume` result) for effect rows, or empty record
     /// rows (no further fields) for record rows, paired with `op_own_tys`,
-    /// which has one type for each of them (`clause_op_tys`).
+    /// which has one type for each of them ([`Typed::clause_op_vars`]).
     fn op_clause_decl_args(
         &mut self,
         op: OpId,
@@ -3094,9 +3041,9 @@ impl<'a> BodyWalker<'a> {
 
     /// The types of the operands of `op` as its clause sees them: the declared
     /// ones, at the clause's own `label_args` for the effect's parameters and at
-    /// `op_own_tys` for the operation's own variables. This is the only place a
-    /// clause's operand types are read. Returns `None` if that reported an
-    /// `Unsupported`.
+    /// `op_own_tys` (from [`Typed::clause_op_vars`]) for the operation's own
+    /// variables. This is the only place a clause's operand types are read.
+    /// Returns `None` if that reported an `Unsupported`.
     fn read_op_clause_params(
         &mut self,
         op: OpId,
@@ -3130,43 +3077,45 @@ impl<'a> BodyWalker<'a> {
 
     /// Make one node for each of `parts`, meaning "running this part of the
     /// `handle` may loop", with an edge into the `handle`'s own node `handler`
-    /// and a seed for each loop site recorded inside the part's span.
-    ///
-    /// Inference records a loop site under the callable around it and says
-    /// nothing about handlers, so the site's span decides which part it is in.
-    /// That relies on three things:
-    /// - A part's span covers its patterns, where a site can lie as well.
-    /// - A site in a callable nested in the part has another owner. It is not
-    ///   looked at here, and counts where that callable is called.
-    /// - All parts of a `handle` that the compiler wrote may have one span, so
-    ///   a site with exactly a part's span lies in it, and a site in several
-    ///   parts seeds each.
+    /// and a seed for each loop site recorded in `handle_id` (seeding `handler`
+    /// itself for [`HandlerPart::Whole`]).
     ///
     /// The sites are taken in the order they were recorded, whatever part they
     /// are in: of loops equally far away, the first one seeded is reported.
+    /// A recorded part that matches no node in `parts` reports
+    /// `handle_part_not_found` as a safety net; no program is known to reach it.
     fn handler_parts(
         &mut self,
+        handle_id: NodeId,
         handler: QId,
         parts: &[(HandlerPart, Span)],
     ) -> HashMap<HandlerPart, QId> {
-        let nodes: Vec<QId> = parts
+        let map: HashMap<HandlerPart, QId> = parts
             .iter()
             .map(|&(part, span)| {
                 let node = self.g.fresh();
                 self.g.edge(node, handler, EdgeWhy::HandlerPart(part, span));
-                node
+                (part, node)
             })
             .collect();
-        if let Some(owner) = self.current_owner {
-            for seed in recorded_seeds(self.loop_sites_by_owner, owner) {
-                for (&node, &(_, span)) in nodes.iter().zip(parts) {
-                    if span_contains(span, seed.span) {
-                        self.g.seed(node, seed);
+        if let Some(entries) = self.loop_sites.by_handle.get(&handle_id) {
+            for &(part, site) in entries {
+                let Some(kind) = SeedKind::from_loop_kind(site.kind) else {
+                    continue;
+                };
+                let target = match part {
+                    HandlerPart::Whole => Some(handler),
+                    other => map.get(&other).copied(),
+                };
+                match target {
+                    Some(node) => {
+                        self.g.seed(node, SeedInfo { kind, source: site.source, span: site.span });
                     }
+                    None => self.note_unsupported("handle_part_not_found", site.span),
                 }
             }
         }
-        parts.iter().map(|&(part, _)| part).zip(nodes).collect()
+        map
     }
 
     /// Run `walk` with the node `part` of a `handle` as the ambient.
@@ -3278,20 +3227,10 @@ impl<'a> BodyWalker<'a> {
         );
         parts.extend(ret_span.map(|span| (HandlerPart::Return, span)));
         parts.extend(h.finally.as_ref().map(|fin| (HandlerPart::Finally, fin.span)));
-        let parts = self.handler_parts(h_node, &parts);
+        let parts = self.handler_parts(e.id, h_node, &parts);
 
         if self.unsupported.len() > prev_unsup {
             return QTy::Plain;
-        }
-
-        // Handling an effect that can carry itself is recorded as a loop of the
-        // whole `handle`.
-        if let Some(owner) = self.current_owner {
-            for seed in recorded_seeds(self.loop_sites_by_owner, owner) {
-                if seed.kind == SeedKind::SelfRefEffect && seed.span == e.span {
-                    self.g.seed(h_node, seed);
-                }
-            }
         }
 
         // Bind every name the `handle` brings into scope. Where a name can be
@@ -3323,11 +3262,7 @@ impl<'a> BodyWalker<'a> {
             self.env.insert(state_id, cell);
         }
         let outer_row = Rc::clone(self.ambient_row.row());
-        let mut clause_own_tys: Vec<Vec<Ty>> = Vec::with_capacity(h.clauses.len());
-        for (c, &op) in h.clauses.iter().zip(&clause_ops) {
-            let Some(own_tys) = self.clause_op_tys(op, c) else {
-                return QTy::Plain;
-            };
+        for c in &h.clauses {
             self.resume_handlers.insert(
                 c.resume_id,
                 ResumeInfo {
@@ -3335,10 +3270,8 @@ impl<'a> BodyWalker<'a> {
                     ret: r_qty.clone(),
                     label_args: handler_label_args.clone(),
                     outer_row: Rc::clone(&outer_row),
-                    op_own_tys: own_tys.clone(),
                 },
             );
-            clause_own_tys.push(own_tys);
         }
 
         let body_row = match info.effect {
@@ -3423,12 +3356,15 @@ impl<'a> BodyWalker<'a> {
         // handler's label is handed over as one more operand, so that this too
         // reaches the clause as an input, by the same rule as every argument of a
         // call.
-        for ((c, &op), own_tys) in h.clauses.iter().zip(&clause_ops).zip(&clause_own_tys) {
+        for (c, &op) in h.clauses.iter().zip(&clause_ops) {
             // Taken before the clause's label arguments are made, so that they
             // count as the clause's own inputs and not as captured nodes.
             let capture_mark = self.g.len();
             let Some(label_args) = self.qualify_label_args(&info.effect_args, param_kinds, c.span)
             else {
+                continue;
+            };
+            let Some(own_tys) = self.clause_op_vars(c.resume_id, c.span) else {
                 continue;
             };
             let Some(mut param_qtys) = self.read_op_clause_params(op, &label_args, own_tys, c.span)
@@ -3492,10 +3428,11 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("unknown_resume", span);
             return None;
         };
+        let op_own_tys = self.clause_op_vars(resume_id, span)?;
         let decl_args = self.op_clause_decl_args(
             op,
             &info.label_args,
-            &info.op_own_tys,
+            op_own_tys,
             Some(self.must_finish),
             span,
         )?;
@@ -3752,61 +3689,6 @@ pub fn check_scheme_goals(
 /// labels are linked in both directions, as where two rows meet.
 fn label_value(label: ELabel) -> QTy {
     QTy::Con { con: TyCon::Cap(label.effect), args: label.args }
-}
-
-/// Walk the type `declared` in the scheme of an operation beside the type
-/// `recorded` for the same place in a clause, and note in `found` what each
-/// variable of the operation's own (`Gen(i)` with `i >= effect_params`) stands for.
-///
-/// The two have one shape, label by label in the same order, because the recorded
-/// type is the declared one with something put in for its variables: the effect's
-/// arguments, and for the operation's own variables one rigid variable each in the
-/// whole clause. So every place of a variable shows the same type, and the first
-/// is as good as any. Where the shapes differ and `declared` has a variable of the
-/// operation there, it would be lost: `clause_type_mismatch`.
-pub fn match_own_vars(
-    declared: &Ty,
-    recorded: &Ty,
-    effect_params: usize,
-    found: &mut [Option<Ty>],
-) -> Result<(), &'static str> {
-    let own = |i: u32| (i as usize).checked_sub(effect_params);
-    let mut all = |ds: &[Ty], rs: &[Ty]| {
-        ds.iter().zip(rs).try_for_each(|(d, r)| match_own_vars(d, r, effect_params, found))
-    };
-    match (declared, recorded) {
-        (Ty::Gen(i), _) => {
-            if let Some(place) = own(*i).and_then(|j| found.get_mut(j)) {
-                place.get_or_insert_with(|| recorded.clone());
-            }
-            Ok(())
-        }
-        (Ty::Tuple(ds), Ty::Tuple(rs)) if ds.len() == rs.len() => all(ds, rs),
-        (Ty::Con(dc, ds), Ty::Con(rc, rs)) if dc == rc && ds.len() == rs.len() => all(ds, rs),
-        (Ty::Fn(dp, dr, de), Ty::Fn(rp, rr, re)) if dp.len() == rp.len() => {
-            all(dp, rp)?;
-            match_own_vars(dr, rr, effect_params, found)?;
-            match_own_vars(de, re, effect_params, found)
-        }
-        (Ty::Record(d), Ty::Record(r)) => match_own_vars(d, r, effect_params, found),
-        (Ty::RowExt(dl, ds, dr), Ty::RowExt(rl, rs, rr)) if dl == rl && ds.len() == rs.len() => {
-            all(ds, rs)?;
-            match_own_vars(dr, rr, effect_params, found)
-        }
-        _ => {
-            let mut loses_own = false;
-            declared.walk(&mut |t| loses_own |= matches!(t, Ty::Gen(i) if own(*i).is_some()));
-            if loses_own {
-                Err("clause_type_mismatch")
-            } else {
-                Ok(())
-            }
-        }
-    }
-}
-
-fn span_contains(outer: Span, inner: Span) -> bool {
-    outer.start <= inner.start && inner.end <= outer.end
 }
 
 fn is_prelude_dict(r: &Resolved, tid: TypeId) -> bool {
