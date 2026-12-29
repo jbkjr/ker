@@ -577,9 +577,9 @@ impl From<Goal> for WorkGoal {
 
 /// Flow direction from a constructor's declared field into the part goal for a
 /// derived structural trait `tr`: `Dir::Forward` when methods only take values
-/// of the type ([`on_parts`]), `Dir::Back` when methods only return values of
-/// the type (`Arbitrary`), and `Dir::Both` when a trait both takes and gives
-/// values of the type.
+/// of the type ([`on_parts`]) and `Dir::Back` when methods only return values
+/// of the type (`Arbitrary`). The final `Dir::Both` arm is a net for a
+/// structural trait that both takes and gives values of the type.
 fn derived_part_dir(r: &Resolved, tr: TraitId) -> Dir {
     if on_parts(r, tr) {
         return Dir::Forward;

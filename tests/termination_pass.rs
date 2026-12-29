@@ -11103,6 +11103,17 @@ total fn u(n: M[P[() -> Int]]) -> String { show(n) }
 total fn v(n: (Tensor[Float, P[() -> Int]], Int)) -> Bool { n == n }
 ",
     );
+    let tensor_elem = |fn_ty: &str| {
+        format!(
+            "\
+type W[t] = W(t)
+impl Show[W[total () -> Int]] {{ fn show(x) {{ \"w\" }} }}
+total fn u(t: Tensor[W[{fn_ty}], Fin[3]]) -> String {{ show(t) }}
+"
+        )
+    };
+    assert_objection(&tensor_elem("() -> Int"), &["u"], Some(SeedKind::WrittenFn));
+    assert_accepted(&tensor_elem("total () -> Int"));
 }
 
 #[test]
