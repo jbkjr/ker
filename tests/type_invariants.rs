@@ -738,14 +738,107 @@ fn a_counterexample_keeps_the_invariants_of_its_types() {
     }
 }
 
+/// Three types, each of which counts the values of the one before.
+const BOOK: &str = "struct Row { n: Int, cells: Array[Int] }\n  invariant len(cells) == n\nstruct Table { rows: Array[Row], h: Int }\n  invariant len(rows) == h\nstruct Book { tables: Array[Table], k: Int }\n  invariant len(tables) == k";
+
+#[test]
+fn a_property_gets_values_whose_parts_keep_invariants_too() {
+    let all = "total fn all(xs: Array[Bool]) -> Bool { xs.fold(true, fn(a, b) { a and b }) }\n";
+    let book = format!("{BOOK}\n{all}fn row(r: Row) -> Bool {{ len(r.cells) == r.n }}\nfn table(t: Table) -> Bool {{ len(t.rows) == t.h and all(t.rows.map(row)) }}\ntest \"t\" (b: Book) {{ len(b.tables) == b.k and all(b.tables.map(table)) }}\n");
+    let few_kids = format!("struct Rose {{ val: Int, kids: Array[Rose] }}\n  invariant len(kids) <= 3\n{all}total fn kept(r: Rose) -> Bool {{ len(r.kids) <= 3 and all(r.kids.map(fn(k) {{ kept(k) }})) }}\ntest \"t\" (r: Rose) {{ kept(r) }}\n");
+    let counts_kids = format!("struct Node {{ n: Int, kids: Array[Node] }}\n  invariant n == len(kids)\n{all}total fn kept(t: Node) -> Bool {{ t.n == len(t.kids) and all(t.kids.map(fn(k) {{ kept(k) }})) }}\ntest \"t\" (t: Node) {{ kept(t) }}\n");
+    let keeps_size = "\
+type Tree = Leaf | Fork(Cell)
+struct Cell { size: Int, l: Tree, r: Tree }
+  invariant size == 1 + size_of(l) + size_of(r)
+total fn size_of(t: Tree) -> Int { match t { Leaf => 0, Fork(c) => c.size } }
+total fn count(t: Tree) -> Int { match t { Leaf => 0, Fork(Cell { l, r, .. }) => 1 + count(l) + count(r) } }
+total fn kept(t: Tree) -> Bool { match t { Leaf => true, Fork(Cell { size, l, r }) => size == 1 + count(l) + count(r) and kept(l) and kept(r) } }
+test \"t\" (t: Tree) { kept(t) }
+";
+    let sorted = "\
+struct Link { v: Int, next: Option[Link] }
+  invariant match next { None => true, Some(Link { v: w, .. }) => v <= w }
+total fn kept(l: Link) -> Bool { match l { Link { next: None, .. } => true, Link { v, next: Some(m) } => v <= m.v and kept(m) } }
+test \"t\" (l: Link) { kept(l) }
+";
+    // Few fields make a `Mat`, and a `Net` holds as many as it says.
+    let net = "\
+struct Mat { rows: Int, cols: Int, data: Array[Float] }
+  invariant rows > 0 and cols > 0 and len(data) == rows * cols
+struct Net { layers: Array[Mat], n: Int }
+  invariant n > 0 and len(layers) == n
+test \"t\" (n: Net) { n.n > 0 and len(n.layers) == n.n and n.layers.map(fn(m) { len(m.data) == m.rows * m.cols }).fold(true, fn(a, b) { a and b }) }
+";
+    // Small fields never make a `Long`, and thirty take too many tries.
+    let long = "\
+struct Long { n: Int, xs: Array[Int] }
+  invariant n >= 12 and len(xs) == n
+total fn kept(l: Long) -> Bool { l.n >= 12 and len(l.xs) == l.n }
+test \"t\" (a: Long, b: Long, ls: Array[Long]) { kept(a) and kept(b) and ls.map(kept).fold(true, fn(x, y) { x and y }) }
+";
+    // Trees that took many tries leave some for the ones around them.
+    let search = "\
+type Tree = Leaf | Fork(Cell)
+struct Cell { l: Tree, key: Int, r: Tree, h: Int }
+  invariant h == 1 + larger(height(l), height(r)) and height(l) - height(r) <= 1 and height(r) - height(l) <= 1
+  spec invariant below(l, key) and above(r, key)
+total fn larger(a: Int, b: Int) -> Int { if a > b { a } else { b } }
+total fn height(t: Tree) -> Int { match t { Leaf => 0, Fork(c) => c.h } }
+total fn below(t: Tree, k: Int) -> Bool { match t { Leaf => true, Fork(Cell { l, key, r, .. }) => key < k and below(l, k) and below(r, k) } }
+total fn above(t: Tree, k: Int) -> Bool { match t { Leaf => true, Fork(Cell { l, key, r, .. }) => key > k and above(l, k) and above(r, k) } }
+total fn deep(t: Tree) -> Int { match t { Leaf => 0, Fork(Cell { l, r, .. }) => 1 + larger(deep(l), deep(r)) } }
+total fn kept(t: Tree) -> Bool { match t { Leaf => true, Fork(Cell { l, key, r, h }) => h == deep(t) and below(l, key) and above(r, key) and kept(l) and kept(r) } }
+struct Three { a: Tree, b: Tree, c: Tree }
+test \"t\" (t: Three) { kept(t.a) and kept(t.b) and kept(t.c) }
+";
+    for src in [&book, &few_kids, &counts_kids, keeps_size, sorted, net, long, search] {
+        for seed in ["1", "42"] {
+            let (code, out) = tested(src, &["--seed", seed]);
+            assert!(code == 0 && out.contains("1 passed, 0 failed"), "seed {seed}:\n{src}\n{out}");
+        }
+    }
+}
+
+#[test]
+fn a_property_that_fails_shows_a_value_whose_parts_keep_invariants_too() {
+    let (code, out) = tested(&format!("{BOOK}\ntest \"t\" (b: Book) {{ b.k < 1 or b.tables[0].h != 1 }}\n"), &["--seed", "1"]);
+    assert!(code == 1 && out.contains("returned false") && out.contains("Table { rows: [Row { n: "), "{out}");
+}
+
+#[test]
+fn a_property_of_a_type_whose_nested_values_are_rare_gives_up() {
+    // No `k` is found that keeps the last clause, however often the tables
+    // that keep theirs are generated again.
+    let src = format!("total fn odd(k: Int) -> Bool {{ k * 7919 % 1000003 == 5 and k % 1009 == 7 }}\n{BOOK} and odd(k)\ntest \"t\" (b: Book) {{ b.k > 0 }}\n");
+    for seed in ["1", "42"] {
+        let (code, out) = tested(&src, &["--seed", seed]);
+        assert!(code == 1 && out.contains("gave up generating a value of `Book`: after 1000 tries, the `invariant` of `") && out.contains("E_PROP_GEN"), "seed {seed}:\n{out}");
+    }
+}
+
+#[test]
+fn a_property_does_not_pass_without_the_values_that_are_rare() {
+    // Each property is false, and holds for the inputs that have no `Rare`.
+    let rare = "struct Rare { n: Int }\n  invariant n * 7919 % 1000003 == 5 and n % 1009 == 7\nstruct Held { rs: Array[Rare], k: Int }\n";
+    for (ty, none) in [("Array[Rare]", "len(x) == 0"), ("Option[Rare]", "x == None"), ("Held", "len(x.rs) == 0"), ("Dict[Int, Rare]", "len(x) == 0")] {
+        let src = format!("{rare}test \"none\" (x: {ty}) {{ {none} }}\n");
+        for seed in ["1", "42"] {
+            let (code, out) = tested(&src, &["--seed", seed]);
+            let gave_up = format!("gave up generating a value of `{ty}`: after 1000 tries, the `invariant` of `Rare` is still broken");
+            assert!(code == 1 && out.contains(&gave_up) && out.contains("E_PROP_GEN"), "seed {seed}:\n{src}\n{out}");
+        }
+    }
+}
+
 #[test]
 fn a_property_of_a_type_whose_values_are_rare_gives_up() {
     let rare = "struct Rare { n: Int, m: Int }\n  invariant n == m * 1000 + 7\ntest \"rare\" (p: Rare) { p.n != 1 }\n";
     let (code, out) = tested(rare, &[]);
-    assert!(code == 1 && out.contains("gave up generating a value of `Rare`: 1000 tries in a row") && out.contains("E_PROP_GEN"), "{out}");
+    assert!(code == 1 && out.contains("gave up generating a value of `Rare`: after 1000 tries, the `invariant` of `Rare` is still broken") && out.contains("E_PROP_GEN"), "{out}");
     let never = "let limit: Int = 0\ntype T = A | B(Int)\n  invariant limit > 0\ntest \"never\" (t: T) { true }\n";
     let (code, out) = tested(never, &[]);
-    assert!(code == 1 && out.contains("gave up generating a value of `T`: its type's `invariant` never holds"), "{out}");
+    assert!(code == 1 && out.contains("gave up generating a value of `T`: the `invariant` of `T` never holds"), "{out}");
 }
 
 #[test]

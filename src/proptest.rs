@@ -316,8 +316,12 @@ fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, in_
     while accepted < samples && attempts_total < max_attempts {
         let size = ((attempts_total as u64 * 31) / samples as u64).min(MAX_SIZE.into()) as u32;
         attempts_total += 1;
-        let mut gen = Gen { m, rng: &mut rng, depth: 0, inhabit: &inhabit, prop: p, trap: None };
-        let args: Result<Vec<Value<'p>>, String> = p.params.iter().map(|t| gen.gen(t, size)).collect();
+        let mut gen = Gen { m, rng: &mut rng, depth: 0, input: &IrType::Unit, tries: 0, inhabit: &inhabit, prop: p, trap: None };
+        let inputs = p.params.iter().map(|t| {
+            (gen.input, gen.tries) = (t, 0);
+            gen.gen(t, size)
+        });
+        let args: Result<Vec<Value<'p>>, String> = inputs.collect();
         let args = match args {
             Ok(a) => a,
             Err(msg) => {
@@ -446,12 +450,17 @@ const STRING_ALPHABET: &[char] = &[
 ];
 const STRING_EXOTIC: &[char] = &['é', 'λ', 'ß', '中', '🙂', '\n', '\t'];
 
-/// How many values in a row that break their type's invariant are generated
-/// before giving up.
+/// How many times one input may break an invariant before the property gives
+/// up. All the values the input holds count together, so this bounds the work
+/// for one input whatever its type: between two broken clauses, the fields of
+/// one value at most are generated again. No smaller input is taken when they
+/// run out: it could lack the very value that can't be made (an empty array of
+/// them, a `None`), and the property would pass without having seen one.
 const GEN_TRIES: u32 = 1000;
 
-/// How many of those tries it takes their size to grow to [`MAX_SIZE`].
-const GROW_TRIES: u32 = 100;
+/// The fields of a value that hold invariants of their own are kept for as
+/// many tries as they took to make, and this many more.
+const KEEP_TRIES: u32 = 5;
 
 /// The clauses that a value made with constructor `tag` of `ty` keeps, each
 /// with the fields it takes.
@@ -470,6 +479,10 @@ struct Gen<'p, 'r, 'h> {
     m: &'r mut Machine<'p, 'h>,
     rng: &'r mut SplitMix64,
     depth: u32,
+    /// The type of the input being generated.
+    input: &'p IrType,
+    /// How many clauses the input has broken so far.
+    tries: u32,
     inhabit: &'r Inhabit<'p>,
     /// The property, which knows the `from_array` that builds each
     /// collection type and the invariants of the types generated.
@@ -478,17 +491,17 @@ struct Gen<'p, 'r, 'h> {
     trap: Option<EvalError>,
 }
 
-/// Whether values of `t` can contain a value of the ADT `idx`, directly or
-/// through other ADTs' constructor fields (mutual recursion).
-fn type_reaches(prog: &Program, t: &IrType, idx: TypeIdx) -> bool {
+/// Whether `found` holds for `t` or for a type that a value of `t` can hold,
+/// directly or through other ADTs' constructor fields.
+fn holds_type(prog: &Program, t: &IrType, mut found: impl FnMut(&IrType) -> bool) -> bool {
     let mut seen: HashSet<TypeIdx> = HashSet::new();
     let mut stack: Vec<&IrType> = vec![t];
     while let Some(t) = stack.pop() {
+        if found(t) {
+            return true;
+        }
         match t {
             IrType::Adt(i, args) => {
-                if *i == idx {
-                    return true;
-                }
                 stack.extend(args.iter());
                 if seen.insert(*i) {
                     if let Some(td) = prog.types.get(i.index()) {
@@ -507,6 +520,12 @@ fn type_reaches(prog: &Program, t: &IrType, idx: TypeIdx) -> bool {
         }
     }
     false
+}
+
+/// Whether values of `t` can contain a value of the ADT `idx` (mutual
+/// recursion).
+fn type_reaches(prog: &Program, t: &IrType, idx: TypeIdx) -> bool {
+    holds_type(prog, t, |t| matches!(t, IrType::Adt(i, _) if *i == idx))
 }
 
 /// The program's own copy of a record label (values borrow labels from the
@@ -679,6 +698,12 @@ fn type_rank(ranks: &HashMap<String, (IrType, Vec<Option<u32>>)>, t: &IrType) ->
 }
 
 impl<'p> Gen<'p, '_, '_> {
+    /// Whether a value of `t` can contain one whose type has an invariant.
+    fn checked(&self, t: &IrType) -> bool {
+        let has = |t: &IrType| self.prop.invariants.iter().any(|c| matches!((&c.ty, t), (IrType::Adt(i, _), IrType::Adt(j, _)) if i == j));
+        !self.prop.invariants.is_empty() && holds_type(self.m.prog, t, has)
+    }
+
     fn gen(&mut self, ty: &IrType, size: u32) -> Result<Value<'p>, String> {
         let prog = self.m.prog;
         if self.depth > GEN_MAX_DEPTH {
@@ -765,8 +790,14 @@ impl<'p> Gen<'p, '_, '_> {
             IrType::Array(t) => {
                 let len = if self.depth > 6 || !self.inhabit.finite(t) { 0 } else { self.rng.below(size.min(32) as u64 + 1) };
                 self.depth += 1;
+                let before = self.tries;
                 let mut xs = Vec::with_capacity(len as usize);
                 for _ in 0..len {
+                    // Once they took more than half as many tries as are left
+                    // for the rest of the input, there are enough of them.
+                    if self.tries - before > (GEN_TRIES - self.tries) / 2 {
+                        break;
+                    }
                     xs.push(self.gen(t, size)?);
                 }
                 self.depth -= 1;
@@ -834,25 +865,60 @@ impl<'p> Gen<'p, '_, '_> {
             let fsize = if type_reaches(prog, &ft, idx) { size.saturating_sub(1) / r } else { size };
             s.gen(&ft, fsize)
         };
+        let ty = IrType::Adt(idx, args.to_vec());
+        // With half of the tries used up, the fields of what is still to be
+        // made start small, so that the values around it get their tries.
+        let size = if self.tries > GEN_TRIES / 2 && self.checked(&ty) { 0 } else { size };
+        let before = self.tries;
         let mut fields = Vec::with_capacity(ctor.fields.len());
         for i in 0..ctor.fields.len() {
             fields.push(field(self, i, size)?);
         }
-        // Only the fields that a broken clause takes are generated again, at
-        // growing sizes: few small values may keep it (`a > 0 and b > 0`).
-        let ty = IrType::Adt(idx, args.to_vec());
+        // A broken clause has only the fields it takes generated again, and
+        // first those that hold no invariant, with the others as they are:
+        // the others took tries of their own, which would multiply with each
+        // level of nesting if every try of this value made them again. They
+        // are kept for as many tries as they took (and a few more, but no more
+        // than a quarter of those that are left), so the levels add up: a
+        // count has the time to match an array that was hard to make, and an
+        // empty array that no index fits is soon dropped.
+        // Then all of the fields are generated again, at half the size, since
+        // small values keep more clauses, and once that is 1, at sizes that
+        // grow, for the clauses that small values can't keep.
         let clauses = clauses(self.prop, &ty, choice);
-        let mut tries = 1;
+        let (mut size, mut largest) = (size, size);
+        let (mut cost, mut tries) = (self.tries - before, 0);
         while let Some(takes) = broken(self.m, clauses, &fields) {
-            if tries == GEN_TRIES || takes.is_empty() {
-                let shown = type_name(prog, &ty);
-                let broke = if takes.is_empty() { "its type's `invariant` never holds".to_string() } else { format!("{tries} tries in a row broke its type's `invariant`") };
-                return Err(format!("`prop` gave up generating a value of `{shown}`: {broke}. Take the fields as inputs, and make the `{shown}` inside the property from ones that keep it."));
+            if self.tries == GEN_TRIES || takes.is_empty() {
+                let (input, shown) = (type_name(prog, self.input), type_name(prog, &ty));
+                let broke = if takes.is_empty() { format!("the `invariant` of `{shown}` never holds") } else { format!("after {GEN_TRIES} tries, the `invariant` of `{shown}` is still broken") };
+                return Err(format!("`prop` gave up generating a value of `{input}`: {broke}. Take fields that keep it as inputs, and make the `{shown}` inside the property."));
             }
-            for &i in takes {
-                fields[i] = field(self, i, size.max((tries * MAX_SIZE / GROW_TRIES).min(MAX_SIZE)))?;
-            }
+            self.tries += 1;
             tries += 1;
+            let mut again: Vec<usize> = takes.iter().copied().filter(|&i| !self.checked(&ctor.fields[i].subst(args))).collect();
+            let mut at = if self.rng.below(2) == 0 { size } else { MAX_SIZE };
+            let all = again.is_empty() || tries >= cost.min((GEN_TRIES - self.tries) / 4) + KEEP_TRIES;
+            if all {
+                if size > 1 {
+                    size /= 2;
+                } else {
+                    largest = (2 * largest + 1).min(MAX_SIZE);
+                    size = largest;
+                }
+                (again, at) = (takes.to_vec(), size);
+            }
+            let before = self.tries;
+            for i in again {
+                fields[i] = match field(self, i, at)? {
+                    // Clauses mostly ask for counts, so few stay negative.
+                    Value::Int(n) if ctor.fields[i].subst(args) == IrType::Int && self.rng.below(4) != 0 => Value::Int(n.abs()),
+                    v => v,
+                };
+            }
+            if all {
+                (cost, tries) = (self.tries - before, 0);
+            }
         }
         self.depth -= 1;
         Ok(Value::Ctor(idx, choice as u32, Rc::from(fields)))
