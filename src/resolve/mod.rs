@@ -14,7 +14,7 @@ mod walk;
 pub use crate::ids::*;
 pub use build::{resolve, resolve_with};
 pub use callgraph::{named_calls, CallGraph, CallableId, Code, Promise};
-pub(crate) use callgraph::type_invariants;
+pub(crate) use callgraph::{has_invariant, type_invariants};
 pub use builtins::{is_device_op, BUILTINS, STD_PRIVATE_SUB, STD_SUBS, TRUSTED, Trusted};
 pub use checks::*;
 pub use laws::{is_law_fn, law_of};

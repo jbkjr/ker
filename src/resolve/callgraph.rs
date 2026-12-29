@@ -531,7 +531,7 @@ fn named_block(b: &Block, owner: Option<NodeId>, inside: &mut HashMap<NodeId, No
 fn is_code_def(r: &Resolved, d: DefId) -> bool {
     match r.def(d).kind {
         DefKind::Fn | DefKind::ImplMethod | DefKind::Let | DefKind::Test | DefKind::Prop => true,
-        DefKind::Type => !type_invariants(r, d).is_empty(),
+        DefKind::Type => has_invariant(r, Some(d)),
         _ => false,
     }
 }
@@ -543,6 +543,12 @@ pub(crate) fn type_invariants(r: &Resolved, d: DefId) -> &[crate::ast::Invariant
         ItemKind::Type(ty) => &ty.invariants,
         _ => &[],
     }
+}
+
+/// Whether the type that `d` defines has an invariant, `spec` or not (a
+/// built-in type, which nothing defines, has none).
+pub(crate) fn has_invariant(r: &Resolved, d: Option<DefId>) -> bool {
+    d.is_some_and(|d| !type_invariants(r, d).is_empty())
 }
 
 /// What `c`'s own code calls, and its open dispatches, each with the

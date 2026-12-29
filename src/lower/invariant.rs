@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::ast::Invariant;
-use crate::resolve::type_invariants;
+use crate::resolve::{has_invariant, type_invariants};
 
 impl<'r> Lowerer<'r> {
     /// Make a value of type `t` (`ty` in the Core IR) with constructor `c`
@@ -37,7 +37,7 @@ impl<'r> Lowerer<'r> {
 
     /// Whether the type of constructor `c` has an invariant, `spec` or not.
     pub(super) fn has_invariants(&self, c: CtorId) -> bool {
-        self.r.ty(self.r.ctor(c).type_id).def.is_some_and(|d| !type_invariants(self.r, d).is_empty())
+        has_invariant(self.r, self.r.ty(self.r.ctor(c).type_id).def)
     }
 
     fn check_invariants(&mut self, cx: &mut FnCx, c: CtorId, t: &Ty, args: &[Atom], at: Option<Span>, b: &mut Binds) {

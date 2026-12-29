@@ -206,6 +206,26 @@ fn set_plain(a0: Plain, v: Int) -> Plain {{ var a = a0; a.n = v; a }}
     assert!(!audited(&c, "set_plain").may_trap);
 }
 
+#[test]
+fn audit_says_a_constructor_that_runs_an_invariant_may_trap() {
+    let c = ok("\
+let limit: Int = 0
+type S = A | B derive(Ix)
+  invariant limit > 0
+type W = Wrap(Int)
+  invariant limit > 0
+type Free = C | D(Int)
+fn no_fields(k: Int) -> S { A }
+fn called(k: Int) -> W { Wrap(k) }
+fn held(k: Int) -> (Int) -> W { Wrap }
+fn read(s: S) -> Int { match s { A => 1, B => 2 } }
+fn free(k: Int) -> Free { C }
+");
+    for (name, may_trap) in [("no_fields", true), ("called", true), ("held", true), ("read", false), ("free", false)] {
+        assert_eq!(audited(&c, name).may_trap, may_trap, "{name}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // An invariant makes no value of its own type
 

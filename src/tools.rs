@@ -1149,17 +1149,17 @@ fn call_target<'e>(c: &Checked, e: &'e Expr) -> Option<(Option<ValueRef>, Option
 /// Whether `code` itself may trap (overflow aside). Callees whose trapping
 /// decides it, beyond the call graph, go to `deps`: the impls behind `==`,
 /// an interpolation or `show`, and functions named by a dot-call.
-fn code_may_trap(c: &Checked, invariant_types: &HashSet<crate::resolve::TypeId>, code: &[Code], is_std_wrapper: bool, deps: &mut Vec<DefId>) -> bool {
+fn code_may_trap(c: &Checked, code: &[Code], is_std_wrapper: bool, deps: &mut Vec<DefId>) -> bool {
     let r = &c.resolved;
     let ty_of = |e: &Expr| c.typed.expr_types.get(&e.id);
     let is_float = |e: &Expr| ty_of(e).is_some_and(|t| matches!(c.typed.subst.zonk(t), Ty::Con(TyCon::Float | TyCon::F32, _)));
-    let has_invariant = |t: Option<&Ty>| t.is_some_and(|t| matches!(c.typed.subst.zonk(t), Ty::Con(TyCon::Adt(tid), _) if invariant_types.contains(&tid)));
+    let checked = |t: crate::resolve::TypeId| crate::resolve::has_invariant(r, r.ty(t).def);
     let mut traps = false;
     for_each_block(code, &mut |b| {
         traps |= b.stmts.iter().any(|s| {
             matches!(s, Stmt::Assign { target, op, .. } if op.is_some()
                 || target.segs.iter().any(|seg| matches!(seg, PlaceSeg::Index(_)))
-                || c.typed.rebuilt.get(&target.id).into_iter().flatten().any(|t| invariant_types.contains(t)))
+                || c.typed.rebuilt.get(&target.id).into_iter().flatten().any(|t| checked(*t)))
         });
     });
     visit_code(code, &mut |e| match &e.kind {
@@ -1183,7 +1183,9 @@ fn code_may_trap(c: &Checked, invariant_types: &HashSet<crate::resolve::TypeId>,
             let trs: &[&str] = if matches!(op, BinOp::Eq | BinOp::Ne) { &["Eq"] } else { &["Ord"] };
             traps |= core_trait_poly(c, trs, ty_of(a), deps);
         }
-        ExprKind::StructLit { .. } => traps |= has_invariant(ty_of(e)),
+        ExprKind::StructLit { .. } => traps |= ty_of(e).is_some_and(|t| matches!(c.typed.subst.zonk(t), Ty::Con(TyCon::Adt(t), _) if checked(t))),
+        // One without fields is a value; one with fields may be called later.
+        ExprKind::Ctor(_) => traps |= matches!(r.res.get(&e.id), Some(Res::Value(ValueRef::Ctor(cid))) if checked(r.ctor(*cid).type_id)),
         ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
             let Some((target, subject)) = call_target(c, e) else { return };
             let subject_ty = subject.and_then(ty_of);
@@ -1211,7 +1213,7 @@ fn code_may_trap(c: &Checked, invariant_types: &HashSet<crate::resolve::TypeId>,
                         None => deps.push(cd),
                     }
                 }
-                Some(ValueRef::Ctor(cid)) => traps |= invariant_types.contains(&r.ctor(cid).type_id),
+                Some(ValueRef::Ctor(cid)) => traps |= checked(r.ctor(cid).type_id),
                 Some(ValueRef::Method(tr, _))
                     if crate::contracts::is_builtin_len_call(r, &c.typed, tr, subject)
                         || (r.trait_(tr).name == "Wrapping"
@@ -1353,7 +1355,7 @@ fn obligation_counts(c: &Checked, k: CallableId) -> (usize, usize) {
 /// unknown): everything that may overflow, and anything with a contract, an
 /// effect-polymorphic row, an unproved domain obligation, or code that may
 /// trap, plus their callers.
-fn compute_may_trap(c: &Checked, may_overflow: &HashSet<CallableId>, invariant_types: &HashSet<crate::resolve::TypeId>) -> HashSet<CallableId> {
+fn compute_may_trap(c: &Checked, may_overflow: &HashSet<CallableId>) -> HashSet<CallableId> {
     let r = &c.resolved;
     let wrapper = |k: CallableId| matches!(k, CallableId::Def(d) if is_std_compare_wrapper(r, d));
     let mut seeds = may_overflow.clone();
@@ -1372,7 +1374,7 @@ fn compute_may_trap(c: &Checked, may_overflow: &HashSet<CallableId>, invariant_t
         let direct = contracts.is_some_and(|f| !f.contracts.is_empty())
             || r.callable_row(&c.typed, k).is_some_and(|row| row_labels_and_poly(&c.typed.subst.zonk(&row)).1)
             || obligation_counts(c, k).1 > 0
-            || code_may_trap(c, invariant_types, &code, wrapper(k), &mut deps);
+            || code_may_trap(c, &code, wrapper(k), &mut deps);
         if direct {
             seeds.insert(k);
         }
@@ -1584,14 +1586,13 @@ impl RowFacts<'_> {
 pub fn audit(c: &Checked) -> Audit {
     let r = &c.resolved;
     let may_overflow = compute_may_overflow(c);
-    let invariant_types: HashSet<crate::resolve::TypeId> = c.typed.invariants.iter().map(|i| i.type_id).collect();
     let facts = RowFacts {
         c,
         digests: hash::digest_program(r),
         used_params: adt_used_params(c),
         guarded: compute_guarded(r),
         debug_trace: compute_debug_trace(r),
-        may_trap: compute_may_trap(c, &may_overflow, &invariant_types),
+        may_trap: compute_may_trap(c, &may_overflow),
         may_overflow,
         foreign: compute_foreign(r),
     };

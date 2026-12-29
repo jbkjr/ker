@@ -787,7 +787,7 @@ fn checked_index_enums(r: &Resolved, tr: TraitId, ty: &Ty) -> Vec<TypeId> {
         return Vec::new();
     }
     let axes = if let Ty::Tuple(axes) = ty { &axes[..] } else { std::slice::from_ref(ty) };
-    let checked = |t: &TypeId| crate::tensor::lang::is_ix_enum(r, *t) && r.ty(*t).def.is_some_and(|d| !crate::resolve::type_invariants(r, d).is_empty());
+    let checked = |t: &TypeId| crate::tensor::lang::is_ix_enum(r, *t) && crate::resolve::has_invariant(r, r.ty(*t).def);
     axes.iter().filter_map(|t| if let Ty::Con(TyCon::Adt(t), _) = t { Some(*t).filter(checked) } else { None }).collect()
 }
 
@@ -2470,7 +2470,7 @@ impl<'r> Infer<'r> {
                     }
                     Step::Into
                 }
-                Ty::Con(TyCon::Adt(tid), args) if r.ty(*tid).def.is_some_and(|d| !crate::resolve::type_invariants(r, d).is_empty()) => {
+                Ty::Con(TyCon::Adt(tid), args) if crate::resolve::has_invariant(r, r.ty(*tid).def) => {
                     if n.approx && !args.is_empty() {
                         unchecked.get_or_insert_with(|| r.ty(*tid).name.clone());
                     } else if !checked.contains(&n.ty) {
