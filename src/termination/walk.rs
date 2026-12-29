@@ -1999,14 +1999,16 @@ impl<'a> BodyWalker<'a> {
     }
 
     /// Meet a trait goal of a use at the type `at`: it is reported if that type
-    /// names a function type.
+    /// names a function type, or has an effect row among its arguments (a
+    /// function in it may have that row).
     ///
     /// A method is read by its declaration in the trait. That is trusted to hold
-    /// for the library's impls, as the declarations of its functions are, and an
-    /// impl of the program is reported before any body is walked. But a declaration
-    /// knows nothing of the impl that answers a goal, and the use is not linked
-    /// with that impl's head: which function inside `at` a method hands out or
-    /// stores is not followed. A type without a function has none to follow.
+    /// for the library's impls and for built-in and derived instances, as the
+    /// declarations of the library's functions are, and an impl of the program is
+    /// reported before any body is walked. But a declaration knows nothing of the
+    /// impl that answers a goal, and the use is not linked with that impl's head:
+    /// which function inside `at` a method hands out or stores is not followed. A
+    /// type without a function has none to follow.
     fn meet_goal(&mut self, at: &QTy, span: Span) {
         if at.contains_fn() {
             self.note_unsupported("trait_fn_type", span);
