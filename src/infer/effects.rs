@@ -54,7 +54,7 @@ impl<'r> Infer<'r> {
     /// cannot: its type is what a thread boundary sees. `None` when it
     /// cannot be absorbed, else the function that gains it, if any.
     pub(super) fn can_absorb_unsync(&self) -> Option<Option<UnsyncOwner>> {
-        match self.ctx.iter().rev().find(|c| !matches!(c, EffCtx::Contract(_) | EffCtx::Assert)) {
+        match self.ctx.iter().rev().find(|c| !matches!(c, EffCtx::Contract(_) | EffCtx::Assert(_))) {
             // Only in a definition `infer_scc` infers (a later run of
             // inference can assume the label), not in a trait or impl method.
             Some(EffCtx::Fn { local: true, .. }) if self.def.is_some_and(|d| self.current_scc.contains(&d) && self.r.def(d).kind != DefKind::ImplMethod) => {
@@ -349,7 +349,7 @@ impl<'r> Infer<'r> {
             // has `Diverge` among its effects, written or not.)
             Some(EffCtx::Fn { .. }) => ("E_DIVERGENCE", format!("{} This function is declared total (no `Diverge` in its effects).", message), None),
             Some(EffCtx::Contract(k)) => ("E_IMPURE_CONTRACT", format!("{} Contracts (`{}`) must be pure and total.", message, k.as_str()), None),
-            Some(EffCtx::Assert) => ("E_IMPURE_CONTRACT", format!("{} Assertions must be pure and total.", message), None),
+            Some(EffCtx::Assert(kw)) => ("E_IMPURE_CONTRACT", format!("{} {} must be pure and total.", message, assertions(kw).0), None),
             Some(EffCtx::Let(n)) => ("E_DIVERGENCE", format!("{} The constant `{}` must be total.", message, n), None),
             _ => ("E_DIVERGENCE", message.to_string(), None),
         };
@@ -1036,7 +1036,7 @@ impl<'r> Infer<'r> {
         }
         let mut missing: Vec<String> = missing.into_iter().map(|m| if m == DIVERGE { "Diverge".to_string() } else { m }).collect();
         let ctx = self.ctx.last().cloned();
-        if missing == ["Diverge"] && !matches!(ctx, Some(EffCtx::Contract(_) | EffCtx::Assert)) {
+        if missing == ["Diverge"] && !matches!(ctx, Some(EffCtx::Contract(_) | EffCtx::Assert(_))) {
             self.report_may_not_finish(&ctx, what, &callee, fillers.first(), method_fix.as_deref(), span);
             return;
         }
@@ -1097,9 +1097,10 @@ impl<'r> Infer<'r> {
                 let msg = format!("Contracts must be pure, but this `{}` calls {}, which needs {} (it {}).", k.as_str(), callee, list, why);
                 self.error("E_IMPURE_CONTRACT", span, msg).hint = Some("Contracts are checked (or erased) without running effects. Compute the value with a pure function instead.".into());
             }
-            Some(EffCtx::Assert) => {
-                let msg = format!("Assertions must be pure, but this `assert` calls {}, which needs {} (it {}).", callee, list, why);
-                self.error("E_IMPURE_CONTRACT", span, msg).hint = Some("Compute the value first (`let ok = ...;`) and then `assert ok`.".into());
+            Some(EffCtx::Assert(kw)) => {
+                let (these, hint) = assertions(kw);
+                let msg = format!("{} must be pure, but this `{}` calls {}, which needs {} (it {}).", these, kw, callee, list, why);
+                self.error("E_IMPURE_CONTRACT", span, msg).hint = Some(hint.into());
             }
             Some(EffCtx::Test(n)) => {
                 let msg = format!("Tests must be hermetic, but test \"{}\" calls {}, which needs {} (it {}).", n, callee, list, why);
@@ -2233,6 +2234,15 @@ impl<'r> Infer<'r> {
         }
     }
 
+}
+
+/// What messages call conditions written with the keyword `kw`
+/// ([`EffCtx::Assert`]), and the way out when one has an effect.
+fn assertions(kw: &str) -> (&'static str, &'static str) {
+    match kw {
+        "assert" => ("Assertions", "Compute the value first (`let ok = ...;`) and then `assert ok`."),
+        _ => ("Invariants", "Invariants are checked (or erased) without running effects. Compute the value with a pure function instead."),
+    }
 }
 
 /// Whether `t` has an unresolved type variable outside phantom tensor

@@ -671,8 +671,10 @@ impl Matcher<'_> {
 pub(super) enum EffCtx {
     Fn { name: String, ret_span: Option<Span>, ret_wrap_parens: bool, row: Option<RowExpr>, local: bool, must_finish: Option<MustFinish> },
     Contract(ContractKind),
-    /// The condition of an `assert` (pure and total, like contracts).
-    Assert,
+    /// The condition of an `assert`, or a clause of a type: its keyword
+    /// (`assert`, `invariant` or `spec invariant`). Pure and total, like
+    /// contracts.
+    Assert(&'static str),
     Test(String),
     Prop(String),
     Let(String),

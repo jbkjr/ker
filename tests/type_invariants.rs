@@ -295,6 +295,20 @@ fn an_invariant_may_read_its_own_type_and_make_values_of_others() {
 // The cost rule of contracts
 
 #[test]
+fn an_impure_clause_is_named_by_its_keyword() {
+    let t = "fn spin(n: Int) -> Int { var i = n; while i != 1 { i += 1 }; i }\nfn says() -> Int ! Console { println(\"x\"); 1 }\n";
+    for (src, says) in [
+        ("struct P { n: Int }\n  spec invariant spin(n) == 1", "Invariants must be pure, but this `spec invariant` calls `spin`"),
+        ("struct P { n: Int }\n  invariant says() == n", "Invariants must be pure, but this `invariant` calls `says`"),
+        ("fn f(n: Int) { assert spin(n) == 1 }", "Assertions must be pure, but this `assert` calls `spin`"),
+        ("fn f(n: Int) -> Int\n  spec requires spin(n) == 1\n{ n }", "Contracts must be pure, but this `spec requires` calls `spin`"),
+    ] {
+        let d = rejects(&format!("{t}{src}\n"), "E_IMPURE_CONTRACT");
+        assert!(d.message.starts_with(says), "{src}: {}", d.message);
+    }
+}
+
+#[test]
 fn an_invariant_obeys_the_cost_rule_of_contracts() {
     let helpers = "\
 fn all_pos(xs: Array[Int]) -> Bool { var ok = true; for x in xs { if x <= 0 { ok = false } }; ok }

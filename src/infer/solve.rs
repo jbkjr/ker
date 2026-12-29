@@ -666,14 +666,14 @@ impl<'r> Infer<'r> {
             // Pure and total, like contracts and assertions.
             self.ambient = Ty::RowEmpty;
             self.contract_marks.push((self.scope.len(), self.active_conts.len()));
-            self.ctx.push(EffCtx::Assert);
             for inv in invs {
+                self.ctx.push(EffCtx::Assert(if inv.is_spec { "spec invariant" } else { "invariant" }));
                 self.callable_stack.push(super::LoopOwner::Check(inv.expr.id));
                 self.expr(&inv.expr, Some(&Ty::bool()));
                 self.callable_stack.pop();
                 self.out.invariants.push(InvariantInfo { type_id: ti.id, expr: inv.expr.id, spec: inv.is_spec });
+                self.ctx.pop();
             }
-            self.ctx.pop();
             self.contract_marks.pop();
             self.resolve_tail_goals();
             self.check_pending_preds();

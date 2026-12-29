@@ -294,7 +294,7 @@ impl<'r> Infer<'r> {
             return;
         }
         let Some(row) = self.var_rows.get(&b).cloned() else { return };
-        let amb = if matches!(self.ctx.last(), Some(EffCtx::Assert)) {
+        let amb = if matches!(self.ctx.last(), Some(EffCtx::Assert(_))) {
             match self.assert_outer_ambient.last() {
                 Some(outer) => outer.clone(),
                 None => return,
