@@ -674,9 +674,18 @@ fn hole_fills_never_break_an_open_importer() {
         for (i, c) in holes[0].candidates.iter().enumerate() {
             assert_eq!(c.rank as usize, i + 1);
         }
-        // Completion at the hole offers the same filtered list.
+        // Completion at the hole offers the same filtered list. Its search
+        // and the one above each stop at a deadline of their own, so one may
+        // have got further than the other: what the shorter list has, the
+        // longer has in the same order, and neither offers a filtered fill.
         let comps: Vec<String> = db.completions(&a, 0, a_src.find("?h").unwrap(), "").into_iter().map(|c| c.label).collect();
-        assert_eq!(comps, offered, "{name}");
+        assert!(!comps.is_empty(), "{name}: no completions");
+        for bad in ["0", "zero()", "a::zero()"] {
+            assert!(!comps.iter().any(|c| c == bad), "{name}: completion offered `{bad}` in {comps:?}");
+        }
+        let (short, long) = if comps.len() <= offered.len() { (&comps, &offered) } else { (&offered, &comps) };
+        let mut rest = long.iter();
+        assert!(short.iter().all(|c| rest.any(|l| l == c)), "{name}: {comps:?} against {offered:?}");
     }
 }
 
