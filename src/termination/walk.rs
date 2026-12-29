@@ -421,10 +421,13 @@ pub fn prepare_callable(
         SpecRow::Own(row_ty) => {
             let row_span = written_row.map(|(_, sp)| sp).unwrap_or(spec.name_span);
             if let Some((wr, _)) = written_row {
-                if matches!(spec.origin, SummaryOrigin::Def(d) if r.def(d).kind == DefKind::ImplMethod)
-                    && !written_row_matches_exact(r, t, row_ty, wr)
-                {
-                    return Err(Unsupported::new("written_shape_mismatch", line_of(row_span)));
+                if let SummaryOrigin::Def(d) = spec.origin {
+                    if r.def(d).kind == DefKind::ImplMethod {
+                        let row_expr = r.fn_decl(d).and_then(|f| f.row.as_ref());
+                        if !written_row_matches_exact(r, t, row_ty, wr, row_expr) {
+                            return Err(Unsupported::new("written_shape_mismatch", line_of(row_span)));
+                        }
+                    }
                 }
             }
             let mut ctx = QualCtx {
