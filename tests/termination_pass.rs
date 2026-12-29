@@ -637,6 +637,284 @@ fn with_div(f: () -> Int ! {Diverge}) -> Int ! {Diverge} {
     assert!(!termination::any_diverge_label_in_typed(&checked.typed));
 }
 
+fn user_scheme<'a>(checked: &'a Checked, name: &str) -> &'a ker::types::Scheme {
+    let r = &checked.resolved;
+    let d = r
+        .defs
+        .iter()
+        .find(|d| d.name == name && !r.modules[d.module].is_std())
+        .unwrap_or_else(|| panic!("expected top-level def `{name}`"))
+        .id;
+    &checked.typed.schemes[&d]
+}
+
+fn local_fn_scheme<'a>(checked: &'a Checked, outer: &str, local: &str) -> &'a ker::types::Scheme {
+    let r = &checked.resolved;
+    let d = r
+        .defs
+        .iter()
+        .find(|d| d.name == outer && !r.modules[d.module].is_std())
+        .unwrap_or_else(|| panic!("expected top-level def `{outer}`"))
+        .id;
+    let body = &r.fn_decl(d).expect("outer is a fn").body;
+    let id = body
+        .stmts
+        .iter()
+        .find_map(|s| match s {
+            ker::ast::Stmt::Fn(f) if f.name == local => Some(f.id),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected local fn `{local}` inside `{outer}`"));
+    &checked.typed.local_fn_schemes[&id]
+}
+
+fn assert_param_has_open_pure_row(sc: &ker::types::Scheme, param_idx: usize, expect_empty_ret_row: bool) {
+    use ker::types::{Kind, Pred};
+    let Ty::Fn(params, _, ret_row) = &sc.ty else {
+        panic!("expected fn scheme, got {:?}", sc.ty);
+    };
+    if expect_empty_ret_row {
+        assert_eq!(**ret_row, Ty::RowEmpty, "expected empty return row, got {:?}", ret_row);
+    } else if let Ty::Gen(r) = **ret_row {
+        assert_eq!(sc.kinds[r as usize], Kind::EffectRow);
+    } else {
+        panic!("expected empty or quantified return row, got {:?}", ret_row);
+    }
+    let Ty::Fn(_, _, cb_row) = &params[param_idx] else {
+        panic!("expected fn param at {param_idx}, got {:?}", params[param_idx]);
+    };
+    let (labels, tail) = cb_row.row_parts();
+    assert!(labels.is_empty(), "expected no concrete labels on pure param row, got {:?}", labels);
+    let Ty::Gen(g) = tail else {
+        panic!("expected quantified pure row tail, got {:?}", tail);
+    };
+    assert_eq!(sc.kinds[g as usize], Kind::EffectRow);
+    assert!(
+        sc.preds.contains(&Pred::Pure(Ty::Gen(g))),
+        "expected Pure[{g}] in scheme preds, got {:?}",
+        sc.preds
+    );
+}
+
+#[test]
+fn a_helper_that_isolates_takes_any_pure_function() {
+    let src = "\
+fn safe(h) { match isolate::run(h) { Ok(x) => x, Err(_) => 0 } }
+fn run_it(f: () -> Int ! e) -> Int ! e where Pure[e], Send[() -> Int ! e] { safe(f) }
+";
+    let (checked, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected accepted, got {:?}", s);
+    assert_param_has_open_pure_row(user_scheme(&checked, "safe"), 0, true);
+}
+
+#[test]
+fn a_helper_that_par_maps_takes_any_pure_function() {
+    let src = "\
+fn each(xs, h) { par_map(xs, h) }
+fn run_it(xs: Array[Int], f: (Int) -> Int ! e) -> Array[Int] ! e where Pure[e], Send[(Int) -> Int ! e] { each(xs, f) }
+";
+    let (checked, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected accepted, got {:?}", s);
+    assert_param_has_open_pure_row(user_scheme(&checked, "each"), 1, true);
+}
+
+#[test]
+fn a_local_fn_and_lambda_that_isolate_take_any_pure_function() {
+    let local_src = "\
+fn run_it(f: () -> Int ! e) -> Int ! e where Pure[e], Send[() -> Int ! e] {
+    fn safe(h) { match isolate::run(h) { Ok(x) => x, Err(_) => 0 } }
+    safe(f)
+}
+";
+    let (checked, s) = check_labels_off(local_src);
+    assert!(s.is_accepted(), "expected local fn accepted, got {:?}", s);
+    assert_param_has_open_pure_row(local_fn_scheme(&checked, "run_it", "safe"), 0, false);
+
+    let lambda_src = "\
+fn run_it(f: () -> Int ! e) -> Int ! e where Pure[e], Send[() -> Int ! e] {
+    let safe = fn(h) { match isolate::run(h) { Ok(x) => x, Err(_) => 0 } };
+    safe(f)
+}
+";
+    let (_, s) = check_labels_off(lambda_src);
+    assert!(s.is_accepted(), "expected lambda accepted, got {:?}", s);
+}
+
+#[test]
+fn chained_reused_and_mutually_recursive_helpers_keep_pure_row_open() {
+    let two_steps = "\
+fn safe(h) { match isolate::run(h) { Ok(x) => x, Err(_) => 0 } }
+fn mid(h) { safe(h) }
+fn run_it(f: () -> Int ! e) -> Int ! e where Pure[e], Send[() -> Int ! e] { mid(f) }
+";
+    let (checked, s) = check_labels_off(two_steps);
+    assert!(s.is_accepted(), "expected two-step helper accepted, got {:?}", s);
+    assert_param_has_open_pure_row(user_scheme(&checked, "safe"), 0, true);
+    assert_param_has_open_pure_row(user_scheme(&checked, "mid"), 0, true);
+
+    let twice = "\
+fn safe(h) { match isolate::run(h) { Ok(x) => x, Err(_) => 0 } }
+fn a(f: () -> Int ! e) -> Int ! e where Pure[e], Send[() -> Int ! e] { safe(f) + safe(fn() { 2 }) }
+fn main() { let _ = safe(fn() { 1 }); let _ = a(fn() { 1 }); }
+";
+    let (checked, s) = check_labels_off(twice);
+    assert!(s.is_accepted(), "expected reused helper accepted, got {:?}", s);
+    assert_param_has_open_pure_row(user_scheme(&checked, "safe"), 0, true);
+
+    let group = "\
+fn safe(n: Int, h) { if n <= 0 { match isolate::run(h) { Ok(x) => x, Err(_) => 0 } } else { other(n - 1, h) } }
+fn other(n: Int, h) { if n <= 0 { 0 } else { safe(n - 1, h) } }
+fn run_it(f: () -> Int ! e) -> Int ! e where Pure[e], Send[() -> Int ! e] { safe(1, f) }
+";
+    let (checked, s) = check_labels_off(group);
+    assert!(s.is_accepted(), "expected mutually recursive helpers accepted, got {:?}", s);
+    assert_param_has_open_pure_row(user_scheme(&checked, "safe"), 1, true);
+    assert_param_has_open_pure_row(user_scheme(&checked, "other"), 1, true);
+}
+
+#[test]
+fn caller_with_written_diverge_fits_helper_that_isolates() {
+    let src = "\
+fn safe(h) { match isolate::run(h) { Ok(x) => x, Err(_) => 0 } }
+fn run_it(f: () -> Int ! {Diverge | e}) -> Int ! {Diverge | e} where Pure[e], Send[() -> Int ! {Diverge | e}] { safe(f) }
+";
+    let (checked, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected accepted, got {:?}", s);
+    assert_param_has_open_pure_row(user_scheme(&checked, "safe"), 0, true);
+}
+
+#[test]
+fn helper_with_written_return_or_closed_row_keeps_callback_pure_row_open() {
+    let cases = [
+        "\
+fn safe(h) -> Int ! Diverge { match isolate::run(h) { Ok(x) => x, Err(_) => 0 } }
+fn run_it(f: () -> Int ! e) -> Int ! {Diverge | e} where Pure[e], Send[() -> Int ! e] { safe(f) }
+",
+        "\
+fn safe(h) -> Int { match isolate::run(h) { Ok(x) => x, Err(_) => 0 } }
+fn run_it(f: () -> Int ! e) -> Int ! e where Pure[e], Send[() -> Int ! e] { safe(f) }
+",
+        "\
+fn safe(h) -> Int ! {} { match isolate::run(h) { Ok(x) => x, Err(_) => 0 } }
+fn run_it(f: () -> Int ! e) -> Int ! e where Pure[e], Send[() -> Int ! e] { safe(f) }
+",
+    ];
+    for src in cases {
+        let (checked, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+        assert_param_has_open_pure_row(user_scheme(&checked, "safe"), 0, true);
+    }
+}
+
+#[test]
+fn local_looping_helper_and_struct_field_keep_pure_row_open() {
+    let local_loop = "\
+fn twice(f: () -> Int ! e) -> Int ! {Diverge | e} where Pure[e], Send[() -> Int ! e] {
+    fn safe(h) { while false {}; match isolate::run(h) { Ok(x) => x, Err(_) => 0 } }
+    safe(f)
+}
+";
+    let (checked, s) = check_labels_off(local_loop);
+    assert!(s.is_accepted(), "expected local looping helper accepted, got {:?}", s);
+    assert_param_has_open_pure_row(local_fn_scheme(&checked, "twice", "safe"), 0, false);
+
+    let field_src = "\
+struct Job[e] { run: () -> Int ! e }
+fn go(j: Job[e]) -> Int ! e where Pure[e], Send[() -> Int ! e] { match isolate::run(j.run) { Ok(x) => x, Err(_) => 0 } }
+fn mk(f) { let j = Job { run: f }; match isolate::run(j.run) { Ok(x) => x, Err(_) => 0 } }
+fn run_it(f: () -> Int ! e) -> Int ! e where Pure[e], Send[() -> Int ! e] { mk(f) }
+";
+    let (checked, s) = check_labels_off(field_src);
+    assert!(s.is_accepted(), "expected struct field helper accepted, got {:?}", s);
+    assert_param_has_open_pure_row(user_scheme(&checked, "mk"), 0, true);
+}
+
+#[test]
+fn a_total_helper_that_isolates_takes_any_pure_function() {
+    let src = "\
+total fn safe(h) { match isolate::run(h) { Ok(x) => x, Err(_) => 0 } }
+fn run_it(f: () -> Int ! e) -> Int ! e where Pure[e], Send[() -> Int ! e] { safe(f) }
+";
+    let (checked, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected total helper accepted, got {:?}", s);
+    assert_param_has_open_pure_row(user_scheme(&checked, "safe"), 0, true);
+}
+
+#[test]
+fn pure_row_inference_with_labels_off_handles_choices_spawns_and_written_tails() {
+    let accepted = [
+        "\
+fn run_it(b: Bool, f: () -> Int ! e) -> Int ! e where Pure[e], Send[() -> Int ! e] {
+    let g = if b { f } else { fn() { 1 } };
+    match isolate::run(g) { Ok(x) => x, Err(_) => 0 }
+}
+",
+        "fn go(h) { task::group(fn() { let t = task::spawn(h); task::join(t) }) }\n",
+        "\
+fn safe(h) { match isolate::run(h) { Ok(x) => x, Err(_) => 0 } }
+fn run_it(f: () -> Int) -> Int { safe(f) }
+fn main() { let _ = run_it(fn() { while false {}; 1 }); }
+",
+        "\
+fn same(a: x, b: x) -> x { a }
+fn main() ! Diverge { let f: () -> Int = fn() { 1 }; let g = fn() { while false {}; 1 }; let h = same(f, g); let _ = h(); }
+",
+        "\
+fn run_it(f: () -> Int ! e) -> Int ! e where Pure[e], Send[() -> Int ! e] {
+    match isolate::run(fn() { f() + 1 }) { Ok(x) => x, Err(_) => 0 }
+}
+",
+    ];
+    for src in accepted {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected control accepted for:\n{src}\ngot {:?}", s);
+    }
+
+    let written_tail_refused = "\
+fn safe(h: () -> Int ! e) -> Int where Pure[e], Send[() -> Int ! e] { match isolate::run(h) { Ok(x) => x, Err(_) => 0 } }
+fn run_it(f: () -> Int ! e) -> Int ! e where Pure[e], Send[() -> Int ! e] { safe(f) }
+";
+    let front = driver::load("test.ker", written_tail_refused, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(
+        checked.errors().any(|d| d.code == "E_UNHANDLED_EFFECT"),
+        "expected E_UNHANDLED_EFFECT, got {:?}",
+        checked.diagnostics
+    );
+
+    let impure_wrap = "\
+fn run_it(f: () -> Int ! e) -> Int ! e where Send[() -> Int ! e] {
+    match isolate::run(fn() { f() + 1 }) { Ok(x) => x, Err(_) => 0 }
+}
+";
+    let front = driver::load("test.ker", impure_wrap, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(
+        checked.errors().any(|d| d.code == "E_NOT_PURE"),
+        "expected E_NOT_PURE, got {:?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn definition_order_preserves_open_pure_row_helper() {
+    let cases = [
+        "\
+fn run_it(f: () -> Int ! e) -> Int ! e where Pure[e], Send[() -> Int ! e] { safe(f) }
+fn safe(h) { match isolate::run(h) { Ok(x) => x, Err(_) => 0 } }
+",
+        "\
+fn run_it(f: () -> Int ! e) -> Int ! e where Pure[e], Send[() -> Int ! e] { safe(f) }
+total fn safe(h) { match isolate::run(h) { Ok(x) => x, Err(_) => 0 } }
+",
+    ];
+    for src in cases {
+        let (checked, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+        assert_param_has_open_pure_row(user_scheme(&checked, "safe"), 0, true);
+    }
+}
+
 #[test]
 fn accepts_looping_argument_handed_inside_recursive_group() {
     let src = "\
