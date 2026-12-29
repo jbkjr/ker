@@ -40,6 +40,7 @@ pub enum SeedKind {
     PubFn,
     LocalFn,
     TraitMethod,
+    ExternFn,
 }
 
 impl SeedKind {
@@ -67,6 +68,7 @@ impl SeedKind {
             SeedKind::PubFn => "pub_fn",
             SeedKind::LocalFn => "local_fn",
             SeedKind::TraitMethod => "trait_method",
+            SeedKind::ExternFn => "extern_fn",
         }
     }
 }

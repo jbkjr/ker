@@ -294,8 +294,25 @@ pub fn apply_summary(
     use_span: Span,
     g: &mut Graph,
 ) {
+    apply_summary_edges(solved, fresh, use_sink, use_span, false, g);
+}
+
+/// Apply `solved` to `fresh`. When `certified` is true (a verified wrapper's
+/// direct call of its certified `extern "C"` function), `ExternFn` seeds are
+/// omitted on this copy.
+fn apply_summary_edges(
+    solved: &SummaryEdges,
+    fresh: &[QId],
+    use_sink: QId,
+    use_span: Span,
+    certified: bool,
+    g: &mut Graph,
+) {
     let why = EdgeWhy::Summary(solved.origin, use_span);
     for &(j, seed) in &solved.from_may_loop {
+        if certified && seed.kind == SeedKind::ExternFn {
+            continue;
+        }
         g.seed(fresh[j], seed);
     }
     for &(i, j) in &solved.edges {
@@ -409,8 +426,9 @@ struct FnDeclSpec<'a> {
 }
 
 /// Read the qualified interface type of a declared callable (a library
-/// function, a built-in, or a trait method) at `decl_args`, holding its written
-/// marks and (when `total`) its own qualifier against `sink`.
+/// function, a built-in, an `extern "C"` function, or a trait method) at
+/// `decl_args`, holding its written marks and (when `total`) its own qualifier
+/// against `sink`.
 ///
 /// A `total` declaration with a closed row gets a fresh own qualifier with an
 /// edge into `sink`, never `QId::FINISHES`: `Graph::edge` drops edges into
@@ -516,7 +534,8 @@ fn read_fn_decl(
 }
 
 /// Build the solved summary of a bodyless callable (a library function, a
-/// built-in, or a trait method) from its declared scheme and written marks.
+/// built-in, an `extern "C"` function, or a trait method) from its declared
+/// scheme and written marks.
 fn build_fn_decl_summary(
     r: &Resolved,
     t: &Typed,
@@ -544,6 +563,61 @@ fn build_fn_decl_summary(
     )
 }
 
+/// Build the solved summary of an `extern "C"` function from its declared
+/// scheme. An extern has no Ker body and may run for ever unless its certified
+/// wrapper calls it, so its own qualifier carries a [`SeedKind::ExternFn`] seed
+/// at its declaration name. Written types and rows are omitted because an `out`
+/// parameter reshapes the scheme's parameter and return types, and externs
+/// carry no function types or written marks.
+pub fn build_extern_fn_summary(
+    r: &Resolved,
+    t: &Typed,
+    d: DefId,
+    line: usize,
+) -> Result<Summary, Unsupported> {
+    let di = r.def(d);
+    let Some(f) = r.fn_decl(d) else {
+        return Err(Unsupported::new("missing_fn_decl", line));
+    };
+    let Some(sc) = t.schemes.get(&d) else {
+        return Err(Unsupported::new("missing_scheme", line));
+    };
+    let sc_ty = zonk_ty(t, &sc.ty);
+    let (param_tys, ret_ty, row_ty) = match &sc_ty {
+        Ty::Fn(ps, rt, row) => (ps.as_slice(), rt.as_ref(), row.as_ref()),
+        _ => return Err(Unsupported::new("non_fn_scheme", line)),
+    };
+    if f.params.len() != param_tys.len() {
+        return Err(Unsupported::new("callable_param_arity_mismatch", line));
+    }
+    let param_spans = f.params.iter().map(|p| p.span).collect();
+    let ret_span = f.ret.as_ref().map_or(f.name_span, |te| te.span());
+    let row_span = f.row.as_ref().map_or(f.name_span, |rw| rw.span);
+    build_fn_decl_summary(
+        r,
+        t,
+        FnDeclSpec {
+            origin: SummaryOrigin::Def(d),
+            param_kinds: &sc.kinds,
+            param_tys,
+            param_spans,
+            ret_ty,
+            ret_span,
+            row_ty,
+            wparams: vec![None; param_tys.len()],
+            wret: None,
+            is_total: false,
+            non_total_seed: SeedKind::ExternFn,
+            wrow: None,
+            row_span,
+            gen_map: HashMap::new(),
+            source: di.source,
+            name_span: f.name_span,
+        },
+        line,
+    )
+}
+
 /// Build the solved summary of a library function from its declared signature
 /// without walking its body.
 pub fn build_lib_fn_summary(
@@ -557,7 +631,7 @@ pub fn build_lib_fn_summary(
         return Err(Unsupported::new("missing_fn_decl", line));
     };
     if f.ext.is_some() {
-        return Err(Unsupported::new("extern_fn", line));
+        return build_extern_fn_summary(r, t, d, line);
     }
     let Some(sc) = t.schemes.get(&d) else {
         return Err(Unsupported::new("missing_scheme", line));
@@ -975,11 +1049,15 @@ pub fn build_method_summary(
 /// Instantiate a finalized [`Summary`] from an earlier group at a use site by
 /// allocating its copy and immediately applying its edges. Returns the
 /// instantiated type together with the copy's own qualified [`UseArgs`] so
-/// trait goals link against the copy's nodes (see [`allocate_copy`]).
+/// trait goals link against the copy's nodes (see [`allocate_copy`]). When
+/// `certified` is true (a verified wrapper's direct call of its certified
+/// `extern "C"` function), the extern's `ExternFn` seed is omitted on this
+/// copy.
 pub fn instantiate_summary(
     summary: &Summary,
     inst_args: &[Ty],
     use_span: Span,
+    certified: bool,
     ctx: &mut QualCtx<'_>,
     g: &mut Graph,
 ) -> Result<(QTy, UseArgs), Unsupported> {
@@ -991,6 +1069,6 @@ pub fn instantiate_summary(
         ctx,
         g,
     )?;
-    apply_summary(&summary.solved, &fresh, ctx.must_finish, use_span, g);
+    apply_summary_edges(&summary.solved, &fresh, ctx.must_finish, use_span, certified, g);
     Ok((qty, use_args))
 }

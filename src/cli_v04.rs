@@ -148,7 +148,7 @@ fn package_mode(cmd: &str, opts: &Opts, err: &mut dyn Write) -> Result<CheckMode
         contracts_verify_proved: verify_proved,
         shared_exports: false,
     };
-    Ok(CheckMode { include_tests: cmd == "test", opts: copts })
+    Ok(CheckMode { include_tests: cmd == "test", opts: copts, ..Default::default() })
 }
 
 /// v0.8 `ker build --emit-stablehlo PACKAGE_DIR`: the root package's
