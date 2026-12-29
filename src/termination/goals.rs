@@ -50,9 +50,8 @@ pub struct GoalState {
     limit: usize,
     /// Cached answers of unseen-impl reachability per `(tr, ty, proved)`.
     marked_cache: HashMap<(TraitId, Ty, bool), Result<bool, &'static str>>,
-    /// Cached answers of the `Display`-specific check at a carrying goal per
-    /// `(tr, ty, imp)`.
-    display_marked_cache: HashMap<(TraitId, Ty, ImplId), Result<bool, &'static str>>,
+    /// Cached answers of [`standin_may_run_marked_impl`] per `(tr, ty)`.
+    standin_marked_cache: HashMap<(TraitId, Ty), Result<bool, &'static str>>,
     /// For each proof site met during the walk, the impls linked for it and
     /// the source location of the use that met it.
     pub met_proofs: HashMap<(NodeId, UseAt), MetProof>,
@@ -81,7 +80,7 @@ impl GoalState {
             marked_impls,
             limit,
             marked_cache: HashMap::new(),
-            display_marked_cache: HashMap::new(),
+            standin_marked_cache: HashMap::new(),
             met_proofs: HashMap::new(),
         }
     }
@@ -137,25 +136,25 @@ impl GoalState {
         res
     }
 
-    /// Ask the two `Display`-specific unseen-impl questions for a carrying
-    /// goal of `Display` answered by `imp`, caching per `(tr, ty, imp)`.
-    fn display_may_run_marked(
+    /// Ask whether a stand-in impl may answer `(tr, ty)` in place of `ans`
+    /// once more is known about the type or the trait, caching per `(tr, ty)`.
+    fn standin_may_run_marked(
         &mut self,
         r: &Resolved,
         t: &Typed,
         tr: TraitId,
         ty: &Ty,
-        imp: ImplId,
+        ans: &Answer,
     ) -> Result<bool, &'static str> {
-        if self.marked_impls.is_empty() || shows_with(r, tr) == tr {
+        if self.marked_impls.is_empty() {
             return Ok(false);
         }
-        let key = (tr, ty.clone(), imp);
-        if let Some(&cached) = self.display_marked_cache.get(&key) {
+        let key = (tr, ty.clone());
+        if let Some(&cached) = self.standin_marked_cache.get(&key) {
             return cached;
         }
-        let res = display_may_run_marked_impl(r, t, &self.marked_impls, tr, ty, imp, self.limit);
-        self.display_marked_cache.insert(key, res);
+        let res = standin_may_run_marked_impl(r, t, &self.marked_impls, tr, ty, ans, self.limit);
+        self.standin_marked_cache.insert(key, res);
         res
     }
 }
@@ -583,11 +582,12 @@ impl From<Goal> for WorkGoal {
 ///   (`assoc_gives`) still queues that given goal whenever an impl or built-in
 ///   instance answers, while treating the giving goal itself as a non-carrying
 ///   goal.
+/// - For every goal with an instance answer, [`GoalState::standin_may_run_marked`]
+///   checks whether a stand-in impl that may be selected once more is known about
+///   the type or trait could reach a marked impl (`derived_fn_instance`).
 /// - An impl's head arguments are qualified once, its written head and named
 ///   associated types are linked against the use's nodes with marks held
-///   against `sink`, and its own scheme goals are queued. For `Display`, the
-///   two unseen-impl checks (`Display` via `Show`, and `Show` behind
-///   `Display`) are also asked.
+///   against `sink`, and its own scheme goals are queued.
 /// - Where an impl or built-in instance answers a trait with `assoc_gives`,
 ///   the associated type it writes (read once if the goal also names it) is
 ///   queued as the given trait's goal, with each shared associated type tied
@@ -630,8 +630,20 @@ pub fn meet_goals(
             }
         }
 
-        match answer(ctx.r, ctx.t, goal.tr, &goal_ty) {
-            Some(Answer::Impl(imp, imp_args)) => {
+        let Some(ans) = answer(ctx.r, ctx.t, goal.tr, &goal_ty) else {
+            if !carries {
+                continue;
+            }
+            return Err(Unsupported::new("bound_fn_type", ctx.line));
+        };
+        match state.standin_may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty, &ans) {
+            Ok(true) => return Err(Unsupported::new("derived_fn_instance", ctx.line)),
+            Ok(false) => {}
+            Err(kind) => return Err(Unsupported::new(kind, ctx.line)),
+        }
+
+        match ans {
+            Answer::Impl(imp, imp_args) => {
                 let head_sc = ctx
                     .t
                     .impl_heads
@@ -718,14 +730,8 @@ pub fn meet_goals(
                         });
                     }
                 }
-
-                match state.display_may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty, imp) {
-                    Ok(true) => return Err(Unsupported::new("derived_fn_instance", ctx.line)),
-                    Ok(false) => {}
-                    Err(kind) => return Err(Unsupported::new(kind, ctx.line)),
-                }
             }
-            Some(Answer::Builtin(needs)) => {
+            Answer::Builtin(needs) => {
                 let mut assoc_cache: HashMap<String, QTy> = HashMap::new();
                 let at_for_builtin = if carries || builtin_template(&goal_ty, &goal.at).is_some() {
                     goal.at.clone()
@@ -839,7 +845,7 @@ pub fn meet_goals(
                     }
                 }
             }
-            Some(Answer::Derived(..)) => {
+            Answer::Derived(..) => {
                 if !carries {
                     match state.may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty) {
                         Ok(true) => return Err(Unsupported::new("derived_fn_instance", ctx.line)),
@@ -848,12 +854,6 @@ pub fn meet_goals(
                     }
                 }
                 return Err(Unsupported::new("derived_fn_instance", ctx.line));
-            }
-            None => {
-                if !carries {
-                    continue;
-                }
-                return Err(Unsupported::new("bound_fn_type", ctx.line));
             }
         }
     }
@@ -979,52 +979,77 @@ fn enqueue_impls(
     false
 }
 
-/// Queue the two `Display`-specific unseen-impl follow-ups when a goal of
-/// `tr` (with `shows_with(r, tr) != tr`) at `ty` is answered by `imp`:
-/// - `Display` answered by an impl of `Display`: queue `Show` at `ty`, unproved.
-/// - `Display` answered by an impl of `Show` at a type with a variable: select
-///   every `Display` impl of that data type, unproved.
+/// Queue the impls that may answer `(tr, ty)` in place of `ans` once more is
+/// known about the type or the trait. Returns `true` if one of them is marked.
 ///
-/// Returns `true` immediately if a selected impl is marked.
-fn enqueue_display_extra(
+/// - `Answer::Impl(imp, _)` when `shows_with(r, tr) != tr` (`Display`):
+///   - answered by an impl of `tr`: queue `shows_with(r, tr)` at `ty`, unproved;
+///   - answered by an impl of `shows_with(r, tr)` at a type with a variable:
+///     select every impl of `tr` for that data type, unproved.
+/// - `Answer::Derived(..)` at a data type with a variable: select every impl
+///   of that data type for `tr` and for `shows_with(r, tr)`.
+/// - `Answer::Builtin(_)`: nothing.
+#[allow(clippy::too_many_arguments)]
+fn enqueue_standins(
     r: &Resolved,
     t: &Typed,
     marked: &HashSet<ImplId>,
     tr: TraitId,
     ty: &Ty,
-    imp: ImplId,
+    ans: &Answer,
+    proved: bool,
     work: &mut VecDeque<(TraitId, Ty, bool)>,
 ) -> bool {
     let field_tr = shows_with(r, tr);
-    if field_tr == tr {
-        return false;
-    }
-    if r.impls[imp.index()].trait_id == Some(tr) {
-        work.push_back((field_tr, ty.clone(), false));
-    } else if ty_has_var(ty) {
-        if let Ty::Con(TyCon::Adt(u), _) = ty {
-            return enqueue_impls(r, t, marked, tr, Some(*u), false, work);
+    match ans {
+        Answer::Impl(imp, _) => {
+            if field_tr == tr {
+                return false;
+            }
+            if r.impls[imp.index()].trait_id == Some(tr) {
+                work.push_back((field_tr, ty.clone(), false));
+            } else if ty_has_var(ty) {
+                if let Ty::Con(TyCon::Adt(u), _) = ty {
+                    return enqueue_impls(r, t, marked, tr, Some(*u), false, work);
+                }
+            }
+            false
         }
+        Answer::Derived(..) => {
+            if ty_has_var(ty) {
+                if let Ty::Con(TyCon::Adt(u), _) = ty {
+                    if enqueue_impls(r, t, marked, tr, Some(*u), proved, work) {
+                        return true;
+                    }
+                    if field_tr != tr
+                        && enqueue_impls(r, t, marked, field_tr, Some(*u), proved, work)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        Answer::Builtin(_) => false,
     }
-    false
 }
 
-/// Ask the `Display`-specific unseen-impl follow-ups for a carrying goal of
-/// `Display` answered by `imp`.
-fn display_may_run_marked_impl(
+/// Ask whether a stand-in impl that may answer `(tr, ty)` in place of `ans`
+/// could reach a marked impl.
+fn standin_may_run_marked_impl(
     r: &Resolved,
     t: &Typed,
     marked: &HashSet<ImplId>,
     tr: TraitId,
     ty: &Ty,
-    imp: ImplId,
+    ans: &Answer,
     limit: usize,
 ) -> Result<bool, &'static str> {
     if marked.is_empty() {
         return Ok(false);
     }
     let mut work = VecDeque::new();
-    if enqueue_display_extra(r, t, marked, tr, ty, imp, &mut work) {
+    if enqueue_standins(r, t, marked, tr, ty, ans, true, &mut work) {
         return Ok(true);
     }
     if work.is_empty() {
@@ -1041,11 +1066,10 @@ fn display_may_run_marked_impl(
 /// - The trait's supertraits (`with_supers`) at the same type.
 /// - Every trait an impl or built-in answer gives at one of its associated
 ///   types (`assoc_gives`, read via [`Typed::assoc_type`]).
-/// - Behind a derived answer at a type with a variable: every impl of that
-///   data type (for `tr` and `shows_with(tr)` at the goal's own type; for
-///   `shows_with(tr)` at each data type `reach_core` reaches with a variable
-///   or in approximation mode).
-/// - The `Display`-specific follow-ups ([`enqueue_display_extra`]).
+/// - Stand-in impls that may answer `(tr, ty)` once more is known about the
+///   type or trait ([`enqueue_standins`]).
+/// - Behind a derived answer: every impl of `shows_with(tr)` at each data type
+///   `reach_core` reaches with a variable or in approximation mode.
 /// - A goal with no answer: ends if proved by a bound; if unproved, selects
 ///   every impl of a structural trait (and `shows_with`) unproved, or answers
 ///   `true` for a non-structural trait.
@@ -1076,68 +1100,61 @@ fn search_marked_impls(
         }
         let field_tr = shows_with(r, tr);
         match answer(r, t, tr, &ty) {
-            Some(Answer::Impl(imp, args)) => {
-                if marked.contains(&imp) {
-                    return Ok(true);
-                }
-                for (bt, bty) in impl_scheme_type_goals(t, imp, &args) {
-                    work.push_back((bt, bty, proved));
-                }
-                for (given_tr, assoc_name) in assoc_gives(r, tr) {
-                    if let Some(assoc_ty) = t.assoc_type(r, tr, assoc_name, &ty) {
-                        work.push_back((given_tr, zonk_ty(t, &assoc_ty), proved));
+            Some(ans) => match &ans {
+                Answer::Impl(imp, args) => {
+                    if marked.contains(imp) {
+                        return Ok(true);
                     }
-                }
-                if enqueue_display_extra(r, t, marked, tr, &ty, imp, &mut work) {
-                    return Ok(true);
-                }
-            }
-            Some(Answer::Builtin(subs)) => {
-                for (st, sty) in subs {
-                    work.push_back((st, zonk_ty(t, &sty), proved));
-                }
-                for (given_tr, assoc_name) in assoc_gives(r, tr) {
-                    if let Some(assoc_ty) = t.assoc_type(r, tr, assoc_name, &ty) {
-                        work.push_back((given_tr, zonk_ty(t, &assoc_ty), proved));
+                    for (bt, bty) in impl_scheme_type_goals(t, *imp, args) {
+                        work.push_back((bt, bty, proved));
                     }
-                }
-            }
-            Some(Answer::Derived(imps, subs)) => {
-                for imp in imps {
-                    if marked.contains(&imp) {
+                    for (given_tr, assoc_name) in assoc_gives(r, tr) {
+                        if let Some(assoc_ty) = t.assoc_type(r, tr, assoc_name, &ty) {
+                            work.push_back((given_tr, zonk_ty(t, &assoc_ty), proved));
+                        }
+                    }
+                    if enqueue_standins(r, t, marked, tr, &ty, &ans, proved, &mut work) {
                         return Ok(true);
                     }
                 }
-                for (st, sty) in subs {
-                    work.push_back((st, zonk_ty(t, &sty), proved));
-                }
-                if ty_has_var(&ty) {
-                    if let Ty::Con(TyCon::Adt(u), _) = &ty {
-                        if enqueue_impls(r, t, marked, tr, Some(*u), proved, &mut work) {
-                            return Ok(true);
-                        }
-                        if field_tr != tr
-                            && enqueue_impls(r, t, marked, field_tr, Some(*u), proved, &mut work)
-                        {
-                            return Ok(true);
+                Answer::Builtin(subs) => {
+                    for (st, sty) in subs {
+                        work.push_back((*st, zonk_ty(t, sty), proved));
+                    }
+                    for (given_tr, assoc_name) in assoc_gives(r, tr) {
+                        if let Some(assoc_ty) = t.assoc_type(r, tr, assoc_name, &ty) {
+                            work.push_back((given_tr, zonk_ty(t, &assoc_ty), proved));
                         }
                     }
                 }
-                let mut reached_var_adts: HashSet<TypeId> = HashSet::new();
-                let unknown = t.reach_core(r, field_tr, &ty, true, &mut |x| {
-                    if x != &ty && ty_has_var(x) {
-                        if let Ty::Con(TyCon::Adt(u), _) = x {
-                            reached_var_adts.insert(*u);
+                Answer::Derived(imps, subs) => {
+                    for imp in imps {
+                        if marked.contains(imp) {
+                            return Ok(true);
                         }
                     }
-                });
-                reached_var_adts.extend(unknown);
-                for u in reached_var_adts {
-                    if enqueue_impls(r, t, marked, field_tr, Some(u), proved, &mut work) {
+                    for (st, sty) in subs {
+                        work.push_back((*st, zonk_ty(t, sty), proved));
+                    }
+                    if enqueue_standins(r, t, marked, tr, &ty, &ans, proved, &mut work) {
                         return Ok(true);
                     }
+                    let mut reached_var_adts: HashSet<TypeId> = HashSet::new();
+                    let unknown = t.reach_core(r, field_tr, &ty, true, &mut |x| {
+                        if x != &ty && ty_has_var(x) {
+                            if let Ty::Con(TyCon::Adt(u), _) = x {
+                                reached_var_adts.insert(*u);
+                            }
+                        }
+                    });
+                    reached_var_adts.extend(unknown);
+                    for u in reached_var_adts {
+                        if enqueue_impls(r, t, marked, field_tr, Some(u), proved, &mut work) {
+                            return Ok(true);
+                        }
+                    }
                 }
-            }
+            },
             None => {
                 if !proved {
                     if r.trait_(tr).structural {
