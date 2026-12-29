@@ -32,8 +32,8 @@ pub enum OwnerKind {
     /// The remainder of a `with` statement.
     With,
     /// A check expression (`assert`), carrying its kind and the enclosing
-    /// owner's label if any.
-    Check { kind: CheckKind, enclosing: Option<String> },
+    /// owner if any.
+    Check { kind: CheckKind, enclosing: Option<Box<OwnerKind>> },
     /// A handler `return` or operation clause (shares the enclosing sink and is
     /// not judged on its own).
     HandlerClause(String),
@@ -48,15 +48,6 @@ impl OwnerKind {
             OwnerKind::Lambda => "<lambda>",
             OwnerKind::With => "<with>",
             OwnerKind::Check { kind, .. } => kind.as_str(),
-        }
-    }
-
-    /// Display label of this owner when recorded as the enclosing scope of a
-    /// nested check.
-    pub fn enclosing_label(&self) -> &str {
-        match self {
-            OwnerKind::Test(name) => name.as_str(),
-            _ => self.name(),
         }
     }
 }

@@ -6789,7 +6789,18 @@ fn assert_checks_must_finish_wherever_they_stand() {
     let (_, s) = check_labels_off(cases[0].0);
     assert_eq!(
         s.objections[0].owner,
-        OwnerKind::Check { kind: CheckKind::Assert, enclosing: Some("f".to_string()) }
+        OwnerKind::Check {
+            kind: CheckKind::Assert,
+            enclosing: Some(Box::new(OwnerKind::Fn("f".to_string()))),
+        }
+    );
+    let (_, s_test) = check_labels_off("test \"f\" { assert { while false {}; true } }\n");
+    assert_eq!(
+        s_test.objections[0].owner,
+        OwnerKind::Check {
+            kind: CheckKind::Assert,
+            enclosing: Some(Box::new(OwnerKind::Test("f".to_string()))),
+        }
     );
 }
 

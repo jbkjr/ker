@@ -267,15 +267,8 @@ fn recorded_seeds<'s>(
 /// Whether a `fn` declaration is a closed must-finish owner: marked `total`,
 /// with a written return type and no open `! e` row tail.
 pub fn fn_is_closed(t: &Typed, f: &FnDecl, is_total: bool) -> bool {
-    if !is_total || f.ret.is_none() {
-        return false;
-    }
-    match &f.row {
-        None => true,
-        Some(_) => t.written_rows.get(&WrittenKey::FnRow(f.id)).is_some_and(|wr| {
-            classify_written_mark(true, Some(wr), true).is_ok_and(|mark| !mark.is_open)
-        }),
-    }
+    let open = t.written_rows.get(&WrittenKey::FnRow(f.id)).is_some_and(|wr| wr.tail.is_some());
+    is_total && f.ret.is_some() && !open
 }
 
 /// Prepare a callable's qualified interface, `must_finish` sink, own
@@ -772,7 +765,7 @@ impl<'a> BodyWalker<'a> {
         };
         let enclosing = self
             .current_callable
-            .map(|c| self.group.callables[c.0].owner.enclosing_label().to_string());
+            .map(|c| Box::new(self.group.callables[c.0].owner.clone()));
         let spec = CallableSpec {
             origin: SummaryOrigin::Local(e.id),
             owner: OwnerKind::Check { kind: what, enclosing },
@@ -812,7 +805,9 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Whether `callee_id`'s recorded type has result `Never`.
+    /// Whether `callee_id`'s recorded type at this use has result `Never`
+    /// (including a polymorphic callee whose result type variable settled to
+    /// `Never` at this call site).
     fn callee_returns_never(&self, callee_id: NodeId) -> bool {
         self.callee_fn_parts(callee_id)
             .is_some_and(|(ret, _)| matches!(zonk_ty(self.t, &ret), Ty::Con(TyCon::Never, _)))

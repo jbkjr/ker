@@ -13,7 +13,7 @@ pub mod walk;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::ItemKind;
+use crate::ast::{FnDecl, ItemKind, TestDecl};
 use crate::ids::DefId;
 use crate::infer::{LoopOwner, LoopSite, Typed, WrittenKey};
 use crate::resolve::{DefKind, LoadedModule, Resolved, ValueRef, DEFAULT_PREFIX, STD_MODULE};
@@ -115,7 +115,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
     }
 
     // Check every non-library top-level definition is handled.
-    let mut walked_defs: HashSet<DefId> = HashSet::new();
+    let mut walked_defs: HashMap<DefId, WalkedDef<'_>> = HashMap::new();
     for def in &r.defs {
         if is_library_module(&r.modules[def.module]) {
             continue;
@@ -139,7 +139,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
                     out.unsupported.push(Unsupported::new("contract", line));
                     continue;
                 }
-                walked_defs.insert(def.id);
+                walked_defs.insert(def.id, WalkedDef::Fn(f));
             }
             // Type and row aliases are already expanded into `Typed.written_*`.
             DefKind::Alias => {}
@@ -159,7 +159,11 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
             DefKind::ImplMethod => out.unsupported.push(Unsupported::new("impl_method", line)),
             DefKind::Let => out.unsupported.push(Unsupported::new("top_level_let", line)),
             DefKind::Test => {
-                walked_defs.insert(def.id);
+                let ItemKind::Test(td) = &r.item(def.id).kind else {
+                    out.unsupported.push(Unsupported::new("missing_test_decl", line));
+                    continue;
+                };
+                walked_defs.insert(def.id, WalkedDef::Test(td));
             }
             DefKind::Prop => out.unsupported.push(Unsupported::new("prop_decl", line)),
         }
@@ -173,7 +177,10 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
     let mut summaries: HashMap<ValueRef, Summary> = HashMap::new();
     let mut visited_owners: HashSet<LoopOwner> = HashSet::new();
     for scc in &r.graph_with_dispatch().sccs {
-        let members: Vec<DefId> = scc.iter().copied().filter(|d| walked_defs.contains(d)).collect();
+        let members: Vec<(DefId, WalkedDef<'_>)> = scc
+            .iter()
+            .filter_map(|&d| walked_defs.get(&d).copied().map(|w| (d, w)))
+            .collect();
         if members.is_empty() {
             continue;
         }
@@ -210,6 +217,13 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
     out
 }
 
+/// A validated top-level definition walked by [`analyze_scc`].
+#[derive(Clone, Copy)]
+enum WalkedDef<'a> {
+    Fn(&'a FnDecl),
+    Test(&'a TestDecl),
+}
+
 /// Build the [`CallableSpec`] for a top-level definition walked by
 /// [`analyze_scc`].
 fn spec_of_def<'a>(
@@ -217,14 +231,11 @@ fn spec_of_def<'a>(
     t: &Typed,
     sources: &SourceMap,
     d: DefId,
+    walked: WalkedDef<'a>,
 ) -> Result<CallableSpec<'a>, Unsupported> {
     let di = r.def(d);
-    let def_line = sources.get(di.source).line_col(di.span.start).line;
-    match di.kind {
-        DefKind::Fn => {
-            let Some(f) = r.fn_decl(d) else {
-                return Err(Unsupported::new("missing_fn_decl", def_line));
-            };
+    match walked {
+        WalkedDef::Fn(f) => {
             let name_line = sources.get(di.source).line_col(f.name_span.start).line;
             let Some(sc) = t.schemes.get(&d) else {
                 return Err(Unsupported::new("missing_scheme", name_line));
@@ -279,50 +290,37 @@ fn spec_of_def<'a>(
                 shares_sink: None,
             })
         }
-        DefKind::Test => {
-            let ItemKind::Test(td) = &r.item(d).kind else {
-                return Err(Unsupported::new("missing_test_decl", def_line));
-            };
-            Ok(CallableSpec {
-                origin: SummaryOrigin::Def(d),
-                owner: OwnerKind::Test(td.name.clone()),
-                name_span: di.span,
-                source: di.source,
-                params: Vec::new(),
-                body: SpecBody::Block(&td.body),
-                param_types: SpecParamTypes::Tys(Vec::new()),
-                ret_ty: Ty::unit(),
-                row: SpecRow::Own(Ty::RowEmpty),
-                ret_written: None,
-                row_written: None,
-                is_total: false,
-                closed: false,
-                implicit_seed: None,
-                loop_owner: Some(LoopOwner::Def(d)),
-                own_params: Vec::new(),
-                next_param_idx: 0,
-                capture_mark: 2,
-                returns: Returns::Own,
-                shares_sink: None,
-            })
-        }
-        DefKind::Prop
-        | DefKind::Let
-        | DefKind::Type
-        | DefKind::Alias
-        | DefKind::Effect
-        | DefKind::Trait
-        | DefKind::Impl
-        | DefKind::ImplMethod => Err(Unsupported::new("unexpected_scc_def", def_line)),
+        WalkedDef::Test(td) => Ok(CallableSpec {
+            origin: SummaryOrigin::Def(d),
+            owner: OwnerKind::Test(td.name.clone()),
+            name_span: di.span,
+            source: di.source,
+            params: Vec::new(),
+            body: SpecBody::Block(&td.body),
+            param_types: SpecParamTypes::Tys(Vec::new()),
+            ret_ty: Ty::unit(),
+            row: SpecRow::Own(Ty::RowEmpty),
+            ret_written: None,
+            row_written: None,
+            is_total: false,
+            closed: false,
+            implicit_seed: None,
+            loop_owner: Some(LoopOwner::Def(d)),
+            own_params: Vec::new(),
+            next_param_idx: 0,
+            capture_mark: 2,
+            returns: Returns::Own,
+            shares_sink: None,
+        }),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn analyze_scc(
-    r: &Resolved,
+fn analyze_scc<'a>(
+    r: &'a Resolved,
     t: &Typed,
     sources: &SourceMap,
-    members: &[DefId],
+    members: &[(DefId, WalkedDef<'a>)],
     loop_sites_by_owner: &HashMap<LoopOwner, Vec<&LoopSite>>,
     visited_owners: &mut HashSet<LoopOwner>,
     summaries: &mut HashMap<ValueRef, Summary>,
@@ -331,12 +329,12 @@ fn analyze_scc(
     let mut g = Graph::new();
     let mut group = GroupState::new();
     let empty_gen = HashMap::new();
-    let mut top_entries: Vec<(DefId, CallableId, CallableSpec<'_>, PreparedCallable)> =
+    let mut top_entries: Vec<(DefId, CallableId, CallableSpec<'a>, PreparedCallable)> =
         Vec::with_capacity(members.len());
 
     // Pass 1: prepare and register each top-level member of the group.
-    for &d in members {
-        let spec = match spec_of_def(r, t, sources, d) {
+    for &(d, walked) in members {
+        let spec = match spec_of_def(r, t, sources, d, walked) {
             Ok(s) => s,
             Err(u) => {
                 out.unsupported.push(u);
