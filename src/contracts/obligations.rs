@@ -649,6 +649,140 @@ impl<'r> Prover<'r> {
         self.diags.push(Diagnostic::error("E_INVARIANT_NOT_O1", di.source, costly.span, msg).with_hint(costly.hint("spec invariant")));
     }
 
+    /// The status of the clause `inv` of the type `d`, whatever the fields
+    /// are: what [`ContractStatus`] says of a `requires`. A `spec` clause is
+    /// never `Proved`.
+    pub(super) fn invariant_status(&mut self, d: DefId, inv: &'r Invariant) -> ContractStatus {
+        let di = self.r.def(d);
+        let ctx = Ctx { source: di.source, ..self.ctx.clone() };
+        let mut fields = self.any_fields(d);
+        let (v, may_trap, _) = self.scoped(ctx, |p| p.eval_cond(&inv.expr, &mut fields)).0;
+        let status = status_of(&v, may_trap);
+        if status == ContractStatus::FailedStatic && !di.is_std {
+            let kw = if inv.is_spec { "spec invariant" } else { "invariant" };
+            self.diags.push(
+                Diagnostic::error("E_CONTRACT_FAILS", di.source, inv.span, format!("This {kw} of `{0}` is always false, so no `{0}` can be made.", di.name))
+                    .with_hint("Fix the condition, or remove the type."),
+            );
+        }
+        if inv.is_spec && status == ContractStatus::Proved {
+            return ContractStatus::RuntimeCheck;
+        }
+        status
+    }
+
+    /// Making a value with constructor `c` at `span` checks each invariant of
+    /// its type, so it may trap. What is known of the fields `known` in `env`
+    /// carries over to a clause as what is known of arguments does to a
+    /// `requires`; the other fields may be anything.
+    pub(super) fn check_construct(&mut self, span: Span, c: CtorId, known: &[KnownField], env: &Env) {
+        let r = self.r;
+        let ti = r.ty(r.ctor(c).type_id);
+        let Some(d) = ti.def else { return };
+        let invs = type_invariants(r, d);
+        if invs.is_empty() {
+            return;
+        }
+        self.note_trap();
+        if !self.ctx.report_calls {
+            return;
+        }
+        // Only fields a clause can name have a binder.
+        let binder = |i: usize| r.field_binders.get(&(c, i)).copied();
+        let known: Vec<(NodeId, &KnownField)> = known.iter().filter_map(|k| Some((binder(k.index)?, k))).collect();
+        let mut binders: Vec<NodeId> = known.iter().map(|(id, _)| *id).collect();
+        binders.extend((0..r.ctor(c).fields.len()).filter_map(binder).filter(|id| known.iter().all(|(k, _)| k != id)));
+        let conds: Vec<&Expr> = invs.iter().map(|inv| &inv.expr).collect();
+        let exprs: Vec<&Expr> = known.iter().map(|(_, k)| k.expr).collect();
+        let vals: Vec<AV> = known.iter().map(|(_, k)| k.val.clone()).collect();
+        let stale: Vec<bool> = known.iter().map(|(_, k)| k.stale).collect();
+        let fields = self.build_callee_env(&binders, &conds, &exprs, &vals, &stale, env);
+        // As for a `requires`, a `spec` clause is only a check at run time.
+        for inv in invs.iter().filter(|inv| !inv.is_spec) {
+            let (v, _, domain_trap) = self.eval_callee_cond(&inv.expr, &mut fields.clone());
+            let broken = v == AV::Bool(Some(false));
+            // In a `total fn`, computing it may trap neither for some fields
+            // (the answer is kept) nor, if it may, for these.
+            if !broken && !(self.ctx.in_total && domain_trap && self.invariant_traps(d, inv, None) && self.invariant_traps(d, inv, Some(&fields))) {
+                continue;
+            }
+            let cond = crate::fmt::expr_to_string(&inv.expr);
+            let diag = if broken {
+                Diagnostic::error("E_CONTRACT_VIOLATION", self.ctx.source, span, format!("This `{}` always breaks its type's `invariant {cond}`.", ti.name))
+                    .with_hint(format!("Make it from fields that satisfy `{cond}`."))
+            } else {
+                let mut hint = vec![Hint::Do("make the invariant test what it needs first (`b != 0 and a % b == 0`)")];
+                hint.extend((!known.is_empty()).then_some(Hint::Do("add a guard (`if ... { ... }`)")));
+                hint.push(DROP_TOTAL);
+                Diagnostic::error(
+                    "E_TOTAL_OBLIGATION",
+                    self.ctx.source,
+                    span,
+                    format!("Cannot prove that checking `invariant {cond}` of `{}` does not trap inside `total fn {}`.", ti.name, self.ctx.cur_fn_name),
+                )
+                .total_hint(&self.ctx, &hint)
+            };
+            let declared = format_loc(self.sources, r.def(d).source, inv.span);
+            self.diags.push(diag.with_note(format!("`invariant {cond}` is declared on `{}` at {declared}.", ti.name)));
+        }
+    }
+
+    /// Whether computing the clause `inv` of the type `d` may trap on a
+    /// domain obligation, for some fields that `known` allows (for some
+    /// fields at all when `None`): it is read as the body of a `total fn`
+    /// over them.
+    fn invariant_traps(&mut self, d: DefId, inv: &'r Invariant, known: Option<&Env>) -> bool {
+        let di = self.r.def(d);
+        let ctx = Ctx::total(di.name.clone(), di.source, Vec::new(), None);
+        let mut fields = known.cloned().unwrap_or_else(|| self.any_fields(d));
+        let walk = |p: &mut Self| {
+            p.eval_cond(&inv.expr, &mut fields);
+        };
+        match known {
+            None => self.probe_traps(inv.expr.id, inv.span, ctx, walk),
+            Some(_) => self.probe_once(inv.expr.id, inv.span, ctx, walk).0,
+        }
+        .is_some()
+    }
+
+    /// The fields an invariant of the type `d` can name, each of any value.
+    fn any_fields(&self, d: DefId) -> Env {
+        let mut env = Env::new();
+        for (&(c, _), &id) in &self.r.field_binders {
+            if self.r.ty(self.r.ctor(c).type_id).def == Some(d) {
+                env.insert(id, AV::Top);
+            }
+        }
+        env
+    }
+
+    /// A constructor `c` used as a value inside a `total fn`: nothing is
+    /// known of the fields it will get, so computing its type's invariants
+    /// must not trap for any.
+    fn check_total_ctor_value(&mut self, span: Span, c: CtorId) {
+        let ti = self.r.ty(self.r.ctor(c).type_id);
+        let Some(d) = ti.def else { return };
+        let name = &self.r.ctor(c).name;
+        for inv in type_invariants(self.r, d) {
+            if inv.is_spec || !self.invariant_traps(d, inv, None) {
+                continue;
+            }
+            let cond = crate::fmt::expr_to_string(&inv.expr);
+            self.diags.push(
+                Diagnostic::error(
+                    "E_TOTAL_OBLIGATION",
+                    self.ctx.source,
+                    span,
+                    format!(
+                        "Cannot prove that `{name}` does not trap inside `total fn {}`: `{name}` is used as a value, and checking `invariant {cond}` of `{}` may trap.",
+                        self.ctx.cur_fn_name, ti.name
+                    ),
+                )
+                .with_hint(format!("Make the invariant test what it needs first (`b != 0 and a % b == 0`), or wrap `{name}` in a lambda that checks its argument before calling `{name}` directly.")),
+            );
+        }
+    }
+
     /// Warn (`W_VACUOUS_CONTRACT`) on trivially vacuous contracts such as
     /// `requires true`, `ensures true`, `ensures result == result`, `invariant true`.
     pub(super) fn check_vacuous(&mut self, kind_label: &str, owner: &str, expr: &Expr, span: Span, source: SourceId) {
@@ -767,12 +901,22 @@ impl<'r> Prover<'r> {
         if let Some(&first) = self.domain_cache.get(&cache_key) {
             return first;
         }
+        let (first, settled) = self.probe_once(key, span, ctx, walk);
+        if settled {
+            self.domain_cache.insert(cache_key, first);
+        }
+        first
+    }
+
+    /// [`Prover::probe_traps`] without its cache, for a walk whose answer
+    /// holds for more than `key` alone; and whether the answer is final.
+    fn probe_once(&mut self, key: NodeId, span: Span, ctx: Ctx<'r>, walk: impl FnOnce(&mut Self)) -> (Option<Span>, bool) {
         if self.domain_probing.contains(&key) {
             self.domain_cycle = true;
-            return None;
+            return (None, false);
         }
         if self.domain_probing.len() > 16 {
-            return Some(span);
+            return (Some(span), false);
         }
         self.domain_probing.push(key);
         let outer_cycle = std::mem::replace(&mut self.domain_cycle, false);
@@ -782,12 +926,9 @@ impl<'r> Prover<'r> {
         self.diags.truncate(n_diags);
         self.domain_probing.pop();
         let cycle = std::mem::replace(&mut self.domain_cycle, outer_cycle);
-        if first.is_some() || !cycle || self.domain_probing.is_empty() {
-            self.domain_cache.insert(cache_key, first);
-        } else {
-            self.domain_cycle = true;
-        }
-        first
+        let settled = first.is_some() || !cycle || self.domain_probing.is_empty();
+        self.domain_cycle |= !settled;
+        (first, settled)
     }
 
     /// Fable H2: inside a `total fn`, a call to non-`total` `f`
@@ -1001,6 +1142,10 @@ impl<'r> Prover<'r> {
                     )
                     .with_hint("Wrap `rand_int` in a lambda that checks `lo <= hi` before calling `rand_int(lo, hi)` directly."),
                 );
+                return;
+            }
+            Some(Res::Value(ValueRef::Ctor(c))) => {
+                self.check_total_ctor_value(e.span, *c);
                 return;
             }
             _ => return,
@@ -2145,14 +2290,17 @@ impl<'r> Prover<'r> {
         self.ctx.checking.pop();
     }
 
-    fn build_callee_env(&self, f: &'r FnDecl, args: &[&Expr], vals: &[AV], arg_stale: &[bool], caller_env: &Env) -> Env {
+    /// What is known where conditions `conds` over the binders `params` are
+    /// computed, `params` standing for the arguments `args` of a call (or
+    /// the fields of a construction) made in `caller_env`.
+    fn build_callee_env(&self, params: &[NodeId], conds: &[&Expr], args: &[&Expr], vals: &[AV], arg_stale: &[bool], caller_env: &Env) -> Env {
         let mut callee_env = Env::new();
-        for p in &f.params {
-            callee_env.insert(p.id, AV::Top);
+        for &p in params {
+            callee_env.insert(p, AV::Top);
         }
-        let n = f.params.len().min(args.len()).min(vals.len());
-        for (p, v) in f.params.iter().take(n).zip(vals) {
-            callee_env.insert(p.id, v.clone());
+        let n = params.len().min(args.len()).min(vals.len());
+        for (&p, v) in params.iter().take(n).zip(vals) {
+            callee_env.insert(p, v.clone());
         }
         let stale = |j: usize| arg_stale.get(j).copied().unwrap_or(false);
         // Transfer symbolic relational, length, non-zero, and membership facts
@@ -2181,8 +2329,8 @@ impl<'r> Prover<'r> {
         let mut place_pairs: Vec<(PlaceKey, PlaceKey)> = Vec::new();
         let mut atom_pairs: Vec<(Atom, i128, Atom)> = Vec::new();
         let mut field_budget = MAX_FIELD_PLACES;
-        for (j, p) in f.params.iter().take(n).enumerate() {
-            let p_place = PlaceKey::local(p.id);
+        for (j, &p) in params.iter().take(n).enumerate() {
+            let p_place = PlaceKey::local(p);
             let arg = unwrap_trivial(args[j]);
             let arg_nz = if stale(j) {
                 let iv = vals[j].iv();
@@ -2258,8 +2406,8 @@ impl<'r> Prover<'r> {
                 place_pairs.push((ap, p_place));
                 atom_pairs.push((Atom::Len(ap), 0, Atom::Len(p_place)));
                 atom_pairs.push((Atom::CharLen(ap), 0, Atom::CharLen(p_place)));
-                for (rel, dp) in self.arg_field_places(f, p.id, ap, caller_env, &mut field_budget) {
-                    let dst_p = PlaceKey { root: p.id, proj: rel };
+                for (rel, dp) in self.arg_field_places(conds, p, ap, caller_env, &mut field_budget) {
+                    let dst_p = PlaceKey { root: p, proj: rel };
                     transfer_place_unary(dp, dst_p, &mut callee_env);
                     place_pairs.push((dp, dst_p));
                     atom_pairs.push((Atom::Local(dp), 0, Atom::Local(dst_p)));
@@ -2303,7 +2451,7 @@ impl<'r> Prover<'r> {
                 }
                 for (fname, fe) in field_exprs {
                     let Some(proj) = self.extend_proj(p_place.proj, &fname) else { continue };
-                    let dst_p = PlaceKey { root: p.id, proj };
+                    let dst_p = PlaceKey { root: p, proj };
                     let ufe = unwrap_trivial(fe);
                     if self.is_int(ufe) {
                         if let ExprKind::Int(n) = &ufe.kind {
@@ -2401,7 +2549,7 @@ impl<'r> Prover<'r> {
                     if !stale(k) {
                         if let Some(ka) = self.key_atom(args[k]) {
                             if caller_env.has_membership(src_c, &ka) {
-                                callee_env.add_has_key(dst_c, KeyAtom::Local(PlaceKey::local(f.params[k].id)));
+                                callee_env.add_has_key(dst_c, KeyAtom::Local(PlaceKey::local(params[k])));
                             }
                         }
                     }
@@ -2413,12 +2561,12 @@ impl<'r> Prover<'r> {
 
     /// The fields of argument place `ap` that carry facts to parameter
     /// `param`, as `(projection below the parameter, caller place)`: every
-    /// field the callee's `requires` and `decreases` name, then the other
+    /// field the conditions `conds` name, then the other
     /// fields `env` knows, in field-path order, while `budget` lasts.
-    fn arg_field_places(&self, f: &FnDecl, param: NodeId, ap: PlaceKey, env: &Env, budget: &mut usize) -> Vec<(u32, PlaceKey)> {
+    fn arg_field_places(&self, conds: &[&Expr], param: NodeId, ap: PlaceKey, env: &Env, budget: &mut usize) -> Vec<(u32, PlaceKey)> {
         let mut named: Vec<u32> = Vec::new();
-        for c in f.contracts.iter().filter(|c| matches!(c.kind, ContractKind::Requires | ContractKind::Decreases)) {
-            crate::totality::visit_expr(&c.expr, &mut |x| {
+        for c in conds {
+            crate::totality::visit_expr(c, &mut |x| {
                 if let Some(q) = self.path(x).filter(|q| q.root == param && !q.is_bare()) {
                     if !named.contains(&q.proj) {
                         named.push(q.proj);
@@ -2457,7 +2605,9 @@ impl<'r> Prover<'r> {
             }
             return;
         }
-        let callee_env = self.build_callee_env(f, args, vals, arg_stale, caller_env);
+        let params: Vec<NodeId> = f.params.iter().map(|p| p.id).collect();
+        let conds: Vec<&Expr> = f.contracts.iter().filter(|c| matches!(c.kind, ContractKind::Requires | ContractKind::Decreases)).map(|c| &c.expr).collect();
+        let callee_env = self.build_callee_env(&params, &conds, args, vals, arg_stale, caller_env);
 
         for (i, c) in f.contracts.iter().enumerate() {
             match c.kind {

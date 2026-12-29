@@ -355,6 +355,8 @@ pub struct Lowerer<'r> {
     queue: VecDeque<Pending>,
     names: HashMap<String, u32>,
     status: HashMap<(DefId, usize), ContractStatus>,
+    /// The status of each invariant clause, by its expression's id.
+    invariant_status: &'r HashMap<NodeId, ContractStatus>,
     diags: Vec<Diagnostic>,
     /// Instances created per definition (review F9).
     instance_counts: HashMap<DefId, usize>,
@@ -482,6 +484,7 @@ impl<'r> Lowerer<'r> {
             queue: VecDeque::new(),
             names: HashMap::new(),
             status,
+            invariant_status: &c.invariants,
             diags: Vec::new(),
             instance_counts: HashMap::new(),
             mono_failed: None,

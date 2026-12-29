@@ -443,6 +443,146 @@ fn a_recursive_call_inside_a_checked_constructor_is_not_a_tail_call() {
 }
 
 // ---------------------------------------------------------------------------
+// What the prover decides
+
+/// How many invariant checks `src` lowers to.
+fn checks_of(src: &str, verify_proved: bool) -> usize {
+    let p = ker::lower::lower_program_with(&ok(src), false, verify_proved).unwrap_or_else(|d| panic!("{src}\n{d:?}"));
+    p.to_string().matches("invariant of `Pos` failed").count()
+}
+
+#[test]
+fn an_invariant_that_always_holds_needs_no_check() {
+    let src = |clause: &str| format!("struct Pos {{ n: Int }}\n  {clause}\n  invariant n > 0\nfn id(x: Int) -> Int {{ x }}\n{}", main_of("println(show(Pos { n: id(5) }.n))"));
+    assert_eq!(checks_of(&src("invariant 1 < 2"), false), 1);
+    assert_eq!(checks_of(&src("invariant 1 < 2"), true), 2);
+    // A `spec` clause is only ever checked.
+    assert_eq!(checks_of(&src("spec invariant 1 < 2"), false), 2);
+    // Whether a condition that may trap holds is known once it ran.
+    assert_eq!(checks_of(&src("invariant n + 1 > n or true"), false), 2);
+    prints(&src("invariant 1 < 2"), "5\n");
+}
+
+#[test]
+fn an_invariant_that_never_holds_is_refused() {
+    for kw in ["invariant", "spec invariant"] {
+        let src = format!("struct Pos {{ n: Int }}\n  {kw} n > 0 and 1 > 2\n");
+        assert_eq!(at(&src, &rejects(&src, "E_CONTRACT_FAILS")), format!("{kw} n > 0 and 1 > 2"));
+    }
+}
+
+#[test]
+fn a_value_known_to_break_the_invariant_is_refused() {
+    let t = "struct R { lo: Int, hi: Int }\n  invariant lo <= hi\ntype T = Mk { n: Int }\n  invariant n > 0\nstruct Box { t: T, r: R }\n  invariant r.lo > 0\n";
+    for (body, made) in [
+        ("fn f() -> T { Mk(0) }", "Mk(0)"),
+        ("fn f() -> T { -3 |> Mk }", "-3 |> Mk"),
+        ("fn f(x: Int) -> T { if x < 0 { Mk { n: x } } else { Mk(1) } }", "Mk { n: x }"),
+        ("fn f(x: Int) -> R { R { hi: x, lo: x + 1 } }", "R { hi: x, lo: x + 1 }"),
+        ("fn f(r: R) -> R { R { ..r, lo: 5, hi: 4 } }", "R { ..r, lo: 5, hi: 4 }"),
+        ("fn f(t: T) -> T { var x = t; x.n = 0; x }", "x.n = 0"),
+        ("fn f(b: Box) -> Box { var x = b; x.t.n = -1; x }", "x.t.n = -1"),
+    ] {
+        let src = format!("{t}{body}\n");
+        assert_eq!(at(&src, &rejects(&src, "E_CONTRACT_VIOLATION")), made, "{src}");
+    }
+    // What one field says is no reason to refuse.
+    ok(&format!("{t}fn f(r: R, x: Int) -> R {{ var y = R {{ ..r, lo: 5 }}; y.hi = 4; y.lo = x; y }}\nfn g(b: Box) -> Box {{ var x = b; x.r.lo = 0; x }}\nfn h(t: T) -> T {{ var x = t; x.n -= 1; x }}\n"));
+    // Nor is what a `spec` clause says.
+    let src = format!("{}{}", POS.replace("  invariant", "  spec invariant"), main_of("println(show(Pos { n: 0 }.n))"));
+    ok(&src);
+    let t = TempDir::new("spec-known");
+    t.write("p.ker", &src);
+    stopped("the evaluator", &ker(&t.0, &["run", "--eval", "p.ker"]), &src, "", "`Pos` failed: spec invariant n > 0", "Pos { n: 0 }");
+}
+
+/// Types whose invariant divides by a field.
+const DIVIDES: &str = "\
+type Q = Mk { n: Int, m: Int }
+  invariant 10 % n == 0
+type One = Only { n: Int }
+  invariant 10 % n == 0
+type Safe = Tested { n: Int }
+  invariant n != 0 and 10 % n == 0
+fn plain(x: Int) -> One { Only(x) }
+";
+
+#[test]
+fn a_total_fn_may_make_a_value_whose_invariant_may_fail() {
+    let total = "total fn make(x: Int) -> Pos { Pos { n: x } }\ntotal fn set(p: Pos, x: Int) -> Pos { var q = p; q.n = x; q }\n";
+    prints(&format!("{POS}{total}{}", main_of("println(show(set(make(id(1)), 2).n))")), "2\n");
+    stops(&format!("{POS}{total}{}", main_of("println(show(set(make(id(1)), 0).n))")), "", POS_FAILS, "q.n = x");
+}
+
+#[test]
+fn a_total_fn_may_not_make_a_value_whose_invariant_may_trap() {
+    for (body, points_at) in [
+        ("total fn u(x: Int) -> One { Only(x) }", "Only(x)"),
+        ("total fn u(x: Int) -> One { Only { n: x } }", "Only { n: x }"),
+        ("total fn u(q: One, x: Int) -> One { var p = q; p.n = x; p }", "p.n = x"),
+        ("total fn u(x: Int) -> One { plain(x) }", "plain(x)"),
+        ("total fn u() -> (Int) -> One { fn(x) { Only(x) } }", "Only(x)"),
+        ("total fn u(xs: Array[Int]) -> Array[One] { xs.map(Only) }", "Only"),
+        ("total fn u(xs: Array[Int]) -> Array[One] { xs.map(plain) }", "plain"),
+        ("total fn u() -> (Int) -> One { Only }", "Only"),
+        // Another field, or a value that is not the field's any more, says nothing.
+        ("total fn u(x: Int, y: Int) -> Q { if y != 0 { Mk(x, y) } else { Mk(1, y) } }", "Mk(x, y)"),
+        ("total fn u(q: Q, y: Int) -> Q { var p = q; if y != 0 { p.m = y }; p }", "p.m = y"),
+        ("total fn u(q: One, x: Int) -> One { var p = q; if x != 0 { p.n += x }; p }", "p.n += x"),
+        ("total fn u(x0: Int, y: Int) -> One { var x = x0; if x != 0 { x = y; Only(x) } else { Only(1) } }", "Only(x)"),
+    ] {
+        let src = format!("{DIVIDES}{body}\n");
+        assert_eq!(at(&src, &rejects(&src, "E_TOTAL_OBLIGATION")), points_at, "{src}");
+    }
+    // Through a constant that holds the constructor.
+    let src = format!("{DIVIDES}let make = Only\ntotal fn u(xs: Array[Int]) -> Array[One] {{ xs.map(make) }}\n");
+    assert_eq!(at(&src, &rejects(&src, "E_TOTAL_OBLIGATION")), "make");
+    // A function of a clause traps like the clause, and a broken `requires` traps.
+    rejects("fn divides(n: Int) -> Bool { 10 % n == 0 }\nstruct A { n: Int }\n  invariant divides(n)\ntotal fn u(x: Int) -> A { A { n: x } }\n", "E_TOTAL_OBLIGATION");
+    rejects("fn need(n: Int) -> Bool\n  requires n > 0\n{ true }\nstruct A { n: Int }\n  invariant need(n)\ntotal fn u(x: Int) -> A { A { n: x } }\n", "E_TOTAL_OBLIGATION");
+}
+
+#[test]
+fn a_total_fn_may_make_a_value_whose_invariant_can_be_computed() {
+    for body in [
+        // The clause tests what it divides by.
+        "total fn u(x: Int) -> Safe { Tested(x) }",
+        "total fn u(q: Safe, x: Int) -> Safe { var p = q; p.n = x; p }",
+        "total fn u(xs: Array[Int]) -> Array[Safe] { xs.map(Tested) }",
+        // The field is known not to be zero.
+        "total fn u() -> One { Only(5) }",
+        "total fn u(x: Int) -> One { if x != 0 { Only(x) } else { Only { n: 1 } } }",
+        "total fn u(x: Int) -> Q\n  requires x > 3\n{ Mk { m: 0, n: x } }",
+        "total fn u(q: One, x: Int) -> One { var p = q; if x != 0 { p.n = x }; p }",
+        "fn some(x: Int) -> One { if x == 0 { Only(1) } else { Only(x) } }\ntotal fn u(x: Int) -> One { some(x) }",
+        "total fn u(xs: Array[Int]) -> Array[One] { xs.map(fn(x) { if x != 0 { Only(x) } else { Only(1) } }) }",
+    ] {
+        ok(&format!("{DIVIDES}{body}\n"));
+    }
+    ok("fn need(n: Int) -> Bool\n  requires n > 0\n{ true }\nstruct A { n: Int }\n  invariant n > 0 and need(n)\ntotal fn u(x: Int) -> A { A { n: x } }\n");
+    // A `spec` clause is no part of a `total fn`'s promise, as in a signature.
+    ok(&format!("{}total fn u(x: Int) -> One {{ Only(x) }}\n", DIVIDES.replace("  invariant", "  spec invariant")));
+}
+
+#[test]
+fn a_condition_that_makes_a_value_is_not_proved() {
+    // What it makes breaks a clause that the prover can't decide.
+    let t = "fn low() -> Int { floor_div(1, 1) }\ntype W = Wrap(Int)\n  invariant low() > 1\nstruct Pos { n: Int }\n  invariant n > 0\nfn id(x: Int) -> Int { x }\n";
+    for (makes, clause, points_at) in [
+        ("let w = Wrap(x); true", "`W` failed: invariant low() > 1", "Wrap(x)"),
+        ("let w = x |> Wrap; true", "`W` failed: invariant low() > 1", "x |> Wrap"),
+        ("let p = Pos { n: x }; true", POS_FAILS, "Pos { n: x }"),
+        ("var p = q; p.n = x; true", POS_FAILS, "p.n = x"),
+    ] {
+        let src = format!("{t}fn f(x: Int, q: Pos) -> Int\n  ensures {{ {makes} }}\n{{ x }}\n{}", main_of("println(show(f(id(0), Pos { n: 1 })))"));
+        stops(&src, "", clause, points_at);
+        let d = TempDir::new("verify-proved");
+        d.write("p.ker", &src);
+        stopped("the evaluator", &ker(&d.0, &["run", "--eval", "--contracts=verify-proved", "p.ker"]), &src, "", clause, points_at);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Across packages
 
 #[test]

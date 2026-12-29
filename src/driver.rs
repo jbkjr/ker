@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use crate::ast::ItemKind;
-use crate::contracts::{self, ContractReport, ObligationReport};
+use crate::ast::{ItemKind, NodeId};
+use crate::contracts::{self, ContractReport, ContractStatus, ObligationReport};
 use crate::diag::{self, Diagnostic, HoleGoal};
 use crate::infer::{self, Typed};
 use crate::json::Json;
@@ -216,6 +216,9 @@ pub struct Checked {
     pub div: HashMap<DivKey, DivReason>,
     pub typed: Typed,
     pub contracts: Vec<ContractReport>,
+    /// The status of each type's `invariant` clauses, by the clause's
+    /// expression.
+    pub invariants: HashMap<NodeId, ContractStatus>,
     /// Domain obligation sites (indices, keys, divisors, ...) and whether
     /// the prover discharged each one.
     pub obligations: ObligationReport,
@@ -400,7 +403,7 @@ fn check_with_foreign_mode(front: Frontend, opts: CheckOptions, policy: &crate::
     late.extend(crate::tco::check_program(&resolved, &typed));
     late.extend(crate::tensor_attrs::check_program(&resolved, &typed));
     diags.append(&mut typed.diagnostics);
-    let contracts::ContractsResult { reports: contract_reports, obligations, diagnostics: mut cdiags } = contracts::analyze(&resolved, &typed, &sources);
+    let contracts::ContractsResult { reports: contract_reports, invariants, obligations, diagnostics: mut cdiags } = contracts::analyze(&resolved, &typed, &sources);
     late.append(&mut cdiags);
     let entry_file = resolved.modules.iter().find(|m| m.source == entry).is_some_and(|m| m.origin.package.is_none()).then(|| Path::new(&sources.get(entry).name));
     let dev = crate::device_checks::check_with(&resolved, &typed, entry_file, opts.shared_exports);
@@ -439,7 +442,7 @@ fn check_with_foreign_mode(front: Frontend, opts: CheckOptions, policy: &crate::
     }
     diag::sort_diagnostics(&mut diags);
     diags.dedup_by(|a, b| a.code == b.code && a.source == b.source && a.span == b.span && a.message == b.message);
-    Checked { sources, entry, resolved, div, typed, contracts: contract_reports, obligations, opts, diagnostics: diags, device_names: dev.names, device_pins: dev.pins }
+    Checked { sources, entry, resolved, div, typed, contracts: contract_reports, invariants, obligations, opts, diagnostics: diags, device_names: dev.names, device_pins: dev.pins }
 }
 
 /// The back-end half of `ker check`, which every tool that shows check

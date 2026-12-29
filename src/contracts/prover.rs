@@ -2121,6 +2121,24 @@ impl<'r> Prover<'r> {
                             }
                         }
                     }
+                    // Each value around the place is made anew, the inner
+                    // ones first. Of their fields only the one assigned is
+                    // known, in the innermost.
+                    let rebuilt = self.typed.rebuilt.get(&target.id).map_or(&[][..], |ts| ts);
+                    let mut assigned = match target.segs.last() {
+                        // (Every field on the way is one of a type in `rebuilt`, none of a record.)
+                        Some(PlaceSeg::Field(n, _)) if op.is_none() && target.segs.iter().filter(|s| matches!(s, PlaceSeg::Field(..))).count() == rebuilt.len() => Some(n),
+                        _ => None,
+                    };
+                    for t in rebuilt.iter().rev() {
+                        let name = assigned.take();
+                        for &c in &self.r.ty(*t).ctors {
+                            let names = self.r.ctor(c).field_names.as_deref().unwrap_or_default();
+                            let index = name.and_then(|n| names.iter().position(|x| x == n));
+                            let known = index.map(|index| KnownField { index, expr: value, val: v.clone(), stale: self.expr_stale_since(value, env2, m_val) });
+                            self.check_construct(*span, c, known.as_slice(), env2);
+                        }
+                    }
                     self.check_dispatch_obligations(*span, None, target.id, UseAt::Expr, &[], &[], &[], env2);
                     for &(_, ix, _, _) in &seg_idx_vals {
                         self.check_dispatch_obligations(*span, None, ix.id, UseAt::Place, &[], &[], &[], env2);
@@ -2394,7 +2412,13 @@ impl<'r> Prover<'r> {
                 };
                 (av, true)
             }
-            ExprKind::Ctor(_) => (AV::Top, true),
+            ExprKind::Ctor(_) => {
+                match self.r.res.get(&e.id) {
+                    Some(Res::Value(ValueRef::Ctor(c))) if self.r.ctor(*c).fields.is_empty() => self.check_construct(e.span, *c, &[], env),
+                    _ => self.check_total_fn_value(e),
+                }
+                (AV::Top, true)
+            }
             ExprKind::Unary(UnOp::Neg, x) => {
                 let v = self.eval(x, env);
                 let arg_vals = [v.clone()];
@@ -2759,10 +2783,20 @@ impl<'r> Prover<'r> {
                 if let Some(b) = base {
                     self.eval(b, env);
                 }
-                for f in fields {
-                    self.eval(&f.value, env);
-                }
+                let vals: Vec<(usize, AV)> = fields.iter().map(|f| (env.mutations.len(), self.eval(&f.value, env))).collect();
                 self.note_trap();
+                if let Some(&c) = self.r.struct_ctor.get(&e.id) {
+                    let names = self.r.ctor(c).field_names.as_deref().unwrap_or_default();
+                    let known: Vec<_> = fields
+                        .iter()
+                        .zip(vals)
+                        .filter_map(|(f, (m, val))| {
+                            let index = names.iter().position(|n| *n == f.name)?;
+                            Some(KnownField { index, expr: &f.value, val, stale: self.expr_stale_since(&f.value, env, m) })
+                        })
+                        .collect();
+                    self.check_construct(e.span, c, &known, env);
+                }
                 (AV::Top, false)
             }
             ExprKind::Dict(entries) => {
@@ -3282,7 +3316,12 @@ impl<'r> Prover<'r> {
                 }
                 builtin(name, module, &vals)
             }
-            Some(ValueRef::Ctor(_)) => AV::Top,
+            Some(ValueRef::Ctor(c)) => {
+                let args = all_args.iter().zip(&vals).zip(&arg_stale).enumerate();
+                let known: Vec<_> = args.map(|(index, ((&expr, val), &stale))| KnownField { index, expr, val: val.clone(), stale }).collect();
+                self.check_construct(e.span, c, &known, env);
+                AV::Top
+            }
             Some(ValueRef::Method(tr, idx)) => {
                 if is_builtin_len_call(self.r, self.typed, tr, all_args.first().copied()) {
                     if let Some(arg0) = all_args.first() {

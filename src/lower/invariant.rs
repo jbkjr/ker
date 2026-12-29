@@ -50,8 +50,10 @@ impl<'r> Lowerer<'r> {
             return self.internal_error(cx, format!("a value of `{}` is made at no type of its own", ti.name));
         };
         for inv in type_invariants(r, d) {
-            // Erased in a release build.
-            if inv.is_spec && self.release {
+            let proved = self.invariant_status.get(&inv.expr.id) == Some(&ContractStatus::Proved);
+            // Erased: a `spec` clause in a release build, and one that is
+            // always true, unless `verify-proved` asks for it.
+            if inv.is_spec && self.release || proved && !self.verify_proved {
                 continue;
             }
             let (func, fields) = self.invariant_fn(d, c, inv, &targs);
@@ -60,7 +62,7 @@ impl<'r> Lowerer<'r> {
             let kw = if inv.is_spec { "spec invariant" } else { "invariant" };
             let message = format!("invariant of `{}` failed: {kw} {}", ti.name, crate::fmt::expr_to_string(&inv.expr));
             let l = cx.fresh_typed(IrType::Unit);
-            b.push((l, IrType::Unit, IrRhs::ContractCheck { kind: ContractKind::Invariant, cond: holds, message, source, blame, caller: None, spec: inv.is_spec, proved: false }));
+            b.push((l, IrType::Unit, IrRhs::ContractCheck { kind: ContractKind::Invariant, cond: holds, message, source, blame, caller: None, spec: inv.is_spec, proved }));
         }
     }
 
