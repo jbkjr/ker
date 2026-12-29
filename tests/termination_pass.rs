@@ -2230,6 +2230,7 @@ fn callback_builtins_run_in_call_and_respect_handed_in() {
         "total fn t(xs: Array[Float]) -> Int { tensor::sized(xs, fn(x) { 1 }) }\n",
         "total fn t(x: Tensor[Float, Fin[4]]) -> Int { with y <- tensor::window(x, 0, 2); 1 }\n",
         "total fn t(p: String) -> Int ! {FS, Throw[IoError]} { fs::open_read_dir(p, fn(d) { 1 }) }\n",
+        "total fn t(p: String) -> Int ! {FS, Throw[IoError]} { fs::open_write_dir(p, fn(d) { 1 }) }\n",
         "total fn sq(x: Tensor[Float, Fin[2]]) -> Float { x[0] * x[0] }\ntotal fn t(x: Tensor[Float, Fin[2]]) -> Float { let (l, _) = ad::jvp(sq, x, x); l }\n",
         "total fn sq(x: Tensor[Float, Fin[2]]) -> Float { x[0] * x[0] }\ntotal fn t(x: Tensor[Float, Fin[2]]) -> Float { let (l, _) = ad::vjp(sq, x, 1.0); l }\n",
         "total fn t(xs: Array[Float], k: () -> Int ! e) -> Int ! e { tensor::sized(xs, fn(x) { k() }) }\ntotal fn g() -> Int { t([1.0], fn() { 1 }) }\n",
@@ -2250,6 +2251,10 @@ fn callback_builtins_run_in_call_and_respect_handed_in() {
         ),
         (
             "fn spin() -> Int { while false {}; 1 }\ntotal fn t(p: String) -> Int ! {FS, Throw[IoError]} { fs::open_read_dir(p, fn(d) { spin() }) }\n",
+            &["t"][..],
+        ),
+        (
+            "fn spin() -> Int { while false {}; 1 }\ntotal fn t(p: String) -> Int ! {FS, Throw[IoError]} { fs::open_write_dir(p, fn(d) { spin() }) }\n",
             &["t"][..],
         ),
         (
@@ -2680,6 +2685,11 @@ fn with_over_scoped_builtins_runs_rest_as_callback() {
     );
     assert_objection(
         "fn spin() -> Int { while false {}; 1 }\ntotal fn t(p: String) -> Int ! {FS, Throw[IoError]} { with d <- fs::open_read_dir(p); spin() }\n",
+        &["t"],
+        Some(SeedKind::While),
+    );
+    assert_objection(
+        "fn spin() -> Int { while false {}; 1 }\ntotal fn t(p: String) -> Int ! {FS, Throw[IoError]} { with d <- fs::open_write_dir(p); spin() }\n",
         &["t"],
         Some(SeedKind::While),
     );

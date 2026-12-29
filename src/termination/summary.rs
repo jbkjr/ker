@@ -720,9 +720,6 @@ pub fn build_builtin_summary(
     if bf.module == Some(STD_PRIVATE_SUB) {
         return Err(Unsupported::new("private_builtin", line));
     }
-    if callback_builtin(bf).is_some() {
-        return Err(Unsupported::new("callback_builtin", line));
-    }
     let Some(wty) = t.written_builtins.get(b.index()) else {
         return Err(Unsupported::new("missing_written_type", line));
     };
