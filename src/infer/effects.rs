@@ -271,12 +271,12 @@ impl<'r> Infer<'r> {
     /// The row `own` that the impl's method `f` writes, at `at`, fits the row
     /// `declared` that the trait `t` gives the method there, as the row of a
     /// call fits its caller's. Returns the row that the body is checked
-    /// against: `own` with its labels in the order of `declared`. Callers go
-    /// by `declared`, so the evidence between the two is recorded for the
-    /// method's declaration, whose body runs under it. Whatever types the
-    /// method is used at, that evidence leaves out labels of `declared` or
-    /// lets two equal ones of `own` share one, and never swaps two: a method
-    /// that writes its trait's labels, each as often, has none.
+    /// against ([`Self::named_in`]). Callers go by `declared`, so the evidence
+    /// between the two is recorded for the method's declaration, whose body
+    /// runs under it. Whatever types the method is used at, that evidence only
+    /// leaves out labels of `declared` and keeps the others in their order: a
+    /// method that names each of its trait's labels, in any order and however
+    /// often, has none.
     pub(super) fn fit_method_row(&mut self, t: TraitId, f: &FnDecl, own: &Ty, declared: &Ty, at: Span) -> Ty {
         // A row variable that the signature doesn't fix is the one the trait
         // has in its place. Where the trait has none, the row says that there
@@ -284,10 +284,10 @@ impl<'r> Infer<'r> {
         let (tail, trait_tail) = (self.s.zonk(own).row_parts().1, declared.row_parts().1);
         let open = matches!(tail, Ty::Var(_)) && (!matches!(trait_tail, Ty::Rigid(_)) || self.s.unify(&tail, &trait_tail).is_err());
         let extra = if open { vec![self.show_row(&tail)] } else { self.weaken(own, declared, at, None) };
-        let own = &self.in_order_of(own, declared);
+        let body = self.named_in(own, declared);
         if extra.is_empty() {
-            self.weaken(own, declared, at, Some(f.id));
-            return own.clone();
+            self.weaken(&body, declared, at, Some(f.id));
+            return body;
         }
         let (labels, tail) = self.s.zonk(declared).row_parts();
         let allowed = match Ty::row(labels.into_iter().filter(|(l, _)| l != DIVERGE).collect(), tail) {
@@ -303,28 +303,19 @@ impl<'r> Infer<'r> {
         };
         self.error("E_EFFECT_MISMATCH", at, msg).hint = Some(hint);
         self.refused_rows.push((self.source, at));
-        own.clone()
+        body
     }
 
-    /// The row `own` with the labels that `declared` has too in the order
-    /// they have there, the k-th copy of a label where its k-th copy is, and
-    /// the other labels after them.
-    fn in_order_of(&self, own: &Ty, declared: &Ty) -> Ty {
-        let (labels, tail) = self.s.zonk(own).row_parts();
-        let places = self.s.zonk(declared).row_parts().0;
-        let mut taken = vec![false; places.len()];
-        let mut placed: Vec<(usize, (String, Vec<Ty>))> = Vec::new();
-        for label in labels {
-            let same = |j: &usize| places[*j] == label;
-            let free = (0..places.len()).find(|j| !taken[*j] && same(j));
-            let place = free.or_else(|| (0..places.len()).rfind(same));
-            if let Some(j) = place {
-                taken[j] = true;
-            }
-            placed.push((place.unwrap_or(places.len()), label));
-        }
-        placed.sort_by_key(|(place, _)| *place);
-        Ty::row(placed.into_iter().map(|(_, label)| label).collect(), tail)
+    /// The labels of `declared` that `own` names, every copy of each in the
+    /// order they have there, then the labels of `own` that `declared` lacks,
+    /// and the rest of `own`. How often `own` names a label says nothing.
+    fn named_in(&self, own: &Ty, declared: &Ty) -> Ty {
+        let (named, tail) = self.s.zonk(own).row_parts();
+        let allowed = self.s.zonk(declared).row_parts().0;
+        let has = |row: &[(String, Vec<Ty>)], (l, args): &(String, Vec<Ty>)| row.iter().any(|(m, other)| m == l && !self.s.args_apart(args, other));
+        let kept = allowed.iter().filter(|label| has(&named, label));
+        let others = named.iter().filter(|label| !has(&allowed, label));
+        Ty::row(kept.chain(others).cloned().collect(), tail)
     }
 
     fn refuse_total_with_diverge(&mut self, m: usize, at: Span) {

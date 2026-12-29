@@ -3960,6 +3960,8 @@ fn the_row_an_impls_method_writes_stays_within_the_traits() {
     let d = c.errors().next().unwrap();
     assert_eq!(d.message, "`say` declares the effects `{ReadFS, Stdout}`, but the trait `Say` allows it only `{Stdout}`.");
     assert!(d.hint.as_deref().is_some_and(|h| h.contains("may have fewer effects than its trait's, never more")), "{}", c.render());
+    let c = rejects(&format!("{ROWS}trait T[a] {{ fn m(x: a) -> Int ! Ask[Int] }}\nimpl T[Int] {{ fn m(x) -> Int ! {{Ask[Int], Ask[Int], Emit}} {{ 1 }} }}\n"), "E_EFFECT_MISMATCH");
+    assert_eq!(c.errors().next().unwrap().message, "`m` declares the effects `{Ask[Int], Ask[Int], Emit}`, but the trait `T` allows it only `{Ask[Int]}`.");
 }
 
 #[test]
@@ -4115,6 +4117,94 @@ fn a_method_that_leaves_out_an_effect_reaches_the_right_one_of_two_that_are_equa
         let src = at_equal_asks(&format!("fn m(x: Pair[a, b], n: Int) -> String ! {row} {{ {body} }}"), "");
         assert_eq!(functions_of_m(&src).len(), functions, "{row}: {:?}", functions_of_m(&src));
         prints(&src, want);
+    }
+}
+
+#[test]
+fn how_often_a_method_names_an_effect_of_its_trait_says_nothing() {
+    // One time too many, in each place, and with every effect twice.
+    for row in ["{Ask[b], Ask[a], Ask[a], Ping}", "{Ask[a], Ping, Ping, Ask[b]}", "{Ask[b], Ping, Ask[a], Ask[b], Ping, Ask[a]}"] {
+        for (attr, body) in [("", BOTH_ASKS.to_string()), ("@tco ", format!("if n <= 0 {{ {BOTH_ASKS} }} else {{ m(x, n - 1) }}"))] {
+            let src = at_equal_asks(&format!("{attr}fn m(x: Pair[a, b], n: Int) -> String ! {row} {{ {body} }}"), "");
+            assert_eq!(functions_of_m(&src).len(), 1, "{row}: {:?}", functions_of_m(&src));
+            prints(&src, "27|12\n");
+        }
+    }
+    // The fields of a record in it, too, are written in any order.
+    let src = "effect Ask[a] { ask() -> a }
+fn ask_of(d: t) -> t ! Ask[t] { ask() }
+struct Pair[a, b] { fst: a, snd: b }
+trait Two[p] { type L; type R; fn m(x: p, n: Int) -> String ! {Ask[{k: Int, v: L}], Ask[{k: Int, v: R}]} }
+impl Two[Pair[a, b]] where Show[a], Show[b] { type L = a; type R = b
+  @tco fn m(x: Pair[a, b], n: Int) -> String ! {Ask[{v: b, k: Int}], Ask[{v: a, k: Int}]} {
+    if n <= 0 { show(ask_of({ k: 0, v: x.snd }).v) ++ \"|\" ++ show(ask_of({ k: 0, v: x.fst }).v) } else { m(x, n - 1) }
+  }
+}
+fn left(body: () -> String ! {Ask[{k: Int, v: Int}] | e}) -> String ! e { handle body() { ask() => resume({ k: 1, v: 12 }) } }
+fn use_m() -> String ! {Ask[{k: Int, v: Int}], Ask[{k: Int, v: Int}]} { m(Pair { fst: 1, snd: 2 }, 3) }
+fn use_left() -> String ! Ask[{k: Int, v: Int}] { left(use_m) }
+fn main() ! Console { println(handle use_left() { ask() => resume({ k: 2, v: 27 }) }) }
+";
+    assert_eq!(functions_of_m(src).len(), 1, "{:?}", functions_of_m(src));
+    prints(src, "27|12\n");
+    // Fewer times than the trait, whose second `Ask` a callee still reaches.
+    let program = |row: &str| {
+        format!(
+            "effect Ask[a] {{ ask() -> a }}
+fn ask_of(x: t) -> t ! Ask[t] {{ ask() }}
+fn second(x: a, y: b) -> b ! {{Ask[a], Ask[b]}} {{ ask_of(y) }}
+trait T[a] {{ fn m(x: a, n: Int) -> Int ! {{Ask[Int], Ask[Int]}} }}
+impl T[Int] {{ @tco fn m(x: Int, n: Int) -> Int ! {row} {{ if n <= 0 {{ second(x, x) }} else {{ m(x, n - 1) }} }} }}
+fn use_m() -> Int ! {{Ask[Int], Ask[Int]}} {{ m(0, 3) }}
+fn first(body: () -> Int ! {{Ask[Int] | e}}) -> Int ! e {{ handle body() {{ ask() => resume(7) }} }}
+fn use_first() -> Int ! Ask[Int] {{ first(use_m) }}
+fn main() ! Console {{ println(show(handle use_first() {{ ask() => resume(9) }})) }}
+"
+        )
+    };
+    for row in ["Ask[Int]", "{Ask[Int], Ask[Int]}", "{Ask[Int], Ask[Int], Ask[Int]}"] {
+        let src = program(row);
+        assert_eq!(functions_of_m(&src).len(), 1, "{row}: {:?}", functions_of_m(&src));
+        prints(&src, "9\n");
+    }
+}
+
+#[test]
+fn a_call_that_asks_more_often_than_the_traits_row_goes_by_that_row() {
+    // The third `Ask` of `third` finds no place of its own. Which handler
+    // answers it is the same however often the method names the effect.
+    let program = |row: &str| {
+        format!(
+            "effect Ask[a] {{ ask() -> a }}
+fn ask_of(x: t) -> t ! Ask[t] {{ ask() }}
+fn third(x: a, y: b, z: c) -> c ! {{Ask[a], Ask[b], Ask[c]}} {{ ask_of(z) }}
+trait T[a] {{ fn m(x: a) -> Int ! Ask[Int] }}
+impl T[Int] {{ fn m(x: Int) -> Int ! {row} {{ handle third(x, x, x) {{ ask() => resume(1) }} }} }}
+fn main() ! Console {{ println(show(handle m(0) {{ ask() => resume(7) }})) }}
+"
+        )
+    };
+    // The first line names the source.
+    let ir = |src: &str| match ker::lower::lower_program(&ok(src)) {
+        Ok(p) => p.to_string().lines().skip(1).collect::<Vec<_>>().join("\n"),
+        Err(ds) => panic!("{:?}", ds.iter().map(|d| &d.message).collect::<Vec<_>>()),
+    };
+    let (once, twice) = (program("Ask[Int]"), program("{Ask[Int], Ask[Int]}"));
+    assert_eq!(ir(&once), ir(&twice));
+    prints(&once, "1\n");
+    prints(&twice, "1\n");
+}
+
+#[test]
+fn a_method_that_leaves_out_one_of_two_equal_effects_is_entered_through_a_second_function() {
+    // What is left between the two rows is the effect that is not named,
+    // however often the others are.
+    for row in ["{Ask[b]}", "{Ask[b], Ask[b]}", "{Ask[b], Ping, Ask[b]}"] {
+        let src = at_equal_asks(&format!("fn m(x: Pair[a, b], n: Int) -> String ! {row} {{ show(ask_of(x.snd)) }}"), "");
+        let names = functions_of_m(&src);
+        assert_eq!(names.len(), 2, "{row}: {names:?}");
+        assert!(names.iter().any(|n| n.ends_with("#body")), "{row}: {names:?}");
+        prints(&src, "27\n");
     }
 }
 
