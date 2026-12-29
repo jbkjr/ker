@@ -21,7 +21,7 @@ use crate::types::{field_label, label_base, Kind, Pred, Scheme, Ty, TyCon};
 use super::graph::{EdgeWhy, Graph, HandlerPart, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::judge::{CheckKind, OwnerKind};
 use super::qty::{
-    classify_written_mark, declared_field, declared_op_type, is_ignored_effect_label,
+    classify_written_mark, declared_field, declared_op_type, head_ty, is_ignored_effect_label,
     qualify_args, qualify_effect_row, qualify_ty, zonk_ty, zonk_tys, ArgsOf, Dir, ELabel, ERow,
     OpSlot, QArg, QArgs, QRow, QTy, QualCtx,
 };
@@ -813,10 +813,20 @@ impl<'a> BodyWalker<'a> {
 
     /// Whether `callee_id`'s recorded type at this use has result `Never`
     /// (including a polymorphic callee whose result type variable settled to
-    /// `Never` at this call site).
+    /// `Never` at this call site). Every call asks, so only the variables on
+    /// the way to the result are followed, and nothing is copied.
     fn callee_returns_never(&self, callee_id: NodeId) -> bool {
-        self.callee_fn_parts(callee_id)
-            .is_some_and(|(ret, _)| matches!(zonk_ty(self.t, &ret), Ty::Con(TyCon::Never, _)))
+        let Some(ty) = self.t.expr_types.get(&callee_id) else {
+            return false;
+        };
+        let callee = match head_ty(self.t, ty) {
+            Ty::Con(TyCon::Cont, args) => match args.first() {
+                Some(f) => head_ty(self.t, f),
+                None => return false,
+            },
+            ty => ty,
+        };
+        matches!(callee, Ty::Fn(_, ret, _) if matches!(head_ty(self.t, ret), Ty::Con(TyCon::Never, _)))
     }
 
     /// Qualify an expression that never produces a value (`?name`, `return`,
