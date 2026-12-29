@@ -73,7 +73,7 @@ fn main() {
         println!("J skipped");
     }
 
-    // S: inference with Diverge labels omitted from effect rows, then the pass.
+    // S: inference with Diverge labels omitted from effect rows, backend checks, then the pass.
     let front_s = match driver::load_path(path) {
         Ok(f) => f,
         Err(e) => {
@@ -81,7 +81,8 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let cs = driver::check_labels_off(front_s);
+    let mut cs = driver::check_labels_off(front_s);
+    driver::check_backend(&mut cs);
     if cs.ok() {
         let s = termination::check(&cs.resolved, &cs.typed, &cs.sources, true);
         print_pass_result("S", &s);
