@@ -3679,6 +3679,40 @@ impl<'a> BodyWalker<'a> {
         ok.clone()
     }
 
+    /// Element type of a `for` over one of the prelude's five finite
+    /// collections (`Range`, `List`, `Dict`, `SortedDict`, `Set`), read from
+    /// `iter_qty`'s qualified type arguments (`Range` gives plain `Int`, `List`
+    /// and `Set` give their element, `Dict` and `SortedDict` give `(k, v)`).
+    fn prelude_collection_item(&mut self, tid: TypeId, iter_qty: QTy, span: Span) -> Option<QTy> {
+        let QTy::Con { con: TyCon::Adt(qtid), args } = iter_qty else {
+            if self.unsupported.is_empty() {
+                self.note_unsupported("for_collection_mismatch", span);
+            }
+            return None;
+        };
+        if qtid != tid {
+            if self.unsupported.is_empty() {
+                self.note_unsupported("for_collection_mismatch", span);
+            }
+            return None;
+        }
+        match self.r.ty(tid).name.as_str() {
+            "Range" => Some(QTy::Plain),
+            "List" | "Set" => match args.nodes.into_iter().next() {
+                Some(QArg::Ty(el)) => Some(el),
+                _ => {
+                    self.note_unsupported("for_collection_mismatch", span);
+                    None
+                }
+            },
+            "Dict" | "SortedDict" => {
+                let (k, v) = self.dict_key_val(&args, span)?;
+                Some(QTy::Tuple(vec![k, v]))
+            }
+            _ => unreachable!("called only for prelude finite collections"),
+        }
+    }
+
     fn walk_for(&mut self, e: &Expr, pat: &Pat, iter: &Expr, body: &Block) -> QTy {
         let prev_unsup = self.unsupported.len();
         let iter_qty = self.walk_expr(iter);
@@ -3708,21 +3742,10 @@ impl<'a> BodyWalker<'a> {
                 }
             },
             Ty::Con(TyCon::Adt(tid), _) if is_prelude_finite_collection(self.r, *tid) => {
-                let Some(raw_item_ty) = self.t.for_items.get(&e.id) else {
-                    self.note_unsupported("missing_for_item", e.span);
+                let Some(elem) = self.prelude_collection_item(*tid, iter_qty, iter.span) else {
                     return QTy::Plain;
                 };
-                // `for_items` is not resolved at the end of inference.
-                let item_ty = zonk_ty(self.t, raw_item_ty);
-                let item_qty = self.qualify(&item_ty, None, e.span);
-                if self.unsupported.len() > prev_unsup {
-                    return QTy::Plain;
-                }
-                if !item_qty.is_plain() {
-                    self.note_unsupported("for_item", e.span);
-                    return QTy::Plain;
-                }
-                item_qty
+                elem
             }
             Ty::Var(_)
             | Ty::Rigid(_)

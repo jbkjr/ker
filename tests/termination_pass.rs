@@ -2079,31 +2079,19 @@ total fn go(r: Range, d: Dict[String, Int], s: Set[Int], sd: SortedDict[String, 
 total fn go(xs: list::List[() -> Int]) -> Int { for f in xs { }; 1 }
 ";
     let (_, s3) = check_labels_off(list_fn);
-    assert!(
-        s3.unsupported.iter().any(|u| u.kind == "for_item"),
-        "expected for_item, got {:?}",
-        s3
-    );
+    assert!(s3.is_accepted(), "expected accepted, got {:?}", s3);
 
     let list_generic = "\
 fn each(xs: list::List[a]) { for x in xs { } }
 ";
     let (_, s4) = check_labels_off(list_generic);
-    assert!(
-        s4.unsupported.iter().any(|u| u.kind == "for_item"),
-        "expected for_item, got {:?}",
-        s4
-    );
+    assert!(s4.is_accepted(), "expected accepted, got {:?}", s4);
 
     let dict_fn = "\
 total fn go(d: Dict[String, () -> Int]) -> Int { for (k, f) in d { }; 1 }
 ";
     let (_, s5) = check_labels_off(dict_fn);
-    assert!(
-        s5.unsupported.iter().any(|u| u.kind == "for_item"),
-        "expected for_item, got {:?}",
-        s5
-    );
+    assert!(s5.is_accepted(), "expected accepted, got {:?}", s5);
 
     let generic_iter = "\
 fn each(xs) { for x in xs { } }
@@ -2124,6 +2112,49 @@ total fn each_int(xs: a) -> Int where Iterable[a, Item = Int] { var n = 0; for x
         "expected for_item, got {:?}",
         s7
     );
+}
+
+#[test]
+fn for_over_prelude_collections_binds_function_items() {
+    for (src, seed) in [
+        (
+            "total fn go(xs: list::List[() -> Int]) -> Int { var n = 0; for f in xs { n += f() }; n }\n",
+            SeedKind::WrittenFn,
+        ),
+        (
+            "use std::list::{Cons, Nil}\nfn spin() -> Int { while false {}; 1 }\ntotal fn go() -> Int { var n = 0; for f in Cons(spin, Nil) { n += f() }; n }\n",
+            SeedKind::While,
+        ),
+        (
+            "total fn go(d: Dict[String, () -> Int]) -> Int { var n = 0; for (k, f) in d { n += f() }; n }\n",
+            SeedKind::WrittenFn,
+        ),
+        (
+            "total fn go(d: SortedDict[String, () -> Int]) -> Int { var n = 0; for (k, f) in d { n += f() }; n }\n",
+            SeedKind::WrittenFn,
+        ),
+        (
+            "total fn go(s: Set[() -> Int]) -> Int { var n = 0; for f in s { n += f() }; n }\n",
+            SeedKind::WrittenFn,
+        ),
+        (
+            "use std::list::{List, Cons, Nil}\nfn spin() -> Int { while false {}; 1 }\nfn run_all(xs: List[a], g: (a) -> Int ! e) -> Int ! e { var n = 0; for x in xs { n += g(x) }; n }\ntotal fn go() -> Int { run_all(Cons(spin, Nil), fn(f) { f() }) }\n",
+            SeedKind::While,
+        ),
+    ] {
+        assert_objection(src, &["go"], Some(seed));
+    }
+    for src in [
+        "total fn go(xs: list::List[total () -> Int]) -> Int { var n = 0; for f in xs { n += f() }; n }\n",
+        "use std::list::{Cons, Nil}\ntotal fn ok() -> Int { 1 }\ntotal fn go() -> Int { var n = 0; for f in Cons(ok, Nil) { n += f() }; n }\n",
+        "total fn go(d: Dict[String, total () -> Int]) -> Int { var n = 0; for (k, f) in d { n += f() }; n }\n",
+        "total fn go(d: SortedDict[String, total () -> Int]) -> Int { var n = 0; for (k, f) in d { n += f() }; n }\n",
+        "total fn go(s: Set[total () -> Int]) -> Int { var n = 0; for f in s { n += f() }; n }\n",
+        "use std::list::{List, Cons, Nil}\ntotal fn ok() -> Int { 1 }\nfn run_all(xs: List[a], g: (a) -> Int ! e) -> Int ! e { var n = 0; for x in xs { n += g(x) }; n }\ntotal fn go() -> Int { run_all(Cons(ok, Nil), fn(f) { f() }) }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+    }
 }
 
 #[test]
