@@ -55,6 +55,10 @@ pub struct GoalState {
     marked_cache: HashMap<(TraitId, Ty, bool), Result<bool, &'static str>>,
     /// Cached answers of [`standin_may_run_marked_impl`] per `(tr, ty)`.
     standin_marked_cache: HashMap<(TraitId, Ty), Result<bool, &'static str>>,
+    /// `(tr, ty)` pairs already known to be answered by `Answer::Derived`,
+    /// avoiding repeated reachability walks inside [`answer`] during
+    /// [`meet_goals`].
+    derived_answers: HashSet<(TraitId, Ty)>,
     /// For each proof site met during the walk, the impls linked for it and
     /// the source location of the use that met it.
     pub met_proofs: HashMap<(NodeId, UseAt), MetProof>,
@@ -84,6 +88,7 @@ impl GoalState {
             limit,
             marked_cache: HashMap::new(),
             standin_marked_cache: HashMap::new(),
+            derived_answers: HashSet::new(),
             met_proofs: HashMap::new(),
         }
     }
@@ -773,11 +778,19 @@ pub fn meet_goals(
             false
         };
 
-        let Some(ans) = answer(ctx.r, ctx.t, goal.tr, &goal_ty) else {
-            if carries {
-                return Err(Unsupported::new("bound_fn_type", ctx.line));
+        let ans = if state.derived_answers.contains(&(goal.tr, goal_ty.clone())) {
+            Answer::Derived(Vec::new(), Vec::new())
+        } else {
+            let Some(ans) = answer(ctx.r, ctx.t, goal.tr, &goal_ty) else {
+                if carries {
+                    return Err(Unsupported::new("bound_fn_type", ctx.line));
+                }
+                continue;
+            };
+            if matches!(ans, Answer::Derived(..)) {
+                state.derived_answers.insert((goal.tr, goal_ty.clone()));
             }
-            continue;
+            ans
         };
         match state.standin_may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty, &ans) {
             Ok(true) => return Err(Unsupported::new("derived_fn_instance", ctx.line)),
