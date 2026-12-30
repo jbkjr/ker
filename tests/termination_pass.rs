@@ -3131,7 +3131,7 @@ fn a_declaration_read_without_its_body_reports_a_type_variable_it_does_not_name(
     let unnamed = Ty::Var(u32::MAX);
     let open_record = Ty::Record(Box::new(Ty::RowExt("x".into(), vec![Ty::int()], Box::new(unnamed.clone()))));
     let empty_decl_args = QArgs::default();
-    let mut ctx = QualCtx { r, t, gen_map: &gen_map, must_finish, source, span: ker::span::Span::DUMMY, line: 1, decl_args: Some(&empty_decl_args) };
+    let mut ctx = QualCtx { r, t, gen_map: &gen_map, must_finish, source, span: ker::span::Span::DUMMY, line: 1, decl_args: Some(&empty_decl_args), from_two_decls: false };
     for ty in [&unnamed, &open_record] {
         let kind = qualify_ty(ty, None, &mut ctx, &mut g).err().map(|u| u.kind);
         assert_eq!(kind, Some("decl_type_var_unnamed"), "{ty:?}");
@@ -4990,6 +4990,7 @@ fn capability_type_with_effect_parameters_keeps_args_and_instance() {
         span: ker::span::Span::DUMMY,
         line: 1,
         decl_args: None,
+        from_two_decls: false,
     };
     let q = qualify_ty(&cap_ty, None, &mut ctx, &mut g)
         .expect("expected Cap with parametric effect to qualify");
@@ -5020,7 +5021,7 @@ fn malformed_types_and_rows_are_reported_by_what_is_malformed() {
     let must_finish = g.fresh();
     let source = r.modules[r.entry_module()].source;
     let span = ker::span::Span::DUMMY;
-    let mut ctx = QualCtx { r, t, gen_map: &gen_map, must_finish, source, span, line: 1, decl_args: None };
+    let mut ctx = QualCtx { r, t, gen_map: &gen_map, must_finish, source, span, line: 1, decl_args: None, from_two_decls: false };
 
     // One argument too few and one too many. A handle has its instance beside them.
     let (int, instance) = (Ty::int(), Ty::Rigid(0));
@@ -5220,6 +5221,7 @@ fn adt_effect_row_arg_with_parametric_label_keeps_row_labels() {
         span: ker::span::Span::DUMMY,
         line: 1,
         decl_args: None,
+        from_two_decls: false,
     };
     let q = qualify_ty(&job_ty, None, &mut ctx, &mut g)
         .expect("expected data type effect-row arg with parametric label to qualify");
@@ -5394,7 +5396,7 @@ fn sub_effect_row_matches_by_identity_direction_and_ambiguity() {
 }
 
 #[test]
-fn qualify_effect_row_checks_written_prefix_and_reads_solved_tail_without_marks() {
+fn qualify_effect_row_pairs_written_labels_and_reads_solved_tail_without_marks() {
     use ker::infer::{WrittenArg, WrittenRow, WrittenTy};
     use ker::termination::graph::{LoopReach, SeedInfo, SeedKind};
     use ker::termination::qty::{qualify_effect_row, QArg};
@@ -5416,6 +5418,7 @@ fn qualify_effect_row_checks_written_prefix_and_reads_solved_tail_without_marks(
         span: ker::span::Span::DUMMY,
         line: 1,
         decl_args: None,
+        from_two_decls: false,
     };
 
     let row_bin = Ty::RowExt(bin_label.clone(), vec![Ty::int()], Box::new(Ty::RowEmpty));
@@ -10549,6 +10552,7 @@ fn projections_method_type_variables_and_closed_rows() {
             span: Span::new(0, 1),
             line: 1,
             decl_args: None,
+            from_two_decls: false,
         };
         let fn_ty = Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty));
         let err_fn = qualify_ty(&fn_ty, Some(&WrittenTy::Opaque(fn_ty.clone())), &mut ctx, &mut g)
@@ -10837,15 +10841,15 @@ impl Open[Int] { fn run(x: Int) -> Int ! {E1} { op1() } }
 }
 
 #[test]
-fn impl_method_written_row_differing_from_trait_reports_shape_mismatch() {
-    // An effect left out of a closed or open row reports `written_shape_mismatch`.
+fn impl_method_written_row_pairs_by_label_and_rejects_duplicate_written_targets() {
+    // An impl method's written row may omit effects from its trait's closed or open row.
     let left_out_closed = "\
 effect E1 { op1() -> Int }
 effect E2 { op2() -> Int }
 trait Both[a] { total fn run(x: a) -> Int ! {E1, E2} }
 impl Both[Int] { fn run(x: Int) -> Int ! {E1} { op1() } }
 ";
-    assert_eq!(reports(left_out_closed), [("written_shape_mismatch", 4)]);
+    assert!(check_labels_off(left_out_closed).1.is_accepted());
 
     let left_out_open = "\
 effect E1 { op1() -> Int }
@@ -10853,26 +10857,25 @@ effect E2 { op2() -> Int }
 trait Both[a] { total fn run(x: a) -> Int ! {E1, E2 | e} }
 impl Both[Int] { fn run(x: Int) -> Int ! {E1 | e} { op1() } }
 ";
-    assert_eq!(reports(left_out_open), [("written_shape_mismatch", 4)]);
+    assert!(check_labels_off(left_out_open).1.is_accepted());
 
-    // Effects written in another order report `written_shape_mismatch`, both for
-    // distinct effect names and for same-named labels with swapped type arguments.
+    // Effects written in another order pair by resolved effect and erased argument types.
     let reordered_names = "\
 effect E1 { op1() -> Int }
 effect E2 { op2() -> Int }
 trait Both[a] { total fn run(x: a) -> Int ! {E1, E2} }
 impl Both[Int] { fn run(x: Int) -> Int ! {E2, E1} { op1() + op2() } }
 ";
-    assert_eq!(reports(reordered_names), [("written_shape_mismatch", 4)]);
+    assert!(check_labels_off(reordered_names).1.is_accepted());
 
     let reordered_same_name = "\
 effect Call[f] { call(cb: f) -> Int }
 trait Pair[a] { total fn run(x: a, y: b, z: c) -> Int ! {Call[total () -> b], Call[() -> c]} }
 impl Pair[Int] { fn run(x: Int, y: b, z: c) -> Int ! {Call[() -> c], Call[total () -> b]} { call(fn() { y }) } }
 ";
-    assert_eq!(reports(reordered_same_name), [("written_shape_mismatch", 3)]);
+    assert!(check_labels_off(reordered_same_name).1.is_accepted());
 
-    // An effect named twice reports `written_shape_mismatch`.
+    // Naming one effect twice when the trait carries a single copy reports `written_shape_mismatch`.
     let repeated = "\
 effect E1 { op1() -> Int }
 trait Once[a] { total fn run(x: a) -> Int ! {E1} }
@@ -10886,6 +10889,450 @@ trait Pair[a] { total fn run(x: a, y: b, z: c) -> Int ! {Call[() -> b], Call[() 
 impl Pair[Int] { fn run(x: Int, y: b, z: c) -> Int ! {Call[() -> b], Call[() -> b]} { call(fn() { y }) } }
 ";
     assert_eq!(reports(repeated_dropping_other), [("written_shape_mismatch", 3)]);
+}
+
+#[test]
+fn impl_method_written_row_covers_reordering_omission_tails_and_marks() {
+    // Reordered open rows, omitted labels in closed or open rows, empty rows,
+    // closed rows under open trait rows, and row-variable-only rows pair by label.
+    let reordered_open = "\
+effect A { a() -> Int }
+effect B { b() -> Int }
+trait T[t] { total fn f(x: t) -> Int ! {A, B | e} }
+impl T[Int] { fn f(x: Int) -> Int ! {B, A | e} { a() + b() + x } }
+";
+    assert!(check_labels_off(reordered_open).1.is_accepted());
+
+    let fewer_closed_second = "\
+effect A { a() -> Int }
+effect B { b() -> Int }
+trait T[t] { total fn f(x: t) -> Int ! {A, B} }
+impl T[Int] { fn f(x: Int) -> Int ! {B} { b() + x } }
+";
+    assert!(check_labels_off(fewer_closed_second).1.is_accepted());
+
+    let fewer_open_second = "\
+effect A { a() -> Int }
+effect B { b() -> Int }
+trait T[t] { total fn f(x: t) -> Int ! {A, B | e} }
+impl T[Int] { fn f(x: Int) -> Int ! {B | e} { b() + x } }
+";
+    assert!(check_labels_off(fewer_open_second).1.is_accepted());
+
+    let empty_for_closed = "\
+effect Log { log(s: String) -> Unit }
+trait T[t] { total fn f(x: t) -> Int ! {Log} }
+impl T[Int] { fn f(x: Int) -> Int ! {} { x } }
+";
+    assert!(check_labels_off(empty_for_closed).1.is_accepted());
+
+    let empty_for_open_labeled = "\
+effect Log { log(s: String) -> Unit }
+trait T[t] { total fn f(x: t) -> Int ! {Log | e} }
+impl T[Int] { fn f(x: Int) -> Int ! {} { x } }
+";
+    assert!(check_labels_off(empty_for_open_labeled).1.is_accepted());
+
+    let empty_for_open_var = "\
+trait T[t] { total fn f(x: t) -> Int ! e }
+impl T[Int] { fn f(x: Int) -> Int ! {} { x } }
+";
+    assert!(check_labels_off(empty_for_open_var).1.is_accepted());
+
+    let closed_fewer_for_open = "\
+effect A { a() -> Int }
+effect B { b() -> Int }
+trait T[t] { total fn f(x: t) -> Int ! {A, B | e} }
+impl T[Int] { fn f(x: Int) -> Int ! {B} { b() + x } }
+";
+    assert!(check_labels_off(closed_fewer_for_open).1.is_accepted());
+
+    let var_alone_for_open_labeled = "\
+effect Log { log(s: String) -> Unit }
+trait T[t] { total fn f(x: t) -> Int ! {Log | e} }
+impl T[Int] { fn f(x: Int) -> Int ! e { x } }
+";
+    assert!(check_labels_off(var_alone_for_open_labeled).1.is_accepted());
+
+    let var_alone_for_var_alone = "\
+trait T[t] { total fn f(x: t) -> Int ! e }
+impl T[Int] { fn f(x: Int) -> Int ! e { x } }
+";
+    assert!(check_labels_off(var_alone_for_var_alone).1.is_accepted());
+
+    // One parametric effect at distinct argument types pairs in any order or subset.
+    let same_eff_reordered = "\
+effect A[t] { a() -> t }
+trait T[x] { total fn f(v: x) -> Int ! {A[Int], A[String]} }
+impl T[Int] { fn f(v: Int) -> Int ! {A[String], A[Int]} { v } }
+";
+    assert!(check_labels_off(same_eff_reordered).1.is_accepted());
+
+    let same_eff_fewer = "\
+effect A[t] { a() -> t }
+trait T[x] { total fn f(v: x) -> Int ! {A[Int], A[String]} }
+impl T[Int] { fn f(v: Int) -> Int ! {A[String]} { v } }
+";
+    assert!(check_labels_off(same_eff_fewer).1.is_accepted());
+
+    // A nested function type's row inside an impl row, or on an impl parameter or
+    // return annotation, pairs its distinct labels regardless of order.
+    let nested_fn_reordered = "\
+effect A { a() -> Int }
+effect B { b() -> Int }
+effect Outer[f] { outer(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {Outer[() -> Int ! {A, B}]} }
+impl T[Int] { fn f(v: Int) -> Int ! {Outer[() -> Int ! {B, A}]} { v } }
+";
+    assert!(check_labels_off(nested_fn_reordered).1.is_accepted());
+
+    let param_fn_reordered = "\
+effect A { a() -> Int }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x, g: () -> Int ! {A, B}) -> Int ! {A, B} }
+impl T[Int] { fn f(v: Int, g: () -> Int ! {B, A}) -> Int ! {A, B} { g() } }
+";
+    assert!(check_labels_off(param_fn_reordered).1.is_accepted());
+
+    let ret_fn_reordered = "\
+effect A { a() -> Int }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> () -> Int ! {A, B} }
+impl T[Int] { fn f(v: Int) -> () -> Int ! {B, A} { fn() { a() + b() + v } } }
+";
+    assert!(check_labels_off(ret_fn_reordered).1.is_accepted());
+
+    // A type placeholder `_` on an impl method's own row reports `written_shape_mismatch`.
+    let infer_type_arg = "\
+effect A[t] { a() -> t }
+trait T[x] { total fn f(v: x) -> Int ! {A[Int]} }
+impl T[Int] { fn f(v: Int) -> Int ! {A[_]} { v } }
+";
+    assert_eq!(reports(infer_type_arg), [("written_shape_mismatch", 3)]);
+
+    // When a trait carries two labels of one effect with equal erased arguments,
+    // writing one copy on the impl row is ambiguous while omitting both is clear.
+    let twin_narrowed_one = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[total () -> Int], A[() -> Int]} }
+impl T[Int] { fn f(v: Int) -> Int ! {A[total () -> Int]} { v } }
+";
+    assert_eq!(reports(twin_narrowed_one), [("written_shape_mismatch", 3)]);
+
+    let twin_narrowed_empty = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[total () -> Int], A[() -> Int]} }
+impl T[Int] { fn f(v: Int) -> Int ! {} { v } }
+";
+    assert!(check_labels_off(twin_narrowed_empty).1.is_accepted());
+
+    // Marks written inside parametric labels land on the label they name under
+    // reordering and omission, objecting when that label receives an unmarked
+    // function and accepting when the other label does.
+    let reordered_mark_other_ok = "\
+effect A[f] { a(cb: f) -> Int }
+effect B[f] { b(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[total () -> Int], B[() -> Int]} }
+impl T[Int] {
+  fn f(v: Int) -> Int ! {B[() -> Int], A[total () -> Int]} {
+    let cb: () -> Int = fn() { v }
+    b(cb)
+  }
+}
+";
+    assert!(check_labels_off(reordered_mark_other_ok).1.is_accepted());
+
+    let reordered_mark_target_obj = "\
+effect A[f] { a(cb: f) -> Int }
+effect B[f] { b(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[total () -> Int], B[() -> Int]} }
+impl T[Int] {
+  fn f(v: Int) -> Int ! {B[() -> Int], A[total () -> Int]} {
+    let cb: () -> Int = fn() { v }
+    a(cb)
+  }
+}
+";
+    assert_objection(reordered_mark_target_obj, &["T.f"], Some(SeedKind::WrittenFn));
+
+    let narrowed_mark_target_obj = "\
+effect A[f] { a(cb: f) -> Int }
+effect B[f] { b(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[total () -> Int], B[() -> Int]} }
+impl T[Int] {
+  fn f(v: Int) -> Int ! {B[total () -> Int]} {
+    let cb: () -> Int = fn() { v }
+    b(cb)
+  }
+}
+";
+    assert_objection(narrowed_mark_target_obj, &["T.f"], Some(SeedKind::WrittenFn));
+
+    let narrowed_unmarked_ok = "\
+effect A[f] { a(cb: f) -> Int }
+effect B[f] { b(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[total () -> Int], B[() -> Int]} }
+impl T[Int] {
+  fn f(v: Int) -> Int ! {B[() -> Int]} {
+    let cb: () -> Int = fn() { v }
+    b(cb)
+  }
+}
+";
+    assert!(check_labels_off(narrowed_unmarked_ok).1.is_accepted());
+
+    let single_total_ok = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[total () -> Int]} }
+impl T[Int] { fn f(v: Int) -> Int ! {A[total () -> Int]} { a(fn() { v }) } }
+";
+    assert!(check_labels_off(single_total_ok).1.is_accepted());
+
+    let single_total_obj = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[total () -> Int]} }
+impl T[Int] {
+  fn f(v: Int) -> Int ! {A[total () -> Int]} {
+    let cb: () -> Int = fn() { v }
+    a(cb)
+  }
+}
+";
+    assert_objection(single_total_obj, &["T.f"], Some(SeedKind::WrittenFn));
+}
+
+#[test]
+fn equal_erased_twins_refused_on_impl_param_ret_and_accepted_on_single_decl_rows() {
+    // On an impl method's parameter or return annotation, two copies of an
+    // effect with equal erased arguments report `written_shape_mismatch` in
+    // either order.
+    let param_same_order = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[x] { total fn f(v: x, g: () -> Int ! {A[total () -> Int], A[() -> Int]}) -> Int }
+impl T[Int] { fn f(v: Int, g: () -> Int ! {A[total () -> Int], A[() -> Int]}) -> Int { v } }
+";
+    assert_eq!(reports(param_same_order), [("written_shape_mismatch", 3)]);
+
+    let param_swapped = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[x] { total fn f(v: x, g: () -> Int ! {A[total () -> Int], A[() -> Int]}) -> Int }
+impl T[Int] { fn f(v: Int, g: () -> Int ! {A[() -> Int], A[total () -> Int]}) -> Int { v } }
+";
+    assert_eq!(reports(param_swapped), [("written_shape_mismatch", 3)]);
+
+    let ret_same_order = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> () -> Int ! {A[total () -> Int], A[() -> Int]} }
+impl T[Int] { fn f(v: Int) -> () -> Int ! {A[total () -> Int], A[() -> Int]} { fn() { v } } }
+";
+    assert_eq!(reports(ret_same_order), [("written_shape_mismatch", 3)]);
+
+    let ret_swapped = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> () -> Int ! {A[total () -> Int], A[() -> Int]} }
+impl T[Int] { fn f(v: Int) -> () -> Int ! {A[() -> Int], A[total () -> Int]} { fn() { v } } }
+";
+    assert_eq!(reports(ret_swapped), [("written_shape_mismatch", 3)]);
+
+    // On a plain function, a `let` annotation, a trait default method, or a
+    // `let` annotation inside an impl method's body, the settled row is built
+    // from the written row itself, so equal-erased twins pair in written order.
+    let plain_fn_twins = "\
+effect A[f] { a(cb: f) -> Int }
+total fn f() -> Int ! {A[total () -> Int], A[() -> Int]} { 1 }
+";
+    assert!(check_labels_off(plain_fn_twins).1.is_accepted());
+
+    let let_ann_twins = "\
+effect A[f] { a(cb: f) -> Int }
+fn go() -> Int ! {A[total () -> Int], A[() -> Int]} {
+  let g: () -> Int ! {A[total () -> Int], A[() -> Int]} = fn() { 1 }
+  g()
+}
+";
+    assert!(check_labels_off(let_ann_twins).1.is_accepted());
+
+    let default_method_twins = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[t] {
+  total fn f(x: t) -> Int ! {A[total () -> Int], A[() -> Int]} { 1 }
+}
+";
+    assert!(check_labels_off(default_method_twins).1.is_accepted());
+
+    let impl_body_let_twins = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int }
+impl T[Int] {
+  fn f(v: Int) -> Int {
+    let g: () -> Int ! {A[total () -> Int], A[() -> Int]} = fn() { v }
+    v
+  }
+}
+";
+    assert!(check_labels_off(impl_body_let_twins).1.is_accepted());
+}
+
+#[test]
+fn impl_instanced_label_with_mark_reports_unsupported() {
+    // An impl method's row with a marked argument in a named handler's label
+    // reports `instanced_label_mark` in trait order, reordered, or narrowed.
+    let same_order = "\
+effect A[f] { a(cb: f) -> Int }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[total () -> Int]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {A[total () -> Int]@s, B} { v } }
+";
+    assert_eq!(reports(same_order), [("instanced_label_mark", 4)]);
+
+    let reordered = "\
+effect A[f] { a(cb: f) -> Int }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[total () -> Int]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {B, A[total () -> Int]@s} { v } }
+";
+    assert_eq!(reports(reordered), [("instanced_label_mark", 4)]);
+
+    let narrowed = "\
+effect A[f] { a(cb: f) -> Int }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[total () -> Int]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {A[total () -> Int]@s} { v } }
+";
+    assert_eq!(reports(narrowed), [("instanced_label_mark", 4)]);
+
+    let closed_row_mark = "\
+effect A[f] { a(cb: f) -> Int }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[() -> Int ! {}]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {B, A[() -> Int ! {}]@s} { v } }
+";
+    assert_eq!(reports(closed_row_mark), [("instanced_label_mark", 4)]);
+}
+
+#[test]
+fn impl_instanced_label_with_nested_row_mark_reports_unsupported() {
+    // A must-finish mark inside a nested row in an instanced label's argument
+    // on an impl method reports `instanced_label_mark`.
+    let nested_open_row_mark = "\
+effect A[f] { a(cb: f) -> Int }
+effect Outer[f] { outer(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {Outer[() -> Int ! {A[total () -> Int] | e}]@s} }
+impl T[Int] { fn f(v: Int) -> Int ! {Outer[() -> Int ! {A[total () -> Int] | e}]@s} { v } }
+";
+    assert_eq!(reports(nested_open_row_mark), [("instanced_label_mark", 4)]);
+
+    let nested_reordered_mark = "\
+effect A[f] { a(cb: f) -> Int }
+effect B { b() -> Int }
+effect Outer[f] { outer(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {Outer[() -> Int ! {A[total () -> Int] | e}]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {B, Outer[() -> Int ! {A[total () -> Int] | e}]@s} { v } }
+";
+    assert_eq!(reports(nested_reordered_mark), [("instanced_label_mark", 5)]);
+
+    let nested_closed_twins = "\
+effect A[f] { a(cb: f) -> Int }
+effect Outer[f] { outer(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {Outer[() -> Int ! {A[total () -> Int], A[() -> Int]}]@s} }
+impl T[Int] { fn f(v: Int) -> Int ! {Outer[() -> Int ! {A[total () -> Int], A[() -> Int]}]@s} { v } }
+";
+    assert_eq!(reports(nested_closed_twins), [("instanced_label_mark", 4)]);
+}
+
+#[test]
+fn impl_instanced_label_without_mark_accepted_under_reordering_and_narrowing() {
+    // An impl method's row with an instanced label carrying no must-finish mark
+    // is accepted when reordered or narrowed.
+    let fn_arg_reordered = "\
+effect A[f] { a(cb: f) -> Int }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[() -> Int]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {B, A[() -> Int]@s} { v } }
+";
+    assert!(check_labels_off(fn_arg_reordered).1.is_accepted());
+
+    let fn_arg_narrowed = "\
+effect A[f] { a(cb: f) -> Int }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[() -> Int]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {A[() -> Int]@s} { v } }
+";
+    assert!(check_labels_off(fn_arg_narrowed).1.is_accepted());
+
+    let plain_arg_reordered = "\
+effect A[t] { a() -> t }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[Int]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {B, A[Int]@s} { v } }
+";
+    assert!(check_labels_off(plain_arg_reordered).1.is_accepted());
+
+    let plain_arg_narrowed = "\
+effect A[t] { a() -> t }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[Int]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {A[Int]@s} { v } }
+";
+    assert!(check_labels_off(plain_arg_narrowed).1.is_accepted());
+
+    let open_fn_arg_reordered = "\
+effect A[f] { a(cb: f) -> Int }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[() -> Int ! e]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {B, A[() -> Int ! e]@s} { v } }
+";
+    assert!(check_labels_off(open_fn_arg_reordered).1.is_accepted());
+}
+
+#[test]
+fn impl_param_and_ret_instanced_label_with_mark_reports_unsupported() {
+    // An instanced label with a marked argument inside an impl method's
+    // parameter or return function-type row reports `instanced_label_mark`.
+    let param_mark = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[x] { total fn f(v: x, g: () -> Int ! {A[total () -> Int]@s}) -> Int }
+impl T[Int] { fn f(v: Int, g: () -> Int ! {A[total () -> Int]@s}) -> Int { v } }
+";
+    assert_eq!(reports(param_mark), [("instanced_label_mark", 3)]);
+
+    let ret_mark = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> () -> Int ! {A[total () -> Int]@s} }
+impl T[Int] { fn f(v: Int) -> () -> Int ! {A[total () -> Int]@s} { fn() { v } } }
+";
+    assert_eq!(reports(ret_mark), [("instanced_label_mark", 3)]);
+}
+
+#[test]
+fn single_decl_instanced_label_with_mark_accepted() {
+    // On a plain function, a trait default method, or a `let` annotation inside
+    // an impl method body, an instanced label is skipped without reporting.
+    let plain_fn = "\
+effect A[f] { a(cb: f) -> Int }
+total fn f() -> Int ! {A[total () -> Int]@s} { 1 }
+";
+    assert!(check_labels_off(plain_fn).1.is_accepted());
+
+    let trait_default = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[t] {
+  total fn f(x: t) -> Int ! {A[total () -> Int]@s} { 1 }
+}
+";
+    assert!(check_labels_off(trait_default).1.is_accepted());
+
+    let impl_body_let = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[() -> Int]@s} }
+impl T[Int] {
+  fn f(v: Int) -> Int ! {A[() -> Int]@s} {
+    let g: () -> Int ! {A[total () -> Int]@s} = fn() { v }
+    v
+  }
+}
+";
+    assert!(check_labels_off(impl_body_let).1.is_accepted());
 }
 
 #[test]
@@ -10994,6 +11441,7 @@ fn main() -> Int { 0 }
         span: Span::DUMMY,
         line: 1,
         decl_args: None,
+        from_two_decls: false,
     };
     let nested_qty: QTy = qualify_ty(&nested_ty, None, &mut ctx, &mut g).unwrap();
     let mut state = GoalState::with_limit(r, t, 2);

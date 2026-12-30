@@ -32,8 +32,8 @@ use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::judge::{CheckKind, OwnerKind};
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, head_ty, identity,
-    is_ignored_effect_label, qualify_args, qualify_effect_row, qualify_ty,
-    written_row_matches_exact, zonk_ty, zonk_tys, ArgsOf, Dir, ELabel, ERow, OpSlot, QArg, QArgs,
+    is_ignored_effect_label, qualify_args, qualify_effect_row, qualify_impl_effect_row, qualify_ty,
+    zonk_ty, zonk_tys, ArgsOf, Dir, ELabel, ERow, OpSlot, QArg, QArgs,
     QRow, QTy, QualCtx,
 };
 use super::sub::{link_effect_row, sub, sub_effect_row, AmbientRow};
@@ -329,6 +329,11 @@ pub fn prepare_callable(
         visited_owners.insert(owner);
     }
     let line_of = |span: Span| sources.get(spec.source).line_col(span.start).line;
+    let impl_method = match spec.origin {
+        SummaryOrigin::Def(d) if r.def(d).kind == DefKind::ImplMethod => Some(d),
+        _ => None,
+    };
+    let from_two_decls = impl_method.is_some();
     let must_finish = spec.shares_sink.unwrap_or_else(|| g.fresh());
     let mut gen_map = base_gen_map.clone();
     let mut own_params = Vec::with_capacity(spec.own_params.len());
@@ -379,6 +384,7 @@ pub fn prepare_callable(
                     span,
                     line: line_of(span),
                     decl_args: None,
+                    from_two_decls,
                 };
                 qparams.push(qualify_ty(pt, written, &mut ctx, g)?);
             }
@@ -405,6 +411,7 @@ pub fn prepare_callable(
             span: ret_span,
             line: line_of(ret_span),
             decl_args: None,
+            from_two_decls,
         };
         qualify_ty(&spec.ret_ty, ret_written, &mut ctx, g)?
     };
@@ -429,16 +436,6 @@ pub fn prepare_callable(
         SpecRow::Of(erow) => Rc::clone(erow),
         SpecRow::Own(row_ty) => {
             let row_span = written_row.map(|(_, sp)| sp).unwrap_or(spec.name_span);
-            if let Some((wr, _)) = written_row {
-                if let SummaryOrigin::Def(d) = spec.origin {
-                    if r.def(d).kind == DefKind::ImplMethod {
-                        let row_expr = r.fn_decl(d).and_then(|f| f.row.as_ref());
-                        if !written_row_matches_exact(r, t, row_ty, wr, row_expr) {
-                            return Err(Unsupported::new("written_shape_mismatch", line_of(row_span)));
-                        }
-                    }
-                }
-            }
             let mut ctx = QualCtx {
                 r,
                 t,
@@ -448,8 +445,21 @@ pub fn prepare_callable(
                 span: row_span,
                 line: line_of(row_span),
                 decl_args: None,
+                from_two_decls,
             };
-            Rc::new(qualify_effect_row(row_ty, written_row.map(|(wr, _)| wr), &mut ctx, g)?)
+            let erow = if let Some(d) = impl_method {
+                let row_expr = r.fn_decl(d).and_then(|f| f.row.as_ref());
+                qualify_impl_effect_row(
+                    row_ty,
+                    written_row.map(|(wr, _)| wr),
+                    row_expr,
+                    &mut ctx,
+                    g,
+                )?
+            } else {
+                qualify_effect_row(row_ty, written_row.map(|(wr, _)| wr), &mut ctx, g)?
+            };
+            Rc::new(erow)
         }
     };
 
@@ -484,6 +494,7 @@ pub fn prepare_callable(
             span: spec.name_span,
             line: line_of(spec.name_span),
             decl_args: None,
+            from_two_decls: false,
         };
         scheme_goals(&spec.clause, &[], &mut clause_ctx, g)?
     };
@@ -692,6 +703,7 @@ impl<'a> BodyWalker<'a> {
             span,
             line,
             decl_args: None,
+            from_two_decls: false,
         };
         let converted = match link_effect_row(
             callee_row,
@@ -749,6 +761,7 @@ impl<'a> BodyWalker<'a> {
             span,
             line,
             decl_args: None,
+            from_two_decls: false,
         };
         match qualify_ty(ty, written, &mut ctx, self.g) {
             Ok(q) => q,
@@ -1289,6 +1302,7 @@ impl<'a> BodyWalker<'a> {
             span,
             line,
             decl_args: None,
+            from_two_decls: false,
         };
         let rec = &self.group.callables[callee.0];
         let own_params = rec.own_params.clone();
@@ -1719,6 +1733,7 @@ impl<'a> BodyWalker<'a> {
             span,
             line,
             decl_args: None,
+            from_two_decls: false,
         };
         match qualify_args(ArgsOf::Label, args, kinds, None, &mut ctx, self.g) {
             Ok(qargs) => Some(qargs),
@@ -2035,6 +2050,7 @@ impl<'a> BodyWalker<'a> {
             span,
             line,
             decl_args: None,
+            from_two_decls: false,
         };
         match declared_field(ctor, field, args, &ctx, self.g) {
             Ok(q) => q,
@@ -2706,6 +2722,7 @@ impl<'a> BodyWalker<'a> {
             span,
             line: self.line(span),
             decl_args: None,
+            from_two_decls: false,
         };
         if let Err(u) =
             meet_goals(goals, sink, &self.bound_frames, proof_key, &ctx, self.goals, self.g)
@@ -2739,6 +2756,7 @@ impl<'a> BodyWalker<'a> {
             span,
             line,
             decl_args: None,
+            from_two_decls: false,
         };
         match instantiate_summary(summary, args, span, certified, &mut ctx, self.g) {
             Ok((q, copy_goals)) => {
@@ -3025,6 +3043,7 @@ impl<'a> BodyWalker<'a> {
                 span: ann.ann_span,
                 line,
                 decl_args: None,
+                from_two_decls: false,
             };
             let ann_qty = match qualify_ty(&ann.pat_ty, Some(&ann.written), &mut ctx, self.g) {
                 Ok(q) => q,
@@ -3574,6 +3593,7 @@ impl<'a> BodyWalker<'a> {
             span,
             line,
             decl_args: None,
+            from_two_decls: false,
         };
         let params = (0..self.r.op(op).sig.params.len())
             .map(|i| declared_op_type(op, OpSlot::Operand(i), &decl_args, &ctx, self.g))
@@ -3962,6 +3982,7 @@ impl<'a> BodyWalker<'a> {
             span,
             line,
             decl_args: None,
+            from_two_decls: false,
         };
         let res_param = match declared_op_type(op, OpSlot::Result, &decl_args, &ctx, self.g) {
             Ok(q) => q,

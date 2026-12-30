@@ -480,6 +480,7 @@ fn read_fn_decl(
             span: pspan,
             line,
             decl_args: Some(decl_args),
+            from_two_decls: false,
         };
         qparams.push(qualify_ty(pt, *wp, &mut ctx, cg)?);
     }
@@ -494,6 +495,7 @@ fn read_fn_decl(
             span: spec.ret_span,
             line,
             decl_args: Some(decl_args),
+            from_two_decls: false,
         };
         qualify_ty(spec.ret_ty, spec.wret, &mut ctx, cg)?
     };
@@ -508,6 +510,7 @@ fn read_fn_decl(
             span: spec.row_span,
             line,
             decl_args: Some(decl_args),
+            from_two_decls: false,
         };
         let qrow = Rc::new(qualify_effect_row(spec.row_ty, spec.wrow, &mut ctx, cg)?);
         let mark = classify_written_mark(spec.is_total, spec.wrow, true)
@@ -585,6 +588,7 @@ fn build_fn_decl_summary(
         span: spec.name_span,
         line,
         decl_args: Some(&decl_args),
+        from_two_decls: false,
     };
     let goals = scheme_goals(&clause, &decl_args.tys, &mut goal_ctx, &mut cg)?.scheme;
     finish_decl_summary(
@@ -932,6 +936,7 @@ pub fn build_ctor_summary(
         span: ci.span,
         line,
         decl_args: None,
+        from_two_decls: false,
     };
     let mut qfields = Vec::with_capacity(ci.fields.len());
     for fi in 0..ci.fields.len() {
@@ -988,6 +993,7 @@ pub fn build_op_summary(
         span: op_info.sig.name_span,
         line,
         decl_args: None,
+        from_two_decls: false,
     };
     let mut qparams = Vec::with_capacity(op_info.sig.params.len());
     for i in 0..op_info.sig.params.len() {

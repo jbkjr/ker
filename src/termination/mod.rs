@@ -887,6 +887,7 @@ impl<'a> PassCtx<'a> {
             span: f.name_span,
             line,
             decl_args: None,
+            from_two_decls: false,
         };
         let (_, main_goals) =
             instantiate_summary(&summary, &default_args, f.name_span, false, &mut ctx, &mut g)?;
@@ -967,6 +968,7 @@ impl<'a> PassCtx<'a> {
             span: f.name_span,
             line,
             decl_args: None,
+            from_two_decls: false,
         };
         let (main_copy, _) =
             instantiate_summary(&summary, &default_args, f.name_span, false, &mut ctx, &mut g)?;
@@ -1105,6 +1107,7 @@ impl<'a> PassCtx<'a> {
                 span: imp_def.span,
                 line: imp_line,
                 decl_args: Some(&p_args),
+                from_two_decls: false,
             };
             let sg = scheme_goals(&clause, &[], &mut clause_ctx, &mut g)?;
             if !sg.unproved.is_empty() {
@@ -1588,6 +1591,7 @@ impl<'a> ImplDeclCtx<'a> {
             span: imp_span,
             line: method_line,
             decl_args: Some(head_params),
+            from_two_decls: false,
         };
         match answer(self.r, self.t, owner, &head_ty) {
             Some(Answer::Impl(owner_imp, owner_args)) => {
@@ -1703,6 +1707,7 @@ impl<'a> ImplDeclCtx<'a> {
             span: method_span,
             line: method_line,
             decl_args: Some(&p_args),
+            from_two_decls: false,
         };
         let head_gvs = &gvs[..self.head_sc.kinds.len().min(gvs.len())];
         let clause_goals = scheme_goals(&imp_clause, head_gvs, &mut clause_ctx, g)?;
