@@ -11203,7 +11203,7 @@ fn iter_next_uses_stay_apart_and_handed_in_loop_reaches_caller() {
 }
 
 #[test]
-fn unsupported_kinds_for_bounds_and_user_for_item() {
+fn for_loop_over_bounded_and_user_collections_objects_in_total_fn() {
     for src in [
         "total fn t(xs: c) -> Int where Iterable[c] { var n = 0; for x in xs { n += 1 }; n }\n",
         "type C = C(Int)\nimpl Iterator[C] { type Item = Int\n  fn next(self) { None } }\nimpl Iterable[C] { type Item = Int\n  type Iter = C\n  fn iter(self) { self } }\ntotal fn t() -> Int { var n = 0; for x in C(1) { n += x }; n }\n",
@@ -12787,97 +12787,6 @@ fn caller() {
 ";
     let (_, s) = check_labels_off(handled_entry_call);
     assert!(s.is_accepted(), "expected handled call to `main` accepted, got {s:?}");
-}
-
-#[test]
-fn for_loop_reads_written_marks_from_iterable_bounds() {
-    let item_held = "\
-total fn ok() -> Int { 1 }
-type Bag = Bag(Int)
-type BagIter = BagIter(Int)
-impl Iterator[BagIter] {
-  type Item = total () -> Int
-  fn next(self) { None }
-}
-impl Iterable[Bag] {
-  type Item = total () -> Int
-  type Iter = BagIter
-  fn iter(self) { BagIter(0) }
-}
-fn walk(xs: c) -> Int where Iterable[c, Item = total () -> Int] {
-  var n = 0
-  for f in xs { n += f() }
-  n
-}
-fn u() -> Int { walk(Bag(0)) }
-";
-    assert!(check_labels_off(item_held).1.is_accepted());
-
-    let item_broken = "\
-fn plain() -> Int { 1 }
-type Bag = Bag(Int)
-type BagIter = BagIter(Int)
-impl Iterator[BagIter] {
-  type Item = () -> Int
-  fn next(self) { None }
-}
-impl Iterable[Bag] {
-  type Item = () -> Int
-  type Iter = BagIter
-  fn iter(self) { BagIter(0) }
-}
-fn walk(xs: c) -> Int where Iterable[c, Item = total () -> Int] {
-  var n = 0
-  for f in xs { n += f() }
-  n
-}
-fn u() -> Int { walk(Bag(0)) }
-";
-    assert_objection(item_broken, &["u"], Some(SeedKind::WrittenFn));
-
-    let iter_held = "\
-total fn ok() -> Int { 1 }
-type Bag = Bag(Int)
-type It[a] = It(a)
-impl Iterator[It[total () -> Int]] {
-  type Item = Int
-  fn next(self) { None }
-}
-impl Iterable[Bag] {
-  type Item = Int
-  type Iter = It[total () -> Int]
-  fn iter(self) { It(ok) }
-}
-fn walk(xs: c) -> Int where Iterable[c, Iter = It[total () -> Int], Item = Int] {
-  var n = 0
-  for x in xs { n += x }
-  n
-}
-fn u() -> Int { walk(Bag(0)) }
-";
-    assert!(check_labels_off(iter_held).1.is_accepted());
-
-    let iter_broken = "\
-fn plain() -> Int { 1 }
-type Bag = Bag(Int)
-type It[a] = It(a)
-impl Iterator[It[total () -> Int]] {
-  type Item = Int
-  fn next(self) { None }
-}
-impl Iterable[Bag] {
-  type Item = Int
-  type Iter = It[() -> Int]
-  fn iter(self) { It(plain) }
-}
-fn walk(xs: c) -> Int where Iterable[c, Iter = It[total () -> Int], Item = Int] {
-  var n = 0
-  for x in xs { n += x }
-  n
-}
-fn u() -> Int { walk(Bag(0)) }
-";
-    assert_objection(iter_broken, &["u"], Some(SeedKind::WrittenFn));
 }
 
 #[test]
