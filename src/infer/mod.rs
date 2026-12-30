@@ -394,6 +394,10 @@ pub struct Typed {
     /// v1.2: the C ABI of each `extern "C"` function (only those whose
     /// signature crosses the ABI; the others have an `E_EXTERN_TYPE`).
     pub externs: HashMap<DefId, crate::ffi::ExternSig>,
+    /// Direct calls of an `extern "C"` function inside its verified
+    /// `trusted pure` wrapper (`Infer::certified_call`), keyed by the callee
+    /// expression id.
+    pub certified_calls: HashSet<NodeId>,
     pub holes: Vec<HoleGoal>,
     pub div_reasons: HashMap<DefId, String>,
     pub ctor_schemes: Vec<Scheme>,

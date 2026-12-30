@@ -1297,3 +1297,70 @@ impl Run[W[a]] {
         assert!(!t.written_where.contains_key(&WhereKey::Fn(method_id)));
     }
 }
+
+#[test]
+fn certified_calls_records_verified_wrapper_calls_identically_with_labels_on_and_off() {
+    use ker::pkg::kiface::BuildCoordinator;
+    use ker::pkg::lock::{resolve_workspace, ResolveOptions};
+    use std::fs;
+
+    let base = std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join(format!("ker-term-rec-cert-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let pkg = dir.join("c_rec");
+    fs::create_dir_all(pkg.join("csrc")).unwrap();
+    fs::create_dir_all(pkg.join("src")).unwrap();
+
+    fs::write(
+        pkg.join("ker.toml"),
+        "[package]\nname = \"c_rec\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[native]\nc_sources = [\"csrc/x.c\"]\nheaders = [\"csrc/x.h\"]\n",
+    )
+    .unwrap();
+    fs::write(pkg.join("csrc/x.h"), "#include <stdint.h>\nint64_t c_val(void);\n").unwrap();
+    fs::write(pkg.join("csrc/x.c"), "#include \"x.h\"\nint64_t c_val(void) { return 1; }\n").unwrap();
+    let wrapper_src = "pub total fn safe_val() -> Int {\n  let _ = c_val\n  c_val()\n}";
+    let lib = format!(
+        "pub extern \"C\" {{\n  fn c_val() -> Int ! Foreign\n}}\n\n{wrapper_src}\n\npub fn raw_val() -> Int ! {{Foreign, Diverge}} {{\n  c_val()\n}}\n\npub fn as_val() -> (() -> Int ! {{Foreign, Diverge}}) {{\n  c_val\n}}\n"
+    );
+    fs::write(pkg.join("src/lib.ker"), &lib).unwrap();
+
+    let resolved = resolve_workspace(&pkg, &ResolveOptions::default()).unwrap();
+    let native_digest = resolved.packages["c_rec"].native_digest.clone().unwrap();
+    let source_digest = ker::pkg::digest_of(wrapper_src.as_bytes());
+    fs::write(
+        pkg.join("trust.ker"),
+        format!(
+            "trusted pure safe_val {{\n  symbol = \"c_val\"\n  foreign_lib_digest = \"{native_digest}\"\n  source_digest = \"{source_digest}\"\n  reviewer = \"tester\"\n  note = \"constant\"\n  thread_safe = true\n}}\n"
+        ),
+    )
+    .unwrap();
+
+    let target = dir.join("target");
+    let mut c_on = BuildCoordinator::new(&target);
+    let (_, checked_on, _) = c_on.check_root(&pkg).unwrap();
+    assert!(checked_on.ok(), "{}", checked_on.render());
+
+    let mut c_off = BuildCoordinator::new(&target);
+    c_off.root_mode.labels_off = true;
+    let (_, checked_off, _) = c_off.check_root(&pkg).unwrap();
+    assert!(checked_off.ok(), "{}", checked_off.render());
+
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(checked_on.typed.certified_calls.len(), 1);
+    assert_eq!(checked_on.typed.certified_calls, checked_off.typed.certified_calls);
+
+    let safe_span = checked_on.resolved.def(user_def(&checked_on, "safe_val")).span;
+    let certified_id = *checked_on.typed.certified_calls.iter().next().unwrap();
+    let callee_expr = checked_on
+        .resolved
+        .fn_decl(user_def(&checked_on, "safe_val"))
+        .unwrap()
+        .body
+        .tail
+        .as_ref()
+        .unwrap();
+    let ExprKind::Call(callee, _) = &callee_expr.kind else { panic!("expected call") };
+    assert_eq!(certified_id, callee.id);
+    assert!(safe_span.start <= callee.span.start && callee.span.end <= safe_span.end);
+}

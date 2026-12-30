@@ -318,11 +318,18 @@ pub fn check_with_foreign(front: Frontend, opts: CheckOptions, policy: &crate::f
     check_with_foreign_mode(front, opts, policy, false)
 }
 
+/// Check a program under a foreign policy with `Diverge` labels omitted from
+/// inference effect rows. Used by development targets and tests for the
+/// separate termination pass; nothing in the `ker` binary calls this.
+pub fn check_with_foreign_labels_off(front: Frontend, opts: CheckOptions, policy: &crate::ffi::ForeignPolicy) -> Checked {
+    check_with_foreign_mode(front, opts, policy, true)
+}
+
 /// Check a program with `Diverge` labels omitted from inference effect rows.
 /// Used by development targets and tests for the separate termination pass;
 /// nothing in the `ker` binary calls this.
 pub fn check_labels_off(front: Frontend) -> Checked {
-    check_with_foreign_mode(front, CheckOptions::default(), &crate::ffi::ForeignPolicy::default(), true)
+    check_with_foreign_labels_off(front, CheckOptions::default(), &crate::ffi::ForeignPolicy::default())
 }
 
 fn check_with_foreign_mode(front: Frontend, opts: CheckOptions, policy: &crate::ffi::ForeignPolicy, labels_off: bool) -> Checked {

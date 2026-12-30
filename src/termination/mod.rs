@@ -39,7 +39,10 @@ use qty::{
     QArg, QArgs, QRow, QTy, QualCtx,
 };
 use solve::{close_group, NestedSinks};
-use summary::{init_decl_params, instantiate_summary, read_method_decl, solve_summary, Summary};
+use summary::{
+    build_extern_fn_summary, init_decl_params, instantiate_summary, read_method_decl,
+    solve_summary, Summary,
+};
 use walk::{
     owner_is_closed, prepare_callable, BodyWalker, CallableId, CallableSpec, GroupState,
     PreparedCallable, Returns, SpecBody, SpecParam, SpecParamTypes, SpecRow,
@@ -166,6 +169,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
     let loop_sites = LoopSites { by_owner, by_handle };
 
     // Check every non-library top-level definition is handled.
+    let mut extern_defs: Vec<DefId> = Vec::new();
     let mut walked_defs: HashMap<DefId, WalkedDef<'_>> = HashMap::new();
     let mut type_inv_defs: HashMap<DefId, (TypeId, &[Invariant])> = HashMap::new();
     let mut impl_method_decls: HashMap<DefId, &FnDecl> = HashMap::new();
@@ -181,7 +185,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
                     continue;
                 };
                 if f.ext.is_some() {
-                    out.unsupported.push(Unsupported::new("extern_fn", line));
+                    extern_defs.push(def.id);
                     continue;
                 }
                 walked_defs.insert(def.id, WalkedDef::Fn(def.id, f));
@@ -269,7 +273,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         goals,
         out,
     };
-    if let Err(u) = pass.run(&walked_defs, &type_inv_defs, &impl_method_decls) {
+    if let Err(u) = pass.run(&extern_defs, &walked_defs, &type_inv_defs, &impl_method_decls) {
         pass.out.unsupported.push(u);
         return pass.out;
     }
@@ -657,10 +661,18 @@ impl<'a> PassCtx<'a> {
 
     fn run(
         &mut self,
+        extern_defs: &[DefId],
         walked_defs: &HashMap<DefId, WalkedDef<'a>>,
         type_inv_defs: &HashMap<DefId, (TypeId, &'a [Invariant])>,
         impl_method_decls: &HashMap<DefId, &'a FnDecl>,
     ) -> Result<(), Unsupported> {
+        for &d in extern_defs {
+            let di = self.r.def(d);
+            let span = self.r.fn_decl(d).map_or(di.span, |f| f.name_span);
+            let line = self.line(di.source, span);
+            let summary = build_extern_fn_summary(self.r, self.t, d, line)?;
+            self.summaries.insert(ValueRef::Def(d), summary);
+        }
         for scc in &self.r.graph_with_dispatch().sccs {
             let members: Vec<WalkedDef<'a>> =
                 scc.iter().filter_map(|d| walked_defs.get(d).copied()).collect();
@@ -841,7 +853,7 @@ impl<'a> PassCtx<'a> {
             decl_args: None,
         };
         let (main_copy, _) =
-            instantiate_summary(&summary, &default_args, f.name_span, &mut ctx, &mut g)?;
+            instantiate_summary(&summary, &default_args, f.name_span, false, &mut ctx, &mut g)?;
         let QTy::Fn { row: main_erow, .. } = main_copy else {
             return Err(Unsupported::new("non_fn_scheme", line));
         };

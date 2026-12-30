@@ -1657,6 +1657,9 @@ pub struct CheckMode {
     /// `--contracts=verify-proved`). Dependencies always check with the
     /// default profile: their interface does not depend on it.
     pub opts: CheckOptions,
+    /// Omit `Diverge` labels from inference effect rows (development tools
+    /// and termination-pass tests only; never set by the `ker` binary).
+    pub labels_off: bool,
 }
 
 
@@ -1788,7 +1791,12 @@ pub fn check_package_mode(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>
         None => driver::ModuleSource { name: format!("pkg:{}/<package>", pkg.name), text: format!("// content {}\n", pkg.digest), origin, companions },
     };
     let policy = foreign_policy(pkg, deps, is_bin)?;
-    let c = driver::check_with_foreign(driver::load_entry(entry, &loader), mode.opts, &policy);
+    let front = driver::load_entry(entry, &loader);
+    let c = if mode.labels_off {
+        driver::check_with_foreign_labels_off(front, mode.opts, &policy)
+    } else {
+        driver::check_with_foreign(front, mode.opts, &policy)
+    };
     if let Some(e) = load_error.borrow_mut().take() {
         return Err(e);
     }

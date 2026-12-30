@@ -3146,6 +3146,309 @@ fn a_declaration_read_without_its_body_reports_a_type_variable_it_does_not_name(
     assert!(qualify_ty(&open_record, None, &mut ctx, &mut g).is_ok());
 }
 
+struct ExternTemp(std::path::PathBuf);
+
+impl ExternTemp {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir());
+        let p = base.join(format!(
+            "ker-term-ext-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p.canonicalize().unwrap())
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let p = self.0.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&p, text).unwrap();
+    }
+
+    fn path(&self, rel: &str) -> std::path::PathBuf {
+        self.0.join(rel)
+    }
+
+    fn write_native_pkg(&self, name: &str, lib: &str, header: &str, c_src: &str) {
+        self.write(
+            &format!("{name}/ker.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[native]\nc_sources = [\"csrc/x.c\"]\nheaders = [\"csrc/x.h\"]\n"
+            ),
+        );
+        self.write(&format!("{name}/csrc/x.h"), header);
+        self.write(&format!("{name}/csrc/x.c"), c_src);
+        self.write(&format!("{name}/src/lib.ker"), lib);
+    }
+
+    fn certify(&self, pkg: &str, records: &[(&str, &str, &str, bool)]) {
+        use ker::pkg::lock::{resolve_workspace, ResolveOptions};
+        let resolved = resolve_workspace(&self.path(pkg), &ResolveOptions::default()).unwrap();
+        let native = resolved.packages[pkg].native_digest.clone().unwrap();
+        let mut trust = String::new();
+        for &(wrapper, symbol, wrapper_src, thread_safe) in records {
+            let source = ker::pkg::digest_of(wrapper_src.as_bytes());
+            trust.push_str(&format!(
+                "trusted pure {wrapper} {{\n  symbol = \"{symbol}\"\n  foreign_lib_digest = \"{native}\"\n  source_digest = \"{source}\"\n  reviewer = \"tester\"\n  note = \"certified\"\n{}}}\n",
+                if thread_safe { "  thread_safe = true\n" } else { "" }
+            ));
+        }
+        self.write(&format!("{pkg}/trust.ker"), &trust);
+    }
+
+    fn check_pkg_labels_off(&self, pkg: &str) -> (Checked, CheckResult) {
+        use ker::pkg::kiface::BuildCoordinator;
+        let mut coord = BuildCoordinator::new(&self.path("target"));
+        coord.root_mode.labels_off = true;
+        let (_, checked, _) = coord.check_root(&self.path(pkg)).unwrap();
+        assert!(checked.ok(), "expected labels-off package check to succeed:\n{}", checked.render());
+        let res = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+        (checked, res)
+    }
+}
+
+impl Drop for ExternTemp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn extern_fn_direct_call_and_plain_forwarding_object_in_total_fn() {
+    let t = ExternTemp::new("direct");
+    let h = "#include <stdint.h>\nint64_t ext_step(int64_t x);\n";
+    let c = "#include \"x.h\"\nint64_t ext_step(int64_t x) { return x + 1; }\n";
+
+    // A `total fn` calling an extern directly objects with `ExternFn` at the extern's line.
+    let direct_lib = "\
+pub extern \"C\" {
+  fn ext_step(x: Int) -> Int ! Foreign
+}
+
+total fn bad(x: Int) -> Int ! Foreign {
+  ext_step(x)
+}
+";
+    t.write_native_pkg("p_direct", direct_lib, h, c);
+    let (_, s) = t.check_pkg_labels_off("p_direct");
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["bad"]);
+    assert_eq!(s.objections[0].owner_line, 5);
+    assert_eq!(s.objections[0].seed.kind, SeedKind::ExternFn);
+    assert_eq!(s.objections[0].seed_line, 2);
+
+    // A plain `fn` calling the extern is accepted on its own.
+    let plain_lib = "\
+extern \"C\" {
+  fn ext_step(x: Int) -> Int ! Foreign
+}
+
+fn via_plain(x: Int) {
+  ext_step(x)
+}
+";
+    t.write_native_pkg("p_plain", plain_lib, h, c);
+    let (_, s_plain) = t.check_pkg_labels_off("p_plain");
+    assert!(s_plain.is_accepted(), "expected plain caller accepted, got {:?}", s_plain);
+
+    // A `total fn` calling that plain `fn` objects with `ExternFn`.
+    let indirect_lib = "\
+extern \"C\" {
+  fn ext_step(x: Int) -> Int ! Foreign
+}
+
+fn via_plain(x: Int) {
+  ext_step(x)
+}
+
+total fn bad_indirect(x: Int) -> Int ! Foreign {
+  via_plain(x)
+}
+";
+    t.write_native_pkg("p_indirect", indirect_lib, h, c);
+    let (_, s_ind) = t.check_pkg_labels_off("p_indirect");
+    assert!(s_ind.unsupported.is_empty(), "unexpected unsupported: {:?}", s_ind.unsupported);
+    assert_eq!(owner_names(&s_ind), vec!["bad_indirect"]);
+    assert_eq!(s_ind.objections[0].seed.kind, SeedKind::ExternFn);
+    assert_eq!(s_ind.objections[0].seed_line, 2);
+}
+
+#[test]
+fn extern_fn_certified_wrapper_is_accepted_and_caller_total_fn_is_accepted() {
+    let t = ExternTemp::new("cert");
+    let h = "#include <stdint.h>\nint64_t ext_inc(int64_t x);\n";
+    let c = "#include \"x.h\"\nint64_t ext_inc(int64_t x) { return x + 1; }\n";
+
+    let wrap_direct = "pub total fn safe_inc(x: Int) -> Int {\n  ext_inc(x)\n}";
+    let wrap_pipe = "pub total fn safe_pipe(x: Int) -> Int {\n  x |> ext_inc\n}";
+    let lib = format!(
+        "pub extern \"C\" {{\n  fn ext_inc(x: Int) -> Int ! Foreign\n}}\n\n{wrap_direct}\n\n{wrap_pipe}\n\ntotal fn caller(x: Int) -> Int {{\n  safe_inc(x) + safe_pipe(x)\n}}\n"
+    );
+    t.write_native_pkg("p_cert", &lib, h, c);
+    t.certify(
+        "p_cert",
+        &[("safe_inc", "ext_inc", wrap_direct, true), ("safe_pipe", "ext_inc", wrap_pipe, false)],
+    );
+    let (_, s) = t.check_pkg_labels_off("p_cert");
+    assert!(s.is_accepted(), "expected certified wrapper and total caller accepted, got {:?}", s);
+
+    // Another loop inside a certified wrapper still objects with `While`.
+    let wrap_loop = "pub total fn bad_wrap(x: Int) -> Int {\n  while false {}\n  ext_inc(x)\n}";
+    let lib_loop = format!(
+        "pub extern \"C\" {{\n  fn ext_inc(x: Int) -> Int ! Foreign\n}}\n\n{wrap_loop}\n"
+    );
+    t.write_native_pkg("p_loop", &lib_loop, h, c);
+    t.certify("p_loop", &[("bad_wrap", "ext_inc", wrap_loop, true)]);
+    let (_, s_loop) = t.check_pkg_labels_off("p_loop");
+    assert!(s_loop.unsupported.is_empty(), "unexpected unsupported: {:?}", s_loop.unsupported);
+    assert_eq!(owner_names(&s_loop), vec!["bad_wrap"]);
+    assert_eq!(s_loop.objections[0].seed.kind, SeedKind::While);
+}
+
+#[test]
+fn extern_fn_value_inside_certified_wrapper_keeps_seed() {
+    let t = ExternTemp::new("cert-val");
+    let h = "#include <stdint.h>\nint64_t ext_inc(int64_t x);\n";
+    let c = "#include \"x.h\"\nint64_t ext_inc(int64_t x) { return x + 1; }\n";
+
+    // The direct call `ext_inc(x)` is exempt inside its certified wrapper,
+    // while mentioning `ext_inc` as a value (`let g = ext_inc`) keeps the seed.
+    let wrap_val = "pub total fn safe(x: Int) -> Int ! Foreign {\n  let g = ext_inc\n  g(ext_inc(x))\n}";
+    let lib = format!(
+        "pub extern \"C\" {{\n  fn ext_inc(x: Int) -> Int ! Foreign\n}}\n\n{wrap_val}\n"
+    );
+    t.write_native_pkg("p_cert_val", &lib, h, c);
+    t.certify("p_cert_val", &[("safe", "ext_inc", wrap_val, true)]);
+    let (_, s) = t.check_pkg_labels_off("p_cert_val");
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["safe"]);
+    assert_eq!(s.objections[0].seed.kind, SeedKind::ExternFn);
+    assert_eq!(s.objections[0].seed_line, 2);
+}
+
+#[test]
+fn extern_fn_certified_wrapper_exempts_only_its_certified_callee() {
+    let t = ExternTemp::new("cert-callee");
+    let h = "#include <stdint.h>\nint64_t ext_inc(int64_t x);\n";
+    let c = "#include \"x.h\"\nint64_t ext_inc(int64_t x) { return x + 1; }\n";
+
+    // `safe` is certified for `ext_inc`; calling `helper(x)` where `helper`
+    // calls `ext_inc` is not the wrapper's own certified call, so `helper`'s
+    // extern seed stays.
+    let helper_src = "fn helper(x: Int) {\n  ext_inc(x)\n}";
+    let wrap_helper = "pub total fn safe(x: Int) -> Int ! Foreign {\n  ext_inc(helper(x))\n}";
+    let lib_helper = format!(
+        "pub extern \"C\" {{\n  fn ext_inc(x: Int) -> Int ! Foreign\n}}\n\n{helper_src}\n\n{wrap_helper}\n"
+    );
+    t.write_native_pkg("p_helper", &lib_helper, h, c);
+    let digest_input = format!("{wrap_helper}\n\0ker.trust.helpers/v1\0p_helper::helper\0{helper_src}\0");
+    t.certify("p_helper", &[("safe", "ext_inc", &digest_input, true)]);
+    let (_, s_helper) = t.check_pkg_labels_off("p_helper");
+    assert!(s_helper.unsupported.is_empty(), "unexpected unsupported: {:?}", s_helper.unsupported);
+    assert_eq!(owner_names(&s_helper), vec!["safe"]);
+    assert_eq!(s_helper.objections[0].seed.kind, SeedKind::ExternFn);
+    assert_eq!(s_helper.objections[0].seed_line, 2);
+}
+
+#[test]
+fn extern_handle_drop_is_accepted_in_total_fn() {
+    let t = ExternTemp::new("handle-drop");
+    let h = "#include <stdint.h>\nvoid ext_free(void *p);\n";
+    let c = "#include \"x.h\"\nvoid ext_free(void *p) { (void)p; }\n";
+
+    let lib = "\
+pub extern \"C\" {
+  type Handle drop ext_free
+}
+
+total fn let_go(h: Handle) -> Int {
+  0
+}
+";
+    t.write_native_pkg("p_drop", lib, h, c);
+    let (_, s) = t.check_pkg_labels_off("p_drop");
+    assert!(s.is_accepted(), "expected total fn dropping a foreign handle to be accepted, got {:?}", s);
+}
+
+#[test]
+fn extern_fn_as_value_handed_to_total_param_objects() {
+    let t = ExternTemp::new("value");
+    let h = "#include <stdint.h>\nint64_t ext_zero(void);\n";
+    let c = "#include \"x.h\"\nint64_t ext_zero(void) { return 0; }\n";
+
+    let lib = "\
+extern \"C\" {
+  fn ext_zero() -> Int ! Foreign
+}
+
+fn take_total(f: total () -> Int ! Foreign) -> Int ! Foreign {
+  f()
+}
+
+fn pass_direct() -> Int ! Foreign {
+  take_total(ext_zero)
+}
+
+fn pass_alias() -> Int ! Foreign {
+  let g = ext_zero
+  take_total(g)
+}
+";
+    t.write_native_pkg("p_val", lib, h, c);
+    let (_, s) = t.check_pkg_labels_off("p_val");
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(owner_names(&s), vec!["pass_direct", "pass_alias"]);
+    for o in &s.objections {
+        assert_eq!(o.seed.kind, SeedKind::ExternFn);
+        assert_eq!(o.seed_line, 2);
+    }
+}
+
+#[test]
+fn extern_fn_out_params_handles_order_and_cross_package_certification() {
+    use ker::pkg::lock::{resolve_workspace, ResolveOptions};
+
+    let t = ExternTemp::new("shapes");
+    let h = "#include <stddef.h>\n#include <stdint.h>\nint64_t ext_add(int64_t a, int64_t b);\nint32_t ext_fill(int64_t k, uint8_t *buf, size_t cap, size_t *out_len);\nvoid ext_fill_unit(uint8_t *buf, size_t cap, size_t *out_len);\nvoid *ext_new(void);\nvoid ext_free(void *p);\n";
+    let c = "#include \"x.h\"\n#include <stdlib.h>\nint64_t ext_add(int64_t a, int64_t b) { return a + b; }\nint32_t ext_fill(int64_t k, uint8_t *buf, size_t cap, size_t *out_len) { (void)k; (void)buf; (void)cap; *out_len = 0; return 0; }\nvoid ext_fill_unit(uint8_t *buf, size_t cap, size_t *out_len) { (void)buf; (void)cap; *out_len = 0; }\nvoid *ext_new(void) { return NULL; }\nvoid ext_free(void *p) { (void)p; }\n";
+
+    // Declaration order: caller before extern, plus `out` buffers and foreign handles.
+    let wrap = "pub total fn safe_add(a: Int, b: Int) -> Int {\n  ext_add(a, b)\n}";
+    let lib = format!(
+        "pub fn use_shapes() -> (I32, Bytes) ! {{Foreign, Diverge}} {{\n  let _u = ext_fill_unit(4)\n  let _h = ext_new()\n  ext_fill(1, 8)\n}}\n\n{wrap}\n\npub extern \"C\" {{\n  type Handle drop ext_free\n  fn ext_add(a: Int, b: Int) -> Int ! Foreign\n  fn ext_fill(k: Int, out buf: Bytes) -> I32 ! Foreign\n  fn ext_fill_unit(out buf: Bytes) ! Foreign\n  fn ext_new() -> Option[Handle] ! Foreign\n}}\n"
+    );
+    t.write_native_pkg("dep", &lib, h, c);
+    t.certify("dep", &[("safe_add", "ext_add", wrap, true)]);
+    let (_, s_dep) = t.check_pkg_labels_off("dep");
+    assert!(s_dep.is_accepted(), "expected dep package accepted, got {:?}", s_dep);
+
+    // Cross-package client: certified wrapper accepted in `total fn`, raw extern objected.
+    t.write(
+        "app/ker.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    t.write(
+        "app/src/main.ker",
+        "use dep\n\ntotal fn ok_call(a: Int, b: Int) -> Int {\n  dep::safe_add(a, b)\n}\n\ntotal fn raw_call(a: Int, b: Int) -> Int ! Foreign {\n  dep::ext_add(a, b)\n}\n\nfn main() -> () ! Foreign {\n  let _ = ok_call(1, 2)\n  let _ = raw_call(1, 2)\n}\n",
+    );
+    let resolved = resolve_workspace(&t.path("app"), &ResolveOptions::default()).unwrap();
+    let dep_digest = &resolved.packages["dep"].digest;
+    t.write(
+        "app/ker.caps",
+        &format!("[grant.dep]\ndigest = \"{dep_digest}\"\ncaps = [\"NativeFFI\", \"Foreign\"]\n"),
+    );
+    let (_, s_app) = t.check_pkg_labels_off("app");
+    assert!(s_app.unsupported.is_empty(), "unexpected unsupported: {:?}", s_app.unsupported);
+    assert_eq!(owner_names(&s_app), vec!["raw_call"]);
+    assert_eq!(s_app.objections[0].seed.kind, SeedKind::ExternFn);
+}
+
 #[test]
 fn with_runs_rest_and_callee_in_enclosing_fn() {
     let quiet = "\
@@ -6877,7 +7180,7 @@ fn main() -> Int { 0 }
             Ok(_) => {}
             Err(u) => {
                 let module = r.modules[def.module].path.join("::");
-                assert_eq!(u.kind, "extern_fn", "{module}::{}: {}", def.name, u.kind);
+                panic!("unexpected unsupported for {module}::{}: {}", def.name, u.kind);
             }
         }
     }

@@ -138,9 +138,9 @@ impl GroupState {
 #[derive(Clone, Debug)]
 pub enum FnTarget {
     /// Callable with a finalized or declared summary (definition of an earlier
-    /// group, library function, built-in, constructor, effect operation, or
-    /// trait method). `handle` is the type of `h` if this is `h.op` on a named
-    /// handler `h`.
+    /// group, `extern "C"` function, library function, built-in, constructor,
+    /// effect operation, or trait method). `handle` is the type of `h` if this
+    /// is `h.op` on a named handler `h`.
     PrevDef { target: ValueRef, val_expr_id: NodeId, handle: Option<QTy> },
     /// Callable in the current group (top-level peer, local `fn`, or `let`-lambda).
     Group { id: CallableId, val_expr_id: Option<NodeId>, is_local: bool },
@@ -1664,11 +1664,12 @@ impl<'a> BodyWalker<'a> {
 
     /// The function or top-level `let` an expression names, if it names one
     /// this pass has a summary, callback rule, or record for: a definition of
-    /// an earlier group, a library function, a built-in, a constructor with
-    /// fields, an effect operation (`op`, or `h.op` on a named handler), a
-    /// trait method, a dot-call target (`x.f`), a member of the current group,
-    /// a local `fn`, or a `let` bound to one of these or to a lambda. Both a
-    /// use of the name and a `let` that aliases it read this.
+    /// an earlier group, an `extern "C"` function, a library function, a
+    /// built-in, a constructor with fields, an effect operation (`op`, or
+    /// `h.op` on a named handler), a trait method, a dot-call target (`x.f`), a
+    /// member of the current group, a local `fn`, or a `let` bound to one of
+    /// these or to a lambda. Both a use of the name and a `let` that aliases it
+    /// read this.
     ///
     /// For `h.op` the handle `h` is walked here, once, so a caller that gets a
     /// binding must not walk it again. For any other dot-call `x.f`, the
@@ -2674,17 +2675,23 @@ impl<'a> BodyWalker<'a> {
     }
 
     /// A copy of `summary`, that of `target`, for a use with the type arguments
-    /// `args`, with the goals of its scheme met.
+    /// `args`, with the goals of its scheme met. An `extern "C"` function may
+    /// run for ever unless its certified wrapper calls it directly: when
+    /// `use_expr` is in [`Typed::certified_calls`], the extern's `ExternFn`
+    /// seed is omitted on this copy.
+    #[allow(clippy::too_many_arguments)]
     fn inst_summary(
         &mut self,
         target: ValueRef,
         summary: &Summary,
         args: &[Ty],
+        use_expr: Option<NodeId>,
         use_sink: QId,
         proof_key: Option<(NodeId, UseAt)>,
         span: Span,
     ) -> QTy {
         let line = self.line(span);
+        let certified = use_expr.is_some_and(|id| self.t.certified_calls.contains(&id));
         let mut ctx = QualCtx {
             r: self.r,
             t: self.t,
@@ -2695,7 +2702,7 @@ impl<'a> BodyWalker<'a> {
             line,
             decl_args: None,
         };
-        match instantiate_summary(summary, args, span, &mut ctx, self.g) {
+        match instantiate_summary(summary, args, span, certified, &mut ctx, self.g) {
             Ok((q, use_args)) => {
                 match self.t.scheme_of(target) {
                     Some(sc) => {
@@ -2930,6 +2937,7 @@ impl<'a> BodyWalker<'a> {
                     target,
                     &summary,
                     &args,
+                    Some(val_expr_id),
                     copy_sink,
                     Some((val_expr_id, UseAt::Expr)),
                     use_span,
@@ -3434,7 +3442,7 @@ impl<'a> BodyWalker<'a> {
         }
         let summary = self.summaries[&v].clone();
         let prev_unsup = self.unsupported.len();
-        let callee = self.inst_summary(v, &summary, args, self.must_finish, proof_key, span);
+        let callee = self.inst_summary(v, &summary, args, None, self.must_finish, proof_key, span);
         if self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }

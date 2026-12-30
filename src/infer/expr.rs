@@ -193,7 +193,7 @@ impl<'r> Infer<'r> {
             }
             use_args = args;
             if direct_call {
-                self.certified_call(d, t)
+                self.certified_call(id, d, t)
             } else {
                 t
             }
