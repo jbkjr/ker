@@ -12,8 +12,8 @@ use crate::ids::{ImplId, TraitId, TypeId};
 use crate::infer::payload::hides_contents;
 use crate::infer::{
     answer, assoc_gives, builtin_assoc, builtin_instance, on_parts, shows_with, ty_eq_norm,
-    with_supers, Answer, By, ParamFlow, Reach, SiteProof, Typed, WrittenBound, WrittenTy,
-    MAX_GOAL_STEPS,
+    with_supers, Answer, By, ParamFlow, Reach, SiteProof, Typed, WhereKey, WrittenBound,
+    WrittenTy, MAX_GOAL_STEPS,
 };
 use crate::resolve::{Resolved, UseAt};
 use crate::span::{SourceId, SourceMap, Span};
@@ -143,6 +143,12 @@ impl BoundFrame {
     }
 }
 
+/// Whether any frame in `frames` holds a bound matching `(tr, ty)` modulo row
+/// label order (`ty_eq_norm`).
+pub fn has_matching_frame(frames: &[BoundFrame], tr: TraitId, ty: &Ty) -> bool {
+    frames.iter().rev().any(|frame| !frame.matching(tr, ty).is_empty())
+}
+
 /// Look up the recorded type of associated type `name` on `(tr, ty)` from the
 /// innermost matching frame in `frames`.
 pub fn frame_assoc_ty(frames: &[BoundFrame], tr: TraitId, ty: &Ty, name: &str) -> Option<Ty> {
@@ -204,7 +210,7 @@ impl GoalState {
                 continue;
             }
             if let Some(head_sc) = t.impl_heads.get(&imp.id) {
-                if ty_carries_fn(r, t, &head_sc.ty) {
+                if ty_carries_fn(r, t, &head_sc.ty) || names_fn_in_bounds(r, t, head_sc) {
                     marked_impls.insert(imp.id);
                 }
             }
@@ -501,8 +507,10 @@ pub fn scheme_goals(
 
     // Index scheme entries by `(tr, identity(subject))` to check membership
     // and coverage in constant time.
+    type EqBuckets<'b> = HashMap<(TraitId, Ty), Vec<(&'b str, Ty, Ty)>>;
+    type CoveredEqs = HashMap<(TraitId, Ty), Vec<(String, Ty, Ty)>>;
     let mut sc_bound_buckets: HashMap<(TraitId, Ty), Vec<Ty>> = HashMap::new();
-    let mut sc_eq_buckets: HashMap<(TraitId, Ty), Vec<(&str, Ty, Ty)>> = HashMap::new();
+    let mut sc_eq_buckets: EqBuckets<'_> = HashMap::new();
     if let Some(sc) = clause.scheme {
         for entry in scheme_goal_entries(sc) {
             let subj = zonk_ty(ctx.t, entry.subject);
@@ -520,7 +528,7 @@ pub fn scheme_goals(
     let mut scheme_buckets: HashMap<(TraitId, Ty), Vec<usize>> = HashMap::new();
     let mut unproved_out: Vec<Goal> = Vec::new();
     let mut covered_bounds: HashMap<(TraitId, Ty), Vec<Ty>> = HashMap::new();
-    let mut covered_eqs: HashMap<(TraitId, Ty), Vec<(String, Ty, Ty)>> = HashMap::new();
+    let mut covered_eqs: CoveredEqs = HashMap::new();
 
     for wb in clause.written {
         let wb_gen_ty = written_to_gen(&wb.ty, ctx.t);
@@ -1329,6 +1337,9 @@ pub fn meet_goals(
                     .impl_heads
                     .get(&imp)
                     .ok_or_else(|| Unsupported::new("missing_impl_head", ctx.line))?;
+                if goal.from_derived && names_fn_in_bounds(ctx.r, ctx.t, head_sc) {
+                    return Err(Unsupported::new("derived_fn_instance", ctx.line));
+                }
                 let mut arg_ctx = QualCtx {
                     r: ctx.r,
                     t: ctx.t,
@@ -1370,7 +1381,11 @@ pub fn meet_goals(
 
                     let imp_clause = Clause {
                         scheme: Some(head_sc),
-                        written: &[],
+                        written: ctx
+                            .t
+                            .written_where
+                            .get(&WhereKey::Impl(imp))
+                            .map_or(&[], Vec::as_slice),
                         written_in_gen: true,
                         body_vars: Vec::new(),
                         source: Some(ctx.r.modules[ctx.r.impls[imp.index()].module].source),
@@ -1387,7 +1402,56 @@ pub fn meet_goals(
                         decl_args: Some(&imp_qargs),
                     };
                     let sub_goals = scheme_goals(&imp_clause, &imp_args, &mut imp_ctx, g)?.scheme;
-                    work.extend(sub_goals.into_iter().map(WorkGoal::from));
+                    let from_derived = goal.from_derived;
+                    work.extend(sub_goals.into_iter().map(|sg| {
+                        let mut wg = WorkGoal::from(sg);
+                        wg.from_derived = from_derived;
+                        wg
+                    }));
+                } else if names_fn_in_bounds(ctx.r, ctx.t, head_sc) {
+                    if ty_carries_fn(ctx.r, ctx.t, &head_sc.ty) {
+                        return Err(Unsupported::new("derived_fn_instance", ctx.line));
+                    }
+                    for s in with_supers(ctx.r, goal.tr) {
+                        if s != goal.tr {
+                            match state.may_run_marked(ctx.r, ctx.t, s, &goal_ty) {
+                                Ok(true) => {
+                                    return Err(Unsupported::new("derived_fn_instance", ctx.line));
+                                }
+                                Ok(false) => {}
+                                Err(kind) => return Err(Unsupported::new(kind, ctx.line)),
+                            }
+                        }
+                    }
+                    let imp_clause = Clause {
+                        scheme: Some(head_sc),
+                        written: ctx
+                            .t
+                            .written_where
+                            .get(&WhereKey::Impl(imp))
+                            .map_or(&[], Vec::as_slice),
+                        written_in_gen: true,
+                        body_vars: Vec::new(),
+                        source: Some(ctx.r.modules[ctx.r.impls[imp.index()].module].source),
+                        name_span: ctx.r.def(ctx.r.impls[imp.index()].def).span,
+                    };
+                    let mut imp_ctx = QualCtx {
+                        r: ctx.r,
+                        t: ctx.t,
+                        gen_map: ctx.gen_map,
+                        must_finish: sink,
+                        source: ctx.source,
+                        span: ctx.span,
+                        line: ctx.line,
+                        decl_args: Some(&imp_qargs),
+                    };
+                    let sub_goals = scheme_goals(&imp_clause, &imp_args, &mut imp_ctx, g)?.scheme;
+                    let from_derived = goal.from_derived;
+                    work.extend(sub_goals.into_iter().map(|sg| {
+                        let mut wg = WorkGoal::from(sg);
+                        wg.from_derived = from_derived;
+                        wg
+                    }));
                 } else {
                     if state.marked_impls.contains(&imp) {
                         return Err(Unsupported::new("derived_fn_instance", ctx.line));

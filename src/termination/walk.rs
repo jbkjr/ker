@@ -25,8 +25,8 @@ use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{field_label, label_base, Kind, Scheme, Ty, TyCon};
 
 use super::goals::{
-    frame_assoc_ty, goal_proved_in_scope, meet_goals, scheme_goals, scheme_scope_bounds,
-    ty_has_var, BoundFrame, Clause, Goal, GoalState, SchemeGoals,
+    frame_assoc_ty, goal_proved_in_scope, has_matching_frame, meet_goals, scheme_goals,
+    scheme_scope_bounds, ty_has_var, BoundFrame, Clause, Goal, GoalState, SchemeGoals,
 };
 use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::judge::{CheckKind, OwnerKind};
@@ -4064,16 +4064,19 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("missing_trait_method", e.span);
             return None;
         };
-        // Read `Iter` from the concrete instance (`assoc_type`) or from an
-        // enclosing `Iterable` bound in reach (`frame_assoc_ty`). When neither
-        // names `Iter`, the collection is abstract: seed `ForLoop`, link `Item`
-        // against the enclosing `Iterable` bound, and rely on whoever meets
-        // that bound to meet the `Iterator` instance at its concrete `Iter`.
-        let iterator_ty = self
-            .t
-            .assoc_type(self.r, iterable_tr, "Iter", iter_ty)
-            .map(|it| zonk_ty(self.t, &it))
-            .or_else(|| frame_assoc_ty(&self.bound_frames, iterable_tr, iter_ty, "Iter"));
+        // Check enclosing `Iterable` bounds first (matching `meet_goals` order),
+        // then the concrete instance (`assoc_type`). When a matching frame names
+        // no `Iter`, or no instance gives one, link `Item` against `Iterable`
+        // directly and let whoever meets that bound meet the `Iterator` instance
+        // at its concrete `Iter`.
+        let iter_ty_z = zonk_ty(self.t, iter_ty);
+        let iterator_ty = if has_matching_frame(&self.bound_frames, iterable_tr, &iter_ty_z) {
+            frame_assoc_ty(&self.bound_frames, iterable_tr, &iter_ty_z, "Iter")
+        } else {
+            self.t
+                .assoc_type(self.r, iterable_tr, "Iter", &iter_ty_z)
+                .map(|it| zonk_ty(self.t, &it))
+        };
 
         // Seed `for_loop` on `self.ambient` before calling `next` so
         // `LoopReach` attributes the loop to `for_loop` rather than
