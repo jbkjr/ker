@@ -604,7 +604,9 @@ fn check_with_budget_body(
     // kind on a search error.
     if let Some(eq) = r.trait_named("Eq") {
         let mut law_report: Option<&'static str> = None;
-        for imp in effect_law_eq_impls(r, t) {
+        let mut eq_impls = effect_law_eq_impls(r, t);
+        eq_impls.sort_by_cached_key(|&imp| impl_order_key(r, t, &r.impls[imp.index()]));
+        for imp in eq_impls {
             let Some(head_sc) = t.impl_heads.get(&imp) else {
                 continue;
             };
@@ -1661,7 +1663,7 @@ fn owned_module_key(m: &LoadedModule) -> OwnedModuleKey {
 
 /// Canonical identity of an effect label inside an effect row.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum CanonEffectLabel {
+pub(crate) enum CanonEffectLabel {
     Effect {
         module: OwnedModuleKey,
         name: String,
@@ -1679,7 +1681,7 @@ enum CanonEffectLabel {
 /// qualifier, effect identity, or deep subtree is dropped or truncated, and no
 /// allocation-order variable id or source position breaks a tie.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum CanonTy {
+pub(crate) enum CanonTy {
     Var(u32),
     Rigid(u32),
     Gen(u32),
@@ -1834,7 +1836,7 @@ impl<'a> CanonTyCtx<'a> {
     }
 }
 
-fn canonical_ty_key<'a>(r: &'a Resolved, subst: &'a Subst, ty: &'a Ty) -> CanonTy {
+pub(crate) fn canonical_ty_key<'a>(r: &'a Resolved, subst: &'a Subst, ty: &'a Ty) -> CanonTy {
     let mut ctx = CanonTyCtx {
         r,
         subst,
@@ -1930,16 +1932,54 @@ pub(crate) fn impl_order_key(r: &Resolved, t: &Typed, imp: &ImplInfo) -> ImplOrd
 
 /// Canonical order key for a walked definition that does not depend on source
 /// position or `DefId` numbering.
-type DefOrderKey<'a> = (ModuleKey<'a>, u8, &'a str, &'a str);
+pub(crate) type DefOrderKey<'a> = (ModuleKey<'a>, u8, &'a str, &'a str);
+
+pub(crate) fn def_id_order_key<'a>(r: &'a Resolved, d: DefId) -> DefOrderKey<'a> {
+    let di = r.def(d);
+    let m = module_key(&r.modules[di.module]);
+    match di.kind {
+        DefKind::Fn => (m, 0, di.qualified.as_str(), ""),
+        DefKind::Let => (m, 1, di.qualified.as_str(), ""),
+        DefKind::Test => match &r.item(d).kind {
+            ItemKind::Test(td) => (m, 2, td.name.as_str(), ""),
+            _ => (m, 2, di.qualified.as_str(), ""),
+        },
+        DefKind::Prop => match &r.item(d).kind {
+            ItemKind::Prop(pd) => (m, 3, pd.name.as_str(), ""),
+            _ => (m, 3, di.qualified.as_str(), ""),
+        },
+        DefKind::ImplMethod => (m, 4, di.qualified.as_str(), ""),
+        _ => (m, 6, di.qualified.as_str(), ""),
+    }
+}
+
+pub(crate) fn proof_owner_order_key<'a>(
+    r: &'a Resolved,
+    sp: &crate::infer::SiteProof,
+) -> (Option<DefOrderKey<'a>>, usize) {
+    if let Some((tr, mi)) = sp.default {
+        let ti = r.trait_(tr);
+        let m = module_key(&r.modules[ti.module]);
+        let (mname, start) =
+            ti.methods.get(mi as usize).map_or(("", 0), |tm| (tm.name.as_str(), tm.span.start));
+        return (Some((m, 5, ti.name.as_str(), mname)), start);
+    }
+    if let Some(d) = sp.def {
+        return (Some(def_id_order_key(r, d)), r.def(d).span.start);
+    }
+    (None, 0)
+}
 
 fn def_order_key<'a>(r: &'a Resolved, walked: WalkedDef<'a>) -> DefOrderKey<'a> {
     match walked {
-        WalkedDef::Fn(d, _) => (module_key(&r.modules[r.def(d).module]), 0, r.def(d).qualified.as_str(), ""),
-        WalkedDef::Let(d, _) => (module_key(&r.modules[r.def(d).module]), 1, r.def(d).qualified.as_str(), ""),
-        WalkedDef::Test(d, td) => (module_key(&r.modules[r.def(d).module]), 2, td.name.as_str(), ""),
-        WalkedDef::Prop(d, pd) => (module_key(&r.modules[r.def(d).module]), 3, pd.name.as_str(), ""),
-        WalkedDef::ImplMethod { def: d, .. } => (module_key(&r.modules[r.def(d).module]), 4, r.def(d).qualified.as_str(), ""),
-        WalkedDef::TraitDefault { tr, m, .. } => (module_key(&r.modules[tr.module]), 5, tr.name.as_str(), m.name.as_str()),
+        WalkedDef::Fn(d, _)
+        | WalkedDef::Let(d, _)
+        | WalkedDef::Test(d, _)
+        | WalkedDef::Prop(d, _)
+        | WalkedDef::ImplMethod { def: d, .. } => def_id_order_key(r, d),
+        WalkedDef::TraitDefault { tr, m, .. } => {
+            (module_key(&r.modules[tr.module]), 5, tr.name.as_str(), m.name.as_str())
+        }
     }
 }
 

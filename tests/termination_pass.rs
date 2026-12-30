@@ -12891,6 +12891,112 @@ test laws Tick for run
 }
 
 #[test]
+fn allocation_order_independence_in_effect_law_eq_and_proof_nets() {
+    use ker::termination::goals::{check_proof_nets, GoalState};
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // 1. `effect_law_eq_impls` checks `Eq` impls in canonical order so units and
+    //    midway-budget results agree regardless of impl definition order.
+    let law_tail = "\
+effect Tick {
+  tick() -> Int
+  law same() { tick() } == { tick() }
+}
+fn run(body: () -> a ! {Tick | e}) -> a ! e {
+  handle body() { tick() => resume(1) }
+}
+test laws Tick for run
+";
+    let imp_marked = "impl Eq[Boxed[() -> Int]] { fn eq(a, b) { true } }\n";
+    let imp_plain = "impl Eq[PlainTag] { fn eq(a, b) { true } }\n";
+    let types = "type Boxed[a] = Boxed(a)\ntype PlainTag = PlainTag(Int)\n";
+    let law_a = format!("{types}{imp_plain}{imp_marked}{law_tail}");
+    let law_b = format!("{types}{imp_marked}{imp_plain}{law_tail}");
+
+    let load = |src: &str| {
+        let front = driver::load("order_w4.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        checked
+    };
+    let ca = load(&law_a);
+    let cb = load(&law_b);
+    let (ra, ba) = termination::check_with_units(&ca.resolved, &ca.typed, &ca.sources, true);
+    let (rb, bb) = termination::check_with_units(&cb.resolved, &cb.typed, &cb.sources, true);
+    assert_eq!(ba.used, bb.used, "effect-law Eq units differed across impl order");
+    let kinds_a: Vec<_> = ra.unsupported.iter().map(|u| u.kind).collect();
+    let kinds_b: Vec<_> = rb.unsupported.iter().map(|u| u.kind).collect();
+    assert_eq!(kinds_a, vec!["law_eq_fn_impl"]);
+    assert_eq!(kinds_a, kinds_b);
+
+    // At a midway budget equal to the single canonical-first impl's cost, both
+    // orders hit the marked impl first and return `law_eq_fn_impl` (neither `too_large`).
+    let mid_a = termination::check_with_budget(
+        &ca.resolved,
+        &ca.typed,
+        &ca.sources,
+        true,
+        Budget::new(ba.used),
+    );
+    let mid_b = termination::check_with_budget(
+        &cb.resolved,
+        &cb.typed,
+        &cb.sources,
+        true,
+        Budget::new(ba.used),
+    );
+    assert_eq!(
+        mid_a.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        vec!["law_eq_fn_impl"]
+    );
+    assert_eq!(
+        mid_b.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        vec!["law_eq_fn_impl"]
+    );
+
+    // 2. `check_proof_nets` visits proof entries in canonical order across
+    //    definition reorderings, both at full budget and at a midway budget.
+    let pn_hdr = "\
+trait Tag[a] { fn tag(x: a) -> Int }
+struct W0[a] { v: a }
+struct W1[a] { v: W0[a] }
+struct W2[a] { v: W1[a] }
+impl Tag[() -> Int] { fn tag(f) { 1 } }
+impl Tag[Int] { fn tag(x) { 1 } }
+impl Tag[W0[a]] where Tag[a] { fn tag(x) { 1 } }
+impl Tag[W1[a]] where Tag[W0[a]] { fn tag(x) { 1 } }
+impl Tag[W2[a]] where Tag[W1[a]] { fn tag(x) { 1 } }
+";
+    let fn_a = "fn a_use() -> Int { tag(W0 { v: 1 }) }\n";
+    let fn_z = "fn z_use() -> Int { tag(W2 { v: W1 { v: W0 { v: 1 } } }) }\n";
+    let pna = load(&format!("{pn_hdr}{fn_a}{fn_z}"));
+    let pnb = load(&format!("{pn_hdr}{fn_z}{fn_a}"));
+    let (rpa, bpa) = termination::check_with_units(&pna.resolved, &pna.typed, &pna.sources, true);
+    let (rpb, bpb) = termination::check_with_units(&pnb.resolved, &pnb.typed, &pnb.sources, true);
+    assert!(rpa.is_accepted() && rpb.is_accepted());
+    assert_eq!(bpa.used, bpb.used);
+
+    // Direct `check_proof_nets` at a midway budget gives identical results and unit counts.
+    let run_pn = |c: &ker::driver::Checked, lim: u64| {
+        let b = Budget::new(lim);
+        let mut st = GoalState::with_budget(&c.resolved, &c.typed, b.clone());
+        let res = check_proof_nets(&c.resolved, &c.typed, &c.sources, &mut st);
+        (res, b.used())
+    };
+    let (full_a, u_full_a) = run_pn(&pna, 1000);
+    let (full_b, u_full_b) = run_pn(&pnb, 1000);
+    assert_eq!(full_a, Ok(Vec::new()));
+    assert_eq!(full_b, Ok(Vec::new()));
+    assert_eq!(u_full_a, u_full_b);
+    let midway = u_full_a / 2;
+    let (cut_a, _) = run_pn(&pna, midway);
+    let (cut_b, _) = run_pn(&pnb, midway);
+    assert_eq!(cut_a, Err(Unsupported::new("too_large", 1)));
+    assert_eq!(cut_b, Err(Unsupported::new("too_large", 1)));
+}
+
+#[test]
 fn allocation_budget_enforces_byte_requested_and_peak_limits() {
     use ker::termination::graph::Budget;
     use ker::termination::Unsupported;

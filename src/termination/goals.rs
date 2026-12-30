@@ -2339,20 +2339,39 @@ pub fn check_proof_nets(
     sources: &SourceMap,
     state: &mut GoalState,
 ) -> Result<Vec<Unsupported>, Unsupported> {
-    let mut candidates: Vec<(usize, u32, ImplId, Ty, Reach)> = Vec::new();
+    let use_at_tag = |at: UseAt| match at {
+        UseAt::Expr => 0u8,
+        UseAt::Interp => 1,
+        UseAt::Place => 2,
+    };
+
+    let mut candidates = Vec::new();
     for (key, met) in &state.met_proofs {
         let Some(sp) = t.proofs.get(key) else { continue };
+        let (owner_key, owner_start) = super::proof_owner_order_key(r, sp);
+        let rel_offset = met.span.start.saturating_sub(owner_start);
+        let at_tag = use_at_tag(key.1);
         let line = sources.get(met.source).line(met.span.start);
-        for st in &sp.steps {
+        for (step_idx, st) in sp.steps.iter().enumerate() {
             if let By::Impl(imp, ty) = &st.by {
                 if ty_carries_fn(r, t, ty) && !met.linked.contains(imp) {
-                    candidates.push((line, key.0.0, *imp, ty.clone(), st.reach));
+                    let imp_key = super::impl_order_key(r, t, &r.impls[imp.index()]);
+                    let ty_key = super::canonical_ty_key(r, &t.subst, ty);
+                    candidates.push((
+                        (owner_key, rel_offset, at_tag, step_idx, imp_key, ty_key),
+                        line,
+                        key.0.0,
+                        *imp,
+                        ty.clone(),
+                        st.reach,
+                    ));
                 }
             }
         }
     }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
     let mut use_reports: BTreeMap<(usize, u32), &'static str> = BTreeMap::new();
-    for (line, node_id, imp, ty, reach) in candidates {
+    for (_, line, node_id, imp, ty, reach) in candidates {
         if use_reports.contains_key(&(line, node_id)) {
             continue;
         }
@@ -2377,11 +2396,29 @@ pub fn check_proof_nets(
         .map(|((line, _), kind)| Unsupported::new(kind, line))
         .collect();
 
-    let mut unmet_lines: Vec<usize> = Vec::new();
+    let mut unmet_entries = Vec::new();
     for (key, sp) in &t.proofs {
         if !proof_in_program(r, sp) || state.met_proofs.contains_key(key) {
             continue;
         }
+        let (owner_key, _) = super::proof_owner_order_key(r, sp);
+        let step_keys: Vec<_> = sp
+            .steps
+            .iter()
+            .filter_map(|st| match &st.by {
+                By::Impl(imp, ty) => Some((
+                    super::impl_order_key(r, t, &r.impls[imp.index()]),
+                    super::canonical_ty_key(r, &t.subst, ty),
+                )),
+                By::Given(..) | By::Index(..) => None,
+            })
+            .collect();
+        unmet_entries.push(((owner_key, step_keys, use_at_tag(key.1)), sp));
+    }
+    unmet_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut unmet_lines: Vec<usize> = Vec::new();
+    for (_, sp) in unmet_entries {
         let mut has_marked = false;
         for st in &sp.steps {
             let By::Impl(imp, ty) = &st.by else { continue };
