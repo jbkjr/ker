@@ -8151,6 +8151,8 @@ fn for_loop_over_bounded_collection_checks_written_iter_and_item_marks() {
         "type It[f] = It(f)\nimpl Iterator[It[f]] { type Item = Int\n  fn next(self) { None } }\ntype C = C(Int)\nimpl Iterable[C] { type Item = Int\n  type Iter = It[total () -> Int]\n  fn iter(self) { It(fn() { 1 }) } }\nfn f(xs: c) -> Int where Iterable[c, Item = Int, Iter = It[total () -> Int]] { var n = 0; for x in xs { n += x }; n }\nfn u() -> Int { f(C(1)) }\n",
         // `Item` with `total`, held by caller's `Iterable` and `Iterator` instances.
         "type C = C(Int)\nimpl Iterator[C] { type Item = total () -> Int\n  fn next(self) { None } }\nimpl Iterable[C] { type Item = total () -> Int\n  type Iter = C\n  fn iter(self) { self } }\nfn f(xs: c) -> Int where Iterable[c, Item = total () -> Int] { var n = 0; for x in xs { let g: total () -> Int = x; n += g() }; n }\nfn u() -> Int { f(C(1)) }\n",
+        // `Iter` with `total` in the bound handed to a plain `Iterator` impl inside `f` alone.
+        "type It[f] = It(f)\nimpl Iterator[It[() -> Int]] { type Item = Int\n  fn next(self) { None } }\nfn f(xs: c) -> Int where Iterable[c, Item = Int, Iter = It[total () -> Int]] { var n = 0; for x in xs { n += x }; n }\n",
     ] {
         assert!(check_labels_off(src).1.is_accepted(), "expected accepted for:\n{src}");
     }
@@ -8179,9 +8181,15 @@ fn for_loop_over_bounded_collection_checks_written_iter_and_item_marks() {
             "f",
             SeedKind::WrittenFn,
         ),
-        // `Iter` with `total` in the bound, broken by a plain `Iterator` impl inside `f`.
+        // `Iter` with `total` in the bound against a plain `Iterator` impl: caller answers.
         (
-            "type It[f] = It(f)\nimpl Iterator[It[() -> Int]] { type Item = Int\n  fn next(self) { None } }\nfn f(xs: c) -> Int where Iterable[c, Item = Int, Iter = It[total () -> Int]] { var n = 0; for x in xs { n += x }; n }\n",
+            "type It[f] = It(f)\nimpl Iterator[It[() -> Int]] { type Item = Int\n  fn next(self) { None } }\ntype C = C(Int)\nimpl Iterable[C] { type Item = Int\n  type Iter = It[total () -> Int]\n  fn iter(self) { It(fn() { 1 }) } }\nfn f(xs: c) -> Int where Iterable[c, Item = Int, Iter = It[total () -> Int]] { var n = 0; for x in xs { n += x }; n }\nfn u() -> Int { f(C(1)) }\n",
+            "u",
+            SeedKind::WrittenFn,
+        ),
+        // `Iter` plain in the bound, run by `for` against a `total` `Iterator` impl inside `f`.
+        (
+            "type It[f] = It(f)\nimpl Iterator[It[total () -> Int]] { type Item = Int\n  fn next(self) { let It(g) = self; let _ = g(); None } }\nfn f(xs: c) -> Int where Iterable[c, Item = Int, Iter = It[() -> Int]] { var n = 0; for x in xs { n += x }; n }\n",
             "f",
             SeedKind::WrittenFn,
         ),
@@ -12989,4 +12997,69 @@ type Holder[a, b] = Holder(a, b)
         let bad_src = format!("{pre}fn go(k: () -> Int) -> String {{ show({expr}) }}\n");
         assert_objection(&bad_src, &["go"], Some(SeedKind::WrittenFn));
     }
+}
+
+#[test]
+fn enclosing_iterable_bound_leaves_given_iterator_to_caller_and_concrete_frame_wins() {
+    // A function whose bound names an iterator type and never asks for an item
+    // is accepted alone; when called with a breaking instance, the caller alone
+    // is named.
+    let iter_unrun = "\
+fn plain() -> Int { 1 }
+type It[a] = It(a)
+impl Iterator[It[total () -> Int]] {
+  type Item = Int
+  fn next(self) { let It(g) = self; let _ = g(); None }
+}
+fn g(xs: c) -> Int where Iterable[c, Iter = It[() -> Int], Item = Int] {
+  let _ = iter(xs)
+  0
+}
+";
+    assert!(
+        check_labels_off(iter_unrun).1.is_accepted(),
+        "expected function that never runs the bound's iterator to be accepted"
+    );
+
+    let iter_unrun_called = format!(
+        "{iter_unrun}\
+type Col = Col(Int)
+impl Iterable[Col] {{
+  type Item = Int
+  type Iter = It[() -> Int]
+  fn iter(self) {{ It(plain) }}
+}}
+fn go() -> Int {{ g(Col(1)) }}
+"
+    );
+    assert_objection(&iter_unrun_called, &["go"], Some(SeedKind::WrittenFn));
+
+    // A `for` over a concrete collection whose bound writes `Item` and omits
+    // `Iter` reads `Item` from the bound: accepted alone, and the caller alone
+    // is named when the concrete instance breaks the bound.
+    let concrete_for = "\
+type Bag = Bag(Int)
+type BagIter = BagIter(Int)
+impl Iterator[BagIter] {
+  type Item = () -> Int
+  fn next(self) { None }
+}
+impl Iterable[Bag] {
+  type Item = () -> Int
+  type Iter = BagIter
+  fn iter(self) { BagIter(0) }
+}
+fn each(xs: Bag) -> Int where Iterable[Bag, Item = total () -> Int] {
+  var n = 0
+  for f in xs { n += f() }
+  n
+}
+";
+    assert!(
+        check_labels_off(concrete_for).1.is_accepted(),
+        "expected concrete collection `for` under enclosing `Item` bound to be accepted alone"
+    );
+
+    let concrete_for_called = format!("{concrete_for}fn go() -> Int {{ each(Bag(0)) }}\n");
+    assert_objection(&concrete_for_called, &["go"], Some(SeedKind::WrittenFn));
 }

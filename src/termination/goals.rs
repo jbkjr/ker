@@ -1206,9 +1206,9 @@ fn derived_parts(
     }
 }
 
-/// Queue every trait goal an answering impl, built-in instance, or enclosing
-/// bound gives at one of its associated types (`assoc_gives`), tying each
-/// shared associated type forward from the given trait into the giving one.
+/// Queue every trait goal an answering impl or built-in instance gives at one
+/// of its associated types (`assoc_gives`), tying each shared associated type
+/// forward from the given trait into the giving one.
 fn enqueue_given_goals(
     r: &Resolved,
     from_tr: TraitId,
@@ -1335,6 +1335,8 @@ pub fn meet_goals(
                                 continue;
                             }
                             let mut found = false;
+                            // Duplicate entries of one name in `fg.assoc` are
+                            // tied both ways when the clause is read.
                             for (an, _, fg_q) in &fg.assoc {
                                 if an == name {
                                     link_dir(fg_q, assoc_q, *dir, ctx, g)?;
@@ -1345,24 +1347,6 @@ pub fn meet_goals(
                                 return Err(Unsupported::new("bound_fn_type", ctx.line));
                             }
                         }
-                    }
-                }
-                if !gives_assoc.is_empty() {
-                    for fg in &frame_matches {
-                        enqueue_given_goals(
-                            ctx.r,
-                            goal.tr,
-                            &gives_assoc,
-                            &mut work,
-                            g,
-                            |name, _| {
-                                Ok(fg
-                                    .assoc
-                                    .iter()
-                                    .find(|(an, _, _)| an == name)
-                                    .map(|(_, aty, aq)| (zonk_ty(ctx.t, aty), aq.clone())))
-                            },
-                        )?;
                     }
                 }
                 continue;
