@@ -320,8 +320,11 @@ pub fn prepare_callable(
         visited_owners.insert(owner);
     }
     let line_of = |span: Span| sources.get(spec.source).line_col(span.start).line;
-    let from_two_decls =
-        matches!(spec.origin, SummaryOrigin::Def(d) if r.def(d).kind == DefKind::ImplMethod);
+    let impl_method = match spec.origin {
+        SummaryOrigin::Def(d) if r.def(d).kind == DefKind::ImplMethod => Some(d),
+        _ => None,
+    };
+    let from_two_decls = impl_method.is_some();
     let must_finish = spec.shares_sink.unwrap_or_else(|| g.fresh());
     let mut gen_map = base_gen_map.clone();
     let mut own_params = Vec::with_capacity(spec.own_params.len());
@@ -435,8 +438,7 @@ pub fn prepare_callable(
                 decl_args: None,
                 from_two_decls,
             };
-            let erow = if from_two_decls {
-                let SummaryOrigin::Def(d) = spec.origin else { unreachable!() };
+            let erow = if let Some(d) = impl_method {
                 let row_expr = r.fn_decl(d).and_then(|f| f.row.as_ref());
                 qualify_impl_effect_row(
                     row_ty,

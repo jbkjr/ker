@@ -973,13 +973,41 @@ fn is_ty_unit(ty: &Ty) -> bool {
     matches!(ty, Ty::Con(TyCon::Unit, _)) || matches!(ty, Ty::Tuple(ts) if ts.is_empty())
 }
 
+fn written_row_has_mark(wr: &WrittenRow) -> bool {
+    wr.labels.iter().any(|(_, args)| args.iter().any(written_arg_has_mark))
+}
+
+fn written_arg_has_mark(arg: &WrittenArg) -> bool {
+    match arg {
+        WrittenArg::Ty(wt) => written_ty_has_mark(wt),
+        WrittenArg::Row(_) => false,
+    }
+}
+
+fn written_ty_has_mark(wt: &WrittenTy) -> bool {
+    match wt {
+        WrittenTy::Var(_) | WrittenTy::Infer | WrittenTy::Opaque(_) => false,
+        WrittenTy::Tuple(items) => items.iter().any(written_ty_has_mark),
+        WrittenTy::Fn { params, ret, is_total, row } => {
+            !matches!(classify_written_mark(*is_total, row.as_ref(), false), Ok(m) if !m.must_finish)
+                || params.iter().any(written_ty_has_mark)
+                || written_ty_has_mark(ret)
+                || row.as_ref().is_some_and(written_row_has_mark)
+        }
+        WrittenTy::Record { fields, .. } => fields.iter().any(|(_, f)| written_ty_has_mark(f)),
+        WrittenTy::Con(_, args) => args.iter().any(written_arg_has_mark),
+    }
+}
+
 /// Read an effect row into its unnamed labels with arguments and its row
 /// variable.
 ///
 /// Drops the labels that a written row does not list: `Foreign~unsync` and the
 /// captured `var` effect, which nobody writes, and `Diverge`, which can be
 /// written but is kept apart (`WrittenRow::has_diverge`). Labels without
-/// arguments and instanced labels of named handlers are skipped.
+/// arguments and instanced labels of named handlers are skipped; when
+/// `ctx.from_two_decls` is set, an instanced label whose paired written
+/// arguments carry a must-finish mark reports `instanced_label_mark`.
 ///
 /// When `written` is given, pairs each written label with a settled label by
 /// effect identity and erased argument types (`pair_written_row`) before
@@ -1037,14 +1065,20 @@ fn qualify_effect_row_inner(
 
     let mut elabels = Vec::new();
     for (idx, (l, args)) in labels.iter().enumerate() {
-        if args.is_empty() || label_base(l).1 {
+        if args.is_empty() {
+            continue;
+        }
+        let marks = paired.as_ref().and_then(|p| p[idx]);
+        if label_base(l).1 {
+            if ctx.from_two_decls && marks.is_some_and(|ws| ws.iter().any(written_arg_has_mark)) {
+                return Err(Unsupported::new("instanced_label_mark", ctx.line));
+            }
             continue;
         }
         let Some(effect) = ctx.r.effect_by_label(l) else {
             return Err(Unsupported::new("unknown_effect_label", ctx.line));
         };
         let param_kinds = &ctx.r.effect(effect).param_kinds;
-        let marks = paired.as_ref().and_then(|p| p[idx]);
         let qargs = qualify_args(ArgsOf::Label, args, param_kinds, marks, ctx, g)?;
         elabels.push(ELabel { effect, args: qargs });
     }

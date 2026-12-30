@@ -5396,7 +5396,7 @@ fn sub_effect_row_matches_by_identity_direction_and_ambiguity() {
 }
 
 #[test]
-fn qualify_effect_row_checks_written_prefix_and_reads_solved_tail_without_marks() {
+fn qualify_effect_row_pairs_written_labels_and_reads_solved_tail_without_marks() {
     use ker::infer::{WrittenArg, WrittenRow, WrittenTy};
     use ker::termination::graph::{LoopReach, SeedInfo, SeedKind};
     use ker::termination::qty::{qualify_effect_row, QArg};
@@ -10894,6 +10894,168 @@ impl T[Int] {
 }
 ";
     assert!(check_labels_off(impl_body_let_twins).1.is_accepted());
+}
+
+#[test]
+fn impl_instanced_label_with_mark_reports_unsupported() {
+    // An impl method's row with a marked argument in a named handler's label
+    // reports `instanced_label_mark` in trait order, reordered, or narrowed.
+    let same_order = "\
+effect A[f] { a(cb: f) -> Int }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[total () -> Int]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {A[total () -> Int]@s, B} { v } }
+";
+    assert_eq!(reports(same_order), [("instanced_label_mark", 4)]);
+
+    let reordered = "\
+effect A[f] { a(cb: f) -> Int }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[total () -> Int]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {B, A[total () -> Int]@s} { v } }
+";
+    assert_eq!(reports(reordered), [("instanced_label_mark", 4)]);
+
+    let narrowed = "\
+effect A[f] { a(cb: f) -> Int }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[total () -> Int]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {A[total () -> Int]@s} { v } }
+";
+    assert_eq!(reports(narrowed), [("instanced_label_mark", 4)]);
+
+    let closed_row_mark = "\
+effect A[f] { a(cb: f) -> Int }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[() -> Int ! {}]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {B, A[() -> Int ! {}]@s} { v } }
+";
+    assert_eq!(reports(closed_row_mark), [("instanced_label_mark", 4)]);
+}
+
+#[test]
+fn impl_instanced_label_with_nested_row_mark_reports_unsupported() {
+    // A must-finish mark inside a nested row in an instanced label's argument
+    // on an impl method reports `instanced_label_mark`.
+    let nested_open_row_mark = "\
+effect A[f] { a(cb: f) -> Int }
+effect Outer[f] { outer(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {Outer[() -> Int ! {A[total () -> Int] | e}]@s} }
+impl T[Int] { fn f(v: Int) -> Int ! {Outer[() -> Int ! {A[total () -> Int] | e}]@s} { v } }
+";
+    assert_eq!(reports(nested_open_row_mark), [("instanced_label_mark", 4)]);
+
+    let nested_reordered_mark = "\
+effect A[f] { a(cb: f) -> Int }
+effect B { b() -> Int }
+effect Outer[f] { outer(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {Outer[() -> Int ! {A[total () -> Int] | e}]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {B, Outer[() -> Int ! {A[total () -> Int] | e}]@s} { v } }
+";
+    assert_eq!(reports(nested_reordered_mark), [("instanced_label_mark", 5)]);
+
+    let nested_closed_twins = "\
+effect A[f] { a(cb: f) -> Int }
+effect Outer[f] { outer(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {Outer[() -> Int ! {A[total () -> Int], A[() -> Int]}]@s} }
+impl T[Int] { fn f(v: Int) -> Int ! {Outer[() -> Int ! {A[total () -> Int], A[() -> Int]}]@s} { v } }
+";
+    assert_eq!(reports(nested_closed_twins), [("instanced_label_mark", 4)]);
+}
+
+#[test]
+fn impl_instanced_label_without_mark_accepted_under_reordering_and_narrowing() {
+    // An impl method's row with an instanced label carrying no must-finish mark
+    // is accepted when reordered or narrowed.
+    let fn_arg_reordered = "\
+effect A[f] { a(cb: f) -> Int }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[() -> Int]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {B, A[() -> Int]@s} { v } }
+";
+    assert!(check_labels_off(fn_arg_reordered).1.is_accepted());
+
+    let fn_arg_narrowed = "\
+effect A[f] { a(cb: f) -> Int }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[() -> Int]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {A[() -> Int]@s} { v } }
+";
+    assert!(check_labels_off(fn_arg_narrowed).1.is_accepted());
+
+    let plain_arg_reordered = "\
+effect A[t] { a() -> t }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[Int]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {B, A[Int]@s} { v } }
+";
+    assert!(check_labels_off(plain_arg_reordered).1.is_accepted());
+
+    let plain_arg_narrowed = "\
+effect A[t] { a() -> t }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[Int]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {A[Int]@s} { v } }
+";
+    assert!(check_labels_off(plain_arg_narrowed).1.is_accepted());
+
+    let open_fn_arg_reordered = "\
+effect A[f] { a(cb: f) -> Int }
+effect B { b() -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[() -> Int ! e]@s, B} }
+impl T[Int] { fn f(v: Int) -> Int ! {B, A[() -> Int ! e]@s} { v } }
+";
+    assert!(check_labels_off(open_fn_arg_reordered).1.is_accepted());
+}
+
+#[test]
+fn impl_param_and_ret_instanced_label_with_mark_reports_unsupported() {
+    // An instanced label with a marked argument inside an impl method's
+    // parameter or return function-type row reports `instanced_label_mark`.
+    let param_mark = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[x] { total fn f(v: x, g: () -> Int ! {A[total () -> Int]@s}) -> Int }
+impl T[Int] { fn f(v: Int, g: () -> Int ! {A[total () -> Int]@s}) -> Int { v } }
+";
+    assert_eq!(reports(param_mark), [("instanced_label_mark", 3)]);
+
+    let ret_mark = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> () -> Int ! {A[total () -> Int]@s} }
+impl T[Int] { fn f(v: Int) -> () -> Int ! {A[total () -> Int]@s} { fn() { v } } }
+";
+    assert_eq!(reports(ret_mark), [("instanced_label_mark", 3)]);
+}
+
+#[test]
+fn single_decl_instanced_label_with_mark_accepted() {
+    // On a plain function, a trait default method, or a `let` annotation inside
+    // an impl method body, an instanced label is skipped without reporting.
+    let plain_fn = "\
+effect A[f] { a(cb: f) -> Int }
+total fn f() -> Int ! {A[total () -> Int]@s} { 1 }
+";
+    assert!(check_labels_off(plain_fn).1.is_accepted());
+
+    let trait_default = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[t] {
+  total fn f(x: t) -> Int ! {A[total () -> Int]@s} { 1 }
+}
+";
+    assert!(check_labels_off(trait_default).1.is_accepted());
+
+    let impl_body_let = "\
+effect A[f] { a(cb: f) -> Int }
+trait T[x] { total fn f(v: x) -> Int ! {A[() -> Int]@s} }
+impl T[Int] {
+  fn f(v: Int) -> Int ! {A[() -> Int]@s} {
+    let g: () -> Int ! {A[total () -> Int]@s} = fn() { v }
+    v
+  }
+}
+";
+    assert!(check_labels_off(impl_body_let).1.is_accepted());
 }
 
 #[test]
