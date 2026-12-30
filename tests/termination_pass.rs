@@ -17307,3 +17307,139 @@ fn same(a, b) { assert a == b; 1 }
     let (_, res) = check_labels_off(src);
     assert!(res.is_accepted(), "expected accepted, got {res:?}");
 }
+
+#[test]
+fn unproved_user_trait_with_unmarked_impl_only_accepts() {
+    // An unproved user-trait goal whose impls reach no marked impl is accepted.
+    let src = "\
+trait KeyInfo[a] { total fn score(x: a) -> Int }
+impl KeyInfo[Int] { fn score(x) { x } }
+trait Eval[a] { total fn eval(x: a) -> Int }
+type Wrap[t] = Wrap(t)
+type Boxed[t] = Boxed(t)
+impl Eval[Boxed[total () -> Int]] { fn eval(x) { let Boxed(f) = x; f() } }
+impl Eq[Wrap[t]] { fn eq(x, y) { true } }
+impl Ord[Wrap[t]] where KeyInfo[t] { fn cmp(x, y) { let Wrap(p) = x; let _ = score(p); Equal } }
+fn same(a, b) { assert a == b; 1 }
+";
+    let (_, res) = check_labels_off(src);
+    assert!(res.is_accepted(), "expected accepted, got {res:?}");
+}
+
+#[test]
+fn unproved_user_trait_with_no_impls_accepts() {
+    // An unproved user-trait goal with no impls cannot reach a marked impl.
+    let src = "\
+trait Tag[a] { total fn tag(x: a) -> Int }
+trait Eval[a] { total fn eval(x: a) -> Int }
+type Wrap[t] = Wrap(t)
+type Boxed[t] = Boxed(t)
+impl Eval[Boxed[total () -> Int]] { fn eval(x) { let Boxed(f) = x; f() } }
+impl Eq[Wrap[t]] { fn eq(x, y) { true } }
+impl Ord[Wrap[t]] where Tag[t] { fn cmp(x, y) { Equal } }
+fn same(a, b) { assert a == b; 1 }
+";
+    let (_, res) = check_labels_off(src);
+    assert!(res.is_accepted(), "expected accepted, got {res:?}");
+}
+
+#[test]
+fn unproved_user_trait_chain_without_marked_impl_accepts() {
+    // Following unmarked user-trait impl bounds stops when none reaches a marked impl.
+    let src = "\
+trait StepA[a] { total fn step_a(x: a) -> Int }
+trait StepB[a] { total fn step_b(x: a) -> Int }
+trait Eval[a] { total fn eval(x: a) -> Int }
+type Wrap[t] = Wrap(t)
+type Cell[t] = Cell(t)
+type Boxed[t] = Boxed(t)
+impl Eval[Boxed[total () -> Int]] { fn eval(x) { let Boxed(f) = x; f() } }
+impl StepB[Int] { fn step_b(x) { x } }
+impl StepA[Cell[t]] where StepB[t] { fn step_a(x) { let Cell(v) = x; step_b(v) } }
+impl Eq[Wrap[t]] { fn eq(x, y) { true } }
+impl Ord[Wrap[t]] where StepA[t] { fn cmp(x, y) { let Wrap(p) = x; let _ = step_a(p); Equal } }
+fn same(a, b) { assert a == b; 1 }
+";
+    let (_, res) = check_labels_off(src);
+    assert!(res.is_accepted(), "expected accepted, got {res:?}");
+}
+
+#[test]
+fn unproved_user_trait_with_marked_impl_reports() {
+    use ker::termination::Unsupported;
+
+    // An unproved user-trait goal whose own trait has a marked impl reports.
+    let src = "\
+trait Eval[a] { total fn eval(x: a) -> Int }
+type Wrap[t] = Wrap(t)
+type Boxed[t] = Boxed(t)
+impl Eval[Boxed[total () -> Int]] { fn eval(x) { let Boxed(f) = x; f() } }
+impl Eq[Wrap[t]] { fn eq(x, y) { true } }
+impl Ord[Wrap[t]] where Eval[t] { fn cmp(x, y) { let Wrap(p) = x; let _ = eval(p); Equal } }
+fn same(a, b) { assert a == b; 1 }
+";
+    let (_, res) = check_labels_off(src);
+    assert!(res.objections.is_empty(), "{res:?}");
+    assert_eq!(res.unsupported, vec![Unsupported::new("derived_fn_instance", 7)]);
+}
+
+#[test]
+fn unproved_user_trait_reaching_marked_impl_through_bound_reports() {
+    use ker::termination::Unsupported;
+
+    // An unproved user-trait goal whose impl's bound reaches a marked impl reports.
+    let src = "\
+trait StepA[a] { total fn step_a(x: a) -> Int }
+trait Eval[a] { total fn eval(x: a) -> Int }
+type Wrap[t] = Wrap(t)
+type Cell[t] = Cell(t)
+type Boxed[t] = Boxed(t)
+impl Eval[Boxed[total () -> Int]] { fn eval(x) { let Boxed(f) = x; f() } }
+impl StepA[Cell[t]] where Eval[t] { fn step_a(x) { let Cell(v) = x; eval(v) } }
+impl Eq[Wrap[t]] { fn eq(x, y) { true } }
+impl Ord[Wrap[t]] where StepA[t] { fn cmp(x, y) { let Wrap(p) = x; let _ = step_a(p); Equal } }
+fn same(a, b) { assert a == b; 1 }
+";
+    let (_, res) = check_labels_off(src);
+    assert!(res.objections.is_empty(), "{res:?}");
+    assert_eq!(res.unsupported, vec![Unsupported::new("derived_fn_instance", 10)]);
+}
+
+#[test]
+fn unproved_user_trait_with_marked_supertrait_reports() {
+    use ker::termination::Unsupported;
+
+    // An unproved user-trait goal follows supertraits before checking own impls.
+    let src = "\
+trait Eval[a] { total fn eval(x: a) -> Int }
+trait SubEval[a] : Eval[a] { total fn sub_eval(x: a) -> Int }
+type Wrap[t] = Wrap(t)
+type Boxed[t] = Boxed(t)
+impl Eval[Boxed[total () -> Int]] { fn eval(x) { let Boxed(f) = x; f() } }
+impl Eq[Wrap[t]] { fn eq(x, y) { true } }
+impl Ord[Wrap[t]] where SubEval[t] { fn cmp(x, y) { let Wrap(p) = x; let _ = eval(p); Equal } }
+fn same(a, b) { assert a == b; 1 }
+";
+    let (_, res) = check_labels_off(src);
+    assert!(res.objections.is_empty(), "{res:?}");
+    assert_eq!(res.unsupported, vec![Unsupported::new("derived_fn_instance", 8)]);
+}
+
+#[test]
+fn unproved_std_index_bound_with_marked_ord_reports() {
+    use ker::termination::Unsupported;
+
+    // A non-structural library trait bound whose built-in instance can reach a marked Ord impl reports.
+    let src = "\
+type Wrap[t] = Wrap(t)
+type Boxed[t] = Boxed(t)
+impl Eq[Boxed[t]] { fn eq(x, y) { true } }
+impl Ord[Boxed[total () -> Int]] { fn cmp(x, y) { let Boxed(f) = x; let _ = f(); Equal } }
+impl Eq[Wrap[t]] { fn eq(x, y) { true } }
+impl Ord[Wrap[t]] where Index[t] { fn cmp(x, y) { Equal } }
+fn same(a, b) { assert a == b; 1 }
+";
+    let (_, res) = check_labels_off(src);
+    assert!(res.objections.is_empty(), "{res:?}");
+    assert_eq!(res.unsupported, vec![Unsupported::new("derived_fn_instance", 7)]);
+}
