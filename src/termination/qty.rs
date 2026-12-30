@@ -1431,18 +1431,19 @@ pub fn qualify_record_row(
 }
 
 /// Qualify field `field` of constructor `ctor` at the type's qualified
-/// arguments `args`.
+/// arguments `args`, returning both the qualified field and its uninstantiated
+/// scheme field type.
 ///
 /// Seeds written in the field's declaration are reported at the constructor's
 /// declaration (`CtorInfo.span`); written marks are held against
 /// `ctx.must_finish`; unsupported forms in the field are reported at `ctx.line`.
-pub fn declared_field(
+pub fn declared_field_with_ty<'a>(
     ctor: CtorId,
     field: usize,
     args: &QArgs,
-    ctx: &QualCtx<'_>,
+    ctx: &QualCtx<'a>,
     g: &mut Graph,
-) -> Result<QTy, Unsupported> {
+) -> Result<(QTy, &'a Ty), Unsupported> {
     let sc = ctx
         .t
         .ctor_schemes
@@ -1473,7 +1474,20 @@ pub fn declared_field(
         line: ctx.line,
         decl_args: Some(args),
     };
-    qualify_ty(field_ty, Some(wfield), &mut field_ctx, g)
+    let q = qualify_ty(field_ty, Some(wfield), &mut field_ctx, g)?;
+    Ok((q, field_ty))
+}
+
+/// Qualify field `field` of constructor `ctor` at the type's qualified
+/// arguments `args` (see [`declared_field_with_ty`]).
+pub fn declared_field(
+    ctor: CtorId,
+    field: usize,
+    args: &QArgs,
+    ctx: &QualCtx<'_>,
+    g: &mut Graph,
+) -> Result<QTy, Unsupported> {
+    Ok(declared_field_with_ty(ctor, field, args, ctx, g)?.0)
 }
 
 /// One place in the declaration of an effect operation that holds a type.

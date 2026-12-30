@@ -2579,14 +2579,10 @@ fn go(d: Dict[Ph[total () -> Int], Int]) -> (Int, Dict[Ph[total () -> Int], Int]
 }
 ",
     ];
-    for src in derived_cases {
-        let (_, s) = check_labels_off(src);
-        assert!(
-            s.unsupported.iter().any(|u| u.kind == "derived_fn_instance"),
-            "expected derived_fn_instance for:\n{src}\ngot {:?}",
-            s
-        );
-    }
+    assert_objection(derived_cases[0], &["go"], Some(SeedKind::While));
+    assert_accepted(derived_cases[1]);
+    assert_accepted(derived_cases[2]);
+    assert_objection(derived_cases[3], &["go"], Some(SeedKind::While));
     let written = "\
 fn spin() -> Int { while false {}; 1 }
 type Ph[a] = Ph(Int)
@@ -6239,8 +6235,10 @@ fn operation_on_a_handle_that_never_arrives_reads_recorded_handle_type() {
         assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
     }
 
-    // A handle that is plain because of a form reported earlier gets no second
-    // report.
+    // Derived `Show` over an array of `W[() -> Int]` is followed into its
+    // parts, so this is accepted. A handle that is plain because of a form
+    // the pass reports (a nested data type, `derived_fn_instance`) gets no
+    // second report.
     let (_, s_after) = check_labels_off(
         "effect Bin[a] { put(x: a) -> Int }\n\
          type W[t] = W(t)\n\
@@ -6248,7 +6246,16 @@ fn operation_on_a_handle_that_never_arrives_reads_recorded_handle_type() {
          fn pass(u: Unit, cb: () -> a) -> a { cb() }\n\
          fn go() -> Int { handle { let k = { with pass({ let _ = show([W(fn() { 1 })]); () }); h }; k.put(fn() { 1 }) } as h { put(x) => resume(x()) } }\n",
     );
-    let kinds_after: Vec<&str> = s_after.unsupported.iter().map(|u| u.kind).collect();
+    assert!(s_after.is_accepted(), "expected accepted, got {s_after:?}");
+    let (_, s_after_unsup) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         type W[t] = W(t)\n\
+         impl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }\n\
+         type Nest[a] = NLeaf(a) | NStep(Nest[(a, a)])\n\
+         fn pass(u: Unit, cb: () -> a) -> a { cb() }\n\
+         fn go() -> Int { handle { let k = { with pass({ let _ = show(NLeaf(W(fn() { 1 }))); () }); h }; k.put(fn() { 1 }) } as h { put(x) => resume(x()) } }\n",
+    );
+    let kinds_after: Vec<&str> = s_after_unsup.unsupported.iter().map(|u| u.kind).collect();
     assert_eq!(kinds_after, vec!["derived_fn_instance"]);
     let (_, s_for_bound) = check_labels_off(
         "effect Bin[a] { put(x: a) -> Int }\n\
@@ -7736,7 +7743,7 @@ fn trait_goals_at_function_types_are_answered_or_reported_by_kind() {
         // Derived `Show` called through string interpolation at a type carrying a function.
         "type Ph[a] = Ph(Int) derive(Show)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nfn u() -> String { \"{tag(fn() { 1 })}\" }\n",
     ] {
-        assert_eq!(reports(src), [("derived_fn_instance", 3)], "for:\n{src}");
+        assert_accepted(src);
     }
     for src in [
         // Method with an associated-type equation carrying a function type.
@@ -7855,11 +7862,11 @@ fn spin() -> Int { while false {}; 1 }
 type Ph[a] = Ph(Int) derive(Eq, Ord)
 total fn tag(f: a) -> Ph[a] { Ph(1) }
 ";
-    for (helper, direct, arg, expected) in [
-        ("(x: a, y: a) -> Int where Len[a] { len(x) }", "len(X)", "[fn() { 1 }]", vec![]),
-        ("(x: a, y: a) -> Int where Len[a] { len(x) }", "len(X)", "[1]", vec![]),
-        ("(x: a, y: a) -> Int where Eq[a] { if x == y { 1 } else { 0 } }", "if X == X { 1 } else { 0 }", "tag(fn() { 1 })", vec!["derived_fn_instance"]),
-        ("(x: a, y: a) -> Int where Eq[a] { if x == y { 1 } else { 0 } }", "if X == X { 1 } else { 0 }", "tag(1)", vec![]),
+    for (helper, direct, arg) in [
+        ("(x: a, y: a) -> Int where Len[a] { len(x) }", "len(X)", "[fn() { 1 }]"),
+        ("(x: a, y: a) -> Int where Len[a] { len(x) }", "len(X)", "[1]"),
+        ("(x: a, y: a) -> Int where Eq[a] { if x == y { 1 } else { 0 } }", "if X == X { 1 } else { 0 }", "tag(fn() { 1 })"),
+        ("(x: a, y: a) -> Int where Eq[a] { if x == y { 1 } else { 0 } }", "if X == X { 1 } else { 0 }", "tag(1)"),
     ] {
         let direct = direct.replace('X', arg);
         for src in [
@@ -7867,10 +7874,7 @@ total fn tag(f: a) -> Ph[a] { Ph(1) }
             format!("{prelude}total fn h{helper}\ntotal fn go() -> Int {{ h({arg}, {arg}) }}\n"),
             format!("{prelude}total fn go() -> Int {{ total fn h{helper}; h({arg}, {arg}) }}\n"),
         ] {
-            let (_, s) = check_labels_off(&src);
-            assert!(s.objections.is_empty(), "for:\n{src}\ngot {s:?}");
-            let kinds: Vec<_> = s.unsupported.iter().map(|u| u.kind).collect();
-            assert_eq!(kinds, expected, "for:\n{src}");
+            assert_accepted(&src);
         }
     }
     let written = "\
@@ -7913,10 +7917,32 @@ fn a_goal_is_reported_where_an_equation_alone_names_a_function_type() {
 fn a_bound_on_a_record_row_is_read_as_one_on_the_record_made_of_it() {
     let same = "fn same(p: {x: Int | r}, q: {x: Int | r}) { p == q }";
     let ph = "type Ph[a] = Ph(Int) derive(Eq)\nfn tag(f: a) -> Ph[a] { Ph(1) }";
-    for (arg, expected) in [("fn() { 1 }", vec![("derived_fn_instance", 5)]), ("1", vec![])] {
+    for arg in ["fn() { 1 }", "1"] {
         let call = format!("same({{x: 1, y: tag({arg})}}, {{x: 1, y: tag({arg})}})");
-        assert_eq!(reports(&format!("{ph}\n{same}\nfn go() -> Bool {{\n  {call}\n}}\n")), expected, "{call}");
-        assert_eq!(reports(&format!("{ph}\nfn go() -> Bool {{\n  {same}\n  {call}\n}}\n")), expected, "{call}");
+        assert_accepted(&format!("{ph}\n{same}\nfn go() -> Bool {{\n  {call}\n}}\n"));
+        assert_accepted(&format!("{ph}\nfn go() -> Bool {{\n  {same}\n  {call}\n}}\n"));
+    }
+    let linked = "\
+fn spin() -> Int { while false {}; 1 }
+fn one() -> Int { 1 }
+type Ph[a] = Ph(Int)
+total fn tag(f: a) -> Ph[a] { Ph(1) }
+trait Run[a] { total fn run(x: a) -> Int }
+impl Run[total () -> Int] { fn run(f) { f() } }
+impl Eq[Ph[t]] where Run[t] { fn eq(x, y) { true } }
+";
+    for (first, bad) in [("spin", true), ("one", false)] {
+        let call = format!("same({{x: 1, y: tag({first})}}, {{x: 1, y: tag(one)}})");
+        for src in [
+            format!("{linked}{same}\nfn u() -> Bool {{ {call} }}\n"),
+            format!("{linked}fn u() -> Bool {{ {same}; {call} }}\n"),
+        ] {
+            if bad {
+                assert_objection(&src, &["u"], Some(SeedKind::While));
+            } else {
+                assert_accepted(&src);
+            }
+        }
     }
 }
 
@@ -8089,7 +8115,7 @@ type Ph[a] = Ph(Int) derive(Eq, Ord)
 fn tag(f: a) -> Ph[a] { Ph(1) }
 fn u() -> SortedDict[Ph[() -> Int], Int] { [tag(fn() { 1 }): 1] }
 ";
-    assert!(check_labels_off(key_fn).1.unsupported.iter().any(|u| u.kind == "derived_fn_instance"));
+    assert_accepted(key_fn);
     let key_fn_written_ok = "\
 type Ph[a] = Ph(Int)
 impl Ord[Ph[total () -> Int]] { fn cmp(x, y) { Equal } }
@@ -8530,7 +8556,8 @@ test \"p\" (w: W) { w.n == 1 }
     assert_eq!(s.objections[0].owner, OwnerKind::method("Arbitrary", "arbitrary"));
 
     // Property inputs whose type carries a function link with hand-written
-    // `Arbitrary` instances and report `derived_fn_instance` for derived ones.
+    // `Arbitrary` instances and follow derived `Arbitrary` instances into their
+    // parts (phantom parameters carry no constructor field, so they accept).
     assert_objection(
         "\
 struct W[a] { v: a }
@@ -8549,30 +8576,19 @@ test \"p\" (w: W[total () -> Int]) { hold(w.v) == 1 }
 ";
     let (_, s) = check_labels_off(total_arb);
     assert!(s.is_accepted(), "expected accepted for:\n{total_arb}\ngot {s:?}");
-    for (src, expected_line) in [
-        (
-            "\
+    for src in [
+        "\
 type Ph[a] = Ph(Int)
 test \"p\" (x: Ph[() -> Int]) { true }
 ",
-            2,
-        ),
-        (
-            "\
+        "\
 type Ph[a] = Ph(Int)
 type Holder = Holder(Dict[Ph[() -> Int], Int])
 test \"p\" (h: Holder) { true }
 ",
-            3,
-        ),
     ] {
         let (_, s) = check_labels_off(src);
-        assert!(
-            s.unsupported
-                .iter()
-                .any(|u| u.kind == "derived_fn_instance" && u.line == expected_line),
-            "expected unsupported `derived_fn_instance` at line {expected_line} for:\n{src}\ngot {s:?}"
-        );
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
     }
 }
 
@@ -10896,15 +10912,10 @@ fn iter_next_uses_stay_apart_and_handed_in_loop_reaches_caller() {
 }
 
 #[test]
-fn unsupported_kinds_for_derived_bounds_and_user_for_item() {
-    for (src, kind) in [
-        ("type W[t] = W(t)\nimpl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }\nfn u() -> String { show([W(fn() { 1 })]) }\n", "derived_fn_instance"),
-        ("type W[t] = W(t)\nimpl Eq[W[total () -> Int]] { fn eq(x, y) { let W(a) = x; let W(b) = y; a() == b() } }\nfn u() -> Bool { (W(fn() { 1 }), 1) == (W(fn() { 2 }), 1) }\n", "derived_fn_instance"),
-        ("trait Src[a] { type Out\n  total fn make(x: a) -> Out }\ntrait Run[a] { total fn run(x: a) -> Int }\ntype W[t] = W(t)\nimpl Src[Int] { type Out = () -> Int\n  fn make(x) { fn() { while false {}; x } } }\nimpl Run[W[a]] where Src[a, Out = total () -> Int] { fn run(x) { let W(y) = x; make(y)() } }\nfn u() -> Int { run(W(1)) }\n", "bound_fn_type"),
-    ] {
-        let kinds: Vec<_> = check_labels_off(src).1.unsupported.iter().map(|u| u.kind).collect();
-        assert_eq!(kinds, [kind], "for:\n{src}");
-    }
+fn unsupported_kinds_for_bounds_and_user_for_item() {
+    let src = "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\ntrait Run[a] { total fn run(x: a) -> Int }\ntype W[t] = W(t)\nimpl Src[Int] { type Out = () -> Int\n  fn make(x) { fn() { while false {}; x } } }\nimpl Run[W[a]] where Src[a, Out = total () -> Int] { fn run(x) { let W(y) = x; make(y)() } }\nfn u() -> Int { run(W(1)) }\n";
+    let kinds: Vec<_> = check_labels_off(src).1.unsupported.iter().map(|u| u.kind).collect();
+    assert_eq!(kinds, ["bound_fn_type"], "for:\n{src}");
     for src in [
         "total fn t(xs: c) -> Int where Iterable[c] { var n = 0; for x in xs { n += 1 }; n }\n",
         "type C = C(Int)\nimpl Iterator[C] { type Item = Int\n  fn next(self) { None } }\nimpl Iterable[C] { type Item = Int\n  type Iter = C\n  fn iter(self) { self } }\ntotal fn t() -> Int { var n = 0; for x in C(1) { n += x }; n }\n",
@@ -10962,23 +10973,283 @@ fn local_fn_scheme_goals_in_scheme_order_track_container_functions() {
 }
 
 #[test]
-fn unseen_marked_impl_behind_a_part_or_supertrait_reports_derived_fn_instance() {
+fn derived_instances_follow_parts_into_fields_containers_and_library_types() {
+    let show_w = "\
+fn spin() -> Int { while false {}; 1 }
+fn one() -> Int { 1 }
+type W[t] = W(t)
+impl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }
+";
+    let eq_w = "\
+fn spin() -> Int { while false {}; 1 }
+fn one() -> Int { 1 }
+type W[t] = W(t)
+impl Eq[W[total () -> Int]] { fn eq(x, y) { let W(a) = x; let W(b) = y; a() == b() } }
+";
+    let ord_w = "\
+fn spin() -> Int { while false {}; 1 }
+fn one() -> Int { 1 }
+type W[t] = W(t)
+impl Ord[W[total () -> Int]] { fn cmp(x, y) { let W(a) = x; let W(b) = y; cmp(a(), b()) } }
+";
+    // Each pair: (objecting program, seed kind, accepted twin).
+    let pairs: &[(&str, &str, SeedKind, &str)] = &[
+        // Struct fields.
+        (show_w, "struct S[a] { w: W[a], n: Int }\nfn u() -> String { show(S { w: W(spin), n: 1 }) }\n", SeedKind::While,
+         "struct S[a] { w: W[a], n: Int }\nfn u() -> String { show(S { w: W(one), n: 1 }) }\n"),
+        // Enum constructors: first and second constructor fields.
+        (show_w, "type E[a, b] = N | I(Int) | P(W[a]) | Q(Int, W[b])\nfn u(e: E[() -> Int, total () -> Int]) -> String { show(e) }\n", SeedKind::WrittenFn,
+         "type E[a, b] = N | I(Int) | P(W[a]) | Q(Int, W[b])\nfn u(e: E[total () -> Int, total () -> Int]) -> String { show(e) }\n"),
+        (show_w, "type E[a, b] = N | I(Int) | P(W[a]) | Q(Int, W[b])\nfn u(e: E[total () -> Int, () -> Int]) -> String { show(e) }\n", SeedKind::WrittenFn,
+         "type E[a, b] = N | I(Int) | P(W[a]) | Q(Int, W[b])\nfn u(e: E[total () -> Int, total () -> Int]) -> String { show(e) }\n"),
+        // Tuple, array, record.
+        (eq_w, "fn u() -> Bool { (1, W(spin)) == (1, W(one)) }\n", SeedKind::While,
+         "fn u() -> Bool { (1, W(one)) == (1, W(one)) }\n"),
+        (ord_w, "fn u() -> Bool { [[W(spin)]] < [[W(one)]] }\n", SeedKind::While,
+         "fn u() -> Bool { [[W(one)]] < [[W(one)]] }\n"),
+        (show_w, "fn u() -> String { show({w: W(spin), n: 1}) }\n", SeedKind::While,
+         "fn u() -> String { show({w: W(one), n: 1}) }\n"),
+        // Library data types: Option/Result, Dict value, Set.
+        (show_w, "fn u(r: Result[Int, Option[W[() -> Int]]]) -> String { \"{r}\" }\n", SeedKind::WrittenFn,
+         "fn u(r: Result[Int, Option[W[total () -> Int]]]) -> String { \"{r}\" }\n"),
+        (show_w, "fn u(d: Dict[Int, W[() -> Int]]) -> String { show(d) }\n", SeedKind::WrittenFn,
+         "fn u(d: Dict[W[total () -> Int], W[total () -> Int]]) -> String { show(d) }\n"),
+        (eq_w, "fn u(s: Set[W[() -> Int]], t: SortedDict[Int, Int]) -> Bool { s == s }\n", SeedKind::WrittenFn,
+         "fn u(s: Set[W[total () -> Int]], t: SortedDict[Int, Int]) -> Bool { s == s }\n"),
+        // Alias, opaque type, and opaque phantom argument.
+        (show_w, "alias Pair[a] = (Int, W[a])\nfn u(p: Pair[() -> Int]) -> String { show(p) }\n", SeedKind::WrittenFn,
+         "alias Pair[a] = (Int, W[a])\nfn u(p: Pair[total () -> Int]) -> String { show(p) }\n"),
+        (show_w, "opaque type O[a] = O(Int, a)\nfn u(o: O[W[() -> Int]]) -> String { show(o) }\n", SeedKind::WrittenFn,
+         "opaque type O[a] = O(Int, a)\nfn u(o: O[W[total () -> Int]]) -> String { show(o) }\n"),
+        (show_w, "opaque type O[a] = O(Int)\nfn u(o: O[W[() -> Int]]) -> String { show(o) }\n", SeedKind::WrittenFn,
+         "opaque type O[a] = O(Int)\nfn u(o: O[W[total () -> Int]]) -> String { show(o) }\n"),
+        // Self-recursive and mutually recursive types.
+        (show_w, "type L[a] = E | C(W[a], L[a])\nfn u() -> String { show(C(W(one), C(W(spin), E))) }\n", SeedKind::While,
+         "type L[a] = E | C(W[a], L[a])\nfn u() -> String { show(C(W(one), C(W(one), E))) }\n"),
+        (show_w, "type A[a] = A(Int, Option[B[a]])\ntype B[a] = B(W[a], Option[A[a]])\nfn u(x: A[() -> Int]) -> String { show(x) }\n", SeedKind::WrittenFn,
+         "type A[a] = A(Int, Option[B[a]])\ntype B[a] = B(W[a], Option[A[a]])\nfn u(x: A[total () -> Int]) -> String { show(x) }\n"),
+        // Two parts of one type with different functions.
+        (show_w, "type O[a] = O(Int, W[a])\nfn u(x: O[total () -> Int], y: O[() -> Int]) -> String { show((x, y)) }\n", SeedKind::WrittenFn,
+         "type O[a] = O(Int, W[a])\nfn u(x: O[total () -> Int], y: O[total () -> Int]) -> String { show((x, y)) }\n"),
+        // A part with its own impl stops descent; without that impl, fields are read.
+        (show_w, "type T[a] = T(W[a])\ntotal fn u(t: Option[T[() -> Int]]) -> String { show(t) }\n", SeedKind::WrittenFn,
+         "type T[a] = T(W[a])\nimpl Show[T[a]] { fn show(x) { \"t\" } }\ntotal fn u(t: Option[T[() -> Int]]) -> String { show(t) }\n"),
+    ];
+    for &(pre, bad, seed, ok) in pairs {
+        assert_objection(&format!("{pre}{bad}"), &["u"], Some(seed));
+        assert_accepted(&format!("{pre}{ok}"));
+    }
+    // `Dict` key and reversed two-part tuple share their accepted twins above.
+    assert_objection(
+        &format!("{show_w}fn u(d: Dict[W[() -> Int], Int]) -> String {{ show(d) }}\n"),
+        &["u"],
+        Some(SeedKind::WrittenFn),
+    );
+    assert_objection(
+        &format!("{show_w}type O[a] = O(Int, W[a])\nfn u(x: O[total () -> Int], y: O[() -> Int]) -> String {{ show((y, x)) }}\n"),
+        &["u"],
+        Some(SeedKind::WrittenFn),
+    );
+    // `List` from `std::list`.
+    assert_objection(
+        &format!("use std::list::{{List}}\n{show_w}fn u(l: List[W[() -> Int]]) -> String {{ show(l) }}\n"),
+        &["u"],
+        Some(SeedKind::WrittenFn),
+    );
+    assert_accepted(&format!("use std::list::{{List}}\n{show_w}fn u(l: List[W[total () -> Int]]) -> String {{ show(l) }}\n"));
+    // A part met by a bound beside a part that is linked, and a record with an open tail.
+    let via_run = "\
+type W[t] = W(t)
+trait Run[a] { total fn run(x: a) -> Int }
+impl Run[total () -> Int] { fn run(f) { f() } }
+impl Show[W[t]] where Run[t] { fn show(x) { let W(a) = x; \"{run(a)}\" } }
+";
+    assert_objection(&format!("{via_run}fn u(x: a, w: W[() -> Int]) -> String where Show[a] {{ show((x, w)) }}\n"), &["u"], Some(SeedKind::WrittenFn));
+    assert_accepted(&format!("{via_run}fn u(x: a, w: W[total () -> Int]) -> String where Show[a] {{ show((x, w)) }}\n"));
+    assert_objection(&format!("{via_run}fn u(x: {{w: W[() -> Int] | r}}) -> String where Show[r] {{ show(x) }}\n"), &["u"], Some(SeedKind::WrittenFn));
+    assert_accepted(&format!("{via_run}fn u(x: {{w: W[total () -> Int] | r}}) -> String where Show[r] {{ show(x) }}\n"));
+    // Two traits (`Eq` and `Show`) at one derived type in one use stay distinct in `opened`.
+    let key_trait = |arg: &str| {
+        format!(
+            "{show_w}impl Eq[W[t]] {{ fn eq(x, y) {{ true }} }}\ntype T[a] = T(W[a])\ntotal fn f(x: a) -> String where Eq[a], Show[a] {{ if x == x {{ show(x) }} else {{ \"\" }} }}\nfn u() -> String {{ f(T(W({arg}))) }}\n"
+        )
+    };
+    assert_objection(&key_trait("spin"), &["u"], Some(SeedKind::While));
+    assert_accepted(&key_trait("one"));
+    // Accepted standalone cases: array/tuple with finishing impls, transparent phantom params, Display parts use Show.
+    for src in [
+        format!("{show_w}fn u() -> String {{ show([W(one)]) }}\n"),
+        format!("{eq_w}fn u() -> Bool {{ (W(one), 1) == (W(one), 1) }}\n"),
+        "fn spin() -> Int { while false {}; 1 }\ntype Ph[a] = Ph(Int)\ntotal fn tag(f: a) -> Ph[a] { Ph(1) }\ntotal fn u() -> Bool { tag(spin) < tag(spin) }\n".to_string(),
+        format!("{show_w}type Ph[a] = Ph(Int)\nfn u(p: Ph[W[() -> Int]]) -> String {{ show(p) }}\n"),
+        "fn spin() -> Int { while false {}; 1 }\ntype Ph[a] = Ph(Int)\nfn tag(f: a) -> Ph[a] { Ph(1) }\nimpl Display[Ph[total () -> Int]] { fn display(x) { \"d\" } }\nfn u() -> String { \"{(1, tag(spin))}\" }\n".to_string(),
+    ] {
+        assert_accepted(&src);
+    }
+    // Two uses at one derived type stay separate: only `v` objects, not `u` or `t`.
+    assert_objection(
+        &format!("{show_w}fn u() -> String {{ show([W(one)]) }}\nfn v() -> String {{ show([W(spin)]) }}\ntotal fn t() -> String {{ u() }}\n"),
+        &["v"],
+        Some(SeedKind::While),
+    );
+    // `Tensor` has only its first (element) type argument as a part; its shape index is phantom.
+    assert_accepted(
+        "\
+type P[t] = A | B derive(Ix)
+struct M[i] { m: Tensor[Float, i], n: Int }
+total fn u(n: M[P[() -> Int]]) -> String { show(n) }
+total fn v(n: (Tensor[Float, P[() -> Int]], Int)) -> Bool { n == n }
+",
+    );
+    let tensor_elem = |fn_ty: &str| {
+        format!(
+            "\
+type W[t] = W(t)
+impl Show[W[total () -> Int]] {{ fn show(x) {{ \"w\" }} }}
+total fn u(t: Tensor[W[{fn_ty}], Fin[3]]) -> String {{ show(t) }}
+"
+        )
+    };
+    assert_objection(&tensor_elem("() -> Int"), &["u"], Some(SeedKind::WrittenFn));
+    assert_accepted(&tensor_elem("total () -> Int"));
+}
+
+#[test]
+fn derived_parts_fit_declared_fields_and_keep_nested_and_limit_reports() {
+    // Field with its own function type at a carrying type: forward fit vs callback param vs Arbitrary.
+    let fwd_ok = "\
+type W[t] = W(t)
+impl Show[W[() -> Int]] { fn show(x) { \"w\" } }
+type T[a] = T(W[total () -> Int])
+total fn u(t: T[() -> Int]) -> String { show(t) }
+";
+    assert_accepted(fwd_ok);
+    let cb_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type W[t] = W(t)
+impl Show[W[total (() -> Int) -> Int]] { fn show(x) { let W(g) = x; \"{g(spin)}\" } }
+type T[a] = T(W[total (total () -> Int) -> Int])
+total fn u(t: T[() -> Int]) -> String { show(t) }
+";
+    assert_objection(cb_bad, &["u"], Some(SeedKind::WrittenFn));
+    let arb_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type W[t] = W(t)
+impl Arbitrary[W[() -> Int]] { fn arbitrary(size) { W(spin) } }
+type T[a] = T(W[total () -> Int])
+fn need(x: a) -> Int where Arbitrary[a] { 1 }
+total fn u(t: T[() -> Int]) -> Int { need(t) }
+";
+    assert_objection(arb_bad, &["u"], Some(SeedKind::WrittenFn));
+    // Nested data types report `derived_fn_instance`; self-application at a written fn type hits `bound_goal_limit`.
+    let show_w = "type W[t] = W(t)\nimpl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }\n";
+    for (body, kind) in [
+        ("type N[a] = L(W[() -> Int]) | M(N[Array[a]])\nfn u(x: N[Int]) -> String { show(x) }\n", "derived_fn_instance"),
+        ("type N[a] = L(a) | M(N[Array[a]])\nfn u(x: N[W[total () -> Int]]) -> String { show(x) }\n", "derived_fn_instance"),
+        ("type R[a] = R(W[a], Option[R[total () -> Int]])\nfn u(x: R[total () -> Int]) -> String { show(x) }\n", "bound_goal_limit"),
+    ] {
+        let kinds: Vec<_> = check_labels_off(&format!("{show_w}{body}")).1.unsupported.iter().map(|u| u.kind).collect();
+        assert_eq!(kinds, [kind], "for:\n{body}");
+    }
+    // A function field has no derived instance; inference refuses it with labels off.
+    let no_fn_inst = "type W[t] = W(t)\nfn u(x: W[() -> Int]) -> Bool { x == x }\n";
+    let front = driver::load("test.ker", no_fn_inst, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(!checked.ok(), "expected inference to refuse:\n{no_fn_inst}");
+}
+
+#[test]
+fn plain_goal_reaching_a_marked_impl_follows_parts_and_fits_declared_fields() {
+    // Field with its own function type at a type that shows no function.
+    let fwd_ok = "\
+type W[t] = W(t)
+impl Show[W[() -> Int]] { fn show(x) { \"w\" } }
+type T = T(W[total () -> Int])
+total fn u(t: T) -> String { show(t) }
+";
+    assert_accepted(fwd_ok);
+    let cb_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type W[t] = W(t)
+impl Show[W[total (() -> Int) -> Int]] { fn show(x) { let W(g) = x; \"{g(spin)}\" } }
+type T = T(W[total (total () -> Int) -> Int])
+total fn u(t: T) -> String { show(t) }
+";
+    assert_objection(cb_bad, &["u"], Some(SeedKind::WrittenFn));
+    let cb_ok = "\
+fn one() -> Int { 1 }
+type W[t] = W(t)
+impl Show[W[total (total () -> Int) -> Int]] { fn show(x) { let W(g) = x; \"{g(one)}\" } }
+type T = T(W[total (total () -> Int) -> Int])
+total fn u(t: T) -> String { show(t) }
+";
+    assert_accepted(cb_ok);
+    let arb_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type W[t] = W(t)
+impl Arbitrary[W[() -> Int]] { fn arbitrary(size) { W(spin) } }
+type T = T(W[total () -> Int])
+fn need(x: a) -> Int where Arbitrary[a] { 1 }
+total fn u(t: T) -> Int { need(t) }
+";
+    assert_objection(arb_bad, &["u"], Some(SeedKind::WrittenFn));
+    let arb_ok = "\
+fn one() -> Int { 1 }
+type W[t] = W(t)
+impl Arbitrary[W[total () -> Int]] { fn arbitrary(size) { W(one) } }
+type T = T(W[total () -> Int])
+fn need(x: a) -> Int where Arbitrary[a] { 1 }
+total fn u(t: T) -> Int { need(t) }
+";
+    assert_accepted(arb_ok);
+    // `Arbitrary` only gives a value, so a total impl fits an unmarked field.
+    let arb_giving_ok = "\
+fn one() -> Int { 1 }
+type W[t] = W(t)
+impl Arbitrary[W[total () -> Int]] { fn arbitrary(size) { W(one) } }
+type T = T(W[() -> Int])
+fn need(x: a) -> Int where Arbitrary[a] { 1 }
+total fn u(t: T) -> Int { need(t) }
+";
+    assert_accepted(arb_giving_ok);
+
+    // A plain type with a function further down, through Show and Display, and a closed-type bound.
+    let via_run = "\
+type W[t] = W(t)
+trait Run[a] { total fn run(x: a) -> Int }
+impl Run[total () -> Int] { fn run(f) { f() } }
+impl Show[W[t]] where Run[t] { fn show(x) { let W(a) = x; \"{run(a)}\" } }
+";
+    let two_deep = |fn_ty: &str| {
+        format!("{via_run}type A = A(Int, B)\ntype B = B(Array[W[{fn_ty}]])\ntotal fn u(x: A) -> String {{ show(x) }}\n")
+    };
+    assert_objection(&two_deep("() -> Int"), &["u"], Some(SeedKind::WrittenFn));
+    assert_accepted(&two_deep("total () -> Int"));
+    let bound_plain = |fn_ty: &str| {
+        format!("{via_run}type T = T(W[{fn_ty}])\ntrait Named[a] : Show[a] {{ total fn name(x: a) -> String }}\nfn f(t: T, y: b) -> String where Named[T], Named[b] {{ name(t) }}\n")
+    };
+    assert_objection(&bound_plain("() -> Int"), &["f"], Some(SeedKind::WrittenFn));
+    assert_accepted(&bound_plain("total () -> Int"));
+}
+
+#[test]
+fn marked_impl_behind_a_part_or_supertrait_is_followed() {
     let direct_show = "type W[t] = W(t)\nimpl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }\ntype T = T(W[() -> Int])\n";
     let via_run = "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(f) { f() } }\ntype W[t] = W(t)\nimpl Show[W[t]] where Run[t] { fn show(x) { let W(a) = x; \"{run(a)}\" } }\ntype T = T(W[() -> Int])\n";
     let cases = [
-        (format!("{direct_show}fn u(t: T) -> String {{ show(t) }}\n"), 4),
-        (format!("{direct_show}fn u(t: T) -> String {{ \"{{t}}\" }}\n"), 4),
-        (format!("{direct_show}fn u(t: T) -> String {{ show([t]) }}\n"), 4),
-        ("type W[t] = W(t)\nimpl Eq[W[total () -> Int]] { fn eq(x, y) { let W(a) = x; let W(b) = y; a() == b() } }\ntype T = T(W[() -> Int])\nfn u(t: T) -> Bool { t == t }\n".to_string(), 4),
-        (format!("{via_run}fn u(t: T) -> String {{ show(t) }}\n"), 6),
-        ("trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(f) { f() } }\ntype W[t] = W(t)\nimpl Eq[W[t]] where Run[t] { fn eq(x, y) { let W(a) = x; let W(b) = y; run(a) == run(b) } }\ntype T = T(Array[W[() -> Int]])\nfn u(t: T) -> Bool { t == t }\n".to_string(), 6),
-        (format!("{via_run}fn f(x: a) -> String where Show[a] {{ show(x) }}\nfn u(t: T) -> String {{ f(t) }}\n"), 7),
+        format!("{direct_show}fn u(t: T) -> String {{ show(t) }}\n"),
+        format!("{direct_show}fn u(t: T) -> String {{ \"{{t}}\" }}\n"),
+        format!("{direct_show}fn u(t: T) -> String {{ show([t]) }}\n"),
+        "type W[t] = W(t)\nimpl Eq[W[total () -> Int]] { fn eq(x, y) { let W(a) = x; let W(b) = y; a() == b() } }\ntype T = T(W[() -> Int])\nfn u(t: T) -> Bool { t == t }\n".to_string(),
+        format!("{via_run}fn u(t: T) -> String {{ show(t) }}\n"),
+        "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(f) { f() } }\ntype W[t] = W(t)\nimpl Eq[W[t]] where Run[t] { fn eq(x, y) { let W(a) = x; let W(b) = y; run(a) == run(b) } }\ntype T = T(Array[W[() -> Int]])\nfn u(t: T) -> Bool { t == t }\n".to_string(),
+        format!("{via_run}fn f(x: a) -> String where Show[a] {{ show(x) }}\nfn u(t: T) -> String {{ f(t) }}\n"),
         // Through a supertrait.
-        (format!("{direct_show}trait Named[a] : Show[a] {{ total fn name(x: a) -> String {{ show(x) }} }}\nimpl Named[T] {{}}\nfn f(x: a) -> String where Named[a] {{ show(x) }}\nfn u(t: T) -> String {{ f(t) }}\n"), 7),
-        (format!("{via_run}trait Named[a] : Show[a] {{ total fn name(x: a) -> String {{ show(x) }} }}\nimpl Named[T] {{}}\nfn f(x: a) -> String where Named[a] {{ show(x) }}\nfn u(t: T) -> String {{ f(t) }}\n"), 9),
+        format!("{direct_show}trait Named[a] : Show[a] {{ total fn name(x: a) -> String {{ show(x) }} }}\nimpl Named[T] {{}}\nfn f(x: a) -> String where Named[a] {{ show(x) }}\nfn u(t: T) -> String {{ f(t) }}\n"),
+        format!("{via_run}trait Named[a] : Show[a] {{ total fn name(x: a) -> String {{ show(x) }} }}\nimpl Named[T] {{}}\nfn f(x: a) -> String where Named[a] {{ show(x) }}\nfn u(t: T) -> String {{ f(t) }}\n"),
     ];
-    for (src, line) in cases {
-        assert_eq!(reports(&src), [("derived_fn_instance", line)], "for:\n{src}");
+    for src in cases {
+        assert_objection(&src, &["u"], Some(SeedKind::WrittenFn));
     }
     // Accepted twins: no marked impl, or `T` holds `Int` instead of a function.
     for src in [
@@ -10987,7 +11258,7 @@ fn unseen_marked_impl_behind_a_part_or_supertrait_reports_derived_fn_instance() 
         "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[Int] { fn run(n) { n } }\ntype W[t] = W(t)\nimpl Show[W[t]] where Run[t] { fn show(x) { let W(a) = x; \"{run(a)}\" } }\ntype T = T(W[Int])\ntotal fn u(t: T) -> String { show(t) }\n",
         "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(f) { f() } }\ntype W[t] = W(t)\nimpl Show[W[t]] where Run[t] { fn show(x) { let W(a) = x; \"{run(a)}\" } }\ntype T = T(Int)\ntotal fn u(t: T) -> String { show(t) }\n",
     ] {
-        assert!(check_labels_off(src).1.is_accepted(), "expected accepted for:\n{src}");
+        assert_accepted(src);
     }
 }
 
@@ -11612,7 +11883,7 @@ trait Count[a] : Iterable[a] { fn count_all(self: a) -> Int { var n = 0; for x i
 impl Count[Box1] {}
 fn go() -> Int { count_all(Box1(1)) }
 ";
-    assert_eq!(reports(default_bad), [("derived_fn_instance", 15)]);
+    assert_objection(default_bad, &["go"], Some(SeedKind::WrittenFn));
 
     let default_ok = "\
 fn plain() -> Int { 1 }
@@ -11654,7 +11925,7 @@ impl Work[Wrap[a]] where Iterable[a, Item = Int] {
 }
 fn go() -> Int { work(Wrap(Box1(1))) }
 ";
-    assert_eq!(reports(impl_bound_bad), [("derived_fn_instance", 18)]);
+    assert_objection(impl_bound_bad, &["go"], Some(SeedKind::WrittenFn));
 
     let impl_bound_ok = "\
 fn plain() -> Int { 1 }
@@ -11908,7 +12179,7 @@ fn main() { throw(W(one)) }
     }
 
     // A thrown data type whose field carries a `Show` impl with a marked head
-    // reports `derived_fn_instance` on `main`.
+    // follows derived `Display` into its field and objects on `main`.
     let nested_show = "\
 type W[a] = W(a)
 type Outer = Outer(W[() -> Int])
@@ -11918,12 +12189,7 @@ impl Show[W[total () -> Int]] {
 pub fn one() -> Int { 1 }
 fn main() { throw(Outer(W(one))) }
 ";
-    let (_, s) = check_labels_off(nested_show);
-    assert!(s.objections.is_empty(), "expected unsupported report, got {s:?}");
-    assert!(
-        s.unsupported.iter().any(|u| u.kind == "derived_fn_instance" && u.line == 7),
-        "expected derived_fn_instance at main line 7, got {s:?}"
-    );
+    assert_objection(nested_show, &["main"], Some(SeedKind::WrittenFn));
 
     // A thrown value carrying a function with no `Display` or `Show` impl at
     // all (structural printing) reports rather than accepting.
