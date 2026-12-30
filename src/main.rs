@@ -1,3 +1,6 @@
+#[global_allocator]
+static ALLOC: ker::alloc_meter::Counting = ker::alloc_meter::Counting;
+
 /// Stack for the command-line pipeline. Parsing, checking and lowering
 /// recurse over the program's nesting; the parser caps nesting depth, and a
 /// generous stack keeps every capped program (and long `let` chains) well

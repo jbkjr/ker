@@ -1,5 +1,8 @@
 //! Tests for running the termination pass inside `driver::check`.
 
+#[global_allocator]
+static ALLOC: ker::alloc_meter::Counting = ker::alloc_meter::Counting;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -195,6 +198,39 @@ fn spending_the_termination_limit_leaves_check_unchanged() {
 
     let dir = Scratch::new("limit");
     let file = dir.write("limit.ker", &src);
+    let path_str = file.to_str().unwrap();
+
+    let plain = ker_in(&dir.0, &["check", path_str]);
+    assert!(plain.status.success(), "stderr: {}", String::from_utf8_lossy(&plain.stderr));
+    assert_eq!(String::from_utf8_lossy(&plain.stdout).trim(), "ok: no errors");
+    assert!(plain.stderr.is_empty(), "unexpected stderr: {}", String::from_utf8_lossy(&plain.stderr));
+
+    let json_out = ker_in(&dir.0, &["check", "--json", path_str]);
+    assert!(json_out.status.success(), "stderr: {}", String::from_utf8_lossy(&json_out.stderr));
+    let parsed = Json::parse(&String::from_utf8_lossy(&json_out.stdout)).expect("valid json");
+    assert_eq!(parsed.get("ok").and_then(Json::as_bool), Some(true));
+    let diags = parsed.get("diagnostics").and_then(Json::as_array).expect("diagnostics array");
+    assert!(diags.is_empty(), "expected empty diagnostics array, got {:?}", diags);
+}
+
+#[test]
+fn spending_the_byte_limit_leaves_check_unchanged() {
+    let n = 290usize;
+    let mut src = String::from("fn f0() -> Int ! {} { 1 }\nfn go() -> Int {\n");
+    for i in 1..=n {
+        src.push_str(&format!("    let f{i}: () -> Int ! {{}} = f{}\n", i - 1));
+    }
+    src.push_str(&format!("    f{n}()\n}}\n"));
+
+    let checked = driver::check_str("byte_limit.ker", &src);
+    assert!(checked.ok(), "{}", checked.render());
+    assert!(checked.diagnostics.is_empty(), "expected no diagnostics, got:\n{}", checked.render());
+    let res = checked.termination.as_ref().expect("expected termination result");
+    assert!(res.objections.is_empty(), "expected no objections, got {:?}", res.objections);
+    assert_eq!(res.unsupported, vec![Unsupported::new("too_large", 1)]);
+
+    let dir = Scratch::new("byte_limit");
+    let file = dir.write("byte_limit.ker", &src);
     let path_str = file.to_str().unwrap();
 
     let plain = ker_in(&dir.0, &["check", path_str]);
