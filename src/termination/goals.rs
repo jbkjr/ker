@@ -2344,6 +2344,14 @@ fn impl_scheme_type_goals(
     Ok(out)
 }
 
+/// Whether an unproved goal with no answer is searched by selecting every
+/// impl of `tr` rather than assuming it may reach a marked impl: structural
+/// traits and traits declared outside the library.
+fn search_all_impls_when_unproved(r: &Resolved, tr: TraitId) -> bool {
+    let ti = r.trait_(tr);
+    ti.structural || !is_library_module(&r.modules[ti.module])
+}
+
 /// Select every impl of `tr` (filtered to data type `adt` when `Some`),
 /// queueing its own scheme goals at the variables of its head. Each queued
 /// goal is marked proved only when `trust_checked` is true and inference
@@ -2487,8 +2495,8 @@ fn standin_may_run_marked_impl(
 ///   `reach_core` reaches with a variable (trusting checked overrides when
 ///   `proved` and `shows_with(tr) == tr`) or in approximation mode (unproved).
 /// - A goal with no answer: ends if proved by a bound; if unproved, selects
-///   every impl of a structural trait (and `shows_with`) unproved, or answers
-///   `true` for a non-structural trait.
+///   every impl of a structural or non-library trait (and `shows_with`)
+///   unproved, or answers `true` for a non-structural library trait.
 fn search_marked_impls(
     r: &Resolved,
     t: &Typed,
@@ -2609,7 +2617,7 @@ fn search_marked_impls(
             },
             None => {
                 if !proved {
-                    if r.trait_(tr).structural {
+                    if search_all_impls_when_unproved(r, tr) {
                         if enqueue_impls(r, t, marked, tr, None, false, &mut work, budget)? {
                             return Ok(true);
                         }
