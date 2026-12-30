@@ -125,6 +125,7 @@ struct BudgetInner {
     limit_peak: u64,
     requested: Cell<u64>,
     peak: Cell<u64>,
+    byte_spent: Cell<bool>,
     count: RefCell<Option<crate::alloc_meter::Count>>,
 }
 
@@ -204,6 +205,7 @@ impl Budget {
             limit_peak,
             requested: Cell::new(0),
             peak: Cell::new(0),
+            byte_spent: Cell::new(false),
             count: RefCell::new(None),
         }))
     }
@@ -247,7 +249,38 @@ impl Budget {
     }
 
     #[inline]
+    pub fn has_byte_limits(&self) -> bool {
+        self.0.limit_requested != u64::MAX || self.0.limit_peak != u64::MAX
+    }
+
+    /// Pre-check whether allocating `bytes` additional bytes would pass either
+    /// byte limit. If so, mark the budget spent without charging any units and
+    /// return `false`.
+    pub fn reserve_bytes(&self, bytes: u64) -> bool {
+        if self.over_limit() {
+            return false;
+        }
+        if !self.has_byte_limits() {
+            return true;
+        }
+        let (req, live) = match self.0.count.borrow().as_ref() {
+            Some(c) => (c.requested(), c.live()),
+            None => (self.0.requested.get(), self.0.peak.get()),
+        };
+        if req.saturating_add(bytes) > self.0.limit_requested
+            || live.saturating_add(bytes) > self.0.limit_peak
+        {
+            self.0.byte_spent.set(true);
+            return false;
+        }
+        true
+    }
+
+    #[inline]
     fn bytes_over_limit(&self) -> bool {
+        if self.0.byte_spent.get() {
+            return true;
+        }
         if self.0.limit_requested == u64::MAX && self.0.limit_peak == u64::MAX {
             return false;
         }

@@ -202,6 +202,12 @@ impl Count {
         LOCAL.with(|st| st.requested.get())
     }
 
+    /// Current net live bytes above start on this thread, clamped at zero.
+    #[inline]
+    pub fn live(&self) -> u64 {
+        LOCAL.with(|st| st.live.get().max(0) as u64)
+    }
+
     /// Peak live bytes above start on this thread since `begin`.
     #[inline]
     pub fn peak(&self) -> u64 {

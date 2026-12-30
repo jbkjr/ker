@@ -16413,3 +16413,98 @@ fn supertraits_scope_bounds_handler_depth_and_nested_sinks_are_bounded() {
         "expected enclosing handler walk per loop site to charge units: small={h_small}, large={h_large}"
     );
 }
+
+#[test]
+fn instantiation_past_the_byte_limits_stops_before_allocating() {
+    use ker::alloc_meter::Count;
+    use ker::termination::goals::instantiate_ty_checked;
+    use ker::termination::graph::Budget;
+    use ker::termination::qty::zonk_ty;
+    use ker::types::Ty;
+
+    // `instantiate_ty_checked` estimates the instantiated type's node count
+    // through `Typed.subst` before calling `Ty::instantiate`, stopping without
+    // allocating when the result would pass the pass's byte limits, and
+    // returning the unchecked zonked result with no unit charged when it fits.
+    let front = driver::load("tiny.ker", "fn main() -> Int { 0 }\n", &driver::no_loader);
+    let mut checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let nodes = termination::typed_type_nodes(&checked.typed);
+    let make_budget = || {
+        Budget::with_byte_limits(
+            termination::unit_limit(nodes),
+            termination::bytes_requested_limit(nodes),
+            termination::bytes_live_limit(nodes),
+        )
+    };
+    const ONE_MB: u64 = 1024 * 1024;
+
+    // Oversized instantiation stops before allocating, leaving live and peak
+    // bytes below 1 MB above where they stood before the call.
+    let big_ty = Ty::Tuple(vec![Ty::Gen(0); 1_000]);
+    let big_arg = Ty::Tuple(vec![Ty::int(); 1_000]);
+    let big_args = vec![big_arg.clone()];
+    {
+        let budget = make_budget();
+        let meter = Count::begin();
+        let out = instantiate_ty_checked(&checked.typed, &big_ty, &big_args, &budget);
+        let live_after = meter.live();
+        let peak_during = meter.peak();
+        assert!(out.is_none());
+        assert!(budget.over_limit());
+        assert!(
+            live_after < ONE_MB && peak_during < ONE_MB,
+            "expected live ({live_after}) and peak ({peak_during}) below 1 MB"
+        );
+        drop(meter);
+    }
+
+    // Small instantiation returns the unchecked zonked result, stays within
+    // the budget, and charges no units.
+    let small_ty = Ty::Tuple(vec![Ty::Gen(0); 10]);
+    let small_arg = Ty::Tuple(vec![Ty::int(); 10]);
+    let small_args = vec![small_arg.clone()];
+    let expected_small = zonk_ty(&checked.typed, &small_ty.instantiate(&small_args));
+    {
+        let budget = make_budget();
+        let out = instantiate_ty_checked(&checked.typed, &small_ty, &small_args, &budget);
+        assert_eq!(out, Some(expected_small.clone()));
+        assert!(!budget.over_limit());
+        assert_eq!(budget.used(), 0);
+    }
+
+    // Bound variables in `Subst` are followed when counting nodes and zonking:
+    // the oversized argument behind a variable still stops before allocating,
+    // and the small argument behind a variable still matches unchecked zonking.
+    let big_var = checked.typed.subst.fresh_ty();
+    checked.typed.subst.unify(&big_var, &big_arg).unwrap();
+    let big_var_args = vec![big_var];
+    {
+        let budget = make_budget();
+        let meter = Count::begin();
+        let out = instantiate_ty_checked(&checked.typed, &big_ty, &big_var_args, &budget);
+        let live_after = meter.live();
+        let peak_during = meter.peak();
+        assert!(out.is_none());
+        assert!(budget.over_limit());
+        assert!(
+            live_after < ONE_MB && peak_during < ONE_MB,
+            "expected bound-var live ({live_after}) and peak ({peak_during}) below 1 MB"
+        );
+        drop(meter);
+    }
+
+    let small_var = checked.typed.subst.fresh_ty();
+    checked.typed.subst.unify(&small_var, &small_arg).unwrap();
+    let small_var_args = vec![small_var];
+    let expected_small_var = zonk_ty(&checked.typed, &small_ty.instantiate(&small_var_args));
+    assert_eq!(expected_small_var, expected_small);
+    {
+        let budget = make_budget();
+        let out = instantiate_ty_checked(&checked.typed, &small_ty, &small_var_args, &budget);
+        assert_eq!(out, Some(expected_small_var));
+        assert!(!budget.over_limit());
+        assert_eq!(budget.used(), 0);
+    }
+}
