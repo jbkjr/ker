@@ -10152,6 +10152,156 @@ fn allocation_units_are_independent_of_definition_order_in_recursive_group() {
 }
 
 #[test]
+fn allocation_order_independence_across_same_named_trait_impls_defaults_and_reports() {
+    use ker::driver::ModuleSource;
+    use ker::termination::graph::Budget;
+
+    // 1. Two impls of same-named traits from distinct modules (`left::T` vs `right::T`)
+    // must keep equal type nodes, equal units, and the same answer even at a tight limit
+    // between the two single-impl unit costs.
+    let left_src = "pub trait T[a] { fn pick(x: a, f: () -> Int ! {Stdout | e}) -> Int }\n";
+    let right_src = "pub trait T[a] { fn keep(x: a) -> a }\n";
+    let loader = |path: &[String]| -> Option<ModuleSource> {
+        match path {
+            [m] if m == "left" => Some(ModuleSource::file("left.ker", left_src)),
+            [m] if m == "right" => Some(ModuleSource::file("right.ker", right_src)),
+            _ => None,
+        }
+    };
+    let imp_left = "impl left::T[Int] { fn pick(x: Int, f: () -> Int ! {Stdout | e}) -> Int { let y: total () -> Int ! {Stdout | e} = f; 1 } }\n";
+    let imp_right = "impl right::T[Int] { fn keep(x) { x } }\n";
+    let main_a = format!("use left\nuse right\n{imp_left}{imp_right}");
+    let main_b = format!("use left\nuse right\n{imp_right}{imp_left}");
+
+    let check_mod = |src: &str| {
+        let front = driver::load("main.ker", src, &loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        checked
+    };
+    let ca = check_mod(&main_a);
+    let cb = check_mod(&main_b);
+    let (ra, ba) = termination::check_with_units(&ca.resolved, &ca.typed, &ca.sources, true);
+    let (rb, bb) = termination::check_with_units(&cb.resolved, &cb.typed, &cb.sources, true);
+    assert_eq!(ba.type_nodes, bb.type_nodes);
+    assert_eq!(ba.used, bb.used);
+    assert_eq!(
+        ra.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        vec!["total_fn_type_open_row"]
+    );
+    assert_eq!(
+        rb.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        vec!["total_fn_type_open_row"]
+    );
+    // At a tight limit between the single-impl cost and the combined cost, both orders agree.
+    let tight_impl = ba.used + 2;
+    let ta = termination::check_with_budget(
+        &ca.resolved,
+        &ca.typed,
+        &ca.sources,
+        true,
+        Budget::new(tight_impl),
+    );
+    let tb = termination::check_with_budget(
+        &cb.resolved,
+        &cb.typed,
+        &cb.sources,
+        true,
+        Budget::new(tight_impl),
+    );
+    assert_eq!(
+        ta.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        tb.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        ta.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        vec!["total_fn_type_open_row"]
+    );
+
+    // 2. Trait default methods declared in either order must keep equal type nodes,
+    // equal units, and the same answer at a tight limit between the two single-method costs.
+    let def_a = "\
+trait D[a] {
+  fn z(x: () -> Int ! {Stdout | e}) -> Int { let y: total () -> Int ! {Stdout | e} = x; 1 }
+  fn a(x: a) -> a { x }
+}
+";
+    let def_b = "\
+trait D[a] {
+  fn a(x: a) -> a { x }
+  fn z(x: () -> Int ! {Stdout | e}) -> Int { let y: total () -> Int ! {Stdout | e} = x; 1 }
+}
+";
+    let load_plain = |src: &str| {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        checked
+    };
+    let cda = load_plain(def_a);
+    let cdb = load_plain(def_b);
+    let (rda, bda) = termination::check_with_units(&cda.resolved, &cda.typed, &cda.sources, true);
+    let (rdb, bdb) = termination::check_with_units(&cdb.resolved, &cdb.typed, &cdb.sources, true);
+    assert_eq!(bda.type_nodes, bdb.type_nodes);
+    assert_eq!(bda.used, bdb.used);
+    assert_eq!(
+        rda.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        vec!["total_fn_type_open_row"]
+    );
+    assert_eq!(
+        rdb.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        vec!["total_fn_type_open_row"]
+    );
+    // `a` runs before `z` canonically; a limit between `z`'s cost (3) and `a+z` (10)
+    // must give `too_large` in both declaration orders.
+    let mid_default = bda.used / 2;
+    let tda = termination::check_with_budget(
+        &cda.resolved,
+        &cda.typed,
+        &cda.sources,
+        true,
+        Budget::new(mid_default),
+    );
+    let tdb = termination::check_with_budget(
+        &cdb.resolved,
+        &cdb.typed,
+        &cdb.sources,
+        true,
+        Budget::new(mid_default),
+    );
+    assert_eq!(
+        tda.unsupported.iter().map(|u| (u.line, u.kind)).collect::<Vec<_>>(),
+        vec![(1, "too_large")]
+    );
+    assert_eq!(
+        tdb.unsupported.iter().map(|u| (u.line, u.kind)).collect::<Vec<_>>(),
+        vec![(1, "too_large")]
+    );
+
+    // 3. Canonical first report: with two independent definitions that each get an
+    // unsupported report of different kinds, both source orders report the canonically
+    // first definition (`a_bad`) and its kind (`derived_fn_instance`) at `a_bad`'s line.
+    let shared_hdr = "type Ph[a] = Ph(Int)\nimpl Show[Ph[() -> Int]] { fn show(x) { \"p\" } }\n";
+    let fn_z = "fn z_bad(x: () -> Int ! {Stdout | e}) -> Int {\n  let y: total () -> Int ! {Stdout | e} = x\n  1\n}\n";
+    let fn_a = "fn a_bad(x: Ph[a]) -> String where Show[a] { show(x) }\n";
+    let rep_z_first = format!("{shared_hdr}{fn_z}{fn_a}");
+    let rep_a_first = format!("{shared_hdr}{fn_a}{fn_z}");
+    let cr1 = load_plain(&rep_z_first);
+    let cr2 = load_plain(&rep_a_first);
+    let (rr1, br1) = termination::check_with_units(&cr1.resolved, &cr1.typed, &cr1.sources, true);
+    let (rr2, br2) = termination::check_with_units(&cr2.resolved, &cr2.typed, &cr2.sources, true);
+    assert_eq!(br1.type_nodes, br2.type_nodes);
+    assert_eq!(br1.used, br2.used);
+    assert_eq!(rr1.unsupported.len(), 1);
+    assert_eq!(rr2.unsupported.len(), 1);
+    assert_eq!(rr1.unsupported[0].kind, "derived_fn_instance");
+    assert_eq!(rr2.unsupported[0].kind, "derived_fn_instance");
+    // `a_bad` sits on line 7 when `z_bad` comes first, and line 3 when `a_bad` comes first.
+    assert_eq!(rr1.unsupported[0].line, 7);
+    assert_eq!(rr2.unsupported[0].line, 3);
+}
+
+#[test]
 fn top_level_const_initialiser_run_does_not_constrain_plain_callers() {
     for src in [
         "let ap = { let g = (fn(k) { k() + 1 }, 0).0; let warm = g(fn() { 1 }); g }\nfn user() -> Int { ap(fn() { while false {}; 1 }) }\n",
@@ -11597,6 +11747,8 @@ fn allocation_budget_exact_boundary_and_type_nodes_scaling() {
             termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
         let used = run_b.used;
         assert!(used > 0);
+        assert_eq!(run_b.type_nodes, typed_type_nodes(&checked.typed));
+        assert_eq!(run_b.limit, unit_limit(run_b.type_nodes));
         assert_eq!(full.is_accepted(), expect_accepted);
 
         let exact = termination::check_with_budget(
@@ -11621,14 +11773,26 @@ fn allocation_budget_exact_boundary_and_type_nodes_scaling() {
         assert_eq!(under.unsupported, vec![Unsupported::new("too_large", 1)]);
     }
 
+    // Comments do not change `typed_type_nodes` or the limit, while adding typed
+    // definitions increases both. Reordering definitions leaves `typed_type_nodes` unchanged.
     let plain_src = "fn id(f: () -> Int) -> () -> Int { f }\nfn run() -> Int { id(fn() { 1 })() }\n";
     let padded_src = format!("{plain_src}// {}\n", "x".repeat(2048));
+    let swapped_src = "fn run() -> Int { id(fn() { 1 })() }\nfn id(f: () -> Int) -> () -> Int { f }\n";
+    let larger_src = format!(
+        "{plain_src}fn more(x: (Int, Bool, String)) -> (Int, Bool, String) {{ x }}\n"
+    );
     let plain = load(plain_src);
     let padded = load(&padded_src);
+    let swapped = load(swapped_src);
+    let larger = load(&larger_src);
     let t_plain = typed_type_nodes(&plain.typed);
     let t_padded = typed_type_nodes(&padded.typed);
-    assert_eq!(t_padded, t_plain);
-    assert_eq!(unit_limit(t_padded), unit_limit(t_plain));
+    let t_swapped = typed_type_nodes(&swapped.typed);
+    let t_larger = typed_type_nodes(&larger.typed);
+    assert_eq!(t_plain, t_padded);
+    assert_eq!(t_plain, t_swapped);
+    assert!(t_larger > t_plain);
+    assert!(unit_limit(t_larger) > unit_limit(t_plain));
     let (_, b_plain) =
         termination::check_with_units(&plain.resolved, &plain.typed, &plain.sources, true);
     let (_, b_padded) =
@@ -11640,7 +11804,7 @@ fn allocation_budget_exact_boundary_and_type_nodes_scaling() {
 fn allocation_budget_charges_nodes_edges_and_queued_goals() {
     use std::collections::HashMap;
     use ker::span::Span;
-    use ker::termination::goals::{meet_goals, Goal, GoalState};
+    use ker::termination::goals::{goal_proved_in_scope, meet_goals, Goal, GoalState};
     use ker::termination::graph::{Budget, EdgeWhy, Graph, QId};
     use ker::termination::qty::{QTy, QualCtx};
     use ker::termination::Unsupported;
@@ -11679,8 +11843,8 @@ fn allocation_budget_charges_nodes_edges_and_queued_goals() {
     assert!(!g.edge(b, a, EdgeWhy::Call(Span::DUMMY)));
     assert!(g.over_limit() && g.edge_count() == 1);
 
-    // Queued goals: both `meet_goals` and `search_marked_impls` charge on a plain goal
-    // that allocates no nodes or edges.
+    // Queued goals: `meet_goals`, `search_marked_impls`, and `goal_proved_in_scope`
+    // each charge one unit per popped goal.
     let goal_src = "\
 trait Tag[a] { fn tag(x: a) -> Int }
 impl Tag[() -> Int] { fn tag(f) { 1 } }
@@ -11717,6 +11881,152 @@ fn main() -> Int { 0 }
     let mut state2 = GoalState::with_budget(r, t, Budget::new(0));
     let err2 = state2.may_run_marked(r, t, tag_tr, &Ty::int()).unwrap_err();
     assert_eq!(err2, "too_large");
+
+    let scope_b = Budget::new(0);
+    assert!(!goal_proved_in_scope(r, t, tag_tr, &Ty::int(), &[], &scope_b));
+    assert!(scope_b.over_limit());
+
+    // End-to-end check that `goal_proved_in_scope` charges the pass budget on
+    // `assert d1 == d2` for a polymorphic `Dict` key chain.
+    let mut ord_src = String::from(
+        "struct K0[a] { v: a }\nimpl Ord[K0[a]] where Ord[a] { fn cmp(p, q) { Equal } }\n",
+    );
+    let depth = 12usize;
+    for i in 1..=depth {
+        ord_src.push_str(&format!(
+            "struct K{i}[a] {{ v: K{}[a] }}\nimpl Ord[K{i}[a]] where Ord[K{}[a]] {{ fn cmp(p, q) {{ Equal }} }}\n",
+            i - 1,
+            i - 1
+        ));
+    }
+    let ord_base = format!(
+        "{ord_src}fn eq_check(d1: Dict[K{depth}[a], Int], d2: Dict[K{depth}[a], Int]) -> Int where Eq[a], Ord[a] {{ 0 }}\n"
+    );
+    let ord_assert = format!(
+        "{ord_src}fn eq_check(d1: Dict[K{depth}[a], Int], d2: Dict[K{depth}[a], Int]) -> Int where Eq[a], Ord[a] {{ assert d1 == d2; assert d1 == d2; 0 }}\n"
+    );
+    let (_, _, u_base) = units_of(&ord_base);
+    let (ord_c, ord_res, u_assert) = units_of(&ord_assert);
+    assert!(ord_res.is_accepted());
+    // Two asserts each walk the depth-12 `Ord` chain in `goal_proved_in_scope`.
+    assert!(
+        u_assert >= u_base + (2 * depth) as u64,
+        "expected goal_proved_in_scope to charge per popped goal: base={u_base}, assert={u_assert}"
+    );
+    let stop_scope = termination::check_with_budget(
+        &ord_c.resolved,
+        &ord_c.typed,
+        &ord_c.sources,
+        true,
+        Budget::new(u_assert - 1),
+    );
+    assert!(stop_scope.objections.is_empty());
+    assert_eq!(stop_scope.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_enforced_through_check_entry_point() {
+    use ker::termination::{typed_type_nodes, unit_limit, Unsupported, UNITS_PER_TYPE_NODE};
+
+    // Build a small terminating program (no recursion; `while false {}` only) whose
+    // constraint graph grows quadratically in tuple width, exceeding `UNITS_PER_TYPE_NODE * T`.
+    let depth = 8usize;
+    let mut src = String::from(
+        "total fn a_obj() -> Int { while false {}; 1 }\nalias P0 = () -> Int ! {}\n",
+    );
+    for i in 1..=depth {
+        src.push_str(&format!("alias P{i} = (P{}, P{})\n", i - 1, i - 1));
+    }
+    src.push_str("fn m0(x: P0, c: Bool) -> P0 { x }\n");
+    for i in 1..=depth {
+        src.push_str(&format!(
+            "fn m{i}(x: P{i}, c: Bool) -> P{i} {{ let y = (m{p}(x.0, c), m{p}(x.1, c)); if c {{ y }} else {{ (y.1, y.0) }} }}\n",
+            p = i - 1
+        ));
+    }
+    for i in 0..4 {
+        src.push_str(&format!(
+            "fn u{i}(x: P{depth}) -> P{depth} {{ m{depth}(m{depth}(m{depth}(x, true), true), true) }}\n"
+        ));
+    }
+
+    let front = driver::load("dense.ker", &src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let expected_t = typed_type_nodes(&checked.typed);
+    let expected_limit = expected_t.saturating_mul(UNITS_PER_TYPE_NODE);
+    assert_eq!(expected_limit, unit_limit(expected_t));
+
+    let (res_units, run_b) =
+        termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+    assert_eq!(run_b.type_nodes, expected_t);
+    assert_eq!(run_b.limit, expected_limit);
+    assert!(res_units.objections.is_empty());
+    assert_eq!(res_units.unsupported, vec![Unsupported::new("too_large", 1)]);
+
+    let res = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+    assert!(res.objections.is_empty(), "expected no objection on too_large: {res:?}");
+    assert_eq!(res.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_shares_counter_with_unseen_impl_search() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // A generic `Show` chain where `show(x)` triggers an unseen-impl search only when
+    // a function-carrying `Show` impl exists in the program.
+    let depth = 50usize;
+    let mut base = String::from(
+        "struct W0[a] { v: a }\nimpl Show[W0[a]] where Show[a] { fn show(x) { \"0\" } }\n",
+    );
+    for i in 1..=depth {
+        base.push_str(&format!(
+            "struct W{i}[a] {{ v: W{p}[a] }}\nimpl Show[W{i}[a]] where Show[W{p}[a]] {{ fn show(x) {{ \"{i}\" }} }}\n",
+            p = i - 1
+        ));
+    }
+    base.push_str(&format!("fn use_show(x: W{depth}[Int]) -> String {{ show(x) }}\n"));
+    let with_marked = format!(
+        "{base}type BoxFn[a] = BoxFn(a)\nimpl Show[BoxFn[() -> Int]] {{ fn show(f) {{ \"f\" }} }}\n"
+    );
+
+    let load = |src: &str| {
+        let front = driver::load("search.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        checked
+    };
+    let c_base = load(&base);
+    let c_marked = load(&with_marked);
+    let (r_base, b_base) =
+        termination::check_with_units(&c_base.resolved, &c_base.typed, &c_base.sources, true);
+    let (r_marked, b_marked) =
+        termination::check_with_units(&c_marked.resolved, &c_marked.typed, &c_marked.sources, true);
+    assert!(r_base.is_accepted());
+    assert!(r_marked.is_accepted());
+    assert!(
+        b_marked.used >= b_base.used + depth as u64,
+        "expected unseen-impl search to charge pass budget: base={}, marked={}",
+        b_base.used,
+        b_marked.used
+    );
+
+    // Choose a limit above the graph cost (base + the single extra `Show` impl) and below
+    // graph + unseen-impl search. If `GoalState` used a separate unbounded counter, this
+    // run would stay under the limit and succeed instead of returning `too_large`.
+    let between = b_base.used + 20;
+    assert!(between < b_marked.used);
+    let stop = termination::check_with_budget(
+        &c_marked.resolved,
+        &c_marked.typed,
+        &c_marked.sources,
+        true,
+        Budget::new(between),
+    );
+    assert!(stop.objections.is_empty());
+    assert_eq!(stop.unsupported, vec![Unsupported::new("too_large", 1)]);
 }
 
 #[test]
