@@ -10090,6 +10090,69 @@ fn top_level_const_order_independence() {
 }
 
 #[test]
+fn allocation_units_are_independent_of_definition_order_in_recursive_group() {
+    use ker::termination::graph::Budget;
+
+    let n = 8usize;
+    let header = "alias RingFns[e] = (() -> Int ! e, () -> Int ! e, () -> Int ! e, () -> Int ! e)\n";
+    let build = |order: &[usize]| -> String {
+        let mut s = String::from(header);
+        for &i in order {
+            let next = (i + 1) % n;
+            s.push_str(&format!(
+                "fn step{i}(k: Int, c: Bool, x: RingFns[e]) -> RingFns[e] ! e {{ if k <= 0 {{ x }} else if c {{ step{next}(k - 1, c, (x.1, x.2, x.3, x.0)) }} else {{ step{next}(k - 1, c, x) }} }}\n"
+            ));
+        }
+        s
+    };
+
+    let forward: Vec<usize> = (0..n).collect();
+    let reversed: Vec<usize> = (0..n).rev().collect();
+    let rotated: Vec<usize> = (0..n).map(|i| (i + 3) % n).collect();
+
+    let run = |order: &[usize]| -> (bool, usize, Vec<&'static str>, u64) {
+        let src = build(order);
+        let front = driver::load("ring.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, used) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        let unsup: Vec<&'static str> = res.unsupported.iter().map(|u| u.kind).collect();
+        (res.is_accepted(), res.objections.len(), unsup, used)
+    };
+
+    let fwd = run(&forward);
+    let rev = run(&reversed);
+    let rot = run(&rotated);
+    assert!(fwd.0 && fwd.3 > 0, "expected accepted ring with positive units, got {fwd:?}");
+    assert_eq!(fwd, rev, "forward vs reversed differed: fwd={fwd:?}, rev={rev:?}");
+    assert_eq!(fwd, rot, "forward vs rotated differed: fwd={fwd:?}, rot={rot:?}");
+
+    let tight = fwd.3 / 2;
+    let run_tight = |order: &[usize]| -> (Vec<(usize, &'static str)>, u64) {
+        let src = build(order);
+        let front = driver::load("ring.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let budget = Budget::new(tight);
+        let res = termination::check_with_budget(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+            budget.clone(),
+        );
+        assert!(res.objections.is_empty());
+        let unsup = res.unsupported.iter().map(|u| (u.line, u.kind)).collect();
+        (unsup, budget.used())
+    };
+    let tf = run_tight(&forward);
+    assert_eq!(tf.0, vec![(1, "too_large")]);
+    assert_eq!(tf, run_tight(&reversed));
+    assert_eq!(tf, run_tight(&rotated));
+}
+
+#[test]
 fn top_level_const_initialiser_run_does_not_constrain_plain_callers() {
     for src in [
         "let ap = { let g = (fn(k) { k() + 1 }, 0).0; let warm = g(fn() { 1 }); g }\nfn user() -> Int { ap(fn() { while false {}; 1 }) }\n",

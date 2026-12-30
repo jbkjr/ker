@@ -12,7 +12,7 @@ pub mod sub;
 pub mod summary;
 pub mod walk;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::{Block, FnDecl, Invariant, ItemKind, LetDecl, NodeId, OpSig, PropDecl, TestDecl};
@@ -26,7 +26,7 @@ use crate::resolve::{
     ValueRef, STD_MODULE,
 };
 use crate::span::{SourceId, SourceMap, Span};
-use crate::types::{label_base, Kind, Pred, Scheme, Ty, TyCon, DIVERGE};
+use crate::types::{label_base, Kind, Pred, Scheme, Ty, TyCon, TyPrinter, DIVERGE};
 
 use goals::{
     check_proof_nets, impl_clause, meet_goals, read_builtin_assoc, read_impl_assoc, read_impl_head,
@@ -753,25 +753,50 @@ impl<'a> PassCtx<'a> {
         type_inv_defs: &HashMap<DefId, (TypeId, &'a [Invariant])>,
         impl_method_decls: &HashMap<DefId, &'a FnDecl>,
     ) -> Result<(), Unsupported> {
-        for &d in extern_defs {
+        let mut sorted_externs = extern_defs.to_vec();
+        sorted_externs.sort_by_key(|&d| (self.r.modules[self.r.def(d).module].path.as_slice(), self.r.def(d).qualified.as_str()));
+        for d in sorted_externs {
             let di = self.r.def(d);
             let span = self.r.fn_decl(d).map_or(di.span, |f| f.name_span);
             let summary = build_extern_fn_summary(self.r, self.t, d, self.line(di.source, span), self.budget.clone())?;
             if self.budget.over_limit() { return Ok(()); }
             self.summaries.insert(ValueRef::Def(d), summary);
         }
-        for scc in &self.r.graph_with_dispatch().sccs {
-            let members: Vec<WalkedDef<'a>> =
-                scc.iter().filter_map(|d| walked_defs.get(d).copied()).collect();
-            let inv_types: Vec<(DefId, TypeId, &'a [Invariant])> = scc
-                .iter()
-                .filter_map(|d| type_inv_defs.get(d).map(|&(tid, invs)| (*d, tid, invs)))
-                .collect();
-            if members.is_empty() && inv_types.is_empty() {
-                continue;
+        let dep = self.r.graph_with_dispatch();
+        let n = dep.sccs.len();
+        let mut scc_data: Vec<_> =
+            dep.sccs.iter().map(|scc| {
+                let mut ms: Vec<_> = scc.iter().filter_map(|d| walked_defs.get(d).copied()).collect();
+                ms.sort_by_key(|&w| def_order_key(self.r, w));
+                let mut invs: Vec<_> = scc.iter().filter_map(|d| type_inv_defs.get(d).map(|&(tid, i)| (*d, tid, i))).collect();
+                invs.sort_by_key(|&(d, _, _)| (self.r.modules[self.r.def(d).module].path.as_slice(), self.r.def(d).qualified.as_str()));
+                let key = ms.first().map(|&w| def_order_key(self.r, w)).or_else(|| {
+                    invs.first().map(|&(d, _, _)| (self.r.modules[self.r.def(d).module].path.as_slice(), 6, self.r.def(d).qualified.as_str(), 0))
+                });
+                (ms, invs, key)
+            }).collect();
+        let (mut dependents, mut in_degree) = (vec![Vec::new(); n], vec![0usize; n]);
+        for (i, scc) in dep.sccs.iter().enumerate() {
+            let mut seen = HashSet::new();
+            for &d in scc {
+                for &callee in dep.calls.get(d.index()).into_iter().flatten() {
+                    let c = dep.scc_of[callee.index()];
+                    if c != i && seen.insert(c) { dependents[c].push(i); in_degree[i] += 1; }
+                }
             }
-            self.analyze_scc(&members, &inv_types)?;
-            if self.budget.over_limit() || !self.out.unsupported.is_empty() { return Ok(()); }
+        }
+        let mut ready: BTreeSet<(Option<DefOrderKey<'a>>, usize)> =
+            (0..n).filter(|&i| in_degree[i] == 0).map(|i| (scc_data[i].2, i)).collect();
+        while let Some((_, i)) = ready.pop_first() {
+            let (members, inv_types, _) = &mut scc_data[i];
+            if !members.is_empty() || !inv_types.is_empty() {
+                self.analyze_scc(members, inv_types)?;
+                if self.budget.over_limit() || !self.out.unsupported.is_empty() { return Ok(()); }
+            }
+            for &caller in &dependents[i] {
+                in_degree[caller] -= 1;
+                if in_degree[caller] == 0 { ready.insert((scc_data[caller].2, caller)); }
+            }
         }
         self.check_entry_goals()?;
         if !self.out.unsupported.is_empty() {
@@ -779,17 +804,23 @@ impl<'a> PassCtx<'a> {
         }
         self.check_entry_throws()?;
         if self.budget.over_limit() || !self.out.unsupported.is_empty() { return Ok(()); }
-        for imp in &self.r.impls {
-            if is_library_module(&self.r.modules[imp.module]) {
-                continue;
-            }
+        let mut user_impls: Vec<_> = self.r.impls.iter()
+            .filter(|imp| !is_library_module(&self.r.modules[imp.module]))
+            .map(|imp| {
+                let head = self.t.impl_heads.get(&imp.id)
+                    .map(|sc| TyPrinter::new(self.r, &self.t.subst).qualified().ty(&sc.ty)).unwrap_or_default();
+                ((self.r.modules[imp.module].path.as_slice(), imp.trait_id.map_or("", |tr| self.r.trait_(tr).name.as_str()), head), imp)
+            }).collect();
+        user_impls.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (_, imp) in user_impls {
             self.analyze_impl(imp, impl_method_decls)?;
             if self.budget.over_limit() || !self.out.unsupported.is_empty() { return Ok(()); }
         }
-        for tr in &self.r.traits {
-            if is_library_module(&self.r.modules[tr.module]) {
-                continue;
-            }
+        let mut user_traits: Vec<_> = self.r.traits.iter()
+            .filter(|tr| !is_library_module(&self.r.modules[tr.module]))
+            .collect();
+        user_traits.sort_by_key(|tr| (self.r.modules[tr.module].path.as_slice(), tr.name.as_str()));
+        for tr in user_traits {
             self.analyze_default_bodies(tr)?;
             if self.budget.over_limit() || !self.out.unsupported.is_empty() { return Ok(()); }
         }
@@ -1165,15 +1196,17 @@ impl<'a> PassCtx<'a> {
             impl_trait: tr,
             head_sc,
         };
-        for (method_name, d) in &imp.methods {
-            let d = *d;
+        let mut methods: Vec<(&str, DefId)> =
+            imp.methods.iter().map(|(name, d)| (name.as_str(), *d)).collect();
+        methods.sort_by_key(|&(name, _)| name);
+        for (method_name, d) in methods {
             let di = self.r.def(d);
             let f = impl_method_decls[&d];
             let method_line = self.line(di.source, f.name_span);
             let mi = ti
                 .methods
                 .iter()
-                .position(|m| m.name == *method_name)
+                .position(|m| m.name == method_name)
                 .ok_or_else(|| Unsupported::new("missing_trait_method", method_line))?
                 as u32;
             let ms = self
@@ -1226,6 +1259,21 @@ impl<'a> PassCtx<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// Canonical order key for a walked definition that does not depend on source
+/// position or `DefId` numbering.
+type DefOrderKey<'a> = (&'a [String], u8, &'a str, u32);
+
+fn def_order_key<'a>(r: &'a Resolved, walked: WalkedDef<'a>) -> DefOrderKey<'a> {
+    match walked {
+        WalkedDef::Fn(d, _) => (r.modules[r.def(d).module].path.as_slice(), 0, r.def(d).qualified.as_str(), 0),
+        WalkedDef::Let(d, _) => (r.modules[r.def(d).module].path.as_slice(), 1, r.def(d).qualified.as_str(), 0),
+        WalkedDef::Test(d, td) => (r.modules[r.def(d).module].path.as_slice(), 2, td.name.as_str(), 0),
+        WalkedDef::Prop(d, pd) => (r.modules[r.def(d).module].path.as_slice(), 3, pd.name.as_str(), 0),
+        WalkedDef::ImplMethod { def: d, .. } => (r.modules[r.def(d).module].path.as_slice(), 4, r.def(d).qualified.as_str(), 0),
+        WalkedDef::TraitDefault { tr, mi, .. } => (r.modules[tr.module].path.as_slice(), 5, tr.name.as_str(), mi),
     }
 }
 

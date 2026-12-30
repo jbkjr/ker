@@ -17,7 +17,7 @@ use crate::infer::{
 };
 use crate::resolve::{Resolved, UseAt};
 use crate::span::{SourceId, SourceMap, Span};
-use crate::types::{Kind, Pred, Scheme, Ty, TyCon};
+use crate::types::{Kind, Pred, Scheme, Ty, TyCon, TyPrinter};
 
 use super::graph::{Budget, EdgeWhy, Graph, QId};
 use super::qty::{
@@ -1809,6 +1809,7 @@ fn enqueue_impls(
     adt: Option<TypeId>,
     work: &mut VecDeque<(TraitId, Ty, bool)>,
 ) -> bool {
+    let mut matching = Vec::new();
     for imp in &r.impls {
         if imp.trait_id != Some(tr) {
             continue;
@@ -1823,10 +1824,18 @@ fn enqueue_impls(
             return true;
         }
         if let Some(head_sc) = head_sc {
-            let rigids = head_var_rigids(&head_sc.kinds);
-            for (bt, bty) in impl_scheme_type_goals(t, imp.id, &rigids) {
-                work.push_back((bt, bty, false));
-            }
+            matching.push((imp, head_sc));
+        }
+    }
+    if matching.len() > 1 {
+        matching.sort_by_key(|&(imp, sc)| {
+            (r.modules[imp.module].path.as_slice(), TyPrinter::new(r, &t.subst).qualified().ty(&sc.ty))
+        });
+    }
+    for (imp, head_sc) in matching {
+        let rigids = head_var_rigids(&head_sc.kinds);
+        for (bt, bty) in impl_scheme_type_goals(t, imp.id, &rigids) {
+            work.push_back((bt, bty, false));
         }
     }
     false
@@ -2000,7 +2009,9 @@ fn search_marked_impls(
                         }
                     });
                     reached_var_adts.extend(unknown);
-                    for u in reached_var_adts {
+                    let mut adts: Vec<TypeId> = reached_var_adts.into_iter().collect();
+                    adts.sort_by_key(|&u| (r.modules[r.ty(u).module].path.as_slice(), r.ty(u).name.as_str()));
+                    for u in adts {
                         if enqueue_impls(r, t, marked, field_tr, Some(u), &mut work) {
                             return Ok(true);
                         }
