@@ -5,6 +5,7 @@
 
 pub mod goals;
 pub mod graph;
+pub mod id_ty;
 pub mod judge;
 pub mod qty;
 pub mod solve;
