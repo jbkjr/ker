@@ -2846,7 +2846,7 @@ pub fn any_diverge_label_in_typed(t: &Typed) -> bool {
                 other => zonked_has_div(other.subject()),
             })
     };
-    // Visit every entry in a map before returning so every entry is read alike.
+    /// Reads every entry whether or not one has matched, so the bytes asked for do not depend on the map's order.
     fn any_all<I: Iterator<Item = bool>>(iter: I) -> bool {
         iter.fold(false, |acc, hit| hit | acc)
     }

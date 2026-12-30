@@ -18024,38 +18024,123 @@ fn contracts_not_walked_local_fn_order_keeps_peak_equal_across_runs() {
 #[test]
 fn any_diverge_label_in_typed_byte_counts_are_independent_of_map_order() {
     use std::collections::HashMap;
-    use ker::ids::DefId;
+    use std::hash::Hash;
+    use ker::ast::NodeId;
+    use ker::ids::{DefId, ImplId, TraitId, TypeId};
+    use ker::infer::{
+        By, ProofStep, Reach, Role, SiteProof, Typed, WhereKey, WrittenBound, WrittenKey,
+        WrittenMethod, WrittenRow, WrittenTy,
+    };
+    use ker::resolve::UseAt;
+    use ker::span::Span;
     use ker::termination::Unsupported;
     use ker::types::{Scheme, Ty, DIVERGE};
 
-    let src = "fn main() -> Int { 0 }\n";
-    let front = driver::load("div_order.ker", src, &driver::no_loader);
-    let mut checked = driver::check_labels_off(front);
-    assert!(checked.ok(), "{}", checked.render());
-
-    let div_ty = Ty::RowExt(DIVERGE.into(), vec![], Box::new(Ty::RowEmpty));
-    checked.typed.schemes.insert(
-        DefId(u32::MAX),
-        Scheme { kinds: vec![], names: vec![], ty: div_ty, bounds: vec![], preds: vec![] },
-    );
-
-    let entries: Vec<_> = checked.typed.schemes.iter().map(|(&k, v)| (k, v.clone())).collect();
-    let mut runs = Vec::with_capacity(10);
-    for _ in 0..10 {
-        let rebuilt: HashMap<_, _> = entries.iter().cloned().collect();
-        checked.typed.schemes = rebuilt;
-        let (res, run) = termination::check_with_units(
-            &checked.resolved,
-            &checked.typed,
-            &checked.sources,
-            true,
-        );
-        assert_eq!(res.unsupported, vec![Unsupported::new("leftover_diverge", 0)]);
-        runs.push((run.used, run.requested, run.peak));
+    fn scheme(ty: Ty) -> Scheme {
+        Scheme { kinds: vec![], names: vec![], ty, bounds: vec![], preds: vec![] }
     }
-    let first = runs[0];
-    assert!(
-        runs.iter().all(|&r| r == first),
-        "expected equal counts across ten map orders, got {runs:?}"
-    );
+    fn wrow(ty: Ty) -> WrittenRow {
+        WrittenRow { labels: vec![], has_diverge: false, tail: Some(ty) }
+    }
+    fn wbound(ty: Ty) -> WrittenBound {
+        WrittenBound {
+            tr: TraitId(0),
+            ty,
+            written: WrittenTy::Infer,
+            span: Span::DUMMY,
+            equations: vec![],
+        }
+    }
+    fn wmethod(ty: Ty) -> WrittenMethod {
+        WrittenMethod {
+            params: vec![],
+            ret: WrittenTy::Opaque(ty),
+            row: None,
+            is_total: false,
+        }
+    }
+    fn proof(ty: Ty) -> SiteProof {
+        SiteProof {
+            def: None,
+            default: None,
+            steps: vec![ProofStep {
+                tr: TraitId(0),
+                by: By::Index(ty),
+                role: Role::Dict,
+                reach: Reach::Root,
+            }],
+        }
+    }
+    fn seed_and_rebuild<K: Eq + Hash + Clone, V: Clone>(
+        map: &mut HashMap<K, V>,
+        mut mk_key: impl FnMut(u32) -> K,
+        mut mk_val: impl FnMut(Ty) -> V,
+        init: bool,
+    ) {
+        if init {
+            let div_ty = Ty::RowExt(DIVERGE.into(), vec![], Box::new(Ty::RowEmpty));
+            map.insert(mk_key(0), mk_val(div_ty));
+            for k in 1..=12u32 {
+                let ty = Ty::Tuple(vec![Ty::int(); 16 * k as usize]);
+                map.insert(mk_key(k), mk_val(ty));
+            }
+        }
+        let entries: Vec<_> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        *map = entries.into_iter().collect();
+    }
+
+    // Table covering all twenty allocating map scans in `any_diverge_label_in_typed`.
+    // Each entry places one `Diverge` label and twelve unequal-size non-label entries
+    // in that map alone, leaving all earlier maps free of `Diverge`.
+    let cases: [(&str, fn(&mut Typed, bool)); 20] = [
+        ("schemes", |t, init| seed_and_rebuild(&mut t.schemes, |k| DefId(u32::MAX - k), scheme, init)),
+        ("prop_collections", |t, init| seed_and_rebuild(&mut t.prop_collections, |k| DefId(u32::MAX - k), |ty| vec![ty], init)),
+        ("local_fn_schemes", |t, init| seed_and_rebuild(&mut t.local_fn_schemes, |k| NodeId(u32::MAX - k), scheme, init)),
+        ("generic_vars", |t, init| seed_and_rebuild(&mut t.generic_vars, |k| DefId(u32::MAX - k), |ty| vec![ty], init)),
+        ("default_generic_vars", |t, init| seed_and_rebuild(&mut t.default_generic_vars, |k| (TraitId(u32::MAX), k), |ty| vec![ty], init)),
+        ("invariant_vars", |t, init| seed_and_rebuild(&mut t.invariant_vars, |k| TypeId(u32::MAX - k), |ty| vec![ty], init)),
+        ("fn_rows", |t, init| seed_and_rebuild(&mut t.fn_rows, |k| DefId(u32::MAX - k), |ty| ty, init)),
+        ("written_types", |t, init| seed_and_rebuild(&mut t.written_types, |k| WrittenKey::FnRet(NodeId(u32::MAX - k)), WrittenTy::Opaque, init)),
+        ("written_rows", |t, init| seed_and_rebuild(&mut t.written_rows, |k| WrittenKey::FnRow(NodeId(u32::MAX - k)), wrow, init)),
+        ("written_where", |t, init| seed_and_rebuild(&mut t.written_where, |k| WhereKey::Fn(NodeId(u32::MAX - k)), |ty| vec![wbound(ty)], init)),
+        ("written_methods", |t, init| seed_and_rebuild(&mut t.written_methods, |k| (TraitId(u32::MAX), k), wmethod, init)),
+        ("written_impl_heads", |t, init| seed_and_rebuild(&mut t.written_impl_heads, |k| ImplId(u32::MAX - k), WrittenTy::Opaque, init)),
+        ("written_impl_assoc", |t, init| seed_and_rebuild(&mut t.written_impl_assoc, |k| (ImplId(u32::MAX), format!("k{k}")), WrittenTy::Opaque, init)),
+        ("extra_inst_args", |t, init| seed_and_rebuild(&mut t.extra_inst_args, |k| NodeId(u32::MAX - k), |ty| vec![ty], init)),
+        ("local_insts", |t, init| seed_and_rebuild(&mut t.local_insts, |k| NodeId(u32::MAX - k), |ty| vec![ty], init)),
+        ("for_items", |t, init| seed_and_rebuild(&mut t.for_items, |k| NodeId(u32::MAX - k), |ty| ty, init)),
+        ("method_schemes", |t, init| seed_and_rebuild(&mut t.method_schemes, |k| (TraitId(u32::MAX), k), scheme, init)),
+        ("impl_heads", |t, init| seed_and_rebuild(&mut t.impl_heads, |k| ImplId(u32::MAX - k), scheme, init)),
+        ("throw_conversions", |t, init| seed_and_rebuild(&mut t.throw_conversions, |k| NodeId(u32::MAX - k), |ty| vec![ty], init)),
+        ("proofs", |t, init| seed_and_rebuild(&mut t.proofs, |k| (NodeId(u32::MAX - k), UseAt::Expr), proof, init)),
+    ];
+
+    let src = "fn main() -> Int { 0 }\n";
+    for (name, update_map) in cases {
+        let front = driver::load("div_order.ker", src, &driver::no_loader);
+        let mut checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{name}: {}", checked.render());
+
+        let mut runs = Vec::with_capacity(10);
+        for i in 0..10 {
+            update_map(&mut checked.typed, i == 0);
+            let (res, run) = termination::check_with_units(
+                &checked.resolved,
+                &checked.typed,
+                &checked.sources,
+                true,
+            );
+            assert_eq!(
+                res.unsupported,
+                vec![Unsupported::new("leftover_diverge", 0)],
+                "{name}: expected leftover_diverge"
+            );
+            runs.push((run.used, run.requested, run.peak));
+        }
+        let first = runs[0];
+        assert!(
+            runs.iter().all(|&r| r == first),
+            "{name}: expected equal counts across ten map orders, got {runs:?}"
+        );
+    }
 }
