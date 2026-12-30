@@ -12854,6 +12854,43 @@ fn use_tag() -> Int { tag(1) }
 }
 
 #[test]
+fn allocation_budget_too_large_in_effect_law_eq_check_reports_once_at_line_one() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    let src = "\
+type Boxed[a] = Boxed(a)
+type PlainTag = PlainTag(Int)
+impl Eq[Boxed[() -> Int]] { fn eq(a, b) { true } }
+impl Eq[PlainTag] { fn eq(a, b) { true } }
+effect Tick {
+  tick() -> Int
+  law first() { tick() } == { tick() }
+  law second() { tick() } == { tick() }
+}
+fn run(body: () -> a ! {Tick | e}) -> a ! e {
+  handle body() { tick() => resume(1) }
+}
+test laws Tick for run
+";
+    let front = driver::load("law_eq_stop.ker", src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    // Spending the budget inside the effect-law `Eq` check stops with one `too_large` at line 1
+    // rather than reporting one per law line.
+    let stop = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(0),
+    );
+    assert!(stop.objections.is_empty());
+    assert_eq!(stop.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
 fn allocation_budget_enforces_byte_requested_and_peak_limits() {
     use ker::termination::graph::Budget;
     use ker::termination::Unsupported;

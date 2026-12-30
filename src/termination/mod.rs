@@ -614,6 +614,15 @@ fn check_with_budget_body(
                     break;
                 }
                 Ok(false) => {}
+                Err("too_large") => {
+                    return (
+                        CheckResult {
+                            objections: Vec::new(),
+                            unsupported: vec![Unsupported::new("too_large", 1)],
+                        },
+                        0,
+                    );
+                }
                 Err(kind) => {
                     law_report = Some(kind);
                     break;
