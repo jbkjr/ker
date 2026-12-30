@@ -1212,6 +1212,7 @@ fn derived_parts(
 fn enqueue_given_goals(
     r: &Resolved,
     from_tr: TraitId,
+    from_derived: bool,
     gives_assoc: &[(TraitId, &str)],
     work: &mut VecDeque<WorkGoal>,
     g: &mut Graph,
@@ -1235,7 +1236,7 @@ fn enqueue_given_goals(
                 at: given_at.clone(),
                 assoc,
                 written_carries: false,
-                from_derived: false,
+                from_derived,
             });
         }
     }
@@ -1532,7 +1533,14 @@ pub fn meet_goals(
                     }
                 }
 
-                enqueue_given_goals(ctx.r, goal.tr, &gives_assoc, &mut work, g, |name, g| {
+                enqueue_given_goals(
+                    ctx.r,
+                    goal.tr,
+                    goal.from_derived,
+                    &gives_assoc,
+                    &mut work,
+                    g,
+                    |name, g| {
                     let raw_assoc_ty = ctx
                         .t
                         .impl_assoc
@@ -1638,7 +1646,14 @@ pub fn meet_goals(
                     }
                 }
 
-                enqueue_given_goals(ctx.r, goal.tr, &gives_assoc, &mut work, g, |name, g| {
+                enqueue_given_goals(
+                    ctx.r,
+                    goal.tr,
+                    goal.from_derived,
+                    &gives_assoc,
+                    &mut work,
+                    g,
+                    |name, g| {
                     let ty = builtin_assoc(ctx.r, goal.tr, name, &goal_ty)
                         .ok_or_else(|| Unsupported::new("missing_builtin_assoc", ctx.line))?;
                     let ty = zonk_ty(ctx.t, &ty);

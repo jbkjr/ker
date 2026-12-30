@@ -11282,6 +11282,31 @@ impl Show[Box1[a]] where Give[a, Out = total () -> Int] { fn show(x) { let Box1(
 total fn go() -> String { show([Box1(1)]) }
 ";
     assert_eq!(reports(hidden_where), [("derived_fn_instance", 8)]);
+
+    // Carrying `where` clause on a given `Iterator` impl reached behind a derived instance.
+    let hidden_given_where = "\
+total fn ok() -> Int { 1 }
+trait Give[a] { type Out
+  total fn give(x: a) -> Out }
+impl Give[Int] { type Out = total () -> Int
+  fn give(x) { ok } }
+type Bag = Bag(Int)
+type BagIt = BagIt(Int)
+impl Iterator[BagIt] where Give[Int, Out = total () -> Int] {
+  type Item = Int
+  fn next(self) { let _ = give(1)(); None }
+}
+impl Iterable[Bag] {
+  type Item = Int
+  type Iter = BagIt
+  fn iter(self) { BagIt(0) }
+}
+impl Show[Bag] where Iterable[Bag] {
+  fn show(x) { let _ = iter(x); \"b\" }
+}
+total fn go() -> String { show([Bag(1)]) }
+";
+    assert_eq!(reports(hidden_given_where), [("derived_fn_instance", 20)]);
 }
 
 #[test]
