@@ -25,7 +25,10 @@ use super::qty::{
     QTy, QualCtx, UseArgs,
 };
 use super::sub::sub;
-use super::{impl_order_key, is_library_def, is_library_module, module_key, Unsupported};
+use super::{
+    impl_order_key, is_library_def, is_library_module, module_key, scheme_goal_order_key,
+    Unsupported,
+};
 
 /// A trait that must hold of a type at a use. `at` is the type as it stands
 /// there; `assoc` gives, for each associated type of `tr` that the scheme
@@ -464,9 +467,15 @@ struct SchemeGoalEntry<'a> {
     assoc: Option<(&'a str, &'a Ty)>,
 }
 
-/// List every goal a scheme asks for: its bounds, its trait predicates, and
-/// the owners and equations of its associated-type predicates.
-fn scheme_goal_entries(sc: &Scheme) -> impl Iterator<Item = SchemeGoalEntry<'_>> {
+/// List every goal a scheme asks for in canonical order: its bounds, its trait
+/// predicates, and the owners and equations of its associated-type predicates,
+/// sorted by `(trait module, trait name, canonical subject type, assoc name,
+/// canonical assoc value)` via [`scheme_goal_order_key`].
+fn scheme_goal_entries<'a>(
+    r: &Resolved,
+    t: &Typed,
+    sc: &'a Scheme,
+) -> Vec<SchemeGoalEntry<'a>> {
     let bounds = sc.bounds.iter().map(|(tr, bty)| SchemeGoalEntry {
         tr: *tr,
         subject: bty,
@@ -486,14 +495,24 @@ fn scheme_goal_entries(sc: &Scheme) -> impl Iterator<Item = SchemeGoalEntry<'_>>
         | Pred::Send(_)
         | Pred::Data(_) => None,
     });
-    bounds.chain(preds)
+    let mut entries: Vec<SchemeGoalEntry<'a>> = bounds.chain(preds).collect();
+    if entries.len() > 1 {
+        let key_of = scheme_goal_order_key(r, t, sc);
+        let mut keyed: Vec<_> = entries
+            .into_iter()
+            .map(|e| (key_of(e.tr, e.subject, e.assoc), e))
+            .collect();
+        keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
+        entries = keyed.into_iter().map(|(_, e)| e).collect();
+    }
+    entries
 }
 
 /// Whether a scheme's own bounds or equations name a function type or an
 /// effect-row argument before any argument of a use is put in, with types
 /// settled through `Typed.subst`.
 pub fn names_fn_in_bounds(r: &Resolved, t: &Typed, sc: &Scheme) -> bool {
-    scheme_goal_entries(sc).any(|entry| {
+    scheme_goal_entries(r, t, sc).into_iter().any(|entry| {
         ty_carries_fn(r, t, entry.subject)
             || entry.assoc.is_some_and(|(_, val)| ty_carries_fn(r, t, val))
     })
@@ -566,7 +585,8 @@ fn link_duplicate_goals(
     ctx: &QualCtx<'_>,
     g: &mut Graph,
 ) -> Result<(), Unsupported> {
-    let mut buckets: HashMap<(TraitId, Ty), Vec<usize>> = HashMap::new();
+    let mut bucket_index: HashMap<(TraitId, Ty), usize> = HashMap::new();
+    let mut buckets: Vec<Vec<usize>> = Vec::new();
     for (i, (goal, wty)) in goals.iter().zip(written_tys).enumerate() {
         for pos_a in 0..goal.assoc.len() {
             let (na, ta, qa) = &goal.assoc[pos_a];
@@ -576,9 +596,15 @@ fn link_duplicate_goals(
                 }
             }
         }
-        buckets.entry(clause_goal_key(goal.tr, wty)).or_default().push(i);
+        let key = clause_goal_key(goal.tr, wty);
+        let idx = *bucket_index.entry(key).or_insert_with(|| {
+            let idx = buckets.len();
+            buckets.push(Vec::new());
+            idx
+        });
+        buckets[idx].push(i);
     }
-    for indices in buckets.values() {
+    for indices in &buckets {
         if indices.len() < 2 {
             continue;
         }
@@ -680,7 +706,7 @@ pub fn scheme_goals(
     let mut sc_bound_buckets: HashMap<(TraitId, Ty), Vec<Ty>> = HashMap::new();
     let mut sc_eq_buckets: EqBuckets<'_> = HashMap::new();
     if let Some(sc) = clause.scheme {
-        for entry in scheme_goal_entries(sc) {
+        for entry in scheme_goal_entries(ctx.r, ctx.t, sc) {
             let subj = zonk_ty(ctx.t, entry.subject);
             let key = (entry.tr, identity(&subj));
             match entry.assoc {
@@ -854,7 +880,7 @@ pub fn scheme_goals(
             })
         };
 
-        for entry in scheme_goal_entries(sc) {
+        for entry in scheme_goal_entries(ctx.r, ctx.t, sc) {
             let bty_z = zonk_ty(ctx.t, entry.subject);
             let bty_key = clause_goal_key(entry.tr, &bty_z);
             match entry.assoc {
@@ -1706,7 +1732,7 @@ pub fn meet_goals(
                             }
                         }
                     }
-                    for (bt, bty) in impl_scheme_type_goals(ctx.t, imp, &imp_args) {
+                    for (bt, bty) in impl_scheme_type_goals(ctx.r, ctx.t, imp, &imp_args) {
                         match state.may_run_marked(ctx.r, ctx.t, bt, &bty) {
                             Ok(true) => {
                                 return Err(Unsupported::new("derived_fn_instance", ctx.line))
@@ -1902,7 +1928,7 @@ fn head_var_rigids(kinds: &[Kind]) -> Vec<Ty> {
 /// scope while walking its body.
 pub fn scheme_scope_bounds(r: &Resolved, t: &Typed, sc: &Scheme, gvs: &[Ty]) -> Vec<(TraitId, Ty)> {
     let mut out = Vec::new();
-    for entry in scheme_goal_entries(sc) {
+    for entry in scheme_goal_entries(r, t, sc) {
         let subj = zonk_ty(t, &zonk_ty(t, entry.subject).instantiate(gvs));
         for tr in with_supers(r, entry.tr) {
             out.push((tr, subj.clone()));
@@ -1968,7 +1994,7 @@ pub fn goal_proved_in_scope(
         }
         match answer(r, t, cur_tr, &cur_ty) {
             Some(Answer::Impl(imp, args)) => {
-                for (bt, bty) in impl_scheme_type_goals(t, imp, &args) {
+                for (bt, bty) in impl_scheme_type_goals(r, t, imp, &args) {
                     work.push_back((bt, bty));
                 }
             }
@@ -1985,11 +2011,17 @@ pub fn goal_proved_in_scope(
 
 /// Every goal of `imp`'s own scheme at `args`: its bounds, trait predicates,
 /// and equation owners.
-fn impl_scheme_type_goals(t: &Typed, imp: ImplId, args: &[Ty]) -> Vec<(TraitId, Ty)> {
+fn impl_scheme_type_goals(
+    r: &Resolved,
+    t: &Typed,
+    imp: ImplId,
+    args: &[Ty],
+) -> Vec<(TraitId, Ty)> {
     let Some(head_sc) = t.impl_heads.get(&imp) else {
         return Vec::new();
     };
-    scheme_goal_entries(head_sc)
+    scheme_goal_entries(r, t, head_sc)
+        .into_iter()
         .map(|entry| (entry.tr, zonk_ty(t, &zonk_ty(t, entry.subject).instantiate(args))))
         .collect()
 }
@@ -2035,7 +2067,7 @@ fn enqueue_impls(
     }
     for (imp, head_sc) in matching {
         let rigids = head_var_rigids(&head_sc.kinds);
-        for (bt, bty) in impl_scheme_type_goals(t, imp.id, &rigids) {
+        for (bt, bty) in impl_scheme_type_goals(r, t, imp.id, &rigids) {
             work.push_back((bt, bty, false));
         }
     }
@@ -2209,7 +2241,7 @@ fn search_marked_impls(
                     if marked.contains(imp) {
                         return Ok(true);
                     }
-                    for (bt, bty) in impl_scheme_type_goals(t, *imp, args) {
+                    for (bt, bty) in impl_scheme_type_goals(r, t, *imp, args) {
                         work.push_back((bt, bty, proved));
                     }
                     for (given_tr, assoc_name) in assoc_gives(r, tr) {

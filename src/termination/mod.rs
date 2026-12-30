@@ -1776,12 +1776,61 @@ pub(crate) struct ImplOrderKey {
     head: Option<CanonTy>,
 }
 
+/// Canonical sort key for a trait, independent of `TraitId` numbering.
+fn trait_order_key(r: &Resolved, tr: TraitId) -> (OwnedModuleKey, String) {
+    let ti = r.trait_(tr);
+    (owned_module_key(&r.modules[ti.module]), ti.name.clone())
+}
+
+/// Canonical sort key for one bound or associated-type entry of a [`Scheme`]:
+/// trait `(module, name)`, subject structural key (with the scheme's own
+/// quantified parameters normalized by first appearance in `sc.ty`), and
+/// associated-type name (plus value structural key when present).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SchemeGoalOrderKey {
+    trait_key: (OwnedModuleKey, String),
+    subject: CanonTy,
+    assoc_name: Option<String>,
+    assoc_val: Option<CanonTy>,
+}
+
+/// Build a canonical key closure for goal entries of `sc`, seeding `Gen`
+/// numbering from `sc.ty` so bounds on distinct parameters of the same trait
+/// keep a stable order independent of `Gen` id assignment.
+pub(crate) fn scheme_goal_order_key<'a>(
+    r: &'a Resolved,
+    t: &'a Typed,
+    sc: &'a Scheme,
+) -> impl Fn(TraitId, &Ty, Option<(&str, &Ty)>) -> SchemeGoalOrderKey + 'a {
+    let mut base = CanonTyCtx {
+        r,
+        subst: &t.subst,
+        vars: HashMap::new(),
+        rigids: HashMap::new(),
+        gens: HashMap::new(),
+    };
+    let _ = base.build(&sc.ty, false);
+    let base_gens = base.gens;
+    move |tr, subject, assoc| {
+        let mut ctx = CanonTyCtx {
+            r,
+            subst: &t.subst,
+            vars: HashMap::new(),
+            rigids: HashMap::new(),
+            gens: base_gens.clone(),
+        };
+        let subject = ctx.build(subject, false);
+        let (assoc_name, assoc_val) = match assoc {
+            Some((name, val)) => (Some(name.to_string()), Some(ctx.build(val, false))),
+            None => (None, None),
+        };
+        SchemeGoalOrderKey { trait_key: trait_order_key(r, tr), subject, assoc_name, assoc_val }
+    }
+}
+
 pub(crate) fn impl_order_key(r: &Resolved, t: &Typed, imp: &ImplInfo) -> ImplOrderKey {
     let impl_module = owned_module_key(&r.modules[imp.module]);
-    let trait_key = imp.trait_id.map(|tr| {
-        let ti = r.trait_(tr);
-        (owned_module_key(&r.modules[ti.module]), ti.name.clone())
-    });
+    let trait_key = imp.trait_id.map(|tr| trait_order_key(r, tr));
     let head = t.impl_heads.get(&imp.id).map(|sc| canonical_ty_key(r, &t.subst, &sc.ty));
     ImplOrderKey { impl_module, trait_key, head }
 }

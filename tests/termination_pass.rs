@@ -11903,6 +11903,44 @@ fn unseen_impl_search_charges_derived_payload_walk_to_budget() {
 }
 
 #[test]
+fn inferred_scheme_bounds_are_met_in_canonical_order() {
+    // Two mutually recursive functions whose inferred bounds come from two
+    // different traits are met in canonical order regardless of definition order.
+    let header = "\
+type W[t] = W(t)
+impl Show[W[() -> Int]] { fn show(x) { \"w\" } }
+type Nest[a] = NLeaf(a) | NStep(Nest[(a, a)])
+trait Alpha[a] { total fn alpha(x: a) -> Int }
+trait Beta[a] { total fn beta(x: a) -> Int }
+trait BetaStep[a] { total fn beta_step(x: a) -> Int }
+impl Alpha[a] where Show[a] { fn alpha(x) { 1 } }
+impl BetaStep[a] where Show[a] { fn beta_step(x) { 1 } }
+impl Beta[a] where BetaStep[a] { fn beta(x) { beta_step(x) } }
+";
+    let fn_f = "fn f(x, n: Int) -> Int { if n <= 0 { alpha(x) } else { g(x, n - 1) } }\n";
+    let fn_g = "fn g(x, n: Int) -> Int { if n <= 0 { beta(x) } else { f(x, n - 1) } }\n";
+    let caller = "fn call_both() -> Int { f(NLeaf(W(fn() { 1 })), 1) }\n";
+
+    let run = |src: &str| {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, budget) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        let kinds: Vec<_> = res.unsupported.iter().map(|u| (u.kind, u.line)).collect();
+        (kinds, budget.used)
+    };
+
+    let fg = format!("{header}{fn_f}{fn_g}{caller}");
+    let gf = format!("{header}{fn_g}{fn_f}{caller}");
+    let (kinds_fg, units_fg) = run(&fg);
+    let (kinds_gf, units_gf) = run(&gf);
+    assert_eq!(kinds_fg, vec![("derived_fn_instance", 12)]);
+    assert_eq!(kinds_fg, kinds_gf);
+    assert_eq!(units_fg, units_gf);
+}
+
+#[test]
 fn allocation_budget_small_limit_returns_only_too_large_at_line_one() {
     use ker::termination::graph::Budget;
     use ker::termination::Unsupported;
