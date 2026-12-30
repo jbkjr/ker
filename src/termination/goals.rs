@@ -2685,12 +2685,18 @@ pub fn check_proof_nets(
         UseAt::Place => 2,
     };
 
-    let mut candidates = Vec::new();
+    let mut met_entries = Vec::with_capacity(state.met_proofs.len());
     for (key, met) in &state.met_proofs {
         let Some(sp) = t.proofs.get(key) else { continue };
         let (owner_key, owner_start) = super::proof_owner_order_key(r, sp);
         let rel_offset = met.span.start.saturating_sub(owner_start);
         let at_tag = use_at_tag(key.1);
+        met_entries.push(((owner_key, rel_offset, at_tag, key.0.0), met, sp));
+    }
+    met_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let mut candidates = Vec::new();
+    for ((owner_key, rel_offset, at_tag, node_id), met, sp) in met_entries {
         let line = sources.get(met.source).line(met.span.start);
         for (step_idx, st) in sp.steps.iter().enumerate() {
             if let By::Impl(imp, ty) = &st.by {
@@ -2700,7 +2706,7 @@ pub fn check_proof_nets(
                     candidates.push((
                         (owner_key, rel_offset, at_tag, step_idx, imp_key, ty_key),
                         line,
-                        key.0.0,
+                        node_id,
                         *imp,
                         ty.clone(),
                         st.reach,
@@ -2736,12 +2742,25 @@ pub fn check_proof_nets(
         .map(|((line, _), kind)| Unsupported::new(kind, line))
         .collect();
 
-    let mut unmet_entries = Vec::new();
-    for (key, sp) in &t.proofs {
-        if !proof_in_program(r, sp) || state.met_proofs.contains_key(key) {
-            continue;
+    let unmet_count = t
+        .proofs
+        .iter()
+        .filter(|(key, sp)| proof_in_program(r, sp) && !state.met_proofs.contains_key(*key))
+        .count();
+    let mut unmet_raw = Vec::with_capacity(unmet_count);
+    if unmet_count > 0 {
+        for (key, sp) in &t.proofs {
+            if !proof_in_program(r, sp) || state.met_proofs.contains_key(key) {
+                continue;
+            }
+            let (owner_key, _) = super::proof_owner_order_key(r, sp);
+            unmet_raw.push(((owner_key, use_at_tag(key.1), key.0.0), sp));
         }
-        let (owner_key, _) = super::proof_owner_order_key(r, sp);
+        unmet_raw.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    let mut unmet_entries = Vec::with_capacity(unmet_raw.len());
+    for ((owner_key, at_tag, _), sp) in unmet_raw {
         let step_keys: Vec<_> = sp
             .steps
             .iter()
@@ -2753,7 +2772,7 @@ pub fn check_proof_nets(
                 By::Given(..) | By::Index(..) => None,
             })
             .collect();
-        unmet_entries.push(((owner_key, step_keys, use_at_tag(key.1)), sp));
+        unmet_entries.push(((owner_key, step_keys, at_tag), sp));
     }
     unmet_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
