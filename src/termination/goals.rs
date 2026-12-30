@@ -322,24 +322,27 @@ fn innermost_matching_frame<'a>(
     tr: TraitId,
     ty: &Ty,
 ) -> Option<Vec<&'a Goal>> {
-    frames.iter().rev().find_map(|frame| {
-        let matches = frame.matching(tr, ty);
-        (!matches.is_empty()).then_some(matches)
-    })
+    if frames.is_empty() {
+        return None;
+    }
+    match innermost_matching_frame_charged(frames, tr, ty, None) {
+        Ok(found) => found,
+        Err(_) => unreachable!("unbounded frame lookup cannot fail"),
+    }
 }
 
-/// Same as [`innermost_matching_frame`], charging `budget` once per enclosing
-/// frame inspected past the first and once per bucket collision checked past
-/// the first.
+/// Same as [`innermost_matching_frame`], charging `budget` (when `Some`) once
+/// per enclosing frame inspected past the first and once per bucket collision
+/// checked past the first.
 fn innermost_matching_frame_charged<'a>(
     frames: &'a [BoundFrame],
     tr: TraitId,
     ty: &Ty,
-    budget: &Budget,
+    budget: Option<&Budget>,
 ) -> Result<Option<Vec<&'a Goal>>, Unsupported> {
     let key = (tr, identity(ty));
     for (frame_idx, frame) in frames.iter().rev().enumerate() {
-        if frame_idx > 0 && !budget.step() {
+        if frame_idx > 0 && budget.is_some_and(|b| !b.step()) {
             return Err(Unsupported::new("too_large", 1));
         }
         let Some(indices) = frame.index.get(&key) else {
@@ -347,7 +350,7 @@ fn innermost_matching_frame_charged<'a>(
         };
         let mut matches = Vec::new();
         for (pos, &i) in indices.iter().enumerate() {
-            if pos > 0 && !budget.step() {
+            if pos > 0 && budget.is_some_and(|b| !b.step()) {
                 return Err(Unsupported::new("too_large", 1));
             }
             let goal = &frame.goals[i];
@@ -1825,7 +1828,7 @@ pub fn meet_goals(
         let gives_assoc = assoc_gives(ctx.r, goal.tr);
         // 1. A bound in reach, innermost frame first.
         if let Some(frame_matches) =
-            innermost_matching_frame_charged(frames, goal.tr, &goal_ty, g.budget())?
+            innermost_matching_frame_charged(frames, goal.tr, &goal_ty, Some(g.budget()))?
         {
             let mut fall_through_derived = false;
             let ans_kind = if is_derived_answer(ctx.r, ctx.t, goal.tr, &goal_ty) {
