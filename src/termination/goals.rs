@@ -4,7 +4,7 @@
 //! their parts, checking unseen marked impls, and checking both proof nets
 //! against `Typed::proofs`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use crate::ast::{ItemKind, NodeId, TypeExpr};
@@ -1423,6 +1423,7 @@ pub fn meet_goals(
                             }
                         }
                     }
+                    linked_impls.insert(imp);
                     let imp_clause = Clause {
                         scheme: Some(head_sc),
                         written: ctx
@@ -1455,6 +1456,17 @@ pub fn meet_goals(
                 } else {
                     if state.marked_impls.contains(&imp) {
                         return Err(Unsupported::new("derived_fn_instance", ctx.line));
+                    }
+                    for s in with_supers(ctx.r, goal.tr) {
+                        if s != goal.tr {
+                            match state.may_run_marked(ctx.r, ctx.t, s, &goal_ty) {
+                                Ok(true) => {
+                                    return Err(Unsupported::new("derived_fn_instance", ctx.line));
+                                }
+                                Ok(false) => {}
+                                Err(kind) => return Err(Unsupported::new(kind, ctx.line)),
+                            }
+                        }
                     }
                     for (bt, bty) in impl_scheme_type_goals(ctx.t, imp, &imp_args) {
                         match state.may_run_marked(ctx.r, ctx.t, bt, &bty) {
@@ -1955,42 +1967,53 @@ fn proof_line(r: &Resolved, sources: &SourceMap, sp: &SiteProof) -> usize {
 /// Check both proof nets against `Typed::proofs` once a clean walk completes:
 /// - At each met use: every recorded `By::Impl` step at a type carrying a
 ///   qualifier must be among the impls linked for that use, else
-///   `derived_fn_instance`. An unmarked impl reached behind a derived part or
-///   an impl bound (`st.reach != Reach::Root`) carries no head marks and is
-///   permitted.
+///   `derived_fn_instance`. A non-root step (`st.reach != Reach::Root`) whose
+///   trait and type cannot reach any marked impl (`may_run_marked == Ok(false)`)
+///   is permitted.
 /// - Over all program entries in `Typed::proofs`: every entry containing a
-///   `By::Impl` step at a type carrying a qualifier must have been met by some
-///   use, else `goal_not_met`.
+///   `By::Impl` step at a type carrying a qualifier, or reaching a marked impl,
+///   must have been met by some use, else `goal_not_met`.
 pub fn check_proof_nets(
     r: &Resolved,
     t: &Typed,
     sources: &SourceMap,
-    state: &GoalState,
+    state: &mut GoalState,
 ) -> Vec<Unsupported> {
-    let mut use_reports: Vec<(usize, u32)> = Vec::new();
+    let mut candidates: Vec<(usize, u32, ImplId, Ty, Reach)> = Vec::new();
     for (key, met) in &state.met_proofs {
         let Some(sp) = t.proofs.get(key) else { continue };
-        let missed = sp.steps.iter().any(|st| match &st.by {
-            By::Impl(imp, ty) => {
-                if !ty_carries_fn(r, t, ty) || met.linked.contains(imp) {
-                    return false;
+        let line = sources.get(met.source).line_col(met.span.start).line;
+        for st in &sp.steps {
+            if let By::Impl(imp, ty) = &st.by {
+                if ty_carries_fn(r, t, ty) && !met.linked.contains(imp) {
+                    candidates.push((line, key.0.0, *imp, ty.clone(), st.reach));
                 }
-                if !state.marked_impls.contains(imp) && st.reach != Reach::Root {
-                    return false;
-                }
-                true
             }
-            By::Given(..) | By::Index(..) => false,
-        });
-        if missed {
-            let line = sources.get(met.source).line_col(met.span.start).line;
-            use_reports.push((line, key.0.0));
         }
     }
-    use_reports.sort_unstable();
+    let mut use_reports: BTreeMap<(usize, u32), &'static str> = BTreeMap::new();
+    for (line, node_id, imp, ty, reach) in candidates {
+        if use_reports.contains_key(&(line, node_id)) {
+            continue;
+        }
+        let kind = if reach == Reach::Root {
+            Some("derived_fn_instance")
+        } else if let Some(tr) = r.impls[imp.index()].trait_id {
+            match state.may_run_marked(r, t, tr, &ty) {
+                Ok(true) => Some("derived_fn_instance"),
+                Ok(false) => None,
+                Err(k) => Some(k),
+            }
+        } else {
+            Some("derived_fn_instance")
+        };
+        if let Some(k) = kind {
+            use_reports.insert((line, node_id), k);
+        }
+    }
     let mut out: Vec<Unsupported> = use_reports
         .into_iter()
-        .map(|(line, _)| Unsupported::new("derived_fn_instance", line))
+        .map(|((line, _), kind)| Unsupported::new(kind, line))
         .collect();
 
     let mut unmet_lines: Vec<usize> = Vec::new();
@@ -1998,11 +2021,16 @@ pub fn check_proof_nets(
         if !proof_in_program(r, sp) || state.met_proofs.contains_key(key) {
             continue;
         }
-        let has_carrying_impl = sp.steps.iter().any(|st| match &st.by {
-            By::Impl(_, ty) => ty_carries_fn(r, t, ty),
+        let has_marked = sp.steps.iter().any(|st| match &st.by {
+            By::Impl(imp, ty) => {
+                ty_carries_fn(r, t, ty)
+                    || r.impls[imp.index()]
+                        .trait_id
+                        .is_some_and(|tr| state.may_run_marked(r, t, tr, ty) != Ok(false))
+            }
             By::Given(..) | By::Index(..) => false,
         });
-        if has_carrying_impl {
+        if has_marked {
             unmet_lines.push(proof_line(r, sources, sp));
         }
     }

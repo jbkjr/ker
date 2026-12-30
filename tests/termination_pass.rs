@@ -12488,6 +12488,138 @@ test \"trivial\" (x: Int) { x == x }
 }
 
 #[test]
+fn effect_law_reports_eq_impl_reaching_carrying_where_clause() {
+    // Plain-head Eq impl reaching a carrying where clause two impls deep.
+    let two_deep = "\
+fn one() -> Int { 1 }
+trait Make[a] { type Out
+  total fn make(x: a) -> Out }
+impl Make[Int] { type Out = () -> Int
+  fn make(x) { one } }
+trait Step[a] { total fn step(x: a) -> Int }
+impl Step[Int] where Make[Int, Out = total () -> Int] {
+  fn step(x) { make(x)() }
+}
+type Tag = Tag(Int)
+impl Eq[Tag] where Step[Int] {
+  fn eq(a: Tag, b: Tag) -> Bool { let _ = step(1); true }
+}
+effect Read {
+  read() -> Tag
+  law same() { read() } == { read() }
+}
+fn run(body: () -> a ! {Read | e}) -> a ! e {
+  handle body() { read() => resume(Tag(1)) }
+}
+test laws Read for run
+";
+    assert_eq!(reports(two_deep), [("law_eq_fn_impl", 21)]);
+
+    // Plain-head Eq impl reaching a carrying where clause three impls deep through Iterable.
+    let three_deep_iterable = "\
+fn one() -> Int { 1 }
+trait Make[a] { type Out
+  total fn make(x: a) -> Out }
+impl Make[Int] { type Out = () -> Int
+  fn make(x) { one } }
+trait Step[a] { total fn step(x: a) -> Int }
+impl Step[Int] where Make[Int, Out = total () -> Int] {
+  fn step(x) { make(x)() }
+}
+type Bag = Bag(Int)
+type BagIter = BagIter(Int)
+impl Iterator[BagIter] where Step[Int] {
+  type Item = Int
+  fn next(self) { let _ = step(1); None }
+}
+impl Iterable[Bag] {
+  type Item = Int
+  type Iter = BagIter
+  fn iter(self) { BagIter(0) }
+}
+type Tag = Tag(Int)
+impl Eq[Tag] where Iterable[Bag] {
+  fn eq(a: Tag, b: Tag) -> Bool { let _ = iter(Bag(0)); true }
+}
+effect Read {
+  read() -> Tag
+  law same() { read() } == { read() }
+}
+fn run(body: () -> a ! {Read | e}) -> a ! e {
+  handle body() { read() => resume(Tag(1)) }
+}
+test laws Read for run
+";
+    assert_eq!(reports(three_deep_iterable), [("law_eq_fn_impl", 32)]);
+
+    // Same chains without any carrying clause are accepted.
+    let two_deep_plain = "\
+trait Make[a] { type Out
+  total fn make(x: a) -> Out }
+impl Make[Int] { type Out = Int
+  fn make(x) { x } }
+trait Step[a] { total fn step(x: a) -> Int }
+impl Step[Int] where Make[Int, Out = Int] {
+  fn step(x) { make(x) }
+}
+type Tag = Tag(Int)
+impl Eq[Tag] where Step[Int] {
+  fn eq(a: Tag, b: Tag) -> Bool { let _ = step(1); true }
+}
+effect Read {
+  read() -> Tag
+  law same() { read() } == { read() }
+}
+fn run(body: () -> a ! {Read | e}) -> a ! e {
+  handle body() { read() => resume(Tag(1)) }
+}
+test laws Read for run
+";
+    assert!(
+        check_labels_off(two_deep_plain).1.is_accepted(),
+        "expected accepted for two-deep plain Eq chain"
+    );
+
+    let three_deep_plain = "\
+trait Make[a] { type Out
+  total fn make(x: a) -> Out }
+impl Make[Int] { type Out = Int
+  fn make(x) { x } }
+trait Step[a] { total fn step(x: a) -> Int }
+impl Step[Int] where Make[Int, Out = Int] {
+  fn step(x) { make(x) }
+}
+type Bag = Bag(Int)
+type BagIter = BagIter(Int)
+impl Iterator[BagIter] where Step[Int] {
+  type Item = Int
+  fn next(self) { let _ = step(1); None }
+}
+impl Iterable[Bag] {
+  type Item = Int
+  type Iter = BagIter
+  fn iter(self) { BagIter(0) }
+}
+type Tag = Tag(Int)
+impl Eq[Tag] where Iterable[Bag] {
+  fn eq(a: Tag, b: Tag) -> Bool { let _ = iter(Bag(0)); true }
+}
+effect Read {
+  read() -> Tag
+  law same() { read() } == { read() }
+}
+fn run(body: () -> a ! {Read | e}) -> a ! e {
+  handle body() { read() => resume(Tag(1)) }
+}
+test laws Read for run
+";
+    assert!(
+        check_labels_off(three_deep_plain).1.is_accepted(),
+        "expected accepted for three-deep plain Iterable Eq chain"
+    );
+}
+
+#[test]
 fn entry_meets_display_for_uncaught_non_string_throws() {
     // Entry `main` throwing `W(one)` meets `Display[W[total () -> Int]]` and
     // objects on `main` when `one` may loop.

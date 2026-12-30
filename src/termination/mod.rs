@@ -243,21 +243,41 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         return out;
     }
 
-    let goals = GoalState::new(r, t);
+    let mut goals = GoalState::new(r, t);
     // An effect law's structural comparison may run any hand-written `Eq` impl
-    // without type parameters (`effect_law_eq_impls`). When such an impl's head
-    // carries a function type, report every effect law of the program.
-    if effect_law_eq_impls(r, t).into_iter().any(|imp| goals.marked_impls.contains(&imp)) {
-        for def in &r.defs {
-            if let Some(WalkedDef::Prop(_, pd)) = walked_defs.get(&def.id) {
-                if pd.law.as_ref().is_some_and(|l| l.is_effect) {
-                    let line = sources.get(def.source).line_col(def.span.start).line;
-                    out.unsupported.push(Unsupported::new("law_eq_fn_impl", line));
+    // without type parameters (`effect_law_eq_impls`). Report every effect law
+    // when any such impl can reach a marked impl, or report the search's own
+    // kind on a search error.
+    if let Some(eq) = r.trait_named("Eq") {
+        let mut law_report: Option<&'static str> = None;
+        for imp in effect_law_eq_impls(r, t) {
+            let Some(head_sc) = t.impl_heads.get(&imp) else {
+                continue;
+            };
+            match goals.may_run_marked(r, t, eq, &head_sc.ty) {
+                Ok(true) => {
+                    law_report = Some("law_eq_fn_impl");
+                    break;
+                }
+                Ok(false) => {}
+                Err(kind) => {
+                    law_report = Some(kind);
+                    break;
                 }
             }
         }
-        if !out.unsupported.is_empty() {
-            return out;
+        if let Some(kind) = law_report {
+            for def in &r.defs {
+                if let Some(WalkedDef::Prop(_, pd)) = walked_defs.get(&def.id) {
+                    if pd.law.as_ref().is_some_and(|l| l.is_effect) {
+                        let line = sources.get(def.source).line_col(def.span.start).line;
+                        out.unsupported.push(Unsupported::new(kind, line));
+                    }
+                }
+            }
+            if !out.unsupported.is_empty() {
+                return out;
+            }
         }
     }
 
@@ -282,14 +302,14 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         return pass.out;
     }
 
-    let PassCtx { visited_owners, goals, mut out, .. } = pass;
+    let PassCtx { visited_owners, mut goals, mut out, .. } = pass;
     for (owner, line) in user_seed_sites {
         if !visited_owners.contains(&owner) {
             out.unsupported.push(Unsupported::new("loop_site_unvisited_owner", line));
         }
     }
     out.unsupported.extend(contracts_not_walked(r, sources, &visited_owners));
-    out.unsupported.extend(check_proof_nets(r, t, sources, &goals));
+    out.unsupported.extend(check_proof_nets(r, t, sources, &mut goals));
 
     out.objections.sort_by(|a, b| {
         (a.owner_source, a.owner_span.start, a.owner_span.end, a.owner_name()).cmp(&(
