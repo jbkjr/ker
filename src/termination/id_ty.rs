@@ -1,9 +1,10 @@
 //! Interned type identities for the termination pass.
 //!
-//! Stores normalized type identities, argument lists, and record field rows in
-//! fixed-size arena blocks indexed by seeded open-addressed hash tables. All
-//! traversals, substitutions, normalizations, and decodings run iteratively on
-//! explicit stacks.
+//! Stores canonical normalized type identities—as well as raw non-normal forms
+//! preserved inside non-row tails—alongside argument lists and row label
+//! slices in fixed-size arena blocks indexed by seeded open-addressed hash
+//! tables. All traversals, substitutions, normalizations, and decodings run
+//! iteratively on explicit stacks.
 
 use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
@@ -77,12 +78,6 @@ impl IdTy {
             table_id,
         }
     }
-
-    /// Numeric slot index inside its owning [`IdTable`].
-    #[inline]
-    pub fn raw_index(self) -> u32 {
-        self.index
-    }
 }
 
 /// Numbered handle to an interned slice of [`IdTy`] values inside one [`IdTable`].
@@ -115,12 +110,6 @@ impl IdList {
     pub fn is_empty(self) -> bool {
         self.index == 0
     }
-
-    /// Numeric slot index inside its owning [`IdTable`].
-    #[inline]
-    pub fn raw_index(self) -> u32 {
-        self.index
-    }
 }
 
 impl Default for IdList {
@@ -134,25 +123,9 @@ impl Default for IdList {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FieldSym(u32);
 
-impl FieldSym {
-    /// Numeric slot index inside its owning [`IdTable`].
-    #[inline]
-    pub fn raw_index(self) -> u32 {
-        self.0
-    }
-}
-
 /// Numbered handle to an interned sequence of `(FieldSym, IdList)` entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FieldList(u32);
-
-impl FieldList {
-    /// Numeric slot index inside its owning [`IdTable`].
-    #[inline]
-    pub fn raw_index(self) -> u32 {
-        self.0
-    }
-}
 
 /// Stored representation of one interned type identity node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -350,7 +323,7 @@ impl OpenIndex {
     }
 }
 
-/// Summary of entries, index capacities, and kept bytes inside an [`IdTable`].
+/// Test helper: entry counts, index capacities, and kept bytes inside an [`IdTable`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableStats {
     pub nodes: usize,
@@ -467,10 +440,7 @@ impl IdTableInner {
         }
     }
 
-    /// Bytes retained by the `Rc<RefCell<IdTableInner>>` allocation plus every
-    /// arena block, directory, string buffer, and open-addressed index.
     fn kept_bytes(&self) -> usize {
-        // `RcBox<RefCell<IdTableInner>>`: two `usize` refcounts + `RefCell<IdTableInner>`.
         let rc_box = 2 * mem::size_of::<usize>() + mem::size_of::<RefCell<IdTableInner>>();
         rc_box
             + self.nodes.heap_bytes()
@@ -568,11 +538,6 @@ impl IdTableInner {
     fn node_flags(&self, id: IdTy) -> u8 {
         self.check_id(id);
         *self.node_flags.get(id.index as usize)
-    }
-
-    #[inline]
-    fn node_has_var(&self, id: IdTy) -> bool {
-        (self.node_flags(id) & FLAG_HAS_VAR) != 0
     }
 
     #[inline]
@@ -737,8 +702,6 @@ impl IdTableInner {
             return Ok(self.make_list(slot_idx));
         }
         let next_slot = self.list_spans.len();
-        // `IdList::EMPTY` occupies handle 0, so handle `next_slot + 1` requires
-        // `next_slot + 2 <= cap` (i.e. handles stay strictly below `cap`).
         self.check_cap(next_slot + 1, 1)?;
         self.check_cap(self.list_pool.len(), items.len())?;
 
@@ -821,19 +784,108 @@ impl IdTableInner {
         Ok(FieldList(id))
     }
 
+    /// Resolve a parameter binding or intern a leaf, empty tuple (in `Norm`),
+    /// or nullary constructor without pushing onto an explicit stack.
+    fn intern_leaf_or_param(
+        &mut self,
+        ty: &Ty,
+        rec_env: Option<(&HashMap<Ty, u32>, Option<IdList>)>,
+        mode: Mode,
+    ) -> Result<Option<IdTy>, IdError> {
+        if let Some((gen_map, decl_args)) = rec_env {
+            let param_idx = match ty {
+                Ty::Gen(i) => Some(*i),
+                Ty::Var(_) | Ty::Rigid(_) => gen_map.get(ty).copied(),
+                _ => None,
+            };
+            if let Some(i) = param_idx {
+                match decl_args {
+                    None => return Ok(Some(self.intern_node(IdNode::Gen(i))?)),
+                    Some(decl_list) => {
+                        if let Some(repl) = self.list_get(decl_list, i as usize) {
+                            let id = if mode == Mode::Norm && self.node_non_normal(repl) {
+                                self.normalize_id_iter(repl)?
+                            } else {
+                                repl
+                            };
+                            return Ok(Some(id));
+                        }
+                        // Missing declaration slot keeps the original leaf unchanged.
+                    }
+                }
+            }
+        }
+
+        let node = match ty {
+            Ty::Var(v) => IdNode::Var(*v),
+            Ty::Rigid(r) => IdNode::Rigid(*r),
+            Ty::Gen(g) => IdNode::Gen(*g),
+            Ty::RowEmpty => IdNode::RowEmpty,
+            Ty::Error => IdNode::Error,
+            Ty::Tuple(ts) if ts.is_empty() && mode == Mode::Norm => {
+                return Ok(Some(self.intern_unit()?));
+            }
+            Ty::Con(c, args) if args.is_empty() => IdNode::Con(*c, IdList::EMPTY),
+            _ => return Ok(None),
+        };
+        Ok(Some(self.intern_node(node)?))
+    }
+
+    /// Unfold a row tail, filter/normalize/sort in `Norm`, and intern the final row node.
+    fn finish_row(
+        &mut self,
+        mut fields: Vec<(FieldSym, IdList)>,
+        tail_id: IdTy,
+        mode: Mode,
+        sort_prefix: bool,
+    ) -> Result<IdTy, IdError> {
+        let mut expanded_tail = false;
+        let effective_tail = match self.node(tail_id) {
+            IdNode::RecordRow { fields: tail_fields, tail: final_tail } => {
+                expanded_tail = true;
+                let tail_len = self.field_list_len(tail_fields);
+                for i in 0..tail_len {
+                    let (sym, flist) = self.field_list_get(tail_fields, i).unwrap();
+                    if mode == Mode::Raw {
+                        fields.push((sym, flist));
+                    } else if self.field_name_str(sym).starts_with(FIELD_PREFIX) {
+                        let norm_flist = if self.list_non_normal(flist) {
+                            self.normalize_list_iter(flist)?
+                        } else {
+                            flist
+                        };
+                        fields.push((sym, norm_flist));
+                    }
+                }
+                final_tail
+            }
+            _ => tail_id,
+        };
+
+        if mode == Mode::Norm {
+            if fields.is_empty() {
+                return Ok(effective_tail);
+            }
+            if sort_prefix || expanded_tail {
+                fields.sort_by(|a, b| self.field_name_str(a.0).cmp(self.field_name_str(b.0)));
+            }
+        }
+        let fl = self.intern_field_list(&fields)?;
+        self.intern_node(IdNode::RecordRow { fields: fl, tail: effective_tail })
+    }
+
     fn intern_ty_iter<'b, 'c>(
         &mut self,
         root: &'b Ty,
         rec_env: Option<(&'c HashMap<Ty, u32>, Option<IdList>)>,
         mut memo: Option<&mut HashMap<*const Ty, IdTy>>,
     ) -> Result<IdTy, IdError> {
-        // Fast path for flat leaves and nullary constructors without allocating stacks.
         if let Some(m) = memo.as_deref() {
             if let Some(&id) = m.get(&(root as *const Ty)) {
                 return Ok(id);
             }
         }
-        if let Some(id) = self.try_intern_shallow_norm(root, rec_env)? {
+        if let Some(id) = self.intern_leaf_or_param(root, rec_env, Mode::Norm)? {
             if let Some(m) = memo.as_deref_mut() {
                 m.insert(root as *const Ty, id);
             }
@@ -863,14 +915,11 @@ impl IdTableInner {
                 src: &'b Ty,
                 mode: Mode,
             },
-            BuildRowNorm {
+            BuildRow {
                 src: &'b Ty,
                 labels: Vec<FieldSym>,
                 arg_counts: Vec<usize>,
-            },
-            BuildRowRaw {
-                labels: Vec<FieldSym>,
-                arg_counts: Vec<usize>,
+                mode: Mode,
             },
         }
 
@@ -889,99 +938,17 @@ impl IdTableInner {
                         }
                     }
 
-                    if let Some((gen_map, decl_args)) = rec_env {
-                        let param_idx = match ty {
-                            Ty::Gen(i) => Some(*i),
-                            Ty::Var(_) | Ty::Rigid(_) => gen_map.get(ty).copied(),
-                            _ => None,
-                        };
-                        if let Some(i) = param_idx {
-                            match decl_args {
-                                None => {
-                                    let id = self.intern_node(IdNode::Gen(i))?;
-                                    if mode == Mode::Norm {
-                                        if let Some(m) = memo.as_deref_mut() {
-                                            m.insert(ty as *const Ty, id);
-                                        }
-                                    }
-                                    vals.push(id);
-                                    continue;
-                                }
-                                Some(decl_list) => {
-                                    if let Some(repl) = self.list_get(decl_list, i as usize) {
-                                        let id = if mode == Mode::Norm && self.node_non_normal(repl)
-                                        {
-                                            self.normalize_id_iter(repl)?
-                                        } else {
-                                            repl
-                                        };
-                                        if mode == Mode::Norm {
-                                            if let Some(m) = memo.as_deref_mut() {
-                                                m.insert(ty, id);
-                                            }
-                                        }
-                                        vals.push(id);
-                                        continue;
-                                    }
-                                    // Missing declaration slot keeps the original leaf unchanged.
-                                }
-                            }
-                        }
-                    }
-
-                    match ty {
-                        Ty::Var(v) => {
-                            let id = self.intern_node(IdNode::Var(*v))?;
-                            if mode == Mode::Norm {
-                                if let Some(m) = memo.as_deref_mut() {
-                                    m.insert(ty as *const Ty, id);
-                                }
-                            }
-                            vals.push(id);
-                        }
-                        Ty::Rigid(r) => {
-                            let id = self.intern_node(IdNode::Rigid(*r))?;
-                            if mode == Mode::Norm {
-                                if let Some(m) = memo.as_deref_mut() {
-                                    m.insert(ty as *const Ty, id);
-                                }
-                            }
-                            vals.push(id);
-                        }
-                        Ty::Gen(g) => {
-                            let id = self.intern_node(IdNode::Gen(*g))?;
-                            if mode == Mode::Norm {
-                                if let Some(m) = memo.as_deref_mut() {
-                                    m.insert(ty as *const Ty, id);
-                                }
-                            }
-                            vals.push(id);
-                        }
-                        Ty::RowEmpty => {
-                            let id = self.intern_node(IdNode::RowEmpty)?;
-                            if mode == Mode::Norm {
-                                if let Some(m) = memo.as_deref_mut() {
-                                    m.insert(ty as *const Ty, id);
-                                }
-                            }
-                            vals.push(id);
-                        }
-                        Ty::Error => {
-                            let id = self.intern_node(IdNode::Error)?;
-                            if mode == Mode::Norm {
-                                if let Some(m) = memo.as_deref_mut() {
-                                    m.insert(ty as *const Ty, id);
-                                }
-                            }
-                            vals.push(id);
-                        }
-                        Ty::Tuple(ts) if ts.is_empty() && mode == Mode::Norm => {
-                            let id = self.intern_unit()?;
+                    if let Some(id) = self.intern_leaf_or_param(ty, rec_env, mode)? {
+                        if mode == Mode::Norm {
                             if let Some(m) = memo.as_deref_mut() {
                                 m.insert(ty as *const Ty, id);
                             }
-                            vals.push(id);
                         }
+                        vals.push(id);
+                        continue;
+                    }
+
+                    match ty {
                         Ty::Tuple(ts) => {
                             stack.push(Frame::BuildTuple { src: ty, count: ts.len(), mode });
                             for t in ts.iter().rev() {
@@ -999,77 +966,51 @@ impl IdTableInner {
                                 stack.push(Frame::Enter(a, mode));
                             }
                         }
-                        Ty::Fn(ps, ret, eff) => match mode {
-                            Mode::Norm => {
-                                stack.push(Frame::BuildFn {
-                                    src: ty,
-                                    param_count: ps.len(),
-                                    with_row: false,
-                                    mode,
-                                });
-                                stack.push(Frame::Enter(ret, Mode::Norm));
-                                for p in ps.iter().rev() {
-                                    stack.push(Frame::Enter(p, Mode::Norm));
-                                }
-                            }
-                            Mode::Raw => {
-                                stack.push(Frame::BuildFn {
-                                    src: ty,
-                                    param_count: ps.len(),
-                                    with_row: true,
-                                    mode,
-                                });
+                        Ty::Fn(ps, ret, eff) => {
+                            let with_row = mode == Mode::Raw;
+                            stack.push(Frame::BuildFn {
+                                src: ty,
+                                param_count: ps.len(),
+                                with_row,
+                                mode,
+                            });
+                            if with_row {
                                 stack.push(Frame::Enter(eff, Mode::Raw));
-                                stack.push(Frame::Enter(ret, Mode::Raw));
-                                for p in ps.iter().rev() {
-                                    stack.push(Frame::Enter(p, Mode::Raw));
-                                }
                             }
-                        },
+                            stack.push(Frame::Enter(ret, mode));
+                            for p in ps.iter().rev() {
+                                stack.push(Frame::Enter(p, mode));
+                            }
+                        }
                         Ty::Record(row) => {
                             stack.push(Frame::BuildRecord { src: ty, mode });
                             stack.push(Frame::Enter(row, mode));
                         }
                         Ty::RowExt(..) => {
                             let (entries, tail) = split_row_ref(ty);
-                            match mode {
-                                Mode::Norm => {
-                                    let mut kept: Vec<(FieldSym, &'b [Ty])> = Vec::new();
-                                    for (l, a) in entries {
-                                        if l.starts_with(FIELD_PREFIX) {
-                                            let sym = self.intern_field_name(l)?;
-                                            kept.push((sym, a));
-                                        }
-                                    }
-                                    let labels: Vec<FieldSym> =
-                                        kept.iter().map(|&(s, _)| s).collect();
-                                    let arg_counts: Vec<usize> =
-                                        kept.iter().map(|&(_, a)| a.len()).collect();
-                                    stack.push(Frame::BuildRowNorm { src: ty, labels, arg_counts });
-                                    stack.push(Frame::Enter(tail, Mode::Raw));
-                                    for &(_, args) in kept.iter().rev() {
-                                        for a in args.iter().rev() {
-                                            stack.push(Frame::Enter(a, Mode::Norm));
-                                        }
-                                    }
+                            let mut kept: Vec<(FieldSym, &'b [Ty])> = Vec::new();
+                            for (l, a) in entries {
+                                if mode == Mode::Raw || l.starts_with(FIELD_PREFIX) {
+                                    let sym = self.intern_field_name(l)?;
+                                    kept.push((sym, a));
                                 }
-                                Mode::Raw => {
-                                    let mut labels = Vec::with_capacity(entries.len());
-                                    let mut arg_counts = Vec::with_capacity(entries.len());
-                                    for &(l, a) in &entries {
-                                        labels.push(self.intern_field_name(l)?);
-                                        arg_counts.push(a.len());
-                                    }
-                                    stack.push(Frame::BuildRowRaw { labels, arg_counts });
-                                    stack.push(Frame::Enter(tail, Mode::Raw));
-                                    for &(_, args) in entries.iter().rev() {
-                                        for a in args.iter().rev() {
-                                            stack.push(Frame::Enter(a, Mode::Raw));
-                                        }
-                                    }
+                            }
+                            let labels: Vec<FieldSym> = kept.iter().map(|&(s, _)| s).collect();
+                            let arg_counts: Vec<usize> =
+                                kept.iter().map(|&(_, a)| a.len()).collect();
+                            stack.push(Frame::BuildRow { src: ty, labels, arg_counts, mode });
+                            stack.push(Frame::Enter(tail, Mode::Raw));
+                            for &(_, args) in kept.iter().rev() {
+                                for a in args.iter().rev() {
+                                    stack.push(Frame::Enter(a, mode));
                                 }
                             }
                         }
+                        Ty::Var(_)
+                        | Ty::Rigid(_)
+                        | Ty::Gen(_)
+                        | Ty::RowEmpty
+                        | Ty::Error => unreachable!("leaves handled by intern_leaf_or_param"),
                     }
                 }
                 Frame::BuildCon { src, con, count, mode } => {
@@ -1126,7 +1067,7 @@ impl IdTableInner {
                     }
                     vals.push(id);
                 }
-                Frame::BuildRowNorm { src, labels, arg_counts } => {
+                Frame::BuildRow { src, labels, arg_counts, mode } => {
                     let tail_id = vals.pop().unwrap();
                     let total_args: usize = arg_counts.iter().sum();
                     let start = vals.len() - total_args;
@@ -1138,67 +1079,12 @@ impl IdTableInner {
                         fields.push((sym, list));
                     }
                     vals.truncate(start);
-
-                    let effective_tail = match self.node(tail_id) {
-                        IdNode::RecordRow { fields: tail_fields, tail: final_tail } => {
-                            let tail_len = self.field_list_len(tail_fields);
-                            for i in 0..tail_len {
-                                let (sym, flist) = self.field_list_get(tail_fields, i).unwrap();
-                                if self.field_name_str(sym).starts_with(FIELD_PREFIX) {
-                                    let norm_flist = if self.list_non_normal(flist) {
-                                        self.normalize_list_iter(flist)?
-                                    } else {
-                                        flist
-                                    };
-                                    fields.push((sym, norm_flist));
-                                }
-                            }
-                            final_tail
+                    let id = self.finish_row(fields, tail_id, mode, true)?;
+                    if mode == Mode::Norm {
+                        if let Some(m) = memo.as_deref_mut() {
+                            m.insert(src as *const Ty, id);
                         }
-                        _ => tail_id,
-                    };
-
-                    let id = if fields.is_empty() {
-                        effective_tail
-                    } else {
-                        fields.sort_by(|a, b| {
-                            self.field_name_str(a.0).cmp(self.field_name_str(b.0))
-                        });
-                        let fl = self.intern_field_list(&fields)?;
-                        self.intern_node(IdNode::RecordRow { fields: fl, tail: effective_tail })?
-                    };
-                    if let Some(m) = memo.as_deref_mut() {
-                        m.insert(src as *const Ty, id);
                     }
-                    vals.push(id);
-                }
-                Frame::BuildRowRaw { labels, arg_counts } => {
-                    let tail_id = vals.pop().unwrap();
-                    let total_args: usize = arg_counts.iter().sum();
-                    let start = vals.len() - total_args;
-                    let mut fields: Vec<(FieldSym, IdList)> = Vec::with_capacity(labels.len());
-                    let mut cursor = start;
-                    for (sym, count) in labels.into_iter().zip(arg_counts) {
-                        let list = self.intern_list(&vals[cursor..cursor + count])?;
-                        cursor += count;
-                        fields.push((sym, list));
-                    }
-                    vals.truncate(start);
-
-                    let effective_tail = match self.node(tail_id) {
-                        IdNode::RecordRow { fields: tail_fields, tail: final_tail } => {
-                            let tail_len = self.field_list_len(tail_fields);
-                            for i in 0..tail_len {
-                                fields.push(self.field_list_get(tail_fields, i).unwrap());
-                            }
-                            final_tail
-                        }
-                        _ => tail_id,
-                    };
-
-                    let fl = self.intern_field_list(&fields)?;
-                    let id =
-                        self.intern_node(IdNode::RecordRow { fields: fl, tail: effective_tail })?;
                     vals.push(id);
                 }
             }
@@ -1206,55 +1092,6 @@ impl IdTableInner {
 
         debug_assert_eq!(vals.len(), 1);
         Ok(vals.pop().unwrap())
-    }
-
-    /// Allocation-free fast path for leaves and 0-argument constructors.
-    fn try_intern_shallow_norm(
-        &mut self,
-        ty: &Ty,
-        rec_env: Option<(&HashMap<Ty, u32>, Option<IdList>)>,
-    ) -> Result<Option<IdTy>, IdError> {
-        if let Some((gen_map, decl_args)) = rec_env {
-            let param_idx = match ty {
-                Ty::Gen(i) => Some(*i),
-                Ty::Var(_) | Ty::Rigid(_) => gen_map.get(ty).copied(),
-                _ => None,
-            };
-            if let Some(i) = param_idx {
-                return match decl_args {
-                    None => Ok(Some(self.intern_node(IdNode::Gen(i))?)),
-                    Some(decl_list) => match self.list_get(decl_list, i as usize) {
-                        Some(repl) => {
-                            let id = if self.node_non_normal(repl) {
-                                self.normalize_id_iter(repl)?
-                            } else {
-                                repl
-                            };
-                            Ok(Some(id))
-                        }
-                        None => match ty {
-                            Ty::Var(v) => Ok(Some(self.intern_node(IdNode::Var(*v))?)),
-                            Ty::Rigid(r) => Ok(Some(self.intern_node(IdNode::Rigid(*r))?)),
-                            Ty::Gen(g) => Ok(Some(self.intern_node(IdNode::Gen(*g))?)),
-                            _ => Ok(None),
-                        },
-                    },
-                };
-            }
-        }
-
-        match ty {
-            Ty::Var(v) => Ok(Some(self.intern_node(IdNode::Var(*v))?)),
-            Ty::Rigid(r) => Ok(Some(self.intern_node(IdNode::Rigid(*r))?)),
-            Ty::Gen(g) => Ok(Some(self.intern_node(IdNode::Gen(*g))?)),
-            Ty::RowEmpty => Ok(Some(self.intern_node(IdNode::RowEmpty)?)),
-            Ty::Error => Ok(Some(self.intern_node(IdNode::Error)?)),
-            Ty::Tuple(ts) if ts.is_empty() => Ok(Some(self.intern_unit()?)),
-            Ty::Con(c, args) if args.is_empty() => {
-                Ok(Some(self.intern_node(IdNode::Con(*c, IdList::EMPTY))?))
-            }
-            _ => Ok(None),
-        }
     }
 
     /// Normalize an existing [`IdTy`] iteratively to its canonical identity form,
@@ -1312,7 +1149,7 @@ impl IdTableInner {
                         | IdNode::Rigid(_)
                         | IdNode::Gen(_)
                         | IdNode::RowEmpty
-                        | IdNode::Error => vals.push(id),
+                        | IdNode::Error => unreachable!("leaves have FLAG_NON_NORMAL clear"),
                         IdNode::Tuple(elems) => {
                             let len = self.list_len(elems);
                             if len == 0 {
@@ -1355,7 +1192,6 @@ impl IdTableInner {
                                 }
                             }
                             if kept.is_empty() {
-                                // Final non-`RowExt` tail is preserved raw.
                                 memo.insert(id, tail);
                                 vals.push(tail);
                             } else {
@@ -1563,7 +1399,7 @@ impl IdTableInner {
     }
 }
 
-/// Pass-owned interning table for normalized type identities.
+/// Pass-owned interning table for normalized and raw-tail type identities.
 #[derive(Clone)]
 pub struct IdTable(Rc<RefCell<IdTableInner>>);
 
@@ -1588,20 +1424,6 @@ impl IdTable {
     /// types, `()` as `Unit`, record fields kept and stably sorted by label).
     pub fn intern_identity(&self, ty: &Ty) -> Result<IdTy, IdError> {
         self.0.borrow_mut().intern_ty_iter(ty, None, None)
-    }
-
-    /// Intern each element of `tys` with [`Self::intern_identity`] and return
-    /// their [`IdList`].
-    pub fn intern_identity_list(&self, tys: &[Ty]) -> Result<IdList, IdError> {
-        let mut inner = self.0.borrow_mut();
-        if tys.is_empty() {
-            return Ok(IdList::EMPTY);
-        }
-        let mut ids = Vec::with_capacity(tys.len());
-        for t in tys {
-            ids.push(inner.intern_ty_iter(t, None, None)?);
-        }
-        inner.intern_list(&ids)
     }
 
     /// Intern the recorded identity of `ty` under `gen_map` and optional
@@ -1670,19 +1492,6 @@ impl IdTable {
         self.0.borrow_mut().intern_unit()
     }
 
-    /// Intern the list `[Gen(0), ..., Gen(count - 1)]`.
-    pub fn intern_gen_range(&self, count: u32) -> Result<IdList, IdError> {
-        let mut inner = self.0.borrow_mut();
-        if count == 0 {
-            return Ok(IdList::EMPTY);
-        }
-        let mut ids = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            ids.push(inner.intern_node(IdNode::Gen(i))?);
-        }
-        inner.intern_list(&ids)
-    }
-
     /// Intern a sub-range `start..end` of `list`, returning [`IdError::OutOfBounds`]
     /// if `start > end` or `end > list_len(list)`.
     pub fn list_subslice(
@@ -1748,16 +1557,6 @@ impl IdTable {
         inner.intern_list(&buf)
     }
 
-    /// Read the [`IdNode`] for `id`.
-    pub fn node(&self, id: IdTy) -> IdNode {
-        self.0.borrow().node(id)
-    }
-
-    /// Whether `id` contains an unsettled unification variable (`Ty::Var`).
-    pub fn node_has_var(&self, id: IdTy) -> bool {
-        self.0.borrow().node_has_var(id)
-    }
-
     /// Number of elements in `list`.
     pub fn list_len(&self, list: IdList) -> usize {
         self.0.borrow().list_len(list)
@@ -1773,17 +1572,6 @@ impl IdTable {
         self.0.borrow().list_has_var(list)
     }
 
-    /// Copy the handles of `list` into a fresh `Vec`.
-    pub fn list_to_vec(&self, list: IdList) -> Vec<IdTy> {
-        let inner = self.0.borrow();
-        let len = inner.list_len(list);
-        let mut out = Vec::with_capacity(len);
-        for i in 0..len {
-            out.push(inner.list_get(list, i).unwrap());
-        }
-        out
-    }
-
     /// If `id` is a tuple node, return its arity; otherwise `None`.
     pub fn tuple_len(&self, id: IdTy) -> Option<usize> {
         let inner = self.0.borrow();
@@ -1791,21 +1579,6 @@ impl IdTable {
             IdNode::Tuple(elems) => Some(inner.list_len(elems)),
             _ => None,
         }
-    }
-
-    /// Copy the interned label string for `sym`.
-    pub fn field_name(&self, sym: FieldSym) -> String {
-        self.0.borrow().field_name_str(sym).to_owned()
-    }
-
-    /// Number of `(FieldSym, IdList)` entries in `fields`.
-    pub fn field_list_len(&self, fields: FieldList) -> usize {
-        self.0.borrow().field_list_len(fields)
-    }
-
-    /// Entry at `index` in `fields`, or `None` if out of bounds.
-    pub fn field_list_get(&self, fields: FieldList, index: usize) -> Option<(FieldSym, IdList)> {
-        self.0.borrow().field_list_get(fields, index)
     }
 
     /// Inspect a [`TyView`] as a constructor `(TyCon, arity)`.
@@ -1836,11 +1609,6 @@ impl IdTable {
                 }
             }
         }
-    }
-
-    /// Whether `view` denotes `Unit` or the empty tuple `()`.
-    pub fn view_is_unit<'a>(&self, view: TyView<'a>) -> bool {
-        self.view_is_empty_con(view, TyCon::Unit)
     }
 
     /// Whether `view` denotes nullary constructor `con` (treating `()` as `Unit`).
@@ -1978,23 +1746,17 @@ impl IdTable {
         }
     }
 
-    /// Decode an interned [`IdTy`] back into an owned [`Ty`] iteratively.
+    /// Test helper: read the stored [`IdNode`] for `id`.
+    pub fn node(&self, id: IdTy) -> IdNode {
+        self.0.borrow().node(id)
+    }
+
+    /// Test helper: decode an interned [`IdTy`] back into an owned [`Ty`] iteratively.
     pub fn decode(&self, id: IdTy) -> Ty {
         self.0.borrow().decode_iter(id)
     }
 
-    /// Decode an interned [`IdList`] back into a `Vec<Ty>` iteratively.
-    pub fn decode_list(&self, list: IdList) -> Vec<Ty> {
-        let inner = self.0.borrow();
-        let len = inner.list_len(list);
-        let mut out = Vec::with_capacity(len);
-        for i in 0..len {
-            out.push(inner.decode_iter(inner.list_get(list, i).unwrap()));
-        }
-        out
-    }
-
-    /// Return entry counts, index capacities, and kept bytes.
+    /// Test helper: return entry counts, index capacities, and kept bytes.
     pub fn stats(&self) -> TableStats {
         let inner = self.0.borrow();
         TableStats {
@@ -2012,17 +1774,9 @@ impl IdTable {
         }
     }
 
-    /// Exact heap bytes currently retained by this table (computed on demand).
+    /// Test helper: exact heap bytes currently retained by this table (computed on demand).
     pub fn kept_bytes(&self) -> usize {
         self.0.borrow().kept_bytes()
-    }
-
-    /// Raw address of the backing block slot storing `id` (used to confirm
-    /// arena blocks never move across subsequent insertions).
-    pub fn node_slot_ptr(&self, id: IdTy) -> *const IdNode {
-        let inner = self.0.borrow();
-        inner.check_id(id);
-        inner.nodes.get(id.index as usize) as *const IdNode
     }
 }
 
@@ -2045,36 +1799,6 @@ impl<'t, 'b, 'c> QualMemo<'t, 'b, 'c> {
             .borrow_mut()
             .intern_ty_iter(ty, Some((self.gen_map, self.decl_args)), Some(&mut self.map))
     }
-
-    /// Look up a cached identity for `ty` inside this memo's borrow scope.
-    #[inline]
-    pub fn get(&self, ty: &'b Ty) -> Option<IdTy> {
-        self.map.get(&(ty as *const Ty)).copied()
-    }
-
-    /// Parameter map bound to this memo.
-    #[inline]
-    pub fn gen_map(&self) -> &'c HashMap<Ty, u32> {
-        self.gen_map
-    }
-
-    /// Declaration arguments bound to this memo.
-    #[inline]
-    pub fn decl_args(&self) -> Option<IdList> {
-        self.decl_args
-    }
-
-    /// Number of cached type addresses in this memo.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    /// Whether this memo has no cached entries.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
 }
 
 /// Per-copy simultaneous substitution session tied to one [`IdTable`] and one
@@ -2095,18 +1819,6 @@ pub struct SubstSession<'t, 'e> {
 }
 
 impl<'t, 'e> SubstSession<'t, 'e> {
-    /// Precomputed 64-bit parameter mask for `env`.
-    #[inline]
-    pub fn env_mask(&self) -> u64 {
-        self.env_mask
-    }
-
-    /// Current cached entry counts `(norm_nodes, lists)`.
-    #[inline]
-    pub fn memo_len(&self) -> (usize, usize) {
-        (self.norm_memo.len(), self.list_memo.len())
-    }
-
     /// Simultaneously substitute `env` into `list`. Returns `list` unchanged
     /// when no `Gen(i)` in `list` is present in `env`.
     pub fn instantiate_list(&mut self, list: IdList) -> Result<IdList, IdError> {
@@ -2125,7 +1837,7 @@ impl<'t, 'e> SubstSession<'t, 'e> {
         let mut any_replaced = false;
         for i in 0..len {
             let elem = inner.list_get(list, i).unwrap();
-            let (out, rep) = self.subst_iter(&mut inner, elem, Mode::Norm)?;
+            let (out, rep) = self.subst_iter(&mut inner, elem)?;
             any_replaced |= rep;
             results.push(out);
         }
@@ -2136,20 +1848,6 @@ impl<'t, 'e> SubstSession<'t, 'e> {
         let out_list = inner.intern_list(&results)?;
         self.list_memo.insert(list, (out_list, true));
         Ok(out_list)
-    }
-
-    /// Simultaneously substitute `env` into a single [`IdTy`]. Returns `id`
-    /// unchanged when no `Gen(i)` in `id` is present in `env`.
-    pub fn instantiate_ty(&mut self, id: IdTy) -> Result<IdTy, IdError> {
-        if self.env.is_empty() {
-            return Ok(id);
-        }
-        let mut inner = self.table.0.borrow_mut();
-        if (inner.node_gen_mask(id) & self.env_mask) == 0 {
-            return Ok(id);
-        }
-        let (out, replaced) = self.subst_iter(&mut inner, id, Mode::Norm)?;
-        Ok(if replaced { out } else { id })
     }
 
     /// Whether `root` contains any `Gen(i)` key present in `self.env` (iterative,
@@ -2280,7 +1978,6 @@ impl<'t, 'e> SubstSession<'t, 'e> {
         &mut self,
         inner: &mut IdTableInner,
         root: IdTy,
-        root_mode: Mode,
     ) -> Result<(IdTy, bool), IdError> {
         enum Frame {
             Enter(IdTy, Mode),
@@ -2295,35 +1992,28 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                 count: usize,
                 mode: Mode,
             },
-            BuildFnNorm {
+            BuildFn {
                 orig: IdTy,
                 param_count: usize,
+                with_row: bool,
                 eff_replaced: bool,
-            },
-            BuildFnRaw {
-                orig: IdTy,
-                param_count: usize,
-                has_row: bool,
+                mode: Mode,
             },
             BuildRecord {
                 orig: IdTy,
                 mode: Mode,
             },
-            BuildRowNorm {
+            BuildRow {
                 orig: IdTy,
                 orig_normal: bool,
                 labels: Vec<FieldSym>,
                 arg_counts: Vec<usize>,
                 dropped_replaced: bool,
-            },
-            BuildRowRaw {
-                orig: IdTy,
-                labels: Vec<FieldSym>,
-                arg_counts: Vec<usize>,
+                mode: Mode,
             },
         }
 
-        let mut stack = vec![Frame::Enter(root, root_mode)];
+        let mut stack = vec![Frame::Enter(root, Mode::Norm)];
         let mut vals: Vec<(IdTy, bool)> = Vec::new();
 
         while let Some(frame) = stack.pop() {
@@ -2369,7 +2059,7 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                         IdNode::Var(_)
                         | IdNode::Rigid(_)
                         | IdNode::RowEmpty
-                        | IdNode::Error => vals.push((id, false)),
+                        | IdNode::Error => unreachable!("non-Gen leaves have zero gen_mask"),
                         IdNode::Con(con, args) => {
                             let len = inner.list_len(args);
                             stack.push(Frame::BuildCon { orig: id, con, count: len, mode });
@@ -2379,86 +2069,46 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                         }
                         IdNode::Tuple(elems) => {
                             let len = inner.list_len(elems);
-                            if len == 0 && mode == Mode::Norm {
-                                let u = inner.intern_unit()?;
-                                self.norm_memo.insert(id, (u, false));
-                                vals.push((u, false));
-                            } else {
-                                stack.push(Frame::BuildTuple { orig: id, count: len, mode });
-                                for i in (0..len).rev() {
-                                    stack.push(Frame::Enter(
-                                        inner.list_get(elems, i).unwrap(),
-                                        mode,
-                                    ));
-                                }
+                            stack.push(Frame::BuildTuple { orig: id, count: len, mode });
+                            for i in (0..len).rev() {
+                                stack.push(Frame::Enter(inner.list_get(elems, i).unwrap(), mode));
                             }
                         }
                         IdNode::Fn(params, ret) => {
                             let len = inner.list_len(params);
-                            match mode {
-                                Mode::Norm => {
-                                    stack.push(Frame::BuildFnNorm {
-                                        orig: id,
-                                        param_count: len,
-                                        eff_replaced: false,
-                                    });
-                                    stack.push(Frame::Enter(ret, Mode::Norm));
-                                    for i in (0..len).rev() {
-                                        stack.push(Frame::Enter(
-                                            inner.list_get(params, i).unwrap(),
-                                            Mode::Norm,
-                                        ));
-                                    }
-                                }
-                                Mode::Raw => {
-                                    stack.push(Frame::BuildFnRaw {
-                                        orig: id,
-                                        param_count: len,
-                                        has_row: false,
-                                    });
-                                    stack.push(Frame::Enter(ret, Mode::Raw));
-                                    for i in (0..len).rev() {
-                                        stack.push(Frame::Enter(
-                                            inner.list_get(params, i).unwrap(),
-                                            Mode::Raw,
-                                        ));
-                                    }
-                                }
+                            stack.push(Frame::BuildFn {
+                                orig: id,
+                                param_count: len,
+                                with_row: false,
+                                eff_replaced: false,
+                                mode,
+                            });
+                            stack.push(Frame::Enter(ret, mode));
+                            for i in (0..len).rev() {
+                                stack.push(Frame::Enter(inner.list_get(params, i).unwrap(), mode));
                             }
                         }
                         IdNode::FnWithRow(params, ret, eff) => {
                             let len = inner.list_len(params);
-                            match mode {
-                                Mode::Norm => {
-                                    let eff_replaced = self.has_matching_gen_iter(inner, eff);
-                                    stack.push(Frame::BuildFnNorm {
-                                        orig: id,
-                                        param_count: len,
-                                        eff_replaced,
-                                    });
-                                    stack.push(Frame::Enter(ret, Mode::Norm));
-                                    for i in (0..len).rev() {
-                                        stack.push(Frame::Enter(
-                                            inner.list_get(params, i).unwrap(),
-                                            Mode::Norm,
-                                        ));
-                                    }
-                                }
-                                Mode::Raw => {
-                                    stack.push(Frame::BuildFnRaw {
-                                        orig: id,
-                                        param_count: len,
-                                        has_row: true,
-                                    });
-                                    stack.push(Frame::Enter(eff, Mode::Raw));
-                                    stack.push(Frame::Enter(ret, Mode::Raw));
-                                    for i in (0..len).rev() {
-                                        stack.push(Frame::Enter(
-                                            inner.list_get(params, i).unwrap(),
-                                            Mode::Raw,
-                                        ));
-                                    }
-                                }
+                            let with_row = mode == Mode::Raw;
+                            let eff_replaced = if with_row {
+                                false
+                            } else {
+                                self.has_matching_gen_iter(inner, eff)
+                            };
+                            stack.push(Frame::BuildFn {
+                                orig: id,
+                                param_count: len,
+                                with_row,
+                                eff_replaced,
+                                mode,
+                            });
+                            if with_row {
+                                stack.push(Frame::Enter(eff, Mode::Raw));
+                            }
+                            stack.push(Frame::Enter(ret, mode));
+                            for i in (0..len).rev() {
+                                stack.push(Frame::Enter(inner.list_get(params, i).unwrap(), mode));
                             }
                         }
                         IdNode::Record(row) => {
@@ -2467,66 +2117,40 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                         }
                         IdNode::RecordRow { fields, tail } => {
                             let flen = inner.field_list_len(fields);
-                            match mode {
-                                Mode::Norm => {
-                                    let orig_normal = !inner.node_non_normal(id);
-                                    let mut kept: Vec<(FieldSym, IdList)> =
-                                        Vec::with_capacity(flen);
-                                    let mut dropped_replaced = false;
-                                    for i in 0..flen {
-                                        let (sym, flist) = inner.field_list_get(fields, i).unwrap();
-                                        if orig_normal
-                                            || inner.field_name_str(sym).starts_with(FIELD_PREFIX)
-                                        {
-                                            kept.push((sym, flist));
-                                        } else if !dropped_replaced {
-                                            dropped_replaced =
-                                                self.has_matching_gen_list_iter(inner, flist);
-                                        }
-                                    }
-                                    let labels: Vec<FieldSym> =
-                                        kept.iter().map(|&(s, _)| s).collect();
-                                    let arg_counts: Vec<usize> =
-                                        kept.iter().map(|&(_, l)| inner.list_len(l)).collect();
-                                    stack.push(Frame::BuildRowNorm {
-                                        orig: id,
-                                        orig_normal,
-                                        labels,
-                                        arg_counts,
-                                        dropped_replaced,
-                                    });
-                                    stack.push(Frame::Enter(tail, Mode::Raw));
-                                    for &(_, flist) in kept.iter().rev() {
-                                        let alen = inner.list_len(flist);
-                                        for j in (0..alen).rev() {
-                                            stack.push(Frame::Enter(
-                                                inner.list_get(flist, j).unwrap(),
-                                                Mode::Norm,
-                                            ));
-                                        }
-                                    }
+                            let orig_normal = !inner.node_non_normal(id);
+                            let mut kept: Vec<(FieldSym, IdList)> = Vec::with_capacity(flen);
+                            let mut dropped_replaced = false;
+                            for i in 0..flen {
+                                let (sym, flist) = inner.field_list_get(fields, i).unwrap();
+                                if mode == Mode::Raw
+                                    || orig_normal
+                                    || inner.field_name_str(sym).starts_with(FIELD_PREFIX)
+                                {
+                                    kept.push((sym, flist));
+                                } else if !dropped_replaced {
+                                    dropped_replaced =
+                                        self.has_matching_gen_list_iter(inner, flist);
                                 }
-                                Mode::Raw => {
-                                    let mut labels = Vec::with_capacity(flen);
-                                    let mut arg_counts = Vec::with_capacity(flen);
-                                    let mut all = Vec::with_capacity(flen);
-                                    for i in 0..flen {
-                                        let (sym, flist) = inner.field_list_get(fields, i).unwrap();
-                                        labels.push(sym);
-                                        arg_counts.push(inner.list_len(flist));
-                                        all.push(flist);
-                                    }
-                                    stack.push(Frame::BuildRowRaw { orig: id, labels, arg_counts });
-                                    stack.push(Frame::Enter(tail, Mode::Raw));
-                                    for flist in all.into_iter().rev() {
-                                        let alen = inner.list_len(flist);
-                                        for j in (0..alen).rev() {
-                                            stack.push(Frame::Enter(
-                                                inner.list_get(flist, j).unwrap(),
-                                                Mode::Raw,
-                                            ));
-                                        }
-                                    }
+                            }
+                            let labels: Vec<FieldSym> = kept.iter().map(|&(s, _)| s).collect();
+                            let arg_counts: Vec<usize> =
+                                kept.iter().map(|&(_, l)| inner.list_len(l)).collect();
+                            stack.push(Frame::BuildRow {
+                                orig: id,
+                                orig_normal,
+                                labels,
+                                arg_counts,
+                                dropped_replaced,
+                                mode,
+                            });
+                            stack.push(Frame::Enter(tail, Mode::Raw));
+                            for &(_, flist) in kept.iter().rev() {
+                                let alen = inner.list_len(flist);
+                                for j in (0..alen).rev() {
+                                    stack.push(Frame::Enter(
+                                        inner.list_get(flist, j).unwrap(),
+                                        mode,
+                                    ));
                                 }
                             }
                         }
@@ -2584,32 +2208,12 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                     }
                     vals.push(res);
                 }
-                Frame::BuildFnNorm { orig, param_count, eff_replaced } => {
-                    let (ret_id, ret_rep) = vals.pop().unwrap();
-                    let start = vals.len() - param_count;
-                    self.scratch.clear();
-                    let mut rep = eff_replaced || ret_rep;
-                    for &(pid, prep) in &vals[start..] {
-                        self.scratch.push(pid);
-                        rep |= prep;
-                    }
-                    vals.truncate(start);
-                    let out = if !rep && !inner.node_non_normal(orig) {
-                        orig
-                    } else {
-                        let params = inner.intern_list(&self.scratch)?;
-                        inner.intern_node(IdNode::Fn(params, ret_id))?
-                    };
-                    let res = (out, rep);
-                    self.norm_memo.insert(orig, res);
-                    vals.push(res);
-                }
-                Frame::BuildFnRaw { orig, param_count, has_row } => {
-                    let (eff_opt, eff_rep) = if has_row {
+                Frame::BuildFn { orig, param_count, with_row, eff_replaced, mode } => {
+                    let (eff_opt, eff_rep) = if with_row {
                         let (e, er) = vals.pop().unwrap();
                         (Some(e), er)
                     } else {
-                        (None, false)
+                        (None, eff_replaced)
                     };
                     let (ret_id, ret_rep) = vals.pop().unwrap();
                     let start = vals.len() - param_count;
@@ -2620,7 +2224,7 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                         rep |= prep;
                     }
                     vals.truncate(start);
-                    let out = if !rep {
+                    let out = if !rep && (mode == Mode::Raw || !inner.node_non_normal(orig)) {
                         orig
                     } else {
                         let params = inner.intern_list(&self.scratch)?;
@@ -2633,7 +2237,14 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                         inner.intern_node(node)?
                     };
                     let res = (out, rep);
-                    self.raw_memo.insert(orig, res);
+                    match mode {
+                        Mode::Norm => {
+                            self.norm_memo.insert(orig, res);
+                        }
+                        Mode::Raw => {
+                            self.raw_memo.insert(orig, res);
+                        }
+                    }
                     vals.push(res);
                 }
                 Frame::BuildRecord { orig, mode } => {
@@ -2654,12 +2265,13 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                     }
                     vals.push(res);
                 }
-                Frame::BuildRowNorm {
+                Frame::BuildRow {
                     orig,
                     orig_normal,
                     labels,
                     arg_counts,
                     dropped_replaced,
+                    mode,
                 } => {
                     let (tail_id, tail_rep) = vals.pop().unwrap();
                     let total: usize = arg_counts.iter().sum();
@@ -2669,10 +2281,17 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                         rep |= crep;
                     }
 
-                    if !rep && orig_normal {
+                    if !rep && (mode == Mode::Raw || orig_normal) {
                         vals.truncate(start);
                         let res = (orig, false);
-                        self.norm_memo.insert(orig, res);
+                        match mode {
+                            Mode::Norm => {
+                                self.norm_memo.insert(orig, res);
+                            }
+                            Mode::Raw => {
+                                self.raw_memo.insert(orig, res);
+                            }
+                        }
                         vals.push(res);
                         continue;
                     }
@@ -2690,88 +2309,16 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                     }
                     vals.truncate(start);
 
-                    let mut expanded_tail = false;
-                    let effective_tail = match inner.node(tail_id) {
-                        IdNode::RecordRow { fields: tail_fields, tail: final_tail } => {
-                            expanded_tail = true;
-                            let tlen = inner.field_list_len(tail_fields);
-                            for i in 0..tlen {
-                                let (sym, flist) = inner.field_list_get(tail_fields, i).unwrap();
-                                if inner.field_name_str(sym).starts_with(FIELD_PREFIX) {
-                                    let norm_flist = if inner.list_non_normal(flist) {
-                                        inner.normalize_list_iter(flist)?
-                                    } else {
-                                        flist
-                                    };
-                                    fields.push((sym, norm_flist));
-                                }
-                            }
-                            final_tail
-                        }
-                        _ => tail_id,
-                    };
-
-                    let out = if fields.is_empty() {
-                        effective_tail
-                    } else {
-                        if !orig_normal || expanded_tail {
-                            fields.sort_by(|a, b| {
-                                inner.field_name_str(a.0).cmp(inner.field_name_str(b.0))
-                            });
-                        }
-                        let fl = inner.intern_field_list(&fields)?;
-                        inner.intern_node(IdNode::RecordRow { fields: fl, tail: effective_tail })?
-                    };
+                    let out = inner.finish_row(fields, tail_id, mode, !orig_normal)?;
                     let res = (out, rep);
-                    self.norm_memo.insert(orig, res);
-                    vals.push(res);
-                }
-                Frame::BuildRowRaw { orig, labels, arg_counts } => {
-                    let (tail_id, tail_rep) = vals.pop().unwrap();
-                    let total: usize = arg_counts.iter().sum();
-                    let start = vals.len() - total;
-                    let mut rep = tail_rep;
-                    for &(_, crep) in &vals[start..] {
-                        rep |= crep;
-                    }
-
-                    if !rep {
-                        vals.truncate(start);
-                        let res = (orig, false);
-                        self.raw_memo.insert(orig, res);
-                        vals.push(res);
-                        continue;
-                    }
-
-                    let mut fields: Vec<(FieldSym, IdList)> = Vec::with_capacity(labels.len());
-                    let mut cursor = start;
-                    for (sym, count) in labels.into_iter().zip(arg_counts) {
-                        self.scratch.clear();
-                        for &(aid, _) in &vals[cursor..cursor + count] {
-                            self.scratch.push(aid);
+                    match mode {
+                        Mode::Norm => {
+                            self.norm_memo.insert(orig, res);
                         }
-                        cursor += count;
-                        let flist = inner.intern_list(&self.scratch)?;
-                        fields.push((sym, flist));
-                    }
-                    vals.truncate(start);
-
-                    let effective_tail = match inner.node(tail_id) {
-                        IdNode::RecordRow { fields: tail_fields, tail: final_tail } => {
-                            let tlen = inner.field_list_len(tail_fields);
-                            for i in 0..tlen {
-                                fields.push(inner.field_list_get(tail_fields, i).unwrap());
-                            }
-                            final_tail
+                        Mode::Raw => {
+                            self.raw_memo.insert(orig, res);
                         }
-                        _ => tail_id,
-                    };
-
-                    let fl = inner.intern_field_list(&fields)?;
-                    let out =
-                        inner.intern_node(IdNode::RecordRow { fields: fl, tail: effective_tail })?;
-                    let res = (out, rep);
-                    self.raw_memo.insert(orig, res);
+                    }
                     vals.push(res);
                 }
             }
