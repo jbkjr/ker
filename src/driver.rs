@@ -364,9 +364,78 @@ pub fn check_labels_off(front: Frontend) -> Checked {
 /// inference took.
 const TERMINATION_STACK_BYTES: usize = 256 << 20;
 
-/// Run the termination pass, on a thread with a stack of [`TERMINATION_STACK_BYTES`].
-fn run_termination(resolved: &Resolved, typed: &Typed, sources: &SourceMap, labels_off: bool) -> termination::CheckResult {
-    let pass = || termination::check(resolved, typed, sources, labels_off);
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+thread_local! {
+    /// Per-thread flag that keeps the process's panic-hook wrapper silent while
+    /// the termination pass runs inside [`run_silently_caught`].
+    static SILENCE_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static SILENT_PANIC_HOOK: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Build a process panic-hook wrapper that stays silent while the current
+/// thread's [`SILENCE_PANIC`] flag is set and hands every other panic to `prev`
+/// unchanged.
+fn quiet_inside_pass(prev: PanicHook) -> PanicHook {
+    Box::new(move |info| {
+        if !SILENCE_PANIC.try_with(|s| s.get()).unwrap_or(false) {
+            prev(info);
+        }
+    })
+}
+
+/// Wrap the process's panic hook once so a panic inside the termination pass is
+/// not handed to the prior hook, while every other panic reaches it unchanged.
+/// Between `take_hook` and `set_hook`, a panic on another thread reaches the
+/// default hook.
+fn ensure_silent_panic_hook() {
+    SILENT_PANIC_HOOK.get_or_init(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(quiet_inside_pass(prev));
+    });
+}
+
+struct SilenceGuard(bool);
+
+impl SilenceGuard {
+    fn enter() -> Self {
+        Self(SILENCE_PANIC.with(|s| s.replace(true)))
+    }
+}
+
+impl Drop for SilenceGuard {
+    fn drop(&mut self) {
+        SILENCE_PANIC.with(|s| s.set(self.0));
+    }
+}
+
+/// Run `pass`, turning any unwinding panic into a single `pass_stopped` report
+/// without handing it to the prior panic hook (aborting panics and double
+/// panics while unwinding still end the process as before). Used by both the
+/// dedicated-thread and caller-stack arms of [`run_termination_with`].
+fn run_silently_caught(pass: impl FnOnce() -> termination::CheckResult) -> termination::CheckResult {
+    ensure_silent_panic_hook();
+    let _silence = SilenceGuard::enter();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(pass)) {
+        Ok(res) => res,
+        Err(payload) => {
+            // Do not drop an unknown panic payload whose destructor could panic after the catch returns.
+            std::mem::forget(payload);
+            termination::CheckResult {
+                objections: Vec::new(),
+                unsupported: vec![termination::Unsupported::new("pass_stopped", 1)],
+                ways: Vec::new(),
+            }
+        }
+    }
+}
+
+/// Run `pass` on a thread with a stack of [`TERMINATION_STACK_BYTES`] (falling
+/// back to the caller's stack if the system gives no thread). Only a panic that
+/// unwinds while `pass` is being called on either stack becomes `pass_stopped`.
+fn run_termination_with(pass: impl Fn() -> termination::CheckResult + Sync) -> termination::CheckResult {
+    let pass = || run_silently_caught(&pass);
     std::thread::scope(|s| {
         let own = std::thread::Builder::new().name("ker-termination".into()).stack_size(TERMINATION_STACK_BYTES);
         match own.spawn_scoped(s, pass) {
@@ -375,6 +444,11 @@ fn run_termination(resolved: &Resolved, typed: &Typed, sources: &SourceMap, labe
             Err(_) => pass(),
         }
     })
+}
+
+/// Run the termination pass, on a thread with a stack of [`TERMINATION_STACK_BYTES`].
+fn run_termination(resolved: &Resolved, typed: &Typed, sources: &SourceMap, labels_off: bool) -> termination::CheckResult {
+    run_termination_with(|| termination::check(resolved, typed, sources, labels_off))
 }
 
 fn check_with_foreign_mode(front: Frontend, opts: CheckOptions, policy: &crate::ffi::ForeignPolicy, labels_off: bool) -> Checked {
@@ -564,4 +638,103 @@ pub fn check_str(name: &str, text: &str) -> Checked {
 /// Convenience: check a file on disk.
 pub fn check_path(path: &Path) -> Result<Checked, String> {
     Ok(check(load_path(path)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn assert_pass_stopped(res: &termination::CheckResult) {
+        assert!(res.objections.is_empty(), "expected no objections, got {:?}", res.objections);
+        assert_eq!(res.unsupported, vec![termination::Unsupported::new("pass_stopped", 1)]);
+    }
+
+    #[test]
+    fn run_silently_caught_returns_pass_stopped_on_panic() {
+        let res = run_silently_caught(|| panic!("simulated pass panic on caller thread"));
+        assert_pass_stopped(&res);
+    }
+
+    #[test]
+    fn run_termination_with_returns_pass_stopped_on_panic() {
+        let res = run_termination_with(|| panic!("simulated pass panic in runner"));
+        assert_pass_stopped(&res);
+    }
+
+    #[test]
+    fn panicking_payload_drop_still_returns_pass_stopped() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("payload destructor panicked");
+            }
+        }
+
+        let run = |f: fn() -> termination::CheckResult| match std::panic::catch_unwind(f) {
+            Ok(res) => res,
+            Err(payload) => {
+                // Keep an uncaught PanicOnDrop from panicking inside the test harness's drop.
+                if payload.is::<PanicOnDrop>() {
+                    std::mem::forget(payload);
+                    panic!("pass panic escaped uncaught");
+                }
+                std::panic::resume_unwind(payload);
+            }
+        };
+
+        let direct = run(|| run_silently_caught(|| std::panic::panic_any(PanicOnDrop)));
+        assert_pass_stopped(&direct);
+
+        let wrapped = run(|| run_termination_with(|| std::panic::panic_any(PanicOnDrop)));
+        assert_pass_stopped(&wrapped);
+    }
+
+    #[test]
+    fn quiet_hook_silences_pass_panics_and_forwards_outside_panics() {
+        const INSIDE_DIRECT: &str = "driver::tests::quiet_hook_inside_direct";
+        const INSIDE_RUNNER: &str = "driver::tests::quiet_hook_inside_runner";
+        const OUTSIDE: &str = "driver::tests::quiet_hook_outside";
+
+        // Finish one-time hook installation before taking the hook so no
+        // concurrent `ensure_silent_panic_hook` call can overwrite this hook.
+        let _ = run_silently_caught(termination::CheckResult::default);
+
+        let before = std::panic::take_hook();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+        let counting: PanicHook = Box::new(move |info| {
+            let msg = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str));
+            if matches!(msg, Some(INSIDE_DIRECT | INSIDE_RUNNER | OUTSIDE)) {
+                calls_hook.fetch_add(1, Ordering::SeqCst);
+            } else {
+                before(info);
+            }
+        });
+        std::panic::set_hook(quiet_inside_pass(counting));
+
+        let direct = run_silently_caught(|| panic!("{INSIDE_DIRECT}"));
+        assert_pass_stopped(&direct);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "prior hook called for panic in run_silently_caught");
+
+        let runner = run_termination_with(|| panic!("{INSIDE_RUNNER}"));
+        assert_pass_stopped(&runner);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "prior hook called for panic in run_termination_with");
+
+        let outside = std::panic::catch_unwind(|| panic!("{OUTSIDE}"));
+        assert!(outside.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "prior hook not called for panic outside pass");
+    }
+
+    #[test]
+    fn normal_run_silently_caught_sets_hook_cell() {
+        let res = run_silently_caught(termination::CheckResult::default);
+        assert!(res.is_accepted());
+        assert!(SILENT_PANIC_HOOK.get().is_some(), "expected silent panic hook cell to be initialized");
+    }
 }
