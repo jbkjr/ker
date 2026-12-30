@@ -2302,11 +2302,11 @@ fn proof_line(r: &Resolved, sources: &SourceMap, sp: &SiteProof) -> usize {
         let ti = r.trait_(tr);
         let source = r.modules[ti.module].source;
         let span = ti.methods.get(mi as usize).map_or(Span::DUMMY, |m| m.span);
-        return sources.get(source).line_col(span.start).line;
+        return sources.get(source).line(span.start);
     }
     if let Some(d) = sp.def {
         let di = r.def(d);
-        return sources.get(di.source).line_col(di.span.start).line;
+        return sources.get(di.source).line(di.span.start);
     }
     0
 }
@@ -2329,7 +2329,7 @@ pub fn check_proof_nets(
     let mut candidates: Vec<(usize, u32, ImplId, Ty, Reach)> = Vec::new();
     for (key, met) in &state.met_proofs {
         let Some(sp) = t.proofs.get(key) else { continue };
-        let line = sources.get(met.source).line_col(met.span.start).line;
+        let line = sources.get(met.source).line(met.span.start);
         for st in &sp.steps {
             if let By::Impl(imp, ty) = &st.by {
                 if ty_carries_fn(r, t, ty) && !met.linked.contains(imp) {
