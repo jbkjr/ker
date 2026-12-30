@@ -1610,6 +1610,301 @@ fn twist_c_converts_only_at_a_declared_function_boundary() {
     rejects("fn g() -> Int ! {Throw[Error]} { 1 }\nfn f() = { let _ = g(); throw(\"x\") }\nfn h() -> Int ! {Throw[String]} { f() }\n", "E_UNHANDLED_EFFECT");
 }
 
+#[test]
+fn impl_method_taking_trait_row_converts_try_through_to_error() {
+    let base = "\
+type Low = Low(Int)
+type Raw = Raw(Int)
+impl ToError[Low] { fn to_error(self) { error::new(\"low\") } }
+fn get(x: Int) -> Result[Int, Low] { Ok(x) }
+fn get_raw(x: Int) -> Result[Int, Raw] { Ok(x) }
+";
+    let ir_body = |src: &str| {
+        let c = ok(src);
+        let p = lower::lower_program(&c).expect("lowers");
+        let text = p.to_string();
+        text.split_once('\n').map_or(text.clone(), |(_, rest)| rest.to_string())
+    };
+    let witnesses = |c: &Checked| -> Vec<String> {
+        let mut out: Vec<String> = c
+            .typed
+            .throw_witnesses
+            .values()
+            .flatten()
+            .map(|t| ker::types::TyPrinter::new(&c.resolved, &c.typed.subst).ty(t))
+            .collect();
+        out.sort();
+        out
+    };
+
+    // An impl method omitting its row converts through `ToError` just like the twin that writes the trait's row.
+    let no_row = format!(
+        "{base}trait Read[a] {{ fn read(x: a) -> Int ! Throw[Error] }}\nimpl Read[Int] {{ fn read(x) {{ get(x)? }} }}\nfn main() ! Console {{ let _ = attempt(fn() {{ read(1) }}); () }}\n"
+    );
+    let with_row = format!(
+        "{base}trait Read[a] {{ fn read(x: a) -> Int ! Throw[Error] }}\nimpl Read[Int] {{ fn read(x) -> Int ! Throw[Error] {{ get(x)? }} }}\nfn main() ! Console {{ let _ = attempt(fn() {{ read(1) }}); () }}\n"
+    );
+    let c_no = ok(&no_row);
+    let c_with = ok(&with_row);
+    assert_eq!(c_no.typed.throw_conversions.len(), 1);
+    assert_eq!(c_with.typed.throw_conversions.len(), 1);
+    assert_eq!(witnesses(&c_no), ["Low"]);
+    assert_eq!(witnesses(&c_with), ["Low"]);
+    assert_eq!(ir_body(&no_row), ir_body(&with_row));
+
+    // Open trait row, trait parameter instantiated to `Error`, and generic impl with `ToError` bound.
+    let open_no = format!(
+        "{base}trait Run[a] {{ fn run(x: a, f: () -> Int ! e) -> Int ! {{Throw[Error] | e}} }}\nimpl Run[Int] {{ fn run(x, f) {{ get(f())? }} }}\nfn main() ! Console {{ let _ = attempt(fn() {{ run(1, fn() {{ 2 }}) }}); () }}\n"
+    );
+    let open_with = format!(
+        "{base}trait Run[a] {{ fn run(x: a, f: () -> Int ! e) -> Int ! {{Throw[Error] | e}} }}\nimpl Run[Int] {{ fn run(x: Int, f: () -> Int ! e) -> Int ! {{Throw[Error] | e}} {{ get(f())? }} }}\nfn main() ! Console {{ let _ = attempt(fn() {{ run(1, fn() {{ 2 }}) }}); () }}\n"
+    );
+    let open_ir = ir_body(&open_no);
+    assert!(open_ir.contains("call ToError[Low].to_error"), "{open_ir}");
+    assert_eq!(open_ir, ir_body(&open_with));
+
+    let param_err = format!(
+        "{base}trait Fail[a] {{ fn fail(x: a) -> Int ! Throw[a] }}\nimpl Fail[Error] {{ fn fail(x) {{ get(1)? }} }}\n"
+    );
+    ok(&param_err);
+    let param_int = format!(
+        "{base}trait Fail[a] {{ fn fail(x: a) -> Int ! Throw[a] }}\nimpl Fail[Int] {{ fn fail(x) {{ get(x)? }} }}\n"
+    );
+    rejects(&param_int, "E_UNHANDLED_EFFECT");
+
+    let bounded_no = format!(
+        "{base}struct Box[a] {{ v: a }}\ntrait Unwrap[a] {{ fn unwrap(x: a) -> Int ! Throw[Error] }}\nimpl Unwrap[Box[b]] where ToError[b] {{ fn unwrap(x) {{ let r: Result[Int, b] = Err(x.v); r? }} }}\nfn main() ! Console {{ let _ = attempt(fn() {{ unwrap(Box {{ v: Low(1) }}) }}); () }}\n"
+    );
+    let bounded_with = format!(
+        "{base}struct Box[a] {{ v: a }}\ntrait Unwrap[a] {{ fn unwrap(x: a) -> Int ! Throw[Error] }}\nimpl Unwrap[Box[b]] where ToError[b] {{ fn unwrap(x: Box[b]) -> Int ! Throw[Error] {{ let r: Result[Int, b] = Err(x.v); r? }} }}\nfn main() ! Console {{ let _ = attempt(fn() {{ unwrap(Box {{ v: Low(1) }}) }}); () }}\n"
+    );
+    let bounded_ir = ir_body(&bounded_no);
+    assert!(bounded_ir.contains("call ToError[Low].to_error"), "{bounded_ir}");
+    assert_eq!(bounded_ir, ir_body(&bounded_with));
+
+    // Missing `ToError` impl is refused with `E_NO_IMPL` in both forms.
+    rejects(&format!("{base}trait Read[a] {{ fn read(x: a) -> Int ! Throw[Error] }}\nimpl Read[Int] {{ fn read(x) {{ get_raw(x)? }} }}\n"), "E_NO_IMPL");
+    rejects(&format!("{base}trait Read[a] {{ fn read(x: a) -> Int ! Throw[Error] }}\nimpl Read[Int] {{ fn read(x) -> Int ! Throw[Error] {{ get_raw(x)? }} }}\n"), "E_NO_IMPL");
+
+    // A trait row without `Throw[Error]` refuses `?` as an unhandled effect.
+    let pure_trait = format!("{base}trait Pure[a] {{ fn read(x: a) -> Int }}\nimpl Pure[Int] {{ fn read(x) {{ get(x)? }} }}\n");
+    let c_pure = rejects(&pure_trait, "E_UNHANDLED_EFFECT");
+    assert!(diag(&c_pure, "E_UNHANDLED_EFFECT").message.contains("is declared pure"), "{}", c_pure.render());
+
+    let log_trait = format!("{base}trait Log[a] {{ fn read(x: a) -> Int ! Console }}\nimpl Log[Int] {{ fn read(x) {{ get(x)? }} }}\n");
+    rejects(&log_trait, "E_UNHANDLED_EFFECT");
+
+    // Inside a no-row impl method, a lambda and a local `fn` behave as in a written-row function.
+    let lam_no = format!(
+        "{base}trait Read[a] {{ fn read(x: a) -> Int ! Throw[Error] }}\nfn run_k(k: () -> Int ! Throw[Error]) -> Int ! Throw[Error] {{ k() }}\nimpl Read[Int] {{ fn read(x) {{ run_k(fn() {{ get(x)? }}) }} }}\n"
+    );
+    let lam_with = format!(
+        "{base}trait Read[a] {{ fn read(x: a) -> Int ! Throw[Error] }}\nfn run_k(k: () -> Int ! Throw[Error]) -> Int ! Throw[Error] {{ k() }}\nimpl Read[Int] {{ fn read(x) -> Int ! Throw[Error] {{ run_k(fn() {{ get(x)? }}) }} }}\n"
+    );
+    rejects(&lam_no, "E_UNHANDLED_EFFECT");
+    rejects(&lam_with, "E_UNHANDLED_EFFECT");
+
+    let local_row_no = format!(
+        "{base}trait Read[a] {{ fn read(x: a) -> Int ! Throw[Error] }}\nimpl Read[Int] {{ fn read(x) {{ fn h(y: Int) -> Int ! Throw[Error] {{ get(y)? }}; h(x) }} }}\n"
+    );
+    let local_row_with = format!(
+        "{base}trait Read[a] {{ fn read(x: a) -> Int ! Throw[Error] }}\nimpl Read[Int] {{ fn read(x) -> Int ! Throw[Error] {{ fn h(y: Int) -> Int ! Throw[Error] {{ get(y)? }}; h(x) }} }}\n"
+    );
+    rejects(&local_row_no, "E_UNHANDLED_EFFECT");
+    rejects(&local_row_with, "E_UNHANDLED_EFFECT");
+
+    let local_inferred_no = format!(
+        "{base}trait Read[a] {{ fn read(x: a) -> Int ! Throw[Error] }}\nimpl Read[Int] {{ fn read(x) {{ fn h(y: Int) {{ get(y)? }}; h(x) }} }}\nfn main() ! Console {{ let _ = attempt(fn() {{ read(1) }}); () }}\n"
+    );
+    let local_inferred_with = format!(
+        "{base}trait Read[a] {{ fn read(x: a) -> Int ! Throw[Error] }}\nimpl Read[Int] {{ fn read(x) -> Int ! Throw[Error] {{ fn h(y: Int) {{ get(y)? }}; h(x) }} }}\nfn main() ! Console {{ let _ = attempt(fn() {{ read(1) }}); () }}\n"
+    );
+    let local_ir = ir_body(&local_inferred_no);
+    assert!(local_ir.contains("call ToError[Low].to_error"), "{local_ir}");
+    assert_eq!(local_ir, ir_body(&local_inferred_with));
+
+    // A `total` impl method sees the `ToError::to_error` call in both the totality check and the termination pass.
+    let total_ok_no = format!(
+        "{base}trait Read[a] {{ total fn read(x: a) -> Int ! Throw[Error] }}\nimpl Read[Int] {{ total fn read(x) {{ get(x)? }} }}\n"
+    );
+    let total_ok_with = format!(
+        "{base}trait Read[a] {{ total fn read(x: a) -> Int ! Throw[Error] }}\nimpl Read[Int] {{ total fn read(x) -> Int ! Throw[Error] {{ get(x)? }} }}\n"
+    );
+    let ct_no = ok(&total_ok_no);
+    let ct_with = ok(&total_ok_with);
+    assert!(ker::termination::check(&ct_no.resolved, &ct_no.typed, &ct_no.sources, false).is_accepted());
+    assert!(ker::termination::check(&ct_with.resolved, &ct_with.typed, &ct_with.sources, false).is_accepted());
+
+    let mutual_no = "\
+type E = E(Int)
+trait Read[a] { total fn read(x: a) -> Int ! Throw[Error] }
+impl ToError[E] { total fn to_error(self) { handle { read(1) } { throw(e) => e, return(_) => error::new(\"ok\") } } }
+fn get(x: Int) -> Result[Int, E] { Err(E(x)) }
+impl Read[Int] { total fn read(x) { get(x)? } }
+";
+    let mutual_with = "\
+type E = E(Int)
+trait Read[a] { total fn read(x: a) -> Int ! Throw[Error] }
+impl ToError[E] { total fn to_error(self) { handle { read(1) } { throw(e) => e, return(_) => error::new(\"ok\") } } }
+fn get(x: Int) -> Result[Int, E] { Err(E(x)) }
+impl Read[Int] { total fn read(x) -> Int ! Throw[Error] { get(x)? } }
+";
+    rejects(mutual_no, "E_DIVERGENCE");
+    rejects(mutual_with, "E_DIVERGENCE");
+    for src in [mutual_no, mutual_with] {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let c = driver::check_labels_off(front);
+        assert!(c.ok(), "labels_off should check:\n{}", c.render());
+        let res = ker::termination::check(&c.resolved, &c.typed, &c.sources, true);
+        let owners: Vec<&str> = res.objections.iter().map(|o| o.owner_name()).collect();
+        assert!(owners.contains(&"Read.read"), "expected Read.read objection, got {owners:?}");
+        assert!(owners.contains(&"ToError.to_error"), "expected ToError.to_error objection, got {owners:?}");
+    }
+}
+
+#[test]
+fn trait_default_body_converts_try_at_its_method_row() {
+    let base = "\
+type Low = Low(Int)
+impl ToError[Low] { fn to_error(self) { error::new(\"low\") } }
+fn get(x: Int) -> Result[Int, Low] { Ok(x) }
+";
+
+    // A trait default body converts `?` at its trait method's written row.
+    let with_other_functions = format!(
+        "{base}fn log_one() -> Int ! Console {{ 1 }}\ntrait Read[a] {{ fn read(x: a) -> Int ! Throw[Error] {{ get(1)? }} }}\nimpl Read[Int] {{}}\nfn plain() -> Int {{ 1 }}\n"
+    );
+    let uses_before_definitions = "\
+impl Read[Int] {}
+trait Read[a] { fn read(x: a) -> Int ! Throw[Error] { get(1)? } }
+fn get(x: Int) -> Result[Int, Low] { Ok(x) }
+impl ToError[Low] { fn to_error(self) { error::new(\"low\") } }
+type Low = Low(Int)
+";
+    assert_eq!(ok(&with_other_functions).typed.throw_conversions.len(), 1);
+    assert_eq!(ok(uses_before_definitions).typed.throw_conversions.len(), 1);
+
+    // The same body as a trait default, as an impl method without a row, and as a `fn` with the row written.
+    let as_default = format!(
+        "{base}trait Read[a] {{ fn read(x: a) -> Int ! Throw[Error] {{ get(1)? }} }}\nimpl Read[Int] {{}}\nfn main() ! Console {{ let _ = attempt(fn() {{ read(1) }}); () }}\n"
+    );
+    let as_impl = format!(
+        "{base}trait Read[a] {{ fn read(x: a) -> Int ! Throw[Error] }}\nimpl Read[Int] {{ fn read(x) {{ get(1)? }} }}\nfn main() ! Console {{ let _ = attempt(fn() {{ read(1) }}); () }}\n"
+    );
+    let as_fn = format!(
+        "{base}fn read(x: Int) -> Int ! Throw[Error] {{ get(1)? }}\nfn main() ! Console {{ let _ = attempt(fn() {{ read(1) }}); () }}\n"
+    );
+    for src in [&as_default, &as_impl, &as_fn] {
+        let c = ok(src);
+        assert_eq!(c.typed.throw_conversions.len(), 1, "expected 1 conversion in:\n{src}");
+        let p = lower::lower_program(&c).expect("lowers");
+        assert!(p.to_string().contains("call ToError[Low].to_error"), "expected to_error call in IR:\n{}", p);
+    }
+
+    // A default body whose trait method has no `Throw[Error]` refuses `?` with `E_UNHANDLED_EFFECT`.
+    let def_console = format!(
+        "{base}trait Log[a] {{ fn read(x: a) -> Int ! Console {{ get(1)? }} }}\nimpl Log[Int] {{}}\n"
+    );
+    let c_console = rejects(&def_console, "E_UNHANDLED_EFFECT");
+    assert!(diag(&c_console, "E_UNHANDLED_EFFECT").message.contains("only allows the effects it declares"), "{}", c_console.render());
+
+    let def_pure = format!(
+        "{base}trait Pure[a] {{ fn read(x: a) -> Int {{ get(1)? }} }}\nimpl Pure[Int] {{}}\n"
+    );
+    let c_pure = rejects(&def_pure, "E_UNHANDLED_EFFECT");
+    assert!(diag(&c_pure, "E_UNHANDLED_EFFECT").message.contains("is declared pure"), "{}", c_pure.render());
+
+    // `?` inside an inner `handle` does not convert into the inner handler's `Throw[Error]`
+    // in a trait default body, an impl method without a row, or a `fn` with a written row.
+    let inner_pre = "\
+type Low = Low(Int)
+impl ToError[Low] { fn to_error(self) { error::new(\"low\") } }
+fn pending() -> Result[Int, e] { Ok(1) }
+fn pure_err() -> Int ! Throw[Error] { 1 }
+";
+    let inner_body = "handle { var k = fn(g) { g() }; let _ = k(fn() { 1 }); let _ = k(pure_err); let r = pending(); let _ = r?; match r { Ok(_) => true, Err(Low(n)) => n == 1 } } { throw(e) => false }";
+    let inner_default = format!(
+        "{inner_pre}trait T[a] {{ fn f(x: a) -> Bool ! Console {{ {inner_body} }} }}\nimpl T[Int] {{}}\n"
+    );
+    let inner_impl = format!(
+        "{inner_pre}trait T[a] {{ fn f(x: a) -> Bool ! Console }}\nimpl T[Int] {{ fn f(x) {{ {inner_body} }} }}\n"
+    );
+    let inner_fn = format!(
+        "{inner_pre}fn f(x: Int) -> Bool ! Console {{ {inner_body} }}\n"
+    );
+    for src in [&inner_default, &inner_impl, &inner_fn] {
+        rejects(src, "E_TYPE_MISMATCH");
+    }
+
+    let inner_attempt_default = format!(
+        "{base}trait T[a] {{ fn f(x: a) -> Result[Int, Error] ! Console {{ with attempt(); get(1)? }} }}\nimpl T[Int] {{}}\n"
+    );
+    let inner_attempt_impl = format!(
+        "{base}trait T[a] {{ fn f(x: a) -> Result[Int, Error] ! Console }}\nimpl T[Int] {{ fn f(x) {{ with attempt(); get(1)? }} }}\n"
+    );
+    let inner_attempt_fn = format!(
+        "{base}fn f(x: Int) -> Result[Int, Error] ! Console {{ with attempt(); get(1)? }}\n"
+    );
+    for src in [&inner_attempt_default, &inner_attempt_impl, &inner_attempt_fn] {
+        rejects(src, "E_UNHANDLED_EFFECT");
+    }
+}
+
+#[test]
+fn a_try_inside_a_check_does_not_convert() {
+    // A check (`assert`, `requires`, `ensures`, `invariant`) has no boundary row, so a `?` inside a check does not convert.
+    let pre = "\
+type Low = Low(Int)
+impl ToError[Low] { fn to_error(self) { error::new(\"low\") } }
+fn pending() -> Result[Int, e] { Ok(1) }
+total fn pure_err() -> Int ! Throw[Error] { 1 }
+";
+    let check_body = "assert handle { var k = fn(g) { g() }; let _ = k(fn() { 1 }); let _ = k(pure_err); let r = pending(); let _ = r?; match r { Ok(_) => true, Err(Low(n)) => n == 1 } } { throw(e) => false }; 1";
+    let in_fn = format!(
+        "{pre}fn m(x: Int) -> Int ! Throw[Error] {{ {check_body} }}\n"
+    );
+    let in_impl = format!(
+        "{pre}trait T[a] {{ fn m(x: a) -> Int ! Throw[Error] }}\nimpl T[Int] {{ fn m(x) {{ {check_body} }} }}\n"
+    );
+    let in_default = format!(
+        "{pre}trait T[a] {{ fn m(x: a) -> Int ! Throw[Error] {{ {check_body} }} }}\nimpl T[Int] {{}}\n"
+    );
+    // The same body as a contract. A contract may not read a `var`, so the closure is bound with `let`.
+    let contract_body = "handle { let k = if true { fn(g) { g() } } else { fn(g) { g() } }; let _ = k(fn() { 1 }); let _ = k(pure_err); let r = pending(); let _ = r?; match r { Ok(_) => true, Err(Low(n)) => n == 1 } } { throw(e) => false }";
+    let in_requires = format!(
+        "{pre}fn m(x: Int) -> Int ! Throw[Error]\n  spec requires {contract_body}\n{{ 1 }}\n"
+    );
+    for src in [&in_fn, &in_impl, &in_default, &in_requires] {
+        rejects(src, "E_TYPE_MISMATCH");
+    }
+}
+
+#[test]
+fn an_error_type_nothing_fixes_settles_at_the_end_of_the_body() {
+    // An error type nothing fixes stays open until the end of the body, where it defaults to `Error`.
+    let pre = "fn pending() -> Result[Int, e] { Ok(1) }\n";
+    let dot_body = "let r = pending(); let v = r?; match r { Ok(_) => v, Err(e) => str::len(e.message()) }";
+    let dot_fn = format!("{pre}fn m(x: Int) -> Int ! Throw[Error] {{ {dot_body} }}\n");
+    let dot_impl = format!("{pre}trait T[a] {{ fn m(x: a) -> Int ! Throw[Error] }}\nimpl T[Int] {{ fn m(x) {{ {dot_body} }} }}\n");
+    let dot_default = format!("{pre}trait T[a] {{ fn m(x: a) -> Int ! Throw[Error] {{ {dot_body} }} }}\nimpl T[Int] {{}}\n");
+    for src in [&dot_fn, &dot_impl, &dot_default] {
+        rejects(src, "E_NO_METHOD");
+    }
+
+    let qual_body = "let r = pending(); let v = r?; match r { Ok(_) => v, Err(e) => str::len(error::message(e)) }";
+    let main = "fn main() ! Console { let _ = attempt(fn() { m(1) }); () }\n";
+    let qual_fn = format!("{pre}fn m(x: Int) -> Int ! Throw[Error] {{ {qual_body} }}\n{main}");
+    let qual_impl = format!("{pre}trait T[a] {{ fn m(x: a) -> Int ! Throw[Error] }}\nimpl T[Int] {{ fn m(x) {{ {qual_body} }} }}\n{main}");
+    let qual_impl_row = format!("{pre}trait T[a] {{ fn m(x: a) -> Int ! Throw[Error] }}\nimpl T[Int] {{ fn m(x) -> Int ! Throw[Error] {{ {qual_body} }} }}\n{main}");
+    let qual_default = format!("{pre}trait T[a] {{ fn m(x: a) -> Int ! Throw[Error] {{ {qual_body} }} }}\nimpl T[Int] {{}}\n{main}");
+
+    let c_twin = ok(&qual_impl_row);
+    for src in [&qual_fn, &qual_impl, &qual_default] {
+        let c = ok(src);
+        assert_eq!(c.typed.throw_conversions.len(), c_twin.typed.throw_conversions.len(), "{src}");
+    }
+}
+
 // --- Sized scalars -------------------------------------------------------------
 
 #[test]

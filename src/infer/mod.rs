@@ -454,12 +454,12 @@ pub struct Typed {
     /// only the result), keyed by the `handle` expression id.
     pub state_var_handlers: HashSet<NodeId>,
     /// Fable Twist C: call expression → error types `t` of `Throw[t]`
-    /// labels converted to the declared `Throw[Error]` through `ToError[t]`.
+    /// labels converted to the boundary `Throw[Error]` through `ToError[t]`.
     pub throw_conversions: HashMap<NodeId, Vec<Ty>>,
-    /// Fable Twist C witnesses: for each function whose declared row has
+    /// Fable Twist C witnesses: for each definition whose boundary row has
     /// `Throw[Error]`, the exact error types `t` (in first-use order, no
-    /// repeats) its body converts through `ToError[t]`. Wave 3 lowers each
-    /// to one conversion handler at that function's boundary.
+    /// repeats) its body converts through `ToError[t]`. Recorded for
+    /// inspection; lowering reads [`Self::throw_conversions`].
     pub throw_witnesses: HashMap<DefId, Vec<Ty>>,
     /// Receiver dot-calls `x.f(args)` (call expression id) that are not
     /// field reads.
@@ -744,7 +744,19 @@ impl Matcher<'_> {
 
 #[derive(Clone, Debug)]
 pub(super) enum EffCtx {
-    Fn { name: String, ret_span: Option<Span>, ret_wrap_parens: bool, row: Option<RowExpr>, local: bool, must_finish: Option<MustFinish> },
+    Fn {
+        name: String,
+        ret_span: Option<Span>,
+        ret_wrap_parens: bool,
+        row: Option<RowExpr>,
+        /// The boundary row into which `Throw[t]` converts to `Throw[Error]`:
+        /// for a `fn` or trait default body, its written row; for an impl
+        /// method, the row it writes or takes from its trait; `None` for a
+        /// local `fn` or a `fn`/default body without a written row.
+        boundary: Option<Ty>,
+        local: bool,
+        must_finish: Option<MustFinish>,
+    },
     Contract(ContractKind),
     /// The condition of an `assert`, or a clause of a type: its keyword
     /// (`assert`, `invariant` or `spec invariant`). Pure and total, like
@@ -1215,9 +1227,6 @@ pub struct Infer<'r> {
     /// does a literal whose type is still unknown become a deferred goal
     /// (an `OpGoal`); elsewhere it is `Int`/`Float` at once.
     pub(super) op_literal: Option<NodeId>,
-    /// The declared effect row of the named function being checked (Twist
-    /// C converts `Throw[t]` to `Throw[Error]` only into this row).
-    pub(super) boundary_row: Option<Ty>,
     pub(super) matches: Vec<PendingMatch<'r>>,
     pub(super) irrefutable: Vec<PendingIrrefutable<'r>>,
     pub(super) pending_handles: Vec<PendingHandle>,
@@ -1532,7 +1541,6 @@ impl<'r> Infer<'r> {
             wanted: Vec::new(),
             lit_goals: Vec::new(),
             op_literal: None,
-            boundary_row: None,
             matches: Vec::new(),
             irrefutable: Vec::new(),
             pending_handles: Vec::new(),
@@ -2364,7 +2372,6 @@ impl<'r> Infer<'r> {
         let r = self.r;
         self.enter_def(d);
         let di = r.def(d).clone();
-        self.boundary_row = None;
         match di.kind {
             DefKind::Fn | DefKind::ImplMethod => {
                 let f = r.fn_decl(d).unwrap();
@@ -2388,9 +2395,7 @@ impl<'r> Infer<'r> {
                         body_row = Ty::row(labels, dt);
                     }
                 }
-                if f.row.is_some() {
-                    self.boundary_row = Some(body_row.clone());
-                }
+                let boundary = (f.row.is_some() || di.kind == DefKind::ImplMethod).then(|| body_row.clone());
                 self.tvs = sig.scope.clone();
                 self.givens = self.with_supers(sig.givens.clone());
                 self.pred_givens = sig.preds.clone();
@@ -2407,6 +2412,7 @@ impl<'r> Infer<'r> {
                     ret_span: f.ret.as_ref().map(|t| t.span()),
                     ret_wrap_parens: f.ret.as_ref().is_some_and(|t| t.needs_row_parens()),
                     row: f.row.clone(),
+                    boundary,
                     local: false,
                     must_finish: r.must_finish(f),
                 });
