@@ -3094,9 +3094,9 @@ impl<'a> BodyWalker<'a> {
     }
 
     /// A call of method `mi` of `tr` that the program spells as an operator, a
-    /// literal, an index, a comparison, an interpolation, or a conversion: a
-    /// copy of the method's declared summary at `args`, its goals met, then
-    /// the shared tail of any call.
+    /// literal, an index, a comparison, an interpolation, a conversion, or a
+    /// `for` loop: a copy of the method's declared summary at `args`, its goals
+    /// met, then the shared tail of any call.
     fn call_method(
         &mut self,
         tr: TraitId,
@@ -3679,6 +3679,132 @@ impl<'a> BodyWalker<'a> {
         ok.clone()
     }
 
+    /// Element type of a `for` over one of the prelude's five finite
+    /// collections, read from `iter_qty`'s qualified type arguments according
+    /// to the `layout` returned by [`prelude_finite_collection`].
+    fn prelude_collection_item(
+        &mut self,
+        tid: TypeId,
+        layout: FiniteCollectionItem,
+        iter_qty: QTy,
+        span: Span,
+    ) -> Option<QTy> {
+        let QTy::Con { con: TyCon::Adt(qtid), args } = iter_qty else {
+            if self.unsupported.is_empty() {
+                self.note_unsupported("for_collection_mismatch", span);
+            }
+            return None;
+        };
+        if qtid != tid {
+            if self.unsupported.is_empty() {
+                self.note_unsupported("for_collection_mismatch", span);
+            }
+            return None;
+        }
+        match layout {
+            FiniteCollectionItem::Plain => Some(QTy::Plain),
+            FiniteCollectionItem::Elem => match args.nodes.into_iter().next() {
+                Some(QArg::Ty(el)) => Some(el),
+                _ => {
+                    self.note_unsupported("for_collection_mismatch", span);
+                    None
+                }
+            },
+            FiniteCollectionItem::Pair => {
+                let (k, v) = self.dict_key_val(&args, span)?;
+                Some(QTy::Tuple(vec![k, v]))
+            }
+        }
+    }
+
+    /// Walk a `for` over a non-array, non-prelude-finite-collection type:
+    /// seed `SeedKind::ForLoop` onto `self.ambient` (the same place a `while`
+    /// seeds `While`), run `Iterable.iter` and `Iterator.next` through
+    /// [`Self::call_std_method`], and return the item extracted from `next`'s
+    /// result via [`Self::extract_next_item`].
+    fn walk_for_loop(
+        &mut self,
+        e: &Expr,
+        iter: &Expr,
+        iter_ty: &Ty,
+        iter_qty: QTy,
+    ) -> Option<QTy> {
+        let Some(raw_item_ty) = self.t.for_items.get(&e.id) else {
+            self.note_unsupported("missing_for_item", e.span);
+            return None;
+        };
+        // `for_items` is not resolved at the end of inference.
+        let item_ty = zonk_ty(self.t, raw_item_ty);
+        let Some(iterable_tr) = self.r.trait_named("Iterable") else {
+            self.note_unsupported("missing_trait_method", e.span);
+            return None;
+        };
+        // When `Iterable[iter_ty]` is met by an enclosing `where` bound rather
+        // than an impl (for any subject shape: a bare type variable, a nominal
+        // type `C`, or `C[a]`), `assoc_type` has no impl to read and `for_expr`
+        // records no `Iter` type; `Ty::unit()` stands for the unmentioned
+        // iterator type, and any `Iter = ...` equation on the enclosing scheme
+        // is already checked by `check_own_scheme_goals` / `meet_scheme_goals`.
+        let iterator_ty = self
+            .t
+            .assoc_type(self.r, iterable_tr, "Iter", iter_ty)
+            .map(|it| zonk_ty(self.t, &it))
+            .unwrap_or_else(Ty::unit);
+
+        // Seed `for_loop` on `self.ambient` before calling `next` so
+        // `LoopReach` attributes the loop to `for_loop` rather than
+        // `Iterator.next`'s 2-hop `trait_method` seed.
+        self.g.seed(
+            self.ambient,
+            SeedInfo { kind: SeedKind::ForLoop, source: self.source, span: e.span },
+        );
+
+        let prev_unsup = self.unsupported.len();
+        let iterator_qty = self.call_std_method(
+            "Iterable",
+            "iter",
+            &[iter_ty.clone(), item_ty.clone(), iterator_ty.clone()],
+            &[(iter_qty, iter.span)],
+            None,
+            e.span,
+        );
+        if self.unsupported.len() > prev_unsup {
+            return None;
+        }
+        let next_ret = self.call_std_method(
+            "Iterator",
+            "next",
+            &[iterator_ty, item_ty],
+            &[(iterator_qty, iter.span)],
+            None,
+            e.span,
+        );
+        if self.unsupported.len() > prev_unsup {
+            return None;
+        }
+        self.extract_next_item(next_ret, e.span)
+    }
+
+    /// Extract the `Item` element from the `Option[(Item, it)]` returned by
+    /// `Iterator.next`, reporting `for_next_shape` if the return shape differs.
+    fn extract_next_item(&mut self, next_ret: QTy, span: Span) -> Option<QTy> {
+        if let QTy::Con { args, .. } = next_ret {
+            if let Some(QArg::Ty(QTy::Tuple(mut pair))) = args.nodes.into_iter().next() {
+                if pair.len() == 2 {
+                    return Some(pair.swap_remove(0));
+                }
+            }
+        }
+        if self.unsupported.is_empty() {
+            self.note_unsupported("for_next_shape", span);
+        }
+        None
+    }
+
+    /// Walk `for pat in iter { body }`: arrays and the prelude's five finite
+    /// collections end without a loop seed and bind `pat` from the collection's
+    /// element; every other iterated type is a `for_loop` that runs
+    /// `Iterable.iter` and `Iterator.next` via [`Self::walk_for_loop`].
     fn walk_for(&mut self, e: &Expr, pat: &Pat, iter: &Expr, body: &Block) -> QTy {
         let prev_unsup = self.unsupported.len();
         let iter_qty = self.walk_expr(iter);
@@ -3691,6 +3817,10 @@ impl<'a> BodyWalker<'a> {
         let elem_qty = match &iter_ty {
             Ty::Error => {
                 self.note_unsupported("error_type", iter.span);
+                return QTy::Plain;
+            }
+            Ty::RowEmpty | Ty::RowExt(..) => {
+                self.note_unsupported("row_in_value_position", iter.span);
                 return QTy::Plain;
             }
             Ty::Con(TyCon::Array, _) => match iter_qty {
@@ -3707,22 +3837,20 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 }
             },
-            Ty::Con(TyCon::Adt(tid), _) if is_prelude_finite_collection(self.r, *tid) => {
-                let Some(raw_item_ty) = self.t.for_items.get(&e.id) else {
-                    self.note_unsupported("missing_for_item", e.span);
-                    return QTy::Plain;
-                };
-                // `for_items` is not resolved at the end of inference.
-                let item_ty = zonk_ty(self.t, raw_item_ty);
-                let item_qty = self.qualify(&item_ty, None, e.span);
-                if self.unsupported.len() > prev_unsup {
-                    return QTy::Plain;
+            Ty::Con(TyCon::Adt(tid), _) => {
+                if let Some(layout) = prelude_finite_collection(self.r, *tid) {
+                    let Some(elem) =
+                        self.prelude_collection_item(*tid, layout, iter_qty, iter.span)
+                    else {
+                        return QTy::Plain;
+                    };
+                    elem
+                } else {
+                    let Some(elem) = self.walk_for_loop(e, iter, &iter_ty, iter_qty) else {
+                        return QTy::Plain;
+                    };
+                    elem
                 }
-                if !item_qty.is_plain() {
-                    self.note_unsupported("for_item", e.span);
-                    return QTy::Plain;
-                }
-                item_qty
             }
             Ty::Var(_)
             | Ty::Rigid(_)
@@ -3747,7 +3875,6 @@ impl<'a> BodyWalker<'a> {
                 | TyCon::BF16
                 | TyCon::F16
                 | TyCon::Fin(_)
-                | TyCon::Adt(_)
                 | TyCon::Cont
                 | TyCon::Cap(_)
                 | TyCon::Tensor
@@ -3756,11 +3883,11 @@ impl<'a> BodyWalker<'a> {
             )
             | Ty::Fn(..)
             | Ty::Tuple(_)
-            | Ty::Record(_)
-            | Ty::RowEmpty
-            | Ty::RowExt(..) => {
-                self.note_unsupported("for_item", e.span);
-                return QTy::Plain;
+            | Ty::Record(_) => {
+                let Some(elem) = self.walk_for_loop(e, iter, &iter_ty, iter_qty) else {
+                    return QTy::Plain;
+                };
+                elem
             }
         };
         self.bind_pat(pat, &elem_qty);
@@ -3853,8 +3980,30 @@ fn is_prelude_dict(r: &Resolved, tid: TypeId) -> bool {
     r.modules[ti.module].is_std() && ti.name == "Dict"
 }
 
-fn is_prelude_finite_collection(r: &Resolved, tid: TypeId) -> bool {
+/// How a `for` loop reads an element from one of the prelude's five finite
+/// collections.
+#[derive(Clone, Copy)]
+enum FiniteCollectionItem {
+    /// No type arguments; item is plain (`Range` yields `Int`).
+    Plain,
+    /// Single type argument is the item (`List[a]`, `Set[k]`).
+    Elem,
+    /// Two type arguments `(k, v)` form the item tuple (`Dict[k, v]`,
+    /// `SortedDict[k, v]`).
+    Pair,
+}
+
+/// If `tid` is one of the prelude's five finite collections, return the layout
+/// of its element type in its qualified type arguments.
+fn prelude_finite_collection(r: &Resolved, tid: TypeId) -> Option<FiniteCollectionItem> {
     let ti = r.ty(tid);
-    r.modules[ti.module].is_std()
-        && matches!(ti.name.as_str(), "Range" | "List" | "Dict" | "SortedDict" | "Set")
+    if !r.modules[ti.module].is_std() {
+        return None;
+    }
+    match ti.name.as_str() {
+        "Range" => Some(FiniteCollectionItem::Plain),
+        "List" | "Set" => Some(FiniteCollectionItem::Elem),
+        "Dict" | "SortedDict" => Some(FiniteCollectionItem::Pair),
+        _ => None,
+    }
 }

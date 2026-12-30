@@ -2055,7 +2055,7 @@ total fn go() -> Int { let xs = return 1; let _ = take_arr(xs); for w in xs { ma
 }
 
 #[test]
-fn for_over_prelude_collections_and_for_item_cases() {
+fn for_over_prelude_collections_and_generic_iterators() {
     let list_int = "\
 total fn go(xs: list::List[Int]) -> Int { var n = 0; for x in xs { n += x }; n }
 ";
@@ -2079,51 +2079,288 @@ total fn go(r: Range, d: Dict[String, Int], s: Set[Int], sd: SortedDict[String, 
 total fn go(xs: list::List[() -> Int]) -> Int { for f in xs { }; 1 }
 ";
     let (_, s3) = check_labels_off(list_fn);
-    assert!(
-        s3.unsupported.iter().any(|u| u.kind == "for_item"),
-        "expected for_item, got {:?}",
-        s3
-    );
+    assert!(s3.is_accepted(), "expected accepted, got {:?}", s3);
 
     let list_generic = "\
 fn each(xs: list::List[a]) { for x in xs { } }
 ";
     let (_, s4) = check_labels_off(list_generic);
-    assert!(
-        s4.unsupported.iter().any(|u| u.kind == "for_item"),
-        "expected for_item, got {:?}",
-        s4
-    );
+    assert!(s4.is_accepted(), "expected accepted, got {:?}", s4);
 
     let dict_fn = "\
 total fn go(d: Dict[String, () -> Int]) -> Int { for (k, f) in d { }; 1 }
 ";
     let (_, s5) = check_labels_off(dict_fn);
-    assert!(
-        s5.unsupported.iter().any(|u| u.kind == "for_item"),
-        "expected for_item, got {:?}",
-        s5
-    );
+    assert!(s5.is_accepted(), "expected accepted, got {:?}", s5);
 
     let generic_iter = "\
 fn each(xs) { for x in xs { } }
 ";
     let (_, s6) = check_labels_off(generic_iter);
-    assert!(
-        s6.unsupported.iter().any(|u| u.kind == "for_item"),
-        "expected for_item, got {:?}",
-        s6
-    );
+    assert!(s6.is_accepted(), "expected accepted, got {:?}", s6);
 
     let generic_plain_item = "\
 total fn each_int(xs: a) -> Int where Iterable[a, Item = Int] { var n = 0; for x in xs { n += x }; n }
 ";
-    let (_, s7) = check_labels_off(generic_plain_item);
-    assert!(
-        s7.unsupported.iter().any(|u| u.kind == "for_item"),
-        "expected for_item, got {:?}",
-        s7
+    assert_objection(generic_plain_item, &["each_int"], Some(SeedKind::ForLoop));
+}
+
+#[test]
+fn for_over_prelude_collections_binds_function_items() {
+    for (src, seed) in [
+        (
+            "total fn go(xs: list::List[() -> Int]) -> Int { var n = 0; for f in xs { n += f() }; n }\n",
+            SeedKind::WrittenFn,
+        ),
+        (
+            "use std::list::{Cons, Nil}\nfn spin() -> Int { while false {}; 1 }\ntotal fn go() -> Int { var n = 0; for f in Cons(spin, Nil) { n += f() }; n }\n",
+            SeedKind::While,
+        ),
+        (
+            "total fn go(d: Dict[String, () -> Int]) -> Int { var n = 0; for (k, f) in d { n += f() }; n }\n",
+            SeedKind::WrittenFn,
+        ),
+        (
+            "total fn go(d: SortedDict[String, () -> Int]) -> Int { var n = 0; for (k, f) in d { n += f() }; n }\n",
+            SeedKind::WrittenFn,
+        ),
+        (
+            "total fn go(s: Set[() -> Int]) -> Int { var n = 0; for f in s { n += f() }; n }\n",
+            SeedKind::WrittenFn,
+        ),
+        (
+            "use std::list::{List, Cons, Nil}\nfn spin() -> Int { while false {}; 1 }\nfn run_all(xs: List[a], g: (a) -> Int ! e) -> Int ! e { var n = 0; for x in xs { n += g(x) }; n }\ntotal fn go() -> Int { run_all(Cons(spin, Nil), fn(f) { f() }) }\n",
+            SeedKind::While,
+        ),
+    ] {
+        assert_objection(src, &["go"], Some(seed));
+    }
+    for src in [
+        "total fn go(xs: list::List[total () -> Int]) -> Int { var n = 0; for f in xs { n += f() }; n }\n",
+        "use std::list::{Cons, Nil}\ntotal fn ok() -> Int { 1 }\ntotal fn go() -> Int { var n = 0; for f in Cons(ok, Nil) { n += f() }; n }\n",
+        "total fn go(d: Dict[String, total () -> Int]) -> Int { var n = 0; for (k, f) in d { n += f() }; n }\n",
+        "total fn go(d: SortedDict[String, total () -> Int]) -> Int { var n = 0; for (k, f) in d { n += f() }; n }\n",
+        "total fn go(s: Set[total () -> Int]) -> Int { var n = 0; for f in s { n += f() }; n }\n",
+        "use std::list::{List, Cons, Nil}\ntotal fn ok() -> Int { 1 }\nfn run_all(xs: List[a], g: (a) -> Int ! e) -> Int ! e { var n = 0; for x in xs { n += g(x) }; n }\ntotal fn go() -> Int { run_all(Cons(ok, Nil), fn(f) { f() }) }\n",
+    ] {
+        let (_, s) = check_labels_off(src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+    }
+}
+
+#[test]
+fn for_over_own_iterator_and_iterable_bound_seeds_for_loop() {
+    let down = "\
+struct Down { at: Int }
+impl Iterator[Down] {
+  type Item = Int
+  fn next(u) { if u.at <= 0 { None } else { Some((u.at, Down { at: u.at - 1 })) } }
+}
+impl Iterable[Down] {
+  type Item = Int
+  type Iter = Down
+  fn iter(u) { u }
+}
+";
+    let empty = "\
+type C = C(Int)
+impl Iterator[C] { type Item = Int
+  fn next(u) { None } }
+impl Iterable[C] { type Item = Int
+  type Iter = C
+  fn iter(u) { u } }
+";
+
+    assert_objection(
+        &format!("{down}total fn sum(u: Down) -> Int {{ var s = 0; for x in u {{ s += x }}; s }}\n"),
+        &["sum"],
+        Some(SeedKind::ForLoop),
     );
+    assert_objection(
+        &format!("{empty}total fn t() -> Int {{ var n = 0; for x in C(1) {{ n += x }}; n }}\n"),
+        &["t"],
+        Some(SeedKind::ForLoop),
+    );
+    assert_objection(
+        &format!(
+            "{down}fn sum(u: Down) -> Int {{ var s = 0; for x in u {{ s += x }}; s }}\ntotal fn go(u: Down) -> Int {{ sum(u) }}\n"
+        ),
+        &["go"],
+        Some(SeedKind::ForLoop),
+    );
+    assert_objection(
+        &format!(
+            "{down}effect Ask {{ ctl ask() -> Int }}\nfn go(u: Down) -> Int {{ handle {{ for x in u {{ }}; ask() }} {{ ask() => {{ total fn t() -> Int {{ resume(1) }}; t() }} }} }}\n"
+        ),
+        &["t"],
+        Some(SeedKind::ForLoop),
+    );
+    assert_objection(
+        &format!(
+            "{down}effect Ask {{ ctl ask() -> Int }}\nfn go(u: Down) -> Int {{ handle {{ ask() }} {{ ask() => {{ total fn t() -> Int {{ resume(1) }}; t() }}, return(x) => {{ for y in u {{ }}; x }} }} }}\n"
+        ),
+        &["t"],
+        Some(SeedKind::ForLoop),
+    );
+    assert_objection(
+        &format!(
+            "{down}fn go(u: Down) -> Int {{ assert {{ for x in u {{ }}; true }}; 1 }}\n"
+        ),
+        &["<assert>"],
+        Some(SeedKind::ForLoop),
+    );
+    assert_objection(
+        "total fn sum(xs: t) -> Int where Iterable[t] { var n = 0; for x in xs { n += 1 }; n }\n",
+        &["sum"],
+        Some(SeedKind::ForLoop),
+    );
+    assert_objection(
+        "fn walk(xs: t) -> Int where Iterable[t] { var n = 0; for x in xs { n += 1 }; n }\ntotal fn go(xs: Array[Int]) -> Int { walk(xs) }\n",
+        &["go"],
+        Some(SeedKind::ForLoop),
+    );
+    assert_objection(
+        "struct C { x: Int }\nstruct I { x: Int }\ntotal fn go(u: C) -> Int where Iterable[C, Item = Int, Iter = I], Iterator[I, Item = Int] { for x in u { }; 1 }\n",
+        &["go"],
+        Some(SeedKind::ForLoop),
+    );
+    assert_objection(
+        "struct C { x: Int }\nstruct I { x: Int }\nfn walk_c(u: C) -> Int where Iterable[C, Item = Int, Iter = I], Iterator[I, Item = Int] { for x in u { }; 1 }\ntotal fn go(u: C) -> Int where Iterable[C, Item = Int, Iter = I], Iterator[I, Item = Int] { walk_c(u) }\n",
+        &["go"],
+        Some(SeedKind::ForLoop),
+    );
+    assert_objection(
+        "struct C[a] { x: a }\ntotal fn go(u: C[a]) -> Int where Iterable[C[a], Item = Int] { for x in u { }; 1 }\n",
+        &["go"],
+        Some(SeedKind::ForLoop),
+    );
+
+    for src in [
+        format!("{down}fn sum(u: Down) -> Int {{ var s = 0; for x in u {{ s += x }}; s }}\n"),
+        format!("{empty}fn u() -> Int {{ var n = 0; for x in C(1) {{ n += x }}; n }}\n"),
+        format!("{down}total fn lazy(u: Down) -> Int {{ let f = fn() {{ for x in u {{ }} }}; 1 }}\n"),
+        "fn walk(xs: t) -> Int where Iterable[t] { var n = 0; for x in xs { n += 1 }; n }\n".to_string(),
+        "struct C { x: Int }\nstruct I { x: Int }\nfn go(u: C) -> Int where Iterable[C, Item = Int, Iter = I], Iterator[I, Item = Int] { for x in u { }; 1 }\n".to_string(),
+        "struct C { x: Int }\nfn go(u: C) -> Int where Iterable[C, Item = Int] { for x in u { }; 1 }\n".to_string(),
+        "struct C[a] { x: a }\nfn go(u: C[a]) -> Int where Iterable[C[a], Item = Int] { for x in u { }; 1 }\n".to_string(),
+    ] {
+        let (_, s) = check_labels_off(&src);
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {:?}", s);
+    }
+}
+
+#[test]
+fn for_over_own_iterator_binds_item_from_next_and_checks_trait_goals() {
+    let wrapped_bad = "\
+fn take(f: total () -> Int) -> Int { f() }
+struct Work { f: () -> Int }
+struct BadIter { done: Bool }
+impl Iterator[BadIter] {
+  type Item = Work
+  fn next(u) {
+    if u.done { None } else { Some((Work { f: fn() { while false {}; 1 } }, BadIter { done: true })) }
+  }
+}
+impl Iterable[BadIter] {
+  type Item = Work
+  type Iter = BadIter
+  fn iter(u) { u }
+}
+fn caller(u: BadIter) -> Int { var n = 0; for w in u { n += take(w.f) }; n }
+";
+    assert_objection(wrapped_bad, &["caller"], Some(SeedKind::WrittenFn));
+
+    let wrapped_good = "\
+fn take(f: total () -> Int) -> Int { f() }
+struct GoodWork { f: total () -> Int }
+struct GoodIter { done: Bool }
+impl Iterator[GoodIter] {
+  type Item = GoodWork
+  fn next(u) {
+    if u.done { None } else { Some((GoodWork { f: fn() { 1 } }, GoodIter { done: true })) }
+  }
+}
+impl Iterable[GoodIter] {
+  type Item = GoodWork
+  type Iter = GoodIter
+  fn iter(u) { u }
+}
+fn caller(u: GoodIter) -> Int { var n = 0; for w in u { n += take(w.f) }; n }
+";
+    let (_, s_good) = check_labels_off(wrapped_good);
+    assert!(s_good.is_accepted(), "expected accepted, got {:?}", s_good);
+
+    let pair_item = "\
+struct Pairs { done: Bool }
+impl Iterator[Pairs] {
+  type Item = (Int, Int)
+  fn next(u) { if u.done { None } else { Some(((1, 2), Pairs { done: true })) } }
+}
+impl Iterable[Pairs] {
+  type Item = (Int, Int)
+  type Iter = Pairs
+  fn iter(u) { u }
+}
+fn sum_first(u: Pairs) -> Int { var n = 0; for p in u { n += p.0 }; n }
+";
+    let (_, s_pair) = check_labels_off(pair_item);
+    assert!(s_pair.is_accepted(), "expected accepted, got {:?}", s_pair);
+
+    // Direct function types in `Item` or in the iterated type's head go
+    // through trait-method goals (`trait_fn_type`), matching written `iter`/`next`.
+    let head_fn = "\
+struct Boxed[a] { val: a, done: Bool }
+impl Iterator[Boxed[a]] {
+  type Item = Int
+  fn next(u) { None }
+}
+impl Iterable[Boxed[a]] {
+  type Item = Int
+  type Iter = Boxed[a]
+  fn iter(u) { u }
+}
+fn go() -> Int { for x in (Boxed { val: fn() { 1 }, done: true }) { }; 1 }
+";
+    let direct_fn_item = "\
+fn take(f: total () -> Int) -> Int { f() }
+struct FnIter { done: Bool }
+impl Iterator[FnIter] {
+  type Item = () -> Int
+  fn next(u) {
+    if u.done { None } else { Some((fn() { while false {}; 1 }, FnIter { done: true })) }
+  }
+}
+impl Iterable[FnIter] {
+  type Item = () -> Int
+  type Iter = FnIter
+  fn iter(u) { u }
+}
+fn caller(u: FnIter) -> Int { var n = 0; for f in u { n += take(f) }; n }
+";
+    let direct_total_item = "\
+fn take(f: total () -> Int) -> Int { f() }
+struct TotalFnIter { done: Bool }
+impl Iterator[TotalFnIter] {
+  type Item = total () -> Int
+  fn next(u) {
+    if u.done { None } else { Some((fn() { 1 }, TotalFnIter { done: true })) }
+  }
+}
+impl Iterable[TotalFnIter] {
+  type Item = total () -> Int
+  type Iter = TotalFnIter
+  fn iter(u) { u }
+}
+fn caller(u: TotalFnIter) -> Int { var n = 0; for f in u { n += take(f) }; n }
+";
+    for src in [head_fn, direct_fn_item, direct_total_item] {
+        let (_, s) = check_labels_off(src);
+        assert!(
+            s.unsupported.iter().any(|u| u.kind == "trait_fn_type"),
+            "expected trait_fn_type for:\n{src}\ngot {:?}",
+            s
+        );
+    }
 }
 
 #[test]
@@ -5652,11 +5889,19 @@ fn operation_on_a_handle_that_never_arrives_reads_recorded_handle_type() {
     // report.
     let (_, s_after) = check_labels_off(
         "effect Bin[a] { put(x: a) -> Int }\n\
+         type W[t] = W(t)\n\
+         impl Show[W[t]] { fn show(x) { \"w\" } }\n\
+         fn pass(u: Unit, cb: () -> a) -> a { cb() }\n\
+         fn go() -> Int { handle { let k = { with pass({ let _ = show([W(fn() { 1 })]); () }); h }; k.put(fn() { 1 }) } as h { put(x) => resume(x()) } }\n",
+    );
+    let kinds_after: Vec<&str> = s_after.unsupported.iter().map(|u| u.kind).collect();
+    assert_eq!(kinds_after, vec!["trait_fn_type"]);
+    let (_, s_for_bound) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
          fn pass(u: Unit, cb: () -> a) -> a { cb() }\n\
          fn go(xs: c) -> Int where Iterable[c] { handle { let k = { with pass({ for _ in xs {} }); h }; k.put(fn() { 1 }) } as h { put(x) => resume(x()) } }\n",
     );
-    let kinds_after: Vec<&str> = s_after.unsupported.iter().map(|u| u.kind).collect();
-    assert_eq!(kinds_after, vec!["for_item"]);
+    assert!(s_for_bound.is_accepted(), "expected accepted, got {s_for_bound:?}");
 
     // Named arguments on a capability operation reorder into the right parameter.
     let (_, s_named) = check_labels_off(
