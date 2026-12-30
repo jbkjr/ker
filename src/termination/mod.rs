@@ -32,7 +32,7 @@ use goals::{
     check_proof_nets, impl_clause, meet_goals, read_builtin_assoc, read_impl_assoc, read_impl_head,
     scheme_goals, scheme_scope_bounds, BoundFrame, Clause, Goal, GoalState, SchemeGoals,
 };
-use graph::{EdgeWhy, Graph, LoopReach, QId, SeedInfo, SeedKind, SummaryOrigin};
+use graph::{Budget, EdgeWhy, Graph, LoopReach, QId, SeedInfo, SeedKind, SummaryOrigin};
 use judge::{judge_owner, Objection, OwnerKind};
 use qty::{
     identity, is_ignored_effect_label, qualify_args, zonk_ty, zonk_tys, ArgsOf, ERow, QArg, QArgs,
@@ -78,6 +78,17 @@ impl CheckResult {
     }
 }
 
+/// Allocation units allowed per byte of loaded source file (library included).
+pub const UNITS_PER_BYTE: u64 = 2;
+
+/// Total byte length of every loaded source file, including the standard library.
+pub fn source_bytes(sources: &SourceMap) -> usize {
+    sources.files().iter().map(|f| f.text.len()).sum()
+}
+
+/// Allocation limit for a program whose loaded sources total `bytes` bytes.
+pub fn unit_limit(bytes: usize) -> u64 { (bytes as u64).saturating_mul(UNITS_PER_BYTE) }
+
 /// Whether a loaded module belongs to the standard library (the prelude or one
 /// of the embedded `std` modules) and is read by declaration rather than
 /// walked.
@@ -102,6 +113,24 @@ pub struct LoopSites<'a> {
 /// When `labels_off` is true, verifies that no `Diverge` label survives in
 /// `Typed`'s final tables (reporting `leftover_diverge` if one does).
 pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> CheckResult {
+    check_with_units(r, t, sources, labels_off).0
+}
+
+/// Run the termination pass and return both the verdict and the units charged.
+pub fn check_with_units(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> (CheckResult, u64) {
+    let budget = Budget::new(unit_limit(source_bytes(sources)));
+    let res = check_with_budget(r, t, sources, labels_off, budget.clone());
+    (res, budget.used())
+}
+
+/// Run the termination pass with a caller-supplied [`Budget`].
+pub fn check_with_budget(
+    r: &Resolved,
+    t: &Typed,
+    sources: &SourceMap,
+    labels_off: bool,
+    budget: Budget,
+) -> CheckResult {
     let mut out = CheckResult::default();
 
     if labels_off && any_diverge_label_in_typed(t) {
@@ -242,7 +271,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         return out;
     }
 
-    let mut goals = GoalState::new(r, t);
+    let mut goals = GoalState::with_budget(r, t, budget.clone());
     // An effect law's structural comparison may run any hand-written `Eq` impl
     // without type parameters (`effect_law_eq_impls`). Report every effect law
     // when any such impl can reach a marked impl, or report the search's own
@@ -291,9 +320,17 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         visited_owners: HashSet::new(),
         summaries: HashMap::new(),
         goals,
+        budget,
         out,
     };
-    if let Err(u) = pass.run(&extern_defs, &walked_defs, &type_inv_defs, &impl_method_decls) {
+    let run_res = pass.run(&extern_defs, &walked_defs, &type_inv_defs, &impl_method_decls);
+    if pass.budget.over_limit() {
+        return CheckResult {
+            objections: Vec::new(),
+            unsupported: vec![Unsupported::new("too_large", 1)],
+        };
+    }
+    if let Err(u) = run_res {
         pass.out.unsupported.push(u);
         return pass.out;
     }
@@ -657,6 +694,7 @@ struct PassCtx<'a> {
     visited_owners: HashSet<LoopOwner>,
     summaries: HashMap<ValueRef, Summary>,
     goals: GoalState,
+    budget: Budget,
     out: CheckResult,
 }
 
@@ -693,6 +731,7 @@ impl<'a> PassCtx<'a> {
     fn close_and_judge(&mut self, group: &GroupState, g: &mut Graph) -> (NestedSinks, LoopReach) {
         let sinks = NestedSinks::of_group(&group.callables, g);
         let loops = close_group(group, &sinks, g);
+        if g.over_limit() { return (sinks, loops); }
         for rec in &group.callables {
             if !rec.judge {
                 continue;
@@ -717,8 +756,8 @@ impl<'a> PassCtx<'a> {
         for &d in extern_defs {
             let di = self.r.def(d);
             let span = self.r.fn_decl(d).map_or(di.span, |f| f.name_span);
-            let line = self.line(di.source, span);
-            let summary = build_extern_fn_summary(self.r, self.t, d, line)?;
+            let summary = build_extern_fn_summary(self.r, self.t, d, self.line(di.source, span), self.budget.clone())?;
+            if self.budget.over_limit() { return Ok(()); }
             self.summaries.insert(ValueRef::Def(d), summary);
         }
         for scc in &self.r.graph_with_dispatch().sccs {
@@ -732,35 +771,27 @@ impl<'a> PassCtx<'a> {
                 continue;
             }
             self.analyze_scc(&members, &inv_types)?;
-            if !self.out.unsupported.is_empty() {
-                return Ok(());
-            }
+            if self.budget.over_limit() || !self.out.unsupported.is_empty() { return Ok(()); }
         }
         self.check_entry_goals()?;
         if !self.out.unsupported.is_empty() {
             return Ok(());
         }
         self.check_entry_throws()?;
-        if !self.out.unsupported.is_empty() {
-            return Ok(());
-        }
+        if self.budget.over_limit() || !self.out.unsupported.is_empty() { return Ok(()); }
         for imp in &self.r.impls {
             if is_library_module(&self.r.modules[imp.module]) {
                 continue;
             }
             self.analyze_impl(imp, impl_method_decls)?;
-            if !self.out.unsupported.is_empty() {
-                return Ok(());
-            }
+            if self.budget.over_limit() || !self.out.unsupported.is_empty() { return Ok(()); }
         }
         for tr in &self.r.traits {
             if is_library_module(&self.r.modules[tr.module]) {
                 continue;
             }
             self.analyze_default_bodies(tr)?;
-            if !self.out.unsupported.is_empty() {
-                return Ok(());
-            }
+            if self.budget.over_limit() || !self.out.unsupported.is_empty() { return Ok(()); }
         }
         Ok(())
     }
@@ -769,7 +800,7 @@ impl<'a> PassCtx<'a> {
     /// and group, and walk every member's body once. Returns `None` if walking
     /// recorded any `Unsupported`.
     fn walk_group(&mut self, members: &[WalkedDef<'a>]) -> Result<Option<WalkedGroup<'a>>, Unsupported> {
-        let mut g = Graph::new();
+        let mut g = Graph::with_budget(self.budget.clone());
         let mut group = GroupState::new();
         let empty_gen = HashMap::new();
         let mut entries = Vec::with_capacity(members.len());
@@ -797,7 +828,7 @@ impl<'a> PassCtx<'a> {
         for &(cid, ref spec, ref prep) in &entries {
             self.walker(spec.source, &mut group, &mut g, prep.must_finish)
                 .walk_callable_body(cid, spec, prep);
-            if !self.out.unsupported.is_empty() {
+            if self.budget.over_limit() || !self.out.unsupported.is_empty() {
                 return Ok(None);
             }
         }
@@ -817,11 +848,14 @@ impl<'a> PassCtx<'a> {
             let source = self.r.def(def_id).source;
             self.walker(source, &mut group, &mut g, QId::FINISHES)
                 .walk_type_invariants(tid, invs);
-            if !self.out.unsupported.is_empty() {
+            if self.budget.over_limit() || !self.out.unsupported.is_empty() {
                 return Ok(());
             }
         }
         let (sinks, loops) = self.close_and_judge(&group, &mut g);
+        if self.budget.over_limit() {
+            return Ok(());
+        }
         for &(cid, ref spec, _) in &entries {
             let SummaryOrigin::Def(d) = spec.origin else { continue };
             let rec = &group.callables[cid.0];
@@ -955,9 +989,12 @@ impl<'a> PassCtx<'a> {
             return Err(Unsupported::new("non_fn_scheme", line));
         };
 
-        let mut g = Graph::new();
+        let mut g = Graph::with_budget(self.budget.clone());
         let mut group = GroupState::new();
         let sink = g.fresh();
+        if g.over_limit() {
+            return Ok(());
+        }
         let empty_gen = HashMap::new();
         let mut ctx = QualCtx {
             r: self.r,
@@ -997,7 +1034,7 @@ impl<'a> PassCtx<'a> {
             }
             self.walker(di.source, &mut group, &mut g, sink)
                 .meet_display(err_ty, err_qty.clone(), None, f.name_span);
-            if !self.out.unsupported.is_empty() {
+            if self.budget.over_limit() || !self.out.unsupported.is_empty() {
                 return Ok(());
             }
         }
@@ -1052,17 +1089,17 @@ impl<'a> PassCtx<'a> {
                 walker.bound_frames.push(BoundFrame::new(decl_goals));
             }
             let copy = walker.use_group_callable(*cid, &gvs, prep.must_finish, None, spec.name_span);
-            if !walker.unsupported.is_empty() {
+            if walker.g.over_limit() || !walker.unsupported.is_empty() {
                 return Ok(());
             }
             walker.fit(&copy, &declared, EdgeWhy::WrittenMark(spec.name_span), spec.name_span);
-            if written_total_only {
+            if written_total_only && !walker.g.over_limit() {
                 if let QTy::Fn { own, .. } = copy {
                     walker.g.edge(own, prep.must_finish, EdgeWhy::ClosedOwner(spec.name_span));
                 }
             }
         }
-        if !self.out.unsupported.is_empty() {
+        if self.budget.over_limit() || !self.out.unsupported.is_empty() {
             return Ok(());
         }
         let _ = self.close_and_judge(&group, &mut g);
@@ -1155,7 +1192,7 @@ impl<'a> PassCtx<'a> {
                     impl_ctx.method_decl_args(sc, ms, gvs, f.name_span, sink, method_line, g)
                 },
             )?;
-            if !self.out.unsupported.is_empty() {
+            if self.budget.over_limit() || !self.out.unsupported.is_empty() {
                 return Ok(());
             }
         }
@@ -1177,10 +1214,14 @@ impl<'a> PassCtx<'a> {
                 false,
                 |sink, _, g| {
                     let ms = &t.method_schemes[&(tr.id, mi)];
-                    Ok((init_decl_params(&ms.kinds, Some((sink, m.name_span)), g).1, Vec::new()))
+                    let args = init_decl_params(&ms.kinds, Some((sink, m.name_span)), g).1;
+                    if g.over_limit() {
+                        return Err(Unsupported::new("too_large", 1));
+                    }
+                    Ok((args, Vec::new()))
                 },
             )?;
-            if !self.out.unsupported.is_empty() {
+            if self.budget.over_limit() || !self.out.unsupported.is_empty() {
                 return Ok(());
             }
         }
@@ -1680,6 +1721,9 @@ impl<'a> ImplDeclCtx<'a> {
         g: &mut Graph,
     ) -> Result<(QArgs, Vec<Goal>), Unsupported> {
         let (_, p_args) = init_decl_params(&method_sc.kinds, Some((sink, method_span)), g);
+        if g.over_limit() {
+            return Err(Unsupported::new("too_large", 1));
+        }
         let head_q = read_impl_head(self.r, self.t, self.imp.id, &p_args, sink, method_line, g)?;
         let assoc_eqs: Vec<(TraitId, &str, u32)> = ms
             .preds

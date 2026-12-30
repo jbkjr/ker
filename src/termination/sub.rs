@@ -14,19 +14,16 @@ use super::graph::{EdgeWhy, Graph, QId};
 use super::qty::{con_param_dir, Dir, ELabel, ERow, QArg, QArgs, QRow, QTy};
 
 /// Add qualifier flow edge(s) between `a` and `b` according to `dir`.
-pub fn sub_q(a: QId, b: QId, dir: Dir, why: EdgeWhy, g: &mut Graph) {
+pub fn sub_q(a: QId, b: QId, dir: Dir, why: EdgeWhy, g: &mut Graph) -> Result<(), &'static str> {
     match dir {
-        Dir::Forward => {
-            g.edge(a, b, why);
-        }
-        Dir::Back => {
-            g.edge(b, a, why);
-        }
+        Dir::Forward => { g.edge(a, b, why); }
+        Dir::Back => { g.edge(b, a, why); }
         Dir::Both => {
             g.edge(a, b, why);
-            g.edge(b, a, why);
+            if !g.over_limit() { g.edge(b, a, why); }
         }
     }
+    if g.over_limit() { Err("too_large") } else { Ok(()) }
 }
 
 /// Record directed flow between `actual` and `expected` in direction `dir`:
@@ -49,6 +46,7 @@ pub fn sub(
     why: EdgeWhy,
     g: &mut Graph,
 ) -> Result<(), &'static str> {
+    if g.over_limit() { return Err("too_large"); }
     match (actual, expected) {
         (QTy::Plain, QTy::Plain) => Ok(()),
         (QTy::Plain, _) => match dir {
@@ -72,8 +70,7 @@ pub fn sub(
             }
             sub(r1, r2, dir, param_flow, why, g)?;
             sub_effect_row(row1, row2, dir, param_flow, why, g)?;
-            sub_q(*q1, *q2, dir, why, g);
-            Ok(())
+            sub_q(*q1, *q2, dir, why, g)
         }
         (QTy::Tuple(a), QTy::Tuple(b)) if a.len() == b.len() => {
             for (x, y) in a.iter().zip(b.iter()) {
@@ -109,7 +106,7 @@ fn sub_qarg(
     match (x, y) {
         (QArg::Ty(tx), QArg::Ty(ty)) => sub(tx, ty, dir, param_flow, why, g),
         (QArg::EffectRow(qx, rx), QArg::EffectRow(qy, ry)) => {
-            sub_q(*qx, *qy, dir, why, g);
+            sub_q(*qx, *qy, dir, why, g)?;
             sub_effect_row(rx, ry, dir, param_flow, why, g)
         }
         (QArg::RecordRow(rx), QArg::RecordRow(ry)) => sub_row(rx, ry, dir, param_flow, why, g),
@@ -263,6 +260,7 @@ pub fn sub_effect_row(
     why: EdgeWhy,
     g: &mut Graph,
 ) -> Result<(), &'static str> {
+    if g.over_limit() { return Err("too_large"); }
     let places = NumberedLabels::of_row(expected).places();
     let mut met = vec![false; expected.labels.len()];
     for (a, key) in actual.labels.iter().zip(&NumberedLabels::of_row(actual).keys) {
@@ -338,6 +336,7 @@ pub fn link_effect_row(
     why: EdgeWhy,
     g: &mut Graph,
 ) -> Result<Vec<(Ty, QTy)>, &'static str> {
+    if g.over_limit() { return Err("too_large"); }
     if callee_row.labels.is_empty() {
         return Ok(Vec::new());
     }

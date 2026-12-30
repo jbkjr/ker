@@ -13,7 +13,9 @@ use crate::span::{SourceId, Span};
 use crate::types::{Kind, Scheme, Ty, TyCon};
 
 use super::goals::{scheme_goals, Clause, Goal};
-use super::graph::{EdgeWhy, Graph, LoopReach, QId, Reached, Search, SeedInfo, SeedKind, SummaryOrigin};
+use super::graph::{
+    Budget, EdgeWhy, Graph, LoopReach, QId, Reached, Search, SeedInfo, SeedKind, SummaryOrigin,
+};
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, qualify_effect_row, qualify_ty,
     qualify_type_args, zonk_ty, zonk_tys, Dir, ELabel, ERow, OpSlot, QArg, QArgs, QRow, QTy,
@@ -289,7 +291,11 @@ pub fn allocate_copy(
     g: &mut Graph,
 ) -> Result<(QTy, Vec<QId>, Vec<Goal>), Unsupported> {
     let use_args = qualify_type_args(params, inst_args, ctx, g)?;
-    let fresh: Vec<QId> = slots.iter().map(|_| g.fresh()).collect();
+    let mut fresh = Vec::with_capacity(slots.len());
+    for _ in slots {
+        fresh.push(g.fresh());
+        if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
+    }
     let slot_map: HashMap<QId, QId> =
         slots.iter().map(|s| s.q).zip(fresh.iter().copied()).collect();
     let qty = interface.instantiate(&slot_map, &use_args, params, ctx.line)?;
@@ -322,6 +328,7 @@ fn apply_summary_edges(
     certified: bool,
     g: &mut Graph,
 ) {
+    if g.over_limit() { return; }
     let why = EdgeWhy::Summary(solved.origin, use_span);
     for &(j, seed) in &solved.from_may_loop {
         // Net: `certified` is only true for a copy of an extern's summary,
@@ -331,18 +338,23 @@ fn apply_summary_edges(
             continue;
         }
         g.seed(fresh[j], seed);
+        if g.over_limit() { return; }
     }
     for &(i, j) in &solved.edges {
         g.edge(fresh[i], fresh[j], why);
+        if g.over_limit() { return; }
     }
     for &i in &solved.to_must_finish {
         g.edge(fresh[i], use_sink, why);
+        if g.over_limit() { return; }
     }
     for &(cap, j) in &solved.from_captured {
         g.edge(cap, fresh[j], why);
+        if g.over_limit() { return; }
     }
     for &(i, cap) in &solved.to_captured {
         g.edge(fresh[i], cap, why);
+        if g.over_limit() { return; }
     }
 }
 
@@ -370,6 +382,7 @@ pub fn init_decl_params(
                 if let Some((sink, span)) = row_sink {
                     cg.edge(q, sink, EdgeWhy::WrittenMark(span));
                 }
+                if cg.over_limit() { break; }
                 nodes.push(QArg::EffectRow(
                     q,
                     Rc::new(ERow { labels: Vec::new(), tail: Some(idx) }),
@@ -398,6 +411,9 @@ fn finish_decl_summary(
     seed_to_sink_kind: &'static str,
     line: usize,
 ) -> Result<Summary, Unsupported> {
+    if cg.over_limit() {
+        return Err(Unsupported::new("too_large", 1));
+    }
     let slots = collect_interface_slots(&interface, &goals, 2, param_flow);
     let loops = LoopReach::of(cg);
     let empty_handed = HashSet::new();
@@ -550,6 +566,7 @@ fn read_fn_decl(
             cg.edge(q, sink, EdgeWhy::WrittenMark(span));
             q
         };
+        if cg.over_limit() { return Err(Unsupported::new("too_large", 1)); }
         (own, qrow)
     };
 
@@ -564,10 +581,12 @@ fn build_fn_decl_summary(
     t: &Typed,
     spec: FnDeclSpec<'_>,
     line: usize,
+    budget: Budget,
 ) -> Result<Summary, Unsupported> {
-    let mut cg = Graph::new();
+    let mut cg = Graph::with_budget(budget);
     let sink = cg.fresh();
     let (params, decl_args) = init_decl_params(spec.param_kinds, None, &mut cg);
+    if cg.over_limit() { return Err(Unsupported::new("too_large", 1)); }
     let interface = read_fn_decl(r, t, &spec, &decl_args, sink, line, &mut cg)?;
     let QTy::Fn { own, .. } = interface else {
         unreachable!("read_fn_decl always returns QTy::Fn");
@@ -656,6 +675,7 @@ pub fn build_extern_fn_summary(
     t: &Typed,
     d: DefId,
     line: usize,
+    budget: Budget,
 ) -> Result<Summary, Unsupported> {
     let di = r.def(d);
     let head = fn_decl_head(r, t, d, line)?;
@@ -686,6 +706,7 @@ pub fn build_extern_fn_summary(
             name_span: f.name_span,
         },
         line,
+        budget,
     )
 }
 
@@ -697,6 +718,16 @@ pub fn build_lib_fn_summary(
     d: DefId,
     line: usize,
 ) -> Result<Summary, Unsupported> {
+    build_lib_fn_summary_with_budget(r, t, d, line, Budget::unbounded())
+}
+
+pub(crate) fn build_lib_fn_summary_with_budget(
+    r: &Resolved,
+    t: &Typed,
+    d: DefId,
+    line: usize,
+    budget: Budget,
+) -> Result<Summary, Unsupported> {
     let di = r.def(d);
     let head = fn_decl_head(r, t, d, line)?;
     let f = head.f;
@@ -704,7 +735,7 @@ pub fn build_lib_fn_summary(
     // did, this hands it to `build_extern_fn_summary` so it is summarized like
     // any other extern.
     if f.ext.is_some() {
-        return build_extern_fn_summary(r, t, d, line);
+        return build_extern_fn_summary(r, t, d, line, budget);
     }
 
     let mut gen_map = HashMap::new();
@@ -781,6 +812,7 @@ pub fn build_lib_fn_summary(
             name_span: f.name_span,
         },
         line,
+        budget,
     )
 }
 
@@ -857,6 +889,16 @@ pub fn build_builtin_summary(
     b: BuiltinId,
     line: usize,
 ) -> Result<Summary, Unsupported> {
+    build_builtin_summary_with_budget(r, t, b, line, Budget::unbounded())
+}
+
+pub(crate) fn build_builtin_summary_with_budget(
+    r: &Resolved,
+    t: &Typed,
+    b: BuiltinId,
+    line: usize,
+    budget: Budget,
+) -> Result<Summary, Unsupported> {
     let Some(bf) = r.builtins.get(b.index()) else {
         return Err(Unsupported::new("missing_builtin", line));
     };
@@ -909,6 +951,7 @@ pub fn build_builtin_summary(
             name_span: Span::DUMMY,
         },
         line,
+        budget,
     )
 }
 
@@ -919,12 +962,14 @@ pub fn build_ctor_summary(
     t: &Typed,
     ctor: CtorId,
     line: usize,
+    budget: Budget,
 ) -> Result<Summary, Unsupported> {
     let ci = r.ctor(ctor);
     let ti = r.ty(ci.type_id);
-    let mut cg = Graph::new();
+    let mut cg = Graph::with_budget(budget);
     let sink = cg.fresh();
     let (params, decl_args) = init_decl_params(&ti.param_kinds, None, &mut cg);
+    if cg.over_limit() { return Err(Unsupported::new("too_large", 1)); }
 
     let empty_gen = HashMap::new();
     let ctx = QualCtx {
@@ -973,15 +1018,17 @@ pub fn build_op_summary(
     t: &Typed,
     op: OpId,
     line: usize,
+    budget: Budget,
 ) -> Result<Summary, Unsupported> {
     let op_info = r.op(op);
     let eff = r.effect(op_info.effect);
     let Some(sc) = t.op_schemes.get(op.index()) else {
         return Err(Unsupported::new("missing_op_scheme", line));
     };
-    let mut cg = Graph::new();
+    let mut cg = Graph::with_budget(budget);
     let sink = cg.fresh();
     let (params, decl_args) = init_decl_params(&sc.kinds, None, &mut cg);
+    if cg.over_limit() { return Err(Unsupported::new("too_large", 1)); }
 
     let empty_gen = HashMap::new();
     let ctx = QualCtx {
@@ -1110,8 +1157,19 @@ pub fn build_method_summary(
     mi: u32,
     line: usize,
 ) -> Result<Summary, Unsupported> {
+    build_method_summary_with_budget(r, t, tr, mi, line, Budget::unbounded())
+}
+
+pub(crate) fn build_method_summary_with_budget(
+    r: &Resolved,
+    t: &Typed,
+    tr: TraitId,
+    mi: u32,
+    line: usize,
+    budget: Budget,
+) -> Result<Summary, Unsupported> {
     let spec = method_decl_spec(r, t, tr, mi, line)?;
-    build_fn_decl_summary(r, t, spec, line)
+    build_fn_decl_summary(r, t, spec, line, budget)
 }
 
 /// Instantiate a finalized [`Summary`] from an earlier group at a use site by

@@ -38,9 +38,9 @@ use super::qty::{
 };
 use super::sub::{link_effect_row, sub, sub_effect_row, AmbientRow};
 use super::summary::{
-    allocate_copy, build_builtin_summary, build_ctor_summary, build_lib_fn_summary,
-    build_method_summary, build_op_summary, callback_builtin, collect_interface_slots,
-    instantiate_summary, CallbackBuiltin, Slot, Summary,
+    allocate_copy, build_builtin_summary_with_budget, build_ctor_summary,
+    build_lib_fn_summary_with_budget, build_method_summary_with_budget, build_op_summary,
+    callback_builtin, collect_interface_slots, instantiate_summary, CallbackBuiltin, Slot, Summary,
 };
 use super::{is_library_def, LoopSites, Unsupported};
 
@@ -335,6 +335,7 @@ pub fn prepare_callable(
     };
     let from_two_decls = impl_method.is_some();
     let must_finish = spec.shares_sink.unwrap_or_else(|| g.fresh());
+    if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
     let mut gen_map = base_gen_map.clone();
     let mut own_params = Vec::with_capacity(spec.own_params.len());
     for (body_var, idx, kind) in &spec.own_params {
@@ -432,6 +433,7 @@ pub fn prepare_callable(
         }
         None => None,
     };
+    if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
     let qrow = match &spec.row {
         SpecRow::Of(erow) => Rc::clone(erow),
         SpecRow::Own(row_ty) => {
@@ -469,11 +471,13 @@ pub fn prepare_callable(
     if let Some(owner) = spec.loop_owner {
         for seed in recorded_seeds(loop_sites, owner) {
             g.seed(qown, seed);
+            if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
         }
     }
     if spec.closed {
         g.edge(qown, must_finish, EdgeWhy::ClosedOwner(spec.name_span));
     }
+    if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
 
     let interface = QTy::Fn {
         params: qparams.clone(),
@@ -722,6 +726,7 @@ impl<'a> BodyWalker<'a> {
         };
         let proof_key = call_id.map(|id| (id, UseAt::Expr));
         for (thrown_ty, thrown_qty) in converted {
+            if self.g.over_limit() { return; }
             let _ = self.call_std_method(
                 "ToError",
                 "to_error",
@@ -1022,6 +1027,7 @@ impl<'a> BodyWalker<'a> {
                     let seed =
                         SeedInfo { kind: SeedKind::WrittenFn, source: self.source, span: ctor_span };
                     self.g.seed(q, seed);
+                    if self.g.over_limit() { return; }
                     QArg::EffectRow(q, Rc::new(ERow::default()))
                 }
                 Kind::RecordRow => QArg::RecordRow(QRow { fields: BTreeMap::new(), tail: None }),
@@ -1037,7 +1043,7 @@ impl<'a> BodyWalker<'a> {
                 break;
             };
             let field_qty = self.open_ctor_field(ctor, fi, &type_args, span);
-            if self.unsupported.len() > prev_unsup {
+            if self.g.over_limit() || self.unsupported.len() > prev_unsup {
                 break;
             }
             saved.push((binder_id, self.env.insert(binder_id, field_qty)));
@@ -1050,7 +1056,7 @@ impl<'a> BodyWalker<'a> {
         let prev_unsup = self.unsupported.len();
         for inv in invs {
             self.walk_check(&inv.expr, CheckOf::Invariant(tid), inv.expr.span);
-            if self.unsupported.len() > prev_unsup {
+            if self.g.over_limit() || self.unsupported.len() > prev_unsup {
                 return;
             }
         }
@@ -1061,6 +1067,7 @@ impl<'a> BodyWalker<'a> {
     /// clause has a `result` id of its own, so the name can stay bound.
     fn walk_contracts(&mut self, contracts: &[Contract], ret: &QTy) {
         for c in contracts {
+            if self.g.over_limit() { return; }
             if c.kind.is_ensures() {
                 self.env.insert(c.result_id, ret.clone());
             }
@@ -1081,6 +1088,7 @@ impl<'a> BodyWalker<'a> {
         prop_span: Span,
     ) {
         for ((p, pt), pq) in params.iter().zip(param_tys).zip(prep_params) {
+            if self.g.over_limit() { return; }
             let (span, proof_key) = match p {
                 SpecParam::Decl(p) => (p.span, Some((p.id, UseAt::Expr))),
                 SpecParam::Pat(pat) => (pat.span, None),
@@ -1110,6 +1118,7 @@ impl<'a> BodyWalker<'a> {
             return;
         };
         for coll in collections {
+            if self.g.over_limit() { return; }
             let key_ty = match coll {
                 Ty::Con(_, args) if !args.is_empty() => zonk_ty(self.t, &args[0]),
                 _ => {
@@ -1351,6 +1360,7 @@ impl<'a> BodyWalker<'a> {
 
     pub fn walk_block_from(&mut self, b: &Block, start: usize) -> QTy {
         for (i, s) in b.stmts.iter().enumerate().skip(start) {
+            if self.g.over_limit() { return QTy::Plain; }
             match s {
                 Stmt::Let { pat, ty, value, span } => self.walk_let(pat, ty.as_ref(), value, *span),
                 Stmt::Var { id, ty, value, span, .. } => {
@@ -1368,6 +1378,7 @@ impl<'a> BodyWalker<'a> {
                 }
             }
         }
+        if self.g.over_limit() { return QTy::Plain; }
         match &b.tail {
             Some(tail) => self.walk_expr(tail),
             None => QTy::Plain,
@@ -1394,7 +1405,7 @@ impl<'a> BodyWalker<'a> {
         let callee_qty = self.walk_expr(callee);
         let arg_refs: Vec<&Expr> = args.iter().collect();
         let mut arg_qtys = self.plan_args(expr.id, None, &arg_refs, expr.span);
-        if self.unsupported.len() > prev_unsup {
+        if self.g.over_limit() || self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
         let Some((rest_ty, _)) = self.t.with_info.get(&expr.id).cloned() else {
@@ -1665,6 +1676,7 @@ impl<'a> BodyWalker<'a> {
         }
         self.fit(&written, &slot, EdgeWhy::Assign(span), span);
         for WriteBack { index_id, args, container, key, slot } in write_backs.into_iter().rev() {
+            if self.g.over_limit() { return; }
             let at = container.1;
             let operands = [container.clone(), key, (slot, at)];
             let updated = self.call_std_method(
@@ -1698,15 +1710,18 @@ impl<'a> BodyWalker<'a> {
             return true;
         }
         let line = self.line(span);
+        let budget = self.g.budget().clone();
         let built = match v {
             ValueRef::Def(d) if is_library_def(self.r, d) && self.r.def(d).kind == DefKind::Fn => {
-                build_lib_fn_summary(self.r, self.t, d, line)
+                build_lib_fn_summary_with_budget(self.r, self.t, d, line, budget)
             }
             ValueRef::Def(_) => return false,
-            ValueRef::Ctor(c) => build_ctor_summary(self.r, self.t, c, line),
-            ValueRef::Builtin(b) => build_builtin_summary(self.r, self.t, b, line),
-            ValueRef::Op(o) => build_op_summary(self.r, self.t, o, line),
-            ValueRef::Method(tr, mi) => build_method_summary(self.r, self.t, tr, mi, line),
+            ValueRef::Ctor(c) => build_ctor_summary(self.r, self.t, c, line, budget),
+            ValueRef::Builtin(b) => build_builtin_summary_with_budget(self.r, self.t, b, line, budget),
+            ValueRef::Op(o) => build_op_summary(self.r, self.t, o, line, budget),
+            ValueRef::Method(tr, mi) => {
+                build_method_summary_with_budget(self.r, self.t, tr, mi, line, budget)
+            }
         };
         match built {
             Ok(summary) => {
@@ -2082,6 +2097,7 @@ impl<'a> BodyWalker<'a> {
     }
 
     fn bind_pat(&mut self, pat: &Pat, val: &QTy) {
+        if self.g.over_limit() { return; }
         match &pat.kind {
             PatKind::Wild
             | PatKind::Unit
@@ -2308,6 +2324,7 @@ impl<'a> BodyWalker<'a> {
     }
 
     pub fn walk_expr(&mut self, e: &Expr) -> QTy {
+        if self.g.over_limit() { return QTy::Plain; }
         match &e.kind {
             ExprKind::Int(_) | ExprKind::Float(_) => {
                 if self.t.insts.contains_key(&e.id) {
@@ -2364,6 +2381,7 @@ impl<'a> BodyWalker<'a> {
                 };
                 let res = self.qualify(&res_ty, None, e.span);
                 for arm in arms {
+                    if self.g.over_limit() { return QTy::Plain; }
                     self.bind_pat(&arm.pat, &scrut_qty);
                     if let Some(guard) = &arm.guard {
                         let _ = self.walk_expr(guard);
@@ -2390,6 +2408,7 @@ impl<'a> BodyWalker<'a> {
                     }
                 };
                 for it in items {
+                    if self.g.over_limit() { return QTy::Plain; }
                     let iq = self.walk_expr(it);
                     self.fit(&iq, &elem_qty, EdgeWhy::ArrayElem(it.span), it.span);
                 }
@@ -2434,7 +2453,11 @@ impl<'a> BodyWalker<'a> {
                 if items.is_empty() {
                     return QTy::Plain;
                 }
-                let qtys = items.iter().map(|it| self.walk_expr(it)).collect();
+                let mut qtys = Vec::with_capacity(items.len());
+                for it in items {
+                    if self.g.over_limit() { return QTy::Plain; }
+                    qtys.push(self.walk_expr(it));
+                }
                 QTy::Tuple(qtys)
             }
             ExprKind::Field(base, name, _nspan) => {
@@ -2458,6 +2481,7 @@ impl<'a> BodyWalker<'a> {
             ExprKind::Record(fields) => {
                 let mut map = BTreeMap::new();
                 for f in fields {
+                    if self.g.over_limit() { return QTy::Plain; }
                     let fq = self.walk_expr(&f.value);
                     if map.insert(field_label(&f.name), fq).is_some() {
                         self.note_unsupported("duplicate_record_field", f.name_span);
@@ -2483,6 +2507,7 @@ impl<'a> BodyWalker<'a> {
                 match &res {
                     QTy::Record(row) => {
                         for (label, fspan, fq) in &field_qtys {
+                            if self.g.over_limit() { return QTy::Plain; }
                             match row.fields.get(label) {
                                 Some(dst) => {
                                     self.fit(fq, dst, EdgeWhy::RecordUpdate(*fspan), *fspan);
@@ -2540,6 +2565,7 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 }
                 for (fname, fspan, fq) in &field_qtys {
+                    if self.g.over_limit() { return QTy::Plain; }
                     let Some(fi) = self.struct_field_index(ctor, fname) else {
                         self.note_unsupported("missing_struct_lit_field", *fspan);
                         return QTy::Plain;
@@ -2602,6 +2628,7 @@ impl<'a> BodyWalker<'a> {
             ExprKind::Resume(args) => self.walk_resume(e, args),
             ExprKind::Interp(parts) => {
                 for part in parts {
+                    if self.g.over_limit() { return QTy::Plain; }
                     match part {
                         InterpPart::Lit(_) => {}
                         InterpPart::Expr { expr: x, .. } => {
@@ -2653,6 +2680,7 @@ impl<'a> BodyWalker<'a> {
                     self.meet_dict_key_goal(&key_ty, &key_qty, proof_key, e.span);
                 }
                 for (kx, vx) in entries {
+                    if self.g.over_limit() { return QTy::Plain; }
                     let kq = self.walk_expr(kx);
                     let vq = self.walk_expr(vx);
                     self.fit_dict_key((&kq, kx.span), &key_ty, &key_qty, proof_key, kx.span);
@@ -2690,7 +2718,7 @@ impl<'a> BodyWalker<'a> {
         if let Some(binding) = self.fn_named_by(e) {
             return self.instantiate_fn_binding(&binding, e.span);
         }
-        if self.unsupported.len() > prev_unsup {
+        if self.g.over_limit() || self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
         match res {
@@ -2791,6 +2819,7 @@ impl<'a> BodyWalker<'a> {
             }
             QTy::Fn { params, ret, own, row } => {
                 for label in &row.labels {
+                    if self.g.over_limit() { return QTy::Plain; }
                     self.fit(&label_value(label.clone()), handle, EdgeWhy::Arg(span), span);
                 }
                 QTy::Fn { params, ret, own, row: Rc::new(ERow::default()) }
@@ -2831,7 +2860,7 @@ impl<'a> BodyWalker<'a> {
         };
         let prev_unsup = self.unsupported.len();
         let qty = self.qualify(&ty, None, span);
-        if self.unsupported.len() > prev_unsup {
+        if self.g.over_limit() || self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
         let QTy::Fn { ref params, ref ret, own, ref row } = qty else {
@@ -3033,6 +3062,7 @@ impl<'a> BodyWalker<'a> {
             };
         }
         for ann in &binding.anns {
+            if self.g.over_limit() { return QTy::Plain; }
             let line = self.sources.get(ann.let_source).line_col(ann.ann_span.start).line;
             let mut ctx = QualCtx {
                 r: self.r,
@@ -3139,7 +3169,7 @@ impl<'a> BodyWalker<'a> {
             return QTy::Plain;
         };
         let callee_qty = self.instantiate_fn_binding(&binding, d.span);
-        if self.unsupported.len() > prev_unsup {
+        if self.g.over_limit() || self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
         // No program gets here: every default helper is created with the closed
@@ -3173,6 +3203,7 @@ impl<'a> BodyWalker<'a> {
             written.push(recv);
         }
         for a in args {
+            if self.g.over_limit() { return Vec::new(); }
             written.push((self.walk_expr(a), a.span));
         }
         let Some(plan) = self.t.dot_args.get(&id).cloned() else {
@@ -3180,6 +3211,7 @@ impl<'a> BodyWalker<'a> {
         };
         let mut ordered = Vec::with_capacity(plan.len());
         for src in plan {
+            if self.g.over_limit() { return Vec::new(); }
             match src {
                 ArgSource::Arg(i) => match written.get(i) {
                     Some(arg) => ordered.push(arg.clone()),
@@ -3257,8 +3289,10 @@ impl<'a> BodyWalker<'a> {
                 }
                 for ((aq, arg_span), pq) in args.iter().zip(params.iter()) {
                     self.fit(aq, pq, EdgeWhy::Arg(*arg_span), *arg_span);
+                    if self.g.over_limit() { return QTy::Plain; }
                 }
                 self.link_row(call_id, &row, call_span);
+                if self.g.over_limit() { return QTy::Plain; }
                 self.g.edge(own, self.ambient, EdgeWhy::Call(call_span));
                 *ret
             }
@@ -3487,7 +3521,7 @@ impl<'a> BodyWalker<'a> {
         let summary = self.summaries[&v].clone();
         let prev_unsup = self.unsupported.len();
         let callee = self.inst_summary(&summary, args, None, self.must_finish, proof_key, span);
-        if self.unsupported.len() > prev_unsup {
+        if self.g.over_limit() || self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
         self.finish_call(call_id, callee, operands, span)
@@ -3560,6 +3594,7 @@ impl<'a> BodyWalker<'a> {
                     if let Some(sink) = sink_for_row {
                         self.g.edge(q, sink, EdgeWhy::WrittenMark(span));
                     }
+                    if self.g.over_limit() { return None; }
                     nodes.push(QArg::EffectRow(q, Rc::new(ERow::default())));
                 }
                 Kind::RecordRow => {
@@ -3622,14 +3657,13 @@ impl<'a> BodyWalker<'a> {
         handler: QId,
         parts: &[(HandlerPart, Span)],
     ) -> HashMap<HandlerPart, QId> {
-        let map: HashMap<HandlerPart, QId> = parts
-            .iter()
-            .map(|&(part, span)| {
-                let node = self.g.fresh();
-                self.g.edge(node, handler, EdgeWhy::HandlerPart(part, span));
-                (part, node)
-            })
-            .collect();
+        let mut map = HashMap::with_capacity(parts.len());
+        for &(part, span) in parts {
+            let node = self.g.fresh();
+            self.g.edge(node, handler, EdgeWhy::HandlerPart(part, span));
+            if self.g.over_limit() { return HashMap::new(); }
+            map.insert(part, node);
+        }
         if let Some(entries) = self.loop_sites.by_handle.get(&handle_id) {
             for &(part, site) in entries {
                 let Some(kind) = SeedKind::from_loop_kind(site.kind) else {
@@ -3642,6 +3676,7 @@ impl<'a> BodyWalker<'a> {
                 match target {
                     Some(node) => {
                         self.g.seed(node, SeedInfo { kind, source: site.source, span: site.span });
+                        if self.g.over_limit() { return HashMap::new(); }
                     }
                     None => self.note_unsupported("handle_part_not_found", site.span),
                 }
@@ -3714,6 +3749,7 @@ impl<'a> BodyWalker<'a> {
         self.g.edge(h_node, self.ambient, EdgeWhy::Handle(e.span));
         let k_node = self.g.fresh();
         self.g.edge(h_node, k_node, EdgeWhy::Resume(e.span));
+        if self.g.over_limit() { return QTy::Plain; }
         let r_qty = self.qualify(&info.result_ty, None, e.span);
         // Without an effect there is no operation clause and no label.
         let param_kinds: &[Kind] =
@@ -3761,7 +3797,7 @@ impl<'a> BodyWalker<'a> {
         parts.extend(h.finally.as_ref().map(|fin| (HandlerPart::Finally, fin.span)));
         let parts = self.handler_parts(e.id, h_node, &parts);
 
-        if self.unsupported.len() > prev_unsup {
+        if self.g.over_limit() || self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
 
@@ -3891,6 +3927,7 @@ impl<'a> BodyWalker<'a> {
         // reaches the clause as an input, by the same rule as every argument of a
         // call.
         for (c, &op) in h.clauses.iter().zip(&clause_ops) {
+            if self.g.over_limit() { break; }
             // Taken before the clause's label arguments are made, so that they
             // count as the clause's own inputs and not as captured nodes.
             let capture_mark = self.g.len();
@@ -3943,8 +3980,10 @@ impl<'a> BodyWalker<'a> {
             }
         }
 
-        if let Some(fin) = &h.finally {
-            let _ = self.in_part(parts[&HandlerPart::Finally], |w| w.walk_expr(&fin.body));
+        if !self.g.over_limit() {
+            if let Some(fin) = &h.finally {
+                let _ = self.in_part(parts[&HandlerPart::Finally], |w| w.walk_expr(&fin.body));
+            }
         }
         if let (Some(dc), Some(prev)) = (&mut self.direct_check, saved_check_loop) {
             dc.loop_depth = prev;
@@ -4007,11 +4046,15 @@ impl<'a> BodyWalker<'a> {
         let Some(resume_fn) = self.build_resume_fn(resume_id, e.span) else {
             return QTy::Plain;
         };
-        let arg_qtys: Vec<(QTy, Span)> = if args.is_empty() {
-            vec![(QTy::Plain, e.span)]
+        let mut arg_qtys: Vec<(QTy, Span)> = Vec::with_capacity(args.len().max(1));
+        if args.is_empty() {
+            arg_qtys.push((QTy::Plain, e.span));
         } else {
-            args.iter().map(|a| (self.walk_expr(a), a.span)).collect()
-        };
+            for a in args {
+                if self.g.over_limit() { return QTy::Plain; }
+                arg_qtys.push((self.walk_expr(a), a.span));
+            }
+        }
         self.finish_call(Some(e.id), resume_fn, &arg_qtys, e.span)
     }
 
@@ -4021,7 +4064,7 @@ impl<'a> BodyWalker<'a> {
     fn walk_try(&mut self, e: &Expr, x: &Expr) -> QTy {
         let prev_unsup = self.unsupported.len();
         let operand = self.walk_expr(x);
-        if self.unsupported.len() > prev_unsup {
+        if self.g.over_limit() || self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
         let parts = match &operand {
@@ -4102,6 +4145,7 @@ impl<'a> BodyWalker<'a> {
             self.ambient,
             SeedInfo { kind: SeedKind::ForLoop, source: self.source, span: e.span },
         );
+        if self.g.over_limit() { return None; }
 
         let prev_unsup = self.unsupported.len();
         let proof_key = Some((e.id, UseAt::Expr));
@@ -4173,7 +4217,7 @@ impl<'a> BodyWalker<'a> {
     fn walk_for(&mut self, e: &Expr, pat: &Pat, iter: &Expr, body: &Block) -> QTy {
         let prev_unsup = self.unsupported.len();
         let iter_qty = self.walk_expr(iter);
-        if self.unsupported.len() > prev_unsup {
+        if self.g.over_limit() || self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
         let Some(iter_ty) = self.expr_ty(iter.id, iter.span) else {

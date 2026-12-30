@@ -1293,7 +1293,9 @@ pub fn qualify_args(
                     }
                     ctx.decl_effect_row(&tail)?.0
                 } else {
-                    g.fresh()
+                    let q = g.fresh();
+                    if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
+                    q
                 };
                 nodes.push(QArg::EffectRow(q, erow));
             }
@@ -1437,6 +1439,7 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                     }
                 }
             };
+            if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
             Ok(QTy::Fn { params: qparams, ret: Box::new(qret), own, row: qrow })
         }
         Ty::Con(con, args) => match con {

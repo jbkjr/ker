@@ -1,8 +1,10 @@
 //! Directed qualifier constraint graph (`Finishes <= MayLoop`) and the searches
 //! over it.
 
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::rc::Rc;
 
 use crate::ast::NodeId;
 use crate::ids::DefId;
@@ -115,6 +117,48 @@ pub enum EdgeWhy {
     Summary(SummaryOrigin, Span),
 }
 
+#[derive(Debug)]
+struct BudgetInner {
+    used: Cell<u64>,
+    limit: u64,
+}
+
+/// Shared allocation budget for one run of the termination pass.
+///
+/// 1. **Charged (1 unit each):** allocating a graph node ([`Graph::fresh`]),
+///    requesting an edge ([`Graph::edge`], including [`Graph::seed`]), and
+///    popping a goal from `meet_goals` or the unseen-impl search
+///    (`search_marked_impls`). Nothing else (`bound_goal_limit` stays as is).
+/// 2. **Limit:** [`super::UNITS_PER_BYTE`] times the bytes of every loaded
+///    source file in `SourceMap` (library included).
+/// 3. **Spent means one answer:** past the limit no further allocation occurs,
+///    every allocating loop returns at once, and `termination::check` returns
+///    only one `Unsupported` (`too_large`, line 1 of the entry file).
+/// 4. **Order independence:** groups, members, impls, and traits are walked in
+///    a canonical order independent of source order, so units and stops match.
+/// 5. **No honest program stops:** `UNITS_PER_BYTE` is the smallest power of
+///    two keeping the largest share of any measured honest program `<= 1/8`.
+#[derive(Clone, Debug)]
+pub struct Budget(Rc<BudgetInner>);
+
+impl Budget {
+    pub fn new(limit: u64) -> Self { Self(Rc::new(BudgetInner { used: Cell::new(0), limit })) }
+    pub fn unbounded() -> Self { Self::new(u64::MAX) }
+    pub fn used(&self) -> u64 { self.0.used.get() }
+    pub fn limit(&self) -> u64 { self.0.limit }
+    #[inline]
+    pub fn over_limit(&self) -> bool { self.0.used.get() > self.0.limit }
+
+    #[inline]
+    pub(crate) fn step(&self) -> bool {
+        let used = self.0.used.get();
+        if used > self.0.limit { return false; }
+        let next = used.saturating_add(1);
+        self.0.used.set(next);
+        next <= self.0.limit
+    }
+}
+
 /// Directed constraint graph for one SCC (and its local functions/closures).
 ///
 /// Edges are only ever added. They are numbered in the order they were added,
@@ -128,6 +172,8 @@ pub struct Graph {
     /// Sources and numbers of the edges entering each node, in ascending order
     /// of their numbers.
     into: Vec<Vec<(QId, usize)>>,
+    /// Shared allocation budget for the pass run.
+    budget: Budget,
 }
 
 impl Default for Graph {
@@ -137,10 +183,16 @@ impl Default for Graph {
 }
 
 impl Graph {
-    pub fn new() -> Self {
+    pub fn new() -> Self { Self::with_budget(Budget::unbounded()) }
+
+    pub fn with_budget(budget: Budget) -> Self {
         // Reserve node 0 (FINISHES) and node 1 (MAY_LOOP).
-        Self { edges: Vec::new(), out: vec![Vec::new(); 2], into: vec![Vec::new(); 2] }
+        Self { edges: Vec::new(), out: vec![Vec::new(); 2], into: vec![Vec::new(); 2], budget }
     }
+
+    pub fn budget(&self) -> &Budget { &self.budget }
+    #[inline]
+    pub fn over_limit(&self) -> bool { self.budget.over_limit() }
 
     /// Number of allocated nodes (used as a watermark to identify captured
     /// outer nodes when summarizing local functions and closures).
@@ -153,6 +205,7 @@ impl Graph {
     }
 
     pub fn fresh(&mut self) -> QId {
+        if !self.budget.step() { return QId::FINISHES; }
         let id = QId(self.out.len() as u32);
         self.out.push(Vec::new());
         self.into.push(Vec::new());
@@ -160,6 +213,7 @@ impl Graph {
     }
 
     pub fn edge(&mut self, from: QId, to: QId, why: EdgeWhy) -> bool {
+        if !self.budget.step() { return false; }
         if from == QId::FINISHES || to == QId::FINISHES || from == to {
             return false;
         }
@@ -232,6 +286,7 @@ impl LoopReach {
     /// Read the edges added to `g` since the last call. Returns the nodes that
     /// had no seed before and were reached now (a node may be listed twice).
     pub fn catch_up(&mut self, g: &Graph) -> Vec<QId> {
+        if g.over_limit() { return Vec::new(); }
         self.arrivals.resize(g.out.len(), None);
         let mut newly = Vec::new();
         // Nodes whose arrival improved, best first. The entry of a node that

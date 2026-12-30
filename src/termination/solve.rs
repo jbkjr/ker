@@ -119,6 +119,9 @@ pub fn close_group(group: &GroupState, sinks: &NestedSinks, g: &mut Graph) -> Lo
         std::array::from_fn(|_| vec![Followers::default(); g.len() as usize]);
 
     let mut loops = LoopReach::default();
+    if g.over_limit() {
+        return loops;
+    }
     loop {
         for (from, to) in g.edges_since(loops.edges_read()) {
             let at = &followers[SearchKind::FromCaptured as usize][to.index()];
@@ -151,6 +154,9 @@ pub fn close_group(group: &GroupState, sinks: &NestedSinks, g: &mut Graph) -> Lo
             let known = g.edge_count();
             for u in &uses_of[c] {
                 apply_summary(&solved, &u.fresh_slots, u.sink, u.span, g);
+                if g.over_limit() {
+                    return loops;
+                }
             }
             for (from, to) in g.edges_since(known) {
                 for kind in [SearchKind::All, SearchKind::ToCaptured] {

@@ -11461,6 +11461,200 @@ fn main() -> Int { 0 }
 }
 
 #[test]
+fn allocation_budget_small_limit_returns_only_too_large_at_line_one() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    let run = |src: &str, limit: u64| {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let budget = Budget::new(limit);
+        termination::check_with_budget(&checked.resolved, &checked.typed, &checked.sources, true, budget)
+    };
+    let units_of = |src: &str| {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true)
+    };
+
+    // Program that would get an objection: stop after `a` records its objection so
+    // the objection must be dropped when `b` exhausts the budget.
+    let (_, a_units) = units_of("total fn a() -> Int { while false {}; 1 }\n");
+    let obj_src = "total fn a() -> Int { while false {}; 1 }\nfn b() -> Int { 1 }\n";
+    let (obj_full, _) = units_of(obj_src);
+    assert_eq!(obj_full.objections.len(), 1);
+    let obj_stop = run(obj_src, a_units + 1);
+    assert!(obj_stop.objections.is_empty(), "expected no objection on too_large: {obj_stop:?}");
+    assert_eq!(obj_stop.unsupported, vec![Unsupported::new("too_large", 1)]);
+
+    // Program that would be accepted.
+    let ok_src = "fn f(x: Int) -> Int { x + 1 }\n";
+    let ok_stop = run(ok_src, 1);
+    assert!(ok_stop.objections.is_empty());
+    assert_eq!(ok_stop.unsupported, vec![Unsupported::new("too_large", 1)]);
+
+    // Program that records another report (`total_fn_type_open_row`) before exhausting the budget.
+    let rep_src = "\
+fn f(x: () -> Int ! {Stdout | e}) -> Int {
+    let a: total () -> Int ! {Stdout | e} = x;
+    let g = fn(y: Int) { y };
+    g(1)
+}
+";
+    let (rep_full, _) = units_of(rep_src);
+    assert!(rep_full.unsupported.iter().any(|u| u.kind == "total_fn_type_open_row"), "{rep_full:?}");
+    for lim in [1, 3] {
+        let rep_stop = run(rep_src, lim);
+        assert!(rep_stop.objections.is_empty());
+        assert_eq!(rep_stop.unsupported, vec![Unsupported::new("too_large", 1)]);
+    }
+}
+
+#[test]
+fn allocation_budget_exact_boundary_and_source_bytes_scaling() {
+    use ker::termination::graph::Budget;
+    use ker::termination::{source_bytes, unit_limit, Unsupported};
+
+    let load = |src: &str| {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        checked
+    };
+
+    for (src, expect_accepted) in [
+        ("fn id(f: () -> Int) -> () -> Int { f }\nfn run() -> Int { let g = id(fn() { 1 }); g() }\n", true),
+        ("total fn bad() -> Int { while false {}; 1 }\n", false),
+    ] {
+        let checked = load(src);
+        let (full, used) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(used > 0);
+        assert_eq!(full.is_accepted(), expect_accepted);
+
+        let exact = termination::check_with_budget(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+            Budget::new(used),
+        );
+        assert_eq!(exact.is_accepted(), expect_accepted);
+        assert_eq!(exact.objections.len(), full.objections.len());
+        assert!(exact.unsupported.is_empty());
+
+        let under = termination::check_with_budget(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+            Budget::new(used - 1),
+        );
+        assert!(under.objections.is_empty());
+        assert_eq!(under.unsupported, vec![Unsupported::new("too_large", 1)]);
+    }
+
+    let plain_src = "fn id(f: () -> Int) -> () -> Int { f }\nfn run() -> Int { id(fn() { 1 })() }\n";
+    let padded_src = format!("{plain_src}// {}\n", "x".repeat(2048));
+    let plain = load(plain_src);
+    let padded = load(&padded_src);
+    let b_plain = source_bytes(&plain.sources);
+    let b_padded = source_bytes(&padded.sources);
+    assert!(b_padded > b_plain);
+    assert!(unit_limit(b_padded) > unit_limit(b_plain));
+    let (_, u_plain) =
+        termination::check_with_units(&plain.resolved, &plain.typed, &plain.sources, true);
+    let (_, u_padded) =
+        termination::check_with_units(&padded.resolved, &padded.typed, &padded.sources, true);
+    assert_eq!(u_plain, u_padded);
+}
+
+#[test]
+fn allocation_budget_charges_nodes_edges_and_queued_goals() {
+    use std::collections::HashMap;
+    use ker::span::Span;
+    use ker::termination::goals::{meet_goals, Goal, GoalState};
+    use ker::termination::graph::{Budget, EdgeWhy, Graph, QId};
+    use ker::termination::qty::{QTy, QualCtx};
+    use ker::termination::Unsupported;
+    use ker::types::Ty;
+
+    let units_of = |src: &str| {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, u) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        (checked, res, u)
+    };
+
+    // Nodes: a plain function allocates only its sink and own nodes (no edges, no goals).
+    let (plain_c, plain_res, plain_u) = units_of("fn plain() -> Int { 1 }\n");
+    assert!(plain_res.is_accepted() && plain_u == 2, "got {plain_u}");
+    let stop_node = termination::check_with_budget(
+        &plain_c.resolved,
+        &plain_c.typed,
+        &plain_c.sources,
+        true,
+        Budget::new(1),
+    );
+    assert_eq!(stop_node.unsupported, vec![Unsupported::new("too_large", 1)]);
+
+    // Edges: a closed `total fn` adds one edge (`own -> sink`) over the plain function,
+    // and duplicate edge requests still charge one unit each on `Graph`.
+    let (_, closed_res, closed_u) = units_of("total fn closed() -> Int { 1 }\n");
+    assert!(closed_res.is_accepted() && closed_u == plain_u + 1, "plain={plain_u} closed={closed_u}");
+    let mut g = Graph::with_budget(Budget::new(4));
+    let (a, b) = (g.fresh(), g.fresh());
+    assert!(g.edge(a, b, EdgeWhy::Call(Span::DUMMY)));
+    assert!(!g.edge(a, b, EdgeWhy::Call(Span::DUMMY)));
+    assert!(!g.over_limit());
+    assert!(!g.edge(b, a, EdgeWhy::Call(Span::DUMMY)));
+    assert!(g.over_limit() && g.edge_count() == 1);
+
+    // Queued goals: both `meet_goals` and `search_marked_impls` charge on a plain goal
+    // that allocates no nodes or edges.
+    let goal_src = "\
+trait Tag[a] { fn tag(x: a) -> Int }
+impl Tag[() -> Int] { fn tag(f) { 1 } }
+impl Tag[Int] { fn tag(x) { x } }
+fn main() -> Int { 0 }
+";
+    let (gc, _, _) = units_of(goal_src);
+    let (r, t) = (&gc.resolved, &gc.typed);
+    let tag_tr = r.traits.iter().find(|tr| tr.name == "Tag").unwrap().id;
+    let mut g0 = Graph::with_budget(Budget::new(0));
+    let empty_gen = HashMap::new();
+    let ctx = QualCtx {
+        r,
+        t,
+        gen_map: &empty_gen,
+        must_finish: QId::FINISHES,
+        source: r.modules[r.entry_module()].source,
+        span: Span::DUMMY,
+        line: 1,
+        decl_args: None,
+        from_two_decls: false,
+    };
+    let mut state = GoalState::new(r, t);
+    let goal = Goal {
+        tr: tag_tr,
+        ty: Ty::int(),
+        at: QTy::Plain,
+        assoc: Vec::new(),
+        written_carries: false,
+    };
+    let err = meet_goals(vec![goal], QId::FINISHES, &[], None, &ctx, &mut state, &mut g0).unwrap_err();
+    assert_eq!(err.kind, "too_large");
+
+    let mut state2 = GoalState::with_budget(r, t, Budget::new(0));
+    let err2 = state2.may_run_marked(r, t, tag_tr, &Ty::int()).unwrap_err();
+    assert_eq!(err2, "too_large");
+}
+
+#[test]
 fn head_requiring_finishing_fn_checked_across_calls_bounds_values_and_groups() {
     let pre = "fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\n";
     for (body, owner) in [

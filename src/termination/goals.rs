@@ -19,7 +19,7 @@ use crate::resolve::{Resolved, UseAt};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{Kind, Pred, Scheme, Ty, TyCon};
 
-use super::graph::{EdgeWhy, Graph, QId};
+use super::graph::{Budget, EdgeWhy, Graph, QId};
 use super::qty::{
     declared_field_with_ty, identity, qualify_args, qualify_ty, zonk_ty, ArgsOf, Dir, QArg, QArgs,
     QTy, QualCtx, UseArgs,
@@ -190,6 +190,8 @@ pub struct GoalState {
     /// Maximum number of goal steps permitted in one goal-meeting or
     /// unseen-impl search.
     limit: usize,
+    /// Shared allocation budget for the pass run.
+    budget: Budget,
     /// Cached answers of unseen-impl reachability per `(tr, ty, proved)`.
     marked_cache: HashMap<(TraitId, Ty, bool), Result<bool, &'static str>>,
     /// Cached answers of [`standin_may_run_marked_impl`] per `(tr, ty)`; no
@@ -205,8 +207,13 @@ pub struct GoalState {
 }
 
 impl GoalState {
-    pub fn new(r: &Resolved, t: &Typed) -> Self {
-        Self::with_limit(r, t, MAX_GOAL_STEPS)
+    pub fn new(r: &Resolved, t: &Typed) -> Self { Self::with_limit(r, t, MAX_GOAL_STEPS) }
+
+    /// Build a [`GoalState`] sharing `budget` with the pass run.
+    pub fn with_budget(r: &Resolved, t: &Typed, budget: Budget) -> Self {
+        let mut s = Self::with_limit(r, t, MAX_GOAL_STEPS);
+        s.budget = budget;
+        s
     }
 
     /// Build a [`GoalState`] with an explicit goal-step limit (used by unit
@@ -226,6 +233,7 @@ impl GoalState {
         Self {
             marked_impls,
             limit,
+            budget: Budget::unbounded(),
             marked_cache: HashMap::new(),
             standin_marked_cache: HashMap::new(),
             derived_answers: HashSet::new(),
@@ -273,14 +281,8 @@ impl GoalState {
         if let Some(&cached) = self.marked_cache.get(&key) {
             return cached;
         }
-        let res = search_marked_impls(
-            r,
-            t,
-            &self.marked_impls,
-            VecDeque::from([(tr, ty_z, proved)]),
-            self.limit,
-        );
-        self.marked_cache.insert(key, res);
+        let res = search_marked_impls(r, t, &self.marked_impls, VecDeque::from([(tr, ty_z, proved)]), self.limit, &self.budget);
+        if !self.budget.over_limit() { self.marked_cache.insert(key, res); }
         res
     }
 
@@ -301,8 +303,8 @@ impl GoalState {
         if let Some(&cached) = self.standin_marked_cache.get(&key) {
             return cached;
         }
-        let res = standin_may_run_marked_impl(r, t, &self.marked_impls, tr, ty, ans, self.limit);
-        self.standin_marked_cache.insert(key, res);
+        let res = standin_may_run_marked_impl(r, t, &self.marked_impls, tr, ty, ans, self.limit, &self.budget);
+        if !self.budget.over_limit() { self.standin_marked_cache.insert(key, res); }
         res
     }
 }
@@ -1126,6 +1128,7 @@ fn derived_parts(
                         // self-containing type reaches the same key in `opened`.
                         if q.0 >= before {
                             copy.entry(q).or_insert_with(|| g.fresh());
+                            if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
                         }
                     }
                     let part = declared.instantiate(&copy, &UseArgs::default(), &[], ctx.line)?;
@@ -1349,6 +1352,7 @@ pub fn meet_goals(
     let mut steps = 0usize;
 
     while let Some(goal) = work.pop_front() {
+        if !g.budget().step() { return Err(Unsupported::new("too_large", 1)); }
         steps += 1;
         if steps > state.limit {
             return Err(Unsupported::new("bound_goal_limit", ctx.line));
@@ -1883,6 +1887,7 @@ fn enqueue_standins(
 
 /// Ask whether a stand-in impl that may answer `(tr, ty)` in place of `ans`
 /// could reach a marked impl.
+#[allow(clippy::too_many_arguments)]
 fn standin_may_run_marked_impl(
     r: &Resolved,
     t: &Typed,
@@ -1891,6 +1896,7 @@ fn standin_may_run_marked_impl(
     ty: &Ty,
     ans: &Answer,
     limit: usize,
+    budget: &Budget,
 ) -> Result<bool, &'static str> {
     let mut work = VecDeque::new();
     if enqueue_standins(r, t, marked, tr, ty, ans, &mut work) {
@@ -1899,7 +1905,7 @@ fn standin_may_run_marked_impl(
     if work.is_empty() {
         return Ok(false);
     }
-    search_marked_impls(r, t, marked, work, limit)
+    search_marked_impls(r, t, marked, work, limit, budget)
 }
 
 /// Core type-only reachability search for unseen marked impls.
@@ -1923,11 +1929,13 @@ fn search_marked_impls(
     marked: &HashSet<ImplId>,
     mut work: VecDeque<(TraitId, Ty, bool)>,
     limit: usize,
+    budget: &Budget,
 ) -> Result<bool, &'static str> {
     let mut seen: HashSet<(TraitId, Ty, bool)> = HashSet::new();
     let mut steps = 0usize;
 
     while let Some((tr, ty, proved)) = work.pop_front() {
+        if !budget.step() { return Err("too_large"); }
         if (proved && seen.contains(&(tr, ty.clone(), false)))
             || !seen.insert((tr, ty.clone(), proved))
         {
