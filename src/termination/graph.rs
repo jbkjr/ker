@@ -123,21 +123,32 @@ struct BudgetInner {
     limit: u64,
 }
 
-/// Shared allocation budget for one run of the termination pass.
+/// Shared budget for one run of the termination pass.
 ///
-/// 1. **Charged (1 unit each):** allocating a graph node other than each
-///    graph's two sentinel slots `FINISHES` and `MAY_LOOP` ([`Graph::fresh`]),
-///    requesting an edge ([`Graph::edge`], including [`Graph::seed`]), and
-///    taking a goal from any of the three goal queues (`meet_goals`,
-///    `search_marked_impls`, `goal_proved_in_scope`). Nothing else is charged
-///    here; type trees are already built and capped by inference, and the
-///    per-search goal-step limits stay intact.
+/// 1. **Charged (1 unit each):**
+///    - allocating a graph node other than each graph's two sentinel slots
+///      `FINISHES` and `MAY_LOOP` ([`Graph::fresh`]),
+///    - requesting an edge ([`Graph::edge`], including [`Graph::seed`]) and
+///      scanning existing neighbors in `out`/`into` while checking for
+///      duplicates,
+///    - looking along an edge during a graph walk: each neighbor scanned in
+///      [`Search::run`], each search notified in `Searches::announce`, and
+///      each out-edge scanned from a queued node in [`LoopReach::catch_up`],
+///    - taking a goal from any of the three goal queues (`meet_goals`,
+///      `search_marked_impls`, `goal_proved_in_scope`).
+///
+///    Loops that read each edge of a graph once since the last read
+///    ([`Graph::edges_since`] and the initial edge scan of
+///    [`LoopReach::catch_up`]) are not charged again. Type trees are already
+///    built and capped by inference, and the per-search goal limits stay
+///    intact.
 /// 2. **Limit:** [`super::UNITS_PER_TYPE_NODE`] times the number of type nodes
 ///    recorded by inference across all loaded modules, the library included
 ///    ([`super::typed_type_nodes`]), each type counted as a tree after
 ///    substitution without building copies.
 /// 3. **Spent means one answer:** as soon as a charge would pass the limit,
-///    no further allocation occurs, every allocating loop returns at once, and
+///    no further allocation or walk occurs, every caller checks the limit and
+///    returns at once without reading a cut-short search as unreachable, and
 ///    `termination::check` returns only one `Unsupported` (`too_large`, line 1
 ///    of the entry file) with no objection and no other report.
 /// 4. **Canonical order and report:** externs, SCCs, group members, invariant
@@ -163,10 +174,20 @@ impl Budget {
     #[inline]
     pub(crate) fn step(&self) -> bool {
         let used = self.0.used.get();
-        if used > self.0.limit { return false; }
-        let next = used.saturating_add(1);
-        self.0.used.set(next);
-        next <= self.0.limit
+        if used < self.0.limit {
+            self.0.used.set(used + 1);
+            true
+        } else {
+            if used == self.0.limit {
+                self.0.used.set(used.saturating_add(1));
+            }
+            false
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_used(&self, used: u64) {
+        self.0.used.set(used);
     }
 }
 
@@ -229,13 +250,37 @@ impl Graph {
             return false;
         }
         // Look for the edge at whichever end has fewer: one node can have an
-        // edge to or from nearly every other.
+        // edge to or from nearly every other. Charge each existing neighbor
+        // checked so dense graphs cannot scan adjacency lists uncharged.
         let out = &mut self.out[from.index()];
         let into = &mut self.into[to.index()];
+        let used = self.budget.used();
+        let limit = self.budget.limit();
+        let rem = limit.saturating_sub(used);
         let known = if out.len() <= into.len() {
-            out.contains(&to)
+            let check_len = out.len().min(rem as usize);
+            if let Some(pos) = out[..check_len].iter().position(|&dst| dst == to) {
+                self.budget.set_used(used + pos as u64 + 1);
+                true
+            } else if (out.len() as u64) > rem {
+                self.budget.set_used(limit.saturating_add(1));
+                return false;
+            } else {
+                self.budget.set_used(used + out.len() as u64);
+                false
+            }
         } else {
-            into.iter().any(|&(src, _)| src == from)
+            let check_len = into.len().min(rem as usize);
+            if let Some(pos) = into[..check_len].iter().position(|&(src, _)| src == from) {
+                self.budget.set_used(used + pos as u64 + 1);
+                true
+            } else if (into.len() as u64) > rem {
+                self.budget.set_used(limit.saturating_add(1));
+                return false;
+            } else {
+                self.budget.set_used(used + into.len() as u64);
+                false
+            }
         };
         if known {
             return false;
@@ -255,7 +300,9 @@ impl Graph {
         self.edges.len()
     }
 
-    /// End points of the edges added after the first `n`.
+    /// End points of the edges added after the first `n`. Callers advance `n`
+    /// after reading so each edge is visited once; no extra walk charge is
+    /// taken here.
     pub fn edges_since(&self, n: usize) -> impl Iterator<Item = (QId, QId)> + '_ {
         self.edges[n..].iter().map(|&(from, to, _)| (from, to))
     }
@@ -303,6 +350,8 @@ impl LoopReach {
         // Nodes whose arrival improved, best first. The entry of a node that
         // improved again before its turn is out of date and skipped.
         let mut queue = BinaryHeap::new();
+        // Each edge of `g` is read once here as `self.edges_read` advances,
+        // so this scan needs no charge.
         for (n, &(from, to, why)) in g.edges.iter().enumerate().skip(self.edges_read) {
             let arrival = if from == QId::MAY_LOOP {
                 let seed = match why {
@@ -322,6 +371,9 @@ impl LoopReach {
                 continue;
             };
             for &v in &g.out[u.index()] {
+                if !g.budget.step() {
+                    return Vec::new();
+                }
                 self.improve(v, Arrival { steps: a.steps + 1, ..a }, &mut newly, &mut queue);
             }
         }
@@ -438,13 +490,15 @@ impl Search {
 
     /// Continue forward over all edges of `g`, stopping at each node for which
     /// `stop` returns `true`. `new` is set to what the search reached by this.
+    /// Callers must check `g.over_limit()` before reading `new`.
     pub fn run_forward(&mut self, g: &Graph, stop: impl Fn(QId) -> bool, new: &mut Reached) {
-        self.run(|u| g.out[u.index()].iter().copied(), stop, new);
+        self.run(g.budget(), |u| g.out[u.index()].iter().copied(), stop, new);
     }
 
     /// Continue backward over the first `edge_count` edges of `g`, stopping at
     /// each node for which `stop` returns `true`. `new` is set to what the
-    /// search reached by this.
+    /// search reached by this. Callers must check `g.over_limit()` before
+    /// reading `new`.
     pub fn run_backward(
         &mut self,
         g: &Graph,
@@ -456,17 +510,23 @@ impl Search {
             let into = g.into[u.index()].iter();
             into.take_while(move |&&(_, n)| n < edge_count).map(|&(src, _)| src)
         };
-        self.run(sources, stop, new);
+        self.run(g.budget(), sources, stop, new);
     }
 
     fn run<I: Iterator<Item = QId>>(
         &mut self,
+        budget: &Budget,
         neighbors: impl Fn(QId) -> I,
         stop: impl Fn(QId) -> bool,
         new: &mut Reached,
     ) {
         new.followed.clear();
         new.stopped.clear();
+        let mut used = budget.used();
+        let limit = budget.limit();
+        if used > limit {
+            return;
+        }
         for q in std::mem::take(&mut self.ahead) {
             self.reach(q, &stop, new);
         }
@@ -474,9 +534,16 @@ impl Search {
         while let Some(&u) = new.followed.get(done) {
             done += 1;
             for v in neighbors(u) {
+                if used < limit {
+                    used += 1;
+                } else {
+                    budget.set_used(limit.saturating_add(1));
+                    return;
+                }
                 self.reach(v, &stop, new);
             }
         }
+        budget.set_used(used);
     }
 
     fn reach(&mut self, q: QId, stop: impl Fn(QId) -> bool, new: &mut Reached) {

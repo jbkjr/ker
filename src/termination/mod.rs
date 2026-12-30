@@ -80,7 +80,7 @@ impl CheckResult {
 
 /// Allocation units allowed per type node recorded by inference (all loaded
 /// modules, the library included).
-pub const UNITS_PER_TYPE_NODE: u64 = 4;
+pub const UNITS_PER_TYPE_NODE: u64 = 8;
 
 /// Measured type-node count, unit limit, and units spent by one pass run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,7 +107,14 @@ impl<'a> TypeNodeCounter<'a> {
                 *total = total.saturating_add(1);
             }
             Ty::Var(v) => {
-                if let Some(Some(_)) = self.bindings.get(*v as usize) {
+                let idx = *v as usize;
+                if let Some(&c) = self.var_sizes.get(idx) {
+                    if c != 0 {
+                        *total = total.saturating_add(c);
+                        return;
+                    }
+                }
+                if let Some(Some(_)) = self.bindings.get(idx) {
                     self.stack.push(ty);
                 } else {
                     *total = total.saturating_add(1);
@@ -189,10 +196,29 @@ impl<'a> TypeNodeCounter<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn count_ty(&mut self, ty: &'a Ty) -> u64 {
-        let base_len = self.stack.len();
-        self.count_ty_from(ty, base_len)
+        match ty {
+            Ty::Con(_, args) | Ty::Tuple(args) if args.is_empty() => 1,
+            Ty::Rigid(_) | Ty::Gen(_) | Ty::RowEmpty | Ty::Error => 1,
+            Ty::Var(v) => {
+                let idx = *v as usize;
+                if let Some(&c) = self.var_sizes.get(idx) {
+                    if c != 0 {
+                        return c;
+                    }
+                }
+                if let Some(Some(_)) = self.bindings.get(idx) {
+                    self.count_bound_var(*v)
+                } else {
+                    1
+                }
+            }
+            _ => {
+                let base_len = self.stack.len();
+                self.count_ty_from(ty, base_len)
+            }
+        }
     }
 
     fn count_scheme(&mut self, sc: &'a Scheme) -> u64 {
@@ -1127,6 +1153,9 @@ impl<'a> PassCtx<'a> {
                 &loops,
                 &g,
             );
+            if g.over_limit() {
+                return Ok(());
+            }
             self.summaries.insert(ValueRef::Def(d), summary);
         }
         Ok(())
@@ -1294,6 +1323,9 @@ impl<'a> PassCtx<'a> {
         }
 
         let loops = LoopReach::of(&g);
+        if g.over_limit() {
+            return Ok(());
+        }
         let owner = OwnerKind::Fn(f.name.clone());
         if let Some(obj) = judge_owner(&loops, &[sink], &owner, di.source, f.name_span, self.sources)
         {

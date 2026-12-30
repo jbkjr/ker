@@ -10094,13 +10094,17 @@ fn allocation_units_are_independent_of_definition_order_in_recursive_group() {
     use ker::termination::graph::Budget;
 
     let n = 8usize;
-    let header = "alias RingFns[e] = (() -> Int ! e, () -> Int ! e, () -> Int ! e, () -> Int ! e)\n";
+    let header = "\
+alias Pair2[e] = (() -> Int ! e, () -> Int ! e)
+alias Pair4[e] = (Pair2[e], Pair2[e])
+alias RingFns[e] = (Pair4[e], Pair4[e])
+";
     let build = |order: &[usize]| -> String {
         let mut s = String::from(header);
         for &i in order {
             let next = (i + 1) % n;
             s.push_str(&format!(
-                "fn step{i}(k: Int, c: Bool, x: RingFns[e]) -> RingFns[e] ! e {{ if k <= 0 {{ x }} else if c {{ step{next}(k - 1, c, (x.1, x.2, x.3, x.0)) }} else {{ step{next}(k - 1, c, x) }} }}\n"
+                "fn step{i}(k: Int, c: Bool, x: RingFns[e]) -> RingFns[e] ! e {{ if k <= 0 {{ x }} else if c {{ step{next}(k - 1, c, ((x.0.1, x.1.0), (x.1.1, x.0.0))) }} else {{ step{next}(k - 1, c, x) }} }}\n"
             ));
         }
         s
@@ -11831,11 +11835,12 @@ fn allocation_budget_charges_nodes_edges_and_queued_goals() {
     );
     assert_eq!(stop_node.unsupported, vec![Unsupported::new("too_large", 1)]);
 
-    // Edges: a closed `total fn` adds one edge (`own -> sink`) over the plain function,
-    // and duplicate edge requests still charge one unit each on `Graph`.
+    // Edges: a closed `total fn` adds one edge (`own -> sink`) and one forward
+    // search edge walk over the plain function; duplicate edge requests charge
+    // both the request and the existing neighbor scan on `Graph`.
     let (_, closed_res, closed_u) = units_of("total fn closed() -> Int { 1 }\n");
-    assert!(closed_res.is_accepted() && closed_u == plain_u + 1, "plain={plain_u} closed={closed_u}");
-    let mut g = Graph::with_budget(Budget::new(4));
+    assert!(closed_res.is_accepted() && closed_u == plain_u + 2, "plain={plain_u} closed={closed_u}");
+    let mut g = Graph::with_budget(Budget::new(5));
     let (a, b) = (g.fresh(), g.fresh());
     assert!(g.edge(a, b, EdgeWhy::Call(Span::DUMMY)));
     assert!(!g.edge(a, b, EdgeWhy::Call(Span::DUMMY)));
@@ -12027,6 +12032,209 @@ fn allocation_budget_shares_counter_with_unseen_impl_search() {
     );
     assert!(stop.objections.is_empty());
     assert_eq!(stop.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_charges_search_walks() {
+    use ker::span::Span;
+    use ker::termination::graph::{Budget, EdgeWhy, Graph, Reached, Search};
+    use ker::termination::Unsupported;
+
+    // Direct graph check: `Search::run_forward` charges one unit per scanned edge.
+    let mut g = Graph::with_budget(Budget::unbounded());
+    let mut nodes = Vec::new();
+    for _ in 0..12 {
+        nodes.push(g.fresh());
+    }
+    for w in nodes.windows(2) {
+        assert!(g.edge(w[0], w[1], EdgeWhy::Call(Span::DUMMY)));
+    }
+    let before = g.budget().used();
+    let mut s = Search::new(nodes[0]);
+    let mut reached = Reached::default();
+    s.run_forward(&g, |_| false, &mut reached);
+    assert_eq!(g.budget().used(), before + 11);
+
+    // Generated program with large types (doubled function-tuple aliases, `while false {}`
+    // only, no recursion) where summary searches walk far more edges than the graph builds.
+    let depth = 5usize;
+    let mut src = String::from(
+        "total fn a_obj() -> Int { while false {}; 1 }\nalias F0 = () -> Int ! {}\n",
+    );
+    for i in 1..=depth {
+        src.push_str(&format!("alias F{i} = (F{}, F{})\n", i - 1, i - 1));
+    }
+    src.push_str("fn s0(x: F0, c: Bool) -> F0 { x }\n");
+    for i in 1..=depth {
+        src.push_str(&format!(
+            "fn s{i}(x: F{i}, c: Bool) -> F{i} {{ let y = (s{p}(x.0, c), s{p}(x.1, c)); if c {{ y }} else {{ (y.1, y.0) }} }}\n",
+            p = i - 1
+        ));
+    }
+    for i in 0..3 {
+        src.push_str(&format!(
+            "fn u{i}(x: F{depth}) -> F{depth} {{ s{depth}(s{depth}(s{depth}(x, true), true), true) }}\n"
+        ));
+    }
+
+    let front = driver::load("search_walk.ker", &src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let full_budget = Budget::unbounded();
+    let full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        full_budget.clone(),
+    );
+    assert_eq!(full.objections.len(), 1);
+    assert!(full.unsupported.is_empty());
+
+    // Limit between build-only cost and build-plus-search cost: stops with only `too_large`
+    // when `Search::run` charges each scanned neighbor, and stays under without that charge.
+    let between = 200_000u64;
+    assert!(
+        full_budget.used() > between,
+        "expected search walks to push units past {between}, got {}",
+        full_budget.used()
+    );
+    let stop = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(between),
+    );
+    assert!(stop.objections.is_empty(), "expected no objection on too_large: {stop:?}");
+    assert_eq!(stop.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_charges_solver_announcements() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // A mutually recursive pair over a 16-function tuple: `f` is solved first so its
+    // slot searches follow the call sites to `g`, then `g` applies its dense summary
+    // there and `Searches::announce` notifies all following searches for every new edge.
+    let src = "\
+alias P0 = () -> Int ! {}
+alias P1 = (P0, P0)
+alias P2 = (P1, P1)
+alias P3 = (P2, P2)
+alias P4 = (P3, P3)
+fn m0(x: P0, c: Bool) -> P0 { x }
+fn m1(x: P1, c: Bool) -> P1 { let y = (m0(x.0, c), m0(x.1, c)); if c { y } else { (y.1, y.0) } }
+fn m2(x: P2, c: Bool) -> P2 { let y = (m1(x.0, c), m1(x.1, c)); if c { y } else { (y.1, y.0) } }
+fn m3(x: P3, c: Bool) -> P3 { let y = (m2(x.0, c), m2(x.1, c)); if c { y } else { (y.1, y.0) } }
+fn m4(x: P4, c: Bool) -> P4 { let y = (m3(x.0, c), m3(x.1, c)); if c { y } else { (y.1, y.0) } }
+fn f(k: Int, c: Bool, x: P4) -> P4 {
+  if k <= 0 { x } else { g(k - 1, c, g(k - 1, c, x)) }
+}
+fn g(k: Int, c: Bool, x: P4) -> P4 {
+  if k <= 0 { m4(x, c) } else { f(k - 1, c, m4(x, c)) }
+}
+";
+    let front = driver::load("announce.ker", src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let full_budget = Budget::unbounded();
+    let full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        full_budget.clone(),
+    );
+    assert!(full.is_accepted(), "{full:?}");
+
+    let between = 33_500u64;
+    assert!(
+        full_budget.used() > between,
+        "expected solver announcements to push units past {between}, got {}",
+        full_budget.used()
+    );
+    let stop = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(between),
+    );
+    assert!(stop.objections.is_empty());
+    assert_eq!(stop.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_charges_loop_reach_catch_up() {
+    use ker::span::{SourceId, Span};
+    use ker::termination::graph::{Budget, EdgeWhy, Graph, LoopReach, SeedInfo, SeedKind};
+    use ker::termination::Unsupported;
+
+    // Build a 40-edge chain before seeding its start so `LoopReach::catch_up` walks all
+    // 40 out-edges from its queue, charging one unit per out-edge scanned.
+    let len = 40usize;
+    let seed = SeedInfo { kind: SeedKind::While, source: SourceId(0), span: Span::DUMMY };
+    let build_chain = |limit: u64| {
+        let mut g = Graph::with_budget(Budget::new(limit));
+        let mut nodes = Vec::with_capacity(len + 1);
+        for _ in 0..=len {
+            nodes.push(g.fresh());
+        }
+        for w in nodes.windows(2) {
+            assert!(g.edge(w[0], w[1], EdgeWhy::Call(Span::DUMMY)));
+        }
+        assert!(g.seed(nodes[0], seed));
+        (g, nodes)
+    };
+
+    let (g_full, nodes_full) = build_chain(u64::MAX);
+    let before = g_full.budget().used();
+    let mut reach = LoopReach::default();
+    let _ = reach.catch_up(&g_full);
+    assert_eq!(g_full.budget().used(), before + len as u64);
+    assert!(reach.first_seed_to(nodes_full[len]).is_some());
+
+    // A limit above the build cost and below build + catch_up stops mid-walk.
+    let (g_tight, _) = build_chain(before + 10);
+    assert!(!g_tight.over_limit());
+    let mut reach_tight = LoopReach::default();
+    let _ = reach_tight.catch_up(&g_tight);
+    assert!(g_tight.over_limit());
+
+    // End-to-end check: a cut-short `LoopReach` is never read as accepted.
+    let mut src = String::from("total fn chain(c: Bool) -> Int {\n  let f0 = fn() { while false {}; 1 }\n");
+    for i in 1..=30 {
+        src.push_str(&format!(
+            "  let f{i} = if c {{ f{} }} else {{ fn() {{ 1 }} }}\n",
+            i - 1
+        ));
+    }
+    src.push_str("  f30()\n}\n");
+    let front = driver::load("catch_up.ker", &src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+    let full_b = Budget::unbounded();
+    let full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        full_b.clone(),
+    );
+    assert_eq!(full.objections.len(), 1);
+    let cut = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(full_b.used() - 1),
+    );
+    assert!(cut.objections.is_empty());
+    assert_eq!(cut.unsupported, vec![Unsupported::new("too_large", 1)]);
 }
 
 #[test]

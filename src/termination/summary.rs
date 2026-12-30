@@ -177,6 +177,9 @@ pub fn solve_summary_edges(
         from_captured: Vec::new(),
         to_captured: Vec::new(),
     };
+    if g.over_limit() {
+        return solved;
+    }
     let is_captured = |u: QId| u.0 >= 2 && u.0 < mark;
     let first_slot = slots.iter().map(|s| s.q).min().unwrap_or(QId::FINISHES);
     let last_slot = slots.iter().map(|s| s.q).max().unwrap_or(QId::FINISHES);
@@ -194,6 +197,9 @@ pub fn solve_summary_edges(
 
         let [all, to_captured, from_captured] = &mut searches.by_kind;
         all.run_forward(g, |_| false, &mut new);
+        if g.over_limit() {
+            return solved;
+        }
         let mut reaches_sink = false;
         for &q in &new.followed {
             followed(q, i, SearchKind::All);
@@ -225,6 +231,9 @@ pub fn solve_summary_edges(
             continue;
         }
         to_captured.run_forward(g, is_captured, &mut new);
+        if g.over_limit() {
+            return solved;
+        }
         for &q in &new.followed {
             followed(q, i, SearchKind::ToCaptured);
         }
@@ -232,6 +241,9 @@ pub fn solve_summary_edges(
         let is_recordable =
             |u: QId| is_captured(u) && (!is_total_own || handed_in.contains(&u));
         from_captured.run_backward(g, loops.edges_read(), is_recordable, &mut new);
+        if g.over_limit() {
+            return solved;
+        }
         for &q in &new.followed {
             followed(q, i, SearchKind::FromCaptured);
         }
@@ -420,6 +432,9 @@ fn finish_decl_summary(
     }
     let slots = collect_interface_slots(&interface, &goals, 2, param_flow);
     let loops = LoopReach::of(cg);
+    if cg.over_limit() {
+        return Err(Unsupported::new("too_large", 1));
+    }
     let empty_handed = HashSet::new();
     let summary = solve_summary(
         origin,
@@ -435,6 +450,9 @@ fn finish_decl_summary(
         &loops,
         cg,
     );
+    if cg.over_limit() {
+        return Err(Unsupported::new("too_large", 1));
+    }
     // Inference refuses a written `total` combined with `Diverge`, so report
     // rather than assume if a seed reaches the declaration's sink.
     if loops.first_seed_to(sink).is_some() {

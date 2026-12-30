@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::graph::{Graph, LoopReach, QId};
+use super::graph::{Budget, Graph, LoopReach, QId};
 use super::summary::{apply_summary, solve_summary_edges, SearchKind, SlotSearches};
 use super::walk::{CallableId, CallableRecord, GroupState};
 
@@ -123,11 +123,20 @@ pub fn close_group(group: &GroupState, sinks: &NestedSinks, g: &mut Graph) -> Lo
         return loops;
     }
     loop {
+        // Reads each edge of `g` once since `loops.edges_read()`, so this
+        // outer loop needs no charge; `announce` charges each search notified.
         for (from, to) in g.edges_since(loops.edges_read()) {
             let at = &followers[SearchKind::FromCaptured as usize][to.index()];
-            searches.announce(at, SearchKind::FromCaptured, from, &mut waiting);
+            searches.announce(at, SearchKind::FromCaptured, from, &mut waiting, g.budget());
+            if g.over_limit() {
+                return loops;
+            }
         }
-        waiting.extend(loops.catch_up(g).iter().filter_map(|q| owner_of_output.get(q)));
+        let newly = loops.catch_up(g);
+        if g.over_limit() {
+            return loops;
+        }
+        waiting.extend(newly.iter().filter_map(|q| owner_of_output.get(q)));
         if waiting.is_empty() {
             return loops;
         }
@@ -151,6 +160,9 @@ pub fn close_group(group: &GroupState, sinks: &NestedSinks, g: &mut Graph) -> Lo
                 &mut searches.by_slot[first..first + rec.slots.len()],
                 |q, slot, kind| followers[kind as usize][q.index()].add(first + slot, slot_count),
             );
+            if g.over_limit() {
+                return loops;
+            }
             let known = g.edge_count();
             for u in &uses_of[c] {
                 apply_summary(&solved, &u.fresh_slots, u.sink, u.span, g);
@@ -158,10 +170,15 @@ pub fn close_group(group: &GroupState, sinks: &NestedSinks, g: &mut Graph) -> Lo
                     return loops;
                 }
             }
+            // Reads each edge added by `apply_summary` once since `known`, so
+            // this outer loop needs no charge; `announce` charges each search.
             for (from, to) in g.edges_since(known) {
                 for kind in [SearchKind::All, SearchKind::ToCaptured] {
                     let at = &followers[kind as usize][from.index()];
-                    searches.announce(at, kind, to, &mut waiting);
+                    searches.announce(at, kind, to, &mut waiting, g.budget());
+                    if g.over_limit() {
+                        return loops;
+                    }
                 }
             }
         }
@@ -231,9 +248,20 @@ struct Searches {
 impl Searches {
     /// Tell the searches of `kind` of the slots in `at` of an edge between the
     /// node they followed and `q`, and let the callables of those it takes
-    /// further wait for a solve.
-    fn announce(&mut self, at: &Followers, kind: SearchKind, q: QId, waiting: &mut BTreeSet<usize>) {
+    /// further wait for a solve. Charges one unit per search notified and
+    /// stops at once if `budget` passes its limit.
+    fn announce(
+        &mut self,
+        at: &Followers,
+        kind: SearchKind,
+        q: QId,
+        waiting: &mut BTreeSet<usize>,
+        budget: &Budget,
+    ) {
         for slot in at.slots() {
+            if !budget.step() {
+                return;
+            }
             if self.by_slot[slot].by_kind[kind as usize].extend_to(q) {
                 waiting.insert(self.callable_of_slot[slot]);
             }
