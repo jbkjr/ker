@@ -2,7 +2,7 @@
 //! `sub(actual, expected, dir, ...)` records flow between `actual` and
 //! `expected` in one walk carrying `dir` (`Forward`, `Back`, or `Both`).
 
-use std::cell::OnceCell;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -169,7 +169,7 @@ impl NumberedLabels {
     }
 
     fn of_row(row: &ERow) -> Self {
-        Self::of(row.labels.iter().map(|l| (l.effect, Rc::clone(&l.args.tys))))
+        Self::of(row.iter_labels().map(|l| (l.effect, Rc::clone(&l.args.tys))))
     }
 
     fn count(&self, identity: &LabelIdentity) -> usize {
@@ -183,29 +183,63 @@ impl NumberedLabels {
 }
 
 /// The effect row that calls land on: that of the function or the handled body
-/// around them. The row and the index over its labels are one value, so that
-/// whoever puts another row in its place and later puts this one back cannot
-/// leave one with the other's index.
+/// around them. Pushing and popping a handled effect label updates the row and
+/// any built lookup stacks in O(1) without copying outer labels.
 #[derive(Default)]
 pub struct AmbientRow {
     row: Rc<ERow>,
-    /// Made by the first call that needs it.
-    places: OnceCell<HashMap<LabelKey, usize>>,
+    /// Lazily built stack per `LabelIdentity` (outermost first, innermost at top).
+    stacks: RefCell<Option<HashMap<LabelIdentity, Vec<ELabel>>>>,
 }
 
 impl AmbientRow {
     /// `row` as the ambient row, not indexed yet.
     pub fn of(row: Rc<ERow>) -> Self {
-        Self { row, places: OnceCell::new() }
+        Self { row, stacks: RefCell::new(None) }
     }
 
     pub fn row(&self) -> &Rc<ERow> {
         &self.row
     }
 
-    fn get(&self, key: &LabelKey) -> Option<&ELabel> {
-        let places = self.places.get_or_init(|| NumberedLabels::of_row(&self.row).places());
-        places.get(key).map(|&i| &self.row.labels[i])
+    /// Push one handled effect label onto the front of this ambient row in O(1).
+    /// Returns the previous row and identity key needed by [`Self::pop_label`].
+    pub fn push_label(&mut self, label: ELabel, watermark: u32) -> (Rc<ERow>, LabelIdentity) {
+        let prev = Rc::clone(&self.row);
+        let id: LabelIdentity = (label.effect, Rc::clone(&label.args.tys));
+        self.row = ERow::prepend(label.clone(), Rc::clone(&self.row), watermark);
+        if let Some(map) = self.stacks.get_mut() {
+            map.entry(id.clone()).or_default().push(label);
+        }
+        (prev, id)
+    }
+
+    /// Pop the label pushed by the matching [`Self::push_label`] in O(1).
+    pub fn pop_label(&mut self, prev: Rc<ERow>, id: &LabelIdentity) {
+        self.row = prev;
+        if let Some(map) = self.stacks.get_mut() {
+            if let Some(stack) = map.get_mut(id) {
+                stack.pop();
+                if stack.is_empty() {
+                    map.remove(id);
+                }
+            }
+        }
+    }
+
+    fn get(&self, key: &LabelKey) -> Option<ELabel> {
+        let mut guard = self.stacks.borrow_mut();
+        let map = guard.get_or_insert_with(|| {
+            let all: Vec<&ELabel> = self.row.iter_labels().collect();
+            let mut m: HashMap<LabelIdentity, Vec<ELabel>> = HashMap::new();
+            for l in all.into_iter().rev() {
+                m.entry((l.effect, Rc::clone(&l.args.tys))).or_default().push(l.clone());
+            }
+            m
+        });
+        let stack = map.get(&key.identity)?;
+        let idx = stack.len().checked_sub(1 + key.nth)?;
+        Some(stack[idx].clone())
     }
 }
 
@@ -232,8 +266,7 @@ fn label_mismatch_kind(
 ) -> &'static str {
     let has_var = label.args.tys.iter().chain(extra).any(ty_has_unsettled_var)
         || other
-            .labels
-            .iter()
+            .iter_labels()
             .any(|l| l.effect == label.effect && l.args.tys.iter().any(ty_has_unsettled_var));
     if has_var {
         "effect_label_ambiguous"
@@ -258,13 +291,14 @@ pub fn sub_effect_row(
     g: &mut Graph,
 ) -> Result<(), &'static str> {
     if g.over_limit() { return Err("too_large"); }
+    let exp_labels: Vec<&ELabel> = expected.iter_labels().collect();
     let places = NumberedLabels::of_row(expected).places();
-    let mut met = vec![false; expected.labels.len()];
-    for (a, key) in actual.labels.iter().zip(&NumberedLabels::of_row(actual).keys) {
+    let mut met = vec![false; exp_labels.len()];
+    for (a, key) in actual.iter_labels().zip(&NumberedLabels::of_row(actual).keys) {
         match places.get(key) {
             Some(&i) => {
                 met[i] = true;
-                sub_label_args(&a.args, &expected.labels[i].args, param_flow, why, g)?;
+                sub_label_args(&a.args, &exp_labels[i].args, param_flow, why, g)?;
             }
             None if dir == Dir::Back => {}
             None => return Err(label_mismatch_kind(a, &[], expected, "effect_label_mismatch")),
@@ -273,7 +307,7 @@ pub fn sub_effect_row(
     if dir == Dir::Forward {
         return Ok(());
     }
-    match expected.labels.iter().zip(met).find(|&(_, met)| !met) {
+    match exp_labels.into_iter().zip(met).find(|&(_, met)| !met) {
         Some((b, _)) => Err(label_mismatch_kind(b, &[], actual, "effect_label_mismatch")),
         None => Ok(()),
     }
@@ -334,24 +368,24 @@ pub fn link_effect_row(
     g: &mut Graph,
 ) -> Result<Vec<(Ty, QTy)>, &'static str> {
     if g.over_limit() { return Err("too_large"); }
-    if callee_row.labels.is_empty() {
+    if callee_row.is_empty() {
         return Ok(Vec::new());
     }
     let mut tables: HashMap<EffectId, CallTable<'_>> = HashMap::new();
     for entry in coercions {
-        if callee_row.labels.iter().any(|l| l.effect == entry.effect)
+        if callee_row.iter_labels().any(|l| l.effect == entry.effect)
             && tables.insert(entry.effect, CallTable::of(entry, record_ty)).is_some()
         {
             return Err("duplicate_row_coercion");
         }
     }
     let mut converted = Vec::new();
-    for (label, key) in callee_row.labels.iter().zip(NumberedLabels::of_row(callee_row).keys) {
+    for (label, key) in callee_row.iter_labels().zip(NumberedLabels::of_row(callee_row).keys) {
         let lands_on = match tables.get(&label.effect) {
             None => key,
             Some(table) => match table.targets.get(&key) {
                 Some((callee_label, CoercionTarget::Converted(_))) => {
-                    match (callee_label.args.as_slice(), label.args.nodes.as_slice()) {
+                    match (callee_label.args.as_slice(), &*label.args.nodes) {
                         ([thrown_ty], [QArg::Ty(thrown_qty)]) => {
                             converted.push((thrown_ty.clone(), thrown_qty.clone()));
                             continue;

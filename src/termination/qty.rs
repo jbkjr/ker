@@ -228,10 +228,20 @@ pub struct QRow {
 }
 
 impl QRow {
-    pub fn collect_slots(&self, dir: Dir, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
+    pub fn collect_slots_from(
+        &self,
+        min_q: u32,
+        dir: Dir,
+        param_flow: &[Vec<ParamFlow>],
+        out: &mut Vec<(QId, Dir)>,
+    ) {
         for ft in self.fields.values() {
-            ft.collect_slots(dir, param_flow, out);
+            ft.collect_slots_from(min_q, dir, param_flow, out);
         }
+    }
+
+    pub fn collect_slots(&self, dir: Dir, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
+        self.collect_slots_from(0, dir, param_flow, out);
     }
 
     pub fn instantiate(
@@ -288,22 +298,142 @@ pub struct ELabel {
 }
 
 /// An effect row: its unnamed labels that carry arguments, innermost first,
-/// and its open row variable parameter index if any.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// and its open row variable parameter index if any. Nested `handle` bodies
+/// prepend one label onto a shared outer `ERow` via `rest` without copying
+/// the outer labels.
+#[derive(Clone, Debug, Default, Eq)]
 pub struct ERow {
     pub labels: Vec<ELabel>,
     pub tail: Option<u32>,
+    rest: Option<Rc<ERow>>,
+    /// Exclusive upper bound on `QId`s inside this row (`0` when empty,
+    /// `u32::MAX` when unknown, or the graph watermark at `prepend`).
+    max_qid: u32,
+}
+
+impl PartialEq for ERow {
+    fn eq(&self, other: &Self) -> bool {
+        self.tail == other.tail
+            && self.len() == other.len()
+            && self.iter_labels().eq(other.iter_labels())
+    }
+}
+
+impl Drop for ERow {
+    fn drop(&mut self) {
+        let mut cur = self.rest.take();
+        while let Some(rc) = cur {
+            cur = Rc::try_unwrap(rc).ok().and_then(|mut row| row.rest.take());
+        }
+    }
+}
+
+/// Innermost-first iterator over the labels of an [`ERow`], following shared
+/// `rest` links iteratively.
+pub struct ERowIter<'a> {
+    cur: Option<&'a ERow>,
+    idx: usize,
+}
+
+impl<'a> Iterator for ERowIter<'a> {
+    type Item = &'a ELabel;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let row = self.cur?;
+            if self.idx < row.labels.len() {
+                let item = &row.labels[self.idx];
+                self.idx += 1;
+                return Some(item);
+            }
+            self.cur = row.rest.as_deref();
+            self.idx = 0;
+        }
+    }
 }
 
 impl ERow {
+    /// Build a flat effect row from `labels` and `tail`.
+    pub fn new(labels: Vec<ELabel>, tail: Option<u32>) -> Self {
+        let max_qid = if labels.is_empty() { 0 } else { u32::MAX };
+        Self { labels, tail, rest: None, max_qid }
+    }
+
+    /// Build a flat effect row whose `QId`s all lie strictly below `watermark`.
+    pub(crate) fn with_watermark(labels: Vec<ELabel>, tail: Option<u32>, watermark: u32) -> Self {
+        let max_qid = if labels.is_empty() { 0 } else { watermark };
+        Self { labels, tail, rest: None, max_qid }
+    }
+
+    /// Prepend one `label` onto `outer` without copying `outer`'s labels.
+    /// `watermark` is an exclusive upper bound on every `QId` in `label` and `outer`.
+    pub fn prepend(label: ELabel, outer: Rc<ERow>, watermark: u32) -> Rc<ERow> {
+        let tail = outer.tail;
+        let rest = if outer.is_empty() { None } else { Some(outer) };
+        Rc::new(Self { labels: vec![label], tail, rest, max_qid: watermark })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.labels.is_empty() && self.rest.as_ref().is_none_or(|r| r.is_empty())
+    }
+
+    pub fn len(&self) -> usize {
+        let mut total = 0;
+        let mut cur = Some(self);
+        while let Some(r) = cur {
+            total += r.labels.len();
+            cur = r.rest.as_deref();
+        }
+        total
+    }
+
+    pub fn iter_labels(&self) -> ERowIter<'_> {
+        ERowIter { cur: Some(self), idx: 0 }
+    }
+
+    /// True when `instantiate` cannot change any node, parameter, or tail in `self`.
+    pub(crate) fn is_unchanged(
+        &self,
+        slot_map: &HashMap<QId, QId>,
+        use_args: &UseArgs,
+        owned_params: &[(u32, Kind)],
+    ) -> bool {
+        !self.tail.is_some_and(|i| use_args.rows.contains_key(&i))
+            && owned_params.is_empty()
+            && use_args.nodes.is_empty()
+            && use_args.tys.is_empty()
+            && (self.max_qid == 0
+                || (self.max_qid < u32::MAX
+                    && slot_map.keys().all(|q| q.0 >= self.max_qid)))
+    }
+
+    /// Collect all qualifier slots inside the row's label arguments in order,
+    /// always with `Dir::Both` (given and taken), skipping any segment whose
+    /// `QId`s all lie strictly below `min_q`.
+    pub fn collect_slots_from(
+        &self,
+        min_q: u32,
+        param_flow: &[Vec<ParamFlow>],
+        out: &mut Vec<(QId, Dir)>,
+    ) {
+        let mut cur = Some(self);
+        while let Some(row) = cur {
+            if row.max_qid <= min_q {
+                break;
+            }
+            for label in &row.labels {
+                for arg in label.args.nodes.iter() {
+                    arg.collect_slots_from(min_q, Dir::Both, param_flow, out);
+                }
+            }
+            cur = row.rest.as_deref();
+        }
+    }
+
     /// Collect all qualifier slots inside the row's label arguments in order,
     /// always with `Dir::Both` (given and taken).
     pub fn collect_slots(&self, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
-        for label in &self.labels {
-            for arg in &label.args.nodes {
-                arg.collect_slots(Dir::Both, param_flow, out);
-            }
-        }
+        self.collect_slots_from(0, param_flow, out);
     }
 
     /// Instantiate each label's arguments and splice an owned tail variable
@@ -316,8 +446,8 @@ impl ERow {
         line: usize,
         g: &mut Graph,
     ) -> Result<ERow, Unsupported> {
-        let mut labels = Vec::with_capacity(self.labels.len());
-        for label in &self.labels {
+        let mut labels = Vec::with_capacity(self.len());
+        for label in self.iter_labels() {
             labels.push(ELabel {
                 effect: label.effect,
                 args: label.args.instantiate(slot_map, use_args, owned_params, line, g)?,
@@ -327,7 +457,7 @@ impl ERow {
             None => None,
             Some(i) => {
                 if let Some(extra) = use_args.rows.get(&i) {
-                    labels.extend(extra.labels.iter().cloned());
+                    labels.extend(extra.iter_labels().cloned());
                     extra.tail
                 } else if owned_params.iter().any(|&(idx, k)| idx == i && k == Kind::EffectRow) {
                     return Err(Unsupported::new("missing_inst_arg", line));
@@ -336,7 +466,7 @@ impl ERow {
                 }
             }
         };
-        Ok(ERow { labels, tail })
+        Ok(ERow::new(labels, tail))
     }
 }
 
@@ -350,26 +480,36 @@ pub enum QArg {
 }
 
 impl QArg {
+    pub fn collect_slots_from(
+        &self,
+        min_q: u32,
+        dir: Dir,
+        param_flow: &[Vec<ParamFlow>],
+        out: &mut Vec<(QId, Dir)>,
+    ) {
+        match self {
+            QArg::Ty(t) => t.collect_slots_from(min_q, dir, param_flow, out),
+            QArg::EffectRow(q, row) => {
+                out.push((*q, dir));
+                row.collect_slots_from(min_q, param_flow, out);
+            }
+            QArg::RecordRow(row) => row.collect_slots_from(min_q, dir, param_flow, out),
+        }
+    }
+
     /// Collect every qualifier slot occurring in `self` with flow direction
     /// `dir`. Label arguments carried inside an effect-row argument are always
     /// collected with `Dir::Both`.
     pub fn collect_slots(&self, dir: Dir, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
-        match self {
-            QArg::Ty(t) => t.collect_slots(dir, param_flow, out),
-            QArg::EffectRow(q, row) => {
-                out.push((*q, dir));
-                row.collect_slots(param_flow, out);
-            }
-            QArg::RecordRow(row) => row.collect_slots(dir, param_flow, out),
-        }
+        self.collect_slots_from(0, dir, param_flow, out);
     }
 }
 
-/// Type arguments: a node for each, and the recorded type identity each was
-/// read from.
+/// Type arguments: a shared slice of nodes for each, and the recorded type
+/// identity each was read from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QArgs {
-    pub nodes: Vec<QArg>,
+    pub nodes: Rc<[QArg]>,
     /// `QualCtx::recorded` of each argument. In the type of a named handler the
     /// last entry is the instance, which has no node. The value `resume` has none.
     pub tys: Rc<[Ty]>,
@@ -377,7 +517,7 @@ pub struct QArgs {
 
 impl Default for QArgs {
     fn default() -> Self {
-        Self { nodes: Vec::new(), tys: Rc::from([]) }
+        Self { nodes: Rc::from([]), tys: Rc::from([]) }
     }
 }
 
@@ -398,7 +538,11 @@ impl QArgs {
                 QArg::Ty(t) => Ok(QArg::Ty(t.instantiate(slot_map, use_args, owned_params, line, g)?)),
                 QArg::EffectRow(q, row) => Ok(QArg::EffectRow(
                     *slot_map.get(q).unwrap_or(q),
-                    Rc::new(row.instantiate(slot_map, use_args, owned_params, line, g)?),
+                    if row.is_unchanged(slot_map, use_args, owned_params) {
+                        Rc::clone(row)
+                    } else {
+                        Rc::new(row.instantiate(slot_map, use_args, owned_params, line, g)?)
+                    },
                 )),
                 QArg::RecordRow(row) => Ok(QArg::RecordRow(row.instantiate(
                     slot_map,
@@ -410,7 +554,7 @@ impl QArgs {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let tys = instantiate_tys(&self.tys, use_args);
-        Ok(QArgs { nodes, tys })
+        Ok(QArgs { nodes: Rc::from(nodes), tys })
     }
 }
 
@@ -624,33 +768,45 @@ impl QTy {
     }
 
     /// Collect every [`QId`] occurring in `self` together with its flow
-    /// direction, in a deterministic structural order.
-    pub fn collect_slots(&self, dir: Dir, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
+    /// direction, skipping `ERow` chains whose `QId`s all lie strictly below `min_q`.
+    pub fn collect_slots_from(
+        &self,
+        min_q: u32,
+        dir: Dir,
+        param_flow: &[Vec<ParamFlow>],
+        out: &mut Vec<(QId, Dir)>,
+    ) {
         match self {
             QTy::Plain | QTy::Param(_) => {}
             QTy::Fn(f) => {
                 let pdir = dir.flip();
                 for p in f.params() {
-                    p.collect_slots(pdir, param_flow, out);
+                    p.collect_slots_from(min_q, pdir, param_flow, out);
                 }
-                f.ret().collect_slots(dir, param_flow, out);
-                f.row().collect_slots(param_flow, out);
+                f.ret().collect_slots_from(min_q, dir, param_flow, out);
+                f.row().collect_slots_from(min_q, param_flow, out);
                 out.push((f.own(), dir));
             }
             QTy::Tuple(t) => {
                 for it in t.items() {
-                    it.collect_slots(dir, param_flow, out);
+                    it.collect_slots_from(min_q, dir, param_flow, out);
                 }
             }
-            QTy::Array(a) => a.elem().collect_slots(dir, param_flow, out),
+            QTy::Array(a) => a.elem().collect_slots_from(min_q, dir, param_flow, out),
             QTy::Con(c) => {
                 for (i, arg) in c.args().nodes.iter().enumerate() {
                     let arg_dir = dir.combine(con_param_dir(c.con(), i, param_flow));
-                    arg.collect_slots(arg_dir, param_flow, out);
+                    arg.collect_slots_from(min_q, arg_dir, param_flow, out);
                 }
             }
-            QTy::Record(r) => r.row().collect_slots(dir, param_flow, out),
+            QTy::Record(r) => r.row().collect_slots_from(min_q, dir, param_flow, out),
         }
+    }
+
+    /// Collect every [`QId`] occurring in `self` together with its flow
+    /// direction, in a deterministic structural order.
+    pub fn collect_slots(&self, dir: Dir, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
+        self.collect_slots_from(0, dir, param_flow, out);
     }
 
     /// Replace every `QId` using `slot_map` (allocating fresh qualifiers for a
@@ -688,7 +844,11 @@ impl QTy {
                     .collect::<Result<Vec<_>, _>>()?,
                 f.ret().instantiate(slot_map, use_args, owned_params, line, g)?,
                 *slot_map.get(&f.own()).unwrap_or(&f.own()),
-                Rc::new(f.row().instantiate(slot_map, use_args, owned_params, line, g)?),
+                if f.row().is_unchanged(slot_map, use_args, owned_params) {
+                    Rc::clone(f.row())
+                } else {
+                    Rc::new(f.row().instantiate(slot_map, use_args, owned_params, line, g)?)
+                },
             ),
             QTy::Tuple(t) => QTy::build_tuple(t.items().len(), g, |i, g| {
                 t.items()[i].instantiate(slot_map, use_args, owned_params, line, g)
@@ -1244,7 +1404,7 @@ fn qualify_effect_row_inner(
         Ty::Error => return Err(Unsupported::new("error_type", ctx.line)),
         Ty::Gen(_) | Ty::Var(_) | Ty::Rigid(_) if ctx.decl_args.is_some() => {
             let (_, brought) = ctx.decl_effect_row(&tail)?;
-            elabels.extend(brought.labels.iter().cloned());
+            elabels.extend(brought.iter_labels().cloned());
             brought.tail
         }
         Ty::Gen(_) | Ty::Var(_) | Ty::Rigid(_) => {
@@ -1259,7 +1419,7 @@ fn qualify_effect_row_inner(
         _ => return Err(Unsupported::new("malformed_effect_row", ctx.line)),
     };
 
-    Ok(ERow { labels: elabels, tail: qtail })
+    Ok(ERow::with_watermark(elabels, qtail, g.len()))
 }
 
 /// Whether `rw` contains a written `_` placeholder (`TypeExpr::Infer`) of
@@ -1468,7 +1628,7 @@ pub fn qualify_args(
         tys.push(ctx.recorded(arg_ty));
     }
     tys.extend(args[kinds.len()..].iter().map(|instance| ctx.recorded(instance)));
-    Ok(QArgs { nodes, tys: Rc::from(tys) })
+    Ok(QArgs { nodes: Rc::from(nodes), tys: Rc::from(tys) })
 }
 
 /// Build a [`QTy`] from a final [`Ty`] and its optional recorded [`WrittenTy`].

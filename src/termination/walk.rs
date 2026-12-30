@@ -71,8 +71,6 @@ pub struct CallableRecord {
     pub mark: u32,
     pub own_params: Vec<(u32, Kind)>,
     pub parent: Option<CallableId>,
-    /// Input slots of the real interfaces of every enclosing callable.
-    pub handed_in: HashSet<QId>,
     /// Whether this callable is judged as an owner in its own right (false for
     /// handler clauses and `return` clauses, which share the enclosing sink).
     pub judge: bool,
@@ -110,7 +108,6 @@ impl GroupState {
         spec: &CallableSpec<'_>,
         prep: &PreparedCallable,
         parent: Option<CallableId>,
-        handed_in: HashSet<QId>,
         param_flow: &[Vec<ParamFlow>],
     ) -> CallableId {
         let id = CallableId(self.callables.len());
@@ -130,7 +127,6 @@ impl GroupState {
             mark: prep.mark,
             own_params: prep.own_params.clone(),
             parent,
-            handed_in,
             judge: spec.shares_sink.is_none(),
             has_use: false,
         });
@@ -165,7 +161,7 @@ pub struct LetAnn {
     pub let_span: Span,
     pub let_sink: QId,
     pub let_source: SourceId,
-    pub let_gen_map: HashMap<Ty, u32>,
+    pub let_gen_map: Rc<HashMap<Ty, u32>>,
 }
 
 /// A `let`-bound lambda, function alias, or top-level `let` alias, optionally
@@ -290,7 +286,7 @@ pub struct PreparedCallable {
     pub own: QId,
     pub must_finish: QId,
     pub own_params: Vec<(u32, Kind)>,
-    pub gen_map: HashMap<Ty, u32>,
+    pub gen_map: Rc<HashMap<Ty, u32>>,
     pub next_param_idx: u32,
 }
 
@@ -317,7 +313,7 @@ pub fn owner_is_closed(is_total: bool, ret_written: bool, row: Option<&WrittenRo
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_callable(
     spec: &CallableSpec<'_>,
-    base_gen_map: &HashMap<Ty, u32>,
+    base_gen_map: &Rc<HashMap<Ty, u32>>,
     r: &Resolved,
     t: &Typed,
     sources: &SourceMap,
@@ -336,11 +332,11 @@ pub fn prepare_callable(
     let from_two_decls = impl_method.is_some();
     let must_finish = spec.shares_sink.unwrap_or_else(|| g.fresh());
     if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
-    let mut gen_map = base_gen_map.clone();
+    let mut gen_map = Rc::clone(base_gen_map);
     let mut own_params = Vec::with_capacity(spec.own_params.len());
     for (body_var, idx, kind) in &spec.own_params {
         if let Some(v) = body_var {
-            gen_map.insert(v.clone(), *idx);
+            Rc::make_mut(&mut gen_map).insert(v.clone(), *idx);
         }
         own_params.push((*idx, *kind));
     }
@@ -597,9 +593,8 @@ pub struct BodyWalker<'a> {
     pub goals: &'a mut GoalState,
     pub g: &'a mut Graph,
     pub current_callable: Option<CallableId>,
-    pub current_handed_in: HashSet<QId>,
     pub active_local_fns: HashMap<CallableId, NodeId>,
-    pub gen_map: HashMap<Ty, u32>,
+    pub gen_map: Rc<HashMap<Ty, u32>>,
     pub next_param_idx: u32,
     pub scope_bounds: Vec<(TraitId, Ty)>,
     pub bound_frames: Vec<BoundFrame>,
@@ -644,9 +639,8 @@ impl<'a> BodyWalker<'a> {
             goals,
             g,
             current_callable: None,
-            current_handed_in: HashSet::new(),
             active_local_fns: HashMap::new(),
-            gen_map: HashMap::new(),
+            gen_map: Rc::new(HashMap::new()),
             next_param_idx: 0,
             scope_bounds: Vec::new(),
             bound_frames: Vec::new(),
@@ -672,12 +666,18 @@ impl<'a> BodyWalker<'a> {
         self.unsupported.push(Unsupported::new(kind, self.line(span)));
     }
 
-    /// Run `walk` with `row` as the ambient row, which the labels of each callee
-    /// land on, and put the row from before back.
-    fn in_row<T>(&mut self, row: Rc<ERow>, walk: impl FnOnce(&mut Self) -> T) -> T {
-        let saved_row = std::mem::replace(&mut self.ambient_row, AmbientRow::of(row));
+    /// Run `walk` with `label` pushed onto the front of `self.ambient_row` in O(1),
+    /// then pop it.
+    fn with_ambient_label<T>(
+        &mut self,
+        label: Option<ELabel>,
+        walk: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let pushed = label.map(|l| self.ambient_row.push_label(l, self.g.len()));
         let out = walk(self);
-        self.ambient_row = saved_row;
+        if let Some((prev, id)) = pushed {
+            self.ambient_row.pop_label(prev, &id);
+        }
         out
     }
 
@@ -685,7 +685,7 @@ impl<'a> BodyWalker<'a> {
     /// `?`, as the table recorded for the expression says (`link_effect_row`),
     /// and call `ToError.to_error` for each converted `Throw` label.
     fn link_row(&mut self, call_id: Option<NodeId>, callee_row: &ERow, span: Span) {
-        if callee_row.labels.is_empty() {
+        if callee_row.is_empty() {
             return;
         }
         let coercions = call_id
@@ -782,7 +782,6 @@ impl<'a> BodyWalker<'a> {
         prep: &PreparedCallable,
     ) {
         let saved_callable = self.current_callable;
-        let saved_handed_in = self.current_handed_in.clone();
         let saved_ambient = self.ambient;
         let saved_ambient_row =
             std::mem::replace(&mut self.ambient_row, AmbientRow::of(Rc::clone(&prep.row)));
@@ -819,17 +818,12 @@ impl<'a> BodyWalker<'a> {
             Returns::Own | Returns::Enclosing => None,
         };
         let saved_must_finish = self.must_finish;
-        let saved_gen_map = std::mem::replace(&mut self.gen_map, prep.gen_map.clone());
+        let saved_gen_map = std::mem::replace(&mut self.gen_map, Rc::clone(&prep.gen_map));
         let saved_next_param = self.next_param_idx;
         let saved_bounds_len = self.scope_bounds.len();
         self.scope_bounds.extend(spec.scope_bounds.iter().cloned());
 
         self.current_callable = Some(cid);
-        for slot in &self.group.callables[cid.0].slots {
-            if slot.takes {
-                self.current_handed_in.insert(slot.q);
-            }
-        }
         self.ambient = prep.own;
         self.must_finish = prep.must_finish;
         self.next_param_idx = prep.next_param_idx;
@@ -917,7 +911,6 @@ impl<'a> BodyWalker<'a> {
             }
         }
         self.current_callable = saved_callable;
-        self.current_handed_in = saved_handed_in;
         self.ambient = saved_ambient;
         self.ambient_row = saved_ambient_row;
         if let Some(ret) = saved_ret {
@@ -972,7 +965,6 @@ impl<'a> BodyWalker<'a> {
             spec,
             &prep,
             self.current_callable,
-            self.current_handed_in.clone(),
             &self.t.param_flow,
         );
         if let Some(binder) = local_fn_binder {
@@ -1029,7 +1021,7 @@ impl<'a> BodyWalker<'a> {
             };
             nodes.push(arg);
         }
-        let type_args = QArgs { nodes, tys: Rc::from(tys) };
+        let type_args = QArgs { nodes: Rc::from(nodes), tys: Rc::from(tys) };
         let prev_unsup = self.unsupported.len();
         saved.reserve(field_names.len());
         for fi in 0..field_names.len() {
@@ -1494,7 +1486,7 @@ impl<'a> BodyWalker<'a> {
                             let_span: span,
                             let_sink: self.must_finish,
                             let_source: self.source,
-                            let_gen_map: self.gen_map.clone(),
+                            let_gen_map: Rc::clone(&self.gen_map),
                         }));
                         // Check the annotation once at the `let`, used or not.
                         let _ = self.instantiate_fn_binding(&binding, span);
@@ -2636,15 +2628,14 @@ impl<'a> BodyWalker<'a> {
                 if self.unsupported.len() > prev_unsup {
                     return QTy::Plain;
                 }
-                let args = match &res {
-                    QTy::Con(c) if c.con() == TyCon::Adt(self.r.ctor(ctor).type_id) => {
-                        c.args().clone()
-                    }
-                    _ => {
-                        self.note_unsupported("struct_lit_type_mismatch", e.span);
-                        return QTy::Plain;
-                    }
+                let QTy::Con(c) = &res else {
+                    self.note_unsupported("struct_lit_type_mismatch", e.span);
+                    return QTy::Plain;
                 };
+                if c.con() != TyCon::Adt(self.r.ctor(ctor).type_id) {
+                    self.note_unsupported("struct_lit_type_mismatch", e.span);
+                    return QTy::Plain;
+                }
                 if let Some((bspan, bq)) = base_qty {
                     self.fit(&bq, &res, EdgeWhy::StructUpdate(bspan), bspan);
                 }
@@ -2658,7 +2649,7 @@ impl<'a> BodyWalker<'a> {
                         self.note_unsupported("missing_struct_lit_field", *fspan);
                         return QTy::Plain;
                     };
-                    let declared = self.open_ctor_field(ctor, fi, &args, *fspan);
+                    let declared = self.open_ctor_field(ctor, fi, c.args(), *fspan);
                     self.fit(fq, &declared, EdgeWhy::FieldInit(*fspan), *fspan);
                 }
                 res
@@ -2800,7 +2791,7 @@ impl<'a> BodyWalker<'a> {
                 // the arguments of data types are ever read.
                 return QTy::con(
                     TyCon::Cont,
-                    QArgs { nodes: vec![QArg::Ty(resume_fn)], tys: Rc::from([]) },
+                    QArgs { nodes: Rc::from([QArg::Ty(resume_fn)]), tys: Rc::from([]) },
                     self.g,
                 );
             }
@@ -2902,14 +2893,14 @@ impl<'a> BodyWalker<'a> {
     /// earlier report already explains why the value is plain.
     fn op_at_handle(&mut self, op_copy: QTy, handle: &QTy, span: Span) -> QTy {
         match op_copy {
-            QTy::Fn(f) if !f.row().labels.is_empty() && matches!(handle, QTy::Plain) => {
+            QTy::Fn(f) if !f.row().is_empty() && matches!(handle, QTy::Plain) => {
                 if self.unsupported.is_empty() {
                     self.note_unsupported("cap_op_without_handle", span);
                 }
                 QTy::Plain
             }
             QTy::Fn(f) => {
-                for label in &f.row().labels {
+                for label in f.row().iter_labels() {
                     if self.g.over_limit() { return QTy::Plain; }
                     let lv = label_value(label.clone(), self.g);
                     self.fit(&lv, handle, EdgeWhy::Arg(span), span);
@@ -3688,8 +3679,11 @@ impl<'a> BodyWalker<'a> {
         span: Span,
     ) -> Option<QArgs> {
         let scheme = self.op_scheme(op, span)?;
+        if op_own_tys.is_empty() && scheme.kinds.len() == label_args.nodes.len() {
+            return Some(label_args.clone());
+        }
         let tys = label_args.tys.iter().chain(op_own_tys).cloned().collect();
-        let mut nodes = label_args.nodes.clone();
+        let mut nodes = label_args.nodes.to_vec();
         for &kind in scheme.kinds.iter().skip(label_args.nodes.len()) {
             match kind {
                 Kind::Type => nodes.push(QArg::Ty(QTy::Plain)),
@@ -3706,7 +3700,7 @@ impl<'a> BodyWalker<'a> {
                 }
             }
         }
-        Some(QArgs { nodes, tys })
+        Some(QArgs { nodes: Rc::from(nodes), tys })
     }
 
     /// The types of the operands of `op` as its clause sees them: the declared
@@ -3947,14 +3941,11 @@ impl<'a> BodyWalker<'a> {
             );
         }
 
-        let body_row = match info.effect {
+        let body_label = match info.effect {
             Some(eff) if h.as_name.is_none() && !handler_label_args.nodes.is_empty() => {
-                let mut labels = Vec::with_capacity(outer_row.labels.len() + 1);
-                labels.push(ELabel { effect: eff, args: handler_label_args.clone() });
-                labels.extend(outer_row.labels.iter().cloned());
-                Rc::new(ERow { labels, tail: outer_row.tail })
+                Some(ELabel { effect: eff, args: handler_label_args.clone() })
             }
-            _ => Rc::clone(&outer_row),
+            _ => None,
         };
         let handled_in_check = info.effect.map(|effect| {
             let base = self.r.effect(effect).label.clone();
@@ -3973,8 +3964,9 @@ impl<'a> BodyWalker<'a> {
             }
             prev
         });
-        let body_qty = self
-            .in_row(body_row, |w| w.in_part(parts[&HandlerPart::Body], |w| w.walk_expr(body)));
+        let body_qty = self.with_ambient_label(body_label, |w| {
+            w.in_part(parts[&HandlerPart::Body], |w| w.walk_expr(body))
+        });
         if let Some(dc) = &mut self.direct_check {
             if handled_in_check.is_some() {
                 dc.handled.pop();
@@ -4199,8 +4191,8 @@ impl<'a> BodyWalker<'a> {
         if !self.check_direct_effect_label(&throw_label, &[], e.span) {
             return QTy::Plain;
         }
-        let thrown = QArgs { nodes: vec![err.clone()], tys: Rc::from([err_ty.clone()]) };
-        let row = ERow { labels: vec![ELabel { effect, args: thrown }], tail: None };
+        let thrown = QArgs { nodes: Rc::from([err.clone()]), tys: Rc::from([err_ty.clone()]) };
+        let row = ERow::new(vec![ELabel { effect, args: thrown }], None);
         self.link_row(Some(e.id), &row, e.span);
         ok.clone()
     }

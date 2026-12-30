@@ -7,7 +7,8 @@ use super::graph::{Budget, Graph, LoopReach, QId};
 use super::summary::{apply_summary, solve_summary_edges, SearchKind, SlotSearches};
 use super::walk::{CallableId, CallableRecord, GroupState};
 
-/// Says of a node whether it is the sink of a callable or of one nested in it.
+/// Says of a node whether it is the sink of a callable or of one nested in it,
+/// and whether it is an input slot of a callable strictly enclosing another.
 pub struct NestedSinks {
     /// The callables are numbered so that those nested in one follow it
     /// directly. This is the range of numbers of each callable and those
@@ -16,6 +17,9 @@ pub struct NestedSinks {
     /// For a node that is a sink, the numbers of the callables it is the sink
     /// of. Callables may share a sink.
     numbers_of_sink: Vec<Vec<usize>>,
+    /// For each graph node that is an input (`takes`) slot of a callable's
+    /// interface, the owning callable.
+    input_owner: Vec<Option<CallableId>>,
 }
 
 impl NestedSinks {
@@ -46,19 +50,43 @@ impl NestedSinks {
             next_nested.push(number + 1);
             numbers_of_sink[sink.index()].push(number);
         }
-        Self { ranges, numbers_of_sink }
+        Self { ranges, numbers_of_sink, input_owner: Vec::new() }
     }
 
     /// The table for the callables of a group.
     pub fn of_group(callables: &[CallableRecord], g: &Graph) -> Self {
+        let node_count = g.len() as usize;
         let nesting: Vec<_> = callables.iter().map(|rec| (rec.parent, rec.sink)).collect();
-        Self::new(&nesting, g.len() as usize)
+        let mut table = Self::new(&nesting, node_count);
+        let mut input_owner = vec![None; node_count];
+        for rec in callables {
+            for slot in &rec.slots {
+                if slot.takes && slot.q.index() < node_count {
+                    input_owner[slot.q.index()] = Some(rec.id);
+                }
+            }
+        }
+        table.input_owner = input_owner;
+        table
     }
 
     /// Whether `q` is the sink of `callable` or of a callable nested in it.
     pub fn is_nested(&self, callable: CallableId, q: QId) -> bool {
         let range = &self.ranges[callable.0];
         self.numbers_of_sink[q.index()].iter().any(|n| range.contains(n))
+    }
+
+    /// Whether `q` is an input (`takes`) slot of a callable strictly enclosing `callable`.
+    pub fn is_handed_in(&self, callable: CallableId, q: QId) -> bool {
+        let Some(owner) = self.input_owner.get(q.index()).copied().flatten() else {
+            return false;
+        };
+        owner != callable && self.ranges[owner.0].contains(&self.ranges[callable.0].start)
+    }
+
+    /// Number of entries in the flat per-node owner table (one per graph node).
+    pub fn input_owner_len(&self) -> usize {
+        self.input_owner.len()
     }
 }
 
@@ -152,7 +180,7 @@ pub fn close_group(group: &GroupState, sinks: &NestedSinks, g: &mut Graph) -> Lo
                 &rec.slots,
                 rec.own,
                 rec.is_total,
-                &rec.handed_in,
+                |u| sinks.is_handed_in(rec.id, u),
                 |q| sinks.is_nested(rec.id, q),
                 rec.mark,
                 &loops,

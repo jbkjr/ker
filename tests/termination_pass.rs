@@ -4033,7 +4033,6 @@ fn an_input_run_through_a_captured_node_reaches_a_sink_from_outside_the_callable
     use ker::span::Span;
     use ker::termination::graph::{EdgeWhy, LoopReach, SummaryOrigin};
     use ker::termination::summary::{solve_summary_edges, Slot, SlotSearches};
-    use std::collections::HashSet;
 
     // The callable has the sink of the callable around it. Both the sink and
     // the cell were made before the callable, so it captures them. What comes
@@ -4054,7 +4053,7 @@ fn an_input_run_through_a_captured_node_reaches_a_sink_from_outside_the_callable
         &slots,
         own,
         false,
-        &HashSet::new(),
+        |_| false,
         |q| q == sink,
         mark,
         &loops,
@@ -5061,7 +5060,7 @@ fn malformed_types_and_rows_are_reported_by_what_is_malformed() {
     // In a declaration read without a body, the variable a row ends in stands for
     // one of the arguments given, and that one is an effect row.
     let no_args = QArgs::default();
-    let type_arg = QArgs { nodes: vec![QArg::Ty(QTy::Plain)], tys: Rc::from([Ty::int()]) };
+    let type_arg = QArgs { nodes: Rc::from([QArg::Ty(QTy::Plain)]), tys: Rc::from([Ty::int()]) };
     for (args, tail, kind) in [
         (&no_args, Ty::Gen(0), "decl_arg_mismatch"),
         (&type_arg, Ty::Gen(0), "decl_arg_mismatch"),
@@ -5235,7 +5234,7 @@ fn adt_effect_row_arg_with_parametric_label_keeps_row_labels() {
     let q = qualify_ty(&job_ty, None, &mut ctx, &mut g)
         .expect("expected data type effect-row arg with parametric label to qualify");
     match q {
-        QTy::Con(c) => match c.args().nodes.as_slice() {
+        QTy::Con(c) => match c.args().nodes.as_ref() {
             [QArg::EffectRow(_, erow)] => {
                 assert_eq!(erow.labels.len(), 1);
                 assert_eq!(erow.labels[0].effect, throw_id);
@@ -5310,7 +5309,7 @@ fn sub_effect_row_matches_by_identity_direction_and_ambiguity() {
         let label = ELabel {
             effect: eff,
             args: QArgs {
-                nodes: vec![QArg::Ty(QTy::Plain), QArg::Ty(f)],
+                nodes: Rc::from([QArg::Ty(QTy::Plain), QArg::Ty(f)]),
                 tys: Rc::from([tag, Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty))]),
             },
         };
@@ -5323,8 +5322,8 @@ fn sub_effect_row_matches_by_identity_direction_and_ambiguity() {
     let (_a_str, la_str) = make_fn_label(&mut g, Ty::string());
     let (b_str, lb_str) = make_fn_label(&mut g, Ty::string());
     let (b_int, lb_int) = make_fn_label(&mut g, Ty::int());
-    let row_a = ERow { labels: vec![la_int, la_str], tail: None };
-    let row_b = ERow { labels: vec![lb_str, lb_int], tail: None };
+    let row_a = ERow::new(vec![la_int, la_str], None);
+    let row_b = ERow::new(vec![lb_str, lb_int], None);
     assert_eq!(
         sub_effect_row(&row_a, &row_b, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
         Ok(())
@@ -5341,8 +5340,8 @@ fn sub_effect_row_matches_by_identity_direction_and_ambiguity() {
     let (x1, lx1) = make_fn_label(&mut g2, Ty::int());
     let (y0, ly0) = make_fn_label(&mut g2, Ty::int());
     let (y1, ly1) = make_fn_label(&mut g2, Ty::int());
-    let rx = ERow { labels: vec![lx0, lx1], tail: None };
-    let ry = ERow { labels: vec![ly0, ly1], tail: None };
+    let rx = ERow::new(vec![lx0, lx1], None);
+    let ry = ERow::new(vec![ly0, ly1], None);
     assert_eq!(
         sub_effect_row(&rx, &ry, Dir::Both, &[], EdgeWhy::Ret(Span::DUMMY), &mut g2),
         Ok(())
@@ -5356,8 +5355,8 @@ fn sub_effect_row_matches_by_identity_direction_and_ambiguity() {
     let mut g3 = Graph::new();
     let (_, l_int) = make_fn_label(&mut g3, Ty::int());
     let (_, l_str) = make_fn_label(&mut g3, Ty::string());
-    let one = ERow { labels: vec![l_int.clone()], tail: None };
-    let two = ERow { labels: vec![l_int, l_str], tail: None };
+    let one = ERow::new(vec![l_int.clone()], None);
+    let two = ERow::new(vec![l_int, l_str], None);
     assert_eq!(
         sub_effect_row(&one, &two, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g3),
         Ok(())
@@ -5387,8 +5386,8 @@ fn sub_effect_row_matches_by_identity_direction_and_ambiguity() {
     let mut g4 = Graph::new();
     let (_, l_var) = make_fn_label(&mut g4, Ty::Var(99));
     let (_, l_concrete) = make_fn_label(&mut g4, Ty::int());
-    let r_var = ERow { labels: vec![l_var], tail: None };
-    let r_conc = ERow { labels: vec![l_concrete], tail: None };
+    let r_var = ERow::new(vec![l_var], None);
+    let r_conc = ERow::new(vec![l_concrete], None);
     assert_eq!(
         sub_effect_row(&r_var, &r_conc, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g4),
         Err("effect_label_ambiguous")
@@ -5531,7 +5530,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         let label = ELabel {
             effect: eff,
             args: QArgs {
-                nodes: vec![QArg::Ty(QTy::Plain), QArg::Ty(f)],
+                nodes: Rc::from([QArg::Ty(QTy::Plain), QArg::Ty(f)]),
                 tys: Rc::from([tag, fn_id.clone()]),
             },
         };
@@ -5544,8 +5543,8 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let (c0, lc0) = mk_label(&mut g, Ty::int());
     let (a_str, la_str) = mk_label(&mut g, Ty::string());
     let (a_int, la_int) = mk_label(&mut g, Ty::int());
-    let callee = ERow { labels: vec![lc0], tail: None };
-    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str, la_int], tail: None }));
+    let callee = ERow::new(vec![lc0], None);
+    let ambient = AmbientRow::of(Rc::new(ERow::new(vec![la_str, la_int], None)));
     assert!(
         link_effect_row(&callee, &ambient, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g)
             .expect("link succeeds")
@@ -5569,8 +5568,8 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(2))],
         has_tail: false,
     };
-    let callee = ERow { labels: vec![lc0], tail: None };
-    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str, la_int0, la_int1], tail: None }));
+    let callee = ERow::new(vec![lc0], None);
+    let ambient = AmbientRow::of(Rc::new(ERow::new(vec![la_str, la_int0, la_int1], None)));
     assert!(
         link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g)
             .expect("link succeeds")
@@ -5588,7 +5587,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let f_err = QTy::fn_ty(vec![], QTy::Plain, q_err, Rc::new(ERow::default()));
     let lc0 = ELabel {
         effect: eff,
-        args: QArgs { nodes: vec![QArg::Ty(f_err)], tys: Rc::from([fn_id.clone()]) },
+        args: QArgs { nodes: Rc::from([QArg::Ty(f_err)]), tys: Rc::from([fn_id.clone()]) },
     };
     let (a0, la0) = mk_label(&mut g, Ty::int());
     let conv_el = EffectLabel { effect: eff, args: vec![fn_id.clone()], instance: None };
@@ -5598,8 +5597,8 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         callee: vec![(conv_el, CoercionTarget::Converted(0))],
         has_tail: false,
     };
-    let callee = ERow { labels: vec![lc0], tail: None };
-    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la0], tail: None }));
+    let callee = ERow::new(vec![lc0], None);
+    let ambient = AmbientRow::of(Rc::new(ERow::new(vec![la0], None)));
     let converted = link_effect_row(
         &callee,
         &ambient,
@@ -5635,8 +5634,8 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         ],
         has_tail: true,
     };
-    let callee = ERow { labels: vec![lc0, lc1, lc2], tail: None };
-    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str, la_int0, la_int1], tail: None }));
+    let callee = ERow::new(vec![lc0, lc1, lc2], None);
+    let ambient = AmbientRow::of(Rc::new(ERow::new(vec![la_str, la_int0, la_int1], None)));
     assert!(
         link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g)
             .expect("link succeeds")
@@ -5661,8 +5660,8 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(1))],
         has_tail: false,
     };
-    let callee = ERow { labels: vec![lc0], tail: None };
-    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_int], tail: None }));
+    let callee = ERow::new(vec![lc0], None);
+    let ambient = AmbientRow::of(Rc::new(ERow::new(vec![la_int], None)));
     assert!(
         link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g)
             .expect("link succeeds")
@@ -5681,8 +5680,8 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(0))],
         has_tail: false,
     };
-    let callee = ERow { labels: vec![lc0], tail: None };
-    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la0], tail: None }));
+    let callee = ERow::new(vec![lc0], None);
+    let ambient = AmbientRow::of(Rc::new(ERow::new(vec![la0], None)));
     let link = |entries: &[RowCoercion], g: &mut Graph| {
         link_effect_row(&callee, &ambient, entries, &identity, &[], EdgeWhy::Call(Span::DUMMY), g)
     };
@@ -5699,8 +5698,8 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(0))],
         has_tail: false,
     };
-    let callee = ERow { labels: vec![lc_int.clone()], tail: None };
-    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str], tail: None }));
+    let callee = ERow::new(vec![lc_int.clone()], None);
+    let ambient = AmbientRow::of(Rc::new(ERow::new(vec![la_str], None)));
     assert_eq!(
         link_effect_row(&callee, &ambient, &[bad_coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g).err(),
         Some("effect_label_mismatch")
@@ -5710,7 +5709,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         Some("effect_label_unmatched")
     );
     let (_, lc_var) = mk_label(&mut g, Ty::Var(42));
-    let callee_var = ERow { labels: vec![lc_var], tail: None };
+    let callee_var = ERow::new(vec![lc_var], None);
     assert_eq!(
         link_effect_row(&callee_var, &ambient, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g).err(),
         Some("effect_label_ambiguous")
@@ -5737,34 +5736,34 @@ fn instantiate_copy_replaces_owned_gen_and_splices_row_tail() {
         vec![],
         QTy::Plain,
         own_old,
-        Rc::new(ERow {
-            labels: vec![ELabel {
+        Rc::new(ERow::new(
+            vec![ELabel {
                 effect: eff,
                 args: QArgs {
-                    nodes: vec![
+                    nodes: Rc::from([
                         QArg::Ty(QTy::param(0, &mut g)),
                         QArg::Ty(QTy::param(5, &mut g)),
-                    ],
+                    ]),
                     tys: Rc::from([Ty::Gen(0), Ty::Gen(5)]),
                 },
             }],
-            tail: Some(1),
-        }),
+            Some(1),
+        )),
     );
 
-    let extra_row = Rc::new(ERow {
-        labels: vec![
+    let extra_row = Rc::new(ERow::new(
+        vec![
             ELabel {
                 effect: EffectId(2),
-                args: QArgs { nodes: vec![QArg::Ty(QTy::Plain)], tys: Rc::from([Ty::int()]) },
+                args: QArgs { nodes: Rc::from([QArg::Ty(QTy::Plain)]), tys: Rc::from([Ty::int()]) },
             },
             ELabel {
                 effect: EffectId(3),
-                args: QArgs { nodes: vec![QArg::Ty(QTy::Plain)], tys: Rc::from([Ty::string()]) },
+                args: QArgs { nodes: Rc::from([QArg::Ty(QTy::Plain)]), tys: Rc::from([Ty::string()]) },
             },
         ],
-        tail: Some(9),
-    });
+        Some(9),
+    ));
     let mut use_args = UseArgs::default();
     use_args.nodes.insert(0, QArg::Ty(QTy::Plain));
     use_args.rows.insert(1, extra_row);
@@ -12241,6 +12240,212 @@ fn allocation_budget_charges_loop_reach_catch_up() {
 }
 
 #[test]
+fn handed_in_ancestry_distinguishes_one_level_two_levels_and_sibling() {
+    use ker::ast::NodeId;
+    use ker::span::{SourceId, Span};
+    use ker::termination::graph::SummaryOrigin;
+    use ker::termination::judge::OwnerKind;
+    use ker::termination::solve::NestedSinks;
+    use ker::termination::summary::Slot;
+    use ker::termination::walk::{CallableId, CallableRecord};
+
+    // Direct ancestry check on NestedSinks: root -> mid -> leaf, with sib beside mid.
+    let mut g = Graph::new();
+    let q_root_in = g.fresh();
+    let q_root_sink = g.fresh();
+    let q_mid_in = g.fresh();
+    let q_mid_sink = g.fresh();
+    let q_leaf_sink = g.fresh();
+    let q_sib_in = g.fresh();
+    let q_sib_sink = g.fresh();
+
+    let mk_rec = |id: usize, parent: Option<usize>, input: Option<QId>, sink: QId| CallableRecord {
+        id: CallableId(id),
+        origin: SummaryOrigin::Local(NodeId(id as u32)),
+        owner: OwnerKind::Lambda,
+        name_span: Span::DUMMY,
+        source: SourceId(0),
+        is_total: false,
+        interface: QTy::Plain,
+        slots: input
+            .into_iter()
+            .map(|q| Slot { q, gives: false, takes: true })
+            .collect(),
+        own: sink,
+        sink,
+        mark: 2,
+        own_params: Vec::new(),
+        goals: Vec::new(),
+        parent: parent.map(CallableId),
+        judge: false,
+        has_use: false,
+    };
+    let callables = vec![
+        mk_rec(0, None, Some(q_root_in), q_root_sink),
+        mk_rec(1, Some(0), Some(q_mid_in), q_mid_sink),
+        mk_rec(2, Some(1), None, q_leaf_sink),
+        mk_rec(3, Some(0), Some(q_sib_in), q_sib_sink),
+    ];
+    let sinks = NestedSinks::of_group(&callables, &g);
+    assert!(sinks.is_handed_in(CallableId(2), q_mid_in), "one level up");
+    assert!(sinks.is_handed_in(CallableId(2), q_root_in), "two levels up");
+    assert!(!sinks.is_handed_in(CallableId(2), q_sib_in), "sibling is not handed in");
+    assert!(!sinks.is_handed_in(CallableId(1), q_mid_in), "own input is not strictly enclosing");
+    assert!(!sinks.is_handed_in(CallableId(0), q_mid_in), "child input is not handed in");
+
+    // End-to-end: one level up, two levels up, and sibling through a mutable cell.
+    let (_, one_level) = check_labels_off("\
+fn outer(f: () -> Int) -> () -> Int {
+  total fn inner() -> Int { f() }
+  inner
+}
+fn make() -> () -> Int {
+  outer(fn() { while false {}; 1 })
+}
+total fn caller() -> Int {
+  let g = make()
+  g()
+}
+");
+    assert!(one_level.unsupported.is_empty(), "{:?}", one_level.unsupported);
+    assert!(
+        one_level.objections.iter().any(|o| o.owner_name() == "caller"),
+        "expected objection on caller (1 level up): {:?}",
+        one_level.objections
+    );
+
+    let (_, two_levels) = check_labels_off("\
+fn outer(f: () -> Int) -> () -> Int {
+  fn mid() -> () -> Int {
+    total fn inner() -> Int { f() }
+    inner
+  }
+  mid()
+}
+fn make() -> () -> Int {
+  outer(fn() { while false {}; 1 })
+}
+total fn caller() -> Int {
+  let g = make()
+  g()
+}
+");
+    assert!(two_levels.unsupported.is_empty(), "{:?}", two_levels.unsupported);
+    assert!(
+        two_levels.objections.iter().any(|o| o.owner_name() == "caller"),
+        "expected objection on caller (2 levels up): {:?}",
+        two_levels.objections
+    );
+
+    let (_, sibling) = check_labels_off("\
+fn outer() -> Int {
+  var cb: () -> Int = fn() { 1 }
+  fn set(f: () -> Int) {
+    cb = f
+  }
+  total fn inner() { cb() }
+  set(fn() { while false {}; 1 })
+  total fn caller() { inner() }
+  caller()
+}
+");
+    assert!(sibling.unsupported.is_empty(), "{:?}", sibling.unsupported);
+    assert!(
+        sibling.objections.iter().any(|o| o.owner_name() == "inner"),
+        "expected objection on inner (sibling sets captured cell): {:?}",
+        sibling.objections
+    );
+    assert!(
+        !sibling.objections.iter().any(|o| o.owner_name() == "caller"),
+        "sibling input must not be handed in to total inner's summary: {:?}",
+        sibling.objections
+    );
+}
+
+#[test]
+fn nesting_depth_scales_linearly_in_units_and_ancestry_table() {
+    use ker::ast::NodeId;
+    use ker::span::{SourceId, Span};
+    use ker::termination::graph::SummaryOrigin;
+    use ker::termination::judge::OwnerKind;
+    use ker::termination::solve::NestedSinks;
+    use ker::termination::summary::Slot;
+    use ker::termination::walk::{CallableId, CallableRecord};
+
+    // Build a chain of 300 nested callables, each taking one function input:
+    // the flat ancestry table has one slot per graph node, proportional to depth.
+    let make_chain_table_len = |depth: usize| -> usize {
+        let mut g = Graph::new();
+        let mut callables = Vec::with_capacity(depth);
+        for i in 0..depth {
+            let input = g.fresh();
+            let sink = g.fresh();
+            callables.push(CallableRecord {
+                id: CallableId(i),
+                origin: SummaryOrigin::Local(NodeId(i as u32)),
+                owner: OwnerKind::Lambda,
+                name_span: Span::DUMMY,
+                source: SourceId(0),
+                is_total: false,
+                interface: QTy::Plain,
+                slots: vec![Slot { q: input, gives: false, takes: true }],
+                own: sink,
+                sink,
+                mark: 2,
+                own_params: Vec::new(),
+                goals: Vec::new(),
+                parent: i.checked_sub(1).map(CallableId),
+                judge: false,
+                has_use: false,
+            });
+        }
+        let sinks = NestedSinks::of_group(&callables, &g);
+        assert!(sinks.is_handed_in(CallableId(depth - 1), callables[0].slots[0].q));
+        sinks.input_owner_len()
+    };
+    let len_100 = make_chain_table_len(100);
+    let len_300 = make_chain_table_len(300);
+    assert!(len_300 <= 3 * len_100 + 8, "ancestry table grew faster than depth: {len_100} -> {len_300}");
+
+    // Generated Ker program of 300 nested `with` callables that each hand in a function.
+    let gen_nested = |depth: usize| -> String {
+        let mut s = String::from(
+            "fn feed(f: () -> Int, k: (() -> Int) -> Int) -> Int { k(f) }\n\
+             fn run(f0: () -> Int) -> Int {\n",
+        );
+        for i in 1..=depth {
+            s.push_str(&format!("  with f{i} <- feed(f{})\n", i - 1));
+        }
+        s.push_str(&format!("  f{depth}()\n}}\n"));
+        s
+    };
+    let run_units = |depth: usize| -> u64 {
+        let src = gen_nested(depth);
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                let front = driver::load("nested.ker", &src, &driver::no_loader);
+                let checked = driver::check_labels_off(front);
+                assert!(checked.ok(), "{}", checked.render());
+                let (res, b) = termination::check_with_units(
+                    &checked.resolved,
+                    &checked.typed,
+                    &checked.sources,
+                    true,
+                );
+                assert!(res.is_accepted(), "{res:?}");
+                b.used
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let u100 = run_units(100);
+    let u300 = run_units(300);
+    assert!(u300 <= 4 * u100, "units grew faster than depth: u100={u100} u300={u300}");
+}
+
+#[test]
 fn plain_compounds_collapse_to_plain_while_named_types_and_params_stay_nodes() {
     use std::collections::BTreeMap;
     use std::rc::Rc;
@@ -12265,7 +12470,7 @@ fn plain_compounds_collapse_to_plain_while_named_types_and_params_stay_nodes() {
     assert!(matches!(param, QTy::Param(p) if p.index() == 0), "{param:?}");
     let con = QTy::con(
         TyCon::Cont,
-        QArgs { nodes: vec![QArg::Ty(QTy::Plain)], tys: Rc::from([]) },
+        QArgs { nodes: Rc::from([QArg::Ty(QTy::Plain)]), tys: Rc::from([]) },
         &mut g,
     );
     assert!(matches!(con, QTy::Con(_)), "{con:?}");

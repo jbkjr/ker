@@ -1,7 +1,7 @@
 //! Solved function summaries for top-level definitions, local `fn`s, and
 //! lambdas.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use crate::ids::{BuiltinId, CtorId, DefId, OpId, TraitId};
@@ -81,9 +81,9 @@ pub fn collect_interface_slots(
     param_flow: &[Vec<ParamFlow>],
 ) -> Vec<Slot> {
     let mut raw = Vec::new();
-    interface.collect_slots(Dir::Forward, param_flow, &mut raw);
+    interface.collect_slots_from(mark, Dir::Forward, param_flow, &mut raw);
     for goal in goals {
-        goal.collect_slots(param_flow, &mut raw);
+        goal.collect_slots_from(mark, param_flow, &mut raw);
     }
     let mut slots: Vec<Slot> = Vec::new();
     let mut index: HashMap<QId, usize> = HashMap::new();
@@ -153,15 +153,15 @@ impl SlotSearches {
 ///   reaching each interface slot without passing through an earlier recordable
 ///   node. Every captured node is recordable except for a `total` callable's
 ///   own slot, where `from_may_loop` is omitted and only captured nodes in
-///   `handed_in` (inputs of enclosing callables) are recordable; other captured
-///   nodes are traversed without being recorded.
+///   `is_handed_in` (inputs of enclosing callables) are recordable; other
+///   captured nodes are traversed without being recorded.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_summary_edges(
     origin: SummaryOrigin,
     slots: &[Slot],
     own: QId,
     is_total: bool,
-    handed_in: &HashSet<QId>,
+    is_handed_in: impl Fn(QId) -> bool,
     is_nested_sink: impl Fn(QId) -> bool,
     mark: u32,
     loops: &LoopReach,
@@ -239,7 +239,7 @@ pub fn solve_summary_edges(
         }
         solved.to_captured.extend(new.stopped.iter().map(|&u| (i, u)));
         let is_recordable =
-            |u: QId| is_captured(u) && (!is_total_own || handed_in.contains(&u));
+            |u: QId| is_captured(u) && (!is_total_own || is_handed_in(u));
         from_captured.run_backward(g, loops.edges_read(), is_recordable, &mut new);
         if g.over_limit() {
             return solved;
@@ -263,7 +263,7 @@ pub fn solve_summary(
     slots: Vec<Slot>,
     own: QId,
     is_total: bool,
-    handed_in: &HashSet<QId>,
+    is_handed_in: impl Fn(QId) -> bool,
     is_nested_sink: impl Fn(QId) -> bool,
     mark: u32,
     loops: &LoopReach,
@@ -274,7 +274,7 @@ pub fn solve_summary(
         &slots,
         own,
         is_total,
-        handed_in,
+        is_handed_in,
         is_nested_sink,
         mark,
         loops,
@@ -401,7 +401,7 @@ pub fn init_decl_params(
                 if cg.over_limit() { break; }
                 nodes.push(QArg::EffectRow(
                     q,
-                    Rc::new(ERow { labels: Vec::new(), tail: Some(idx) }),
+                    Rc::new(ERow::new(Vec::new(), Some(idx))),
                 ));
             }
             Kind::RecordRow => nodes.push(QArg::RecordRow(QRow {
@@ -410,7 +410,7 @@ pub fn init_decl_params(
             })),
         }
     }
-    (params, QArgs { nodes, tys: Rc::from(tys) })
+    (params, QArgs { nodes: Rc::from(nodes), tys: Rc::from(tys) })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -435,7 +435,6 @@ fn finish_decl_summary(
     if cg.over_limit() {
         return Err(Unsupported::new("too_large", 1));
     }
-    let empty_handed = HashSet::new();
     let summary = solve_summary(
         origin,
         interface,
@@ -444,7 +443,7 @@ fn finish_decl_summary(
         slots,
         own,
         is_total,
-        &empty_handed,
+        |_| false,
         |q| q == sink,
         2,
         &loops,
@@ -1085,13 +1084,10 @@ pub fn build_op_summary(
         Rc::new(ERow::default())
     } else {
         let label_args = QArgs {
-            nodes: decl_args.nodes[..np].to_vec(),
+            nodes: Rc::from(&decl_args.nodes[..np]),
             tys: Rc::from(&decl_args.tys[..np]),
         };
-        Rc::new(ERow {
-            labels: vec![ELabel { effect: op_info.effect, args: label_args }],
-            tail: None,
-        })
+        Rc::new(ERow::new(vec![ELabel { effect: op_info.effect, args: label_args }], None))
     };
     let interface = QTy::fn_ty(qparams, qret, QId::FINISHES, row);
     finish_decl_summary(

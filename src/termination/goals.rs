@@ -45,10 +45,15 @@ pub struct Goal {
 impl Goal {
     /// Collect every qualifier node carried by this goal with `Dir::Both`
     /// (both given and taken by the callable's interface).
-    pub fn collect_slots(&self, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
-        self.at.collect_slots(Dir::Both, param_flow, out);
+    pub fn collect_slots_from(
+        &self,
+        min_q: u32,
+        param_flow: &[Vec<ParamFlow>],
+        out: &mut Vec<(QId, Dir)>,
+    ) {
+        self.at.collect_slots_from(min_q, Dir::Both, param_flow, out);
         for (_, _, q) in &self.assoc {
-            q.collect_slots(Dir::Both, param_flow, out);
+            q.collect_slots_from(min_q, Dir::Both, param_flow, out);
         }
     }
 
@@ -940,7 +945,7 @@ fn builtin_template(ty: &Ty, at: &QTy) -> Option<(Ty, QArgs)> {
     match (ty, at) {
         (Ty::Con(TyCon::Array, ty_args), QTy::Array(a)) if ty_args.len() == 1 => {
             let qargs = QArgs {
-                nodes: vec![QArg::Ty(a.elem().clone())],
+                nodes: Rc::from([QArg::Ty(a.elem().clone())]),
                 tys: Rc::from([identity(&ty_args[0])]),
             };
             Some((Ty::Con(TyCon::Array, vec![Ty::Gen(0)]), qargs))
@@ -948,7 +953,7 @@ fn builtin_template(ty: &Ty, at: &QTy) -> Option<(Ty, QArgs)> {
         // `Plain` arm: reads `ty` as `TyCon::Array`; other shapes return `None` (`builtin_goal_mismatch`).
         (Ty::Con(TyCon::Array, ty_args), QTy::Plain) if ty_args.len() == 1 => {
             let qargs = QArgs {
-                nodes: vec![QArg::Ty(QTy::Plain)],
+                nodes: Rc::from([QArg::Ty(QTy::Plain)]),
                 tys: Rc::from([identity(&ty_args[0])]),
             };
             Some((Ty::Con(TyCon::Array, vec![Ty::Gen(0)]), qargs))
@@ -1153,7 +1158,9 @@ fn derived_parts(
                 }
             }
             if hides_contents(ti) {
-                for ((arg_ty, qarg), kind) in ty_args.iter().zip(&qargs.nodes).zip(&ti.param_kinds) {
+                for ((arg_ty, qarg), kind) in
+                    ty_args.iter().zip(qargs.nodes.iter()).zip(&ti.param_kinds)
+                {
                     match (kind, qarg) {
                         (Kind::Type, QArg::Ty(q)) => out.push(part_goal(zonk_ty(ctx.t, arg_ty), q.clone())),
                         (Kind::RecordRow, QArg::RecordRow(qrow)) => out.push(part_goal(

@@ -35,8 +35,8 @@ use goals::{
 use graph::{Budget, EdgeWhy, Graph, LoopReach, QId, SeedInfo, SeedKind, SummaryOrigin};
 use judge::{judge_owner, Objection, OwnerKind};
 use qty::{
-    identity, is_ignored_effect_label, qualify_args, zonk_ty, zonk_tys, ArgsOf, ERow, QArg, QArgs,
-    QRow, QTy, QualCtx,
+    identity, is_ignored_effect_label, qualify_args, zonk_ty, zonk_tys, ArgsOf, ELabel, ERow, QArg,
+    QArgs, QRow, QTy, QualCtx,
 };
 use solve::{close_group, NestedSinks};
 use summary::{
@@ -1082,7 +1082,7 @@ impl<'a> PassCtx<'a> {
     fn walk_group(&mut self, members: &[WalkedDef<'a>]) -> Result<Option<WalkedGroup<'a>>, Unsupported> {
         let mut g = Graph::with_budget(self.budget.clone());
         let mut group = GroupState::new();
-        let empty_gen = HashMap::new();
+        let empty_gen = Rc::new(HashMap::new());
         let mut entries = Vec::with_capacity(members.len());
 
         for &walked in members {
@@ -1097,8 +1097,7 @@ impl<'a> PassCtx<'a> {
                 &mut self.visited_owners,
                 &mut g,
             )?;
-            let cid =
-                group.register_callable(&spec, &prep, None, HashSet::new(), &self.t.param_flow);
+            let cid = group.register_callable(&spec, &prep, None, &self.t.param_flow);
             if let WalkedDef::Fn(d, _) | WalkedDef::Test(d, _) | WalkedDef::Prop(d, _) = walked {
                 group.scc_defs.insert(d, cid);
             }
@@ -1147,7 +1146,7 @@ impl<'a> PassCtx<'a> {
                 rec.slots.clone(),
                 rec.own,
                 rec.is_total,
-                &rec.handed_in,
+                |u| sinks.is_handed_in(rec.id, u),
                 |q| sinks.is_nested(rec.id, q),
                 rec.mark,
                 &loops,
@@ -1301,15 +1300,15 @@ impl<'a> PassCtx<'a> {
         row_labels.retain(|(l, args)| {
             !is_ignored_effect_label(self.r, l) && !args.is_empty() && !label_base(l).1
         });
-        if row_labels.len() != main_erow.labels.len() {
+        if row_labels.len() != main_erow.len() {
             return Err(Unsupported::new("entry_row_mismatch", line));
         }
 
-        for ((_, args), elabel) in row_labels.iter().zip(&main_erow.labels) {
+        for ((_, args), elabel) in row_labels.iter().zip(main_erow.iter_labels()) {
             if elabel.effect != throw_id {
                 continue;
             }
-            let ([err_ty], [QArg::Ty(err_qty)]) = (args.as_slice(), elabel.args.nodes.as_slice())
+            let ([err_ty], [QArg::Ty(err_qty)]) = (args.as_slice(), &*elabel.args.nodes)
             else {
                 return Err(Unsupported::new("malformed_effect_label", line));
             };
@@ -1371,7 +1370,7 @@ impl<'a> PassCtx<'a> {
             let mut walker = self.walker(spec.source, &mut group, &mut g, prep.must_finish);
             // The copy's type arguments are the method's own body variables, so
             // the method's `gen_map` must be active while allocating the copy.
-            walker.gen_map = prep.gen_map.clone();
+            walker.gen_map = Rc::clone(&prep.gen_map);
             if !decl_goals.is_empty() {
                 walker.bound_frames.push(BoundFrame::new(decl_goals));
             }
@@ -1926,7 +1925,7 @@ fn match_head_args(
                     Some(Ty::Con(TyCon::Cap(e), bs)) if e == eff => Some(bs.as_slice()),
                     _ => None,
                 };
-                for (i, (t, qa)) in a1.iter().zip(&a2.nodes).enumerate() {
+                for (i, (t, qa)) in a1.iter().zip(a2.nodes.iter()).enumerate() {
                     let act = act_args.and_then(|bs| bs.get(i)).or_else(|| a2.tys.get(i));
                     match_head_qarg(r, t, act, qa, kinds, matched, line)?;
                 }
@@ -1942,7 +1941,7 @@ fn match_head_args(
                         Some(Ty::Con(c, bs)) if c == c1 => Some(bs.as_slice()),
                         _ => None,
                     };
-                    for (i, (t, qa)) in a1.iter().zip(&a2.nodes).enumerate() {
+                    for (i, (t, qa)) in a1.iter().zip(a2.nodes.iter()).enumerate() {
                         let act = act_args.and_then(|bs| bs.get(i)).or_else(|| a2.tys.get(i));
                         match_head_qarg(r, t, act, qa, kinds, matched, line)?;
                     }
@@ -2085,16 +2084,16 @@ fn match_head_effect_row(
         .iter()
         .filter(|(l, args)| !args.is_empty() && !label_base(l).1)
         .collect();
-    if arg_labels.len() != qrow.labels.len() {
+    let qlabels: Vec<&ELabel> = qrow.iter_labels().collect();
+    if arg_labels.len() != qlabels.len() {
         return Err(Unsupported::new("owner_head_shape_mismatch", line));
     }
-    let mut used = vec![false; qrow.labels.len()];
+    let mut used = vec![false; qlabels.len()];
     for (l, args) in arg_labels {
         let Some(eff) = r.effect_by_label(l) else {
             return Err(Unsupported::new("owner_head_shape_mismatch", line));
         };
-        let candidates: Vec<usize> = qrow
-            .labels
+        let candidates: Vec<usize> = qlabels
             .iter()
             .enumerate()
             .filter(|&(idx, el)| !used[idx] && el.effect == eff)
@@ -2103,40 +2102,54 @@ fn match_head_effect_row(
         match candidates.as_slice() {
             [] => return Err(Unsupported::new("owner_head_shape_mismatch", line)),
             &[idx] => {
-                let el = &qrow.labels[idx];
+                let el = qlabels[idx];
                 if args.len() != el.args.nodes.len() {
                     return Err(Unsupported::new("owner_head_shape_mismatch", line));
                 }
-                for (i, (t, qa)) in args.iter().zip(&el.args.nodes).enumerate() {
+                for (i, (t, qa)) in args.iter().zip(el.args.nodes.iter()).enumerate() {
                     match_head_qarg(r, t, el.args.tys.get(i), qa, kinds, matched, line)?;
                 }
                 used[idx] = true;
             }
             _ => {
-                let mut fitting: Vec<(usize, Vec<Option<QArg>>)> = Vec::new();
+                let mut fitting: Vec<(usize, Vec<(usize, QArg)>)> = Vec::new();
                 for &idx in &candidates {
-                    let el = &qrow.labels[idx];
+                    let el = qlabels[idx];
                     if args.len() != el.args.nodes.len() {
                         continue;
                     }
-                    let mut trial = matched.to_vec();
+                    let was_none: Vec<usize> = matched
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, m)| m.is_none().then_some(i))
+                        .collect();
                     let ok = args
                         .iter()
-                        .zip(&el.args.nodes)
+                        .zip(el.args.nodes.iter())
                         .enumerate()
                         .try_for_each(|(i, (t, qa))| {
-                            match_head_qarg(r, t, el.args.tys.get(i), qa, kinds, &mut trial, line)
+                            match_head_qarg(r, t, el.args.tys.get(i), qa, kinds, matched, line)
                         })
                         .is_ok();
+                    let mut deltas = Vec::new();
+                    for i in was_none {
+                        if let Some(val) = matched[i].take() {
+                            if ok {
+                                deltas.push((i, val));
+                            }
+                        }
+                    }
                     if ok {
-                        fitting.push((idx, trial));
+                        fitting.push((idx, deltas));
                     }
                 }
                 if fitting.len() != 1 {
                     return Err(Unsupported::new("owner_head_shape_mismatch", line));
                 }
-                let (idx, committed) = fitting.pop().unwrap();
-                matched.clone_from_slice(&committed);
+                let (idx, deltas) = fitting.pop().unwrap();
+                for (i, val) in deltas {
+                    matched[i] = Some(val);
+                }
                 used[idx] = true;
             }
         }
@@ -2307,13 +2320,13 @@ impl<'a> ImplDeclCtx<'a> {
                                 &mut head_ctx,
                                 g,
                             )?;
-                            one.nodes.into_iter().next().unwrap()
+                            one.nodes[0].clone()
                         }
                     };
                     nodes.push(node);
                     tys.push(head_ctx.recorded(arg_ty));
                 }
-                let owner_qargs = QArgs { nodes, tys: Rc::from(tys) };
+                let owner_qargs = QArgs { nodes: Rc::from(nodes), tys: Rc::from(tys) };
                 read_impl_assoc(
                     self.r,
                     self.t,
@@ -2424,7 +2437,7 @@ impl<'a> ImplDeclCtx<'a> {
         }
         decl_nodes.extend(p_args.nodes[self.head_sc.kinds.len()..].iter().cloned());
         decl_tys.extend(p_args.tys[self.head_sc.kinds.len()..].iter().cloned());
-        Ok((QArgs { nodes: decl_nodes, tys: Rc::from(decl_tys) }, clause_goals.scheme))
+        Ok((QArgs { nodes: Rc::from(decl_nodes), tys: Rc::from(decl_tys) }, clause_goals.scheme))
     }
 }
 
