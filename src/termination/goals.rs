@@ -945,6 +945,13 @@ fn builtin_template(ty: &Ty, at: &QTy) -> Option<(Ty, QArgs)> {
             };
             Some((Ty::Con(TyCon::Array, vec![Ty::Gen(0)]), qargs))
         }
+        (Ty::Con(TyCon::Array, ty_args), QTy::Plain) if ty_args.len() == 1 => {
+            let qargs = QArgs {
+                nodes: vec![QArg::Ty(QTy::Plain)],
+                tys: Rc::from([identity(&ty_args[0])]),
+            };
+            Some((Ty::Con(TyCon::Array, vec![Ty::Gen(0)]), qargs))
+        }
         (Ty::Con(con, ty_args), QTy::Con { con: qcon, args, .. })
             if con == qcon && ty_args.len() == args.nodes.len() =>
         {
@@ -1164,8 +1171,18 @@ fn derived_parts(
             }
             Ok(out)
         }
+        (Ty::Tuple(items), QTy::Plain) if !items.is_empty() => {
+            for item_ty in items {
+                out.push(part_goal(zonk_ty(ctx.t, item_ty), QTy::Plain));
+            }
+            Ok(out)
+        }
         (Ty::Con(TyCon::Array, ty_args), QTy::Array(qelem, _)) if ty_args.len() == 1 => {
             out.push(part_goal(zonk_ty(ctx.t, &ty_args[0]), (**qelem).clone()));
+            Ok(out)
+        }
+        (Ty::Con(TyCon::Array, ty_args), QTy::Plain) if ty_args.len() == 1 => {
+            out.push(part_goal(zonk_ty(ctx.t, &ty_args[0]), QTy::Plain));
             Ok(out)
         }
         (Ty::Con(TyCon::Tensor, ty_args), QTy::Con { con: TyCon::Tensor, args: qargs, .. })
@@ -1195,6 +1212,20 @@ fn derived_parts(
                     return Err(Unsupported::new("derived_goal_mismatch", ctx.line));
                 };
                 out.push(part_goal(zonk_ty(ctx.t, &args[0]), fq.clone()));
+            }
+            match tail {
+                Ty::RowEmpty | Ty::Var(_) | Ty::Rigid(_) => Ok(out),
+                _ => Err(Unsupported::new("derived_goal_mismatch", ctx.line)),
+            }
+        }
+        (Ty::Record(_) | Ty::RowExt(..) | Ty::RowEmpty, QTy::Plain) => {
+            let row = match ty { Ty::Record(r) => &**r, r => r };
+            let (labels, tail) = row.row_parts();
+            for (_, args) in labels {
+                if args.len() != 1 {
+                    return Err(Unsupported::new("derived_goal_mismatch", ctx.line));
+                }
+                out.push(part_goal(zonk_ty(ctx.t, &args[0]), QTy::Plain));
             }
             match tail {
                 Ty::RowEmpty | Ty::Var(_) | Ty::Rigid(_) => Ok(out),

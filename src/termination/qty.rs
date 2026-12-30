@@ -503,19 +503,51 @@ impl QTy {
     }
 
     pub fn tuple(items: Vec<QTy>, _g: &mut Graph) -> QTy {
+        if items.iter().all(|t| matches!(t, QTy::Plain)) {
+            return QTy::Plain;
+        }
         QTy::Tuple(items, seal::Token(()))
     }
 
     pub fn array(elem: QTy, _g: &mut Graph) -> QTy {
+        if matches!(elem, QTy::Plain) {
+            return QTy::Plain;
+        }
         QTy::Array(Box::new(elem), seal::Token(()))
     }
 
     pub fn record(row: QRow, _g: &mut Graph) -> QTy {
+        if row.tail.is_none() && row.fields.values().all(|t| matches!(t, QTy::Plain)) {
+            return QTy::Plain;
+        }
         QTy::Record(Rc::new(row), seal::Token(()))
     }
 
     pub fn con(con: TyCon, args: QArgs, _g: &mut Graph) -> QTy {
         QTy::Con { con, args, _sealed: seal::Token(()) }
+    }
+
+    fn build_tuple<E>(
+        len: usize,
+        g: &mut Graph,
+        mut elem: impl FnMut(usize, &mut Graph) -> Result<QTy, E>,
+    ) -> Result<QTy, E> {
+        let mut out: Option<Vec<QTy>> = None;
+        for i in 0..len {
+            let q = elem(i, g)?;
+            if let Some(ref mut v) = out {
+                v.push(q);
+            } else if !matches!(q, QTy::Plain) {
+                let mut v = Vec::with_capacity(len);
+                v.resize(i, QTy::Plain);
+                v.push(q);
+                out = Some(v);
+            }
+        }
+        Ok(match out {
+            None => QTy::Plain,
+            Some(v) => QTy::tuple(v, g),
+        })
     }
 
     /// Collect every [`QId`] occurring in `self` together with its flow
@@ -584,13 +616,9 @@ impl QTy {
                 own: *slot_map.get(own).unwrap_or(own),
                 row: Rc::new(row.instantiate(slot_map, use_args, owned_params, line, g)?),
             },
-            QTy::Tuple(items, _) => {
-                let mut out = Vec::with_capacity(items.len());
-                for it in items {
-                    out.push(it.instantiate(slot_map, use_args, owned_params, line, g)?);
-                }
-                QTy::tuple(out, g)
-            }
+            QTy::Tuple(items, _) => QTy::build_tuple(items.len(), g, |i, g| {
+                items[i].instantiate(slot_map, use_args, owned_params, line, g)
+            })?,
             QTy::Array(elem, _) => {
                 let e = elem.instantiate(slot_map, use_args, owned_params, line, g)?;
                 QTy::array(e, g)
@@ -1440,12 +1468,9 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 Some(WrittenTy::Tuple(ws)) if ws.len() == items.len() => Some(ws.as_slice()),
                 _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
             };
-            let mut out = Vec::with_capacity(items.len());
-            for (i, it) in items.iter().enumerate() {
-                let w = witems.and_then(|ws| ws.get(i));
-                out.push(qualify_ty(it, w, ctx, g)?);
-            }
-            Ok(QTy::tuple(out, g))
+            QTy::build_tuple(items.len(), g, |i, g| {
+                qualify_ty(&items[i], witems.and_then(|ws| ws.get(i)), ctx, g)
+            })
         }
         Ty::Fn(params, ret, row) => {
             let (wparams, wret, wmark) = match written {

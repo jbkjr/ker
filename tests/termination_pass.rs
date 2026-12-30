@@ -12241,6 +12241,117 @@ fn allocation_budget_charges_loop_reach_catch_up() {
 }
 
 #[test]
+fn plain_compounds_collapse_to_plain_while_named_types_and_params_stay_nodes() {
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+    use ker::termination::graph::{Graph, QId};
+    use ker::termination::qty::{ERow, QArg, QArgs, QRow, QTy};
+    use ker::types::TyCon;
+
+    let mut g = Graph::new();
+    let mut plain_fields = BTreeMap::new();
+    plain_fields.insert(".a".to_string(), QTy::Plain);
+    plain_fields.insert(".b".to_string(), QTy::Plain);
+
+    // All-Plain tuple, array, and closed record collapse to `QTy::Plain`.
+    assert_eq!(QTy::tuple(vec![QTy::Plain, QTy::Plain], &mut g), QTy::Plain);
+    assert_eq!(QTy::array(QTy::Plain, &mut g), QTy::Plain);
+    assert_eq!(QTy::record(QRow { fields: plain_fields.clone(), tail: None }, &mut g), QTy::Plain);
+
+    // Open records, `Param`, and named `Con` types do not collapse.
+    let open_rec = QTy::record(QRow { fields: plain_fields, tail: Some(0) }, &mut g);
+    assert!(matches!(open_rec, QTy::Record(..)), "{open_rec:?}");
+    let param = QTy::param(0, &mut g);
+    assert!(matches!(param, QTy::Param(0, _)), "{param:?}");
+    let con = QTy::con(
+        TyCon::Cont,
+        QArgs { nodes: vec![QArg::Ty(QTy::Plain)], tys: Rc::from([]) },
+        &mut g,
+    );
+    assert!(matches!(con, QTy::Con { .. }), "{con:?}");
+
+    // Compounds holding a non-Plain part (`Fn`, `Param`, or `Con`) do not collapse.
+    let fn_qty = QTy::Fn {
+        params: Vec::new(),
+        ret: Box::new(QTy::Plain),
+        own: QId::FINISHES,
+        row: Rc::new(ERow::default()),
+    };
+    for part in [fn_qty, param, con] {
+        assert!(matches!(QTy::tuple(vec![QTy::Plain, part.clone()], &mut g), QTy::Tuple(..)));
+        assert!(matches!(QTy::array(part.clone(), &mut g), QTy::Array(..)));
+        let mut fields = BTreeMap::new();
+        fields.insert(".a".to_string(), QTy::Plain);
+        fields.insert(".f".to_string(), part);
+        assert!(matches!(QTy::record(QRow { fields, tail: None }, &mut g), QTy::Record(..)));
+    }
+}
+
+#[test]
+fn plain_compounds_destructured_in_total_fn_are_accepted() {
+    let src = "\
+total fn take_apart(
+    p: (Int, (Int, Int)),
+    xs: Array[Int],
+    ps: Array[(Int, Int)],
+    r: { a: Int, b: Int },
+) -> Int {
+    let (x, (y, z)) = p;
+    let p0 = p.0 + p.1.0 + p.1.1;
+    let { a, b } = r;
+    let r2 = { ..r, a: a + 1 };
+    let rsum = r.a + r.b + r2.a + b;
+    var ys = xs;
+    var total_sum = p0 + rsum;
+    if 0 < len(ys) {
+        ys[0] = x + y + z;
+        total_sum += ys[0]
+    };
+    for v in xs {
+        total_sum += v
+    };
+    for (k, v) in ps {
+        total_sum += k + v
+    };
+    total_sum
+}
+";
+    let (_, res) = check_labels_off(src);
+    assert!(res.is_accepted(), "expected accepted: {res:?}");
+}
+
+#[test]
+fn compounds_with_functions_hold_marks_across_positions() {
+    let pre = "fn spin() -> Int { while false {}; 1 }\nfn one() -> Int { 1 }\n";
+    let cases: &[(&str, &str)] = &[
+        // Tuple: pattern binding in `total fn`.
+        ("total fn t() -> Int { let (f, _) = (spin, 1); f() }\n",
+         "total fn t() -> Int { let (f, _) = (one, 1); f() }\n"),
+        // Tuple: projection into a `total` slot.
+        ("fn u() -> Int { let p = (1, spin); let g: total () -> Int = p.1; g() }\n",
+         "fn u() -> Int { let p = (1, one); let g: total () -> Int = p.1; g() }\n"),
+        // Array: direct indexing in `total fn`.
+        ("total fn t() -> Int { let xs = [spin]; xs[0]() }\n",
+         "total fn t() -> Int { let xs = [one]; xs[0]() }\n"),
+        // Array: `for` element in `total fn`.
+        ("total fn t() -> Int { var n = 0; for f in [spin] { n += f() }; n }\n",
+         "total fn t() -> Int { var n = 0; for f in [one] { n += f() }; n }\n"),
+        // Record: field projection in `total fn`.
+        ("total fn t() -> Int { let r = { a: 1, f: spin }; (r.f)() }\n",
+         "total fn t() -> Int { let r = { a: 1, f: one }; (r.f)() }\n"),
+        // Record: update and pattern into a `total` slot.
+        ("fn u() -> Int { let r = { a: 1, f: one }; let r2 = { ..r, f: spin }; let { f, .. } = r2; let g: total () -> Int = f; g() }\n",
+         "fn u() -> Int { let r = { a: 1, f: one }; let r2 = { ..r, f: one }; let { f, .. } = r2; let g: total () -> Int = f; g() }\n"),
+    ];
+    for (bad, good) in cases {
+        let owner = if bad.starts_with("total fn t") { "t" } else { "u" };
+        assert_objection(&format!("{pre}{bad}"), &[owner], Some(SeedKind::While));
+        let good_src = format!("{pre}{good}");
+        assert!(check_labels_off(&good_src).1.is_accepted(), "expected accepted for:\n{good_src}");
+    }
+}
+
+#[test]
 fn head_requiring_finishing_fn_checked_across_calls_bounds_values_and_groups() {
     let pre = "fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\n";
     for (body, owner) in [

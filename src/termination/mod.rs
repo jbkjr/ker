@@ -1857,6 +1857,7 @@ fn bind_matched_arg(
 fn match_head_args(
     r: &Resolved,
     pat: &Ty,
+    actual: Option<&Ty>,
     q: &QTy,
     kinds: &[Kind],
     matched: &mut [Option<QArg>],
@@ -1866,8 +1867,18 @@ fn match_head_args(
         Ty::Gen(i) => bind_matched_arg(*i, Kind::Type, QArg::Ty(q.clone()), kinds, matched, line),
         Ty::Con(TyCon::Array, a1) => match q {
             QTy::Array(q_elem, _) if a1.len() == 1 => {
-                match_head_args(r, &a1[0], q_elem, kinds, matched, line)
+                let act = match actual {
+                    Some(Ty::Con(TyCon::Array, b1)) => b1.first(),
+                    _ => None,
+                };
+                match_head_args(r, &a1[0], act, q_elem, kinds, matched, line)
             }
+            QTy::Plain if a1.len() == 1 => match actual {
+                Some(Ty::Con(TyCon::Array, b1)) if b1.len() == 1 => {
+                    match_head_args(r, &a1[0], Some(&b1[0]), &QTy::Plain, kinds, matched, line)
+                }
+                _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
+            },
             _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
         },
         Ty::Con(
@@ -1902,8 +1913,13 @@ fn match_head_args(
             QTy::Con { con: TyCon::Cap(eff2), args: a2, .. }
                 if eff == eff2 && a1.len() == a2.nodes.len() + 1 =>
             {
-                for (t, qa) in a1.iter().zip(&a2.nodes) {
-                    match_head_qarg(r, t, qa, kinds, matched, line)?;
+                let act_args = match actual {
+                    Some(Ty::Con(TyCon::Cap(e), bs)) if e == eff => Some(bs.as_slice()),
+                    _ => None,
+                };
+                for (i, (t, qa)) in a1.iter().zip(&a2.nodes).enumerate() {
+                    let act = act_args.and_then(|bs| bs.get(i)).or_else(|| a2.tys.get(i));
+                    match_head_qarg(r, t, act, qa, kinds, matched, line)?;
                 }
                 Ok(())
             }
@@ -1912,8 +1928,13 @@ fn match_head_args(
         Ty::Con(c1 @ (TyCon::Adt(_) | TyCon::Cont | TyCon::Tensor | TyCon::DynFin), a1) => {
             match q {
                 QTy::Con { con: c2, args: a2, .. } if c1 == c2 && a1.len() == a2.nodes.len() => {
-                    for (t, qa) in a1.iter().zip(&a2.nodes) {
-                        match_head_qarg(r, t, qa, kinds, matched, line)?;
+                    let act_args = match actual {
+                        Some(Ty::Con(c, bs)) if c == c1 => Some(bs.as_slice()),
+                        _ => None,
+                    };
+                    for (i, (t, qa)) in a1.iter().zip(&a2.nodes).enumerate() {
+                        let act = act_args.and_then(|bs| bs.get(i)).or_else(|| a2.tys.get(i));
+                        match_head_qarg(r, t, act, qa, kinds, matched, line)?;
                     }
                     Ok(())
                 }
@@ -1929,26 +1950,66 @@ fn match_head_args(
             }
             match q {
                 QTy::Tuple(q_elems, _) if a1.len() == q_elems.len() => {
-                    for (t, qt) in a1.iter().zip(q_elems) {
-                        match_head_args(r, t, qt, kinds, matched, line)?;
+                    let act_elems = match actual {
+                        Some(Ty::Tuple(bs)) if bs.len() == a1.len() => Some(bs.as_slice()),
+                        _ => None,
+                    };
+                    for (i, (t, qt)) in a1.iter().zip(q_elems).enumerate() {
+                        match_head_args(r, t, act_elems.map(|bs| &bs[i]), qt, kinds, matched, line)?;
                     }
                     Ok(())
                 }
+                QTy::Plain => match actual {
+                    Some(Ty::Tuple(bs)) if bs.len() == a1.len() => {
+                        for (t, b) in a1.iter().zip(bs) {
+                            match_head_args(r, t, Some(b), &QTy::Plain, kinds, matched, line)?;
+                        }
+                        Ok(())
+                    }
+                    _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
+                },
                 _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
             }
         }
         Ty::Fn(p1, r1, row1) => match q {
             QTy::Fn { params: p2, ret: r2, own, row: qrow } if p1.len() == p2.len() => {
-                for (t, qt) in p1.iter().zip(p2) {
-                    match_head_args(r, t, qt, kinds, matched, line)?;
+                let (act_ps, act_ret) = match actual {
+                    Some(Ty::Fn(ps, rt, _)) if ps.len() == p1.len() => (Some(ps.as_slice()), Some(rt.as_ref())),
+                    _ => (None, None),
+                };
+                for (i, (t, qt)) in p1.iter().zip(p2).enumerate() {
+                    match_head_args(r, t, act_ps.map(|ps| &ps[i]), qt, kinds, matched, line)?;
                 }
-                match_head_args(r, r1, r2, kinds, matched, line)?;
+                match_head_args(r, r1, act_ret, r2, kinds, matched, line)?;
                 match_head_effect_row(r, row1, Some(*own), qrow, kinds, matched, line)
             }
             _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
         },
         Ty::Record(row1) => match q {
-            QTy::Record(qrow, _) => match_head_record_row(r, row1, qrow, kinds, matched, line),
+            QTy::Record(qrow, _) => {
+                let act_row = match actual {
+                    Some(Ty::Record(r2)) => Some(r2.as_ref()),
+                    _ => None,
+                };
+                match_head_record_row(r, row1, act_row, qrow, kinds, matched, line)
+            }
+            QTy::Plain => match actual {
+                Some(Ty::Record(r2)) => {
+                    let (labels, tail) = r2.row_parts();
+                    if !matches!(tail, Ty::RowEmpty | Ty::Var(_) | Ty::Rigid(_)) {
+                        return Err(Unsupported::new("owner_head_shape_mismatch", line));
+                    }
+                    let mut fields = BTreeMap::new();
+                    for (l, args) in &labels {
+                        if args.len() != 1 || fields.insert(l.clone(), QTy::Plain).is_some() {
+                            return Err(Unsupported::new("owner_head_shape_mismatch", line));
+                        }
+                    }
+                    let plain_qrow = QRow { fields, tail: None };
+                    match_head_record_row(r, row1, Some(r2.as_ref()), &plain_qrow, kinds, matched, line)
+                }
+                _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
+            },
             _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
         },
         Ty::Var(_) | Ty::Rigid(_) | Ty::RowEmpty | Ty::RowExt(..) | Ty::Error => {
@@ -1960,17 +2021,18 @@ fn match_head_args(
 fn match_head_qarg(
     r: &Resolved,
     pat: &Ty,
+    actual: Option<&Ty>,
     qa: &QArg,
     kinds: &[Kind],
     matched: &mut [Option<QArg>],
     line: usize,
 ) -> Result<(), Unsupported> {
     match qa {
-        QArg::Ty(qt) => match_head_args(r, pat, qt, kinds, matched, line),
+        QArg::Ty(qt) => match_head_args(r, pat, actual, qt, kinds, matched, line),
         QArg::EffectRow(qid, erow) => {
             match_head_effect_row(r, pat, Some(*qid), erow, kinds, matched, line)
         }
-        QArg::RecordRow(qrow) => match_head_record_row(r, pat, qrow, kinds, matched, line),
+        QArg::RecordRow(qrow) => match_head_record_row(r, pat, actual, qrow, kinds, matched, line),
     }
 }
 
@@ -2023,8 +2085,8 @@ fn match_head_effect_row(
                 if args.len() != el.args.nodes.len() {
                     return Err(Unsupported::new("owner_head_shape_mismatch", line));
                 }
-                for (t, qa) in args.iter().zip(&el.args.nodes) {
-                    match_head_qarg(r, t, qa, kinds, matched, line)?;
+                for (i, (t, qa)) in args.iter().zip(&el.args.nodes).enumerate() {
+                    match_head_qarg(r, t, el.args.tys.get(i), qa, kinds, matched, line)?;
                 }
                 used[idx] = true;
             }
@@ -2039,8 +2101,9 @@ fn match_head_effect_row(
                     let ok = args
                         .iter()
                         .zip(&el.args.nodes)
-                        .try_for_each(|(t, qa)| {
-                            match_head_qarg(r, t, qa, kinds, &mut trial, line)
+                        .enumerate()
+                        .try_for_each(|(i, (t, qa))| {
+                            match_head_qarg(r, t, el.args.tys.get(i), qa, kinds, &mut trial, line)
                         })
                         .is_ok();
                     if ok {
@@ -2068,11 +2131,21 @@ fn match_head_effect_row(
 fn match_head_record_row(
     r: &Resolved,
     pat_row: &Ty,
+    actual_row: Option<&Ty>,
     qrow: &QRow,
     kinds: &[Kind],
     matched: &mut [Option<QArg>],
     line: usize,
 ) -> Result<(), Unsupported> {
+    let actual_fields: HashMap<String, Ty> = actual_row
+        .map(|row| {
+            row.row_parts()
+                .0
+                .into_iter()
+                .filter_map(|(l, mut a)| (a.len() == 1).then(|| (l, a.pop().unwrap())))
+                .collect()
+        })
+        .unwrap_or_default();
     let (labels, tail) = pat_row.row_parts();
     let mut seen: HashSet<&str> = HashSet::with_capacity(labels.len());
     for (label, args) in &labels {
@@ -2082,7 +2155,7 @@ fn match_head_record_row(
         let Some(fq) = qrow.fields.get(label) else {
             return Err(Unsupported::new("owner_head_shape_mismatch", line));
         };
-        match_head_args(r, &args[0], fq, kinds, matched, line)?;
+        match_head_args(r, &args[0], actual_fields.get(label), fq, kinds, matched, line)?;
     }
     match tail {
         Ty::RowEmpty => {
@@ -2192,6 +2265,7 @@ impl<'a> ImplDeclCtx<'a> {
                 match_head_args(
                     self.r,
                     &owner_head_ty,
+                    Some(&head_ty),
                     head_q,
                     &owner_head.kinds,
                     &mut matched,
