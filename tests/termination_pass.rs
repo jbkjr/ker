@@ -18387,3 +18387,59 @@ fn check_proof_nets_met_entry_stops_after_first_report() {
         budget.used()
     );
 }
+
+#[test]
+fn place_assign_borrows_tuple_and_record_root_types_linearly() {
+    fn gen(n: usize) -> String {
+        let mut src = String::new();
+        src.push_str("alias Tup = (");
+        for i in 0..n {
+            if i > 0 {
+                src.push_str(", ");
+            }
+            src.push_str("Int");
+        }
+        src.push_str(")\nalias Rec = { ");
+        for i in 0..n {
+            if i > 0 {
+                src.push_str(", ");
+            }
+            src.push_str(&format!("f{i}: Int"));
+        }
+        src.push_str(" }\nstruct Holder { r: Rec, t: Tup }\n");
+        src.push_str("total fn f(r0: Rec, t0: Tup) -> Int {\n");
+        src.push_str("  var r: Rec = r0\n");
+        src.push_str("  var t: Tup = t0\n");
+        src.push_str("  var h: Holder = Holder { r: r0, t: t0 }\n");
+        src.push_str("  h.r.f0 = 1\n");
+        src.push_str("  h.t.0 = 1\n");
+        for i in 0..(n * 2) {
+            src.push_str(&format!("  r.f{} = 1\n", i % n));
+            src.push_str(&format!("  t.{} = 1\n", i % n));
+        }
+        src.push_str("  r.f0 + t.0 + h.r.f0 + h.t.0\n}\n");
+        src
+    }
+
+    let measure = |n: usize| -> (u64, u64) {
+        let src = gen(n);
+        let front = driver::load("assign.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "n={n}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "n={n}: {res:?}");
+        (run.requested, run.peak)
+    };
+
+    let (small_req, small_peak) = measure(15);
+    let (large_req, large_peak) = measure(60);
+    assert!(
+        large_req <= small_req * 6,
+        "requested bytes grew faster than size: small={small_req}, large={large_req}"
+    );
+    assert!(
+        large_peak <= small_peak * 6,
+        "peak bytes grew faster than size: small={small_peak}, large={large_peak}"
+    );
+}
