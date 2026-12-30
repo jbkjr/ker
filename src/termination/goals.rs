@@ -2732,15 +2732,14 @@ pub fn check_proof_nets(
         .map(|((line, _), kind)| Unsupported::new(kind, line))
         .collect();
 
-    let unmet_count = t
-        .proofs
-        .iter()
-        .filter(|(key, sp)| proof_in_program(r, sp) && !state.met_proofs.contains_key(*key))
-        .count();
+    let is_unmet = |key: &(NodeId, UseAt), sp: &SiteProof| {
+        proof_in_program(r, sp) && !state.met_proofs.contains_key(key)
+    };
+    let unmet_count = t.proofs.iter().filter(|(key, sp)| is_unmet(key, sp)).count();
     let mut unmet_entries = Vec::with_capacity(unmet_count);
     if unmet_count > 0 {
         for (key, sp) in &t.proofs {
-            if !proof_in_program(r, sp) || state.met_proofs.contains_key(key) {
+            if !is_unmet(key, sp) {
                 continue;
             }
             let (owner_key, _) = super::proof_owner_order_key(r, sp);

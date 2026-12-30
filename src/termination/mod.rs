@@ -729,15 +729,12 @@ pub fn contracts_not_walked(
             }
         }
     }
-    let local_count = r
-        .local_fns
-        .keys()
-        .filter(|&&binder| visited.contains(&LoopOwner::LocalFn(binder)))
-        .count();
+    let is_visited_local = |binder: NodeId| visited.contains(&LoopOwner::LocalFn(binder));
+    let local_count = r.local_fns.keys().filter(|&&binder| is_visited_local(binder)).count();
     if local_count > 0 {
         let mut local_fns: Vec<(NodeId, DefId)> = Vec::with_capacity(local_count);
         for (&binder, &owner_def) in &r.local_fns {
-            if visited.contains(&LoopOwner::LocalFn(binder)) {
+            if is_visited_local(binder) {
                 local_fns.push((binder, owner_def));
             }
         }
