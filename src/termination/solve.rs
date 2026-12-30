@@ -83,11 +83,6 @@ impl NestedSinks {
         };
         owner != callable && self.ranges[owner.0].contains(&self.ranges[callable.0].start)
     }
-
-    /// Number of entries in the flat per-node owner table (one per graph node).
-    pub fn input_owner_len(&self) -> usize {
-        self.input_owner.len()
-    }
 }
 
 /// Recompute the summaries of the group's callables and apply them to the

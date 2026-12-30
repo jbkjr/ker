@@ -22,7 +22,7 @@ use crate::types::{Kind, Pred, Scheme, Ty, TyCon};
 use super::graph::{Budget, EdgeWhy, Graph, QId};
 use super::qty::{
     declared_field_with_ty, identity, qualify_args, qualify_ty, zonk_ty, ArgsOf, Dir, QArg, QArgs,
-    QTy, QualCtx, UseArgs,
+    QTy, QualCtx, SlotMap, UseArgs,
 };
 use super::sub::sub;
 use super::{
@@ -65,7 +65,7 @@ impl Goal {
     #[allow(clippy::too_many_arguments)]
     pub fn instantiate(
         &self,
-        slot_map: &HashMap<QId, QId>,
+        slot_map: &SlotMap,
         use_args: &UseArgs,
         owned_params: &[(u32, Kind)],
         inst_args: &[Ty],
@@ -1288,13 +1288,14 @@ fn derived_parts(
                     let (declared, field_ty) = declared_field_with_ty(ctor, i, qargs, &field_ctx, g)?;
                     let mut slots = Vec::new();
                     declared.collect_slots(Dir::Forward, &ctx.t.param_flow, &mut slots);
-                    let mut copy = HashMap::new();
+                    let mut copy = SlotMap::new();
                     for (q, _) in slots {
                         // Keep nodes from the use's arguments shared so a
                         // self-containing type reaches the same key in `opened`.
-                        if q.0 >= before {
-                            copy.entry(q).or_insert_with(|| g.fresh());
+                        if q.0 >= before && !copy.contains_key(&q) {
+                            let fresh = g.fresh();
                             if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
+                            copy.insert(q, fresh);
                         }
                     }
                     let part = declared.instantiate(&copy, &UseArgs::default(), &[], ctx.line, g)?;

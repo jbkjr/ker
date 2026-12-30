@@ -2294,7 +2294,7 @@ fn match_head_effect_row(
         }
     }
     match tail {
-        Ty::RowEmpty if qrow.tail.is_none() => Ok(()),
+        Ty::RowEmpty if qrow.tail().is_none() => Ok(()),
         // Open tail behind explicit labels: leave unbound so the caller
         // qualifies it from `owner_args` under `head_params`.
         Ty::Gen(i) if kinds.get(i as usize) == Some(&Kind::EffectRow) => Ok(()),

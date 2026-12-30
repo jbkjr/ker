@@ -5239,9 +5239,10 @@ fn adt_effect_row_arg_with_parametric_label_keeps_row_labels() {
     match q {
         QTy::Con(c) => match c.args().nodes.as_ref() {
             [QArg::EffectRow(_, erow)] => {
-                assert_eq!(erow.labels.len(), 1);
-                assert_eq!(erow.labels[0].effect, throw_id);
-                assert_eq!(erow.labels[0].args.tys.as_ref(), &[Ty::int()]);
+                let labels: Vec<_> = erow.iter_labels().collect();
+                assert_eq!(labels.len(), 1);
+                assert_eq!(labels[0].effect, throw_id);
+                assert_eq!(labels[0].args.tys.as_ref(), &[Ty::int()]);
             }
             other => panic!("expected one EffectRow arg, got {other:?}"),
         },
@@ -5497,12 +5498,13 @@ fn qualify_effect_row_pairs_written_labels_and_reads_solved_tail_without_marks()
         tail: Some(Ty::RowEmpty),
     };
     let erow = qualify_effect_row(&row_two, Some(&wr_open), &mut ctx, &mut g).unwrap();
-    assert_eq!(erow.labels.len(), 2);
-    let QArg::Ty(QTy::Fn(prefix_fn)) = &erow.labels[0].args.nodes[0] else {
+    let labels: Vec<_> = erow.iter_labels().collect();
+    assert_eq!(labels.len(), 2);
+    let QArg::Ty(QTy::Fn(prefix_fn)) = &labels[0].args.nodes[0] else {
         panic!("expected fn in prefix label");
     };
     let prefix_q = prefix_fn.own();
-    let QArg::Ty(QTy::Fn(tail_fn)) = &erow.labels[1].args.nodes[0] else {
+    let QArg::Ty(QTy::Fn(tail_fn)) = &labels[1].args.nodes[0] else {
         panic!("expected fn in tail label");
     };
     let tail_q = tail_fn.own();
@@ -5722,15 +5724,14 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
 #[test]
 fn instantiate_copy_replaces_owned_gen_and_splices_row_tail() {
     use ker::ids::EffectId;
-    use ker::termination::qty::{ELabel, ERow, QArg, QArgs, QTy, UseArgs};
+    use ker::termination::qty::{ELabel, ERow, QArg, QArgs, QTy, SlotMap, UseArgs};
     use ker::types::Kind;
-    use std::collections::HashMap;
     use std::rc::Rc;
 
     let mut g = Graph::new();
     let own_old = g.fresh();
     let own_new = g.fresh();
-    let mut slot_map = HashMap::new();
+    let mut slot_map = SlotMap::new();
     slot_map.insert(own_old, own_new);
 
     // Owned Gen(0) (Type) and Gen(1) (EffectRow); foreign Gen(5) belongs to an enclosing def.
@@ -5778,12 +5779,13 @@ fn instantiate_copy_replaces_owned_gen_and_splices_row_tail() {
     let QTy::Fn(copy_fn) = copy else { panic!("expected Fn") };
     let (own, row) = (copy_fn.own(), copy_fn.row());
     assert_eq!(own, own_new);
-    assert_eq!(row.tail, Some(9));
-    assert_eq!(row.labels.len(), 3);
+    assert_eq!(row.tail(), Some(9));
+    let labels: Vec<_> = row.iter_labels().collect();
+    assert_eq!(labels.len(), 3);
     // Owned Gen(0) became String; foreign Gen(5) stayed Gen(5).
-    assert_eq!(row.labels[0].args.tys.as_ref(), &[Ty::string(), Ty::Gen(5)]);
-    assert_eq!(row.labels[1].effect, EffectId(2));
-    assert_eq!(row.labels[2].effect, EffectId(3));
+    assert_eq!(labels[0].args.tys.as_ref(), &[Ty::string(), Ty::Gen(5)]);
+    assert_eq!(labels[1].effect, EffectId(2));
+    assert_eq!(labels[2].effect, EffectId(3));
 }
 
 
@@ -7607,8 +7609,8 @@ fn library_functions_with_parametric_effect_labels_carry_row_labels() {
         panic!("expected Fn return type, got {:?}", iface_fn.ret());
     };
     let row = ret_fn.row();
-    assert_eq!(row.labels.len(), 1, "expected Throw[a] label in result row, got {:?}", row);
-    assert!(row.tail.is_some(), "expected open tail in result row, got {:?}", row);
+    assert_eq!(row.len(), 1, "expected Throw[a] label in result row, got {:?}", row);
+    assert!(row.tail().is_some(), "expected open tail in result row, got {:?}", row);
 }
 
 #[test]
@@ -13017,7 +13019,7 @@ fn nesting_depth_scales_linearly_in_units_and_ancestry_table() {
         }
         let sinks = NestedSinks::of_group(&callables, &g);
         assert!(sinks.is_handed_in(CallableId(depth - 1), callables[0].slots[0].q));
-        sinks.input_owner_len()
+        g.len() as usize
     };
     let len_100 = make_chain_table_len(100);
     let len_300 = make_chain_table_len(300);
@@ -13035,7 +13037,7 @@ fn nesting_depth_scales_linearly_in_units_and_ancestry_table() {
         s.push_str(&format!("  f{depth}()\n}}\n"));
         s
     };
-    let run_units = |depth: usize| -> u64 {
+    let run_units = |depth: usize| -> (u64, u64) {
         let src = gen_nested(depth);
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
@@ -13050,15 +13052,16 @@ fn nesting_depth_scales_linearly_in_units_and_ancestry_table() {
                     true,
                 );
                 assert!(res.is_accepted(), "{res:?}");
-                b.used
+                (b.used, b.requested)
             })
             .unwrap()
             .join()
             .unwrap()
     };
-    let u100 = run_units(100);
-    let u300 = run_units(300);
+    let (u100, b100) = run_units(100);
+    let (u300, b300) = run_units(300);
     assert!(u300 <= 4 * u100, "units grew faster than depth: u100={u100} u300={u300}");
+    assert!(b300 <= 4 * b100, "bytes grew faster than depth: b100={b100} b300={b300}");
 }
 
 #[test]
@@ -13125,7 +13128,7 @@ fn run(f0: () -> Int) -> Int {
     let nu0 = units_of(&format!("{n_feed}{n_id}{n_run}"));
     let nu1 = units_of(&format!("{n_run}{n_feed}{n_id}"));
     let nu2 = units_of(&format!("{n_id}{n_run}{n_feed}"));
-    assert_eq!((nu0, nu1), (nu0, nu2), "nesting def order: {nu0} {nu1} {nu2}");
+    assert_eq!([nu0, nu1, nu2], [nu0; 3], "nesting def order: {nu0} {nu1} {nu2}");
 
     // Three definition orders for a function-bearing compound program.
     let c_mk = "fn mk(f: () -> Int) -> { a: () -> Int, b: (Int, () -> Int) } { { a: f, b: (1, f) } }\n";
@@ -13134,7 +13137,7 @@ fn run(f0: () -> Int) -> Int {
     let cu0 = units_of(&format!("{c_mk}{c_use}{c_top}"));
     let cu1 = units_of(&format!("{c_top}{c_mk}{c_use}"));
     let cu2 = units_of(&format!("{c_use}{c_top}{c_mk}"));
-    assert_eq!((cu0, cu1), (cu0, cu2), "compound def order: {cu0} {cu1} {cu2}");
+    assert_eq!([cu0, cu1, cu2], [cu0; 3], "compound def order: {cu0} {cu1} {cu2}");
 
     // Three orders of clauses in one `handle` where each clause asks for the
     // same edges more than once (via `resume` and a shared local function).
@@ -13159,7 +13162,7 @@ fn run(f: () -> Int) -> Int {
     let hu0 = units_of(&format!("{h_pre}{c1}{c2}{c3}{h_post}"));
     let hu1 = units_of(&format!("{h_pre}{c2}{c3}{c1}{h_post}"));
     let hu2 = units_of(&format!("{h_pre}{c3}{c1}{c2}{h_post}"));
-    assert_eq!((hu0, hu1), (hu0, hu2), "handler clause order: {hu0} {hu1} {hu2}");
+    assert_eq!([hu0, hu1, hu2], [hu0; 3], "handler clause order: {hu0} {hu1} {hu2}");
 }
 
 #[test]

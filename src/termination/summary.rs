@@ -19,7 +19,7 @@ use super::graph::{
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, qualify_effect_row, qualify_ty,
     qualify_type_args, zonk_ty, zonk_tys, Dir, ELabel, ERow, OpSlot, QArg, QArgs, QRow, QTy,
-    QualCtx,
+    QualCtx, SlotMap,
 };
 use super::Unsupported;
 
@@ -308,8 +308,7 @@ pub fn allocate_copy(
         fresh.push(g.fresh());
         if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
     }
-    let slot_map: HashMap<QId, QId> =
-        slots.iter().map(|s| s.q).zip(fresh.iter().copied()).collect();
+    let slot_map: SlotMap = slots.iter().map(|s| s.q).zip(fresh.iter().copied()).collect();
     let qty = interface.instantiate(&slot_map, &use_args, params, ctx.line, g)?;
     let mut copy_goals = Vec::with_capacity(goals.len());
     for goal in goals {

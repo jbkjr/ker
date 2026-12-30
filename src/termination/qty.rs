@@ -67,6 +67,54 @@ pub fn identity(ty: &Ty) -> Ty {
     }
 }
 
+/// Substitution map from interface qualifier nodes to fresh copy nodes,
+/// tracking the smallest substituted `QId` once as entries are inserted so
+/// [`ERow::is_unchanged`] checks a row's watermark in O(1).
+#[derive(Clone, Debug)]
+pub struct SlotMap {
+    map: HashMap<QId, QId>,
+    min_key: u32,
+}
+
+impl Default for SlotMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SlotMap {
+    pub fn new() -> Self {
+        Self { map: HashMap::new(), min_key: u32::MAX }
+    }
+
+    pub fn insert(&mut self, from: QId, to: QId) {
+        self.min_key = self.min_key.min(from.0);
+        self.map.insert(from, to);
+    }
+
+    pub fn contains_key(&self, q: &QId) -> bool {
+        self.map.contains_key(q)
+    }
+
+    pub fn get(&self, q: &QId) -> Option<QId> {
+        self.map.get(q).copied()
+    }
+
+    pub fn min_key(&self) -> u32 {
+        self.min_key
+    }
+}
+
+impl FromIterator<(QId, QId)> for SlotMap {
+    fn from_iter<T: IntoIterator<Item = (QId, QId)>>(iter: T) -> Self {
+        let mut out = Self::new();
+        for (from, to) in iter {
+            out.insert(from, to);
+        }
+        out
+    }
+}
+
 /// What the parameters of a definition stand for at one use.
 #[derive(Default)]
 pub struct UseArgs {
@@ -246,7 +294,7 @@ impl QRow {
 
     pub fn instantiate(
         &self,
-        slot_map: &HashMap<QId, QId>,
+        slot_map: &SlotMap,
         use_args: &UseArgs,
         owned_params: &[(u32, Kind)],
         line: usize,
@@ -301,14 +349,29 @@ pub struct ELabel {
 /// and its open row variable parameter index if any. Nested `handle` bodies
 /// prepend one label onto a shared outer `ERow` via `rest` without copying
 /// the outer labels.
-#[derive(Clone, Debug, Default, Eq)]
+#[derive(Clone, Default, Eq)]
 pub struct ERow {
-    pub labels: Vec<ELabel>,
-    pub tail: Option<u32>,
+    labels: Vec<ELabel>,
+    tail: Option<u32>,
     rest: Option<Rc<ERow>>,
     /// Exclusive upper bound on `QId`s inside this row (`0` when empty,
     /// `u32::MAX` when unknown, or the graph watermark at `prepend`).
     max_qid: u32,
+}
+
+impl std::fmt::Debug for ERow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Labels<'a>(&'a ERow);
+        impl std::fmt::Debug for Labels<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_list().entries(self.0.iter_labels()).finish()
+            }
+        }
+        f.debug_struct("ERow")
+            .field("labels", &Labels(self))
+            .field("tail", &self.tail)
+            .finish()
+    }
 }
 
 impl PartialEq for ERow {
@@ -387,14 +450,18 @@ impl ERow {
         total
     }
 
+    pub fn tail(&self) -> Option<u32> {
+        self.tail
+    }
+
     pub fn iter_labels(&self) -> ERowIter<'_> {
         ERowIter { cur: Some(self), idx: 0 }
     }
 
     /// True when `instantiate` cannot change any node, parameter, or tail in `self`.
-    pub(crate) fn is_unchanged(
+    pub fn is_unchanged(
         &self,
-        slot_map: &HashMap<QId, QId>,
+        slot_map: &SlotMap,
         use_args: &UseArgs,
         owned_params: &[(u32, Kind)],
     ) -> bool {
@@ -403,8 +470,7 @@ impl ERow {
             && use_args.nodes.is_empty()
             && use_args.tys.is_empty()
             && (self.max_qid == 0
-                || (self.max_qid < u32::MAX
-                    && slot_map.keys().all(|q| q.0 >= self.max_qid)))
+                || (self.max_qid < u32::MAX && self.max_qid <= slot_map.min_key()))
     }
 
     /// Collect all qualifier slots inside the row's label arguments in order,
@@ -440,7 +506,7 @@ impl ERow {
     /// from `use_args.rows` behind the row's own labels, in order.
     pub fn instantiate(
         &self,
-        slot_map: &HashMap<QId, QId>,
+        slot_map: &SlotMap,
         use_args: &UseArgs,
         owned_params: &[(u32, Kind)],
         line: usize,
@@ -525,7 +591,7 @@ impl QArgs {
     /// Instantiate each node, and the identities with [`instantiate_tys`].
     pub fn instantiate(
         &self,
-        slot_map: &HashMap<QId, QId>,
+        slot_map: &SlotMap,
         use_args: &UseArgs,
         owned_params: &[(u32, Kind)],
         line: usize,
@@ -537,7 +603,7 @@ impl QArgs {
             .map(|a| match a {
                 QArg::Ty(t) => Ok(QArg::Ty(t.instantiate(slot_map, use_args, owned_params, line, g)?)),
                 QArg::EffectRow(q, row) => Ok(QArg::EffectRow(
-                    *slot_map.get(q).unwrap_or(q),
+                    slot_map.get(q).unwrap_or(*q),
                     if row.is_unchanged(slot_map, use_args, owned_params) {
                         Rc::clone(row)
                     } else {
@@ -816,7 +882,7 @@ impl QTy {
     /// or `Kind::RecordRow` parameter has no argument in `use_args`.
     pub fn instantiate(
         &self,
-        slot_map: &HashMap<QId, QId>,
+        slot_map: &SlotMap,
         use_args: &UseArgs,
         owned_params: &[(u32, Kind)],
         line: usize,
@@ -843,7 +909,7 @@ impl QTy {
                     .map(|p| p.instantiate(slot_map, use_args, owned_params, line, g))
                     .collect::<Result<Vec<_>, _>>()?,
                 f.ret().instantiate(slot_map, use_args, owned_params, line, g)?,
-                *slot_map.get(&f.own()).unwrap_or(&f.own()),
+                slot_map.get(&f.own()).unwrap_or(f.own()),
                 if f.row().is_unchanged(slot_map, use_args, owned_params) {
                     Rc::clone(f.row())
                 } else {
