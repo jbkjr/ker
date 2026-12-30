@@ -12877,3 +12877,70 @@ fn main() -> Int where Give[Int, Out = total () -> Int] { 0 }
 ";
     assert!(check_labels_off(held).1.is_accepted());
 }
+
+#[test]
+fn duplicate_clause_bounds_key_on_written_subject_and_tie_repeated_equations() {
+    // Two distinct parameters bound by one trait on an impl stay distinct when
+    // instantiated at the same function type: only the parameter handed to a
+    // `total` head is required to finish.
+    let two_param_pre = "\
+trait Run[a] { total fn run(x: a) -> Int }
+trait Need[a] { total fn need(x: a) -> Int }
+impl Run[() -> Int ! e] { fn run(k) { 1 } }
+impl Need[total () -> Int] { fn need(k) { k() } }
+type Two[a, b] = Two(a, b)
+impl Run[Two[a, b]] where Run[a], Run[b], Need[b] {
+  fn run(x) { let Two(y, z) = x; run(y) + need(z) }
+}
+";
+    let two_param_ok = format!(
+        "{two_param_pre}fn go(m: () -> Int, k: total () -> Int) -> Int {{ run(Two(m, k)) }}\n"
+    );
+    assert!(
+        check_labels_off(&two_param_ok).1.is_accepted(),
+        "expected distinct impl bounds at one type to stay separate"
+    );
+
+    let two_param_bad = format!(
+        "{two_param_pre}fn go(m: total () -> Int, k: () -> Int) -> Int {{ run(Two(m, k)) }}\n"
+    );
+    assert_objection(&two_param_bad, &["go"], Some(SeedKind::WrittenFn));
+
+    // A bound written twice on one impl parameter with conflicting marks objects.
+    let impl_real_dup = "\
+trait Give[a] { type Out
+  total fn give(x: a) -> Out }
+trait Run[a] { total fn run(x: a) -> Int }
+type Wrap[t] = Wrap(t)
+impl Run[Wrap[a]] where Give[a, Out = total () -> Int], Give[a, Out = () -> Int] {
+  fn run(x) { 1 }
+}
+";
+    assert_objection(impl_real_dup, &["Run.run"], Some(SeedKind::WrittenFn));
+
+    // One equation written twice inside a single bound with differing marks
+    // objects at the function even when unused.
+    for clause in [
+        "Give[a, Out = total () -> Int, Out = () -> Int]",
+        "Give[a, Out = () -> Int, Out = total () -> Int]",
+    ] {
+        let src = format!(
+            "trait Give[a] {{ type Out\n  total fn give(x: a) -> Out }}\ntotal fn f(x: a) -> Int where {clause} {{ 1 }}\n"
+        );
+        assert_objection(&src, &["f"], Some(SeedKind::WrittenFn));
+    }
+
+    // One equation written twice inside a single bound with matching marks is accepted.
+    for clause in [
+        "Give[a, Out = total () -> Int, Out = total () -> Int]",
+        "Give[a, Out = () -> Int, Out = () -> Int]",
+    ] {
+        let src = format!(
+            "trait Give[a] {{ type Out\n  total fn give(x: a) -> Out }}\ntotal fn f(x: a) -> Int where {clause} {{ 1 }}\n"
+        );
+        assert!(
+            check_labels_off(&src).1.is_accepted(),
+            "expected matching repeated equation to be accepted:\n{src}"
+        );
+    }
+}
