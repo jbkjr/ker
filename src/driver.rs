@@ -252,8 +252,9 @@ pub struct Checked {
     /// The verified `ker.caps` pins of its non-reference devices.
     pub device_pins: Vec<crate::device::DevicePin>,
     /// Verdict of the termination pass on this program. `None` when the pass
-    /// was not run because resolution or inference reported an error. No
-    /// command reads this field.
+    /// was not run because an error was reported before it (parsing,
+    /// resolution, foreign policy, inference, `E_DIVERGENCE` from an unsettled
+    /// totality cycle, or cyclic constants). No command reads this field.
     pub termination: Option<termination::CheckResult>,
 }
 

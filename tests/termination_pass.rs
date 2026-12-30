@@ -13576,10 +13576,12 @@ fn allocation_meter_inactive_outside_pass_and_after_too_large() {
     let wait_zero = |stage: &str| {
         assert!(!alloc_meter::is_active_on_thread(), "meter still active on thread: {stage}");
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        while alloc_meter::active_count() != 0 && std::time::Instant::now() < deadline {
+        let mut active = alloc_meter::active_count();
+        while active != 0 && std::time::Instant::now() < deadline {
             std::thread::yield_now();
+            active = alloc_meter::active_count();
         }
-        assert_eq!(alloc_meter::active_count(), 0, "ACTIVE non-zero: {stage}");
+        assert_eq!(active, 0, "ACTIVE non-zero: {stage}");
     };
 
     wait_zero("before check");
