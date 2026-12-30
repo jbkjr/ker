@@ -378,6 +378,26 @@ impl<'a> Clause<'a> {
     }
 }
 
+/// Build the [`Clause`] for `imp`, paired with `scheme` (the impl head's own
+/// scheme or one of its methods' schemes) and `body_vars`.
+pub fn impl_clause<'a>(
+    r: &'a Resolved,
+    t: &'a Typed,
+    imp: ImplId,
+    scheme: &'a Scheme,
+    body_vars: Vec<Ty>,
+    name_span: Span,
+) -> Clause<'a> {
+    Clause {
+        scheme: Some(scheme),
+        written: t.written_where.get(&WhereKey::Impl(imp)).map_or(&[], Vec::as_slice),
+        written_in_gen: true,
+        body_vars,
+        source: Some(r.modules[r.impls[imp.index()].module].source),
+        name_span,
+    }
+}
+
 /// Qualify a settled type appearing in a scheme bound or equation, reading a
 /// bare record row as the record made of it.
 fn qualify_goal_ty(

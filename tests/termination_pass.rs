@@ -12916,7 +12916,7 @@ impl Run[Wrap[a]] where Give[a, Out = total () -> Int], Give[a, Out = () -> Int]
   fn run(x) { 1 }
 }
 ";
-    assert_objection(impl_real_dup, &["Run.run"], Some(SeedKind::WrittenFn));
+    assert_objection(impl_real_dup, &["Run", "Run.run"], Some(SeedKind::WrittenFn));
 
     // One equation written twice inside a single bound with differing marks
     // objects at the function even when unused.
@@ -12943,4 +12943,30 @@ impl Run[Wrap[a]] where Give[a, Out = total () -> Int], Give[a, Out = () -> Int]
             "expected matching repeated equation to be accepted:\n{src}"
         );
     }
+}
+
+#[test]
+fn impl_without_methods_checks_its_where_clause() {
+    // An impl inheriting default methods with conflicting duplicate bounds objects at the impl.
+    let conflicting = "\
+trait Give[a] { type Out
+  total fn give(x: a) -> Out }
+trait Run[a] { total fn run(x: a) -> Int { 1 } }
+type Wrap[t] = Wrap(t)
+impl Run[Wrap[a]] where Give[a, Out = total () -> Int], Give[a, Out = () -> Int] {}
+";
+    assert_objection(conflicting, &["Run"], Some(SeedKind::WrittenFn));
+
+    // Same impl with matching duplicate marks is accepted.
+    let matching = "\
+trait Give[a] { type Out
+  total fn give(x: a) -> Out }
+trait Run[a] { total fn run(x: a) -> Int { 1 } }
+type Wrap[t] = Wrap(t)
+impl Run[Wrap[a]] where Give[a, Out = total () -> Int], Give[a, Out = total () -> Int] {}
+";
+    assert!(
+        check_labels_off(matching).1.is_accepted(),
+        "expected methodless impl with matching marks to be accepted"
+    );
 }

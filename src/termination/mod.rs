@@ -29,7 +29,7 @@ use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{label_base, Kind, Pred, Scheme, Ty, TyCon, DIVERGE};
 
 use goals::{
-    check_proof_nets, meet_goals, read_builtin_assoc, read_impl_assoc, read_impl_head,
+    check_proof_nets, impl_clause, meet_goals, read_builtin_assoc, read_impl_assoc, read_impl_head,
     scheme_goals, scheme_scope_bounds, ty_carries_fn, BoundFrame, Clause, Goal, GoalState,
 };
 use graph::{EdgeWhy, Graph, LoopReach, QId, SeedInfo, SeedKind, SummaryOrigin};
@@ -1102,6 +1102,36 @@ impl<'a> PassCtx<'a> {
         };
 
         let ti = self.r.trait_(tr);
+        // Read the impl's own `where` clause once before walking methods so
+        // clause checks hold whether or not the impl writes any method.
+        {
+            let mut g = Graph::new();
+            let sink = g.fresh();
+            let (_, p_args) = init_decl_params(&head_sc.kinds, Some((sink, imp_def.span)), &mut g);
+            let clause = impl_clause(self.r, self.t, imp.id, head_sc, Vec::new(), imp_def.span);
+            let empty_gen = HashMap::new();
+            let mut clause_ctx = QualCtx {
+                r: self.r,
+                t: self.t,
+                gen_map: &empty_gen,
+                must_finish: sink,
+                source: imp_source,
+                span: imp_def.span,
+                line: imp_line,
+                decl_args: Some(&p_args),
+            };
+            let sg = scheme_goals(&clause, &[], &mut clause_ctx, &mut g)?;
+            if !sg.unproved.is_empty() {
+                meet_goals(sg.unproved, sink, &[], None, &clause_ctx, &mut self.goals, &mut g)?;
+            }
+            let loops = LoopReach::of(&g);
+            let owner = OwnerKind::Impl(ti.name.clone());
+            if let Some(obj) =
+                judge_owner(&loops, &[sink], &owner, imp_source, imp_def.span, self.sources)
+            {
+                self.out.objections.push(obj);
+            }
+        }
         let impl_ctx = ImplDeclCtx {
             r: self.r,
             t: self.t,
