@@ -1730,6 +1730,7 @@ struct CanonTyCtx<'a> {
     subst: &'a Subst,
     vars: HashMap<u32, u32>,
     rigids: HashMap<u32, u32>,
+    base_gens: Option<&'a HashMap<u32, u32>>,
     gens: HashMap<u32, u32>,
 }
 
@@ -1745,6 +1746,14 @@ impl<'a> CanonTyCtx<'a> {
     }
 
     fn gen_idx(&mut self, i: u32) -> u32 {
+        if let Some(base) = self.base_gens {
+            if let Some(&idx) = base.get(&i) {
+                return idx;
+            }
+            let base_len = base.len() as u32;
+            let next = base_len + self.gens.len() as u32;
+            return *self.gens.entry(i).or_insert(next);
+        }
         let next = self.gens.len() as u32;
         *self.gens.entry(i).or_insert(next)
     }
@@ -1852,6 +1861,7 @@ pub(crate) fn canonical_ty_key<'a>(r: &'a Resolved, subst: &'a Subst, ty: &'a Ty
         subst,
         vars: HashMap::new(),
         rigids: HashMap::new(),
+        base_gens: None,
         gens: HashMap::new(),
     };
     ctx.build(ty, false)
@@ -1899,9 +1909,38 @@ pub(crate) struct SchemeGoalOrderKey {
     assoc_val: Option<CanonTy>,
 }
 
-/// Build a canonical key closure for goal entries of `sc`, seeding `Gen`
-/// numbering from `sc.ty` so bounds on distinct parameters of the same trait
-/// keep a stable order independent of `Gen` id assignment.
+/// Whether every `Ty::Gen` reachable in `ty` (after substitution) already has
+/// a number in `numbered`.
+fn all_gens_numbered(subst: &Subst, ty: &Ty, numbered: &HashMap<u32, u32>) -> bool {
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        match resolve_ty(subst, cur) {
+            Ty::Gen(i) => {
+                if !numbered.contains_key(i) {
+                    return false;
+                }
+            }
+            Ty::Var(_) | Ty::Rigid(_) | Ty::RowEmpty | Ty::Error => {}
+            Ty::Con(_, args) | Ty::Tuple(args) => stack.extend(args.iter()),
+            Ty::Fn(ps, ret, row) => {
+                stack.extend(ps.iter());
+                stack.push(ret);
+                stack.push(row);
+            }
+            Ty::Record(row) => stack.push(row),
+            Ty::RowExt(_, args, rest) => {
+                stack.extend(args.iter());
+                stack.push(rest);
+            }
+        }
+    }
+    true
+}
+
+/// Build a canonical key closure for goal entries of `sc`, numbering `Gen`
+/// variables by first appearance in `sc.ty` and then to a fixpoint from
+/// associated-type equations whose subject is fully numbered. Lookups read the
+/// completed table by reference without copying it per bound.
 pub(crate) fn scheme_goal_order_key<'a>(
     r: &'a Resolved,
     t: &'a Typed,
@@ -1912,17 +1951,66 @@ pub(crate) fn scheme_goal_order_key<'a>(
         subst: &t.subst,
         vars: HashMap::new(),
         rigids: HashMap::new(),
+        base_gens: None,
         gens: HashMap::new(),
     };
     let _ = base.build(&sc.ty, false);
-    let base_gens = base.gens;
+    let mut base_gens = base.gens;
+
+    let mut pending: Vec<(TraitId, &Ty, &str, &Ty)> = sc
+        .preds
+        .iter()
+        .filter_map(|pred| match pred {
+            Pred::AssocEq(owner, subj, name, val) => Some((*owner, subj, name.as_str(), val)),
+            _ => None,
+        })
+        .collect();
+    while !pending.is_empty() {
+        let mut ready: Vec<((OwnedModuleKey, String), CanonTy, &str, &Ty)> = Vec::new();
+        let mut still_pending: Vec<(TraitId, &Ty, &str, &Ty)> = Vec::new();
+        for (owner, subj, name, val) in pending {
+            if all_gens_numbered(&t.subst, subj, &base_gens) {
+                let mut ctx = CanonTyCtx {
+                    r,
+                    subst: &t.subst,
+                    vars: HashMap::new(),
+                    rigids: HashMap::new(),
+                    base_gens: Some(&base_gens),
+                    gens: HashMap::new(),
+                };
+                let subj_key = ctx.build(subj, false);
+                ready.push((trait_order_key(r, owner), subj_key, name, val));
+            } else {
+                still_pending.push((owner, subj, name, val));
+            }
+        }
+        if ready.is_empty() {
+            break;
+        }
+        ready.sort_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
+        let mut num_ctx = CanonTyCtx {
+            r,
+            subst: &t.subst,
+            vars: HashMap::new(),
+            rigids: HashMap::new(),
+            base_gens: None,
+            gens: base_gens,
+        };
+        for (_, _, _, val) in ready {
+            let _ = num_ctx.build(val, false);
+        }
+        base_gens = num_ctx.gens;
+        pending = still_pending;
+    }
+
     move |tr, subject, assoc| {
         let mut ctx = CanonTyCtx {
             r,
             subst: &t.subst,
             vars: HashMap::new(),
             rigids: HashMap::new(),
-            gens: base_gens.clone(),
+            base_gens: Some(&base_gens),
+            gens: HashMap::new(),
         };
         let subject = ctx.build(subject, false);
         let (assoc_name, assoc_val) = match assoc {

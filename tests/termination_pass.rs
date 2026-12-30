@@ -11998,6 +11998,57 @@ impl Beta[a] where BetaStep[a] { fn beta(x) { beta_step(x) } }
 }
 
 #[test]
+fn inferred_assoc_output_bounds_are_met_in_canonical_order() {
+    // Associated-type output variables that appear only in scheme predicates
+    // are numbered from their equations before sorting, so same-trait bounds on
+    // two distinct outputs are met in canonical order regardless of definition order.
+    let header = "\
+trait Maker[a] {
+  type Made
+  total fn make(x: a) -> Made
+}
+trait StepTwo[a] { total fn step_two(x: a) -> Int }
+type Wrap[t] = Wrap(t)
+impl Show[Wrap[total () -> Int]] { fn show(x) { \"w\" } }
+type Nest[a] = NLeaf(a) | NStep(Nest[(a, a)])
+type StepOne[t] = StepOne(t)
+impl StepTwo[a] where Show[a] { fn step_two(x) { 1 } }
+impl Show[StepOne[a]] where StepTwo[a] { fn show(x) { \"s\" } }
+type TagA = TagA(Int)
+type TagB = TagB(Int)
+impl Maker[TagA] {
+  type Made = StepOne[Nest[Wrap[total () -> Int]]]
+  fn make(x) { StepOne(NLeaf(Wrap(fn() { 1 }))) }
+}
+impl Maker[TagB] {
+  type Made = Nest[Wrap[total () -> Int]]
+  fn make(x) { NLeaf(Wrap(fn() { 1 })) }
+}
+";
+    let fn_p = "fn p(x, y, n: Int) -> String { if n <= 0 { show(make(x)) } else { q(x, y, n - 1) } }\n";
+    let fn_q = "fn q(x, y, n: Int) -> String { if n <= 0 { show(make(y)) } else { p(x, y, n - 1) } }\n";
+    let caller = "fn run_pair() -> String { p(TagA(1), TagB(1), 1) }\n";
+
+    let run = |src: &str| {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, budget) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        let kinds: Vec<_> = res.unsupported.iter().map(|u| (u.kind, u.line)).collect();
+        (kinds, budget.used)
+    };
+
+    let pq = format!("{header}{fn_p}{fn_q}{caller}");
+    let qp = format!("{header}{fn_q}{fn_p}{caller}");
+    let (kinds_pq, units_pq) = run(&pq);
+    let (kinds_qp, units_qp) = run(&qp);
+    assert_eq!(kinds_pq, vec![("derived_fn_instance", 24)]);
+    assert_eq!(kinds_pq, kinds_qp);
+    assert_eq!(units_pq, units_qp);
+}
+
+#[test]
 fn allocation_budget_small_limit_returns_only_too_large_at_line_one() {
     use ker::termination::graph::Budget;
     use ker::termination::Unsupported;
