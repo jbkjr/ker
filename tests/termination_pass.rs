@@ -11814,6 +11814,95 @@ total fn display_wrap(x: Wrap[() -> Int]) -> String { \"{x}\" }
 }
 
 #[test]
+fn unseen_impl_cache_shares_entries_across_type_variables() {
+    let make = |ring_n: usize, fn_count: usize| {
+        let mut src = String::from(
+            "type Boxed[t] = Boxed(t)\n\
+             impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }\n",
+        );
+        for i in 0..ring_n {
+            let next = (i + 1) % ring_n;
+            src.push_str(&format!(
+                "type Node{i}[t] = End{i} | Link{i}(t, Node{next}[t])\n"
+            ));
+        }
+        for j in 0..fn_count {
+            src.push_str(&format!(
+                "total fn show_node{j}(x: Node0[t]) -> String where Show[t] {{ show(x) }}\n"
+            ));
+        }
+        src
+    };
+    let units = |fn_count: usize| {
+        let src = make(20, fn_count);
+        let front = driver::load("test.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "expected accepted for fn_count={fn_count}, got {res:?}");
+        run.used
+    };
+
+    let used_1 = units(1);
+    let used_30 = units(30);
+    let extra_per_fn = (used_30 - used_1) / 29;
+    assert!(
+        extra_per_fn < 20,
+        "expected cached unseen-impl lookup per function (<20 units/fn), got {extra_per_fn} \
+         (used_1={used_1}, used_30={used_30})"
+    );
+}
+
+#[test]
+fn unseen_impl_search_charges_derived_payload_walk_to_budget() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    let make = |ring_n: usize| {
+        let mut src = String::from(
+            "type Boxed[t] = Boxed(t)\n\
+             impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }\n",
+        );
+        for i in 0..ring_n {
+            let next = (i + 1) % ring_n;
+            src.push_str(&format!(
+                "type Plain{i} = PEnd{i} | PLink{i}(Int, Plain{next})\n"
+            ));
+        }
+        src.push_str("total fn show_plain(x: Plain0) -> String { show(x) }\n");
+        src
+    };
+    let run = |ring_n: usize| {
+        let src = make(ring_n);
+        let front = driver::load("test.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, budget) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "expected accepted for ring_n={ring_n}, got {res:?}");
+        (checked, budget.used)
+    };
+
+    let (_, used_5) = run(5);
+    let (checked_40, used_40) = run(40);
+    assert!(
+        used_40 >= used_5 + 35,
+        "expected derived payload walk to charge each visited node (used_5={used_5}, used_40={used_40})"
+    );
+
+    let tight = termination::check_with_budget(
+        &checked_40.resolved,
+        &checked_40.typed,
+        &checked_40.sources,
+        true,
+        Budget::new(used_5 + 10),
+    );
+    assert_eq!(tight.unsupported, vec![Unsupported::new("too_large", 1)]);
+    assert!(tight.objections.is_empty());
+}
+
+#[test]
 fn allocation_budget_small_limit_returns_only_too_large_at_line_one() {
     use ker::termination::graph::Budget;
     use ker::termination::Unsupported;

@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use crate::ast::{ItemKind, NodeId, TypeExpr};
 use crate::ids::{ImplId, TraitId, TypeId};
-use crate::infer::payload::hides_contents;
+use crate::infer::payload::{hides_contents, Payload, Step};
 use crate::infer::{
     answer, assoc_gives, builtin_assoc, builtin_instance, is_derived_answer, on_parts, shows_with,
     ty_eq_norm, with_supers, Answer, By, ParamFlow, Reach, SiteProof, Typed, WhereKey,
@@ -199,10 +199,16 @@ pub struct GoalState {
     limit: usize,
     /// Shared allocation budget for the pass run.
     budget: Budget,
-    /// Cached answers of unseen-impl reachability per `(tr, ty, proved)`.
+    /// Cached answers of unseen-impl reachability per `(tr, ty, proved)` with
+    /// variables renamed in order of first occurrence. Bounded by `budget.limit()`
+    /// because each miss charges at least one unit in [`search_marked_impls`]
+    /// and entries are inserted only while `!budget.over_limit()`.
     marked_cache: HashMap<(TraitId, Ty, bool), Result<bool, &'static str>>,
-    /// Cached answers of [`standin_may_run_marked_impl`] per `(tr, ty)`; no
-    /// `proved` flag is needed because a stand-in impl's bounds are never proved.
+    /// Cached answers of [`standin_may_run_marked_impl`] per `(tr, ty)` with
+    /// variables renamed in order of first occurrence; no `proved` flag is
+    /// needed because a stand-in impl's bounds are never proved. Bounded by
+    /// `budget.limit()` because each query corresponds to a goal popped in
+    /// [`meet_goals`] and entries are inserted only while `!budget.over_limit()`.
     standin_marked_cache: HashMap<(TraitId, Ty), Result<bool, &'static str>>,
     /// Number of times [`meet_goals`] asked [`answer`] for the contents of a
     /// derived instance.
@@ -287,7 +293,7 @@ impl GoalState {
             return Ok(false);
         }
         let ty_z = zonk_ty(t, ty);
-        let key = (tr, ty_z.clone(), proved);
+        let key = (tr, rename_type_vars(&ty_z), proved);
         if let Some(&cached) = self.marked_cache.get(&key) {
             return cached;
         }
@@ -297,7 +303,8 @@ impl GoalState {
     }
 
     /// Ask whether a stand-in impl may answer `(tr, ty)` in place of `ans`
-    /// once more is known about the type or the trait, caching per `(tr, ty)`.
+    /// once more is known about the type or the trait, caching per `(tr, ty)`
+    /// with variables renamed in order of first occurrence.
     fn standin_may_run_marked(
         &mut self,
         r: &Resolved,
@@ -309,7 +316,7 @@ impl GoalState {
         if self.marked_impls.is_empty() {
             return Ok(false);
         }
-        let key = (tr, ty.clone());
+        let key = (tr, rename_type_vars(ty));
         if let Some(&cached) = self.standin_marked_cache.get(&key) {
             return cached;
         }
@@ -317,6 +324,89 @@ impl GoalState {
         if !self.budget.over_limit() { self.standin_marked_cache.insert(key, res); }
         res
     }
+}
+
+/// Rename `Var`, `Rigid`, and `Gen` variables in `ty` to `0, 1, ...` in order
+/// of first occurrence while keeping each variant distinct.
+///
+/// Used only as a cache key for [`GoalState::marked_cache`] and
+/// [`GoalState::standin_marked_cache`]: the input type is already zonked
+/// through `Typed::subst` (so every remaining `Var` is unbound, and `Rigid` /
+/// `Gen` are never bound there), and every check in `search_marked_impls` and
+/// `standin_may_run_marked_impl` depends only on variable variant and variable
+/// equality within the type, never on numeric variable IDs.
+fn rename_type_vars(ty: &Ty) -> Ty {
+    let mut vars: Vec<u32> = Vec::new();
+    let mut rigids: Vec<u32> = Vec::new();
+    let mut gens: Vec<u32> = Vec::new();
+    let index_of = |list: &mut Vec<u32>, id: u32| -> u32 {
+        if let Some(pos) = list.iter().position(|&x| x == id) {
+            pos as u32
+        } else {
+            let pos = list.len() as u32;
+            list.push(id);
+            pos
+        }
+    };
+    ty.map_vars(&mut |t| match t {
+        Ty::Var(v) => Some(Ty::Var(index_of(&mut vars, *v))),
+        Ty::Rigid(v) => Some(Ty::Rigid(index_of(&mut rigids, *v))),
+        Ty::Gen(v) => Some(Ty::Gen(index_of(&mut gens, *v))),
+        _ => None,
+    })
+}
+
+/// Walk the payload of a derived structural instance `(field_tr, ty)` once,
+/// charging `budget` one unit per visited node and leaving immediately if the
+/// budget runs out.
+///
+/// Collects the same `subs` and `unknown` data types as [`answer`]'s derived
+/// branch, and (when `var_adts` is `Some`) every inner data type reached with
+/// a variable.
+#[allow(clippy::too_many_arguments)]
+fn walk_derived_payload(
+    r: &Resolved,
+    t: &Typed,
+    field_tr: TraitId,
+    ty: &Ty,
+    budget: &Budget,
+    subs: &mut Vec<(TraitId, Ty)>,
+    unknown: &mut HashSet<TypeId>,
+    mut var_adts: Option<&mut HashSet<TypeId>>,
+) -> Result<(), &'static str> {
+    let decls = t.decls(r);
+    let mut w = Payload::new(ty.clone(), ());
+    while let Some(n) = w.next() {
+        if !budget.step() {
+            return Err("too_large");
+        }
+        if n.effect_row {
+            w.step(decls, &n, Step::Over);
+            continue;
+        }
+        if n.approx {
+            if let Ty::Con(TyCon::Adt(u), _) = n.ty {
+                unknown.insert(u);
+            }
+            w.step(decls, &n, Step::Into);
+            continue;
+        }
+        let is_explicit = n.ty != *ty
+            && matches!(n.ty, Ty::Con(TyCon::Adt(_), _))
+            && t.explicit_instance(r, field_tr, &n.ty).is_some();
+        if matches!(n.ty, Ty::Var(_) | Ty::Rigid(_)) || is_explicit {
+            subs.push((field_tr, n.ty.clone()));
+        }
+        if let Some(ref mut adts) = var_adts {
+            if n.ty != *ty && ty_has_var(&n.ty) {
+                if let Ty::Con(TyCon::Adt(u), _) = n.ty {
+                    adts.insert(u);
+                }
+            }
+        }
+        w.step(decls, &n, if is_explicit { Step::Over } else { Step::Into });
+    }
+    Ok(())
 }
 
 /// Which kind of instance answered a goal, without the derived instance's
@@ -1854,6 +1944,28 @@ pub fn goal_proved_in_scope(
         if !ty_has_var(&cur_ty) {
             continue;
         }
+        if is_derived_answer(r, t, cur_tr, &cur_ty) {
+            let mut subs = Vec::new();
+            let mut unknown = HashSet::new();
+            if walk_derived_payload(
+                r,
+                t,
+                shows_with(r, cur_tr),
+                &cur_ty,
+                budget,
+                &mut subs,
+                &mut unknown,
+                None,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            for (st, sty) in subs {
+                work.push_back((st, zonk_ty(t, &sty)));
+            }
+            continue;
+        }
         match answer(r, t, cur_tr, &cur_ty) {
             Some(Answer::Impl(imp, args)) => {
                 for (bt, bty) in impl_scheme_type_goals(t, imp, &args) {
@@ -2049,6 +2161,48 @@ fn search_marked_impls(
             }
         }
         let field_tr = shows_with(r, tr);
+        if is_derived_answer(r, t, tr, &ty) {
+            let mut subs = Vec::new();
+            let mut unknown = HashSet::new();
+            let mut reached_var_adts = HashSet::new();
+            walk_derived_payload(
+                r,
+                t,
+                field_tr,
+                &ty,
+                budget,
+                &mut subs,
+                &mut unknown,
+                Some(&mut reached_var_adts),
+            )?;
+            if !unknown.is_empty()
+                && r.impls.iter().any(|i| {
+                    i.trait_id == Some(field_tr)
+                        && marked.contains(&i.id)
+                        && matches!(
+                            t.impl_heads.get(&i.id).map(|h| &h.ty),
+                            Some(Ty::Con(TyCon::Adt(u), _)) if unknown.contains(u)
+                        )
+                })
+            {
+                return Ok(true);
+            }
+            for (st, sty) in subs {
+                work.push_back((st, zonk_ty(t, &sty), proved));
+            }
+            if enqueue_standins(r, t, marked, tr, &ty, AnswerKind::Derived, &mut work) {
+                return Ok(true);
+            }
+            reached_var_adts.extend(unknown);
+            let mut adts: Vec<TypeId> = reached_var_adts.into_iter().collect();
+            adts.sort_by_key(|&u| (module_key(&r.modules[r.ty(u).module]), r.ty(u).name.as_str()));
+            for u in adts {
+                if enqueue_impls(r, t, marked, field_tr, Some(u), &mut work) {
+                    return Ok(true);
+                }
+            }
+            continue;
+        }
         match answer(r, t, tr, &ty) {
             Some(ans) => match &ans {
                 Answer::Impl(imp, args) => {
@@ -2077,35 +2231,7 @@ fn search_marked_impls(
                         }
                     }
                 }
-                Answer::Derived(imps, subs) => {
-                    for imp in imps {
-                        if marked.contains(imp) {
-                            return Ok(true);
-                        }
-                    }
-                    for (st, sty) in subs {
-                        work.push_back((*st, zonk_ty(t, sty), proved));
-                    }
-                    if enqueue_standins(r, t, marked, tr, &ty, AnswerKind::of(&ans), &mut work) {
-                        return Ok(true);
-                    }
-                    let mut reached_var_adts: HashSet<TypeId> = HashSet::new();
-                    let unknown = t.reach_core(r, field_tr, &ty, true, &mut |x| {
-                        if x != &ty && ty_has_var(x) {
-                            if let Ty::Con(TyCon::Adt(u), _) = x {
-                                reached_var_adts.insert(*u);
-                            }
-                        }
-                    });
-                    reached_var_adts.extend(unknown);
-                    let mut adts: Vec<TypeId> = reached_var_adts.into_iter().collect();
-                    adts.sort_by_key(|&u| (module_key(&r.modules[r.ty(u).module]), r.ty(u).name.as_str()));
-                    for u in adts {
-                        if enqueue_impls(r, t, marked, field_tr, Some(u), &mut work) {
-                            return Ok(true);
-                        }
-                    }
-                }
+                Answer::Derived(..) => {}
             },
             None => {
                 if !proved {

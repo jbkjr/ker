@@ -85,7 +85,7 @@ impl Typed {
     }
 
     /// The user impl of `tr` whose head matches `ty`, if any.
-    pub(super) fn explicit_instance(&self, r: &Resolved, tr: TraitId, ty: &Ty) -> Option<Instance> {
+    pub(crate) fn explicit_instance(&self, r: &Resolved, tr: TraitId, ty: &Ty) -> Option<Instance> {
         let (imp, m) = self.matching_head(r, tr, ty)?;
         let head = &self.impl_heads[&imp];
         let args = m.with_effects(head).into_iter().enumerate().map(|(i, a)| a.unwrap_or_else(|| unmentioned(head, i as u32, ty))).collect();
