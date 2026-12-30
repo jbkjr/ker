@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
+use crate::ast::{RowExpr, TypeExpr};
 use crate::ids::{CtorId, EffectId, OpId};
 use crate::infer::{ParamFlow, Typed, WrittenArg, WrittenRow, WrittenTy};
 use crate::resolve::Resolved;
@@ -654,6 +655,58 @@ pub fn is_ignored_effect_label(r: &Resolved, label: &str) -> bool {
     base == DIVERGE || base == FOREIGN_UNSYNC || base == local_state_base
 }
 
+/// Split `row` into its non-ignored effect labels (dropping `Diverge`,
+/// `Foreign~unsync`, and captured-`var` local state) and its tail.
+fn non_ignored_row_parts(r: &Resolved, row: &Ty) -> (Vec<(String, Vec<Ty>)>, Ty) {
+    let (mut labels, tail) = row.row_parts();
+    labels.retain(|(l, _)| !is_ignored_effect_label(r, l));
+    (labels, tail)
+}
+
+/// How a written effect row's labels must line up with a typed row's labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowFit {
+    /// An impl method's written row against its trait's declared row: the
+    /// trait's row carries only its declared labels (never labels solved onto
+    /// an open tail), so the label count must be exact even when the written
+    /// row is open.
+    ImplExact,
+    /// A written row on a function, declaration, or nested function type: an
+    /// open tail may have been solved to additional labels, so the written
+    /// labels need only match a leading prefix of the typed row.
+    NestedPrefix,
+}
+
+/// Check that `wr`'s labels match `labels` in count, name, and argument arity
+/// under `fit`.
+fn written_row_header_matches(
+    labels: &[(String, Vec<Ty>)],
+    wr: &WrittenRow,
+    fit: RowFit,
+) -> bool {
+    let len_ok = match fit {
+        RowFit::ImplExact => labels.len() == wr.labels.len(),
+        RowFit::NestedPrefix => {
+            labels.len() >= wr.labels.len()
+                && (wr.tail.is_some() || labels.len() == wr.labels.len())
+        }
+    };
+    len_ok
+        && labels
+            .iter()
+            .zip(&wr.labels)
+            .all(|((l, args), (wl, wargs))| l == wl && args.len() == wargs.len())
+}
+
+fn is_written_unit(wty: &WrittenTy) -> bool {
+    matches!(wty, WrittenTy::Con(TyCon::Unit, _))
+        || matches!(wty, WrittenTy::Tuple(ws) if ws.is_empty())
+}
+
+fn is_ty_unit(ty: &Ty) -> bool {
+    matches!(ty, Ty::Con(TyCon::Unit, _)) || matches!(ty, Ty::Tuple(ts) if ts.is_empty())
+}
+
 /// Read an effect row into its unnamed labels with arguments and its row
 /// variable.
 ///
@@ -674,19 +727,10 @@ pub fn qualify_effect_row(
     ctx: &mut QualCtx<'_>,
     g: &mut Graph,
 ) -> Result<ERow, Unsupported> {
-    let (mut labels, tail) = row.row_parts();
-    labels.retain(|(l, _)| !is_ignored_effect_label(ctx.r, l));
+    let (labels, tail) = non_ignored_row_parts(ctx.r, row);
 
     if let Some(wr) = written {
-        if labels.len() < wr.labels.len() {
-            return Err(Unsupported::new("written_shape_mismatch", ctx.line));
-        }
-        for ((l, args), (wl, wargs)) in labels.iter().zip(&wr.labels) {
-            if l != wl || args.len() != wargs.len() {
-                return Err(Unsupported::new("written_shape_mismatch", ctx.line));
-            }
-        }
-        if wr.tail.is_none() && labels.len() > wr.labels.len() {
+        if !written_row_header_matches(&labels, wr, RowFit::NestedPrefix) {
             return Err(Unsupported::new("written_shape_mismatch", ctx.line));
         }
     }
@@ -713,11 +757,269 @@ pub fn qualify_effect_row(
             elabels.extend(brought.labels.iter().cloned());
             brought.tail
         }
-        Ty::Gen(_) | Ty::Var(_) | Ty::Rigid(_) => ctx.param_index(&tail),
+        Ty::Gen(_) | Ty::Var(_) | Ty::Rigid(_) => {
+            // A closed written row on an impl method leaves out its trait's
+            // open tail, matching `owner_is_closed`.
+            if written.is_some_and(|wr| wr.tail.is_none()) {
+                None
+            } else {
+                ctx.param_index(&tail)
+            }
+        }
         _ => return Err(Unsupported::new("malformed_effect_row", ctx.line)),
     };
 
     Ok(ERow { labels: elabels, tail: qtail })
+}
+
+/// Whether `rw` contains a written `_` placeholder (`TypeExpr::Infer`) of
+/// either type or row kind. Aliases are lowered in `Mode::Fixed`, which forbids
+/// `_`, so every `_` written in a checked impl method's row appears in `rw`.
+fn row_expr_has_infer(rw: &RowExpr) -> bool {
+    fn ty_has_infer(te: &TypeExpr) -> bool {
+        match te {
+            TypeExpr::Infer(_) => true,
+            TypeExpr::Named { args, .. } => args.iter().any(ty_has_infer),
+            TypeExpr::Tuple(items, _) => items.iter().any(ty_has_infer),
+            TypeExpr::Fn { params, ret, row, .. } => {
+                params.iter().any(ty_has_infer)
+                    || ty_has_infer(ret)
+                    || row.as_ref().is_some_and(row_expr_has_infer)
+            }
+            TypeExpr::Record { fields, rest, .. } => {
+                rest.as_deref() == Some("_") || fields.iter().any(|(_, t)| ty_has_infer(t))
+            }
+            TypeExpr::Var(_, _) | TypeExpr::Nat(_, _) => false,
+        }
+    }
+    rw.rest.as_deref() == Some("_")
+        || rw.labels.iter().any(|l| {
+            l.args.iter().any(ty_has_infer) || l.instance.as_ref().is_some_and(ty_has_infer)
+        })
+}
+
+/// Whether any label paired with a written prefix of length `written_len`
+/// shares its effect name and erased argument [`identity`] (marks and effect
+/// rows left out) with another label of `labels`.
+fn written_label_has_duplicate_identity(
+    t: &Typed,
+    labels: &[(String, Vec<Ty>)],
+    written_len: usize,
+) -> bool {
+    if written_len == 0 {
+        return false;
+    }
+    let mut counts: HashMap<(&str, Vec<Ty>), usize> = HashMap::with_capacity(labels.len());
+    let keys: Vec<(&str, Vec<Ty>)> = labels
+        .iter()
+        .map(|(l, args)| {
+            let key = (l.as_str(), args.iter().map(|a| identity(&zonk_ty(t, a))).collect());
+            *counts.entry(key.clone()).or_default() += 1;
+            key
+        })
+        .collect();
+    keys[..written_len].iter().any(|k| counts[k] > 1)
+}
+
+/// Whether an impl method's written row `wr` (parsed from `row_expr`) can be
+/// laid over its trait's declared row `row` position by position.
+///
+/// The pairing rules for an impl method's written row:
+/// - **Exact labels:** `RowFit::ImplExact` requires equal non-ignored label
+///   counts even when `wr.tail.is_some()`, with matching names and argument
+///   types at every position.
+/// - **Open tail:** an impl method may leave out its trait's open tail (`wr.tail`
+///   is `None`), because the body then performs none of the tail's effects and
+///   no label is paired wrongly; `qualify_effect_row` drops the tail to match
+///   `owner_is_closed`. When `wr.tail` is `Some`, its zonked [`identity`] must
+///   match `row`'s tail.
+/// - **No written `_`:** any `_` placeholder of type or row kind in `row_expr`
+///   (`row_expr_has_infer`) or `wr` (`WrittenTy::Infer`) is refused, because
+///   inference can settle `_` differently when marks are absent.
+/// - **No repeated effect with equal erased arguments:** if a row (the method's
+///   row or any row written inside its arguments) names one effect more than
+///   once with arguments that share the same [`identity`] (marks and effect
+///   rows left out), the fit is refused even when the written labels are
+///   identical as written, because inference keeps every trait copy that a
+///   written label matches and the pass cannot tell which written label stood
+///   for which trait label. Labels of one effect whose arguments differ in more
+///   than marks and rows (such as `Ask[Int]` and `Ask[Bool]`) have distinct
+///   identities and are accepted.
+///
+/// A plain `fn`'s own row needs none of this: its scheme row is lowered
+/// directly from its own `f.row` in the exact order written, never filtered or
+/// reordered against a separate trait declaration.
+pub fn written_row_matches_exact(
+    r: &Resolved,
+    t: &Typed,
+    row: &Ty,
+    wr: &WrittenRow,
+    row_expr: Option<&RowExpr>,
+) -> bool {
+    if row_expr.is_some_and(row_expr_has_infer) {
+        return false;
+    }
+    let zrow = zonk_ty(t, row);
+    let (labels, tail) = non_ignored_row_parts(r, &zrow);
+    if !written_row_header_matches(&labels, wr, RowFit::ImplExact) {
+        return false;
+    }
+    if written_label_has_duplicate_identity(t, &labels, wr.labels.len()) {
+        return false;
+    }
+    for ((_, args), (_, wargs)) in labels.iter().zip(&wr.labels) {
+        if !args.iter().zip(wargs).all(|(a, wa)| written_arg_matches_ty(r, t, a, wa)) {
+            return false;
+        }
+    }
+    if let Some(wtail) = &wr.tail {
+        let ztail = zonk_ty(t, wtail);
+        if ztail.has_error() || identity(&ztail) != identity(&tail) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Check a written row nested inside a function type against its typed row
+/// under `RowFit::NestedPrefix`.
+///
+/// Unlike an impl method's outer row against its trait declaration, a nested
+/// open function row may have had additional labels solved onto its tail during
+/// inference; those trailing labels carry no written marks and are permitted,
+/// while every written prefix label must match in name, arity, and argument
+/// types, and no written prefix label may share its effect name and erased
+/// argument [`identity`] with another label of the row.
+fn written_row_matches_prefix(r: &Resolved, t: &Typed, row: &Ty, wr: &WrittenRow) -> bool {
+    let zrow = zonk_ty(t, row);
+    let (labels, _) = non_ignored_row_parts(r, &zrow);
+    if !written_row_header_matches(&labels, wr, RowFit::NestedPrefix) {
+        return false;
+    }
+    if written_label_has_duplicate_identity(t, &labels, wr.labels.len()) {
+        return false;
+    }
+    labels
+        .iter()
+        .zip(&wr.labels)
+        .all(|((_, args), (_, wargs))| {
+            args.iter().zip(wargs).all(|(a, wa)| written_arg_matches_ty(r, t, a, wa))
+        })
+}
+
+/// Check that a single written type or row argument `warg` stands for `ty`.
+///
+/// `WrittenArg::Ty` checks structurally via [`written_ty_matches_ty`].
+/// `WrittenArg::Row` compares by zonked [`identity`]: `identity` erases effect
+/// labels on function types and effect rows while preserving type/row variables
+/// and sorted record fields, which tells row-variable arguments apart (a
+/// written `_` of row kind is already refused by [`row_expr_has_infer`]) but
+/// cannot tell marks apart (enforced by [`written_label_has_duplicate_identity`]
+/// on the enclosing row).
+fn written_arg_matches_ty(r: &Resolved, t: &Typed, ty: &Ty, warg: &WrittenArg) -> bool {
+    match warg {
+        WrittenArg::Ty(wty) => written_ty_matches_ty(r, t, ty, wty),
+        WrittenArg::Row(wt) => {
+            let zw = zonk_ty(t, wt);
+            let zt = zonk_ty(t, ty);
+            !zw.has_error() && !zt.has_error() && identity(&zw) == identity(&zt)
+        }
+    }
+}
+
+/// Check that a written type `wty` stands for `ty` in an impl method's effect
+/// label argument.
+///
+/// - `WrittenTy::Infer` (`_`) is refused because `_` records no type or
+///   variable, so the pass cannot tell which label of a row it matches.
+/// - `WrittenTy::Var` and `WrittenTy::Opaque` compare by zonked [`identity`]:
+///   `identity` leaves out function effects and marks while keeping constructors,
+///   variables, and record fields, which tells distinct type arguments apart
+///   (such as `b` vs `c`) without reading marks; duplicate labels with equal
+///   erased arguments are refused at every row level by
+///   [`written_label_has_duplicate_identity`].
+/// - `WrittenTy::Fn` checks parameters, result, and its nested row via
+///   [`written_row_matches_prefix`] (or an empty non-ignored row when no `!`
+///   clause was written).
+fn written_ty_matches_ty(r: &Resolved, t: &Typed, ty: &Ty, wty: &WrittenTy) -> bool {
+    let zt = zonk_ty(t, ty);
+    if zt.has_error() {
+        return false;
+    }
+    match wty {
+        WrittenTy::Var(wt) | WrittenTy::Opaque(wt) => {
+            let zw = zonk_ty(t, wt);
+            !zw.has_error() && identity(&zw) == identity(&zt)
+        }
+        WrittenTy::Infer => false,
+        w if is_written_unit(w) => is_ty_unit(&zt),
+        WrittenTy::Tuple(ws) => match &zt {
+            Ty::Tuple(ts) if ts.len() == ws.len() => {
+                ts.iter().zip(ws).all(|(a, b)| written_ty_matches_ty(r, t, a, b))
+            }
+            _ => false,
+        },
+        WrittenTy::Con(wc, wargs) => match &zt {
+            Ty::Con(c, args) if c == wc && args.len() == wargs.len() => {
+                args.iter().zip(wargs).all(|(a, wa)| written_arg_matches_ty(r, t, a, wa))
+            }
+            _ => false,
+        },
+        WrittenTy::Fn { params: wp, ret: wr, row: wrow, .. } => match &zt {
+            Ty::Fn(ps, rt, row) if ps.len() == wp.len() => {
+                if !ps.iter().zip(wp).all(|(p, wp)| written_ty_matches_ty(r, t, p, wp)) {
+                    return false;
+                }
+                if !written_ty_matches_ty(r, t, rt, wr) {
+                    return false;
+                }
+                match wrow {
+                    Some(wr_inner) => written_row_matches_prefix(r, t, row, wr_inner),
+                    None => {
+                        let zrow = zonk_ty(t, row);
+                        let (labels, tail) = non_ignored_row_parts(r, &zrow);
+                        labels.is_empty() && matches!(tail, Ty::RowEmpty)
+                    }
+                }
+            }
+            _ => false,
+        },
+        WrittenTy::Record { fields, rest } => match &zt {
+            Ty::Record(row) => {
+                let (rlabels, rtail) = row.row_parts();
+                let mut rmap: HashMap<&str, &Ty> = HashMap::with_capacity(rlabels.len());
+                for (label, args) in &rlabels {
+                    if args.len() != 1 || rmap.insert(label.as_str(), &args[0]).is_some() {
+                        return false;
+                    }
+                }
+                for (name, wft) in fields {
+                    let key = field_label(name);
+                    let Some(ft) = rmap.remove(key.as_str()) else {
+                        return false;
+                    };
+                    if !written_ty_matches_ty(r, t, ft, wft) {
+                        return false;
+                    }
+                }
+                match rest {
+                    None => rmap.is_empty() && matches!(rtail, Ty::RowEmpty),
+                    Some(wrest) => {
+                        let zw = zonk_ty(t, wrest);
+                        if zw.has_error() {
+                            return false;
+                        }
+                        let mut rem = rtail;
+                        for (label, ft) in rmap {
+                            rem = Ty::RowExt(label.to_string(), vec![ft.clone()], Box::new(rem));
+                        }
+                        identity(&zw) == identity(&rem)
+                    }
+                }
+            }
+            _ => false,
+        },
+    }
 }
 
 /// What a list of type arguments belongs to.
@@ -878,11 +1180,10 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
         }
         Ty::Tuple(items) => {
             if items.is_empty() {
-                match written {
-                    None | Some(WrittenTy::Con(TyCon::Unit, _)) => return Ok(QTy::Plain),
-                    Some(WrittenTy::Tuple(ws)) if ws.is_empty() => return Ok(QTy::Plain),
-                    _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
+                if written.is_none_or(is_written_unit) {
+                    return Ok(QTy::Plain);
                 }
+                return Err(Unsupported::new("written_shape_mismatch", ctx.line));
             }
             let witems = match written {
                 None => None,
@@ -945,11 +1246,13 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
             Ok(QTy::Fn { params: qparams, ret: Box::new(qret), own, row: qrow })
         }
         Ty::Con(con, args) => match con {
-            TyCon::Unit => match written {
-                None | Some(WrittenTy::Con(TyCon::Unit, _)) => Ok(QTy::Plain),
-                Some(WrittenTy::Tuple(ws)) if ws.is_empty() => Ok(QTy::Plain),
-                _ => Err(Unsupported::new("written_shape_mismatch", ctx.line)),
-            },
+            TyCon::Unit => {
+                if written.is_none_or(is_written_unit) {
+                    Ok(QTy::Plain)
+                } else {
+                    Err(Unsupported::new("written_shape_mismatch", ctx.line))
+                }
+            }
             TyCon::Int
             | TyCon::Float
             | TyCon::I8

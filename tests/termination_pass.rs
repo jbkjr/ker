@@ -10373,25 +10373,25 @@ fn inherited_associated_type_is_read_from_owner_impl() {
 }
 
 #[test]
-fn a_written_row_is_read_only_on_an_impl_method_that_writes_total() {
-    // An impl method that writes an effect row without `total` reports
-    // `impl_method_written_row`.
+fn a_written_row_is_read_on_every_impl_method() {
+    // An impl method that writes an effect row without `total` has its written
+    // row read and its marks enforced, the same as one that writes `total`.
     let by_trait_throw = "\
 fn spin() -> Int { while false {}; 1 }
 trait Pf[a] { total fn pf(x: a) -> Int ! Throw[() -> Int] }
 impl Pf[Int] { fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
 ";
-    assert_eq!(reports(by_trait_throw), [("impl_method_written_row", 3)]);
+    assert_objection(by_trait_throw, &["Pf.pf"], Some(SeedKind::While));
 
     let plain_trait_throw = "\
 fn spin() -> Int { while false {}; 1 }
 trait Pf[a] { fn pf(x: a) -> Int ! Throw[() -> Int] }
 impl Pf[Int] { fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
 ";
-    assert_eq!(reports(plain_trait_throw), [("impl_method_written_row", 3)]);
+    assert_objection(plain_trait_throw, &["Pf.pf"], Some(SeedKind::While));
 
     // When the impl method writes `total`, the marks of its written row are
-    // enforced.
+    // enforced as well.
     let written_total_throw = "\
 fn spin() -> Int { while false {}; 1 }
 trait Pf[a] { fn pf(x: a) -> Int ! Throw[() -> Int] }
@@ -10411,13 +10411,188 @@ impl Pf[Int] { total fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
 trait Run[a] { total fn run(x: a) -> Int }
 impl Run[Int] { fn run(x) -> Int ! {Diverge} { x } }
 ";
-    assert_eq!(reports(by_trait_diverge), [("impl_method_written_row", 2)]);
+    assert_objection(by_trait_diverge, &["Run.run"], Some(SeedKind::WrittenDiverge));
 
     let written_total_diverge = "\
 trait Run[a] { total fn run(x: a) -> Int }
 impl Run[Int] { total fn run(x) -> Int ! {Diverge} { x } }
 ";
     assert_objection(written_total_diverge, &["Run.run"], Some(SeedKind::WrittenDiverge));
+}
+
+#[test]
+fn plain_impl_method_with_open_row_and_callback() {
+    // A plain impl of a trait's `total fn` that writes the trait's `! e` and
+    // calls its callback is an open total owner and is accepted.
+    let open_ok = "\
+trait Apply[a] { total fn apply(x: a, k: () -> Int ! e) -> Int ! e }
+impl Apply[Int] { fn apply(x: Int, k: () -> Int ! e) -> Int ! e { k() } }
+";
+    let (_, s) = check_labels_off(open_ok);
+    assert!(s.is_accepted(), "{s:?}");
+
+    // Handing a looping callback to it from a closed `total fn go` names `go`.
+    let caller_loops = "\
+fn spin() -> Int { while false {}; 1 }
+trait Apply[a] { total fn apply(x: a, k: () -> Int ! e) -> Int ! e }
+impl Apply[Int] { fn apply(x: Int, k: () -> Int ! e) -> Int ! e { k() } }
+total fn go() -> Int { apply(1, spin) }
+";
+    assert_objection(caller_loops, &["go"], Some(SeedKind::While));
+}
+
+#[test]
+fn plain_impl_method_accepts_finishing_throw_under_total_label_mark() {
+    // A plain impl method whose written row marks a function type inside a
+    // label as `total` accepts a finishing throw.
+    let finishing = "\
+trait Emit[a] { fn emit(x: a) -> Int ! Throw[total () -> Int] }
+impl Emit[Int] { fn emit(x: Int) -> Int ! Throw[total () -> Int] { throw(fn() { x }) } }
+";
+    let (_, s) = check_labels_off(finishing);
+    assert!(s.is_accepted(), "{s:?}");
+}
+
+#[test]
+fn impl_method_written_row_rejects_repeated_effect_with_equal_erased_arguments() {
+    // Two labels of the same effect whose arguments match once marks and
+    // effect rows are left out report `written_shape_mismatch`, whether
+    // swapped, in the trait's order, identical as written, repeating one copy
+    // of a pair, or nested inside a function type's row.
+    let swapped_plain = "\
+effect Emit[f] { emit(cb: f) -> Int }
+trait Dual[a] { total fn run(x: a) -> Int ! {Emit[total () -> Int], Emit[() -> Int]} }
+impl Dual[Int] { fn run(x: Int) -> Int ! {Emit[() -> Int], Emit[total () -> Int]} { 1 } }
+";
+    assert_eq!(reports(swapped_plain), [("written_shape_mismatch", 3)]);
+
+    let swapped_total = "\
+effect Emit[f] { emit(cb: f) -> Int }
+trait Dual[a] { total fn run(x: a) -> Int ! {Emit[total () -> Int], Emit[() -> Int]} }
+impl Dual[Int] { total fn run(x: Int) -> Int ! {Emit[() -> Int], Emit[total () -> Int]} { 1 } }
+";
+    assert_eq!(reports(swapped_total), [("written_shape_mismatch", 3)]);
+
+    let same_order_mixed = "\
+effect Emit[f] { emit(cb: f) -> Int }
+trait Dual[a] { total fn run(x: a) -> Int ! {Emit[total () -> Int], Emit[() -> Int]} }
+impl Dual[Int] { fn run(x: Int) -> Int ! {Emit[total () -> Int], Emit[() -> Int]} { 1 } }
+";
+    assert_eq!(reports(same_order_mixed), [("written_shape_mismatch", 3)]);
+
+    let identical_labels = "\
+effect Emit[f] { emit(cb: f) -> Int }
+trait Dual[a] { total fn run(x: a) -> Int ! {Emit[total () -> Int], Emit[total () -> Int]} }
+impl Dual[Int] { fn run(x: Int) -> Int ! {Emit[total () -> Int], Emit[total () -> Int]} { 1 } }
+";
+    assert_eq!(reports(identical_labels), [("written_shape_mismatch", 3)]);
+
+    let repeat_one_of_two = "\
+effect Emit[f] { emit(cb: f) -> Int }
+trait Dual[a] { total fn run(x: a) -> Int ! {Emit[total () -> Int], Emit[() -> Int]} }
+impl Dual[Int] { fn run(x: Int) -> Int ! {Emit[() -> Int], Emit[() -> Int]} { 1 } }
+";
+    assert_eq!(reports(repeat_one_of_two), [("written_shape_mismatch", 3)]);
+
+    let nested_tuple = "\
+effect Emit[f] { emit(cb: f) -> Int }
+trait Dual[a] { total fn run(x: a) -> Int ! {Emit[(total () -> Int, Int)], Emit[(() -> Int, Int)]} }
+impl Dual[Int] { fn run(x: Int) -> Int ! {Emit[(() -> Int, Int)], Emit[(total () -> Int, Int)]} { 1 } }
+";
+    assert_eq!(reports(nested_tuple), [("written_shape_mismatch", 3)]);
+
+    let nested_row = "\
+effect Emit[f] { emit(cb: f) -> Int }
+effect Outer[f] { outer(cb: f) -> Int }
+trait Wrap[a] { total fn run(x: a) -> Int ! {Outer[() -> Int ! {Emit[total () -> Int], Emit[() -> Int]}]} }
+impl Wrap[Int] { fn run(x: Int) -> Int ! {Outer[() -> Int ! {Emit[total () -> Int], Emit[() -> Int]}]} { 1 } }
+";
+    assert_eq!(reports(nested_row), [("written_shape_mismatch", 4)]);
+
+    // Two labels of one effect whose arguments differ in more than marks and
+    // effect rows are distinct and accepted.
+    let distinct_args = "\
+effect Ask[t] { ask() -> t }
+trait Both[a] { total fn run(x: a) -> Int ! {Ask[Int], Ask[Bool]} }
+impl Both[Int] { fn run(x: Int) -> Int ! {Ask[Int], Ask[Bool]} { 1 } }
+";
+    let (_, s) = check_labels_off(distinct_args);
+    assert!(s.is_accepted(), "{s:?}");
+}
+
+#[test]
+fn impl_method_written_row_rejects_infer_row_arg_and_accepts_closed_under_open() {
+    // A written `_` of row kind in a single-label impl method row reports
+    // `written_shape_mismatch`.
+    let infer_row_arg = "\
+type Job[e] = Job(() -> Int ! e)
+effect RunJob[j] { run_job(j: j) -> Int }
+trait Single[a] { total fn run(x: a, j: Job[e]) -> Int ! {RunJob[Job[e]]} }
+impl Single[Int] { fn run(x: Int, j: Job[e]) -> Int ! {RunJob[Job[_]]} { 1 } }
+";
+    assert_eq!(reports(infer_row_arg), [("written_shape_mismatch", 4)]);
+
+    // A closed written row under an open trait row with matching labels is
+    // accepted (and closed against loops).
+    let closed_under_open = "\
+effect E1 { op1() -> Int }
+trait Open[a] { total fn run(x: a) -> Int ! {E1 | e} }
+impl Open[Int] { fn run(x: Int) -> Int ! {E1} { op1() } }
+";
+    let (_, s) = check_labels_off(closed_under_open);
+    assert!(s.is_accepted(), "{s:?}");
+}
+
+#[test]
+fn impl_method_written_row_differing_from_trait_reports_shape_mismatch() {
+    // An effect left out of a closed or open row reports `written_shape_mismatch`.
+    let left_out_closed = "\
+effect E1 { op1() -> Int }
+effect E2 { op2() -> Int }
+trait Both[a] { total fn run(x: a) -> Int ! {E1, E2} }
+impl Both[Int] { fn run(x: Int) -> Int ! {E1} { op1() } }
+";
+    assert_eq!(reports(left_out_closed), [("written_shape_mismatch", 4)]);
+
+    let left_out_open = "\
+effect E1 { op1() -> Int }
+effect E2 { op2() -> Int }
+trait Both[a] { total fn run(x: a) -> Int ! {E1, E2 | e} }
+impl Both[Int] { fn run(x: Int) -> Int ! {E1 | e} { op1() } }
+";
+    assert_eq!(reports(left_out_open), [("written_shape_mismatch", 4)]);
+
+    // Effects written in another order report `written_shape_mismatch`, both for
+    // distinct effect names and for same-named labels with swapped type arguments.
+    let reordered_names = "\
+effect E1 { op1() -> Int }
+effect E2 { op2() -> Int }
+trait Both[a] { total fn run(x: a) -> Int ! {E1, E2} }
+impl Both[Int] { fn run(x: Int) -> Int ! {E2, E1} { op1() + op2() } }
+";
+    assert_eq!(reports(reordered_names), [("written_shape_mismatch", 4)]);
+
+    let reordered_same_name = "\
+effect Call[f] { call(cb: f) -> Int }
+trait Pair[a] { total fn run(x: a, y: b, z: c) -> Int ! {Call[total () -> b], Call[() -> c]} }
+impl Pair[Int] { fn run(x: Int, y: b, z: c) -> Int ! {Call[() -> c], Call[total () -> b]} { call(fn() { y }) } }
+";
+    assert_eq!(reports(reordered_same_name), [("written_shape_mismatch", 3)]);
+
+    // An effect named twice reports `written_shape_mismatch`.
+    let repeated = "\
+effect E1 { op1() -> Int }
+trait Once[a] { total fn run(x: a) -> Int ! {E1} }
+impl Once[Int] { fn run(x: Int) -> Int ! {E1, E1} { op1() } }
+";
+    assert_eq!(reports(repeated), [("written_shape_mismatch", 3)]);
+
+    let repeated_dropping_other = "\
+effect Call[f] { call(cb: f) -> Int }
+trait Pair[a] { total fn run(x: a, y: b, z: c) -> Int ! {Call[() -> b], Call[() -> c]} }
+impl Pair[Int] { fn run(x: Int, y: b, z: c) -> Int ! {Call[() -> b], Call[() -> b]} { call(fn() { y }) } }
+";
+    assert_eq!(reports(repeated_dropping_other), [("written_shape_mismatch", 3)]);
 }
 
 #[test]
