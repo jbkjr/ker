@@ -170,8 +170,10 @@ struct BudgetInner {
 /// binary on the same file always gives the same counts, while definition order
 /// can move both byte counts slightly (for example, local callables solved in a
 /// different round order can change temporary container growth and peak live
-/// memory). Every honest program stays at or under one eighth of each of the
-/// three limits, so only a synthetic program can approach one.
+/// memory). At today's constants (`8` units, `4096` requested bytes, and `512`
+/// live bytes per type node), honest programs stay under a fifth of the unit
+/// limit and well below each byte limit, so only a synthetic program can
+/// approach one.
 #[derive(Clone, Debug)]
 pub struct Budget(Rc<BudgetInner>);
 

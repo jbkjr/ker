@@ -11745,7 +11745,7 @@ fn main() -> Int { 0 }
 }
 
 #[test]
-fn derived_goals_across_type_var_ring_do_not_walk_answer_contents() {
+fn derived_goals_across_type_var_ring_stay_within_unit_and_byte_bounds() {
     let ring = |n: usize| {
         let mut src = String::from(
             "type Boxed[t] = Boxed(t)\n\
@@ -11766,21 +11766,23 @@ fn derived_goals_across_type_var_ring_do_not_walk_answer_contents() {
         let front = driver::load("test.ker", &src, &driver::no_loader);
         let checked = driver::check_labels_off(front);
         assert!(checked.ok(), "{}", checked.render());
-        let (res, walks) = termination::check_derived_answer_walks(
-            &checked.resolved,
-            &checked.typed,
-            &checked.sources,
-            true,
-        );
+        let (res, budget) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
         assert!(res.is_accepted(), "expected ring({n}) accepted, got {res:?}");
-        walks
+        (budget.used, budget.requested)
     };
 
-    let walks_20 = run(20);
-    let walks_40 = run(40);
+    let (units_20, req_20) = run(20);
+    let (units_40, req_40) = run(40);
+    assert!(units_20 > 0 && req_20 > 0);
+    // `n` functions each walk an `n`-type ring (`O(n^2)` total, ~4x when `n` doubles).
     assert!(
-        walks_40 * 2 <= walks_20 * 5,
-        "derived answer walks grew super-linearly: n=20 -> {walks_20}, n=40 -> {walks_40}"
+        units_40 <= units_20 * 5,
+        "ring units grew past quadratic: n=20 -> {units_20}, n=40 -> {units_40}"
+    );
+    assert!(
+        req_40 <= req_20 * 5,
+        "ring requested bytes grew past quadratic: n=20 -> {req_20}, n=40 -> {req_40}"
     );
 }
 
@@ -16284,7 +16286,7 @@ fn allocation_budget_final_read_catches_late_allocations() {
 
     // Many objections ensure `out.objections.sort_by` allocates after the
     // interior `pass.budget.over_limit()` check, so setting `limit_requested`
-    // to `full - 1` relies on the final read in `check_with_budget_and_counts`.
+    // to `full - 1` relies on the final read in `check_with_budget`.
     let mut src = String::new();
     for i in 0..48 {
         src.push_str(&format!("total fn f{i:02}() -> Int {{ while false {{}}; {i} }}\n"));

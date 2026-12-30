@@ -50,7 +50,11 @@ fn record_alloc(st: &LocalState, size: usize) {
 
 #[cold]
 #[inline(never)]
+// SAFETY: `layout` is forwarded unchanged to `System::alloc`, so the caller's
+// contract is `GlobalAlloc::alloc`'s; `LOCAL` has a `const` initializer and no
+// destructor, so `LOCAL.with` cannot allocate through Rust or panic.
 unsafe fn alloc_counted(layout: Layout) -> *mut u8 {
+    // SAFETY: Caller upholds `GlobalAlloc::alloc`'s contract for `layout`.
     let ptr = unsafe { System.alloc(layout) };
     if !ptr.is_null() {
         LOCAL.with(|st| record_alloc(st, layout.size()));
@@ -60,7 +64,11 @@ unsafe fn alloc_counted(layout: Layout) -> *mut u8 {
 
 #[cold]
 #[inline(never)]
+// SAFETY: `layout` is forwarded unchanged to `System::alloc_zeroed`, so the
+// caller's contract is `GlobalAlloc::alloc_zeroed`'s; `LOCAL` has a `const`
+// initializer and no destructor, so `LOCAL.with` cannot allocate or panic.
 unsafe fn alloc_zeroed_counted(layout: Layout) -> *mut u8 {
+    // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed`'s contract for `layout`.
     let ptr = unsafe { System.alloc_zeroed(layout) };
     if !ptr.is_null() {
         LOCAL.with(|st| record_alloc(st, layout.size()));
@@ -70,7 +78,11 @@ unsafe fn alloc_zeroed_counted(layout: Layout) -> *mut u8 {
 
 #[cold]
 #[inline(never)]
+// SAFETY: `ptr` and `layout` are forwarded unchanged to `System::dealloc`, so
+// the caller's contract is `GlobalAlloc::dealloc`'s; `LOCAL` has a `const`
+// initializer and no destructor, so `LOCAL.with` cannot allocate or panic.
 unsafe fn dealloc_counted(ptr: *mut u8, layout: Layout) {
+    // SAFETY: Caller upholds `GlobalAlloc::dealloc`'s contract for `ptr` and `layout`.
     unsafe { System.dealloc(ptr, layout) };
     let size = layout.size() as i64;
     LOCAL.with(|st| {
@@ -82,7 +94,12 @@ unsafe fn dealloc_counted(ptr: *mut u8, layout: Layout) {
 
 #[cold]
 #[inline(never)]
+// SAFETY: `ptr`, `layout`, and `new_size` are forwarded unchanged to
+// `System::realloc`, so the caller's contract is `GlobalAlloc::realloc`'s;
+// `LOCAL` has a `const` initializer and no destructor, so `LOCAL.with` cannot
+// allocate through Rust or panic.
 unsafe fn realloc_counted(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+    // SAFETY: Caller upholds `GlobalAlloc::realloc`'s contract for `ptr`, `layout`, and `new_size`.
     let out = unsafe { System.realloc(ptr, layout, new_size) };
     if !out.is_null() {
         let delta = (new_size as i64).saturating_sub(layout.size() as i64);
@@ -100,12 +117,19 @@ unsafe fn realloc_counted(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut
     out
 }
 
+// SAFETY: Every `GlobalAlloc` method forwards all arguments unchanged to
+// `std::alloc::System`, preserving `System`'s alignment, nullability, and
+// aliasing guarantees; the counted slow paths only touch `const`-initialized,
+// destructor-free thread-local `Cell`s and cannot re-enter this allocator or
+// panic.
 unsafe impl GlobalAlloc for Counting {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if ACTIVE.load(Ordering::Relaxed) == 0 {
+            // SAFETY: Caller upholds `GlobalAlloc::alloc`'s contract for `layout`.
             unsafe { System.alloc(layout) }
         } else {
+            // SAFETY: Caller upholds `GlobalAlloc::alloc`'s contract for `layout`.
             unsafe { alloc_counted(layout) }
         }
     }
@@ -113,8 +137,10 @@ unsafe impl GlobalAlloc for Counting {
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if ACTIVE.load(Ordering::Relaxed) == 0 {
+            // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed`'s contract for `layout`.
             unsafe { System.alloc_zeroed(layout) }
         } else {
+            // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed`'s contract for `layout`.
             unsafe { alloc_zeroed_counted(layout) }
         }
     }
@@ -122,8 +148,10 @@ unsafe impl GlobalAlloc for Counting {
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if ACTIVE.load(Ordering::Relaxed) == 0 {
+            // SAFETY: Caller upholds `GlobalAlloc::dealloc`'s contract for `ptr` and `layout`.
             unsafe { System.dealloc(ptr, layout) }
         } else {
+            // SAFETY: Caller upholds `GlobalAlloc::dealloc`'s contract for `ptr` and `layout`.
             unsafe { dealloc_counted(ptr, layout) }
         }
     }
@@ -131,15 +159,17 @@ unsafe impl GlobalAlloc for Counting {
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if ACTIVE.load(Ordering::Relaxed) == 0 {
+            // SAFETY: Caller upholds `GlobalAlloc::realloc`'s contract for `ptr`, `layout`, and `new_size`.
             unsafe { System.realloc(ptr, layout, new_size) }
         } else {
+            // SAFETY: Caller upholds `GlobalAlloc::realloc`'s contract for `ptr`, `layout`, and `new_size`.
             unsafe { realloc_counted(ptr, layout, new_size) }
         }
     }
 }
 
 /// Guard that starts byte counting on the current thread and restores the
-/// enclosing state when dropped.
+/// enclosing state when dropped. Nested guards must be dropped inner first.
 #[derive(Debug)]
 pub struct Count {
     was_on: bool,
@@ -151,7 +181,8 @@ pub struct Count {
 
 impl Count {
     /// Start a fresh byte count on the current thread, saving any outer count
-    /// so dropping this guard restores it.
+    /// so dropping this guard restores it. Nested guards must be dropped inner
+    /// first.
     pub fn begin() -> Count {
         let (was_on, prev_requested, prev_live, prev_peak) = LOCAL.with(|st| {
             let prev = (st.on.get(), st.requested.get(), st.live.get(), st.peak.get());

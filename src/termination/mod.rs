@@ -433,44 +433,15 @@ pub fn check_with_budget(
     labels_off: bool,
     budget: Budget,
 ) -> CheckResult {
-    check_with_budget_and_counts(r, t, sources, labels_off, budget).0
-}
-
-#[doc(hidden)]
-pub fn check_derived_answer_walks(
-    r: &Resolved,
-    t: &Typed,
-    sources: &SourceMap,
-    labels_off: bool,
-) -> (CheckResult, u64) {
-    let type_nodes = typed_type_nodes(t);
-    let budget = Budget::with_byte_limits(
-        unit_limit(type_nodes),
-        bytes_requested_limit(type_nodes),
-        bytes_live_limit(type_nodes),
-    );
-    check_with_budget_and_counts(r, t, sources, labels_off, budget)
-}
-
-fn check_with_budget_and_counts(
-    r: &Resolved,
-    t: &Typed,
-    sources: &SourceMap,
-    labels_off: bool,
-    budget: Budget,
-) -> (CheckResult, u64) {
     let _count_guard = budget.begin_count();
-    let (res, derived_walks) = check_with_budget_body(r, t, sources, labels_off, &budget);
+    let res = check_with_budget_body(r, t, sources, labels_off, &budget);
     if budget.over_limit() {
-        return (
-            CheckResult {
-                objections: Vec::new(),
-                unsupported: vec![Unsupported::new("too_large", 1)],
-            },
-            derived_walks,
-        );
+        return CheckResult {
+            objections: Vec::new(),
+            unsupported: vec![Unsupported::new("too_large", 1)],
+        };
     }
-    (res, derived_walks)
+    res
 }
 
 fn check_with_budget_body(
@@ -479,12 +450,12 @@ fn check_with_budget_body(
     sources: &SourceMap,
     labels_off: bool,
     budget: &Budget,
-) -> (CheckResult, u64) {
+) -> CheckResult {
     let mut out = CheckResult::default();
 
     if labels_off && any_diverge_label_in_typed(t) {
         out.unsupported.push(Unsupported::new("leftover_diverge", 0));
-        return (out, 0);
+        return out;
     }
 
     // Index recorded loop sites by innermost enclosing callable, rejecting any
@@ -617,7 +588,7 @@ fn check_with_budget_body(
     }
 
     if !out.unsupported.is_empty() {
-        return (out, 0);
+        return out;
     }
 
     let mut goals = GoalState::with_budget(r, t, budget.clone());
@@ -640,13 +611,10 @@ fn check_with_budget_body(
                 }
                 Ok(false) => {}
                 Err("too_large") => {
-                    return (
-                        CheckResult {
-                            objections: Vec::new(),
-                            unsupported: vec![Unsupported::new("too_large", 1)],
-                        },
-                        0,
-                    );
+                    return CheckResult {
+                        objections: Vec::new(),
+                        unsupported: vec![Unsupported::new("too_large", 1)],
+                    };
                 }
                 Err(kind) => {
                     law_report = Some(kind);
@@ -664,7 +632,7 @@ fn check_with_budget_body(
                 }
             }
             if !out.unsupported.is_empty() {
-                return (out, 0);
+                return out;
             }
         }
     }
@@ -684,22 +652,18 @@ fn check_with_budget_body(
         out,
     };
     let run_res = pass.run(&extern_defs, &walked_defs, &type_inv_defs, &impl_method_decls);
-    let derived_walks = pass.goals.derived_answer_walks;
     if pass.budget.over_limit() {
-        return (
-            CheckResult {
-                objections: Vec::new(),
-                unsupported: vec![Unsupported::new("too_large", 1)],
-            },
-            derived_walks,
-        );
+        return CheckResult {
+            objections: Vec::new(),
+            unsupported: vec![Unsupported::new("too_large", 1)],
+        };
     }
     if let Err(u) = run_res {
         pass.out.unsupported.push(u);
-        return (pass.out, derived_walks);
+        return pass.out;
     }
     if !pass.out.unsupported.is_empty() {
-        return (pass.out, derived_walks);
+        return pass.out;
     }
 
     let PassCtx { visited_owners, mut goals, mut out, .. } = pass;
@@ -712,10 +676,7 @@ fn check_with_budget_body(
     match check_proof_nets(r, t, sources, &mut goals) {
         Ok(reports) => out.unsupported.extend(reports),
         Err(u) => {
-            return (
-                CheckResult { objections: Vec::new(), unsupported: vec![u] },
-                derived_walks,
-            );
+            return CheckResult { objections: Vec::new(), unsupported: vec![u] };
         }
     }
 
@@ -728,7 +689,7 @@ fn check_with_budget_body(
         ))
     });
 
-    (out, derived_walks)
+    out
 }
 
 /// The contract clauses of the walked functions and the invariants of the

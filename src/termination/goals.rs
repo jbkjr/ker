@@ -213,9 +213,6 @@ pub struct GoalState {
     /// `budget.limit()` because each query corresponds to a goal popped in
     /// [`meet_goals`] and entries are inserted only while `!budget.over_limit()`.
     standin_marked_cache: HashMap<(TraitId, Ty), Result<bool, &'static str>>,
-    /// Number of times [`meet_goals`] asked [`answer`] for the contents of a
-    /// derived instance.
-    pub(crate) derived_answer_walks: u64,
     /// For each proof site met during the walk, the impls linked for it and
     /// the source location of the use that met it.
     pub met_proofs: HashMap<(NodeId, UseAt), MetProof>,
@@ -255,7 +252,6 @@ impl GoalState {
             budget,
             marked_cache: HashMap::new(),
             standin_marked_cache: HashMap::new(),
-            derived_answer_walks: 0,
             met_proofs: HashMap::new(),
         }
     }
@@ -1565,7 +1561,7 @@ pub fn meet_goals(
             } else {
                 answer(ctx.r, ctx.t, goal.tr, &goal_ty).map(|ans| {
                     if matches!(ans, Answer::Derived(..)) {
-                        state.derived_answer_walks += 1;
+                        unreachable!("is_derived_answer is checked before calling answer");
                     }
                     AnswerKind::of(&ans)
                 })
@@ -1632,7 +1628,7 @@ pub fn meet_goals(
                 continue;
             };
             if matches!(ans, Answer::Derived(..)) {
-                state.derived_answer_walks += 1;
+                unreachable!("is_derived_answer is checked before calling answer");
             }
             Some(ans)
         };
@@ -1886,7 +1882,10 @@ pub fn meet_goals(
                     Ok(Some((ty, q)))
                 })?;
             }
-            Some(Answer::Derived(..)) | None => {
+            Some(Answer::Derived(..)) => {
+                unreachable!("is_derived_answer is checked before calling answer");
+            }
+            None => {
                 if goal.written_carries {
                     return Err(Unsupported::new("derived_fn_instance", ctx.line));
                 }
@@ -2011,10 +2010,13 @@ pub fn goal_proved_in_scope(
                     work.push_back((bt, bty));
                 }
             }
-            Some(Answer::Builtin(subs)) | Some(Answer::Derived(_, subs)) => {
+            Some(Answer::Builtin(subs)) => {
                 for (st, sty) in subs {
                     work.push_back((st, zonk_ty(t, &sty)));
                 }
+            }
+            Some(Answer::Derived(..)) => {
+                unreachable!("is_derived_answer is checked before calling answer");
             }
             None => return false,
         }
@@ -2267,7 +2269,9 @@ fn search_marked_impls(
                         }
                     }
                 }
-                Answer::Derived(..) => {}
+                Answer::Derived(..) => {
+                    unreachable!("is_derived_answer is checked before calling answer");
+                }
             },
             None => {
                 if !proved {
