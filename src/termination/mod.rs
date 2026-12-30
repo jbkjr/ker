@@ -2834,45 +2834,49 @@ pub fn any_diverge_label_in_typed(t: &Typed) -> bool {
                 other => zonked_has_div(other.subject()),
             })
     };
-    t.schemes.values().any(scheme_has_div)
+    // Visit every entry in a map before returning so every entry is read alike.
+    fn any_all<I: Iterator<Item = bool>>(iter: I) -> bool {
+        iter.fold(false, |acc, hit| hit | acc)
+    }
+    any_all(t.schemes.values().map(scheme_has_div))
         || t.def_types.values().any(ty_has_div)
-        || t.prop_collections.values().flatten().any(zonked_has_div)
-        || t.local_fn_schemes.values().any(scheme_has_div)
-        || t.generic_vars.values().flatten().any(zonked_has_div)
-        || t.default_generic_vars.values().flatten().any(zonked_has_div)
-        || t.invariant_vars.values().flatten().any(zonked_has_div)
+        || any_all(t.prop_collections.values().flatten().map(zonked_has_div))
+        || any_all(t.local_fn_schemes.values().map(scheme_has_div))
+        || any_all(t.generic_vars.values().flatten().map(zonked_has_div))
+        || any_all(t.default_generic_vars.values().flatten().map(zonked_has_div))
+        || any_all(t.invariant_vars.values().flatten().map(zonked_has_div))
         || t.expr_types.values().any(ty_has_div)
         || t.binder_types.values().any(ty_has_div)
         || t.pat_types.values().any(ty_has_div)
-        || t.fn_rows.values().any(zonked_has_div)
-        || t.written_types.values().any(|w| wty_has_div(t, w))
-        || t.written_rows.values().any(|r| wrow_has_div(t, r))
-        || t.written_where.values().flatten().any(|wb| {
+        || any_all(t.fn_rows.values().map(zonked_has_div))
+        || any_all(t.written_types.values().map(|w| wty_has_div(t, w)))
+        || any_all(t.written_rows.values().map(|r| wrow_has_div(t, r)))
+        || any_all(t.written_where.values().flatten().map(|wb| {
             zonked_has_div(&wb.ty)
                 || wty_has_div(t, &wb.written)
                 || wb.equations.iter().any(|eq| zonked_has_div(&eq.ty) || wty_has_div(t, &eq.written))
-        })
-        || t.written_methods.values().any(|wm| {
+        }))
+        || any_all(t.written_methods.values().map(|wm| {
             wm.params.iter().any(|p| wty_has_div(t, p))
                 || wty_has_div(t, &wm.ret)
                 || wm.row.as_ref().is_some_and(|r| wrow_has_div(t, r))
-        })
-        || t.written_impl_heads.values().any(|w| wty_has_div(t, w))
-        || t.written_impl_assoc.values().any(|w| wty_has_div(t, w))
+        }))
+        || any_all(t.written_impl_heads.values().map(|w| wty_has_div(t, w)))
+        || any_all(t.written_impl_assoc.values().map(|w| wty_has_div(t, w)))
         || t.written_builtins.iter().any(|w| wty_has_div(t, w))
         || t.written_ctors.iter().flatten().any(|w| wty_has_div(t, w))
         || t.written_ops
             .iter()
             .any(|(ps, ret)| ps.iter().any(|p| wty_has_div(t, p)) || wty_has_div(t, ret))
         || t.insts.values().any(|i| ty_has_div(&i.ty) || i.args.iter().any(ty_has_div))
-        || t.extra_inst_args.values().flatten().any(zonked_has_div)
-        || t.local_insts.values().flatten().any(zonked_has_div)
-        || t.for_items.values().any(zonked_has_div)
-        || t.method_schemes.values().any(scheme_has_div)
+        || any_all(t.extra_inst_args.values().flatten().map(zonked_has_div))
+        || any_all(t.local_insts.values().flatten().map(zonked_has_div))
+        || any_all(t.for_items.values().map(zonked_has_div))
+        || any_all(t.method_schemes.values().map(scheme_has_div))
         || t.builtin_schemes.iter().any(scheme_has_div)
         || t.op_schemes.iter().any(scheme_has_div)
         || t.ctor_schemes.iter().any(scheme_has_div)
-        || t.impl_heads.values().any(scheme_has_div)
+        || any_all(t.impl_heads.values().map(scheme_has_div))
         || t.impl_assoc.values().any(ty_has_div)
         || t.with_info.values().any(|(cb, ret)| ty_has_div(cb) || ty_has_div(ret))
         || t.handlers.values().any(|h| {
@@ -2889,8 +2893,8 @@ pub fn any_diverge_label_in_typed(t: &Typed) -> bool {
                 .chain(c.callee.iter().map(|(l, _)| l))
                 .any(|l| l.args.iter().any(ty_has_div) || l.instance.as_ref().is_some_and(ty_has_div))
         })
-        || t.throw_conversions.values().flatten().any(zonked_has_div)
-        || t.proofs.values().flat_map(|sp| &sp.steps).any(|st| match &st.by {
+        || any_all(t.throw_conversions.values().flatten().map(zonked_has_div))
+        || any_all(t.proofs.values().flat_map(|sp| &sp.steps).map(|st| match &st.by {
             By::Impl(_, ty) | By::Given(_, ty) | By::Index(ty) => zonked_has_div(ty),
-        })
+        }))
 }

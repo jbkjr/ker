@@ -17967,3 +17967,42 @@ fn contracts_not_walked_sorts_in_place_and_orders_equal_lines() {
         "expected in-place sort without a {sort_scratch}-byte scratch buffer (vec={vec_bytes}), got peak={peak}"
     );
 }
+
+#[test]
+fn any_diverge_label_in_typed_byte_counts_are_independent_of_map_order() {
+    use std::collections::HashMap;
+    use ker::ids::DefId;
+    use ker::termination::Unsupported;
+    use ker::types::{Scheme, Ty, DIVERGE};
+
+    let src = "fn main() -> Int { 0 }\n";
+    let front = driver::load("div_order.ker", src, &driver::no_loader);
+    let mut checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let div_ty = Ty::RowExt(DIVERGE.into(), vec![], Box::new(Ty::RowEmpty));
+    checked.typed.schemes.insert(
+        DefId(u32::MAX),
+        Scheme { kinds: vec![], names: vec![], ty: div_ty, bounds: vec![], preds: vec![] },
+    );
+
+    let entries: Vec<_> = checked.typed.schemes.iter().map(|(&k, v)| (k, v.clone())).collect();
+    let mut runs = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let rebuilt: HashMap<_, _> = entries.iter().cloned().collect();
+        checked.typed.schemes = rebuilt;
+        let (res, run) = termination::check_with_units(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+        );
+        assert_eq!(res.unsupported, vec![Unsupported::new("leftover_diverge", 0)]);
+        runs.push((run.used, run.requested, run.peak));
+    }
+    let first = runs[0];
+    assert!(
+        runs.iter().all(|&r| r == first),
+        "expected equal counts across ten map orders, got {runs:?}"
+    );
+}
