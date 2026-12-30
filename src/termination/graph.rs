@@ -12,6 +12,8 @@ use crate::infer::{HandlerPart, LoopKind};
 use crate::resolve::ValueRef;
 use crate::span::{SourceId, Span};
 
+use super::walk::CallableId;
+
 /// A node in the termination constraint graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct QId(pub u32);
@@ -91,6 +93,45 @@ pub enum SummaryOrigin {
     Value(ValueRef),
 }
 
+/// Index of a recorded callable use site in a [`Graph`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct UseId(pub u32);
+
+/// Which end of a callable summary an [`EdgeWhy::Through`] edge connects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum End {
+    Loop,
+    Slot(u32),
+    Around(QId),
+    MustFinish,
+}
+
+/// Which callable a [`UseSite`] opens: one in the same graph (`Here`) or one
+/// summarized in an earlier group or declaration (`Earlier`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Callee {
+    Here(CallableId),
+    Earlier(ValueRef),
+}
+
+/// Source location and target of one callable use in a [`Graph`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct UseSite {
+    pub callee: Callee,
+    pub source: SourceId,
+    pub span: Span,
+}
+
+/// One directed edge read from a finished [`Graph`], with its source file and
+/// reason.
+#[derive(Clone, Copy, Debug)]
+pub struct Edge {
+    pub from: QId,
+    pub to: QId,
+    pub source: SourceId,
+    pub why: EdgeWhy,
+}
+
 /// Why a directed flow edge `from -> to` was added to the graph.
 #[derive(Clone, Copy, Debug)]
 pub enum EdgeWhy {
@@ -116,6 +157,40 @@ pub enum EdgeWhy {
     Resume(Span),
     Effect(Span),
     Summary(SummaryOrigin, Span),
+    /// An edge that a use of a callable puts between two of its nodes, and what
+    /// it stands for inside the callable.
+    Through { site: UseId, from: End, to: End },
+}
+
+impl EdgeWhy {
+    /// Source span of this edge reason (from `g.use_site` for `Through`).
+    pub fn span(self, g: &Graph) -> Span {
+        match self {
+            Self::Seed(info) => info.span,
+            Self::Call(s)
+            | Self::Arg(s)
+            | Self::Ret(s)
+            | Self::Choice(s)
+            | Self::ArrayElem(s)
+            | Self::DictKey(s)
+            | Self::DictVal(s)
+            | Self::FieldInit(s)
+            | Self::RecordUpdate(s)
+            | Self::StructUpdate(s)
+            | Self::VarInit(s)
+            | Self::Assign(s)
+            | Self::Return(s)
+            | Self::WrittenMark(s)
+            | Self::Annotation(s)
+            | Self::ClosedOwner(s)
+            | Self::Handle(s)
+            | Self::HandlerPart(_, s)
+            | Self::Resume(s)
+            | Self::Effect(s)
+            | Self::Summary(_, s) => s,
+            Self::Through { site, .. } => g.use_site(site).span,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -127,6 +202,8 @@ struct BudgetInner {
     requested: Cell<u64>,
     peak: Cell<u64>,
     byte_spent: Cell<bool>,
+    record_ways: bool,
+    next_solved_id: Cell<u32>,
     count: RefCell<Option<crate::alloc_meter::Count>>,
 }
 
@@ -199,6 +276,17 @@ impl Budget {
     }
 
     pub fn with_byte_limits(limit: u64, limit_requested: u64, limit_peak: u64) -> Self {
+        Self::with_byte_limits_and_ways(limit, limit_requested, limit_peak, false)
+    }
+
+    /// Create a budget with unit and byte limits and whether to record edge
+    /// metadata and solved graphs for objection ways.
+    pub fn with_byte_limits_and_ways(
+        limit: u64,
+        limit_requested: u64,
+        limit_peak: u64,
+        record_ways: bool,
+    ) -> Self {
         Self(Rc::new(BudgetInner {
             used: Cell::new(0),
             limit,
@@ -207,8 +295,25 @@ impl Budget {
             requested: Cell::new(0),
             peak: Cell::new(0),
             byte_spent: Cell::new(false),
+            record_ways,
+            next_solved_id: Cell::new(0),
             count: RefCell::new(None),
         }))
+    }
+
+    /// Whether this run records edge metadata and solved graphs for explaining
+    /// objections.
+    #[inline]
+    pub fn record_ways(&self) -> bool {
+        self.0.record_ways
+    }
+
+    /// Assign the next deterministic id for a finished [`super::solve::Solved`] graph.
+    #[inline]
+    pub(crate) fn next_solved_id(&self) -> u32 {
+        let id = self.0.next_solved_id.get();
+        self.0.next_solved_id.set(id + 1);
+        id
     }
 
     pub fn unbounded() -> Self {
@@ -316,6 +421,33 @@ impl Budget {
     }
 }
 
+/// Side table attached to a [`Graph`] only when way explanation is enabled.
+/// Keeps source files, `Through` reasons for summary edges, repeated reasons
+/// for existing `(from, to)` pairs, and recorded callable use sites without
+/// allocating when explanation is off.
+#[derive(Debug)]
+struct WayLog {
+    /// Current source file attached to edges added via [`Graph::edge`].
+    source: SourceId,
+    /// Parallel `(source, why)` for each entry of `Graph::edges`.
+    recorded: Vec<(SourceId, EdgeWhy)>,
+    /// Further reasons recorded for `(from, to)` pairs already in `Graph::edges`.
+    extra_edges: Vec<Edge>,
+    /// Callable uses recorded in this graph, indexed by [`UseId`].
+    uses: Vec<UseSite>,
+}
+
+impl WayLog {
+    fn new() -> Self {
+        Self {
+            source: SourceId(0),
+            recorded: Vec::new(),
+            extra_edges: Vec::new(),
+            uses: Vec::new(),
+        }
+    }
+}
+
 /// Directed constraint graph for one SCC (and its local functions/closures).
 ///
 /// Edges are only ever added. They are numbered in the order they were added,
@@ -331,6 +463,10 @@ pub struct Graph {
     into: Vec<Vec<(QId, usize)>>,
     /// Deduplication set for `(from, to)` pairs; never iterated.
     edge_set: HashSet<(QId, QId)>,
+    /// Number of allocated nodes (kept after solver tables are released).
+    node_count: u32,
+    /// Optional side table allocated only when `budget.record_ways()` is true.
+    way_log: Option<Box<WayLog>>,
     /// Shared allocation budget for the pass run.
     budget: Budget,
 }
@@ -345,12 +481,15 @@ impl Graph {
     pub fn new() -> Self { Self::with_budget(Budget::unbounded()) }
 
     pub fn with_budget(budget: Budget) -> Self {
+        let way_log = budget.record_ways().then(|| Box::new(WayLog::new()));
         // Reserve node 0 (FINISHES) and node 1 (MAY_LOOP).
         Self {
             edges: Vec::new(),
             out: vec![Vec::new(); 2],
             into: vec![Vec::new(); 2],
             edge_set: HashSet::new(),
+            node_count: 2,
+            way_log,
             budget,
         }
     }
@@ -358,41 +497,112 @@ impl Graph {
     pub fn budget(&self) -> &Budget { &self.budget }
     #[inline]
     pub fn over_limit(&self) -> bool { self.budget.over_limit() }
+    #[inline]
+    pub fn recording_ways(&self) -> bool { self.way_log.is_some() }
+
+    /// Set the source file recorded for subsequent [`Self::edge`] calls,
+    /// returning the previous file. No-op when way recording is off.
+    pub fn set_source(&mut self, source: SourceId) -> SourceId {
+        match &mut self.way_log {
+            Some(log) => std::mem::replace(&mut log.source, source),
+            None => SourceId(0),
+        }
+    }
+
+    /// Record a callable use site and return its handle. Only called when
+    /// [`Self::recording_ways`] is true.
+    pub fn add_use(&mut self, site: UseSite) -> UseId {
+        let log = self.way_log.as_mut().expect("add_use requires way recording");
+        let id = UseId(u32::try_from(log.uses.len()).expect("too many use sites in one graph"));
+        log.uses.push(site);
+        id
+    }
+
+    /// Look up a recorded callable use site.
+    pub fn use_site(&self, id: UseId) -> UseSite {
+        self.way_log.as_ref().expect("use_site requires way recording").uses[id.0 as usize]
+    }
 
     /// Number of allocated nodes (used as a watermark to identify captured
     /// outer nodes when summarizing local functions and closures).
     pub fn len(&self) -> u32 {
-        self.out.len() as u32
+        self.node_count
     }
 
     pub fn is_empty(&self) -> bool {
-        self.out.is_empty()
+        self.node_count == 0
     }
 
     pub fn fresh(&mut self) -> QId {
         if !self.budget.step() { return QId::FINISHES; }
-        let id = QId(self.out.len() as u32);
+        let id = QId(self.node_count);
+        self.node_count += 1;
         self.out.push(Vec::new());
         self.into.push(Vec::new());
         id
     }
 
-    pub fn edge(&mut self, from: QId, to: QId, why: EdgeWhy) -> bool {
+    /// Add an edge with an explicit source file. When way recording is off,
+    /// behaves identically to recording `(from, to, why)` in `edges`. When way
+    /// recording is on, also stores `source` and keeps repeated reasons for
+    /// existing `(from, to)` pairs in `extra_edges`.
+    pub fn edge_in(&mut self, source: SourceId, from: QId, to: QId, why: EdgeWhy) -> bool {
         if !self.budget.step() { return false; }
         if from == QId::FINISHES || to == QId::FINISHES || from == to {
             return false;
         }
         if !self.edge_set.insert((from, to)) {
+            if let Some(log) = &mut self.way_log {
+                log.extra_edges.push(Edge { from, to, source, why });
+            }
             return false;
         }
         self.out[from.index()].push(to);
         self.into[to.index()].push((from, self.edges.len()));
         self.edges.push((from, to, why));
+        if let Some(log) = &mut self.way_log {
+            log.recorded.push((source, why));
+        }
         true
     }
 
+    /// Add a summary edge keeping `solver_why` in `edges` for the solver while
+    /// recording `through` (`EdgeWhy::Through`) in the side table when way
+    /// recording is on.
+    pub fn edge_through(
+        &mut self,
+        from: QId,
+        to: QId,
+        solver_why: EdgeWhy,
+        through: Option<(SourceId, EdgeWhy)>,
+    ) -> bool {
+        if !self.budget.step() { return false; }
+        if from == QId::FINISHES || to == QId::FINISHES || from == to {
+            return false;
+        }
+        if !self.edge_set.insert((from, to)) {
+            if let (Some(log), Some((source, why))) = (&mut self.way_log, through) {
+                log.extra_edges.push(Edge { from, to, source, why });
+            }
+            return false;
+        }
+        self.out[from.index()].push(to);
+        self.into[to.index()].push((from, self.edges.len()));
+        self.edges.push((from, to, solver_why));
+        if let Some(log) = &mut self.way_log {
+            let entry = through.unwrap_or((log.source, solver_why));
+            log.recorded.push(entry);
+        }
+        true
+    }
+
+    pub fn edge(&mut self, from: QId, to: QId, why: EdgeWhy) -> bool {
+        let source = self.way_log.as_ref().map_or(SourceId(0), |l| l.source);
+        self.edge_in(source, from, to, why)
+    }
+
     pub fn seed(&mut self, to: QId, info: SeedInfo) -> bool {
-        self.edge(QId::MAY_LOOP, to, EdgeWhy::Seed(info))
+        self.edge_in(info.source, QId::MAY_LOOP, to, EdgeWhy::Seed(info))
     }
 
     /// Number of edges added so far.
@@ -405,6 +615,50 @@ impl Graph {
     /// taken here.
     pub fn edges_since(&self, n: usize) -> impl Iterator<Item = (QId, QId)> + '_ {
         self.edges[n..].iter().map(|&(from, to, _)| (from, to))
+    }
+
+    /// Every recorded edge (including further reasons for repeated pairs),
+    /// numbered across `edges` then `extra_edges`.
+    pub fn all_edges(&self) -> impl Iterator<Item = (usize, Edge)> + '_ {
+        let primary = self.edges.iter().enumerate().map(|(i, &(from, to, why))| {
+            let (source, why) = self
+                .way_log
+                .as_ref()
+                .and_then(|log| log.recorded.get(i).copied())
+                .unwrap_or((SourceId(0), why));
+            Edge { from, to, source, why }
+        });
+        let extra = self
+            .way_log
+            .as_ref()
+            .into_iter()
+            .flat_map(|log| log.extra_edges.iter().copied());
+        primary.chain(extra).enumerate()
+    }
+
+    /// Look up one edge by the index yielded by [`Self::all_edges`].
+    pub fn edge_at(&self, idx: usize) -> Edge {
+        if idx < self.edges.len() {
+            let (from, to, why) = self.edges[idx];
+            let (source, why) = self
+                .way_log
+                .as_ref()
+                .and_then(|log| log.recorded.get(idx).copied())
+                .unwrap_or((SourceId(0), why));
+            Edge { from, to, source, why }
+        } else {
+            self.way_log.as_ref().expect("extra edge without way_log").extra_edges
+                [idx - self.edges.len()]
+        }
+    }
+
+    /// Release the solver's adjacency and deduplication tables once solving
+    /// and summary extraction have finished, keeping recorded edges and use
+    /// sites for explanation.
+    pub fn release_solver_tables(&mut self) {
+        self.out = Vec::new();
+        self.into = Vec::new();
+        self.edge_set = HashSet::new();
     }
 }
 

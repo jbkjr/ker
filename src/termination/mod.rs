@@ -58,9 +58,9 @@ use qty::{
     identity, is_ignored_effect_label, qualify_args, zonk_ty, zonk_tys, ArgsOf, ELabel, ERow, QArg,
     QArgs, QRow, QTy, QualCtx,
 };
-use solve::{close_group, NestedSinks};
+use solve::{close_group, NestedSinks, Solved};
 use summary::{
-    build_extern_fn_summary, init_decl_params, instantiate_summary, read_method_decl,
+    build_extern_fn_summary_solved, init_decl_params, instantiate_summary, read_method_decl,
     solve_summary, Summary,
 };
 use walk::{
@@ -688,6 +688,7 @@ fn check_with_budget_body(
         loop_sites: &loop_sites,
         visited_owners: HashSet::new(),
         summaries: HashMap::new(),
+        solved_summaries: HashMap::new(),
         goals,
         budget: budget.clone(),
         out,
@@ -1078,6 +1079,9 @@ struct PassCtx<'a> {
     loop_sites: &'a LoopSites<'a>,
     visited_owners: HashSet<LoopOwner>,
     summaries: HashMap<ValueRef, Summary>,
+    /// Finished graphs of summarized callables, populated only when
+    /// `budget.record_ways()` is true.
+    solved_summaries: HashMap<ValueRef, (Rc<Solved>, CallableId)>,
     goals: GoalState,
     budget: Budget,
     out: CheckResult,
@@ -1101,6 +1105,7 @@ impl<'a> PassCtx<'a> {
             self.sources,
             source,
             &mut self.summaries,
+            &mut self.solved_summaries,
             group,
             self.loop_sites,
             &mut self.visited_owners,
@@ -1155,9 +1160,12 @@ impl<'a> PassCtx<'a> {
             // C ABI rules (`infer::ffi`) reject function types and generics on
             // `extern "C"`, so one extern cannot be wide in functions; the shared
             // budget still bounds the loop over all extern declarations.
-            let summary = build_extern_fn_summary(self.r, self.t, d, self.line(di.source, span), self.budget.clone())?;
+            let (summary, solved) = build_extern_fn_summary_solved(self.r, self.t, d, self.line(di.source, span), self.budget.clone())?;
             if self.budget.over_limit() { return Ok(()); }
             self.summaries.insert(ValueRef::Def(d), summary);
+            if let Some(solved) = solved {
+                self.solved_summaries.insert(ValueRef::Def(d), (solved, CallableId(0)));
+            }
         }
         let dep = self.r.graph_with_dispatch();
         let n = dep.sccs.len();
@@ -1279,10 +1287,11 @@ impl<'a> PassCtx<'a> {
                 return Ok(());
             }
         }
-        let (sinks, loops) = self.close_and_judge(&group, &mut g);
+        let (mut sinks, loops) = self.close_and_judge(&group, &mut g);
         if self.budget.over_limit() {
             return Ok(());
         }
+        let mut def_entries = Vec::new();
         for &(cid, ref spec, _) in &entries {
             let SummaryOrigin::Def(d) = spec.origin else { continue };
             let rec = &group.callables[cid.0];
@@ -1304,6 +1313,20 @@ impl<'a> PassCtx<'a> {
                 return Ok(());
             }
             self.summaries.insert(ValueRef::Def(d), summary);
+            if self.budget.record_ways() {
+                def_entries.push((d, rec.id));
+            }
+        }
+        if !def_entries.is_empty() {
+            let slots =
+                group.callables.iter().map(|rec| rec.slots.iter().map(|s| s.q).collect()).collect();
+            let id = g.budget().next_solved_id();
+            g.release_solver_tables();
+            sinks.release_solver_tables();
+            let inside = Rc::new(Solved { id, graph: g, sinks, slots });
+            for (d, cid) in def_entries {
+                self.solved_summaries.insert(ValueRef::Def(d), (Rc::clone(&inside), cid));
+            }
         }
         Ok(())
     }
@@ -1340,6 +1363,7 @@ impl<'a> PassCtx<'a> {
             .map(|k| if k.is_row() { Ty::RowEmpty } else { Ty::unit() })
             .collect();
         let mut g = Graph::with_budget(self.budget.clone());
+        g.set_source(di.source);
         let sink = g.fresh();
         if g.over_limit() {
             return Err(Unsupported::new("too_large", 1));
@@ -1426,6 +1450,7 @@ impl<'a> PassCtx<'a> {
         };
 
         let mut g = Graph::with_budget(self.budget.clone());
+        g.set_source(di.source);
         let mut group = GroupState::new();
         let sink = g.fresh();
         if g.over_limit() {
@@ -1571,6 +1596,7 @@ impl<'a> PassCtx<'a> {
         // clause checks hold whether or not the impl writes any method.
         {
             let mut g = Graph::with_budget(self.budget.clone());
+            g.set_source(imp_source);
             let sink = g.fresh();
             if g.over_limit() {
                 return Err(Unsupported::new("too_large", 1));

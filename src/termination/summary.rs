@@ -14,14 +14,15 @@ use crate::types::{Kind, Scheme, Ty, TyCon};
 
 use super::goals::{scheme_goals, Clause, Goal};
 use super::graph::{
-    Budget, EdgeWhy, Graph, LoopReach, QId, Reached, RoundReach, Search, SeedInfo, SeedKind,
-    SummaryOrigin,
+    Budget, Callee, EdgeWhy, End, Graph, LoopReach, QId, Reached, RoundReach, Search, SeedInfo,
+    SeedKind, SummaryOrigin, UseId, UseSite,
 };
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, qualify_effect_row, qualify_ty,
     qualify_type_args, zonk_ty, zonk_tys, Dir, ELabel, ERow, OpSlot, QArg, QArgs, QRow, QTy,
     QualCtx, SlotMap,
 };
+use super::solve::{NestedSinks, Solved};
 use super::Unsupported;
 
 /// One interface qualifier slot of a callable summary, recording whether the
@@ -422,12 +423,14 @@ pub fn allocate_copy(
 /// from `MAY_LOOP` is propagated via an unseeded summary edge and recorded in
 /// `summary_seeds` as `(callee_slot, copy_slot)` for the finished-graph seed
 /// pass.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_round_summary(
     solved: &RoundEdges,
     callee_slots: &[Slot],
     fresh: &[QId],
     use_sink: QId,
     use_span: Span,
+    site: Option<UseId>,
     g: &mut Graph,
     summary_seeds: &mut Vec<(QId, QId)>,
 ) {
@@ -435,33 +438,49 @@ pub(crate) fn apply_round_summary(
         return;
     }
     let why = EdgeWhy::Summary(solved.origin, use_span);
+    let site_source = site.map(|s| g.use_site(s).source);
     for &j in &solved.from_may_loop {
-        g.edge(QId::MAY_LOOP, fresh[j], why);
+        let through = site.zip(site_source).map(|(site, source)| {
+            (source, EdgeWhy::Through { site, from: End::Loop, to: End::Slot(j as u32) })
+        });
+        g.edge_through(QId::MAY_LOOP, fresh[j], why, through);
         summary_seeds.push((callee_slots[j].q, fresh[j]));
         if g.over_limit() {
             return;
         }
     }
     for &(i, j) in &solved.edges {
-        g.edge(fresh[i], fresh[j], why);
+        let through = site.zip(site_source).map(|(site, source)| {
+            (source, EdgeWhy::Through { site, from: End::Slot(i as u32), to: End::Slot(j as u32) })
+        });
+        g.edge_through(fresh[i], fresh[j], why, through);
         if g.over_limit() {
             return;
         }
     }
     for &i in &solved.to_must_finish {
-        g.edge(fresh[i], use_sink, why);
+        let through = site.zip(site_source).map(|(site, source)| {
+            (source, EdgeWhy::Through { site, from: End::Slot(i as u32), to: End::MustFinish })
+        });
+        g.edge_through(fresh[i], use_sink, why, through);
         if g.over_limit() {
             return;
         }
     }
     for &(cap, j) in &solved.from_captured {
-        g.edge(cap, fresh[j], why);
+        let through = site.zip(site_source).map(|(site, source)| {
+            (source, EdgeWhy::Through { site, from: End::Around(cap), to: End::Slot(j as u32) })
+        });
+        g.edge_through(cap, fresh[j], why, through);
         if g.over_limit() {
             return;
         }
     }
     for &(i, cap) in &solved.to_captured {
-        g.edge(fresh[i], cap, why);
+        let through = site.zip(site_source).map(|(site, source)| {
+            (source, EdgeWhy::Through { site, from: End::Slot(i as u32), to: End::Around(cap) })
+        });
+        g.edge_through(fresh[i], cap, why, through);
         if g.over_limit() {
             return;
         }
@@ -476,7 +495,7 @@ pub fn apply_summary(
     use_span: Span,
     g: &mut Graph,
 ) {
-    apply_summary_edges(solved, fresh, use_sink, use_span, false, g);
+    apply_summary_edges(solved, fresh, use_sink, use_span, None, false, g);
 }
 
 /// Apply `solved` to `fresh`. When `certified` is true (a verified wrapper's
@@ -487,11 +506,13 @@ fn apply_summary_edges(
     fresh: &[QId],
     use_sink: QId,
     use_span: Span,
+    site: Option<UseId>,
     certified: bool,
     g: &mut Graph,
 ) {
     if g.over_limit() { return; }
     let why = EdgeWhy::Summary(solved.origin, use_span);
+    let site_source = site.map(|s| g.use_site(s).source);
     for &(j, seed) in &solved.from_may_loop {
         // Net: `certified` is only true for a copy of an extern's summary,
         // whose sole seed is `ExternFn`; checking the kind ensures no other
@@ -499,23 +520,38 @@ fn apply_summary_edges(
         if certified && seed.kind == SeedKind::ExternFn {
             continue;
         }
-        g.seed(fresh[j], seed);
+        let through = site.zip(site_source).map(|(site, source)| {
+            (source, EdgeWhy::Through { site, from: End::Loop, to: End::Slot(j as u32) })
+        });
+        g.edge_through(QId::MAY_LOOP, fresh[j], EdgeWhy::Seed(seed), through);
         if g.over_limit() { return; }
     }
     for &(i, j) in &solved.edges {
-        g.edge(fresh[i], fresh[j], why);
+        let through = site.zip(site_source).map(|(site, source)| {
+            (source, EdgeWhy::Through { site, from: End::Slot(i as u32), to: End::Slot(j as u32) })
+        });
+        g.edge_through(fresh[i], fresh[j], why, through);
         if g.over_limit() { return; }
     }
     for &i in &solved.to_must_finish {
-        g.edge(fresh[i], use_sink, why);
+        let through = site.zip(site_source).map(|(site, source)| {
+            (source, EdgeWhy::Through { site, from: End::Slot(i as u32), to: End::MustFinish })
+        });
+        g.edge_through(fresh[i], use_sink, why, through);
         if g.over_limit() { return; }
     }
     for &(cap, j) in &solved.from_captured {
-        g.edge(cap, fresh[j], why);
+        let through = site.zip(site_source).map(|(site, source)| {
+            (source, EdgeWhy::Through { site, from: End::Around(cap), to: End::Slot(j as u32) })
+        });
+        g.edge_through(cap, fresh[j], why, through);
         if g.over_limit() { return; }
     }
     for &(i, cap) in &solved.to_captured {
-        g.edge(fresh[i], cap, why);
+        let through = site.zip(site_source).map(|(site, source)| {
+            (source, EdgeWhy::Through { site, from: End::Slot(i as u32), to: End::Around(cap) })
+        });
+        g.edge_through(fresh[i], cap, why, through);
         if g.over_limit() { return; }
     }
 }
@@ -572,16 +608,16 @@ fn finish_decl_summary(
     own: QId,
     is_total: bool,
     sink: QId,
-    cg: &Graph,
+    mut cg: Graph,
     param_flow: &[Vec<ParamFlow>],
     seed_to_sink_kind: &'static str,
     line: usize,
-) -> Result<Summary, Unsupported> {
+) -> Result<(Summary, Option<Rc<Solved>>), Unsupported> {
     if cg.over_limit() {
         return Err(Unsupported::new("too_large", 1));
     }
     let slots = collect_interface_slots(&interface, &goals, 2, param_flow);
-    let loops = LoopReach::of(cg);
+    let loops = LoopReach::of(&cg);
     if cg.over_limit() {
         return Err(Unsupported::new("too_large", 1));
     }
@@ -597,7 +633,7 @@ fn finish_decl_summary(
         |q| q == sink,
         2,
         &loops,
-        cg,
+        &cg,
     );
     if cg.over_limit() {
         return Err(Unsupported::new("too_large", 1));
@@ -607,7 +643,16 @@ fn finish_decl_summary(
     if loops.first_seed_to(sink).is_some() {
         return Err(Unsupported::new(seed_to_sink_kind, line));
     }
-    Ok(summary)
+    let solved = if cg.recording_ways() {
+        let sinks = NestedSinks::new(&[(None, sink)], cg.len() as usize);
+        let slot_qs = vec![summary.slots.iter().map(|s| s.q).collect()];
+        let id = cg.budget().next_solved_id();
+        cg.release_solver_tables();
+        Some(Rc::new(Solved { id, graph: cg, sinks, slots: slot_qs }))
+    } else {
+        None
+    };
+    Ok((summary, solved))
 }
 
 struct FnDeclSpec<'a> {
@@ -719,14 +764,14 @@ fn read_fn_decl(
             cg.seed(q, SeedInfo { kind, source: spec.source, span });
             if let Some(tail) = open_tail {
                 let row_q = ctx.decl_effect_row(&tail)?.0;
-                cg.edge(row_q, q, EdgeWhy::Call(spec.row_span));
+                cg.edge_in(spec.source, row_q, q, EdgeWhy::Call(spec.row_span));
             }
             q
         } else if let Some(kind) = mark.seed {
             let q = cg.fresh();
             cg.seed(q, SeedInfo { kind, source: spec.source, span: spec.row_span });
             if mark.must_finish {
-                cg.edge(q, sink, EdgeWhy::WrittenMark(spec.row_span));
+                cg.edge_in(spec.source, q, sink, EdgeWhy::WrittenMark(spec.row_span));
             }
             q
         } else if let Some(tail) = open_tail {
@@ -734,7 +779,7 @@ fn read_fn_decl(
         } else {
             let q = cg.fresh();
             let span = if spec.wrow.is_some() { spec.row_span } else { spec.name_span };
-            cg.edge(q, sink, EdgeWhy::WrittenMark(span));
+            cg.edge_in(spec.source, q, sink, EdgeWhy::WrittenMark(span));
             q
         };
         if cg.over_limit() { return Err(Unsupported::new("too_large", 1)); }
@@ -753,8 +798,9 @@ fn build_fn_decl_summary(
     spec: FnDeclSpec<'_>,
     line: usize,
     budget: Budget,
-) -> Result<Summary, Unsupported> {
+) -> Result<(Summary, Option<Rc<Solved>>), Unsupported> {
     let mut cg = Graph::with_budget(budget);
+    cg.set_source(spec.source);
     let sink = cg.fresh();
     let (params, decl_args) = init_decl_params(spec.param_kinds, None, &mut cg);
     if cg.over_limit() { return Err(Unsupported::new("too_large", 1)); }
@@ -790,7 +836,7 @@ fn build_fn_decl_summary(
         own,
         spec.is_total,
         sink,
-        &cg,
+        cg,
         &t.param_flow,
         "decl_total_diverge",
         line,
@@ -850,6 +896,16 @@ pub fn build_extern_fn_summary(
     line: usize,
     budget: Budget,
 ) -> Result<Summary, Unsupported> {
+    build_extern_fn_summary_solved(r, t, d, line, budget).map(|(s, _)| s)
+}
+
+pub(crate) fn build_extern_fn_summary_solved(
+    r: &Resolved,
+    t: &Typed,
+    d: DefId,
+    line: usize,
+    budget: Budget,
+) -> Result<(Summary, Option<Rc<Solved>>), Unsupported> {
     let di = r.def(d);
     let head = fn_decl_head(r, t, d, line)?;
     let f = head.f;
@@ -891,19 +947,19 @@ pub fn build_lib_fn_summary(
     d: DefId,
     line: usize,
 ) -> Result<Summary, Unsupported> {
-    build_lib_fn_summary_with_budget(r, t, d, line, Budget::unbounded())
+    build_lib_fn_summary_solved(r, t, d, line, Budget::unbounded()).map(|(s, _)| s)
 }
 
 /// Build the solved summary of a library function from its declared signature
 /// without walking its body, charging allocations against the pass's shared
 /// `budget`.
-pub(crate) fn build_lib_fn_summary_with_budget(
+pub(crate) fn build_lib_fn_summary_solved(
     r: &Resolved,
     t: &Typed,
     d: DefId,
     line: usize,
     budget: Budget,
-) -> Result<Summary, Unsupported> {
+) -> Result<(Summary, Option<Rc<Solved>>), Unsupported> {
     let di = r.def(d);
     let head = fn_decl_head(r, t, d, line)?;
     let f = head.f;
@@ -911,7 +967,7 @@ pub(crate) fn build_lib_fn_summary_with_budget(
     // did, this hands it to `build_extern_fn_summary` so it is summarized like
     // any other extern.
     if f.ext.is_some() {
-        return build_extern_fn_summary(r, t, d, line, budget);
+        return build_extern_fn_summary_solved(r, t, d, line, budget);
     }
 
     let mut gen_map = HashMap::new();
@@ -1065,19 +1121,19 @@ pub fn build_builtin_summary(
     b: BuiltinId,
     line: usize,
 ) -> Result<Summary, Unsupported> {
-    build_builtin_summary_with_budget(r, t, b, line, Budget::unbounded())
+    build_builtin_summary_solved(r, t, b, line, Budget::unbounded()).map(|(s, _)| s)
 }
 
 /// Build the solved summary of an ordinary built-in function from its recorded
 /// scheme and written marks, charging allocations against the pass's shared
 /// `budget`.
-pub(crate) fn build_builtin_summary_with_budget(
+pub(crate) fn build_builtin_summary_solved(
     r: &Resolved,
     t: &Typed,
     b: BuiltinId,
     line: usize,
     budget: Budget,
-) -> Result<Summary, Unsupported> {
+) -> Result<(Summary, Option<Rc<Solved>>), Unsupported> {
     let Some(bf) = r.builtins.get(b.index()) else {
         return Err(Unsupported::new("missing_builtin", line));
     };
@@ -1144,9 +1200,20 @@ pub fn build_ctor_summary(
     line: usize,
     budget: Budget,
 ) -> Result<Summary, Unsupported> {
+    build_ctor_summary_solved(r, t, ctor, line, budget).map(|(s, _)| s)
+}
+
+pub(crate) fn build_ctor_summary_solved(
+    r: &Resolved,
+    t: &Typed,
+    ctor: CtorId,
+    line: usize,
+    budget: Budget,
+) -> Result<(Summary, Option<Rc<Solved>>), Unsupported> {
     let ci = r.ctor(ctor);
     let ti = r.ty(ci.type_id);
     let mut cg = Graph::with_budget(budget);
+    cg.set_source(r.modules[ti.module].source);
     let sink = cg.fresh();
     let (params, decl_args) = init_decl_params(&ti.param_kinds, None, &mut cg);
     if cg.over_limit() { return Err(Unsupported::new("too_large", 1)); }
@@ -1182,7 +1249,7 @@ pub fn build_ctor_summary(
         QId::FINISHES,
         true,
         sink,
-        &cg,
+        cg,
         &t.param_flow,
         "ctor_decl_total_diverge",
         line,
@@ -1201,12 +1268,23 @@ pub fn build_op_summary(
     line: usize,
     budget: Budget,
 ) -> Result<Summary, Unsupported> {
+    build_op_summary_solved(r, t, op, line, budget).map(|(s, _)| s)
+}
+
+pub(crate) fn build_op_summary_solved(
+    r: &Resolved,
+    t: &Typed,
+    op: OpId,
+    line: usize,
+    budget: Budget,
+) -> Result<(Summary, Option<Rc<Solved>>), Unsupported> {
     let op_info = r.op(op);
     let eff = r.effect(op_info.effect);
     let Some(sc) = t.op_schemes.get(op.index()) else {
         return Err(Unsupported::new("missing_op_scheme", line));
     };
     let mut cg = Graph::with_budget(budget);
+    cg.set_source(r.modules[eff.module].source);
     let sink = cg.fresh();
     let (params, decl_args) = init_decl_params(&sc.kinds, None, &mut cg);
     if cg.over_limit() { return Err(Unsupported::new("too_large", 1)); }
@@ -1248,7 +1326,7 @@ pub fn build_op_summary(
         QId::FINISHES,
         true,
         sink,
-        &cg,
+        cg,
         &t.param_flow,
         "op_decl_total_diverge",
         line,
@@ -1330,19 +1408,19 @@ pub fn build_method_summary(
     mi: u32,
     line: usize,
 ) -> Result<Summary, Unsupported> {
-    build_method_summary_with_budget(r, t, tr, mi, line, Budget::unbounded())
+    build_method_summary_solved(r, t, tr, mi, line, Budget::unbounded()).map(|(s, _)| s)
 }
 
 /// Build the solved summary of a trait method from its declared scheme and
 /// written marks, charging allocations against the pass's shared `budget`.
-pub(crate) fn build_method_summary_with_budget(
+pub(crate) fn build_method_summary_solved(
     r: &Resolved,
     t: &Typed,
     tr: TraitId,
     mi: u32,
     line: usize,
     budget: Budget,
-) -> Result<Summary, Unsupported> {
+) -> Result<(Summary, Option<Rc<Solved>>), Unsupported> {
     let spec = method_decl_spec(r, t, tr, mi, line)?;
     build_fn_decl_summary(r, t, spec, line, budget)
 }
@@ -1370,6 +1448,16 @@ pub fn instantiate_summary(
         ctx,
         g,
     )?;
-    apply_summary_edges(&summary.solved, &fresh, ctx.must_finish, use_span, certified, g);
+    let site = if g.recording_ways() {
+        let callee = match summary.solved.origin {
+            SummaryOrigin::Def(d) => Callee::Earlier(ValueRef::Def(d)),
+            SummaryOrigin::Value(v) => Callee::Earlier(v),
+            SummaryOrigin::Local(_) => unreachable!("an earlier summary is never local"),
+        };
+        Some(g.add_use(UseSite { callee, source: ctx.source, span: use_span }))
+    } else {
+        None
+    };
+    apply_summary_edges(&summary.solved, &fresh, ctx.must_finish, use_span, site, certified, g);
     Ok((qty, copy_goals))
 }
