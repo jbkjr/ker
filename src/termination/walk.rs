@@ -42,7 +42,7 @@ use super::summary::{
     build_lib_fn_summary_with_budget, build_method_summary_with_budget, build_op_summary,
     callback_builtin, collect_interface_slots, instantiate_summary, CallbackBuiltin, Slot, Summary,
 };
-use super::{is_library_def, LoopSites, Unsupported};
+use super::{is_library_def, DetHashMap, LoopSites, Unsupported};
 
 /// Index of a callable record inside one SCC's [`GroupState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -593,7 +593,7 @@ pub struct BodyWalker<'a> {
     pub goals: &'a mut GoalState,
     pub g: &'a mut Graph,
     pub current_callable: Option<CallableId>,
-    pub active_local_fns: HashMap<CallableId, NodeId>,
+    pub active_local_fns: DetHashMap<CallableId, NodeId>,
     pub gen_map: Rc<HashMap<Ty, u32>>,
     pub next_param_idx: u32,
     pub scope_bounds: Vec<(TraitId, Ty)>,
@@ -602,7 +602,7 @@ pub struct BodyWalker<'a> {
     pub ambient_row: AmbientRow,
     pub ret_target: QTy,
     pub must_finish: QId,
-    pub env: HashMap<NodeId, QTy>,
+    pub env: DetHashMap<NodeId, QTy>,
     pub let_fn_bindings: HashMap<NodeId, FnBinding>,
     pub resume_handlers: HashMap<NodeId, ResumeInfo>,
     pub ctor_field_index: HashMap<CtorId, HashMap<&'a str, usize>>,
@@ -639,7 +639,7 @@ impl<'a> BodyWalker<'a> {
             goals,
             g,
             current_callable: None,
-            active_local_fns: HashMap::new(),
+            active_local_fns: DetHashMap::default(),
             gen_map: Rc::new(HashMap::new()),
             next_param_idx: 0,
             scope_bounds: Vec::new(),
@@ -648,7 +648,7 @@ impl<'a> BodyWalker<'a> {
             ambient_row: AmbientRow::default(),
             ret_target: QTy::Plain,
             must_finish,
-            env: HashMap::new(),
+            env: DetHashMap::default(),
             let_fn_bindings: HashMap::new(),
             resume_handlers: HashMap::new(),
             ctor_field_index: HashMap::new(),

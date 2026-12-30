@@ -167,10 +167,11 @@ struct BudgetInner {
 /// Units are canonical: independent of definition order (walked in canonical
 /// order by module, name, and canonical type structure) and build. The two byte
 /// counts are those of this build of the compiler on this target: the same
-/// binary on the same file always gives the same counts; definition order does
-/// not move bytes requested and can move the peak by a few percent. Every
-/// honest program stays at or under one eighth of each of the three limits, so
-/// only a synthetic program can approach one.
+/// binary on the same file always gives the same counts, while definition order
+/// can move both byte counts slightly (for example, local callables solved in a
+/// different round order can change temporary container growth and peak live
+/// memory). Every honest program stays at or under one eighth of each of the
+/// three limits, so only a synthetic program can approach one.
 #[derive(Clone, Debug)]
 pub struct Budget(Rc<BudgetInner>);
 

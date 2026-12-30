@@ -13,8 +13,20 @@ pub mod summary;
 pub mod walk;
 
 use std::cmp::Reverse;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
+
+/// Hash map with a fixed, unseeded hasher so table growth and slot reuse after
+/// removals depend only on the input program, keeping byte counts identical
+/// across runs of the same binary on the same file.
+pub(crate) type DetHashMap<K, V> = HashMap<K, V, BuildHasherDefault<DefaultHasher>>;
+
+/// Hash set with a fixed, unseeded hasher for deterministic table growth
+/// across runs of the same binary on the same file.
+#[allow(dead_code)]
+pub(crate) type DetHashSet<T> = HashSet<T, BuildHasherDefault<DefaultHasher>>;
 
 use crate::ast::{Block, FnDecl, Invariant, ItemKind, LetDecl, NodeId, OpSig, PropDecl, TestDecl};
 use crate::ids::{DefId, TraitId, TypeId};
@@ -1985,7 +1997,7 @@ pub(crate) fn scheme_goal_order_key<'a>(
         .collect();
     if !eqs.is_empty() {
         let mut remaining: Vec<usize> = vec![0; eqs.len()];
-        let mut waiters: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut waiters: DetHashMap<u32, Vec<usize>> = DetHashMap::default();
         let mut ready: BinaryHeap<Reverse<((OwnedModuleKey, String), CanonTy, &str, usize)>> =
             BinaryHeap::new();
 

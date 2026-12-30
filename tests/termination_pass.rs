@@ -16061,3 +16061,73 @@ fn use_bad(k: () -> Int) -> Int { run(k) }
 ";
     assert_objection(bad_only, &["use_bad"], Some(SeedKind::WrittenFn));
 }
+
+#[test]
+fn byte_and_unit_counts_are_repeatable_across_runs() {
+    // Env shape near a hash-table resize threshold with repeated local closures
+    // inserting and removing parameters from `BodyWalker::env`.
+    let mut env_src = String::from(
+        "fn ap(f: (Int, Int, Int, Int, Int, Int, Int, Int) -> Int) -> Int { f(1, 1, 1, 1, 1, 1, 1, 1) }\n\
+         fn go() -> Int {\n",
+    );
+    for i in 0..430 {
+        env_src.push_str(&format!("  let x{i} = {i}\n"));
+    }
+    for _ in 0..12 {
+        env_src.push_str("  let _ = ap(fn(a0, a1, a2, a3, a4, a5, a6, a7) { a0 })\n");
+    }
+    env_src.push_str("  0\n}\nfn main() -> Int { 0 }\n");
+
+    let handler_src = "\
+effect E1 { op1(x: Int) -> Int }
+effect E2 { op2(x: Int) -> Int }
+fn run_nested() -> Int {
+  handle {
+    handle { op1(op2(1)) } { op2(x) => resume(x + 1) }
+  } { op1(x) => resume(x + 1) }
+}
+fn main() -> Int { run_nested() }
+";
+
+    let record_src = "\
+fn use_rec(r: { a: total () -> Int, b: Int, c: Int }) -> Int { (r.a)() + r.b + r.c }
+fn go() -> Int { use_rec({ a: fn() { 1 }, b: 2, c: 3 }) }
+";
+
+    let assoc_src = "\
+trait Step[a] { type Out
+  total fn step(x: a) -> Out }
+fn chain(x0) {
+  let x1 = step(x0)
+  let x2 = step(x1)
+  let x3 = step(x2)
+  x3
+}
+fn main() -> Int { 0 }
+";
+
+    let cases: [(&str, &str); 4] = [
+        ("env_threshold", &env_src),
+        ("nested_handlers", handler_src),
+        ("written_record", record_src),
+        ("assoc_chain", assoc_src),
+    ];
+
+    for (name, src) in cases {
+        let run_once = || {
+            let front = driver::load("det.ker", src, &driver::no_loader);
+            let checked = driver::check_labels_off(front);
+            assert!(checked.ok(), "{name}: {}", checked.render());
+            let (res, run) =
+                termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+            assert!(res.is_accepted(), "{name}: {res:?}");
+            (run.used, run.requested, run.peak)
+        };
+        let first = run_once();
+        let second = run_once();
+        assert_eq!(
+            first, second,
+            "{name}: counts drifted between runs: first={first:?}, second={second:?}"
+        );
+    }
+}

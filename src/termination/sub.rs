@@ -12,6 +12,7 @@ use crate::types::{CoercionTarget, EffectLabel, RowCoercion, Ty};
 
 use super::graph::{EdgeWhy, Graph, QId};
 use super::qty::{con_param_dir, Dir, ELabel, ERow, QArg, QArgs, QRow, QTy};
+use super::DetHashMap;
 
 /// Add qualifier flow edge(s) between `a` and `b` according to `dir`.
 pub fn sub_q(a: QId, b: QId, dir: Dir, why: EdgeWhy, g: &mut Graph) -> Result<(), &'static str> {
@@ -189,7 +190,7 @@ impl NumberedLabels {
 pub struct AmbientRow {
     row: Rc<ERow>,
     /// Lazily built stack per `LabelIdentity` (outermost first, innermost at top).
-    stacks: RefCell<Option<HashMap<LabelIdentity, Vec<ELabel>>>>,
+    stacks: RefCell<Option<DetHashMap<LabelIdentity, Vec<ELabel>>>>,
 }
 
 impl AmbientRow {
@@ -220,9 +221,6 @@ impl AmbientRow {
         if let Some(map) = self.stacks.get_mut() {
             if let Some(stack) = map.get_mut(id) {
                 stack.pop();
-                if stack.is_empty() {
-                    map.remove(id);
-                }
             }
         }
     }
@@ -231,7 +229,7 @@ impl AmbientRow {
         let mut guard = self.stacks.borrow_mut();
         let map = guard.get_or_insert_with(|| {
             let all: Vec<&ELabel> = self.row.iter_labels().collect();
-            let mut m: HashMap<LabelIdentity, Vec<ELabel>> = HashMap::new();
+            let mut m: DetHashMap<LabelIdentity, Vec<ELabel>> = DetHashMap::default();
             for l in all.into_iter().rev() {
                 m.entry((l.effect, Rc::clone(&l.args.tys))).or_default().push(l.clone());
             }

@@ -1563,7 +1563,7 @@ fn written_ty_matches_ty(ctx: &QualCtx<'_>, ty: &Ty, wty: &WrittenTy) -> bool {
         WrittenTy::Record { fields, rest } => match &zt {
             Ty::Record(row) => {
                 let (rlabels, rtail) = row.row_parts();
-                let mut rmap: HashMap<&str, &Ty> = HashMap::with_capacity(rlabels.len());
+                let mut rmap: BTreeMap<&str, &Ty> = BTreeMap::new();
                 for (label, args) in &rlabels {
                     if args.len() != 1 || rmap.insert(label.as_str(), &args[0]).is_some() {
                         return false;
@@ -1938,10 +1938,10 @@ pub fn qualify_record_row(
     ctx: &mut QualCtx<'_>,
     g: &mut Graph,
 ) -> Result<QRow, Unsupported> {
-    let mut wmap: Option<HashMap<String, &WrittenTy>> = match written_fields {
+    let mut wmap: Option<BTreeMap<String, &WrittenTy>> = match written_fields {
         None => None,
         Some(wfs) => {
-            let mut m = HashMap::with_capacity(wfs.len());
+            let mut m = BTreeMap::new();
             for (name, wty) in wfs {
                 if m.insert(field_label(name), wty).is_some() {
                     return Err(Unsupported::new("duplicate_record_field", ctx.line));
