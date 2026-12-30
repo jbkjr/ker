@@ -10913,12 +10913,9 @@ fn iter_next_uses_stay_apart_and_handed_in_loop_reaches_caller() {
 
 #[test]
 fn unsupported_kinds_for_bounds_and_user_for_item() {
-    for (src, kind) in [
-        ("trait Src[a] { type Out\n  total fn make(x: a) -> Out }\ntrait Run[a] { total fn run(x: a) -> Int }\ntype W[t] = W(t)\nimpl Src[Int] { type Out = () -> Int\n  fn make(x) { fn() { while false {}; x } } }\nimpl Run[W[a]] where Src[a, Out = total () -> Int] { fn run(x) { let W(y) = x; make(y)() } }\nfn u() -> Int { run(W(1)) }\n", "bound_fn_type"),
-    ] {
-        let kinds: Vec<_> = check_labels_off(src).1.unsupported.iter().map(|u| u.kind).collect();
-        assert_eq!(kinds, [kind], "for:\n{src}");
-    }
+    let src = "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\ntrait Run[a] { total fn run(x: a) -> Int }\ntype W[t] = W(t)\nimpl Src[Int] { type Out = () -> Int\n  fn make(x) { fn() { while false {}; x } } }\nimpl Run[W[a]] where Src[a, Out = total () -> Int] { fn run(x) { let W(y) = x; make(y)() } }\nfn u() -> Int { run(W(1)) }\n";
+    let kinds: Vec<_> = check_labels_off(src).1.unsupported.iter().map(|u| u.kind).collect();
+    assert_eq!(kinds, ["bound_fn_type"], "for:\n{src}");
     for src in [
         "total fn t(xs: c) -> Int where Iterable[c] { var n = 0; for x in xs { n += 1 }; n }\n",
         "type C = C(Int)\nimpl Iterator[C] { type Item = Int\n  fn next(self) { None } }\nimpl Iterable[C] { type Item = Int\n  type Iter = C\n  fn iter(self) { self } }\ntotal fn t() -> Int { var n = 0; for x in C(1) { n += x }; n }\n",
