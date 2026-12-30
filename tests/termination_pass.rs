@@ -13053,6 +13053,56 @@ test laws Tick for run
 }
 
 #[test]
+fn effect_law_eq_check_spends_real_budget_and_reports_one_too_large() {
+    use ker::termination::Unsupported;
+
+    // A supertrait chain plus concrete `Eq` impls whose `where` clauses name
+    // the top trait spend the pass's own unit limit inside the effect-law `Eq`
+    // check, returning one `too_large` at line 1 rather than one per law.
+    let mut src = String::from(
+        "trait Mark[a] { total fn mark(x: a) -> Int }\n\
+         impl Mark[() -> Int] { fn mark(f) { 1 } }\n\
+         trait S0[a] { total fn s0(x: a) -> Int }\n",
+    );
+    for i in 1..=220 {
+        src.push_str(&format!(
+            "trait S{i}[a] : S{}[a] {{ total fn s{i}(x: a) -> Int }}\n",
+            i - 1
+        ));
+    }
+    for j in 0..8 {
+        src.push_str(&format!(
+            "type K{j:02} = K{j:02}(Int)\n\
+             impl Eq[K{j:02}] where S220[K{j:02}] {{ fn eq(a, b) {{ true }} }}\n"
+        ));
+    }
+    src.push_str(
+        "effect Tick {\n\
+           tick() -> Int\n\
+           law first() { tick() } == { tick() }\n\
+           law second() { tick() } == { tick() }\n\
+         }\n\
+         fn run(body: () -> a ! {Tick | e}) -> a ! e {\n\
+           handle body() { tick() => resume(1) }\n\
+         }\n\
+         test laws Tick for run\n",
+    );
+
+    let front = driver::load("law_eq_real_limit.ker", &src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let (res, run) =
+        termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+    assert!(res.objections.is_empty(), "{res:?}");
+    assert_eq!(res.unsupported, vec![Unsupported::new("too_large", 1)]);
+    assert!(
+        run.used > run.limit || run.requested > run.limit_requested || run.peak > run.limit_peak,
+        "expected real limit exceeded: {run:?}"
+    );
+}
+
+#[test]
 fn allocation_order_independence_in_effect_law_eq_and_proof_nets() {
     use ker::termination::goals::{check_proof_nets, GoalState};
     use ker::termination::graph::Budget;
@@ -13156,6 +13206,249 @@ impl Tag[W2[a]] where Tag[W1[a]] { fn tag(x) { 1 } }
     let (cut_b, _) = run_pn(&pnb, midway);
     assert_eq!(cut_a, Err(Unsupported::new("too_large", 1)));
     assert_eq!(cut_b, Err(Unsupported::new("too_large", 1)));
+}
+
+#[test]
+fn check_proof_nets_candidates_order_keeps_units_equal_across_runs() {
+    use ker::infer::{By, ProofStep, Reach, Role};
+    use ker::resolve::UseAt;
+    use ker::types::{Ty, TyCon};
+
+    // Each `"{w1 + w2}"` expression records both `UseAt::Expr` (`Add`) and
+    // `UseAt::Interp` (`Display`) on the same node id. With `candidates`
+    // sorted canonically, `UseAt::Expr` (root report) always precedes
+    // `UseAt::Interp` (non-root reachability query), so `use_reports` skips
+    // the query and total units match across ten runs.
+    let mut src = String::from(
+        "trait Mark[a] { total fn mark(x: a) -> Int }\n\
+         impl Mark[() -> Int] { fn mark(f) { 1 } }\n\
+         trait Pass[a] { total fn pass(x: a) -> a }\n\
+         trait C0[a] { total fn c0(x: a) -> Int }\n",
+    );
+    for i in 1..=8 {
+        src.push_str(&format!(
+            "trait C{i}[a] : C{}[a] {{ total fn c{i}(x: a) -> Int }}\n",
+            i - 1
+        ));
+    }
+    src.push_str(
+        "type W[a] = W(a)\n\
+         impl Add[W[a]] { fn add(a, b) { a } }\n\
+         impl Display[W[a]] { fn display(x) { \"w\" } }\n",
+    );
+    for j in 0..6 {
+        src.push_str(&format!(
+            "type D{j}[a] = D{j}(a)\n\
+             impl Pass[D{j}[a]] where C8[D{j}[a]] {{ fn pass(x) {{ x }} }}\n"
+        ));
+    }
+    src.push_str("fn go(k: () -> Int) -> String {\n  let w1 = W(k)\n  let w2 = W(k)\n");
+    for j in 0..6 {
+        src.push_str(&format!("  let s{j} = \"{{w1 + w2}}\"\n"));
+    }
+    src.push_str("  s0\n}\n");
+
+    let front = driver::load("cand_order.ker", &src, &driver::no_loader);
+    let mut checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let pass_tr = checked.resolved.traits.iter().find(|t| t.name == "Pass").unwrap().id;
+    let fn_ty = Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty));
+
+    let mut shared_ids: Vec<_> = checked
+        .typed
+        .proofs
+        .keys()
+        .filter(|&&(id, at)| {
+            at == UseAt::Expr && checked.typed.proofs.contains_key(&(id, UseAt::Interp))
+        })
+        .map(|&(id, _)| id)
+        .collect();
+    shared_ids.sort_by_key(|id| id.0);
+    assert_eq!(shared_ids.len(), 6, "expected 6 shared Expr/Interp proof nodes");
+
+    for (j, node_id) in shared_ids.into_iter().enumerate() {
+        let d_name = format!("D{j}");
+        let d_tid = checked.resolved.types.iter().find(|ti| ti.name == d_name).unwrap().id;
+        let d_imp = checked
+            .resolved
+            .impls
+            .iter()
+            .find(|imp| {
+                imp.trait_id == Some(pass_tr)
+                    && matches!(
+                        checked.typed.impl_heads.get(&imp.id).map(|sc| &sc.ty),
+                        Some(Ty::Con(TyCon::Adt(tid), _)) if *tid == d_tid
+                    )
+            })
+            .unwrap()
+            .id;
+        let carrying_d = Ty::Con(TyCon::Adt(d_tid), vec![fn_ty.clone()]);
+        checked
+            .typed
+            .proofs
+            .get_mut(&(node_id, UseAt::Expr))
+            .unwrap()
+            .steps
+            .push(ProofStep {
+                tr: pass_tr,
+                by: By::Impl(d_imp, carrying_d.clone()),
+                role: Role::Dict,
+                reach: Reach::Root,
+            });
+        checked
+            .typed
+            .proofs
+            .get_mut(&(node_id, UseAt::Interp))
+            .unwrap()
+            .steps
+            .push(ProofStep {
+                tr: pass_tr,
+                by: By::Impl(d_imp, carrying_d),
+                role: Role::Dict,
+                reach: Reach::Bound,
+            });
+    }
+
+    let mut runs = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let (res, run) = termination::check_with_units(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+        );
+        assert_eq!(res.unsupported.len(), 6, "{res:?}");
+        runs.push(run.used);
+    }
+    let first = runs[0];
+    assert!(
+        runs.iter().all(|&u| u == first),
+        "expected equal units across ten runs, got {runs:?}"
+    );
+}
+
+#[test]
+fn check_proof_nets_unmet_entries_order_keeps_counts_equal_across_runs() {
+    use ker::ast::NodeId;
+    use ker::infer::{By, ProofStep, Reach, Role, SiteProof};
+    use ker::resolve::UseAt;
+    use ker::types::{Ty, TyCon};
+
+    // One unmet proof site runs a deep supertrait search (large transient work
+    // set, small cached key) while many others insert large tuple keys into
+    // `marked_cache`. Sorting `unmet_entries` fixes peak live bytes across ten
+    // fresh runs.
+    let mut src = String::from(
+        "trait Mark[a] { total fn mark(x: a) -> Int }\n\
+         impl Mark[() -> Int] { fn mark(f) { 1 } }\n\
+         trait S0[a] { total fn s0(x: a) -> Int }\n",
+    );
+    for i in 1..=90 {
+        src.push_str(&format!(
+            "trait S{i}[a] : S{}[a] {{ total fn s{i}(x: a) -> Int }}\n",
+            i - 1
+        ));
+    }
+    src.push_str(
+        "trait Hold[a] { total fn hold_v(x: a) -> Int }\n\
+         type Big[a] = Big(a)\n\
+         impl Hold[Big[a]] { fn hold_v(x) { 1 } }\n\
+         type Seed = Seed(Int)\n\
+         impl Hold[Seed] where S90[Seed] { fn hold_v(x) { 1 } }\n\
+         fn anchor() -> Int { 0 }\n",
+    );
+
+    let mut runs = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let front = driver::load("unmet_order.ker", &src, &driver::no_loader);
+        let mut checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+
+        let anchor_def = checked.resolved.defs.iter().find(|d| d.name == "anchor").unwrap().id;
+        let hold_tr = checked.resolved.traits.iter().find(|t| t.name == "Hold").unwrap().id;
+        let seed_tid = checked.resolved.types.iter().find(|ti| ti.name == "Seed").unwrap().id;
+        let big_tid = checked.resolved.types.iter().find(|ti| ti.name == "Big").unwrap().id;
+        let seed_imp = checked
+            .resolved
+            .impls
+            .iter()
+            .find(|imp| {
+                imp.trait_id == Some(hold_tr)
+                    && matches!(
+                        checked.typed.impl_heads.get(&imp.id).map(|sc| &sc.ty),
+                        Some(Ty::Con(TyCon::Adt(tid), _)) if *tid == seed_tid
+                    )
+            })
+            .unwrap()
+            .id;
+        let big_imp = checked
+            .resolved
+            .impls
+            .iter()
+            .find(|imp| {
+                imp.trait_id == Some(hold_tr)
+                    && matches!(
+                        checked.typed.impl_heads.get(&imp.id).map(|sc| &sc.ty),
+                        Some(Ty::Con(TyCon::Adt(tid), _)) if *tid == big_tid
+                    )
+            })
+            .unwrap()
+            .id;
+
+        // Heavy transient search entry.
+        checked.typed.proofs.insert(
+            (NodeId(900_000), UseAt::Expr),
+            SiteProof {
+                def: Some(anchor_def),
+                default: None,
+                steps: vec![ProofStep {
+                    tr: hold_tr,
+                    by: By::Impl(seed_imp, Ty::Con(TyCon::Adt(seed_tid), vec![])),
+                    role: Role::Dict,
+                    reach: Reach::Root,
+                }],
+            },
+        );
+        // Distinct large-key entries kept live in `marked_cache`.
+        for k in 0..40usize {
+            let mut inner = Ty::Tuple(vec![Ty::int(); 12]);
+            for _ in 0..3 {
+                inner = Ty::Tuple(vec![inner.clone(), inner]);
+            }
+            let big_ty = Ty::Con(
+                TyCon::Adt(big_tid),
+                vec![Ty::Tuple(vec![inner, Ty::Tuple(vec![Ty::int(); k + 1])])],
+            );
+            checked.typed.proofs.insert(
+                (NodeId(900_001 + k as u32), UseAt::Expr),
+                SiteProof {
+                    def: Some(anchor_def),
+                    default: None,
+                    steps: vec![ProofStep {
+                        tr: hold_tr,
+                        by: By::Impl(big_imp, big_ty),
+                        role: Role::Dict,
+                        reach: Reach::Root,
+                    }],
+                },
+            );
+        }
+
+        let (res, run) = termination::check_with_units(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+        );
+        assert!(res.is_accepted(), "{res:?}");
+        runs.push((run.used, run.peak));
+    }
+    let first = runs[0];
+    assert!(
+        runs.iter().all(|&r| r == first),
+        "expected equal units and peak bytes across ten runs, got {runs:?}"
+    );
 }
 
 #[test]
@@ -16570,6 +16863,88 @@ impl Run[total () -> Int] { fn run(f) { f() } }
 fn use_bad(k: () -> Int) -> Int { run(k) }
 ";
     assert_objection(bad_only, &["use_bad"], Some(SeedKind::WrittenFn));
+}
+
+#[test]
+fn impl_index_candidates_preserve_written_order() {
+    use ker::infer::Instance;
+    use ker::types::{Ty, TyCon};
+
+    let src = "\
+trait Tag[a] { total fn tag(x: a) -> Int }
+type Boxed[a] = Boxed(a)
+impl Tag[Boxed[Int]] { fn tag(x) { 1 } }
+impl Tag[(Int, Int)] { fn tag(x) { 2 } }
+impl Tag[Boxed[String]] { fn tag(x) { 3 } }
+impl Tag[(String, String)] { fn tag(x) { 4 } }
+impl Tag[Bool] { fn tag(x) { 5 } }
+fn main() -> Int { 0 }
+";
+    let front = driver::load("cand_impl_order.ker", src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let tag_tr = checked.resolved.traits.iter().find(|t| t.name == "Tag").unwrap().id;
+    let boxed_tid = checked.resolved.types.iter().find(|ti| ti.name == "Boxed").unwrap().id;
+    let tag_impls: Vec<_> = checked
+        .resolved
+        .impls
+        .iter()
+        .filter(|imp| imp.trait_id == Some(tag_tr))
+        .map(|imp| imp.id)
+        .collect();
+    assert_eq!(tag_impls.len(), 5);
+    let [imp_boxed_int, imp_tup_int, imp_boxed_str, imp_tup_str, imp_bool] =
+        [tag_impls[0], tag_impls[1], tag_impls[2], tag_impls[3], tag_impls[4]];
+
+    // Constructor lookup merges constructor and wildcard buckets in written order.
+    let boxed_cands =
+        checked.typed.impl_candidates(tag_tr, &Ty::Con(TyCon::Adt(boxed_tid), vec![Ty::int()]));
+    assert_eq!(boxed_cands, vec![imp_boxed_int, imp_tup_int, imp_boxed_str, imp_tup_str]);
+
+    // Wildcard lookup preserves written order.
+    let tup_cands = checked.typed.impl_candidates(tag_tr, &Ty::Tuple(vec![Ty::int(), Ty::int()]));
+    assert_eq!(tup_cands, vec![imp_tup_int, imp_tup_str]);
+
+    // Error lookup returns all impls of the trait in written order.
+    let err_cands = checked.typed.impl_candidates(tag_tr, &Ty::Error);
+    assert_eq!(err_cands, vec![imp_boxed_int, imp_tup_int, imp_boxed_str, imp_tup_str, imp_bool]);
+
+    // `instance_for` selects the first matching impl in written order when
+    // multiple heads fit `Boxed[Error]`.
+    let first_boxed = checked.typed.instance_for(
+        &checked.resolved,
+        tag_tr,
+        &Ty::Con(TyCon::Adt(boxed_tid), vec![Ty::Error]),
+    );
+    assert!(
+        matches!(first_boxed, Some(Instance::Impl(id, _)) if id == imp_boxed_int),
+        "expected first written Boxed impl {imp_boxed_int:?}, got {first_boxed:?}"
+    );
+
+    // When two impls overlap (coherence rejects the program), the first
+    // written impl still decides whether the termination pass objects.
+    let overlap_src = "\
+trait Run[a] { total fn run(x: a) -> Int }
+type Boxed[a] = Boxed(a)
+impl Run[Boxed[total () -> Int]] { fn run(x) { 1 } }
+impl Run[Boxed[a]] { fn run(x) { 1 } }
+fn go(f: () -> Int) -> Int { run(Boxed(f)) }
+";
+    let overlap_front = driver::load("overlap_order.ker", overlap_src, &driver::no_loader);
+    let overlap_checked = driver::check_labels_off(overlap_front);
+    assert!(!overlap_checked.ok(), "expected coherence error on overlapping impls");
+    let overlap_res = termination::check(
+        &overlap_checked.resolved,
+        &overlap_checked.typed,
+        &overlap_checked.sources,
+        true,
+    );
+    assert_eq!(
+        overlap_res.objections.iter().map(|o| o.owner_name()).collect::<Vec<_>>(),
+        vec!["go"],
+        "expected first written marked impl to trigger objection on `go`, got {overlap_res:?}"
+    );
 }
 
 #[test]

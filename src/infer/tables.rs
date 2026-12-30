@@ -140,6 +140,12 @@ impl Typed {
         out
     }
 
+    /// Candidate impls of `tr` that can match `ty` under [`match_head`], in
+    /// `Resolved::impls` order.
+    pub fn impl_candidates(&self, tr: TraitId, ty: &Ty) -> Vec<ImplId> {
+        self.impl_index.candidates(tr, ty).collect()
+    }
+
     /// Find the instance of `tr` for a concrete (variable-free) type.
     pub fn instance_for(&self, r: &Resolved, tr: TraitId, ty: &Ty) -> Option<Instance> {
         let trait_info = r.trait_(tr);
