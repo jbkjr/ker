@@ -1050,7 +1050,6 @@ fn two_seeded_tables_agree_on_numbers_and_bytes() {
     let s2 = t2.stats();
     assert_eq!(s1, s2);
     assert_eq!(t1.kept_bytes(), t2.kept_bytes());
-    assert_eq!(t1.peak_live_bytes(), t2.peak_live_bytes());
 }
 
 #[test]
@@ -1454,6 +1453,57 @@ fn layout_sizes_and_readers() {
 }
 
 #[test]
+fn normalizing_shared_non_normal_dag_visits_each_node_once() {
+    let table = IdTable::new();
+    let empty_map = HashMap::new();
+    let pair = |a, b| Ty::Con(TyCon::Adt(TypeId(7)), vec![a, b]);
+    let raw_layer = Ty::RowExt("E".into(), vec![], Box::new(pair(Ty::Gen(0), Ty::Gen(0))));
+    let norm_layer = pair(Ty::Gen(0), Ty::Gen(0));
+
+    let mut raw = table
+        .intern_identity(&Ty::RowExt("E".into(), vec![], Box::new(Ty::Tuple(vec![]))))
+        .unwrap();
+    let mut normal = table.intern_unit().unwrap();
+    for _ in 0..40 {
+        let decl_raw = table.intern_list(&[raw]).unwrap();
+        raw = table.intern_recorded(&raw_layer, &empty_map, Some(decl_raw)).unwrap();
+        let decl_norm = table.intern_list(&[normal]).unwrap();
+        normal = table.intern_recorded(&norm_layer, &empty_map, Some(decl_norm)).unwrap();
+    }
+
+    let decl = table.intern_list(&[raw]).unwrap();
+    let normalized = table.intern_recorded(&Ty::Gen(0), &empty_map, Some(decl)).unwrap();
+    assert_eq!(normalized, normal);
+}
+
+#[test]
+fn searching_shared_erased_effect_dag_visits_each_node_once() {
+    let table = IdTable::new();
+    let empty_map = HashMap::new();
+    let pair = Ty::Con(TyCon::Adt(TypeId(7)), vec![Ty::Gen(0), Ty::Gen(0)]);
+
+    let mut eff = table.intern_gen(64).unwrap();
+    for _ in 0..40 {
+        let decl = table.intern_list(&[eff]).unwrap();
+        eff = table.intern_recorded(&pair, &empty_map, Some(decl)).unwrap();
+    }
+
+    let decl = table.intern_list(&[eff]).unwrap();
+    let raw_fn_ty = Ty::RowExt(
+        "E".into(),
+        vec![],
+        Box::new(Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::Gen(0)))),
+    );
+    let raw_fn = table.intern_recorded(&raw_fn_ty, &empty_map, Some(decl)).unwrap();
+    let list = table.intern_list(&[raw_fn]).unwrap();
+
+    let int_id = table.intern_identity(&Ty::int()).unwrap();
+    let env = HashMap::from([(63u32, int_id)]);
+    let out = SubstSession::new(&env).instantiate_list(&table, list).unwrap();
+    assert_eq!(out, list);
+}
+
+#[test]
 fn kept_bytes_matches_alloc_meter_and_stays_under_budget() {
     let sizes = [
         200usize, 800, 3_200, 4_095, 4_096, 4_097, 8_191, 8_192, 8_193, 12_800, 16_383, 16_384,
@@ -1470,7 +1520,6 @@ fn kept_bytes_matches_alloc_meter_and_stays_under_budget() {
             let _ = table.intern_list(&[id]).unwrap();
         }
         let kept = table.kept_bytes();
-        let peak = table.peak_live_bytes();
         let metered_live = count.live() as usize;
         let metered_peak = count.peak() as usize;
         drop(table);
@@ -1480,17 +1529,35 @@ fn kept_bytes_matches_alloc_meter_and_stays_under_budget() {
             kept, metered_live,
             "self-reported kept_bytes diverged from alloc_meter at n={n}"
         );
-        assert!(
-            peak <= metered_peak + 64 && metered_peak <= peak + 256,
-            "peak mismatch at n={n}: table={peak}, meter={metered_peak}"
-        );
+        assert!(metered_peak >= metered_live);
         let bpu = kept as f64 / n as f64;
         assert!(bpu < 122.0, "bytes per unit {bpu:.2} reached 122 at n={n}");
     }
+
+    // Check a non-leaf row shape that opens explicit traversal stacks: kept bytes
+    // match `Count::live()` and `Count::peak()` captures the working buffers.
+    let mut row = Ty::RowEmpty;
+    for i in (0..600u32).rev() {
+        row = Ty::RowExt(
+            format!(".f{i:04}"),
+            vec![Ty::Con(TyCon::Adt(TypeId(i)), vec![])],
+            Box::new(row),
+        );
+    }
+    let count = Count::begin();
+    let table = IdTable::new();
+    table.intern_identity(&row).unwrap();
+    let kept = table.kept_bytes();
+    let metered_live = count.live() as usize;
+    let metered_peak = count.peak() as usize;
+    drop(table);
+    drop(count);
+    assert_eq!(kept, metered_live);
+    assert!(metered_peak > kept);
 }
 
-/// Prints kept bytes, bytes per unit, and peak live bytes across all benchmark
-/// shapes for reporting; run with `--ignored --nocapture`.
+/// Prints kept bytes, bytes per unit, and metered peak bytes across all
+/// shapes; run with `--ignored --nocapture`.
 #[test]
 #[ignore]
 fn measure_kept_and_peak_bytes_report() {
@@ -1499,33 +1566,8 @@ fn measure_kept_and_peak_bytes_report() {
         16_385,
     ];
 
-    println!("=== Box[T_i] argument lists ([T_i] per unit) ===");
-    println!("n\tkept_B\tB_per_unit\tpeak_B\tmeter_live_B\tmeter_peak_B\tnodes\tlists");
-    for &n in &box_sizes {
-        let tys: Vec<Ty> = (0..n).map(|i| Ty::Con(TyCon::Adt(TypeId(i as u32)), vec![])).collect();
-        let count = Count::begin();
-        let table = IdTable::new();
-        for ty in &tys {
-            let id = table.intern_identity(ty).unwrap();
-            let _ = table.intern_list(&[id]).unwrap();
-        }
-        let st = table.stats();
-        let ml = count.live();
-        let mp = count.peak();
-        drop(table);
-        drop(count);
-        println!(
-            "{n}\t{}\t{:.2}\t{}\t{ml}\t{mp}\t{}\t{}",
-            st.kept_bytes,
-            st.kept_bytes as f64 / n as f64,
-            st.peak_live_bytes,
-            st.nodes,
-            st.lists
-        );
-    }
-
-    println!("\n=== Box[T_i] full node (Con(Box, [T_i]) per unit) ===");
-    println!("n\tkept_B\tB_per_unit\tpeak_B\tmeter_live_B\tmeter_peak_B\tnodes\tlists");
+    println!("=== Box[T_i] full node (Con(Box, [T_i]) per unit) ===");
+    println!("n\tkept_B\tB_per_unit\tmeter_live_B\tmeter_peak_B\tmeter_req_B\tnodes\tlists");
     for &n in &box_sizes {
         let box_con = TyCon::Adt(TypeId(u32::MAX - 1));
         let tys: Vec<Ty> = (0..n)
@@ -1539,20 +1581,45 @@ fn measure_kept_and_peak_bytes_report() {
         let st = table.stats();
         let ml = count.live();
         let mp = count.peak();
+        let mr = count.requested();
         drop(table);
         drop(count);
         println!(
-            "{n}\t{}\t{:.2}\t{}\t{ml}\t{mp}\t{}\t{}",
+            "{n}\t{}\t{:.2}\t{ml}\t{mp}\t{mr}\t{}\t{}",
             st.kept_bytes,
             st.kept_bytes as f64 / n as f64,
-            st.peak_live_bytes,
+            st.nodes,
+            st.lists
+        );
+    }
+
+    println!("\n=== Box[T_i] argument lists ([T_i] per unit) ===");
+    println!("n\tkept_B\tB_per_unit\tmeter_live_B\tmeter_peak_B\tmeter_req_B\tnodes\tlists");
+    for &n in &box_sizes {
+        let tys: Vec<Ty> = (0..n).map(|i| Ty::Con(TyCon::Adt(TypeId(i as u32)), vec![])).collect();
+        let count = Count::begin();
+        let table = IdTable::new();
+        for ty in &tys {
+            let id = table.intern_identity(ty).unwrap();
+            let _ = table.intern_list(&[id]).unwrap();
+        }
+        let st = table.stats();
+        let ml = count.live();
+        let mp = count.peak();
+        let mr = count.requested();
+        drop(table);
+        drop(count);
+        println!(
+            "{n}\t{}\t{:.2}\t{ml}\t{mp}\t{mr}\t{}\t{}",
+            st.kept_bytes,
+            st.kept_bytes as f64 / n as f64,
             st.nodes,
             st.lists
         );
     }
 
     println!("\n=== Row of n distinct labels each with one type argument ===");
-    println!("n\tkept_B\tB_per_label\tpeak_B\tmeter_live_B\tmeter_peak_B\tnodes\tlists\tfields");
+    println!("n\tkept_B\tB_per_label\tmeter_live_B\tmeter_peak_B\tmeter_req_B\tnodes\tlists\tfields");
     for &n in &[50usize, 300, 600] {
         let mut row = Ty::RowEmpty;
         for i in (0..n).rev() {
@@ -1566,13 +1633,13 @@ fn measure_kept_and_peak_bytes_report() {
         let st = table.stats();
         let ml = count.live();
         let mp = count.peak();
+        let mr = count.requested();
         drop(table);
         drop(count);
         println!(
-            "{n}\t{}\t{:.2}\t{}\t{ml}\t{mp}\t{}\t{}\t{}",
+            "{n}\t{}\t{:.2}\t{ml}\t{mp}\t{mr}\t{}\t{}\t{}",
             st.kept_bytes,
             st.kept_bytes as f64 / n as f64,
-            st.peak_live_bytes,
             st.nodes,
             st.lists,
             st.field_names
@@ -1590,24 +1657,24 @@ fn measure_kept_and_peak_bytes_report() {
             (0..40u32).map(|i| Ty::Con(TyCon::Adt(TypeId(i)), vec![])).collect();
         let count = Count::begin();
         let table = IdTable::new();
-        let base_list = table.intern_identity_list(&[gen_ty_chain]).unwrap();
+        let base_id = table.intern_identity(&gen_ty_chain).unwrap();
+        let base_list = table.intern_list(&[base_id]).unwrap();
         for arg in &arg_tys {
             let arg_id = table.intern_identity(arg).unwrap();
-            let mut env = HashMap::new();
-            env.insert(0u32, arg_id);
+            let env = HashMap::from([(0u32, arg_id)]);
             let mut sess = SubstSession::new(&env);
             let _ = sess.instantiate_list(&table, base_list).unwrap();
         }
         let st = table.stats();
         let ml = count.live();
         let mp = count.peak();
+        let mr = count.requested();
         drop(table);
         drop(count);
         println!(
-            "depth40x40\tkept_B={}\tB_per_inst={:.2}\tpeak_B={}\tmeter_live_B={ml}\tmeter_peak_B={mp}\tnodes={}\tlists={}",
+            "depth40x40\tkept_B={}\tB_per_inst={:.2}\tmeter_live_B={ml}\tmeter_peak_B={mp}\tmeter_req_B={mr}\tnodes={}\tlists={}",
             st.kept_bytes,
             st.kept_bytes as f64 / 1600.0,
-            st.peak_live_bytes,
             st.nodes,
             st.lists
         );
@@ -1621,14 +1688,13 @@ fn measure_kept_and_peak_bytes_report() {
             (0..40u32).map(|i| Ty::Con(TyCon::Adt(TypeId(i)), vec![])).collect();
         let count = Count::begin();
         let table = IdTable::new();
-        let base_list = table.intern_identity_list(&[template]).unwrap();
+        let base_id = table.intern_identity(&template).unwrap();
+        let base_list = table.intern_list(&[base_id]).unwrap();
         let arg_ids: Vec<IdTy> =
             arg_tys.iter().map(|t| table.intern_identity(t).unwrap()).collect();
         for &a in &arg_ids {
             for &b in &arg_ids {
-                let mut env = HashMap::new();
-                env.insert(0u32, a);
-                env.insert(1u32, b);
+                let env = HashMap::from([(0u32, a), (1u32, b)]);
                 let mut sess = SubstSession::new(&env);
                 let _ = sess.instantiate_list(&table, base_list).unwrap();
             }
@@ -1636,13 +1702,13 @@ fn measure_kept_and_peak_bytes_report() {
         let st = table.stats();
         let ml = count.live();
         let mp = count.peak();
+        let mr = count.requested();
         drop(table);
         drop(count);
         println!(
-            "pair40x40\tkept_B={}\tB_per_inst={:.2}\tpeak_B={}\tmeter_live_B={ml}\tmeter_peak_B={mp}\tnodes={}\tlists={}",
+            "pair40x40\tkept_B={}\tB_per_inst={:.2}\tmeter_live_B={ml}\tmeter_peak_B={mp}\tmeter_req_B={mr}\tnodes={}\tlists={}",
             st.kept_bytes,
             st.kept_bytes as f64 / 1600.0,
-            st.peak_live_bytes,
             st.nodes,
             st.lists
         );
