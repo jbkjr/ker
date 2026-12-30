@@ -26,7 +26,7 @@ use crate::types::{field_label, label_base, Kind, Scheme, Ty, TyCon};
 
 use super::goals::{
     frame_assoc_ty, goal_proved_in_scope, has_matching_frame, meet_goals, scheme_goals,
-    scheme_scope_bounds, ty_has_var, BoundFrame, Clause, Goal, GoalState, SchemeGoals,
+    scheme_scope_bounds, ty_has_var, BoundFrame, Clause, Goal, GoalState, SchemeGoals, ScopeBounds,
 };
 use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::judge::{CheckKind, OwnerKind};
@@ -38,11 +38,11 @@ use super::qty::{
 };
 use super::sub::{link_effect_row, sub, sub_effect_row, AmbientRow};
 use super::summary::{
-    allocate_copy, build_builtin_summary, build_ctor_summary, build_lib_fn_summary,
-    build_method_summary, build_op_summary, callback_builtin, collect_interface_slots,
-    instantiate_summary, CallbackBuiltin, Slot, Summary,
+    allocate_copy, build_builtin_summary_with_budget, build_ctor_summary,
+    build_lib_fn_summary_with_budget, build_method_summary_with_budget, build_op_summary,
+    callback_builtin, collect_interface_slots, instantiate_summary, CallbackBuiltin, Slot, Summary,
 };
-use super::{is_library_def, LoopSites, Unsupported};
+use super::{is_library_def, DetHashMap, LoopSites, Unsupported};
 
 /// Index of a callable record inside one SCC's [`GroupState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -71,8 +71,6 @@ pub struct CallableRecord {
     pub mark: u32,
     pub own_params: Vec<(u32, Kind)>,
     pub parent: Option<CallableId>,
-    /// Input slots of the real interfaces of every enclosing callable.
-    pub handed_in: HashSet<QId>,
     /// Whether this callable is judged as an owner in its own right (false for
     /// handler clauses and `return` clauses, which share the enclosing sink).
     pub judge: bool,
@@ -110,7 +108,6 @@ impl GroupState {
         spec: &CallableSpec<'_>,
         prep: &PreparedCallable,
         parent: Option<CallableId>,
-        handed_in: HashSet<QId>,
         param_flow: &[Vec<ParamFlow>],
     ) -> CallableId {
         let id = CallableId(self.callables.len());
@@ -130,7 +127,6 @@ impl GroupState {
             mark: prep.mark,
             own_params: prep.own_params.clone(),
             parent,
-            handed_in,
             judge: spec.shares_sink.is_none(),
             has_use: false,
         });
@@ -165,7 +161,7 @@ pub struct LetAnn {
     pub let_span: Span,
     pub let_sink: QId,
     pub let_source: SourceId,
-    pub let_gen_map: HashMap<Ty, u32>,
+    pub let_gen_map: Rc<HashMap<Ty, u32>>,
 }
 
 /// A `let`-bound lambda, function alias, or top-level `let` alias, optionally
@@ -173,7 +169,7 @@ pub struct LetAnn {
 #[derive(Clone, Debug)]
 pub struct FnBinding {
     pub target: FnTarget,
-    pub anns: Vec<LetAnn>,
+    pub anns: Vec<Rc<LetAnn>>,
 }
 
 /// One parameter of a callable analyzed by [`prepare_callable`]: a declared
@@ -290,7 +286,7 @@ pub struct PreparedCallable {
     pub own: QId,
     pub must_finish: QId,
     pub own_params: Vec<(u32, Kind)>,
-    pub gen_map: HashMap<Ty, u32>,
+    pub gen_map: Rc<HashMap<Ty, u32>>,
     pub next_param_idx: u32,
 }
 
@@ -317,7 +313,7 @@ pub fn owner_is_closed(is_total: bool, ret_written: bool, row: Option<&WrittenRo
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_callable(
     spec: &CallableSpec<'_>,
-    base_gen_map: &HashMap<Ty, u32>,
+    base_gen_map: &Rc<HashMap<Ty, u32>>,
     r: &Resolved,
     t: &Typed,
     sources: &SourceMap,
@@ -328,18 +324,19 @@ pub fn prepare_callable(
     if let Some(owner) = spec.loop_owner {
         visited_owners.insert(owner);
     }
-    let line_of = |span: Span| sources.get(spec.source).line_col(span.start).line;
+    let line_of = |span: Span| sources.get(spec.source).line(span.start);
     let impl_method = match spec.origin {
         SummaryOrigin::Def(d) if r.def(d).kind == DefKind::ImplMethod => Some(d),
         _ => None,
     };
     let from_two_decls = impl_method.is_some();
     let must_finish = spec.shares_sink.unwrap_or_else(|| g.fresh());
-    let mut gen_map = base_gen_map.clone();
+    if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
+    let mut gen_map = Rc::clone(base_gen_map);
     let mut own_params = Vec::with_capacity(spec.own_params.len());
     for (body_var, idx, kind) in &spec.own_params {
         if let Some(v) = body_var {
-            gen_map.insert(v.clone(), *idx);
+            Rc::make_mut(&mut gen_map).insert(v.clone(), *idx);
         }
         own_params.push((*idx, *kind));
     }
@@ -432,6 +429,7 @@ pub fn prepare_callable(
         }
         None => None,
     };
+    if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
     let qrow = match &spec.row {
         SpecRow::Of(erow) => Rc::clone(erow),
         SpecRow::Own(row_ty) => {
@@ -469,18 +467,15 @@ pub fn prepare_callable(
     if let Some(owner) = spec.loop_owner {
         for seed in recorded_seeds(loop_sites, owner) {
             g.seed(qown, seed);
+            if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
         }
     }
     if spec.closed {
         g.edge(qown, must_finish, EdgeWhy::ClosedOwner(spec.name_span));
     }
+    if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
 
-    let interface = QTy::Fn {
-        params: qparams.clone(),
-        ret: Box::new(qret.clone()),
-        own: qown,
-        row: Rc::clone(&qrow),
-    };
+    let interface = QTy::fn_ty(qparams.clone(), qret.clone(), qown, Rc::clone(&qrow));
     if !spec.own_params.is_empty() && spec.clause.scheme.is_none() {
         return Err(Unsupported::new("missing_scheme", line_of(spec.name_span)));
     }
@@ -598,17 +593,16 @@ pub struct BodyWalker<'a> {
     pub goals: &'a mut GoalState,
     pub g: &'a mut Graph,
     pub current_callable: Option<CallableId>,
-    pub current_handed_in: HashSet<QId>,
-    pub active_local_fns: HashMap<CallableId, NodeId>,
-    pub gen_map: HashMap<Ty, u32>,
+    pub active_local_fns: DetHashMap<CallableId, NodeId>,
+    pub gen_map: Rc<HashMap<Ty, u32>>,
     pub next_param_idx: u32,
-    pub scope_bounds: Vec<(TraitId, Ty)>,
+    pub scope_bounds: ScopeBounds,
     pub bound_frames: Vec<BoundFrame>,
     pub ambient: QId,
     pub ambient_row: AmbientRow,
     pub ret_target: QTy,
     pub must_finish: QId,
-    pub env: HashMap<NodeId, QTy>,
+    pub env: DetHashMap<NodeId, QTy>,
     pub let_fn_bindings: HashMap<NodeId, FnBinding>,
     pub resume_handlers: HashMap<NodeId, ResumeInfo>,
     pub ctor_field_index: HashMap<CtorId, HashMap<&'a str, usize>>,
@@ -645,17 +639,16 @@ impl<'a> BodyWalker<'a> {
             goals,
             g,
             current_callable: None,
-            current_handed_in: HashSet::new(),
-            active_local_fns: HashMap::new(),
-            gen_map: HashMap::new(),
+            active_local_fns: DetHashMap::default(),
+            gen_map: Rc::new(HashMap::new()),
             next_param_idx: 0,
-            scope_bounds: Vec::new(),
+            scope_bounds: ScopeBounds::default(),
             bound_frames: Vec::new(),
             ambient: QId::FINISHES,
             ambient_row: AmbientRow::default(),
             ret_target: QTy::Plain,
             must_finish,
-            env: HashMap::new(),
+            env: DetHashMap::default(),
             let_fn_bindings: HashMap::new(),
             resume_handlers: HashMap::new(),
             ctor_field_index: HashMap::new(),
@@ -666,19 +659,25 @@ impl<'a> BodyWalker<'a> {
     }
 
     fn line(&self, span: Span) -> usize {
-        self.sources.get(self.source).line_col(span.start).line
+        self.sources.get(self.source).line(span.start)
     }
 
     fn note_unsupported(&mut self, kind: &'static str, span: Span) {
         self.unsupported.push(Unsupported::new(kind, self.line(span)));
     }
 
-    /// Run `walk` with `row` as the ambient row, which the labels of each callee
-    /// land on, and put the row from before back.
-    fn in_row<T>(&mut self, row: Rc<ERow>, walk: impl FnOnce(&mut Self) -> T) -> T {
-        let saved_row = std::mem::replace(&mut self.ambient_row, AmbientRow::of(row));
+    /// Run `walk` with `label` pushed onto the front of `self.ambient_row` in O(1),
+    /// then pop it.
+    fn with_ambient_label<T>(
+        &mut self,
+        label: Option<ELabel>,
+        walk: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let pushed = label.map(|l| self.ambient_row.push_label(l, self.g.len()));
         let out = walk(self);
-        self.ambient_row = saved_row;
+        if let Some((prev, id)) = pushed {
+            self.ambient_row.pop_label(prev, &id);
+        }
         out
     }
 
@@ -686,14 +685,14 @@ impl<'a> BodyWalker<'a> {
     /// `?`, as the table recorded for the expression says (`link_effect_row`),
     /// and call `ToError.to_error` for each converted `Throw` label.
     fn link_row(&mut self, call_id: Option<NodeId>, callee_row: &ERow, span: Span) {
-        if callee_row.labels.is_empty() {
+        if callee_row.is_empty() {
             return;
         }
         let coercions = call_id
             .and_then(|id| self.t.coercions.get(&id))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let line = self.sources.get(self.source).line_col(span.start).line;
+        let line = self.sources.get(self.source).line(span.start);
         let ctx = QualCtx {
             r: self.r,
             t: self.t,
@@ -722,6 +721,7 @@ impl<'a> BodyWalker<'a> {
         };
         let proof_key = call_id.map(|id| (id, UseAt::Expr));
         for (thrown_ty, thrown_qty) in converted {
+            if self.g.over_limit() { return; }
             let _ = self.call_std_method(
                 "ToError",
                 "to_error",
@@ -782,7 +782,6 @@ impl<'a> BodyWalker<'a> {
         prep: &PreparedCallable,
     ) {
         let saved_callable = self.current_callable;
-        let saved_handed_in = self.current_handed_in.clone();
         let saved_ambient = self.ambient;
         let saved_ambient_row =
             std::mem::replace(&mut self.ambient_row, AmbientRow::of(Rc::clone(&prep.row)));
@@ -819,17 +818,12 @@ impl<'a> BodyWalker<'a> {
             Returns::Own | Returns::Enclosing => None,
         };
         let saved_must_finish = self.must_finish;
-        let saved_gen_map = std::mem::replace(&mut self.gen_map, prep.gen_map.clone());
+        let saved_gen_map = std::mem::replace(&mut self.gen_map, Rc::clone(&prep.gen_map));
         let saved_next_param = self.next_param_idx;
         let saved_bounds_len = self.scope_bounds.len();
-        self.scope_bounds.extend(spec.scope_bounds.iter().cloned());
+        self.scope_bounds.extend_slice(&spec.scope_bounds);
 
         self.current_callable = Some(cid);
-        for slot in &self.group.callables[cid.0].slots {
-            if slot.takes {
-                self.current_handed_in.insert(slot.q);
-            }
-        }
         self.ambient = prep.own;
         self.must_finish = prep.must_finish;
         self.next_param_idx = prep.next_param_idx;
@@ -917,7 +911,6 @@ impl<'a> BodyWalker<'a> {
             }
         }
         self.current_callable = saved_callable;
-        self.current_handed_in = saved_handed_in;
         self.ambient = saved_ambient;
         self.ambient_row = saved_ambient_row;
         if let Some(ret) = saved_ret {
@@ -972,7 +965,6 @@ impl<'a> BodyWalker<'a> {
             spec,
             &prep,
             self.current_callable,
-            self.current_handed_in.clone(),
             &self.t.param_flow,
         );
         if let Some(binder) = local_fn_binder {
@@ -1022,13 +1014,14 @@ impl<'a> BodyWalker<'a> {
                     let seed =
                         SeedInfo { kind: SeedKind::WrittenFn, source: self.source, span: ctor_span };
                     self.g.seed(q, seed);
+                    if self.g.over_limit() { return; }
                     QArg::EffectRow(q, Rc::new(ERow::default()))
                 }
                 Kind::RecordRow => QArg::RecordRow(QRow { fields: BTreeMap::new(), tail: None }),
             };
             nodes.push(arg);
         }
-        let type_args = QArgs { nodes, tys: Rc::from(tys) };
+        let type_args = QArgs { nodes: Rc::from(nodes), tys: Rc::from(tys) };
         let prev_unsup = self.unsupported.len();
         saved.reserve(field_names.len());
         for fi in 0..field_names.len() {
@@ -1037,7 +1030,7 @@ impl<'a> BodyWalker<'a> {
                 break;
             };
             let field_qty = self.open_ctor_field(ctor, fi, &type_args, span);
-            if self.unsupported.len() > prev_unsup {
+            if self.g.over_limit() || self.unsupported.len() > prev_unsup {
                 break;
             }
             saved.push((binder_id, self.env.insert(binder_id, field_qty)));
@@ -1050,7 +1043,7 @@ impl<'a> BodyWalker<'a> {
         let prev_unsup = self.unsupported.len();
         for inv in invs {
             self.walk_check(&inv.expr, CheckOf::Invariant(tid), inv.expr.span);
-            if self.unsupported.len() > prev_unsup {
+            if self.g.over_limit() || self.unsupported.len() > prev_unsup {
                 return;
             }
         }
@@ -1061,6 +1054,7 @@ impl<'a> BodyWalker<'a> {
     /// clause has a `result` id of its own, so the name can stay bound.
     fn walk_contracts(&mut self, contracts: &[Contract], ret: &QTy) {
         for c in contracts {
+            if self.g.over_limit() { return; }
             if c.kind.is_ensures() {
                 self.env.insert(c.result_id, ret.clone());
             }
@@ -1081,6 +1075,7 @@ impl<'a> BodyWalker<'a> {
         prop_span: Span,
     ) {
         for ((p, pt), pq) in params.iter().zip(param_tys).zip(prep_params) {
+            if self.g.over_limit() { return; }
             let (span, proof_key) = match p {
                 SpecParam::Decl(p) => (p.span, Some((p.id, UseAt::Expr))),
                 SpecParam::Pat(pat) => (pat.span, None),
@@ -1110,6 +1105,7 @@ impl<'a> BodyWalker<'a> {
             return;
         };
         for coll in collections {
+            if self.g.over_limit() { return; }
             let key_ty = match coll {
                 Ty::Con(_, args) if !args.is_empty() => zonk_ty(self.t, &args[0]),
                 _ => {
@@ -1351,6 +1347,7 @@ impl<'a> BodyWalker<'a> {
 
     pub fn walk_block_from(&mut self, b: &Block, start: usize) -> QTy {
         for (i, s) in b.stmts.iter().enumerate().skip(start) {
+            if self.g.over_limit() { return QTy::Plain; }
             match s {
                 Stmt::Let { pat, ty, value, span } => self.walk_let(pat, ty.as_ref(), value, *span),
                 Stmt::Var { id, ty, value, span, .. } => {
@@ -1368,6 +1365,7 @@ impl<'a> BodyWalker<'a> {
                 }
             }
         }
+        if self.g.over_limit() { return QTy::Plain; }
         match &b.tail {
             Some(tail) => self.walk_expr(tail),
             None => QTy::Plain,
@@ -1394,7 +1392,7 @@ impl<'a> BodyWalker<'a> {
         let callee_qty = self.walk_expr(callee);
         let arg_refs: Vec<&Expr> = args.iter().collect();
         let mut arg_qtys = self.plan_args(expr.id, None, &arg_refs, expr.span);
-        if self.unsupported.len() > prev_unsup {
+        if self.g.over_limit() || self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
         let Some((rest_ty, _)) = self.t.with_info.get(&expr.id).cloned() else {
@@ -1481,15 +1479,15 @@ impl<'a> BodyWalker<'a> {
                         return;
                     };
                     if !matches!(written, WrittenTy::Infer) {
-                        binding.anns.push(LetAnn {
+                        binding.anns.push(Rc::new(LetAnn {
                             pat_ty,
                             written,
                             ann_span: te.span(),
                             let_span: span,
                             let_sink: self.must_finish,
                             let_source: self.source,
-                            let_gen_map: self.gen_map.clone(),
-                        });
+                            let_gen_map: Rc::clone(&self.gen_map),
+                        }));
                         // Check the annotation once at the `let`, used or not.
                         let _ = self.instantiate_fn_binding(&binding, span);
                     }
@@ -1586,7 +1584,7 @@ impl<'a> BodyWalker<'a> {
             let is_last = i + 1 == target.segs.len();
             let (part_ty, unknown, at) = match seg {
                 PlaceSeg::Field(name, at) => {
-                    slot = self.step_field(&slot, name, *at);
+                    slot = self.step_field(&slot_ty, &slot, name, *at);
                     (self.field_ty(&slot_ty, name), "place_field_unknown", *at)
                 }
                 PlaceSeg::Index(k) => {
@@ -1665,6 +1663,7 @@ impl<'a> BodyWalker<'a> {
         }
         self.fit(&written, &slot, EdgeWhy::Assign(span), span);
         for WriteBack { index_id, args, container, key, slot } in write_backs.into_iter().rev() {
+            if self.g.over_limit() { return; }
             let at = container.1;
             let operands = [container.clone(), key, (slot, at)];
             let updated = self.call_std_method(
@@ -1698,15 +1697,18 @@ impl<'a> BodyWalker<'a> {
             return true;
         }
         let line = self.line(span);
+        let budget = self.g.budget().clone();
         let built = match v {
             ValueRef::Def(d) if is_library_def(self.r, d) && self.r.def(d).kind == DefKind::Fn => {
-                build_lib_fn_summary(self.r, self.t, d, line)
+                build_lib_fn_summary_with_budget(self.r, self.t, d, line, budget)
             }
             ValueRef::Def(_) => return false,
-            ValueRef::Ctor(c) => build_ctor_summary(self.r, self.t, c, line),
-            ValueRef::Builtin(b) => build_builtin_summary(self.r, self.t, b, line),
-            ValueRef::Op(o) => build_op_summary(self.r, self.t, o, line),
-            ValueRef::Method(tr, mi) => build_method_summary(self.r, self.t, tr, mi, line),
+            ValueRef::Ctor(c) => build_ctor_summary(self.r, self.t, c, line, budget),
+            ValueRef::Builtin(b) => build_builtin_summary_with_budget(self.r, self.t, b, line, budget),
+            ValueRef::Op(o) => build_op_summary(self.r, self.t, o, line, budget),
+            ValueRef::Method(tr, mi) => {
+                build_method_summary_with_budget(self.r, self.t, tr, mi, line, budget)
+            }
         };
         match built {
             Ok(summary) => {
@@ -1773,7 +1775,7 @@ impl<'a> BodyWalker<'a> {
             }
             let expected_eff = self.r.op(op_id).effect;
             return match base_qty {
-                QTy::Con { con: TyCon::Cap(eff), .. } if eff == expected_eff => {
+                QTy::Con(ref c) if c.con() == TyCon::Cap(expected_eff) => {
                     self.fn_of_value(v, value.id, value.span, Some(base_qty))
                 }
                 // A value that never arrives carries nothing, whatever type a
@@ -1876,26 +1878,58 @@ impl<'a> BodyWalker<'a> {
 
     /// Step into one field (tuple position, record field, or struct field) of
     /// `base_qty`. Shared by field reads and place field segments.
-    fn step_field(&mut self, base_qty: &QTy, name: &str, span: Span) -> QTy {
+    fn step_field(&mut self, base_ty: &Ty, base_qty: &QTy, name: &str, span: Span) -> QTy {
         match base_qty {
-            QTy::Tuple(elems) => match name.parse::<usize>() {
-                Ok(idx) if idx < elems.len() => elems[idx].clone(),
+            QTy::Tuple(t) => match name.parse::<usize>() {
+                Ok(idx) if idx < t.items().len() => t.items()[idx].clone(),
                 _ => {
                     self.note_unsupported("tuple_field_mismatch", span);
                     QTy::Plain
                 }
             },
-            QTy::Record(row) => match row.fields.get(&field_label(name)) {
+            QTy::Record(r) => match r.row().fields.get(&field_label(name)) {
                 Some(ft) => ft.clone(),
                 None => {
                     self.note_unsupported("record_field_missing", span);
                     QTy::Plain
                 }
             },
-            QTy::Con { con: TyCon::Adt(tid), args } => {
-                self.open_struct_field(*tid, args, name, span)
-            }
-            QTy::Plain | QTy::Param(_) | QTy::Fn { .. } | QTy::Array(_) | QTy::Con { .. } => {
+            QTy::Con(c) => match c.con() {
+                TyCon::Adt(tid) => self.open_struct_field(tid, c.args(), name, span),
+                _ => {
+                    if self.unsupported.is_empty() {
+                        self.note_unsupported("field_access_mismatch", span);
+                    }
+                    QTy::Plain
+                }
+            },
+            // `Plain` arm: reads `zonk_ty(base_ty)` as `Ty::Tuple` or `Ty::Record`,
+            // reporting `tuple_field_mismatch`, `record_field_missing`, or `field_access_mismatch`.
+            QTy::Plain => match zonk_ty(self.t, base_ty) {
+                Ty::Tuple(elems) => match name.parse::<usize>() {
+                    Ok(idx) if idx < elems.len() => QTy::Plain,
+                    _ => {
+                        self.note_unsupported("tuple_field_mismatch", span);
+                        QTy::Plain
+                    }
+                },
+                Ty::Record(row) => {
+                    let label = field_label(name);
+                    if row.row_parts().0.iter().any(|(l, _)| *l == label) {
+                        QTy::Plain
+                    } else {
+                        self.note_unsupported("record_field_missing", span);
+                        QTy::Plain
+                    }
+                }
+                _ => {
+                    if self.unsupported.is_empty() {
+                        self.note_unsupported("field_access_mismatch", span);
+                    }
+                    QTy::Plain
+                }
+            },
+            QTy::Param(_) | QTy::Fn(_) | QTy::Array(_) => {
                 if self.unsupported.is_empty() {
                     self.note_unsupported("field_access_mismatch", span);
                 }
@@ -2014,9 +2048,13 @@ impl<'a> BodyWalker<'a> {
         span: Span,
     ) -> QTy {
         match base_qty {
-            QTy::Array(elem) => (**elem).clone(),
-            QTy::Con { con: TyCon::Adt(tid), args } if is_prelude_dict(self.r, *tid) => {
-                let Some((dict_key, val)) = self.dict_key_val(args, span) else {
+            QTy::Array(a) => a.elem().clone(),
+            // `Plain` arm: reads `base_ty` as `TyCon::Array`; non-arrays fall through to `index_shape_mismatch`.
+            QTy::Plain if matches!(base_ty, Ty::Con(TyCon::Array, _)) => QTy::Plain,
+            QTy::Con(c)
+                if matches!(c.con(), TyCon::Adt(tid) if is_prelude_dict(self.r, tid)) =>
+            {
+                let Some((dict_key, val)) = self.dict_key_val(c.args(), span) else {
                     return QTy::Plain;
                 };
                 let Some(key_ty) = self.dict_key_ty(base_ty, span) else {
@@ -2027,10 +2065,10 @@ impl<'a> BodyWalker<'a> {
             }
             QTy::Plain
             | QTy::Param(_)
-            | QTy::Fn { .. }
+            | QTy::Fn(_)
             | QTy::Tuple(_)
             | QTy::Record(_)
-            | QTy::Con { .. } => {
+            | QTy::Con(_) => {
                 if self.unsupported.is_empty() {
                     self.note_unsupported("index_shape_mismatch", span);
                 }
@@ -2063,8 +2101,11 @@ impl<'a> BodyWalker<'a> {
 
     /// Open a compound pattern against its own recorded type in
     /// `Typed.pat_types` when the matched value qualified as `QTy::Plain`
-    /// (for example a `Never` scrutinee such as `match return 1 { .. }`).
-    /// Reports `plain_scrutinee` if the pattern's own type is also `Plain`.
+    /// (either a collapsed plain compound or a `Never` scrutinee such as
+    /// `match return 1 { .. }`). When the pattern's type also qualifies as
+    /// `QTy::Plain`, tuple and record patterns bind sub-patterns to `QTy::Plain`
+    /// using the zonked inference type and non-matching shapes report
+    /// `record_pat_missing_field` or `plain_scrutinee`.
     fn bind_pat_from_pat_type(&mut self, pat: &Pat) {
         let Some(ty) = self.t.pat_types.get(&pat.id).cloned() else {
             self.note_unsupported("missing_pat_type", pat.span);
@@ -2072,9 +2113,36 @@ impl<'a> BodyWalker<'a> {
         };
         let prev_unsup = self.unsupported.len();
         match self.qualify(&ty, None, pat.span) {
+            // `Plain` arm: reads `zonk_ty(&ty)` as `Ty::Tuple` or `Ty::Record`,
+            // reporting `record_pat_missing_field` or `plain_scrutinee`.
             QTy::Plain => {
-                if self.unsupported.len() == prev_unsup {
-                    self.note_unsupported("plain_scrutinee", pat.span);
+                if self.g.over_limit() || self.unsupported.len() > prev_unsup {
+                    return;
+                }
+                match (&pat.kind, zonk_ty(self.t, &ty)) {
+                    (PatKind::Tuple(ps), Ty::Tuple(ts)) if ts.len() == ps.len() => {
+                        for p in ps {
+                            self.bind_pat(p, &QTy::Plain);
+                        }
+                    }
+                    (PatKind::Record(fields, _), Ty::Record(row)) => {
+                        let row_labels = row.row_parts().0;
+                        for (fname, sub_pat, binder_id) in fields {
+                            let label = field_label(fname);
+                            let field_span = sub_pat.as_ref().map(|p| p.span).unwrap_or(pat.span);
+                            if !row_labels.iter().any(|(l, _)| *l == label) {
+                                self.note_unsupported("record_pat_missing_field", field_span);
+                                return;
+                            }
+                            match sub_pat {
+                                Some(sp) => self.bind_pat(sp, &QTy::Plain),
+                                None => {
+                                    self.env.insert(*binder_id, QTy::Plain);
+                                }
+                            }
+                        }
+                    }
+                    _ => self.note_unsupported("plain_scrutinee", pat.span),
                 }
             }
             q => self.bind_pat(pat, &q),
@@ -2082,6 +2150,7 @@ impl<'a> BodyWalker<'a> {
     }
 
     fn bind_pat(&mut self, pat: &Pat, val: &QTy) {
+        if self.g.over_limit() { return; }
         match &pat.kind {
             PatKind::Wild
             | PatKind::Unit
@@ -2097,8 +2166,8 @@ impl<'a> BodyWalker<'a> {
                 self.bind_pat(inner, val);
             }
             PatKind::Tuple(ps) => match val {
-                QTy::Tuple(elems) if elems.len() == ps.len() => {
-                    for (p, el) in ps.iter().zip(elems.iter()) {
+                QTy::Tuple(t) if t.items().len() == ps.len() => {
+                    for (p, el) in ps.iter().zip(t.items().iter()) {
                         self.bind_pat(p, el);
                     }
                 }
@@ -2114,15 +2183,13 @@ impl<'a> BodyWalker<'a> {
                 };
                 match val {
                     QTy::Plain => self.bind_pat_from_pat_type(pat),
-                    QTy::Con { con: TyCon::Adt(tid), args }
-                        if *tid == self.r.ctor(ctor).type_id =>
-                    {
+                    QTy::Con(c) if c.con() == TyCon::Adt(self.r.ctor(ctor).type_id) => {
                         if ps.len() != self.r.ctor(ctor).fields.len() {
                             self.note_unsupported("ctor_pat_arity_mismatch", pat.span);
                             return;
                         }
                         for (fi, sub_pat) in ps.iter().enumerate() {
-                            let field_qty = self.open_ctor_field(ctor, fi, args, sub_pat.span);
+                            let field_qty = self.open_ctor_field(ctor, fi, c.args(), sub_pat.span);
                             self.bind_pat(sub_pat, &field_qty);
                         }
                     }
@@ -2138,9 +2205,7 @@ impl<'a> BodyWalker<'a> {
                 };
                 match val {
                     QTy::Plain => self.bind_pat_from_pat_type(pat),
-                    QTy::Con { con: TyCon::Adt(tid), args }
-                        if *tid == self.r.ctor(ctor).type_id =>
-                    {
+                    QTy::Con(c) if c.con() == TyCon::Adt(self.r.ctor(ctor).type_id) => {
                         if self.r.ctor(ctor).field_names.is_none() {
                             self.note_unsupported("missing_ctor_field_names", pat.span);
                             return;
@@ -2151,7 +2216,7 @@ impl<'a> BodyWalker<'a> {
                                 return;
                             };
                             let field_span = sub_pat.as_ref().map(|p| p.span).unwrap_or(pat.span);
-                            let field_qty = self.open_ctor_field(ctor, fi, args, field_span);
+                            let field_qty = self.open_ctor_field(ctor, fi, c.args(), field_span);
                             match sub_pat {
                                 Some(sp) => self.bind_pat(sp, &field_qty),
                                 None => {
@@ -2167,11 +2232,11 @@ impl<'a> BodyWalker<'a> {
             }
             PatKind::Record(fields, _rest) => match val {
                 QTy::Plain => self.bind_pat_from_pat_type(pat),
-                QTy::Record(row) => {
+                QTy::Record(r) => {
                     for (fname, sub_pat, binder_id) in fields {
                         let label = field_label(fname);
                         let field_span = sub_pat.as_ref().map(|p| p.span).unwrap_or(pat.span);
-                        let Some(field_qty) = row.fields.get(&label) else {
+                        let Some(field_qty) = r.row().fields.get(&label) else {
                             self.note_unsupported("record_pat_missing_field", field_span);
                             return;
                         };
@@ -2257,7 +2322,7 @@ impl<'a> BodyWalker<'a> {
             .t
             .local_fn_schemes
             .get(&f.id)
-            .map(|sc| scheme_scope_bounds(self.r, self.t, sc, &local_gvs))
+            .map(|sc| scheme_scope_bounds(self.r, self.t, sc, &local_gvs, self.g.budget()))
             .unwrap_or_default();
 
         let is_total = self.r.must_finish(f).is_some();
@@ -2308,6 +2373,7 @@ impl<'a> BodyWalker<'a> {
     }
 
     pub fn walk_expr(&mut self, e: &Expr) -> QTy {
+        if self.g.over_limit() { return QTy::Plain; }
         match &e.kind {
             ExprKind::Int(_) | ExprKind::Float(_) => {
                 if self.t.insts.contains_key(&e.id) {
@@ -2364,6 +2430,7 @@ impl<'a> BodyWalker<'a> {
                 };
                 let res = self.qualify(&res_ty, None, e.span);
                 for arm in arms {
+                    if self.g.over_limit() { return QTy::Plain; }
                     self.bind_pat(&arm.pat, &scrut_qty);
                     if let Some(guard) = &arm.guard {
                         let _ = self.walk_expr(guard);
@@ -2381,15 +2448,20 @@ impl<'a> BodyWalker<'a> {
                 let prev_unsup = self.unsupported.len();
                 let res = self.qualify(&res_ty, None, e.span);
                 let elem_qty = match &res {
-                    QTy::Array(el) => (**el).clone(),
+                    QTy::Array(a) => a.elem().clone(),
+                    // `Plain` arm: reads `head_ty(&res_ty)` as `TyCon::Array`; non-arrays report `array_non_array_type`.
+                    QTy::Plain if matches!(head_ty(self.t, &res_ty), Ty::Con(TyCon::Array, _)) => {
+                        QTy::Plain
+                    }
                     _ => {
-                        if self.unsupported.len() == prev_unsup {
+                        if !self.g.over_limit() && self.unsupported.len() == prev_unsup {
                             self.note_unsupported("array_non_array_type", e.span);
                         }
                         return QTy::Plain;
                     }
                 };
                 for it in items {
+                    if self.g.over_limit() { return QTy::Plain; }
                     let iq = self.walk_expr(it);
                     self.fit(&iq, &elem_qty, EdgeWhy::ArrayElem(it.span), it.span);
                 }
@@ -2434,8 +2506,12 @@ impl<'a> BodyWalker<'a> {
                 if items.is_empty() {
                     return QTy::Plain;
                 }
-                let qtys = items.iter().map(|it| self.walk_expr(it)).collect();
-                QTy::Tuple(qtys)
+                let mut qtys = Vec::with_capacity(items.len());
+                for it in items {
+                    if self.g.over_limit() { return QTy::Plain; }
+                    qtys.push(self.walk_expr(it));
+                }
+                QTy::tuple(qtys, self.g)
             }
             ExprKind::Field(base, name, _nspan) => {
                 let prev_unsup = self.unsupported.len();
@@ -2453,24 +2529,31 @@ impl<'a> BodyWalker<'a> {
                     self.note_unsupported("field_not_part_read", e.span);
                     return QTy::Plain;
                 }
-                self.step_field(&base_qty, name, e.span)
+                let Some(base_ty) = self.expr_ty(base.id, base.span) else {
+                    return QTy::Plain;
+                };
+                self.step_field(&base_ty, &base_qty, name, e.span)
             }
             ExprKind::Record(fields) => {
                 let mut map = BTreeMap::new();
                 for f in fields {
+                    if self.g.over_limit() { return QTy::Plain; }
                     let fq = self.walk_expr(&f.value);
                     if map.insert(field_label(&f.name), fq).is_some() {
                         self.note_unsupported("duplicate_record_field", f.name_span);
                     }
                 }
-                QTy::Record(Rc::new(QRow { fields: map, tail: None }))
+                QTy::record(QRow { fields: map, tail: None }, self.g)
             }
             ExprKind::RecordUpdate(base, fields) => {
                 let base_qty = self.walk_expr(base);
-                let field_qtys: Vec<(String, Span, QTy)> = fields
-                    .iter()
-                    .map(|f| (field_label(&f.name), f.value.span, self.walk_expr(&f.value)))
-                    .collect();
+                if self.g.over_limit() { return QTy::Plain; }
+                let mut field_qtys: Vec<(String, Span, QTy)> = Vec::with_capacity(fields.len());
+                for f in fields {
+                    let fq = self.walk_expr(&f.value);
+                    if self.g.over_limit() { return QTy::Plain; }
+                    field_qtys.push((field_label(&f.name), f.value.span, fq));
+                }
                 let Some(res_ty) = self.expr_ty(e.id, e.span) else {
                     return QTy::Plain;
                 };
@@ -2481,15 +2564,30 @@ impl<'a> BodyWalker<'a> {
                 }
                 self.fit(&base_qty, &res, EdgeWhy::RecordUpdate(base.span), base.span);
                 match &res {
-                    QTy::Record(row) => {
+                    QTy::Record(r) => {
                         for (label, fspan, fq) in &field_qtys {
-                            match row.fields.get(label) {
+                            if self.g.over_limit() { return QTy::Plain; }
+                            match r.row().fields.get(label) {
                                 Some(dst) => {
                                     self.fit(fq, dst, EdgeWhy::RecordUpdate(*fspan), *fspan);
                                 }
                                 None => {
                                     self.note_unsupported("record_update_missing_field", *fspan);
                                 }
+                            }
+                        }
+                    }
+                    // `Plain` arm: reads `head_ty`/`zonk_ty` of `res_ty` as `Ty::Record`,
+                    // reporting `record_update_missing_field` or `record_update_non_record_type`.
+                    QTy::Plain if matches!(head_ty(self.t, &res_ty), Ty::Record(_)) => {
+                        let Ty::Record(row) = zonk_ty(self.t, &res_ty) else { unreachable!() };
+                        let row_labels = row.row_parts().0;
+                        for (label, fspan, fq) in &field_qtys {
+                            if self.g.over_limit() { return QTy::Plain; }
+                            if row_labels.iter().any(|(l, _)| l == label) {
+                                self.fit(fq, &QTy::Plain, EdgeWhy::RecordUpdate(*fspan), *fspan);
+                            } else {
+                                self.note_unsupported("record_update_missing_field", *fspan);
                             }
                         }
                     }
@@ -2502,11 +2600,20 @@ impl<'a> BodyWalker<'a> {
             }
             ExprKind::StructLit { base, fields, .. } => {
                 let prev_unsup = self.unsupported.len();
-                let base_qty = base.as_deref().map(|b| (b.span, self.walk_expr(b)));
-                let field_qtys: Vec<(&str, Span, QTy)> = fields
-                    .iter()
-                    .map(|f| (f.name.as_str(), f.value.span, self.walk_expr(&f.value)))
-                    .collect();
+                let base_qty = match base.as_deref() {
+                    Some(b) => {
+                        let q = self.walk_expr(b);
+                        if self.g.over_limit() { return QTy::Plain; }
+                        Some((b.span, q))
+                    }
+                    None => None,
+                };
+                let mut field_qtys: Vec<(&str, Span, QTy)> = Vec::with_capacity(fields.len());
+                for f in fields {
+                    let fq = self.walk_expr(&f.value);
+                    if self.g.over_limit() { return QTy::Plain; }
+                    field_qtys.push((f.name.as_str(), f.value.span, fq));
+                }
                 if self.unsupported.len() > prev_unsup {
                     return QTy::Plain;
                 }
@@ -2521,17 +2628,14 @@ impl<'a> BodyWalker<'a> {
                 if self.unsupported.len() > prev_unsup {
                     return QTy::Plain;
                 }
-                let args = match &res {
-                    QTy::Con { con: TyCon::Adt(tid), args }
-                        if *tid == self.r.ctor(ctor).type_id =>
-                    {
-                        args.clone()
-                    }
-                    _ => {
-                        self.note_unsupported("struct_lit_type_mismatch", e.span);
-                        return QTy::Plain;
-                    }
+                let QTy::Con(c) = &res else {
+                    self.note_unsupported("struct_lit_type_mismatch", e.span);
+                    return QTy::Plain;
                 };
+                if c.con() != TyCon::Adt(self.r.ctor(ctor).type_id) {
+                    self.note_unsupported("struct_lit_type_mismatch", e.span);
+                    return QTy::Plain;
+                }
                 if let Some((bspan, bq)) = base_qty {
                     self.fit(&bq, &res, EdgeWhy::StructUpdate(bspan), bspan);
                 }
@@ -2540,11 +2644,12 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 }
                 for (fname, fspan, fq) in &field_qtys {
+                    if self.g.over_limit() { return QTy::Plain; }
                     let Some(fi) = self.struct_field_index(ctor, fname) else {
                         self.note_unsupported("missing_struct_lit_field", *fspan);
                         return QTy::Plain;
                     };
-                    let declared = self.open_ctor_field(ctor, fi, &args, *fspan);
+                    let declared = self.open_ctor_field(ctor, fi, c.args(), *fspan);
                     self.fit(fq, &declared, EdgeWhy::FieldInit(*fspan), *fspan);
                 }
                 res
@@ -2602,6 +2707,7 @@ impl<'a> BodyWalker<'a> {
             ExprKind::Resume(args) => self.walk_resume(e, args),
             ExprKind::Interp(parts) => {
                 for part in parts {
+                    if self.g.over_limit() { return QTy::Plain; }
                     match part {
                         InterpPart::Lit(_) => {}
                         InterpPart::Expr { expr: x, .. } => {
@@ -2630,14 +2736,16 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 }
                 let Some((key_qty, val_qty)) = (match &res {
-                    QTy::Con { con: TyCon::Adt(_), args } => self.dict_key_val(args, e.span),
+                    QTy::Con(c) if matches!(c.con(), TyCon::Adt(_)) => {
+                        self.dict_key_val(c.args(), e.span)
+                    }
                     QTy::Plain
                     | QTy::Param(_)
-                    | QTy::Fn { .. }
+                    | QTy::Fn(_)
                     | QTy::Tuple(_)
                     | QTy::Array(_)
                     | QTy::Record(_)
-                    | QTy::Con { .. } => {
+                    | QTy::Con(_) => {
                         self.note_unsupported("malformed_dict_type", e.span);
                         None
                     }
@@ -2653,6 +2761,7 @@ impl<'a> BodyWalker<'a> {
                     self.meet_dict_key_goal(&key_ty, &key_qty, proof_key, e.span);
                 }
                 for (kx, vx) in entries {
+                    if self.g.over_limit() { return QTy::Plain; }
                     let kq = self.walk_expr(kx);
                     let vq = self.walk_expr(vx);
                     self.fit_dict_key((&kq, kx.span), &key_ty, &key_qty, proof_key, kx.span);
@@ -2680,17 +2789,18 @@ impl<'a> BodyWalker<'a> {
                 };
                 // Without recorded identities: only those of effect labels and of
                 // the arguments of data types are ever read.
-                return QTy::Con {
-                    con: TyCon::Cont,
-                    args: QArgs { nodes: vec![QArg::Ty(resume_fn)], tys: Rc::from([]) },
-                };
+                return QTy::con(
+                    TyCon::Cont,
+                    QArgs { nodes: Rc::from([QArg::Ty(resume_fn)]), tys: Rc::from([]) },
+                    self.g,
+                );
             }
         }
         let prev_unsup = self.unsupported.len();
         if let Some(binding) = self.fn_named_by(e) {
             return self.instantiate_fn_binding(&binding, e.span);
         }
-        if self.unsupported.len() > prev_unsup {
+        if self.g.over_limit() || self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
         match res {
@@ -2783,17 +2893,19 @@ impl<'a> BodyWalker<'a> {
     /// earlier report already explains why the value is plain.
     fn op_at_handle(&mut self, op_copy: QTy, handle: &QTy, span: Span) -> QTy {
         match op_copy {
-            QTy::Fn { row, .. } if !row.labels.is_empty() && matches!(handle, QTy::Plain) => {
+            QTy::Fn(f) if !f.row().is_empty() && matches!(handle, QTy::Plain) => {
                 if self.unsupported.is_empty() {
                     self.note_unsupported("cap_op_without_handle", span);
                 }
                 QTy::Plain
             }
-            QTy::Fn { params, ret, own, row } => {
-                for label in &row.labels {
-                    self.fit(&label_value(label.clone()), handle, EdgeWhy::Arg(span), span);
+            QTy::Fn(f) => {
+                for label in f.row().iter_labels() {
+                    if self.g.over_limit() { return QTy::Plain; }
+                    let lv = label_value(label.clone(), self.g);
+                    self.fit(&lv, handle, EdgeWhy::Arg(span), span);
                 }
-                QTy::Fn { params, ret, own, row: Rc::new(ERow::default()) }
+                QTy::fn_ty(f.params().to_vec(), f.ret().clone(), f.own(), Rc::new(ERow::default()))
             }
             // The copy could not be made, which is reported.
             other => other,
@@ -2831,27 +2943,24 @@ impl<'a> BodyWalker<'a> {
         };
         let prev_unsup = self.unsupported.len();
         let qty = self.qualify(&ty, None, span);
-        if self.unsupported.len() > prev_unsup {
+        if self.g.over_limit() || self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
-        let QTy::Fn { ref params, ref ret, own, ref row } = qty else {
+        let QTy::Fn(ref f) = qty else {
             self.note_unsupported("builtin_non_fn", span);
             return QTy::Plain;
         };
+        let (params, ret, own, row) = (f.params(), f.ret(), f.own(), f.row());
         let unlinked: Vec<&QTy> = match rule {
             CallbackBuiltin::RunLastInCall => {
-                let Some((
-                    QTy::Fn { params: cb_params, ret: cb_ret, own: cb_own, row: cb_row },
-                    other_params,
-                )) = params.split_last()
-                else {
+                let Some((QTy::Fn(cb), other_params)) = params.split_last() else {
                     self.note_unsupported("callback_builtin_shape", span);
                     return QTy::Plain;
                 };
-                self.g.edge(*cb_own, own, EdgeWhy::Call(span));
-                self.fit(cb_ret, ret, EdgeWhy::Ret(span), span);
+                self.g.edge(cb.own(), own, EdgeWhy::Call(span));
+                self.fit(cb.ret(), ret, EdgeWhy::Ret(span), span);
                 if let Err(kind) = sub_effect_row(
-                    cb_row,
+                    cb.row(),
                     row,
                     Dir::Forward,
                     &self.t.param_flow,
@@ -2860,7 +2969,7 @@ impl<'a> BodyWalker<'a> {
                 ) {
                     self.note_unsupported(kind, span);
                 }
-                other_params.iter().chain(cb_params.iter()).collect()
+                other_params.iter().chain(cb.params().iter()).collect()
             }
             CallbackBuiltin::RunFirstInCall => {
                 // The callback's effect row is deliberately not linked: `ad::jvp`
@@ -2870,19 +2979,15 @@ impl<'a> BodyWalker<'a> {
                 // not known at compile time (`E_AD_UNSUPPORTED`). If lowering ever
                 // stops refusing such uses, this arm must link the callback's row
                 // as `RunLastInCall` does.
-                let Some((
-                    QTy::Fn { params: cb_params, ret: cb_ret, own: cb_own, .. },
-                    other_params,
-                )) = params.split_first()
-                else {
+                let Some((QTy::Fn(cb), other_params)) = params.split_first() else {
                     self.note_unsupported("callback_builtin_shape", span);
                     return QTy::Plain;
                 };
-                self.g.edge(*cb_own, own, EdgeWhy::Call(span));
+                self.g.edge(cb.own(), own, EdgeWhy::Call(span));
                 other_params
                     .iter()
-                    .chain(cb_params.iter())
-                    .chain([cb_ret.as_ref(), ret.as_ref()])
+                    .chain(cb.params().iter())
+                    .chain([cb.ret(), ret])
                     .collect()
             }
             CallbackBuiltin::RunInResult(idx) => {
@@ -2898,23 +3003,19 @@ impl<'a> BodyWalker<'a> {
                 // `E_STABLEHLO_UNSUPPORTED`). If the compiler ever stops refusing
                 // such uses, this arm must link the callback's row as
                 // `RunLastInCall` does.
-                let (
-                    Some(QTy::Fn { params: cb_params, ret: cb_ret, own: cb_own, .. }),
-                    QTy::Fn { params: ret_params, ret: ret_ret, own: ret_own, .. },
-                ) = (params.get(idx), ret.as_ref())
-                else {
+                let (Some(QTy::Fn(cb)), QTy::Fn(ret_fn)) = (params.get(idx), ret) else {
                     self.note_unsupported("callback_builtin_shape", span);
                     return QTy::Plain;
                 };
-                self.g.edge(*cb_own, *ret_own, EdgeWhy::Call(span));
+                self.g.edge(cb.own(), ret_fn.own(), EdgeWhy::Call(span));
                 params
                     .iter()
                     .enumerate()
                     .filter(|&(i, _)| i != idx)
                     .map(|(_, p)| p)
-                    .chain(cb_params.iter())
-                    .chain(ret_params.iter())
-                    .chain([cb_ret.as_ref(), ret_ret.as_ref()])
+                    .chain(cb.params().iter())
+                    .chain(ret_fn.params().iter())
+                    .chain([cb.ret(), ret_fn.ret()])
                     .collect()
             }
             CallbackBuiltin::Identity => {
@@ -2926,7 +3027,7 @@ impl<'a> BodyWalker<'a> {
                 other_params.iter().collect()
             }
             CallbackBuiltin::NoCallback => {
-                params.iter().chain(std::iter::once(ret.as_ref())).collect()
+                params.iter().chain(std::iter::once(ret)).collect()
             }
         };
         // Reject a function type in any parameter or result part of the use
@@ -3021,7 +3122,7 @@ impl<'a> BodyWalker<'a> {
         );
         if is_const {
             cur = match cur {
-                QTy::Fn { params, ret, .. } if params.is_empty() => *ret,
+                QTy::Fn(f) if f.params().is_empty() => f.ret().clone(),
                 _ => {
                     // Net: every `DefKind::Let` summary is a zero-parameter
                     // `QTy::Fn`; no program is known to get here.
@@ -3033,7 +3134,8 @@ impl<'a> BodyWalker<'a> {
             };
         }
         for ann in &binding.anns {
-            let line = self.sources.get(ann.let_source).line_col(ann.ann_span.start).line;
+            if self.g.over_limit() { return QTy::Plain; }
+            let line = self.sources.get(ann.let_source).line(ann.ann_span.start);
             let mut ctx = QualCtx {
                 r: self.r,
                 t: self.t,
@@ -3139,7 +3241,7 @@ impl<'a> BodyWalker<'a> {
             return QTy::Plain;
         };
         let callee_qty = self.instantiate_fn_binding(&binding, d.span);
-        if self.unsupported.len() > prev_unsup {
+        if self.g.over_limit() || self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
         // No program gets here: every default helper is created with the closed
@@ -3173,6 +3275,7 @@ impl<'a> BodyWalker<'a> {
             written.push(recv);
         }
         for a in args {
+            if self.g.over_limit() { return Vec::new(); }
             written.push((self.walk_expr(a), a.span));
         }
         let Some(plan) = self.t.dot_args.get(&id).cloned() else {
@@ -3180,6 +3283,7 @@ impl<'a> BodyWalker<'a> {
         };
         let mut ordered = Vec::with_capacity(plan.len());
         for src in plan {
+            if self.g.over_limit() { return Vec::new(); }
             match src {
                 ArgSource::Arg(i) => match written.get(i) {
                     Some(arg) => ordered.push(arg.clone()),
@@ -3238,9 +3342,9 @@ impl<'a> BodyWalker<'a> {
         call_span: Span,
     ) -> QTy {
         let callee_qty = match callee_qty {
-            QTy::Con { con: TyCon::Cont, mut args } if args.nodes.len() == 1 => {
-                match args.nodes.pop() {
-                    Some(QArg::Ty(inner)) => inner,
+            QTy::Con(c) if c.con() == TyCon::Cont && c.args().nodes.len() == 1 => {
+                match c.args().nodes.first() {
+                    Some(QArg::Ty(inner)) => inner.clone(),
                     _ => {
                         self.note_unsupported("malformed_cont_type", call_span);
                         return QTy::Plain;
@@ -3250,17 +3354,19 @@ impl<'a> BodyWalker<'a> {
             other => other,
         };
         match callee_qty {
-            QTy::Fn { params, ret, own, row } => {
-                if args.len() != params.len() {
+            QTy::Fn(f) => {
+                if args.len() != f.params().len() {
                     self.note_unsupported("call_arity_mismatch", call_span);
                     return QTy::Plain;
                 }
-                for ((aq, arg_span), pq) in args.iter().zip(params.iter()) {
+                for ((aq, arg_span), pq) in args.iter().zip(f.params().iter()) {
                     self.fit(aq, pq, EdgeWhy::Arg(*arg_span), *arg_span);
+                    if self.g.over_limit() { return QTy::Plain; }
                 }
-                self.link_row(call_id, &row, call_span);
-                self.g.edge(own, self.ambient, EdgeWhy::Call(call_span));
-                *ret
+                self.link_row(call_id, f.row(), call_span);
+                if self.g.over_limit() { return QTy::Plain; }
+                self.g.edge(f.own(), self.ambient, EdgeWhy::Call(call_span));
+                f.ret().clone()
             }
             _ => {
                 if self.unsupported.is_empty() {
@@ -3346,7 +3452,17 @@ impl<'a> BodyWalker<'a> {
                     return;
                 };
                 let proved = !ty_has_var(&key_ty)
-                    || goal_proved_in_scope(self.r, self.t, ord, &key_ty, &self.scope_bounds);
+                    || goal_proved_in_scope(
+                        self.r,
+                        self.t,
+                        ord,
+                        &key_ty,
+                        &self.scope_bounds,
+                        self.g.budget(),
+                    );
+                if self.g.over_limit() {
+                    return;
+                }
                 if proved {
                     let prev_unsup = self.unsupported.len();
                     let key_qty = self.qualify(&key_ty, None, e.span);
@@ -3354,14 +3470,16 @@ impl<'a> BodyWalker<'a> {
                         return;
                     }
                     for (side_q, side_span) in [lhs, rhs] {
-                        if let QTy::Con { con: TyCon::Adt(_), args } = side_q {
-                            if let Some((side_key, _)) = self.dict_key_val(args, side_span) {
-                                self.fit(
-                                    &side_key,
-                                    &key_qty,
-                                    EdgeWhy::DictKey(side_span),
-                                    side_span,
-                                );
+                        if let QTy::Con(c) = side_q {
+                            if matches!(c.con(), TyCon::Adt(_)) {
+                                if let Some((side_key, _)) = self.dict_key_val(c.args(), side_span) {
+                                    self.fit(
+                                        &side_key,
+                                        &key_qty,
+                                        EdgeWhy::DictKey(side_span),
+                                        side_span,
+                                    );
+                                }
                             }
                         }
                     }
@@ -3379,7 +3497,18 @@ impl<'a> BodyWalker<'a> {
                     self.note_unsupported("missing_trait_method", e.span);
                     return;
                 };
-                if !goal_proved_in_scope(self.r, self.t, ord, &cmp_ty, &self.scope_bounds) {
+                let proved = goal_proved_in_scope(
+                    self.r,
+                    self.t,
+                    ord,
+                    &cmp_ty,
+                    &self.scope_bounds,
+                    self.g.budget(),
+                );
+                if self.g.over_limit() {
+                    return;
+                }
+                if !proved {
                     match self.goals.may_run_marked_unproved(self.r, self.t, ord, &cmp_ty) {
                         Ok(true) => self.note_unsupported("derived_fn_instance", e.span),
                         Ok(false) => {}
@@ -3487,7 +3616,7 @@ impl<'a> BodyWalker<'a> {
         let summary = self.summaries[&v].clone();
         let prev_unsup = self.unsupported.len();
         let callee = self.inst_summary(&summary, args, None, self.must_finish, proof_key, span);
-        if self.unsupported.len() > prev_unsup {
+        if self.g.over_limit() || self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
         self.finish_call(call_id, callee, operands, span)
@@ -3550,8 +3679,11 @@ impl<'a> BodyWalker<'a> {
         span: Span,
     ) -> Option<QArgs> {
         let scheme = self.op_scheme(op, span)?;
+        if op_own_tys.is_empty() && scheme.kinds.len() == label_args.nodes.len() {
+            return Some(label_args.clone());
+        }
         let tys = label_args.tys.iter().chain(op_own_tys).cloned().collect();
-        let mut nodes = label_args.nodes.clone();
+        let mut nodes = label_args.nodes.to_vec();
         for &kind in scheme.kinds.iter().skip(label_args.nodes.len()) {
             match kind {
                 Kind::Type => nodes.push(QArg::Ty(QTy::Plain)),
@@ -3560,6 +3692,7 @@ impl<'a> BodyWalker<'a> {
                     if let Some(sink) = sink_for_row {
                         self.g.edge(q, sink, EdgeWhy::WrittenMark(span));
                     }
+                    if self.g.over_limit() { return None; }
                     nodes.push(QArg::EffectRow(q, Rc::new(ERow::default())));
                 }
                 Kind::RecordRow => {
@@ -3567,7 +3700,7 @@ impl<'a> BodyWalker<'a> {
                 }
             }
         }
-        Some(QArgs { nodes, tys })
+        Some(QArgs { nodes: Rc::from(nodes), tys })
     }
 
     /// The types of the operands of `op` as its clause sees them: the declared
@@ -3613,7 +3746,7 @@ impl<'a> BodyWalker<'a> {
     /// itself for [`HandlerPart::Whole`]).
     ///
     /// The sites are taken in the order they were recorded, whatever part they
-    /// are in: of loops equally far away, the first one seeded is reported.
+    /// are in: of two sites that seed one node, the first one seeded is kept.
     /// A recorded part that matches no node in `parts` reports
     /// `handle_part_not_found` as a safety net; no program is known to reach it.
     fn handler_parts(
@@ -3622,14 +3755,13 @@ impl<'a> BodyWalker<'a> {
         handler: QId,
         parts: &[(HandlerPart, Span)],
     ) -> HashMap<HandlerPart, QId> {
-        let map: HashMap<HandlerPart, QId> = parts
-            .iter()
-            .map(|&(part, span)| {
-                let node = self.g.fresh();
-                self.g.edge(node, handler, EdgeWhy::HandlerPart(part, span));
-                (part, node)
-            })
-            .collect();
+        let mut map = HashMap::with_capacity(parts.len());
+        for &(part, span) in parts {
+            let node = self.g.fresh();
+            self.g.edge(node, handler, EdgeWhy::HandlerPart(part, span));
+            if self.g.over_limit() { return HashMap::new(); }
+            map.insert(part, node);
+        }
         if let Some(entries) = self.loop_sites.by_handle.get(&handle_id) {
             for &(part, site) in entries {
                 let Some(kind) = SeedKind::from_loop_kind(site.kind) else {
@@ -3642,6 +3774,7 @@ impl<'a> BodyWalker<'a> {
                 match target {
                     Some(node) => {
                         self.g.seed(node, SeedInfo { kind, source: site.source, span: site.span });
+                        if self.g.over_limit() { return HashMap::new(); }
                     }
                     None => self.note_unsupported("handle_part_not_found", site.span),
                 }
@@ -3714,6 +3847,7 @@ impl<'a> BodyWalker<'a> {
         self.g.edge(h_node, self.ambient, EdgeWhy::Handle(e.span));
         let k_node = self.g.fresh();
         self.g.edge(h_node, k_node, EdgeWhy::Resume(e.span));
+        if self.g.over_limit() { return QTy::Plain; }
         let r_qty = self.qualify(&info.result_ty, None, e.span);
         // Without an effect there is no operation clause and no label.
         let param_kinds: &[Kind] =
@@ -3761,7 +3895,7 @@ impl<'a> BodyWalker<'a> {
         parts.extend(h.finally.as_ref().map(|fin| (HandlerPart::Finally, fin.span)));
         let parts = self.handler_parts(e.id, h_node, &parts);
 
-        if self.unsupported.len() > prev_unsup {
+        if self.g.over_limit() || self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
 
@@ -3778,7 +3912,8 @@ impl<'a> BodyWalker<'a> {
                 return QTy::Plain;
             }
             let label = ELabel { effect, args: handler_label_args.clone() };
-            self.fit(&label_value(label), &handle, EdgeWhy::Arg(e.span), e.span);
+            let lv = label_value(label, self.g);
+            self.fit(&lv, &handle, EdgeWhy::Arg(e.span), e.span);
             self.env.insert(*as_id, handle);
         }
         if let Some((state_id, cell)) = state_cell {
@@ -3806,14 +3941,11 @@ impl<'a> BodyWalker<'a> {
             );
         }
 
-        let body_row = match info.effect {
+        let body_label = match info.effect {
             Some(eff) if h.as_name.is_none() && !handler_label_args.nodes.is_empty() => {
-                let mut labels = Vec::with_capacity(outer_row.labels.len() + 1);
-                labels.push(ELabel { effect: eff, args: handler_label_args.clone() });
-                labels.extend(outer_row.labels.iter().cloned());
-                Rc::new(ERow { labels, tail: outer_row.tail })
+                Some(ELabel { effect: eff, args: handler_label_args.clone() })
             }
-            _ => Rc::clone(&outer_row),
+            _ => None,
         };
         let handled_in_check = info.effect.map(|effect| {
             let base = self.r.effect(effect).label.clone();
@@ -3832,8 +3964,9 @@ impl<'a> BodyWalker<'a> {
             }
             prev
         });
-        let body_qty = self
-            .in_row(body_row, |w| w.in_part(parts[&HandlerPart::Body], |w| w.walk_expr(body)));
+        let body_qty = self.with_ambient_label(body_label, |w| {
+            w.in_part(parts[&HandlerPart::Body], |w| w.walk_expr(body))
+        });
         if let Some(dc) = &mut self.direct_check {
             if handled_in_check.is_some() {
                 dc.handled.pop();
@@ -3891,6 +4024,7 @@ impl<'a> BodyWalker<'a> {
         // reaches the clause as an input, by the same rule as every argument of a
         // call.
         for (c, &op) in h.clauses.iter().zip(&clause_ops) {
+            if self.g.over_limit() { break; }
             // Taken before the clause's label arguments are made, so that they
             // count as the clause's own inputs and not as captured nodes.
             let capture_mark = self.g.len();
@@ -3909,8 +4043,8 @@ impl<'a> BodyWalker<'a> {
             let mut params: Vec<SpecParam<'_>> = c.params.iter().map(SpecParam::Pat).collect();
             let mut args = vec![(QTy::Plain, c.span); c.params.len()];
             params.push(SpecParam::Label);
-            param_qtys.push(label_value(ELabel { effect, args: label_args }));
-            args.push((label_value(ELabel { effect, args: handler_label_args.clone() }), c.span));
+            param_qtys.push(label_value(ELabel { effect, args: label_args }, self.g));
+            args.push((label_value(ELabel { effect, args: handler_label_args.clone() }, self.g), c.span));
             let spec = CallableSpec {
                 origin: SummaryOrigin::Local(c.resume_id),
                 owner: OwnerKind::HandlerClause(self.r.op(op).name.clone()),
@@ -3943,8 +4077,10 @@ impl<'a> BodyWalker<'a> {
             }
         }
 
-        if let Some(fin) = &h.finally {
-            let _ = self.in_part(parts[&HandlerPart::Finally], |w| w.walk_expr(&fin.body));
+        if !self.g.over_limit() {
+            if let Some(fin) = &h.finally {
+                let _ = self.in_part(parts[&HandlerPart::Finally], |w| w.walk_expr(&fin.body));
+            }
         }
         if let (Some(dc), Some(prev)) = (&mut self.direct_check, saved_check_loop) {
             dc.loop_depth = prev;
@@ -3991,12 +4127,7 @@ impl<'a> BodyWalker<'a> {
                 return None;
             }
         };
-        Some(QTy::Fn {
-            params: vec![res_param],
-            ret: Box::new(info.ret),
-            own: info.k,
-            row: info.outer_row,
-        })
+        Some(QTy::fn_ty(vec![res_param], info.ret, info.k, info.outer_row))
     }
 
     fn walk_resume(&mut self, e: &Expr, args: &[Expr]) -> QTy {
@@ -4007,11 +4138,15 @@ impl<'a> BodyWalker<'a> {
         let Some(resume_fn) = self.build_resume_fn(resume_id, e.span) else {
             return QTy::Plain;
         };
-        let arg_qtys: Vec<(QTy, Span)> = if args.is_empty() {
-            vec![(QTy::Plain, e.span)]
+        let mut arg_qtys: Vec<(QTy, Span)> = Vec::with_capacity(args.len().max(1));
+        if args.is_empty() {
+            arg_qtys.push((QTy::Plain, e.span));
         } else {
-            args.iter().map(|a| (self.walk_expr(a), a.span)).collect()
-        };
+            for a in args {
+                if self.g.over_limit() { return QTy::Plain; }
+                arg_qtys.push((self.walk_expr(a), a.span));
+            }
+        }
         self.finish_call(Some(e.id), resume_fn, &arg_qtys, e.span)
     }
 
@@ -4021,11 +4156,14 @@ impl<'a> BodyWalker<'a> {
     fn walk_try(&mut self, e: &Expr, x: &Expr) -> QTy {
         let prev_unsup = self.unsupported.len();
         let operand = self.walk_expr(x);
-        if self.unsupported.len() > prev_unsup {
+        if self.g.over_limit() || self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
         let parts = match &operand {
-            QTy::Con { con: TyCon::Adt(tid), args } if self.r.std_type("Result") == Some(*tid) => {
+            QTy::Con(c)
+                if matches!(c.con(), TyCon::Adt(tid) if self.r.std_type("Result") == Some(tid)) =>
+            {
+                let args = c.args();
                 match (&args.nodes[..], &args.tys[..]) {
                     ([QArg::Ty(ok), err @ QArg::Ty(_)], [_, err_ty]) => Some((ok, err, err_ty)),
                     _ => None,
@@ -4033,10 +4171,10 @@ impl<'a> BodyWalker<'a> {
             }
             QTy::Plain
             | QTy::Param(_)
-            | QTy::Fn { .. }
+            | QTy::Fn(_)
             | QTy::Tuple(_)
             | QTy::Array(_)
-            | QTy::Con { .. }
+            | QTy::Con(_)
             | QTy::Record(_) => None,
         };
         let Some((ok, err, err_ty)) = parts else {
@@ -4053,8 +4191,8 @@ impl<'a> BodyWalker<'a> {
         if !self.check_direct_effect_label(&throw_label, &[], e.span) {
             return QTy::Plain;
         }
-        let thrown = QArgs { nodes: vec![err.clone()], tys: Rc::from([err_ty.clone()]) };
-        let row = ERow { labels: vec![ELabel { effect, args: thrown }], tail: None };
+        let thrown = QArgs { nodes: Rc::from([err.clone()]), tys: Rc::from([err_ty.clone()]) };
+        let row = ERow::new(vec![ELabel { effect, args: thrown }], None);
         self.link_row(Some(e.id), &row, e.span);
         ok.clone()
     }
@@ -4102,6 +4240,7 @@ impl<'a> BodyWalker<'a> {
             self.ambient,
             SeedInfo { kind: SeedKind::ForLoop, source: self.source, span: e.span },
         );
+        if self.g.over_limit() { return None; }
 
         let prev_unsup = self.unsupported.len();
         let proof_key = Some((e.id, UseAt::Expr));
@@ -4153,11 +4292,19 @@ impl<'a> BodyWalker<'a> {
     /// Extract the `Item` element from the `Option[(Item, it)]` returned by
     /// `Iterator.next`, reporting `for_next_shape` if the return shape differs.
     fn extract_next_item(&mut self, next_ret: QTy, span: Span) -> Option<QTy> {
-        if let QTy::Con { args, .. } = next_ret {
-            if let Some(QArg::Ty(QTy::Tuple(mut pair))) = args.nodes.into_iter().next() {
-                if pair.len() == 2 {
-                    return Some(pair.swap_remove(0));
+        if let QTy::Con(c) = &next_ret {
+            let args = c.args();
+            match args.nodes.first() {
+                Some(QArg::Ty(QTy::Tuple(pair))) if pair.items().len() == 2 => {
+                    return Some(pair.items()[0].clone());
                 }
+                // `Plain` arm: reads `args.tys[0]` as a 2-tuple; other shapes report `for_next_shape`.
+                Some(QArg::Ty(QTy::Plain))
+                    if matches!(args.tys.first(), Some(Ty::Tuple(ts)) if ts.len() == 2) =>
+                {
+                    return Some(QTy::Plain);
+                }
+                _ => {}
             }
         }
         if self.unsupported.is_empty() {
@@ -4173,7 +4320,7 @@ impl<'a> BodyWalker<'a> {
     fn walk_for(&mut self, e: &Expr, pat: &Pat, iter: &Expr, body: &Block) -> QTy {
         let prev_unsup = self.unsupported.len();
         let iter_qty = self.walk_expr(iter);
-        if self.unsupported.len() > prev_unsup {
+        if self.g.over_limit() || self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }
         let Some(iter_ty) = self.expr_ty(iter.id, iter.span) else {
@@ -4188,23 +4335,24 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("row_in_value_position", iter.span);
                 return QTy::Plain;
             }
-            Ty::Con(TyCon::Array, args) => match &iter_qty {
-                QTy::Array(el) => (
-                    (**el).clone(),
-                    Some((iter_qty, args.first().map(|a| zonk_ty(self.t, a)).unwrap_or_else(Ty::unit))),
-                ),
-                QTy::Plain
-                | QTy::Param(_)
-                | QTy::Fn { .. }
-                | QTy::Tuple(_)
-                | QTy::Con { .. }
-                | QTy::Record(_) => {
-                    if self.unsupported.is_empty() {
-                        self.note_unsupported("for_array_mismatch", iter.span);
+            Ty::Con(TyCon::Array, args) => {
+                let item_ty = args.first().map(|a| zonk_ty(self.t, a)).unwrap_or_else(Ty::unit);
+                match &iter_qty {
+                    QTy::Array(a) => (a.elem().clone(), Some((iter_qty, item_ty))),
+                    // `Plain` arm: `iter_ty` is `TyCon::Array` (matched above); other shapes report `for_array_mismatch`.
+                    QTy::Plain => (QTy::Plain, Some((QTy::Plain, item_ty))),
+                    QTy::Param(_)
+                    | QTy::Fn(_)
+                    | QTy::Tuple(_)
+                    | QTy::Con(_)
+                    | QTy::Record(_) => {
+                        if self.unsupported.is_empty() {
+                            self.note_unsupported("for_array_mismatch", iter.span);
+                        }
+                        return QTy::Plain;
                     }
-                    return QTy::Plain;
                 }
-            },
+            }
             Ty::Con(TyCon::Adt(tid), _) if is_prelude_finite_collection(self.r, *tid) => {
                 let Some(raw_item_ty) = self.t.for_items.get(&e.id) else {
                     self.note_unsupported("missing_for_item", e.span);
@@ -4292,8 +4440,8 @@ impl<'a> BodyWalker<'a> {
 /// value it is fitted like any argument. A handle both gives and takes what the
 /// effect's parameters stand for (`con_param_dir`), so the arguments of the two
 /// labels are linked in both directions, as where two rows meet.
-fn label_value(label: ELabel) -> QTy {
-    QTy::Con { con: TyCon::Cap(label.effect), args: label.args }
+fn label_value(label: ELabel, g: &mut Graph) -> QTy {
+    QTy::con(TyCon::Cap(label.effect), label.args, g)
 }
 
 fn is_prelude_dict(r: &Resolved, tid: TypeId) -> bool {

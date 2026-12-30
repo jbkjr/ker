@@ -7,6 +7,9 @@
 //! - the termination pass on inference with loop labels switched off
 //!   (`check_labels_off`).
 
+#[global_allocator]
+static ALLOC: ker::alloc_meter::Counting = ker::alloc_meter::Counting;
+
 use ker::driver::{self, Checked};
 use ker::ids::BuiltinId;
 use ker::resolve::{BuiltinFn, STD_PRIVATE_SUB};
@@ -551,12 +554,7 @@ fn sub_reports_shape_mismatch_instead_of_dropping_flow() {
     use std::rc::Rc;
 
     let mut g = Graph::new();
-    let f = QTy::Fn {
-        params: vec![],
-        ret: Box::new(QTy::Plain),
-        own: g.fresh(),
-        row: Rc::new(ERow::default()),
-    };
+    let f = QTy::fn_ty(vec![], QTy::Plain, g.fresh(), Rc::new(ERow::default()));
     assert_eq!(
         sub(&f, &QTy::Plain, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
         Err("sub_into_plain")
@@ -569,9 +567,23 @@ fn sub_reports_shape_mismatch_instead_of_dropping_flow() {
         sub(&f, &QTy::Plain, Dir::Both, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
         Err("sub_shape_mismatch")
     );
-    let tup = QTy::Tuple(vec![QTy::Plain]);
+    let tup = QTy::tuple(vec![f.clone()], &mut g);
     assert_eq!(
         sub(&f, &tup, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
+        Err("sub_shape_mismatch")
+    );
+    let plain_tup = QTy::tuple(vec![QTy::Plain], &mut g);
+    assert_eq!(plain_tup, QTy::Plain);
+    assert_eq!(
+        sub(&f, &plain_tup, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
+        Err("sub_into_plain")
+    );
+    assert_eq!(
+        sub(&f, &plain_tup, Dir::Back, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
+        Ok(())
+    );
+    assert_eq!(
+        sub(&f, &plain_tup, Dir::Both, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
         Err("sub_shape_mismatch")
     );
 }
@@ -3947,7 +3959,7 @@ total fn give(k) {
 ";
     assert_eq!(
         objections_of(src),
-        vec![("second".to_string(), 26), ("<lambda>".to_string(), 30)]
+        vec![("second".to_string(), 30), ("<lambda>".to_string(), 30)]
     );
 }
 
@@ -4024,7 +4036,6 @@ fn an_input_run_through_a_captured_node_reaches_a_sink_from_outside_the_callable
     use ker::span::Span;
     use ker::termination::graph::{EdgeWhy, LoopReach, SummaryOrigin};
     use ker::termination::summary::{solve_summary_edges, Slot, SlotSearches};
-    use std::collections::HashSet;
 
     // The callable has the sink of the callable around it. Both the sink and
     // the cell were made before the callable, so it captures them. What comes
@@ -4038,14 +4049,13 @@ fn an_input_run_through_a_captured_node_reaches_a_sink_from_outside_the_callable
 
     let slots =
         [Slot { q: input, gives: false, takes: true }, Slot { q: own, gives: true, takes: false }];
-    let mut loops = LoopReach::default();
-    loops.catch_up(&g);
+    let loops = LoopReach::of(&g);
     let solved = solve_summary_edges(
         SummaryOrigin::Local(NodeId(0)),
         &slots,
         own,
         false,
-        &HashSet::new(),
+        |_| false,
         |q| q == sink,
         mark,
         &loops,
@@ -4995,10 +5005,10 @@ fn capability_type_with_effect_parameters_keeps_args_and_instance() {
     let q = qualify_ty(&cap_ty, None, &mut ctx, &mut g)
         .expect("expected Cap with parametric effect to qualify");
     match q {
-        QTy::Con { con, args } => {
-            assert_eq!(con, ker::types::TyCon::Cap(throw_eff));
-            assert_eq!(args.nodes.len(), 1);
-            assert_eq!(args.tys.as_ref(), &[Ty::int(), Ty::Rigid(0)]);
+        QTy::Con(c) => {
+            assert_eq!(c.con(), ker::types::TyCon::Cap(throw_eff));
+            assert_eq!(c.args().nodes.len(), 1);
+            assert_eq!(c.args().tys.as_ref(), &[Ty::int(), Ty::Rigid(0)]);
         }
         other => panic!("expected QTy::Con, got {other:?}"),
     }
@@ -5052,7 +5062,7 @@ fn malformed_types_and_rows_are_reported_by_what_is_malformed() {
     // In a declaration read without a body, the variable a row ends in stands for
     // one of the arguments given, and that one is an effect row.
     let no_args = QArgs::default();
-    let type_arg = QArgs { nodes: vec![QArg::Ty(QTy::Plain)], tys: Rc::from([Ty::int()]) };
+    let type_arg = QArgs { nodes: Rc::from([QArg::Ty(QTy::Plain)]), tys: Rc::from([Ty::int()]) };
     for (args, tail, kind) in [
         (&no_args, Ty::Gen(0), "decl_arg_mismatch"),
         (&type_arg, Ty::Gen(0), "decl_arg_mismatch"),
@@ -5226,11 +5236,12 @@ fn adt_effect_row_arg_with_parametric_label_keeps_row_labels() {
     let q = qualify_ty(&job_ty, None, &mut ctx, &mut g)
         .expect("expected data type effect-row arg with parametric label to qualify");
     match q {
-        QTy::Con { args, .. } => match args.nodes.as_slice() {
+        QTy::Con(c) => match c.args().nodes.as_ref() {
             [QArg::EffectRow(_, erow)] => {
-                assert_eq!(erow.labels.len(), 1);
-                assert_eq!(erow.labels[0].effect, throw_id);
-                assert_eq!(erow.labels[0].args.tys.as_ref(), &[Ty::int()]);
+                let labels: Vec<_> = erow.iter_labels().collect();
+                assert_eq!(labels.len(), 1);
+                assert_eq!(labels[0].effect, throw_id);
+                assert_eq!(labels[0].args.tys.as_ref(), &[Ty::int()]);
             }
             other => panic!("expected one EffectRow arg, got {other:?}"),
         },
@@ -5297,16 +5308,11 @@ fn sub_effect_row_matches_by_identity_direction_and_ambiguity() {
     let eff = EffectId(10);
     let make_fn_label = |g: &mut Graph, tag: Ty| -> (QId, ELabel) {
         let q = g.fresh();
-        let f = QTy::Fn {
-            params: vec![],
-            ret: Box::new(QTy::Plain),
-            own: q,
-            row: Rc::new(ERow::default()),
-        };
+        let f = QTy::fn_ty(vec![], QTy::Plain, q, Rc::new(ERow::default()));
         let label = ELabel {
             effect: eff,
             args: QArgs {
-                nodes: vec![QArg::Ty(QTy::Plain), QArg::Ty(f)],
+                nodes: Rc::from([QArg::Ty(QTy::Plain), QArg::Ty(f)]),
                 tys: Rc::from([tag, Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty))]),
             },
         };
@@ -5319,8 +5325,8 @@ fn sub_effect_row_matches_by_identity_direction_and_ambiguity() {
     let (_a_str, la_str) = make_fn_label(&mut g, Ty::string());
     let (b_str, lb_str) = make_fn_label(&mut g, Ty::string());
     let (b_int, lb_int) = make_fn_label(&mut g, Ty::int());
-    let row_a = ERow { labels: vec![la_int, la_str], tail: None };
-    let row_b = ERow { labels: vec![lb_str, lb_int], tail: None };
+    let row_a = ERow::new(vec![la_int, la_str], None);
+    let row_b = ERow::new(vec![lb_str, lb_int], None);
     assert_eq!(
         sub_effect_row(&row_a, &row_b, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
         Ok(())
@@ -5337,8 +5343,8 @@ fn sub_effect_row_matches_by_identity_direction_and_ambiguity() {
     let (x1, lx1) = make_fn_label(&mut g2, Ty::int());
     let (y0, ly0) = make_fn_label(&mut g2, Ty::int());
     let (y1, ly1) = make_fn_label(&mut g2, Ty::int());
-    let rx = ERow { labels: vec![lx0, lx1], tail: None };
-    let ry = ERow { labels: vec![ly0, ly1], tail: None };
+    let rx = ERow::new(vec![lx0, lx1], None);
+    let ry = ERow::new(vec![ly0, ly1], None);
     assert_eq!(
         sub_effect_row(&rx, &ry, Dir::Both, &[], EdgeWhy::Ret(Span::DUMMY), &mut g2),
         Ok(())
@@ -5352,8 +5358,8 @@ fn sub_effect_row_matches_by_identity_direction_and_ambiguity() {
     let mut g3 = Graph::new();
     let (_, l_int) = make_fn_label(&mut g3, Ty::int());
     let (_, l_str) = make_fn_label(&mut g3, Ty::string());
-    let one = ERow { labels: vec![l_int.clone()], tail: None };
-    let two = ERow { labels: vec![l_int, l_str], tail: None };
+    let one = ERow::new(vec![l_int.clone()], None);
+    let two = ERow::new(vec![l_int, l_str], None);
     assert_eq!(
         sub_effect_row(&one, &two, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g3),
         Ok(())
@@ -5383,8 +5389,8 @@ fn sub_effect_row_matches_by_identity_direction_and_ambiguity() {
     let mut g4 = Graph::new();
     let (_, l_var) = make_fn_label(&mut g4, Ty::Var(99));
     let (_, l_concrete) = make_fn_label(&mut g4, Ty::int());
-    let r_var = ERow { labels: vec![l_var], tail: None };
-    let r_conc = ERow { labels: vec![l_concrete], tail: None };
+    let r_var = ERow::new(vec![l_var], None);
+    let r_conc = ERow::new(vec![l_concrete], None);
     assert_eq!(
         sub_effect_row(&r_var, &r_conc, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g4),
         Err("effect_label_ambiguous")
@@ -5491,13 +5497,16 @@ fn qualify_effect_row_pairs_written_labels_and_reads_solved_tail_without_marks()
         tail: Some(Ty::RowEmpty),
     };
     let erow = qualify_effect_row(&row_two, Some(&wr_open), &mut ctx, &mut g).unwrap();
-    assert_eq!(erow.labels.len(), 2);
-    let QArg::Ty(QTy::Fn { own: prefix_q, .. }) = erow.labels[0].args.nodes[0] else {
+    let labels: Vec<_> = erow.iter_labels().collect();
+    assert_eq!(labels.len(), 2);
+    let QArg::Ty(QTy::Fn(prefix_fn)) = &labels[0].args.nodes[0] else {
         panic!("expected fn in prefix label");
     };
-    let QArg::Ty(QTy::Fn { own: tail_q, .. }) = erow.labels[1].args.nodes[0] else {
+    let prefix_q = prefix_fn.own();
+    let QArg::Ty(QTy::Fn(tail_fn)) = &labels[1].args.nodes[0] else {
         panic!("expected fn in tail label");
     };
+    let tail_q = tail_fn.own();
     // Prefix label carries the `total` mark into `sink`; tail label has no mark.
     let seed = SeedInfo { kind: SeedKind::While, source, span: ker::span::Span::DUMMY };
     g.seed(tail_q, seed);
@@ -5521,16 +5530,11 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let fn_id = Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty));
     let mk_label = |g: &mut Graph, tag: Ty| -> (QId, ELabel) {
         let q = g.fresh();
-        let f = QTy::Fn {
-            params: vec![],
-            ret: Box::new(QTy::Plain),
-            own: q,
-            row: Rc::new(ERow::default()),
-        };
+        let f = QTy::fn_ty(vec![], QTy::Plain, q, Rc::new(ERow::default()));
         let label = ELabel {
             effect: eff,
             args: QArgs {
-                nodes: vec![QArg::Ty(QTy::Plain), QArg::Ty(f)],
+                nodes: Rc::from([QArg::Ty(QTy::Plain), QArg::Ty(f)]),
                 tys: Rc::from([tag, fn_id.clone()]),
             },
         };
@@ -5543,8 +5547,8 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let (c0, lc0) = mk_label(&mut g, Ty::int());
     let (a_str, la_str) = mk_label(&mut g, Ty::string());
     let (a_int, la_int) = mk_label(&mut g, Ty::int());
-    let callee = ERow { labels: vec![lc0], tail: None };
-    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str, la_int], tail: None }));
+    let callee = ERow::new(vec![lc0], None);
+    let ambient = AmbientRow::of(Rc::new(ERow::new(vec![la_str, la_int], None)));
     assert!(
         link_effect_row(&callee, &ambient, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g)
             .expect("link succeeds")
@@ -5568,8 +5572,8 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(2))],
         has_tail: false,
     };
-    let callee = ERow { labels: vec![lc0], tail: None };
-    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str, la_int0, la_int1], tail: None }));
+    let callee = ERow::new(vec![lc0], None);
+    let ambient = AmbientRow::of(Rc::new(ERow::new(vec![la_str, la_int0, la_int1], None)));
     assert!(
         link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g)
             .expect("link succeeds")
@@ -5584,15 +5588,10 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     // 3. Entry with Converted(_): not linked directly, returns the thrown error for `to_error`.
     let mut g = Graph::new();
     let q_err = g.fresh();
-    let f_err = QTy::Fn {
-        params: vec![],
-        ret: Box::new(QTy::Plain),
-        own: q_err,
-        row: Rc::new(ERow::default()),
-    };
+    let f_err = QTy::fn_ty(vec![], QTy::Plain, q_err, Rc::new(ERow::default()));
     let lc0 = ELabel {
         effect: eff,
-        args: QArgs { nodes: vec![QArg::Ty(f_err)], tys: Rc::from([fn_id.clone()]) },
+        args: QArgs { nodes: Rc::from([QArg::Ty(f_err)]), tys: Rc::from([fn_id.clone()]) },
     };
     let (a0, la0) = mk_label(&mut g, Ty::int());
     let conv_el = EffectLabel { effect: eff, args: vec![fn_id.clone()], instance: None };
@@ -5602,8 +5601,8 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         callee: vec![(conv_el, CoercionTarget::Converted(0))],
         has_tail: false,
     };
-    let callee = ERow { labels: vec![lc0], tail: None };
-    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la0], tail: None }));
+    let callee = ERow::new(vec![lc0], None);
+    let ambient = AmbientRow::of(Rc::new(ERow::new(vec![la0], None)));
     let converted = link_effect_row(
         &callee,
         &ambient,
@@ -5616,7 +5615,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     .expect("converted succeeds");
     assert_eq!(converted.len(), 1);
     assert_eq!(converted[0].0, fn_id);
-    assert!(matches!(converted[0].1, QTy::Fn { own, .. } if own == q_err));
+    assert!(matches!(&converted[0].1, QTy::Fn(f) if f.own() == q_err));
     g.seed(q_err, seed);
     assert!(LoopReach::of(&g).first_seed_to(a0).is_none());
 
@@ -5639,8 +5638,8 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         ],
         has_tail: true,
     };
-    let callee = ERow { labels: vec![lc0, lc1, lc2], tail: None };
-    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str, la_int0, la_int1], tail: None }));
+    let callee = ERow::new(vec![lc0, lc1, lc2], None);
+    let ambient = AmbientRow::of(Rc::new(ERow::new(vec![la_str, la_int0, la_int1], None)));
     assert!(
         link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g)
             .expect("link succeeds")
@@ -5665,8 +5664,8 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(1))],
         has_tail: false,
     };
-    let callee = ERow { labels: vec![lc0], tail: None };
-    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_int], tail: None }));
+    let callee = ERow::new(vec![lc0], None);
+    let ambient = AmbientRow::of(Rc::new(ERow::new(vec![la_int], None)));
     assert!(
         link_effect_row(&callee, &ambient, &[coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g)
             .expect("link succeeds")
@@ -5685,8 +5684,8 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(0))],
         has_tail: false,
     };
-    let callee = ERow { labels: vec![lc0], tail: None };
-    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la0], tail: None }));
+    let callee = ERow::new(vec![lc0], None);
+    let ambient = AmbientRow::of(Rc::new(ERow::new(vec![la0], None)));
     let link = |entries: &[RowCoercion], g: &mut Graph| {
         link_effect_row(&callee, &ambient, entries, &identity, &[], EdgeWhy::Call(Span::DUMMY), g)
     };
@@ -5703,8 +5702,8 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         callee: vec![(mk_el(Ty::int()), CoercionTarget::Amb(0))],
         has_tail: false,
     };
-    let callee = ERow { labels: vec![lc_int.clone()], tail: None };
-    let ambient = AmbientRow::of(Rc::new(ERow { labels: vec![la_str], tail: None }));
+    let callee = ERow::new(vec![lc_int.clone()], None);
+    let ambient = AmbientRow::of(Rc::new(ERow::new(vec![la_str], None)));
     assert_eq!(
         link_effect_row(&callee, &ambient, &[bad_coercion], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g).err(),
         Some("effect_label_mismatch")
@@ -5714,7 +5713,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
         Some("effect_label_unmatched")
     );
     let (_, lc_var) = mk_label(&mut g, Ty::Var(42));
-    let callee_var = ERow { labels: vec![lc_var], tail: None };
+    let callee_var = ERow::new(vec![lc_var], None);
     assert_eq!(
         link_effect_row(&callee_var, &ambient, &[], &identity, &[], EdgeWhy::Call(Span::DUMMY), &mut g).err(),
         Some("effect_label_ambiguous")
@@ -5724,48 +5723,50 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
 #[test]
 fn instantiate_copy_replaces_owned_gen_and_splices_row_tail() {
     use ker::ids::EffectId;
-    use ker::termination::qty::{ELabel, ERow, QArg, QArgs, QTy, UseArgs};
+    use ker::termination::qty::{ELabel, ERow, QArg, QArgs, QTy, SlotMap, UseArgs};
     use ker::types::Kind;
-    use std::collections::HashMap;
     use std::rc::Rc;
 
     let mut g = Graph::new();
     let own_old = g.fresh();
     let own_new = g.fresh();
-    let mut slot_map = HashMap::new();
+    let mut slot_map = SlotMap::new();
     slot_map.insert(own_old, own_new);
 
     // Owned Gen(0) (Type) and Gen(1) (EffectRow); foreign Gen(5) belongs to an enclosing def.
     let eff = EffectId(1);
-    let f_qty = QTy::Fn {
-        params: vec![],
-        ret: Box::new(QTy::Plain),
-        own: own_old,
-        row: Rc::new(ERow {
-            labels: vec![ELabel {
+    let f_qty = QTy::fn_ty(
+        vec![],
+        QTy::Plain,
+        own_old,
+        Rc::new(ERow::new(
+            vec![ELabel {
                 effect: eff,
                 args: QArgs {
-                    nodes: vec![QArg::Ty(QTy::Param(0)), QArg::Ty(QTy::Param(5))],
+                    nodes: Rc::from([
+                        QArg::Ty(QTy::param(0, &mut g)),
+                        QArg::Ty(QTy::param(5, &mut g)),
+                    ]),
                     tys: Rc::from([Ty::Gen(0), Ty::Gen(5)]),
                 },
             }],
-            tail: Some(1),
-        }),
-    };
+            Some(1),
+        )),
+    );
 
-    let extra_row = Rc::new(ERow {
-        labels: vec![
+    let extra_row = Rc::new(ERow::new(
+        vec![
             ELabel {
                 effect: EffectId(2),
-                args: QArgs { nodes: vec![QArg::Ty(QTy::Plain)], tys: Rc::from([Ty::int()]) },
+                args: QArgs { nodes: Rc::from([QArg::Ty(QTy::Plain)]), tys: Rc::from([Ty::int()]) },
             },
             ELabel {
                 effect: EffectId(3),
-                args: QArgs { nodes: vec![QArg::Ty(QTy::Plain)], tys: Rc::from([Ty::string()]) },
+                args: QArgs { nodes: Rc::from([QArg::Ty(QTy::Plain)]), tys: Rc::from([Ty::string()]) },
             },
         ],
-        tail: Some(9),
-    });
+        Some(9),
+    ));
     let mut use_args = UseArgs::default();
     use_args.nodes.insert(0, QArg::Ty(QTy::Plain));
     use_args.rows.insert(1, extra_row);
@@ -5773,15 +5774,69 @@ fn instantiate_copy_replaces_owned_gen_and_splices_row_tail() {
     use_args.tys.insert(1, Ty::Gen(9));
 
     let owned_params = vec![(0, Kind::Type), (1, Kind::EffectRow)];
-    let copy = f_qty.instantiate(&slot_map, &use_args, &owned_params, 1).unwrap();
-    let QTy::Fn { own, row, .. } = copy else { panic!("expected Fn") };
+    let copy = f_qty.instantiate(&slot_map, &use_args, &owned_params, 1, &mut g).unwrap();
+    let QTy::Fn(copy_fn) = copy else { panic!("expected Fn") };
+    let (own, row) = (copy_fn.own(), copy_fn.row());
     assert_eq!(own, own_new);
-    assert_eq!(row.tail, Some(9));
-    assert_eq!(row.labels.len(), 3);
+    assert_eq!(row.tail(), Some(9));
+    let labels: Vec<_> = row.iter_labels().collect();
+    assert_eq!(labels.len(), 3);
     // Owned Gen(0) became String; foreign Gen(5) stayed Gen(5).
-    assert_eq!(row.labels[0].args.tys.as_ref(), &[Ty::string(), Ty::Gen(5)]);
-    assert_eq!(row.labels[1].effect, EffectId(2));
-    assert_eq!(row.labels[2].effect, EffectId(3));
+    assert_eq!(labels[0].args.tys.as_ref(), &[Ty::string(), Ty::Gen(5)]);
+    assert_eq!(labels[1].effect, EffectId(2));
+    assert_eq!(labels[2].effect, EffectId(3));
+}
+
+#[test]
+fn erow_prepend_collects_outer_slots_and_detects_outer_substitution() {
+    use ker::ids::EffectId;
+    use ker::termination::qty::{ELabel, ERow, QArg, QArgs, QTy, SlotMap, UseArgs};
+    use std::rc::Rc;
+
+    let mut g = Graph::new();
+    let mark_before_outer = g.len();
+    let q_outer = g.fresh();
+    let fn_outer = QTy::fn_ty(vec![], QTy::Plain, q_outer, Rc::new(ERow::default()));
+    let outer = Rc::new(ERow::new(
+        vec![ELabel {
+            effect: EffectId(1),
+            args: QArgs {
+                nodes: Rc::from([QArg::Ty(fn_outer)]),
+                tys: Rc::from([Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty))]),
+            },
+        }],
+        None,
+    ));
+
+    let q_inner = g.fresh();
+    let fn_inner = QTy::fn_ty(vec![], QTy::Plain, q_inner, Rc::new(ERow::default()));
+    let inner_label = ELabel {
+        effect: EffectId(2),
+        args: QArgs {
+            nodes: Rc::from([QArg::Ty(fn_inner)]),
+            tys: Rc::from([Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty))]),
+        },
+    };
+    let watermark = g.len();
+    let row = ERow::prepend(inner_label, outer, watermark);
+
+    // `collect_slots_from` with a mark below the outer segment yields slots from both segments.
+    let mut slots = Vec::new();
+    row.collect_slots_from(mark_before_outer, &[], &mut slots);
+    let qids: Vec<QId> = slots.into_iter().map(|(q, _)| q).collect();
+    assert!(qids.contains(&q_inner), "missing inner slot: {qids:?}");
+    assert!(qids.contains(&q_outer), "missing outer slot: {qids:?}");
+
+    // `is_unchanged` is false when `SlotMap` substitutes a node from the outer segment,
+    // and true when every substituted key is at or above the row's watermark.
+    let mut map_outer = SlotMap::new();
+    map_outer.insert(q_outer, g.fresh());
+    assert!(!row.is_unchanged(&map_outer, &UseArgs::default(), &[]));
+
+    let q_later = g.fresh();
+    let mut map_later = SlotMap::new();
+    map_later.insert(q_later, g.fresh());
+    assert!(row.is_unchanged(&map_later, &UseArgs::default(), &[]));
 }
 
 
@@ -7158,9 +7213,10 @@ fn main() -> Int { 0 }
     let (checked, _) = check_labels_off(src);
     let (r, t) = (&checked.resolved, &checked.typed);
     let classify = |summary: &Summary| -> &'static str {
-        let QTy::Fn { own, .. } = summary.interface else {
+        let QTy::Fn(f) = &summary.interface else {
             return "non_fn";
         };
+        let own = f.own();
         if own == QId::FINISHES {
             return "finishes";
         }
@@ -7597,14 +7653,15 @@ fn library_functions_with_parametric_effect_labels_carry_row_labels() {
         .expect("mk definition exists")
         .id;
     let summary = build_lib_fn_summary(r, t, mk_def, 1).expect("declaration summary built");
-    let QTy::Fn { ret, .. } = &summary.interface else {
+    let QTy::Fn(iface_fn) = &summary.interface else {
         panic!("expected Fn interface, got {:?}", summary.interface);
     };
-    let QTy::Fn { row, .. } = ret.as_ref() else {
-        panic!("expected Fn return type, got {:?}", ret);
+    let QTy::Fn(ret_fn) = iface_fn.ret() else {
+        panic!("expected Fn return type, got {:?}", iface_fn.ret());
     };
-    assert_eq!(row.labels.len(), 1, "expected Throw[a] label in result row, got {:?}", row);
-    assert!(row.tail.is_some(), "expected open tail in result row, got {:?}", row);
+    let row = ret_fn.row();
+    assert_eq!(row.len(), 1, "expected Throw[a] label in result row, got {:?}", row);
+    assert!(row.tail().is_some(), "expected open tail in result row, got {:?}", row);
 }
 
 #[test]
@@ -7616,6 +7673,16 @@ fn unsupported_forms_report_their_kinds() {
     for src in cases {
         let (_, s) = check_labels_off(src);
         assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
+    }
+}
+
+#[test]
+fn source_file_line_matches_line_col_line() {
+    use ker::span::{SourceFile, SourceId};
+
+    let f = SourceFile::new(SourceId(0), "t", vec![], "ab\ncdé\nx\n");
+    for offset in 0..=f.text.len() + 2 {
+        assert_eq!(f.line(offset), f.line_col(offset).line, "mismatch at offset {offset}");
     }
 }
 
@@ -8262,9 +8329,10 @@ fn iterator_next_is_the_only_library_trait_method_that_may_loop() {
         for (i, m) in tr.methods.iter().enumerate() {
             let summary = build_method_summary(r, t, tr.id, i as u32, 1)
                 .unwrap_or_else(|u| panic!("no summary of {}.{}: {u:?}", tr.name, m.name));
-            let QTy::Fn { own, .. } = summary.interface else {
+            let QTy::Fn(f) = &summary.interface else {
                 panic!("expected a function, got {:?}", summary.interface);
             };
+            let own = f.own();
             // A seed of any kind that reaches the method's own qualifier.
             if summary.solved.from_may_loop.iter().any(|&(slot, _)| summary.slots[slot].q == own) {
                 may_loop.push(format!("{}.{}", tr.name, m.name));
@@ -10090,6 +10158,222 @@ fn top_level_const_order_independence() {
 }
 
 #[test]
+fn allocation_units_are_independent_of_definition_order_in_recursive_group() {
+    use ker::termination::graph::Budget;
+
+    let n = 8usize;
+    let header = "\
+alias Pair2[e] = (() -> Int ! e, () -> Int ! e)
+alias Pair4[e] = (Pair2[e], Pair2[e])
+alias RingFns[e] = (Pair4[e], Pair4[e])
+";
+    let build = |order: &[usize]| -> String {
+        let mut s = String::from(header);
+        for &i in order {
+            let next = (i + 1) % n;
+            s.push_str(&format!(
+                "fn step{i}(k: Int, c: Bool, x: RingFns[e]) -> RingFns[e] ! e {{ if k <= 0 {{ x }} else if c {{ step{next}(k - 1, c, ((x.0.1, x.1.0), (x.1.1, x.0.0))) }} else {{ step{next}(k - 1, c, x) }} }}\n"
+            ));
+        }
+        s
+    };
+
+    let forward: Vec<usize> = (0..n).collect();
+    let reversed: Vec<usize> = (0..n).rev().collect();
+    let rotated: Vec<usize> = (0..n).map(|i| (i + 3) % n).collect();
+
+    let run = |order: &[usize]| -> (bool, usize, Vec<&'static str>, u64, u64) {
+        let src = build(order);
+        let front = driver::load("ring.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, run_b) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        let unsup: Vec<&'static str> = res.unsupported.iter().map(|u| u.kind).collect();
+        (res.is_accepted(), res.objections.len(), unsup, run_b.type_nodes, run_b.used)
+    };
+
+    let fwd = run(&forward);
+    let rev = run(&reversed);
+    let rot = run(&rotated);
+    assert!(fwd.0 && fwd.4 > 0, "expected accepted ring with positive units, got {fwd:?}");
+    assert_eq!(fwd, rev, "forward vs reversed differed: fwd={fwd:?}, rev={rev:?}");
+    assert_eq!(fwd, rot, "forward vs rotated differed: fwd={fwd:?}, rot={rot:?}");
+
+    let tight = fwd.4 / 2;
+    let run_tight = |order: &[usize]| -> Vec<(usize, &'static str)> {
+        let src = build(order);
+        let front = driver::load("ring.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let budget = Budget::new(tight);
+        let res = termination::check_with_budget(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+            budget,
+        );
+        assert!(res.objections.is_empty());
+        res.unsupported.iter().map(|u| (u.line, u.kind)).collect()
+    };
+    let tf = run_tight(&forward);
+    assert_eq!(tf, vec![(1, "too_large")]);
+    assert_eq!(tf, run_tight(&reversed));
+    assert_eq!(tf, run_tight(&rotated));
+}
+
+#[test]
+fn allocation_order_independence_across_same_named_trait_impls_defaults_and_reports() {
+    use ker::driver::ModuleSource;
+    use ker::termination::graph::Budget;
+
+    // 1. Two impls of same-named traits from distinct modules (`left::T` vs `right::T`)
+    // must keep equal type nodes, equal units, and the same answer even at a tight limit
+    // between the two single-impl unit costs.
+    let left_src = "pub trait T[a] { fn pick(x: a, f: () -> Int ! {Stdout | e}) -> Int }\n";
+    let right_src = "pub trait T[a] { fn keep(x: a) -> a }\n";
+    let loader = |path: &[String]| -> Option<ModuleSource> {
+        match path {
+            [m] if m == "left" => Some(ModuleSource::file("left.ker", left_src)),
+            [m] if m == "right" => Some(ModuleSource::file("right.ker", right_src)),
+            _ => None,
+        }
+    };
+    let imp_left = "impl left::T[Int] { fn pick(x: Int, f: () -> Int ! {Stdout | e}) -> Int { let y: total () -> Int ! {Stdout | e} = f; 1 } }\n";
+    let imp_right = "impl right::T[Int] { fn keep(x) { x } }\n";
+    let main_a = format!("use left\nuse right\n{imp_left}{imp_right}");
+    let main_b = format!("use left\nuse right\n{imp_right}{imp_left}");
+
+    let check_mod = |src: &str| {
+        let front = driver::load("main.ker", src, &loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        checked
+    };
+    let ca = check_mod(&main_a);
+    let cb = check_mod(&main_b);
+    let (ra, ba) = termination::check_with_units(&ca.resolved, &ca.typed, &ca.sources, true);
+    let (rb, bb) = termination::check_with_units(&cb.resolved, &cb.typed, &cb.sources, true);
+    assert_eq!(ba.type_nodes, bb.type_nodes);
+    assert_eq!(ba.used, bb.used);
+    assert_eq!(
+        ra.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        vec!["total_fn_type_open_row"]
+    );
+    assert_eq!(
+        rb.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        vec!["total_fn_type_open_row"]
+    );
+    // At a tight limit between the single-impl cost and the combined cost, both orders agree.
+    let tight_impl = ba.used + 2;
+    let ta = termination::check_with_budget(
+        &ca.resolved,
+        &ca.typed,
+        &ca.sources,
+        true,
+        Budget::new(tight_impl),
+    );
+    let tb = termination::check_with_budget(
+        &cb.resolved,
+        &cb.typed,
+        &cb.sources,
+        true,
+        Budget::new(tight_impl),
+    );
+    assert_eq!(
+        ta.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        tb.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        ta.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        vec!["total_fn_type_open_row"]
+    );
+
+    // 2. Trait default methods declared in either order must keep equal type nodes,
+    // equal units, and the same answer at a tight limit between the two single-method costs.
+    let def_a = "\
+trait D[a] {
+  fn z(x: () -> Int ! {Stdout | e}) -> Int { let y: total () -> Int ! {Stdout | e} = x; 1 }
+  fn a(x: a) -> a { x }
+}
+";
+    let def_b = "\
+trait D[a] {
+  fn a(x: a) -> a { x }
+  fn z(x: () -> Int ! {Stdout | e}) -> Int { let y: total () -> Int ! {Stdout | e} = x; 1 }
+}
+";
+    let load_plain = |src: &str| {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        checked
+    };
+    let cda = load_plain(def_a);
+    let cdb = load_plain(def_b);
+    let (rda, bda) = termination::check_with_units(&cda.resolved, &cda.typed, &cda.sources, true);
+    let (rdb, bdb) = termination::check_with_units(&cdb.resolved, &cdb.typed, &cdb.sources, true);
+    assert_eq!(bda.type_nodes, bdb.type_nodes);
+    assert_eq!(bda.used, bdb.used);
+    assert_eq!(
+        rda.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        vec!["total_fn_type_open_row"]
+    );
+    assert_eq!(
+        rdb.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        vec!["total_fn_type_open_row"]
+    );
+    // `a` runs before `z` canonically; a limit between `z`'s cost (3) and `a+z` (10)
+    // must give `too_large` in both declaration orders.
+    let mid_default = bda.used / 2;
+    let tda = termination::check_with_budget(
+        &cda.resolved,
+        &cda.typed,
+        &cda.sources,
+        true,
+        Budget::new(mid_default),
+    );
+    let tdb = termination::check_with_budget(
+        &cdb.resolved,
+        &cdb.typed,
+        &cdb.sources,
+        true,
+        Budget::new(mid_default),
+    );
+    assert_eq!(
+        tda.unsupported.iter().map(|u| (u.line, u.kind)).collect::<Vec<_>>(),
+        vec![(1, "too_large")]
+    );
+    assert_eq!(
+        tdb.unsupported.iter().map(|u| (u.line, u.kind)).collect::<Vec<_>>(),
+        vec![(1, "too_large")]
+    );
+
+    // 3. Canonical first report: with two independent definitions that each get an
+    // unsupported report of different kinds, both source orders report the canonically
+    // first definition (`a_bad`) and its kind (`derived_fn_instance`) at `a_bad`'s line.
+    let shared_hdr = "type Ph[a] = Ph(Int)\nimpl Show[Ph[() -> Int]] { fn show(x) { \"p\" } }\n";
+    let fn_z = "fn z_bad(x: () -> Int ! {Stdout | e}) -> Int {\n  let y: total () -> Int ! {Stdout | e} = x\n  1\n}\n";
+    let fn_a = "fn a_bad(x: Ph[a]) -> String where Show[a] { show(x) }\n";
+    let rep_z_first = format!("{shared_hdr}{fn_z}{fn_a}");
+    let rep_a_first = format!("{shared_hdr}{fn_a}{fn_z}");
+    let cr1 = load_plain(&rep_z_first);
+    let cr2 = load_plain(&rep_a_first);
+    let (rr1, br1) = termination::check_with_units(&cr1.resolved, &cr1.typed, &cr1.sources, true);
+    let (rr2, br2) = termination::check_with_units(&cr2.resolved, &cr2.typed, &cr2.sources, true);
+    assert_eq!(br1.type_nodes, br2.type_nodes);
+    assert_eq!(br1.used, br2.used);
+    assert_eq!(rr1.unsupported.len(), 1);
+    assert_eq!(rr2.unsupported.len(), 1);
+    assert_eq!(rr1.unsupported[0].kind, "derived_fn_instance");
+    assert_eq!(rr2.unsupported[0].kind, "derived_fn_instance");
+    // `a_bad` sits on line 7 when `z_bad` comes first, and line 3 when `a_bad` comes first.
+    assert_eq!(rr1.unsupported[0].line, 7);
+    assert_eq!(rr2.unsupported[0].line, 3);
+}
+
+#[test]
 fn top_level_const_initialiser_run_does_not_constrain_plain_callers() {
     for src in [
         "let ap = { let g = (fn(k) { k() + 1 }, 0).0; let warm = g(fn() { 1 }); g }\nfn user() -> Int { ap(fn() { while false {}; 1 }) }\n",
@@ -10656,7 +10940,7 @@ fn inherited_associated_type_is_read_from_owner_impl() {
     assert_objection(
         "fn latent() -> Int { while false {}; 4 }\ntrait Execute[a] { total fn execute(x: a) -> Int }\ntrait Forward[a] : Execute[a] { total fn forward(x: a) -> Int { execute(x) } }\nimpl Execute[total () -> Int] { fn execute(x) { x() } }\nimpl Forward[() -> Int] {}\nfn demand() -> Int { forward(latent) }\n",
         &["demand"],
-        Some(SeedKind::WrittenFn),
+        Some(SeedKind::While),
     );
     for src in [
         format!("{base}impl Origin[Int] {{ type Product = total () -> Int\n  fn fetch(x) {{ fn() {{ x }} }} }}\nimpl Derived[Int] {{ fn fetch_again(x) {{ fn() {{ x }} }} }}\ntotal fn demand() -> Int {{ fetch_again(4)() }}\n"),
@@ -10678,14 +10962,14 @@ fn spin() -> Int { while false {}; 1 }
 trait Pf[a] { total fn pf(x: a) -> Int ! Throw[() -> Int] }
 impl Pf[Int] { fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
 ";
-    assert_objection(by_trait_throw, &["Pf.pf"], Some(SeedKind::While));
+    assert_objection(by_trait_throw, &["Pf.pf"], Some(SeedKind::WrittenFn));
 
     let plain_trait_throw = "\
 fn spin() -> Int { while false {}; 1 }
 trait Pf[a] { fn pf(x: a) -> Int ! Throw[() -> Int] }
 impl Pf[Int] { fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
 ";
-    assert_objection(plain_trait_throw, &["Pf.pf"], Some(SeedKind::While));
+    assert_objection(plain_trait_throw, &["Pf.pf"], Some(SeedKind::WrittenFn));
 
     // When the impl method writes `total`, the marks of its written row are
     // enforced as well.
@@ -10694,14 +10978,14 @@ fn spin() -> Int { while false {}; 1 }
 trait Pf[a] { fn pf(x: a) -> Int ! Throw[() -> Int] }
 impl Pf[Int] { total fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
 ";
-    assert_objection(written_total_throw, &["Pf.pf"], Some(SeedKind::While));
+    assert_objection(written_total_throw, &["Pf.pf"], Some(SeedKind::WrittenFn));
 
     let written_total_by_trait_throw = "\
 fn spin() -> Int { while false {}; 1 }
 trait Pf[a] { total fn pf(x: a) -> Int ! Throw[() -> Int] }
 impl Pf[Int] { total fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
 ";
-    assert_objection(written_total_by_trait_throw, &["Pf.pf"], Some(SeedKind::While));
+    assert_objection(written_total_by_trait_throw, &["Pf.pf"], Some(SeedKind::WrittenFn));
 
     // Same pair for a written `Diverge` label on an impl method.
     let by_trait_diverge = "\
@@ -11461,6 +11745,2313 @@ fn main() -> Int { 0 }
 }
 
 #[test]
+fn derived_goals_across_type_var_ring_stay_within_unit_and_byte_bounds() {
+    let ring = |n: usize| {
+        let mut src = String::from(
+            "type Boxed[t] = Boxed(t)\n\
+             impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }\n",
+        );
+        for i in 0..n {
+            let next = (i + 1) % n;
+            src.push_str(&format!(
+                "type Ring{i}[a, b] = End{i} | Link{i}(Boxed[a], b, Ring{next}[a, b])\n\
+                 total fn show_ring{i}(x: Ring{i}[total () -> Int, b]) -> String where Show[b] {{ show(x) }}\n"
+            ));
+        }
+        src
+    };
+
+    let run = |n: usize| {
+        let src = ring(n);
+        let front = driver::load("test.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, budget) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "expected ring({n}) accepted, got {res:?}");
+        (budget.used, budget.requested)
+    };
+
+    let (units_20, req_20) = run(20);
+    let (units_40, req_40) = run(40);
+    assert!(units_20 > 0 && req_20 > 0);
+    // `n` functions each walk an `n`-type ring (`O(n^2)` total, ~4x when `n` doubles).
+    assert!(
+        units_40 <= units_20 * 5,
+        "ring units grew past quadratic: n=20 -> {units_20}, n=40 -> {units_40}"
+    );
+    assert!(
+        req_40 <= req_20 * 5,
+        "ring requested bytes grew past quadratic: n=20 -> {req_20}, n=40 -> {req_40}"
+    );
+}
+
+#[test]
+fn derived_instances_over_inner_impl_bound_var_tensor_recursive_and_display() {
+    // Derived instance over a type containing a hand-written impl with a marked head.
+    let inner_impl_ok = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+type Holder[a] = Holder(Boxed[a])
+total fn ok_fn() -> Int { 1 }
+total fn show_holder() -> String { show(Holder(Boxed(ok_fn))) }
+";
+    let (_, s) = check_labels_off(inner_impl_ok);
+    assert!(s.is_accepted(), "expected inner impl accepted, got {s:?}");
+
+    let inner_impl_bad = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+type Holder[a] = Holder(Boxed[a])
+fn may_spin() -> Int { while false {}; 1 }
+total fn show_holder() -> String { show(Holder(Boxed(may_spin))) }
+";
+    assert_objection(inner_impl_bad, &["show_holder"], Some(SeedKind::While));
+
+    // Derived instance over a type variable with a trait bound.
+    let bound_var = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+type Pair[a, b] = Pair(Boxed[a], b)
+total fn show_pair(x: Pair[total () -> Int, b]) -> String where Show[b] { show(x) }
+";
+    let (_, s) = check_labels_off(bound_var);
+    assert!(s.is_accepted(), "expected bounded type variable accepted, got {s:?}");
+
+    // Derived instance over a `Tensor` carrying a hand-written impl on its element.
+    let tensor_ok = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+total fn show_tensor(x: Tensor[Boxed[total () -> Int], Fin[2]]) -> String { show(x) }
+";
+    let (_, s) = check_labels_off(tensor_ok);
+    assert!(s.is_accepted(), "expected tensor accepted, got {s:?}");
+
+    let tensor_bad = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+total fn show_tensor(x: Tensor[Boxed[() -> Int], Fin[2]]) -> String { show(x) }
+";
+    assert_objection(tensor_bad, &["show_tensor"], Some(SeedKind::WrittenFn));
+
+    // Derived instance over a recursive data type carrying a hand-written impl.
+    let recursive_ok = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+type Chain[a] = Nil | Cons(Boxed[a], Chain[a])
+total fn show_chain(x: Chain[total () -> Int]) -> String { show(x) }
+";
+    let (_, s) = check_labels_off(recursive_ok);
+    assert!(s.is_accepted(), "expected recursive type accepted, got {s:?}");
+
+    let recursive_bad = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+type Chain[a] = Nil | Cons(Boxed[a], Chain[a])
+total fn show_chain(x: Chain[() -> Int]) -> String { show(x) }
+";
+    assert_objection(recursive_bad, &["show_chain"], Some(SeedKind::WrittenFn));
+
+    // Derived `Display` showing parts with a hand-written `Show` impl.
+    let display_show_ok = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+type Wrap[a] = Wrap(Boxed[a])
+total fn display_wrap(x: Wrap[total () -> Int]) -> String { \"{x}\" }
+";
+    let (_, s) = check_labels_off(display_show_ok);
+    assert!(s.is_accepted(), "expected Display via Show accepted, got {s:?}");
+
+    let display_show_bad = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+type Wrap[a] = Wrap(Boxed[a])
+total fn display_wrap(x: Wrap[() -> Int]) -> String { \"{x}\" }
+";
+    assert_objection(display_show_bad, &["display_wrap"], Some(SeedKind::WrittenFn));
+}
+
+#[test]
+fn unseen_impl_cache_shares_entries_across_type_variables() {
+    let make = |ring_n: usize, fn_count: usize| {
+        let mut src = String::from(
+            "type Boxed[t] = Boxed(t)\n\
+             impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }\n",
+        );
+        for i in 0..ring_n {
+            let next = (i + 1) % ring_n;
+            src.push_str(&format!(
+                "type Node{i}[t] = End{i} | Link{i}(t, Node{next}[t])\n"
+            ));
+        }
+        for j in 0..fn_count {
+            src.push_str(&format!(
+                "total fn show_node{j}(x: Node0[t]) -> String where Show[t] {{ show(x) }}\n"
+            ));
+        }
+        src
+    };
+    let units = |fn_count: usize| {
+        let src = make(20, fn_count);
+        let front = driver::load("test.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "expected accepted for fn_count={fn_count}, got {res:?}");
+        run.used
+    };
+
+    let used_1 = units(1);
+    let used_30 = units(30);
+    let extra_per_fn = (used_30 - used_1) / 29;
+    assert!(
+        extra_per_fn < 20,
+        "expected cached unseen-impl lookup per function (<20 units/fn), got {extra_per_fn} \
+         (used_1={used_1}, used_30={used_30})"
+    );
+}
+
+#[test]
+fn unseen_impl_search_charges_derived_payload_walk_to_budget() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    let make = |ring_n: usize| {
+        let mut src = String::from(
+            "type Boxed[t] = Boxed(t)\n\
+             impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }\n",
+        );
+        for i in 0..ring_n {
+            let next = (i + 1) % ring_n;
+            src.push_str(&format!(
+                "type Plain{i} = PEnd{i} | PLink{i}(Int, Plain{next})\n"
+            ));
+        }
+        src.push_str("total fn show_plain(x: Plain0) -> String { show(x) }\n");
+        src
+    };
+    let run = |ring_n: usize| {
+        let src = make(ring_n);
+        let front = driver::load("test.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, budget) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "expected accepted for ring_n={ring_n}, got {res:?}");
+        (checked, budget.used)
+    };
+
+    let (_, used_5) = run(5);
+    let (checked_40, used_40) = run(40);
+    assert!(
+        used_40 >= used_5 + 35,
+        "expected derived payload walk to charge each visited node (used_5={used_5}, used_40={used_40})"
+    );
+
+    let tight = termination::check_with_budget(
+        &checked_40.resolved,
+        &checked_40.typed,
+        &checked_40.sources,
+        true,
+        Budget::new(used_5 + 10),
+    );
+    assert_eq!(tight.unsupported, vec![Unsupported::new("too_large", 1)]);
+    assert!(tight.objections.is_empty());
+}
+
+#[test]
+fn inferred_scheme_bounds_are_met_in_canonical_order() {
+    // Two mutually recursive functions whose inferred bounds come from two
+    // different traits are met in canonical order regardless of definition order.
+    let header = "\
+type W[t] = W(t)
+impl Show[W[() -> Int]] { fn show(x) { \"w\" } }
+type Nest[a] = NLeaf(a) | NStep(Nest[(a, a)])
+trait Alpha[a] { total fn alpha(x: a) -> Int }
+trait Beta[a] { total fn beta(x: a) -> Int }
+trait BetaStep[a] { total fn beta_step(x: a) -> Int }
+impl Alpha[a] where Show[a] { fn alpha(x) { 1 } }
+impl BetaStep[a] where Show[a] { fn beta_step(x) { 1 } }
+impl Beta[a] where BetaStep[a] { fn beta(x) { beta_step(x) } }
+";
+    let fn_f = "fn f(x, n: Int) -> Int { if n <= 0 { alpha(x) } else { g(x, n - 1) } }\n";
+    let fn_g = "fn g(x, n: Int) -> Int { if n <= 0 { beta(x) } else { f(x, n - 1) } }\n";
+    let caller = "fn call_both() -> Int { f(NLeaf(W(fn() { 1 })), 1) }\n";
+
+    let run = |src: &str| {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, budget) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        let kinds: Vec<_> = res.unsupported.iter().map(|u| (u.kind, u.line)).collect();
+        (kinds, budget.used)
+    };
+
+    let fg = format!("{header}{fn_f}{fn_g}{caller}");
+    let gf = format!("{header}{fn_g}{fn_f}{caller}");
+    let (kinds_fg, units_fg) = run(&fg);
+    let (kinds_gf, units_gf) = run(&gf);
+    assert_eq!(kinds_fg, vec![("derived_fn_instance", 12)]);
+    assert_eq!(kinds_fg, kinds_gf);
+    assert_eq!(units_fg, units_gf);
+}
+
+#[test]
+fn inferred_assoc_output_bounds_are_met_in_canonical_order() {
+    // Associated-type output variables that appear only in scheme predicates
+    // are numbered from their equations before sorting, so same-trait bounds on
+    // two distinct outputs are met in canonical order regardless of definition order.
+    let header = "\
+trait Maker[a] {
+  type Made
+  total fn make(x: a) -> Made
+}
+trait StepTwo[a] { total fn step_two(x: a) -> Int }
+type Wrap[t] = Wrap(t)
+impl Show[Wrap[total () -> Int]] { fn show(x) { \"w\" } }
+type Nest[a] = NLeaf(a) | NStep(Nest[(a, a)])
+type StepOne[t] = StepOne(t)
+impl StepTwo[a] where Show[a] { fn step_two(x) { 1 } }
+impl Show[StepOne[a]] where StepTwo[a] { fn show(x) { \"s\" } }
+type TagA = TagA(Int)
+type TagB = TagB(Int)
+impl Maker[TagA] {
+  type Made = StepOne[Nest[Wrap[total () -> Int]]]
+  fn make(x) { StepOne(NLeaf(Wrap(fn() { 1 }))) }
+}
+impl Maker[TagB] {
+  type Made = Nest[Wrap[total () -> Int]]
+  fn make(x) { NLeaf(Wrap(fn() { 1 })) }
+}
+";
+    let fn_p = "fn p(x, y, n: Int) -> String { if n <= 0 { show(make(x)) } else { q(x, y, n - 1) } }\n";
+    let fn_q = "fn q(x, y, n: Int) -> String { if n <= 0 { show(make(y)) } else { p(x, y, n - 1) } }\n";
+    let caller = "fn run_pair() -> String { p(TagA(1), TagB(1), 1) }\n";
+
+    let run = |src: &str| {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, budget) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        let kinds: Vec<_> = res.unsupported.iter().map(|u| (u.kind, u.line)).collect();
+        (kinds, budget.used)
+    };
+
+    let pq = format!("{header}{fn_p}{fn_q}{caller}");
+    let qp = format!("{header}{fn_q}{fn_p}{caller}");
+    let (kinds_pq, units_pq) = run(&pq);
+    let (kinds_qp, units_qp) = run(&qp);
+    assert_eq!(kinds_pq, vec![("derived_fn_instance", 24)]);
+    assert_eq!(kinds_pq, kinds_qp);
+    assert_eq!(units_pq, units_qp);
+
+    // Two-step chain (output of an output): `x`'s two-step output is numbered
+    // before `y`'s regardless of definition order.
+    let chain_header = "\
+trait Maker[a] {
+  type Made
+  total fn make(x: a) -> Made
+}
+trait StepTwo[a] { total fn step_two(x: a) -> Int }
+type Wrap[t] = Wrap(t)
+impl Show[Wrap[total () -> Int]] { fn show(x) { \"w\" } }
+type Nest[a] = NLeaf(a) | NStep(Nest[(a, a)])
+type StepOne[t] = StepOne(t)
+impl StepTwo[a] where Show[a] { fn step_two(x) { 1 } }
+impl Show[StepOne[a]] where StepTwo[a] { fn show(x) { \"s\" } }
+type TagA = TagA(Int)
+type TagB = TagB(Int)
+type MidA = MidA(Int)
+type MidB = MidB(Int)
+impl Maker[TagA] {
+  type Made = MidA
+  fn make(x) { MidA(1) }
+}
+impl Maker[MidA] {
+  type Made = StepOne[Nest[Wrap[total () -> Int]]]
+  fn make(x) { StepOne(NLeaf(Wrap(fn() { 1 }))) }
+}
+impl Maker[TagB] {
+  type Made = MidB
+  fn make(x) { MidB(1) }
+}
+impl Maker[MidB] {
+  type Made = Nest[Wrap[total () -> Int]]
+  fn make(x) { NLeaf(Wrap(fn() { 1 })) }
+}
+";
+    let chain_p =
+        "fn p(x, y, n: Int) -> String { if n <= 0 { show(make(make(x))) } else { q(x, y, n - 1) } }\n";
+    let chain_q =
+        "fn q(x, y, n: Int) -> String { if n <= 0 { show(make(make(y))) } else { p(x, y, n - 1) } }\n";
+    let chain_pq = format!("{chain_header}{chain_p}{chain_q}{caller}");
+    let chain_qp = format!("{chain_header}{chain_q}{chain_p}{caller}");
+    let (ckinds_pq, cunits_pq) = run(&chain_pq);
+    let (ckinds_qp, cunits_qp) = run(&chain_qp);
+    assert_eq!(ckinds_pq, vec![("derived_fn_instance", 34)]);
+    assert_eq!(ckinds_pq, ckinds_qp);
+    assert_eq!(cunits_pq, cunits_qp);
+}
+
+#[test]
+fn allocation_budget_small_limit_returns_only_too_large_at_line_one() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    let run = |src: &str, limit: u64| {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let budget = Budget::new(limit);
+        termination::check_with_budget(&checked.resolved, &checked.typed, &checked.sources, true, budget)
+    };
+    let units_of = |src: &str| {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, run_b) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        (res, run_b.used)
+    };
+
+    // Program that would get an objection: stop after `a` records its objection so
+    // the objection must be dropped when `b` exhausts the budget.
+    let (_, a_units) = units_of("total fn a() -> Int { while false {}; 1 }\n");
+    let obj_src = "total fn a() -> Int { while false {}; 1 }\nfn b() -> Int { 1 }\n";
+    let (obj_full, _) = units_of(obj_src);
+    assert_eq!(obj_full.objections.len(), 1);
+    let obj_stop = run(obj_src, a_units + 1);
+    assert!(obj_stop.objections.is_empty(), "expected no objection on too_large: {obj_stop:?}");
+    assert_eq!(obj_stop.unsupported, vec![Unsupported::new("too_large", 1)]);
+
+    // Program that would be accepted.
+    let ok_src = "fn f(x: Int) -> Int { x + 1 }\n";
+    let ok_stop = run(ok_src, 1);
+    assert!(ok_stop.objections.is_empty());
+    assert_eq!(ok_stop.unsupported, vec![Unsupported::new("too_large", 1)]);
+
+    // Program that records another report (`total_fn_type_open_row`) before exhausting the budget.
+    let rep_src = "\
+fn f(x: () -> Int ! {Stdout | e}) -> Int {
+    let a: total () -> Int ! {Stdout | e} = x;
+    let g = fn(y: Int) { y };
+    g(1)
+}
+";
+    let (rep_full, _) = units_of(rep_src);
+    assert!(rep_full.unsupported.iter().any(|u| u.kind == "total_fn_type_open_row"), "{rep_full:?}");
+    for lim in [1, 3] {
+        let rep_stop = run(rep_src, lim);
+        assert!(rep_stop.objections.is_empty());
+        assert_eq!(rep_stop.unsupported, vec![Unsupported::new("too_large", 1)]);
+    }
+}
+
+#[test]
+fn allocation_budget_exact_boundary_and_type_nodes_scaling() {
+    use ker::termination::graph::Budget;
+    use ker::termination::{typed_type_nodes, unit_limit, Unsupported};
+
+    let load = |src: &str| {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        checked
+    };
+
+    for (src, expect_accepted) in [
+        ("fn id(f: () -> Int) -> () -> Int { f }\nfn run() -> Int { let g = id(fn() { 1 }); g() }\n", true),
+        ("total fn bad() -> Int { while false {}; 1 }\n", false),
+    ] {
+        let checked = load(src);
+        let (full, run_b) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        let used = run_b.used;
+        assert!(used > 0);
+        assert_eq!(run_b.type_nodes, typed_type_nodes(&checked.typed));
+        assert_eq!(run_b.limit, unit_limit(run_b.type_nodes));
+        assert_eq!(full.is_accepted(), expect_accepted);
+
+        let exact = termination::check_with_budget(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+            Budget::new(used),
+        );
+        assert_eq!(exact.is_accepted(), expect_accepted);
+        assert_eq!(exact.objections.len(), full.objections.len());
+        assert!(exact.unsupported.is_empty());
+
+        let under = termination::check_with_budget(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+            Budget::new(used - 1),
+        );
+        assert!(under.objections.is_empty());
+        assert_eq!(under.unsupported, vec![Unsupported::new("too_large", 1)]);
+    }
+
+    // Comments do not change `typed_type_nodes` or the limit, while adding typed
+    // definitions increases both. Reordering definitions leaves `typed_type_nodes` unchanged.
+    let plain_src = "fn id(f: () -> Int) -> () -> Int { f }\nfn run() -> Int { id(fn() { 1 })() }\n";
+    let padded_src = format!("{plain_src}// {}\n", "x".repeat(2048));
+    let swapped_src = "fn run() -> Int { id(fn() { 1 })() }\nfn id(f: () -> Int) -> () -> Int { f }\n";
+    let larger_src = format!(
+        "{plain_src}fn more(x: (Int, Bool, String)) -> (Int, Bool, String) {{ x }}\n"
+    );
+    let plain = load(plain_src);
+    let padded = load(&padded_src);
+    let swapped = load(swapped_src);
+    let larger = load(&larger_src);
+    let t_plain = typed_type_nodes(&plain.typed);
+    let t_padded = typed_type_nodes(&padded.typed);
+    let t_swapped = typed_type_nodes(&swapped.typed);
+    let t_larger = typed_type_nodes(&larger.typed);
+    assert_eq!(t_plain, t_padded);
+    assert_eq!(t_plain, t_swapped);
+    assert!(t_larger > t_plain);
+    assert!(unit_limit(t_larger) > unit_limit(t_plain));
+    let (_, b_plain) =
+        termination::check_with_units(&plain.resolved, &plain.typed, &plain.sources, true);
+    let (_, b_padded) =
+        termination::check_with_units(&padded.resolved, &padded.typed, &padded.sources, true);
+    assert_eq!(b_plain, b_padded);
+}
+
+#[test]
+fn typed_type_nodes_counts_written_where_clauses() {
+    use ker::termination::typed_type_nodes;
+
+    let load = |src: &str| {
+        let front = driver::load("where_nodes.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        checked
+    };
+
+    // A concrete `where` bound on a monomorphic function is discharged rather than
+    // stored in `Scheme::bounds`/`preds`, so only `t.written_where` records its nodes.
+    let without = "\
+trait Boxed[a] {
+  type Out
+  fn boxed(x: a) -> Int
+}
+impl Boxed[Int] {
+  type Out = (Int, Int, Int)
+  fn boxed(x) { 1 }
+}
+fn use_one() -> Int { 1 }
+";
+    let with_where = "\
+trait Boxed[a] {
+  type Out
+  fn boxed(x: a) -> Int
+}
+impl Boxed[Int] {
+  type Out = (Int, Int, Int)
+  fn boxed(x) { 1 }
+}
+fn use_one() -> Int where Boxed[Int, Out = (Int, Int, Int)] { 1 }
+";
+    let c_without = load(without);
+    let mut c_with = load(with_where);
+    let t_without = typed_type_nodes(&c_without.typed);
+    let t_with = typed_type_nodes(&c_with.typed);
+    // `Scheme` adds `Int` + `AssocEq(Int, (Int, Int, Int))` (6 nodes) and
+    // `t.written_where` adds `Int` + `(Int, Int, Int)` (5 nodes) = 11 nodes.
+    assert_eq!(
+        t_with - t_without,
+        11,
+        "expected scheme (6) + written_where (5) nodes: without={t_without}, with={t_with}"
+    );
+    assert!(!c_with.typed.written_where.is_empty());
+    c_with.typed.written_where.clear();
+    let t_cleared = typed_type_nodes(&c_with.typed);
+    assert!(
+        t_with > t_cleared,
+        "expected written_where to contribute nodes: with={t_with}, cleared={t_cleared}"
+    );
+}
+
+#[test]
+fn allocation_budget_charges_nodes_edges_and_queued_goals() {
+    use std::collections::HashMap;
+    use ker::span::Span;
+    use ker::termination::goals::{goal_proved_in_scope, meet_goals, Goal, GoalState, ScopeBounds};
+    use ker::termination::graph::{Budget, EdgeWhy, Graph, QId};
+    use ker::termination::qty::{QTy, QualCtx};
+    use ker::termination::Unsupported;
+    use ker::types::Ty;
+
+    let units_of = |src: &str| {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, run_b) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        (checked, res, run_b.used)
+    };
+
+    // Nodes: a plain function allocates only its sink and own nodes (no edges, no goals).
+    let (plain_c, plain_res, plain_u) = units_of("fn plain() -> Int { 1 }\n");
+    assert!(plain_res.is_accepted() && plain_u == 2, "got {plain_u}");
+    let stop_node = termination::check_with_budget(
+        &plain_c.resolved,
+        &plain_c.typed,
+        &plain_c.sources,
+        true,
+        Budget::new(1),
+    );
+    assert_eq!(stop_node.unsupported, vec![Unsupported::new("too_large", 1)]);
+
+    // Edges: a closed `total fn` adds one edge (`own -> sink`) and one forward
+    // search edge walk over the plain function; every edge request (new or
+    // duplicate) charges one unit flat.
+    let (_, closed_res, closed_u) = units_of("total fn closed() -> Int { 1 }\n");
+    assert!(closed_res.is_accepted() && closed_u == plain_u + 2, "plain={plain_u} closed={closed_u}");
+    let mut g = Graph::with_budget(Budget::new(4));
+    let (a, b) = (g.fresh(), g.fresh());
+    assert!(g.edge(a, b, EdgeWhy::Call(Span::DUMMY)));
+    assert!(!g.edge(a, b, EdgeWhy::Call(Span::DUMMY)));
+    assert!(!g.over_limit());
+    assert!(!g.edge(b, a, EdgeWhy::Call(Span::DUMMY)));
+    assert!(g.over_limit() && g.edge_count() == 1);
+
+    // Queued goals: `meet_goals`, `search_marked_impls`, and `goal_proved_in_scope`
+    // each charge one unit per popped goal.
+    let goal_src = "\
+trait Tag[a] { fn tag(x: a) -> Int }
+impl Tag[() -> Int] { fn tag(f) { 1 } }
+impl Tag[Int] { fn tag(x) { x } }
+fn main() -> Int { 0 }
+";
+    let (gc, _, _) = units_of(goal_src);
+    let (r, t) = (&gc.resolved, &gc.typed);
+    let tag_tr = r.traits.iter().find(|tr| tr.name == "Tag").unwrap().id;
+    let mut g0 = Graph::with_budget(Budget::new(0));
+    let empty_gen = HashMap::new();
+    let ctx = QualCtx {
+        r,
+        t,
+        gen_map: &empty_gen,
+        must_finish: QId::FINISHES,
+        source: r.modules[r.entry_module()].source,
+        span: Span::DUMMY,
+        line: 1,
+        decl_args: None,
+        from_two_decls: false,
+    };
+    let mut state = GoalState::new(r, t);
+    let goal = Goal {
+        tr: tag_tr,
+        ty: Ty::int(),
+        at: QTy::Plain,
+        assoc: Vec::new(),
+        written_carries: false,
+    };
+    let err = meet_goals(vec![goal], QId::FINISHES, &[], None, &ctx, &mut state, &mut g0).unwrap_err();
+    assert_eq!(err.kind, "too_large");
+
+    let mut state2 = GoalState::with_budget(r, t, Budget::new(0));
+    let err2 = state2.may_run_marked(r, t, tag_tr, &Ty::int()).unwrap_err();
+    assert_eq!(err2, "too_large");
+
+    let scope_b = Budget::new(0);
+    assert!(!goal_proved_in_scope(r, t, tag_tr, &Ty::int(), &ScopeBounds::default(), &scope_b));
+    assert!(scope_b.over_limit());
+
+    // End-to-end check that `goal_proved_in_scope` charges the pass budget on
+    // `assert d1 == d2` for a polymorphic `Dict` key chain.
+    let mut ord_src = String::from(
+        "struct K0[a] { v: a }\nimpl Ord[K0[a]] where Ord[a] { fn cmp(p, q) { Equal } }\n",
+    );
+    let depth = 12usize;
+    for i in 1..=depth {
+        ord_src.push_str(&format!(
+            "struct K{i}[a] {{ v: K{}[a] }}\nimpl Ord[K{i}[a]] where Ord[K{}[a]] {{ fn cmp(p, q) {{ Equal }} }}\n",
+            i - 1,
+            i - 1
+        ));
+    }
+    let ord_base = format!(
+        "{ord_src}fn eq_check(d1: Dict[K{depth}[a], Int], d2: Dict[K{depth}[a], Int]) -> Int where Eq[a], Ord[a] {{ 0 }}\n"
+    );
+    let ord_assert = format!(
+        "{ord_src}fn eq_check(d1: Dict[K{depth}[a], Int], d2: Dict[K{depth}[a], Int]) -> Int where Eq[a], Ord[a] {{ assert d1 == d2; assert d1 == d2; 0 }}\n"
+    );
+    let (_, _, u_base) = units_of(&ord_base);
+    let (ord_c, ord_res, u_assert) = units_of(&ord_assert);
+    assert!(ord_res.is_accepted());
+    // Two asserts each walk the depth-12 `Ord` chain in `goal_proved_in_scope`.
+    assert!(
+        u_assert >= u_base + (2 * depth) as u64,
+        "expected goal_proved_in_scope to charge per popped goal: base={u_base}, assert={u_assert}"
+    );
+    let stop_scope = termination::check_with_budget(
+        &ord_c.resolved,
+        &ord_c.typed,
+        &ord_c.sources,
+        true,
+        Budget::new(u_assert - 1),
+    );
+    assert!(stop_scope.objections.is_empty());
+    assert_eq!(stop_scope.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_enforced_through_check_entry_point() {
+    use ker::termination::{typed_type_nodes, unit_limit, Unsupported, UNITS_PER_TYPE_NODE};
+
+    // Build a small terminating program with large types (no recursion; `while false {}`
+    // only) whose units exceed `UNITS_PER_TYPE_NODE * T`.
+    let depth = 8usize;
+    let mut src = String::from(
+        "total fn a_obj() -> Int { while false {}; 1 }\nalias P0 = () -> Int ! {}\n",
+    );
+    for i in 1..=depth {
+        src.push_str(&format!("alias P{i} = (P{}, P{})\n", i - 1, i - 1));
+    }
+    src.push_str("fn m0(x: P0, c: Bool) -> P0 { x }\n");
+    for i in 1..=depth {
+        src.push_str(&format!(
+            "fn m{i}(x: P{i}, c: Bool) -> P{i} {{ let y = (m{p}(x.0, c), m{p}(x.1, c)); if c {{ y }} else {{ (y.1, y.0) }} }}\n",
+            p = i - 1
+        ));
+    }
+    for i in 0..4 {
+        src.push_str(&format!(
+            "fn u{i}(x: P{depth}) -> P{depth} {{ m{depth}(m{depth}(m{depth}(x, true), true), true) }}\n"
+        ));
+    }
+
+    let front = driver::load("dense.ker", &src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let expected_t = typed_type_nodes(&checked.typed);
+    let expected_limit = expected_t.saturating_mul(UNITS_PER_TYPE_NODE);
+    assert_eq!(expected_limit, unit_limit(expected_t));
+
+    let (res_units, run_b) =
+        termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+    assert_eq!(run_b.type_nodes, expected_t);
+    assert_eq!(run_b.limit, expected_limit);
+    assert!(res_units.objections.is_empty());
+    assert_eq!(res_units.unsupported, vec![Unsupported::new("too_large", 1)]);
+
+    let res = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+    assert!(res.objections.is_empty(), "expected no objection on too_large: {res:?}");
+    assert_eq!(res.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_shares_counter_with_unseen_impl_search() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // A generic `Show` chain where `show(x)` triggers an unseen-impl search only when
+    // a function-carrying `Show` impl exists in the program.
+    let depth = 50usize;
+    let mut base = String::from(
+        "struct W0[a] { v: a }\nimpl Show[W0[a]] where Show[a] { fn show(x) { \"0\" } }\n",
+    );
+    for i in 1..=depth {
+        base.push_str(&format!(
+            "struct W{i}[a] {{ v: W{p}[a] }}\nimpl Show[W{i}[a]] where Show[W{p}[a]] {{ fn show(x) {{ \"{i}\" }} }}\n",
+            p = i - 1
+        ));
+    }
+    base.push_str(&format!("fn use_show(x: W{depth}[Int]) -> String {{ show(x) }}\n"));
+    let with_marked = format!(
+        "{base}type BoxFn[a] = BoxFn(a)\nimpl Show[BoxFn[() -> Int]] {{ fn show(f) {{ \"f\" }} }}\n"
+    );
+
+    let load = |src: &str| {
+        let front = driver::load("search.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        checked
+    };
+    let c_base = load(&base);
+    let c_marked = load(&with_marked);
+    let (r_base, b_base) =
+        termination::check_with_units(&c_base.resolved, &c_base.typed, &c_base.sources, true);
+    let (r_marked, b_marked) =
+        termination::check_with_units(&c_marked.resolved, &c_marked.typed, &c_marked.sources, true);
+    assert!(r_base.is_accepted());
+    assert!(r_marked.is_accepted());
+    assert!(
+        b_marked.used >= b_base.used + depth as u64,
+        "expected unseen-impl search to charge pass budget: base={}, marked={}",
+        b_base.used,
+        b_marked.used
+    );
+
+    // Choose a limit above the graph cost (base + the single extra `Show` impl) and below
+    // graph + unseen-impl search. If `GoalState` used a separate unbounded counter, this
+    // run would stay under the limit and succeed instead of returning `too_large`.
+    let between = b_base.used + 20;
+    assert!(between < b_marked.used);
+    let stop = termination::check_with_budget(
+        &c_marked.resolved,
+        &c_marked.typed,
+        &c_marked.sources,
+        true,
+        Budget::new(between),
+    );
+    assert!(stop.objections.is_empty());
+    assert_eq!(stop.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_charges_search_walks() {
+    use ker::span::Span;
+    use ker::termination::graph::{Budget, EdgeWhy, Graph, Reached, Search};
+    use ker::termination::Unsupported;
+
+    // Direct graph check: `Search::run_forward` charges one unit per scanned edge.
+    let mut g = Graph::with_budget(Budget::unbounded());
+    let mut nodes = Vec::new();
+    for _ in 0..12 {
+        nodes.push(g.fresh());
+    }
+    for w in nodes.windows(2) {
+        assert!(g.edge(w[0], w[1], EdgeWhy::Call(Span::DUMMY)));
+    }
+    let before = g.budget().used();
+    let mut s = Search::new(nodes[0]);
+    let mut reached = Reached::default();
+    s.run_forward(&g, |_| false, &mut reached);
+    assert_eq!(g.budget().used(), before + 11);
+
+    // Generated program with large types (doubled function-tuple aliases, `while false {}`
+    // only, no recursion) where summary searches walk far more edges than the graph builds.
+    let depth = 5usize;
+    let mut src = String::from(
+        "total fn a_obj() -> Int { while false {}; 1 }\nalias F0 = () -> Int ! {}\n",
+    );
+    for i in 1..=depth {
+        src.push_str(&format!("alias F{i} = (F{}, F{})\n", i - 1, i - 1));
+    }
+    src.push_str("fn s0(x: F0, c: Bool) -> F0 { x }\n");
+    for i in 1..=depth {
+        src.push_str(&format!(
+            "fn s{i}(x: F{i}, c: Bool) -> F{i} {{ let y = (s{p}(x.0, c), s{p}(x.1, c)); if c {{ y }} else {{ (y.1, y.0) }} }}\n",
+            p = i - 1
+        ));
+    }
+    for i in 0..3 {
+        src.push_str(&format!(
+            "fn u{i}(x: F{depth}) -> F{depth} {{ s{depth}(s{depth}(s{depth}(x, true), true), true) }}\n"
+        ));
+    }
+
+    let front = driver::load("search_walk.ker", &src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let full_budget = Budget::unbounded();
+    let full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        full_budget.clone(),
+    );
+    assert_eq!(full.objections.len(), 1);
+    assert!(full.unsupported.is_empty());
+
+    // Limit between build-only cost and build-plus-search cost: stops with only `too_large`
+    // when `Search::run` charges each scanned neighbor, and stays under without that charge.
+    let between = 200_000u64;
+    assert!(
+        full_budget.used() > between,
+        "expected search walks to push units past {between}, got {}",
+        full_budget.used()
+    );
+    let stop = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(between),
+    );
+    assert!(stop.objections.is_empty(), "expected no objection on too_large: {stop:?}");
+    assert_eq!(stop.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_charges_solver_announcements() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // A mutually recursive pair over a 16-function tuple: `f` is solved first so its
+    // slot searches follow the call sites to `g`, then `g` applies its dense summary
+    // there and `Searches::announce` notifies all following searches for every new edge.
+    let src = "\
+alias P0 = () -> Int ! {}
+alias P1 = (P0, P0)
+alias P2 = (P1, P1)
+alias P3 = (P2, P2)
+alias P4 = (P3, P3)
+fn m0(x: P0, c: Bool) -> P0 { x }
+fn m1(x: P1, c: Bool) -> P1 { let y = (m0(x.0, c), m0(x.1, c)); if c { y } else { (y.1, y.0) } }
+fn m2(x: P2, c: Bool) -> P2 { let y = (m1(x.0, c), m1(x.1, c)); if c { y } else { (y.1, y.0) } }
+fn m3(x: P3, c: Bool) -> P3 { let y = (m2(x.0, c), m2(x.1, c)); if c { y } else { (y.1, y.0) } }
+fn m4(x: P4, c: Bool) -> P4 { let y = (m3(x.0, c), m3(x.1, c)); if c { y } else { (y.1, y.0) } }
+fn f(k: Int, c: Bool, x: P4) -> P4 {
+  if k <= 0 { x } else { g(k - 1, c, g(k - 1, c, x)) }
+}
+fn g(k: Int, c: Bool, x: P4) -> P4 {
+  if k <= 0 { m4(x, c) } else { f(k - 1, c, m4(x, c)) }
+}
+";
+    let front = driver::load("announce.ker", src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let full_budget = Budget::unbounded();
+    let full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        full_budget.clone(),
+    );
+    assert!(full.is_accepted(), "{full:?}");
+
+    let between = 25_000u64;
+    assert!(
+        full_budget.used() > between,
+        "expected solver announcements to push units past {between}, got {}",
+        full_budget.used()
+    );
+    let stop = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(between),
+    );
+    assert!(stop.objections.is_empty());
+    assert_eq!(stop.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_charges_loop_reach_catch_up() {
+    use ker::span::{SourceId, Span};
+    use ker::termination::graph::{Budget, EdgeWhy, Graph, LoopReach, RoundReach, SeedInfo, SeedKind};
+    use ker::termination::Unsupported;
+
+    // Build a 40-edge chain before seeding its start so `LoopReach::of` and
+    // `RoundReach::catch_up` walk all 40 out-edges, charging one unit per
+    // out-edge scanned.
+    let len = 40usize;
+    let seed = SeedInfo { kind: SeedKind::While, source: SourceId(0), span: Span::DUMMY };
+    let build_chain = |limit: u64| {
+        let mut g = Graph::with_budget(Budget::new(limit));
+        let mut nodes = Vec::with_capacity(len + 1);
+        for _ in 0..=len {
+            nodes.push(g.fresh());
+        }
+        for w in nodes.windows(2) {
+            assert!(g.edge(w[0], w[1], EdgeWhy::Call(Span::DUMMY)));
+        }
+        assert!(g.seed(nodes[0], seed));
+        (g, nodes)
+    };
+
+    let (g_full, nodes_full) = build_chain(u64::MAX);
+    let before = g_full.budget().used();
+    let reach = LoopReach::of(&g_full);
+    assert_eq!(g_full.budget().used(), before + len as u64);
+    assert!(reach.first_seed_to(nodes_full[len]).is_some());
+
+    let (g_round, nodes_round) = build_chain(u64::MAX);
+    let before_round = g_round.budget().used();
+    let mut round = RoundReach::default();
+    let _ = round.catch_up(&g_round);
+    assert_eq!(g_round.budget().used(), before_round + len as u64);
+    assert!(round.is_reached(nodes_round[len]));
+
+    // A limit above the build cost and below build + walk stops mid-walk.
+    let (g_tight, _) = build_chain(before + 10);
+    assert!(!g_tight.over_limit());
+    let _ = LoopReach::of(&g_tight);
+    assert!(g_tight.over_limit());
+
+    let (g_round_tight, _) = build_chain(before_round + 10);
+    assert!(!g_round_tight.over_limit());
+    let mut round_tight = RoundReach::default();
+    let _ = round_tight.catch_up(&g_round_tight);
+    assert!(g_round_tight.over_limit());
+
+    // End-to-end check: a cut-short `LoopReach` is never read as accepted.
+    let mut src = String::from("total fn chain(c: Bool) -> Int {\n  let f0 = fn() { while false {}; 1 }\n");
+    for i in 1..=30 {
+        src.push_str(&format!(
+            "  let f{i} = if c {{ f{} }} else {{ fn() {{ 1 }} }}\n",
+            i - 1
+        ));
+    }
+    src.push_str("  f30()\n}\n");
+    let front = driver::load("catch_up.ker", &src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+    let full_b = Budget::unbounded();
+    let full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        full_b.clone(),
+    );
+    assert_eq!(full.objections.len(), 1);
+    let cut = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(full_b.used() - 1),
+    );
+    assert!(cut.objections.is_empty());
+    assert_eq!(cut.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_charges_declared_summary() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // A wide effect operation with 24 function parameters: `ensure_summary`
+    // builds its declared summary against the shared budget.
+    let params = (0..24).map(|i| format!("f{i}: () -> Int")).collect::<Vec<_>>().join(", ");
+    let args = (0..24).map(|_| "f").collect::<Vec<_>>().join(", ");
+    let src = format!(
+        "effect Wide {{ op({params}) -> Int }}\n\
+         fn caller(f: () -> Int) -> Int ! {{Wide}} {{ op({args}) }}\n"
+    );
+    let front = driver::load("wide_op.ker", &src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let full_b = Budget::unbounded();
+    let full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        full_b.clone(),
+    );
+    assert!(full.is_accepted(), "{full:?}");
+    let total = full_b.used();
+    let between = 135u64;
+    assert!(
+        total > between,
+        "expected declared summary to push units past {between}, got {total}"
+    );
+    let at_full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(total),
+    );
+    assert!(at_full.is_accepted(), "{at_full:?}");
+    let cut = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(between),
+    );
+    assert!(cut.objections.is_empty());
+    assert_eq!(cut.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_charges_extern_summaries() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // C ABI rules forbid function parameters on a single `extern "C"`, so a
+    // block of 24 scalar extern declarations exercises the shared budget in
+    // `build_extern_fn_summary` while the body itself spends only 2 units.
+    let t = ExternTemp::new("budget_extern");
+    let mut h = String::from("#include <stdint.h>\n");
+    let mut c = String::from("#include \"x.h\"\n");
+    let mut lib = String::from("extern \"C\" {\n");
+    for i in 0..24 {
+        h.push_str(&format!("int64_t ext_{i}(int64_t x);\n"));
+        c.push_str(&format!("int64_t ext_{i}(int64_t x) {{ return x + {i}; }}\n"));
+        lib.push_str(&format!("  fn ext_{i}(x: Int) -> Int ! Foreign\n"));
+    }
+    lib.push_str("}\nfn run() -> Int { 1 }\n");
+    t.write_native_pkg("p_ext_budget", &lib, &h, &c);
+    let (checked, _) = t.check_pkg_labels_off("p_ext_budget");
+
+    let full_b = Budget::unbounded();
+    let full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        full_b.clone(),
+    );
+    assert!(full.is_accepted(), "{full:?}");
+    let total = full_b.used();
+    let between = 40u64;
+    assert!(
+        total > between,
+        "expected extern summaries to push units past {between}, got {total}"
+    );
+    let at_full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(total),
+    );
+    assert!(at_full.is_accepted(), "{at_full:?}");
+    let cut = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(between),
+    );
+    assert!(cut.objections.is_empty());
+    assert_eq!(cut.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_charges_entry_throws() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // An entry error type carrying 32 function slots in its type argument:
+    // `check_entry_throws` instantiates `main`'s summary against the shared budget.
+    let fields = (0..32).map(|_| "() -> Int").collect::<Vec<_>>().join(", ");
+    let make_src = |name: &str| {
+        format!(
+            "type Boxed[t] = Boxed(t)\n\
+             impl Display[Boxed[t]] {{ fn display(x) {{ \"e\" }} }}\n\
+             fn {name}() -> Int ! {{Throw[Boxed[({fields})]]}} {{ 0 }}\n"
+        )
+    };
+    let check_units = |src: &str| {
+        let front = driver::load("wide_entry.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let b = Budget::unbounded();
+        let res = termination::check_with_budget(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+            b.clone(),
+        );
+        assert!(res.is_accepted(), "{res:?}");
+        (checked, b.used())
+    };
+    let (_, u_without) = check_units(&make_src("not_main"));
+    let (entry_checked, u_with) = check_units(&make_src("main"));
+    assert!(
+        u_with >= u_without + 32,
+        "expected check_entry_throws to add at least 32 units: without={u_without}, with={u_with}"
+    );
+    let at_full = termination::check_with_budget(
+        &entry_checked.resolved,
+        &entry_checked.typed,
+        &entry_checked.sources,
+        true,
+        Budget::new(u_with),
+    );
+    assert!(at_full.is_accepted(), "{at_full:?}");
+    let cut = termination::check_with_budget(
+        &entry_checked.resolved,
+        &entry_checked.typed,
+        &entry_checked.sources,
+        true,
+        Budget::new(u_without + 16),
+    );
+    assert!(cut.objections.is_empty());
+    assert_eq!(cut.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_charges_impl_where_clause_and_entry_goals() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    let fns = (0..16).map(|_| "() -> Int").collect::<Vec<_>>().join(", ");
+    let check_units = |src: &str| {
+        let front = driver::load("clause_budget.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let b = Budget::unbounded();
+        let res = termination::check_with_budget(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+            b.clone(),
+        );
+        assert!(res.is_accepted(), "{res:?}");
+        (checked, b.used())
+    };
+
+    // A method-free impl's `where` clause carries a wide function tuple and charges the
+    // shared pass budget inside `analyze_impl`'s `where`-clause block.
+    let impl_without = format!(
+        "trait Need[a] {{ fn need(x: a) -> Int }}\n\
+         trait Tag[a] {{}}\n\
+         type Boxed[a] = Boxed(a)\n\
+         impl Need[Boxed[({fns})]] {{ fn need(x) {{ 1 }} }}\n\
+         impl Tag[Int] {{}}\n"
+    );
+    let impl_with = format!(
+        "trait Need[a] {{ fn need(x: a) -> Int }}\n\
+         trait Tag[a] {{}}\n\
+         type Boxed[a] = Boxed(a)\n\
+         impl Need[Boxed[({fns})]] {{ fn need(x) {{ 1 }} }}\n\
+         impl Tag[Int] where Need[Boxed[({fns})]] {{}}\n"
+    );
+    let (_, u_impl_without) = check_units(&impl_without);
+    let (impl_checked, u_impl_with) = check_units(&impl_with);
+    assert!(
+        u_impl_with >= u_impl_without + 16,
+        "expected impl where clause to charge pass budget: without={u_impl_without}, with={u_impl_with}"
+    );
+    let at_impl = termination::check_with_budget(
+        &impl_checked.resolved,
+        &impl_checked.typed,
+        &impl_checked.sources,
+        true,
+        Budget::new(u_impl_with),
+    );
+    assert!(at_impl.is_accepted(), "{at_impl:?}");
+    let under_impl = termination::check_with_budget(
+        &impl_checked.resolved,
+        &impl_checked.typed,
+        &impl_checked.sources,
+        true,
+        Budget::new(u_impl_with - 1),
+    );
+    assert!(under_impl.objections.is_empty());
+    assert_eq!(under_impl.unsupported, vec![Unsupported::new("too_large", 1)]);
+
+    // An entry `main` with a `where` bound meets its entry goals against the shared pass budget.
+    let make_entry = |name: &str| {
+        format!(
+            "trait Need[a] {{ fn need(x: a) -> Int }}\n\
+             type Boxed[a] = Boxed(a)\n\
+             impl Need[Boxed[({fns})]] {{ fn need(x) {{ 1 }} }}\n\
+             fn {name}() -> Int where Need[Boxed[({fns})]] {{ 0 }}\n"
+        )
+    };
+    let (_, u_not_main) = check_units(&make_entry("not_main"));
+    let (entry_checked, u_main) = check_units(&make_entry("main"));
+    assert!(
+        u_main >= u_not_main + 16,
+        "expected check_entry_goals to charge pass budget: not_main={u_not_main}, main={u_main}"
+    );
+    let at_entry = termination::check_with_budget(
+        &entry_checked.resolved,
+        &entry_checked.typed,
+        &entry_checked.sources,
+        true,
+        Budget::new(u_main),
+    );
+    assert!(at_entry.is_accepted(), "{at_entry:?}");
+    let under_entry = termination::check_with_budget(
+        &entry_checked.resolved,
+        &entry_checked.typed,
+        &entry_checked.sources,
+        true,
+        Budget::new(u_main - 1),
+    );
+    assert!(under_entry.objections.is_empty());
+    assert_eq!(under_entry.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_too_large_in_check_proof_nets_propagates_as_stop() {
+    use ker::termination::goals::{check_proof_nets, GoalState};
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    let src = "\
+trait Tag[a] { fn tag(x: a) -> Int }
+impl Tag[() -> Int] { fn tag(f) { 1 } }
+impl Tag[Int] { fn tag(x) { 1 } }
+fn use_tag() -> Int { tag(1) }
+";
+    let front = driver::load("proof_net_stop.ker", src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    // A direct call to `check_proof_nets` with a spent budget returns `Err(too_large 1)`,
+    // not `goal_not_met`.
+    let mut state = GoalState::with_budget(&checked.resolved, &checked.typed, Budget::new(0));
+    let err = check_proof_nets(&checked.resolved, &checked.typed, &checked.sources, &mut state)
+        .unwrap_err();
+    assert_eq!(err, Unsupported::new("too_large", 1));
+
+    // Full pass run with a limit just below what the program needs also stops with only `too_large 1`.
+    let (full, run_b) =
+        termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+    assert!(full.is_accepted(), "{full:?}");
+    let under = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(run_b.used - 1),
+    );
+    assert!(under.objections.is_empty());
+    assert_eq!(under.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_too_large_in_effect_law_eq_check_reports_once_at_line_one() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    let src = "\
+type Boxed[a] = Boxed(a)
+type PlainTag = PlainTag(Int)
+impl Eq[Boxed[() -> Int]] { fn eq(a, b) { true } }
+impl Eq[PlainTag] { fn eq(a, b) { true } }
+effect Tick {
+  tick() -> Int
+  law first() { tick() } == { tick() }
+  law second() { tick() } == { tick() }
+}
+fn run(body: () -> a ! {Tick | e}) -> a ! e {
+  handle body() { tick() => resume(1) }
+}
+test laws Tick for run
+";
+    let front = driver::load("law_eq_stop.ker", src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    // Spending the budget inside the effect-law `Eq` check stops with one `too_large` at line 1
+    // rather than reporting one per law line.
+    let stop = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(0),
+    );
+    assert!(stop.objections.is_empty());
+    assert_eq!(stop.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_order_independence_in_effect_law_eq_and_proof_nets() {
+    use ker::termination::goals::{check_proof_nets, GoalState};
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // 1. `effect_law_eq_impls` checks `Eq` impls in canonical order so units and
+    //    midway-budget results agree regardless of impl definition order.
+    let law_tail = "\
+effect Tick {
+  tick() -> Int
+  law same() { tick() } == { tick() }
+}
+fn run(body: () -> a ! {Tick | e}) -> a ! e {
+  handle body() { tick() => resume(1) }
+}
+test laws Tick for run
+";
+    let imp_marked = "impl Eq[Boxed[() -> Int]] { fn eq(a, b) { true } }\n";
+    let imp_plain = "impl Eq[PlainTag] { fn eq(a, b) { true } }\n";
+    let types = "type Boxed[a] = Boxed(a)\ntype PlainTag = PlainTag(Int)\n";
+    let law_a = format!("{types}{imp_plain}{imp_marked}{law_tail}");
+    let law_b = format!("{types}{imp_marked}{imp_plain}{law_tail}");
+
+    let load = |src: &str| {
+        let front = driver::load("order.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        checked
+    };
+    let ca = load(&law_a);
+    let cb = load(&law_b);
+    let (ra, ba) = termination::check_with_units(&ca.resolved, &ca.typed, &ca.sources, true);
+    let (rb, bb) = termination::check_with_units(&cb.resolved, &cb.typed, &cb.sources, true);
+    assert_eq!(ba.used, bb.used, "effect-law Eq units differed across impl order");
+    let kinds_a: Vec<_> = ra.unsupported.iter().map(|u| u.kind).collect();
+    let kinds_b: Vec<_> = rb.unsupported.iter().map(|u| u.kind).collect();
+    assert_eq!(kinds_a, vec!["law_eq_fn_impl"]);
+    assert_eq!(kinds_a, kinds_b);
+
+    // At a midway budget equal to the single canonical-first impl's cost, both
+    // orders hit the marked impl first and return `law_eq_fn_impl` (neither `too_large`).
+    let mid_a = termination::check_with_budget(
+        &ca.resolved,
+        &ca.typed,
+        &ca.sources,
+        true,
+        Budget::new(ba.used),
+    );
+    let mid_b = termination::check_with_budget(
+        &cb.resolved,
+        &cb.typed,
+        &cb.sources,
+        true,
+        Budget::new(ba.used),
+    );
+    assert_eq!(
+        mid_a.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        vec!["law_eq_fn_impl"]
+    );
+    assert_eq!(
+        mid_b.unsupported.iter().map(|u| u.kind).collect::<Vec<_>>(),
+        vec!["law_eq_fn_impl"]
+    );
+
+    // 2. `check_proof_nets` visits proof entries in canonical order across
+    //    definition reorderings, both at full budget and at a midway budget.
+    let pn_hdr = "\
+trait Tag[a] { fn tag(x: a) -> Int }
+struct W0[a] { v: a }
+struct W1[a] { v: W0[a] }
+struct W2[a] { v: W1[a] }
+impl Tag[() -> Int] { fn tag(f) { 1 } }
+impl Tag[Int] { fn tag(x) { 1 } }
+impl Tag[W0[a]] where Tag[a] { fn tag(x) { 1 } }
+impl Tag[W1[a]] where Tag[W0[a]] { fn tag(x) { 1 } }
+impl Tag[W2[a]] where Tag[W1[a]] { fn tag(x) { 1 } }
+";
+    let fn_a = "fn a_use() -> Int { tag(W0 { v: 1 }) }\n";
+    let fn_z = "fn z_use() -> Int { tag(W2 { v: W1 { v: W0 { v: 1 } } }) }\n";
+    let pna = load(&format!("{pn_hdr}{fn_a}{fn_z}"));
+    let pnb = load(&format!("{pn_hdr}{fn_z}{fn_a}"));
+    let (rpa, bpa) = termination::check_with_units(&pna.resolved, &pna.typed, &pna.sources, true);
+    let (rpb, bpb) = termination::check_with_units(&pnb.resolved, &pnb.typed, &pnb.sources, true);
+    assert!(rpa.is_accepted() && rpb.is_accepted());
+    assert_eq!(bpa.used, bpb.used);
+
+    // Direct `check_proof_nets` at a midway budget gives identical results and unit counts.
+    let run_pn = |c: &ker::driver::Checked, lim: u64| {
+        let b = Budget::new(lim);
+        let mut st = GoalState::with_budget(&c.resolved, &c.typed, b.clone());
+        let res = check_proof_nets(&c.resolved, &c.typed, &c.sources, &mut st);
+        (res, b.used())
+    };
+    let (full_a, u_full_a) = run_pn(&pna, 1000);
+    let (full_b, u_full_b) = run_pn(&pnb, 1000);
+    assert_eq!(full_a, Ok(Vec::new()));
+    assert_eq!(full_b, Ok(Vec::new()));
+    assert_eq!(u_full_a, u_full_b);
+    let midway = u_full_a / 2;
+    let (cut_a, _) = run_pn(&pna, midway);
+    let (cut_b, _) = run_pn(&pnb, midway);
+    assert_eq!(cut_a, Err(Unsupported::new("too_large", 1)));
+    assert_eq!(cut_b, Err(Unsupported::new("too_large", 1)));
+}
+
+#[test]
+fn allocation_budget_enforces_byte_requested_and_peak_limits() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // A generated program with a `while false {}` seed and a chain of functions
+    // so both `requested` and `peak` bytes are substantial and measurable.
+    let mut src = String::from("total fn f0() -> Int { 1 }\n");
+    for i in 1..=20 {
+        src.push_str(&format!("total fn f{i}() -> Int {{ f{}() }}\n", i - 1));
+    }
+    src.push_str("total fn go() -> Int { while false {}; f20() }\n");
+    let front = driver::load("bytes_limit.ker", &src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let full_b = Budget::unbounded();
+    let full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        full_b.clone(),
+    );
+    assert!(full.unsupported.is_empty(), "{full:?}");
+    assert_eq!(owner_names(&full), vec!["go"]);
+    let req = full_b.requested();
+    let peak = full_b.peak();
+    assert!(req > 0 && peak > 0 && req >= peak, "req={req} peak={peak}");
+
+    // Bytes requested: just below gives only `too_large` at line 1; at limit gives the full answer.
+    let cut_req = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::with_byte_limits(u64::MAX, req - 1, u64::MAX),
+    );
+    assert!(cut_req.objections.is_empty(), "{cut_req:?}");
+    assert_eq!(cut_req.unsupported, vec![Unsupported::new("too_large", 1)]);
+
+    let ok_req = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::with_byte_limits(u64::MAX, req, u64::MAX),
+    );
+    assert_eq!(ok_req.unsupported, full.unsupported);
+    assert_eq!(owner_names(&ok_req), vec!["go"]);
+
+    // Peak live bytes: just below gives only `too_large` at line 1; at limit gives the full answer.
+    let cut_peak = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::with_byte_limits(u64::MAX, u64::MAX, peak - 1),
+    );
+    assert!(cut_peak.objections.is_empty(), "{cut_peak:?}");
+    assert_eq!(cut_peak.unsupported, vec![Unsupported::new("too_large", 1)]);
+
+    let ok_peak = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::with_byte_limits(u64::MAX, u64::MAX, peak),
+    );
+    assert_eq!(ok_peak.unsupported, full.unsupported);
+    assert_eq!(owner_names(&ok_peak), vec!["go"]);
+}
+
+#[test]
+fn allocation_byte_counts_are_repeatable_and_order_independent() {
+    use ker::termination::graph::Budget;
+
+    let d1 = "fn a(f: total () -> Int) -> Int { f() }\n";
+    let d2 = "fn b(f: total () -> Int) -> Int { a(f) + a(fn() { 1 }) }\n";
+    let d3 = "total fn c() -> Int { b(fn() { 1 }) }\n";
+
+    let measure = |src: &str| {
+        let front = driver::load("repeat.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let b1 = Budget::unbounded();
+        let r1 = termination::check_with_budget(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+            b1.clone(),
+        );
+        assert!(r1.is_accepted(), "{r1:?}");
+        let b2 = Budget::unbounded();
+        let r2 = termination::check_with_budget(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+            b2.clone(),
+        );
+        assert!(r2.is_accepted(), "{r2:?}");
+        // Two runs of the same program give identical requested and peak counts.
+        assert_eq!(b1.requested(), b2.requested());
+        assert_eq!(b1.peak(), b2.peak());
+        assert!(b1.requested() > 0 && b1.peak() > 0);
+        b1.requested()
+    };
+
+    let req_fwd = measure(&format!("{d1}{d2}{d3}"));
+    let req_rev = measure(&format!("{d3}{d2}{d1}"));
+    assert_eq!(req_fwd, req_rev, "requested bytes moved across definition orders");
+}
+
+#[test]
+fn allocation_meter_inactive_outside_pass_and_after_too_large() {
+    use ker::alloc_meter;
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    let wait_zero = |stage: &str| {
+        assert!(!alloc_meter::is_active_on_thread(), "meter still active on thread: {stage}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while alloc_meter::active_count() != 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(alloc_meter::active_count(), 0, "ACTIVE non-zero: {stage}");
+    };
+
+    wait_zero("before check");
+
+    let src = "fn f(x: total () -> Int) -> Int { x() }\ntotal fn g() -> Int { f(fn() { 1 }) }\n";
+    let front = driver::load("active.ker", src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let ok = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::unbounded(),
+    );
+    assert!(ok.is_accepted(), "{ok:?}");
+    wait_zero("after accepted check");
+
+    let stop = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::with_byte_limits(u64::MAX, 1, u64::MAX),
+    );
+    assert_eq!(stop.unsupported, vec![Unsupported::new("too_large", 1)]);
+    wait_zero("after too_large check");
+}
+
+#[test]
+fn allocation_meter_nested_count_restores_outer_numbers() {
+    use ker::alloc_meter::Count;
+
+    let outer = Count::begin();
+    let v_outer: Vec<u8> = vec![1u8; 4096];
+    std::hint::black_box(&v_outer);
+    let req_before = outer.requested();
+    let peak_before = outer.peak();
+    assert!(req_before >= 4096 && peak_before >= 4096);
+
+    {
+        let inner = Count::begin();
+        assert_eq!(inner.requested(), 0);
+        assert_eq!(inner.peak(), 0);
+        let v_inner: Vec<u8> = vec![2u8; 8192];
+        std::hint::black_box(&v_inner);
+        assert!(inner.requested() >= 8192);
+        assert!(inner.peak() >= 8192);
+        drop(v_inner);
+    }
+
+    assert_eq!(outer.requested(), req_before);
+    assert_eq!(outer.peak(), peak_before);
+    let v_outer2: Vec<u8> = vec![3u8; 2048];
+    std::hint::black_box(&v_outer2);
+    assert!(outer.requested() >= req_before + 2048);
+    drop(v_outer2);
+    drop(v_outer);
+    drop(outer);
+}
+
+#[test]
+fn allocation_meter_realloc_counts_new_size_and_live_delta() {
+    use ker::alloc_meter::Count;
+
+    let count = Count::begin();
+    let mut v: Vec<u8> = Vec::with_capacity(1024);
+    let cap0 = v.capacity() as u64;
+    assert_eq!(cap0, 1024);
+    assert_eq!(count.requested(), cap0);
+    assert_eq!(count.peak(), cap0);
+
+    // Growing via `realloc` adds the new size to `requested` and the positive
+    // delta to `live` (raising `peak` to `cap1`).
+    v.reserve_exact(4096);
+    let cap1 = v.capacity() as u64;
+    assert_eq!(cap1, 4096);
+    assert_eq!(count.requested(), cap0 + cap1);
+    assert_eq!(count.peak(), cap1);
+
+    // Shrinking via `realloc` adds the new (smaller) size to `requested` and
+    // subtracts the freed delta from `live`.
+    v.shrink_to(2048);
+    let cap2 = v.capacity() as u64;
+    assert_eq!(cap2, 2048);
+    assert_eq!(count.requested(), cap0 + cap1 + cap2);
+    assert_eq!(count.peak(), cap1);
+
+    // Allocating another 2048 bytes stays at `cap1` only if shrink lowered `live`.
+    let v2: Vec<u8> = Vec::with_capacity(2048);
+    std::hint::black_box(&v2);
+    assert_eq!(count.requested(), cap0 + cap1 + cap2 + 2048);
+    assert_eq!(count.peak(), cap1);
+
+    drop(v2);
+    drop(v);
+    drop(count);
+}
+
+#[test]
+fn handed_in_ancestry_distinguishes_one_level_two_levels_and_sibling() {
+    use ker::ast::NodeId;
+    use ker::span::{SourceId, Span};
+    use ker::termination::graph::SummaryOrigin;
+    use ker::termination::judge::OwnerKind;
+    use ker::termination::solve::NestedSinks;
+    use ker::termination::summary::Slot;
+    use ker::termination::walk::{CallableId, CallableRecord};
+
+    // Direct ancestry check on NestedSinks: root -> mid -> leaf, with sib beside mid.
+    let mut g = Graph::new();
+    let q_root_in = g.fresh();
+    let q_root_sink = g.fresh();
+    let q_mid_in = g.fresh();
+    let q_mid_sink = g.fresh();
+    let q_leaf_sink = g.fresh();
+    let q_sib_in = g.fresh();
+    let q_sib_sink = g.fresh();
+
+    let mk_rec = |id: usize, parent: Option<usize>, input: Option<QId>, sink: QId| CallableRecord {
+        id: CallableId(id),
+        origin: SummaryOrigin::Local(NodeId(id as u32)),
+        owner: OwnerKind::Lambda,
+        name_span: Span::DUMMY,
+        source: SourceId(0),
+        is_total: false,
+        interface: QTy::Plain,
+        slots: input
+            .into_iter()
+            .map(|q| Slot { q, gives: false, takes: true })
+            .collect(),
+        own: sink,
+        sink,
+        mark: 2,
+        own_params: Vec::new(),
+        goals: Vec::new(),
+        parent: parent.map(CallableId),
+        judge: false,
+        has_use: false,
+    };
+    let callables = vec![
+        mk_rec(0, None, Some(q_root_in), q_root_sink),
+        mk_rec(1, Some(0), Some(q_mid_in), q_mid_sink),
+        mk_rec(2, Some(1), None, q_leaf_sink),
+        mk_rec(3, Some(0), Some(q_sib_in), q_sib_sink),
+    ];
+    let sinks = NestedSinks::of_group(&callables, &g);
+    assert!(sinks.is_handed_in(CallableId(2), q_mid_in), "one level up");
+    assert!(sinks.is_handed_in(CallableId(2), q_root_in), "two levels up");
+    assert!(!sinks.is_handed_in(CallableId(2), q_sib_in), "sibling is not handed in");
+    assert!(!sinks.is_handed_in(CallableId(1), q_mid_in), "own input is not strictly enclosing");
+    assert!(!sinks.is_handed_in(CallableId(0), q_mid_in), "child input is not handed in");
+
+    // End-to-end: one level up, two levels up, and sibling through a mutable cell.
+    let (_, one_level) = check_labels_off("\
+fn outer(f: () -> Int) -> () -> Int {
+  total fn inner() -> Int { f() }
+  inner
+}
+fn make() -> () -> Int {
+  outer(fn() { while false {}; 1 })
+}
+total fn caller() -> Int {
+  let g = make()
+  g()
+}
+");
+    assert!(one_level.unsupported.is_empty(), "{:?}", one_level.unsupported);
+    assert!(
+        one_level.objections.iter().any(|o| o.owner_name() == "caller"),
+        "expected objection on caller (1 level up): {:?}",
+        one_level.objections
+    );
+
+    let (_, two_levels) = check_labels_off("\
+fn outer(f: () -> Int) -> () -> Int {
+  fn mid() -> () -> Int {
+    total fn inner() -> Int { f() }
+    inner
+  }
+  mid()
+}
+fn make() -> () -> Int {
+  outer(fn() { while false {}; 1 })
+}
+total fn caller() -> Int {
+  let g = make()
+  g()
+}
+");
+    assert!(two_levels.unsupported.is_empty(), "{:?}", two_levels.unsupported);
+    assert!(
+        two_levels.objections.iter().any(|o| o.owner_name() == "caller"),
+        "expected objection on caller (2 levels up): {:?}",
+        two_levels.objections
+    );
+
+    let (_, sibling) = check_labels_off("\
+fn outer() -> Int {
+  var cb: () -> Int = fn() { 1 }
+  fn set(f: () -> Int) {
+    cb = f
+  }
+  total fn inner() { cb() }
+  set(fn() { while false {}; 1 })
+  total fn caller() { inner() }
+  caller()
+}
+");
+    assert!(sibling.unsupported.is_empty(), "{:?}", sibling.unsupported);
+    assert!(
+        sibling.objections.iter().any(|o| o.owner_name() == "inner"),
+        "expected objection on inner (sibling sets captured cell): {:?}",
+        sibling.objections
+    );
+    assert!(
+        !sibling.objections.iter().any(|o| o.owner_name() == "caller"),
+        "sibling input must not be handed in to total inner's summary: {:?}",
+        sibling.objections
+    );
+}
+
+#[test]
+fn nesting_depth_scales_linearly_in_units_and_ancestry_table() {
+    use ker::ast::NodeId;
+    use ker::span::{SourceId, Span};
+    use ker::termination::graph::SummaryOrigin;
+    use ker::termination::judge::OwnerKind;
+    use ker::termination::solve::NestedSinks;
+    use ker::termination::summary::Slot;
+    use ker::termination::walk::{CallableId, CallableRecord};
+
+    // Build a chain of 300 nested callables, each taking one function input:
+    // the flat ancestry table has one slot per graph node, proportional to depth.
+    let make_chain_table_len = |depth: usize| -> usize {
+        let mut g = Graph::new();
+        let mut callables = Vec::with_capacity(depth);
+        for i in 0..depth {
+            let input = g.fresh();
+            let sink = g.fresh();
+            callables.push(CallableRecord {
+                id: CallableId(i),
+                origin: SummaryOrigin::Local(NodeId(i as u32)),
+                owner: OwnerKind::Lambda,
+                name_span: Span::DUMMY,
+                source: SourceId(0),
+                is_total: false,
+                interface: QTy::Plain,
+                slots: vec![Slot { q: input, gives: false, takes: true }],
+                own: sink,
+                sink,
+                mark: 2,
+                own_params: Vec::new(),
+                goals: Vec::new(),
+                parent: i.checked_sub(1).map(CallableId),
+                judge: false,
+                has_use: false,
+            });
+        }
+        let sinks = NestedSinks::of_group(&callables, &g);
+        assert!(sinks.is_handed_in(CallableId(depth - 1), callables[0].slots[0].q));
+        g.len() as usize
+    };
+    let len_100 = make_chain_table_len(100);
+    let len_300 = make_chain_table_len(300);
+    assert!(len_300 <= 3 * len_100 + 8, "ancestry table grew faster than depth: {len_100} -> {len_300}");
+
+    // Generated Ker program of 300 nested `with` callables that each hand in a function.
+    let gen_nested = |depth: usize| -> String {
+        let mut s = String::from(
+            "fn feed(f: () -> Int, k: (() -> Int) -> Int) -> Int { k(f) }\n\
+             fn run(f0: () -> Int) -> Int {\n",
+        );
+        for i in 1..=depth {
+            s.push_str(&format!("  with f{i} <- feed(f{})\n", i - 1));
+        }
+        s.push_str(&format!("  f{depth}()\n}}\n"));
+        s
+    };
+    let run_units = |depth: usize| -> (u64, u64) {
+        let src = gen_nested(depth);
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                let front = driver::load("nested.ker", &src, &driver::no_loader);
+                let checked = driver::check_labels_off(front);
+                assert!(checked.ok(), "{}", checked.render());
+                let (res, b) = termination::check_with_units(
+                    &checked.resolved,
+                    &checked.typed,
+                    &checked.sources,
+                    true,
+                );
+                assert!(res.is_accepted(), "{res:?}");
+                (b.used, b.requested)
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let (u100, b100) = run_units(100);
+    let (u300, b300) = run_units(300);
+    assert!(u300 <= 4 * u100, "units grew faster than depth: u100={u100} u300={u300}");
+    assert!(b300 <= 4 * b100, "bytes grew faster than depth: b100={b100} b300={b300}");
+}
+
+#[test]
+fn duplicate_edge_charges_flat_unit_independent_of_order() {
+    use ker::span::Span;
+    use ker::termination::graph::{EdgeWhy, Graph};
+
+    // One edge requested twice costs two units and is stored once.
+    let mut g = Graph::new();
+    let (a, b) = (g.fresh(), g.fresh());
+    let before = g.budget().used();
+    assert!(g.edge(a, b, EdgeWhy::Call(Span::DUMMY)));
+    assert!(!g.edge(a, b, EdgeWhy::Call(Span::DUMMY)));
+    assert_eq!(g.budget().used() - before, 2);
+    assert_eq!(g.edge_count(), 1);
+
+    // Requesting a duplicate after other edges from the same node costs the
+    // same regardless of which order the edges arrive in.
+    let mut g1 = Graph::new();
+    let (x1, y1, z1) = (g1.fresh(), g1.fresh(), g1.fresh());
+    let b1 = g1.budget().used();
+    assert!(g1.edge(x1, y1, EdgeWhy::Call(Span::DUMMY)));
+    assert!(g1.edge(x1, z1, EdgeWhy::Call(Span::DUMMY)));
+    assert!(!g1.edge(x1, y1, EdgeWhy::Call(Span::DUMMY)));
+    assert!(!g1.edge(x1, z1, EdgeWhy::Call(Span::DUMMY)));
+
+    let mut g2 = Graph::new();
+    let (x2, y2, z2) = (g2.fresh(), g2.fresh(), g2.fresh());
+    let b2 = g2.budget().used();
+    assert!(g2.edge(x2, z2, EdgeWhy::Call(Span::DUMMY)));
+    assert!(g2.edge(x2, y2, EdgeWhy::Call(Span::DUMMY)));
+    assert!(!g2.edge(x2, y2, EdgeWhy::Call(Span::DUMMY)));
+    assert!(!g2.edge(x2, z2, EdgeWhy::Call(Span::DUMMY)));
+
+    assert_eq!(g1.budget().used() - b1, 4);
+    assert_eq!(g2.budget().used() - b2, 4);
+    assert_eq!(g1.edge_count(), 2);
+    assert_eq!(g2.edge_count(), 2);
+}
+
+#[test]
+fn units_equal_across_definition_and_handler_clause_orders() {
+    let units_of = |src: &str| -> u64 {
+        let front = driver::load("order.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, b) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "{res:?}");
+        b.used
+    };
+
+    // Three definition orders for a nested-callable program.
+    let n_feed = "fn feed(f: () -> Int, k: (() -> Int) -> Int) -> Int { k(f) }\n";
+    let n_id = "fn id(f: () -> Int) -> () -> Int { f }\n";
+    let n_run = "\
+fn run(f0: () -> Int) -> Int {
+  with f1 <- feed(id(f0))
+  with f2 <- feed(id(f1))
+  with f3 <- feed(id(f2))
+  f3()
+}
+";
+    let nu0 = units_of(&format!("{n_feed}{n_id}{n_run}"));
+    let nu1 = units_of(&format!("{n_run}{n_feed}{n_id}"));
+    let nu2 = units_of(&format!("{n_id}{n_run}{n_feed}"));
+    assert_eq!([nu0, nu1, nu2], [nu0; 3], "nesting def order: {nu0} {nu1} {nu2}");
+
+    // Three definition orders for a function-bearing compound program.
+    let c_mk = "fn mk(f: () -> Int) -> { a: () -> Int, b: (Int, () -> Int) } { { a: f, b: (1, f) } }\n";
+    let c_use = "fn use_rec(r: { a: () -> Int, b: (Int, () -> Int) }) -> Int { (r.a)() + (r.b.1)() }\n";
+    let c_top = "fn top() -> Int { let r = mk(fn() { 1 }); use_rec(r) }\n";
+    let cu0 = units_of(&format!("{c_mk}{c_use}{c_top}"));
+    let cu1 = units_of(&format!("{c_top}{c_mk}{c_use}"));
+    let cu2 = units_of(&format!("{c_use}{c_top}{c_mk}"));
+    assert_eq!([cu0, cu1, cu2], [cu0; 3], "compound def order: {cu0} {cu1} {cu2}");
+
+    // Three orders of clauses in one `handle` where each clause asks for the
+    // same edges more than once (via `resume` and a shared local function).
+    let h_pre = "\
+effect E {
+  multi op1(x: Int) -> Int
+  multi op2(x: Int) -> Int
+  multi op3(x: Int) -> Int
+}
+fn use_e() -> Int ! {E} {
+  let a = op1(1)
+  let b = op2(a)
+  op3(b)
+}
+fn run(f: () -> Int) -> Int {
+  handle use_e() {
+";
+    let c1 = "    op1(x) => { let _ = f(); let a = resume(x); resume(a) }\n";
+    let c2 = "    op2(x) => { let _ = f(); let _ = f(); resume(x) }\n";
+    let c3 = "    op3(x) => { let a = resume(x); let _ = f(); resume(a) }\n";
+    let h_post = "  }\n}\n";
+    let hu0 = units_of(&format!("{h_pre}{c1}{c2}{c3}{h_post}"));
+    let hu1 = units_of(&format!("{h_pre}{c2}{c3}{c1}{h_post}"));
+    let hu2 = units_of(&format!("{h_pre}{c3}{c1}{c2}{h_post}"));
+    assert_eq!([hu0, hu1, hu2], [hu0; 3], "handler clause order: {hu0} {hu1} {hu2}");
+}
+
+#[test]
+fn shared_var_writer_and_reader_charge_equal_units_in_both_orders() {
+    let run = |src: &str| -> (bool, u64) {
+        let front = driver::load("var_order.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, b) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.unsupported.is_empty(), "{res:?}");
+        (res.is_accepted(), b.used)
+    };
+
+    // 1. Local functions sharing a `var` holding a function.
+    let w_def = "  fn writer(f: () -> Int) { cb = f; 0 }\n";
+    let r_def = "  fn reader() { cb() }\n";
+    let local_pair = |a: &str, b: &str, calls: usize| {
+        let mut s = String::from("fn one() -> Int { 1 }\nfn go() -> Int {\n  var cb: () -> Int = one\n");
+        s.push_str(a);
+        s.push_str(b);
+        for _ in 0..calls {
+            s.push_str("  let _ = writer(one)\n");
+        }
+        s.push_str("  reader()\n}\n");
+        s
+    };
+    let (a1, u1) = run(&local_pair(w_def, r_def, 1));
+    let (a2, u2) = run(&local_pair(r_def, w_def, 1));
+    assert_eq!((a1, u1), (a2, u2), "local fn order: ({a1},{u1}) vs ({a2},{u2})");
+
+    // 2. Writer called many times.
+    let (ma1, mu1) = run(&local_pair(w_def, r_def, 25));
+    let (ma2, mu2) = run(&local_pair(r_def, w_def, 25));
+    assert_eq!((ma1, mu1), (ma2, mu2), "many writer calls: ({ma1},{mu1}) vs ({ma2},{mu2})");
+
+    // 3. Clauses of one `handle` sharing a `var`.
+    let h_pre = "\
+effect RW {
+  put(f: () -> Int) -> Int
+  get() -> Int
+}
+fn one() -> Int { 1 }
+fn body() -> Int ! {RW} { let _ = put(one); get() }
+fn go() -> Int {
+  var cb: () -> Int = one
+  handle body() {
+";
+    let hc_w = "    put(f) => { cb = f; resume(0) }\n";
+    let hc_r = "    get() => { resume(cb()) }\n";
+    let h_post = "  }\n}\n";
+    let (ha1, hu1) = run(&format!("{h_pre}{hc_w}{hc_r}{h_post}"));
+    let (ha2, hu2) = run(&format!("{h_pre}{hc_r}{hc_w}{h_post}"));
+    assert_eq!((ha1, hu1), (ha2, hu2), "handle clauses: ({ha1},{hu1}) vs ({ha2},{hu2})");
+
+    // 4. Arms of one `match` sharing a `var` through local closures.
+    let m_pre = "fn one() -> Int { 1 }\nfn go(k: Int) -> Int {\n  var cb: () -> Int = one\n  match k {\n";
+    let ma_w = "    0 => { let w = fn(f: () -> Int) { cb = f; 0 }; w(one) },\n";
+    let ma_r = "    1 => { let r = fn() { cb() }; r() },\n";
+    let m_post = "    _ => 0\n  }\n}\n";
+    let (xa1, xu1) = run(&format!("{m_pre}{ma_w}{ma_r}{m_post}"));
+    let (xa2, xu2) = run(&format!("{m_pre}{ma_r}{ma_w}{m_post}"));
+    assert_eq!((xa1, xu1), (xa2, xu2), "match arms: ({xa1},{xu1}) vs ({xa2},{xu2})");
+}
+
+#[test]
+fn group_rounds_and_finished_graph_seed_pass_are_order_independent() {
+    let run = |src: &str| {
+        let front = driver::load("round_reach.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, b) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.unsupported.is_empty(), "{res:?}");
+        let objs: Vec<_> =
+            res.objections.iter().map(|o| (o.owner_name().to_string(), o.seed.kind, o.seed_line)).collect();
+        (objs, b.used)
+    };
+
+    // 1. Two local functions linked through shared `var`s with a loop seed and
+    //    many downstream uses charge equal units in both definition orders.
+    let make_local = |first: &str, second: &str| {
+        let mut s = String::from(
+            "fn one() -> Int { 1 }\n\
+             fn loopy() -> Int { while false {}; 1 }\n\
+             fn go() -> Int {\n\
+               var v3: () -> Int = one\n\
+               var v4: () -> Int = one\n\
+               fn pass(f: () -> Int) -> () -> Int { f }\n",
+        );
+        s.push_str(first);
+        s.push_str(second);
+        s.push_str("  v4 = relay(v3)\n  let r = feed(loopy)\n");
+        for i in 0..20 {
+            s.push_str(&format!("  var u{i}: () -> Int = r\n"));
+        }
+        s.push_str("  u0()\n}\n");
+        s
+    };
+    let fn_feed = "  fn feed(f: () -> Int) -> () -> Int { v3 = f; pass(v4) }\n";
+    let fn_relay = "  fn relay(g: () -> Int) -> () -> Int { g }\n";
+    let (lo1, lu1) = run(&make_local(fn_feed, fn_relay));
+    let (lo2, lu2) = run(&make_local(fn_relay, fn_feed));
+    assert_eq!((lo1, lu1), (lo2, lu2));
+
+    // 2. Same shape with the two bodies as clauses of one `handle`.
+    let make_handle = |first: &str, second: &str| {
+        let mut s = String::from(
+            "effect Flow {\n\
+               feed(f: () -> Int) -> () -> Int\n\
+               relay(g: () -> Int) -> () -> Int\n\
+             }\n\
+             fn one() -> Int { 1 }\n\
+             fn loopy() -> Int { while false {}; 1 }\n\
+             fn go() -> Int {\n\
+               var v3: () -> Int = one\n\
+               var v4: () -> Int = one\n\
+               fn pass(f: () -> Int) -> () -> Int { f }\n\
+               let r = handle {\n\
+                 let g = relay(v3)\n\
+                 v4 = g\n\
+                 feed(loopy)\n\
+               } {\n",
+        );
+        s.push_str(first);
+        s.push_str(second);
+        s.push_str("  }\n");
+        for i in 0..20 {
+            s.push_str(&format!("  var u{i}: () -> Int = r\n"));
+        }
+        s.push_str("  u0()\n}\n");
+        s
+    };
+    let hc_feed = "    feed(f) => { v3 = f; resume(pass(v4)) }\n";
+    let hc_relay = "    relay(g) => { resume(g) }\n";
+    let (ho1, hu1) = run(&make_handle(hc_feed, hc_relay));
+    let (ho2, hu2) = run(&make_handle(hc_relay, hc_feed));
+    assert_eq!((ho1, hu1), (ho2, hu2));
+
+    // 3. Same shape with the two bodies as arms of one `match`.
+    let make_match = |first: &str, second: &str| {
+        let mut s = String::from(
+            "fn one() -> Int { 1 }\n\
+             fn loopy() -> Int { while false {}; 1 }\n\
+             fn go(k: Int) -> Int {\n\
+               var v3: () -> Int = one\n\
+               var v4: () -> Int = one\n\
+               fn pass(f: () -> Int) -> () -> Int { f }\n\
+               let r = match k {\n",
+        );
+        s.push_str(first);
+        s.push_str(second);
+        s.push_str("    _ => one\n  }\n");
+        for i in 0..20 {
+            s.push_str(&format!("  var u{i}: () -> Int = r\n"));
+        }
+        s.push_str("  u0()\n}\n");
+        s
+    };
+    let ma_feed = "    0 => { let c = fn(f: () -> Int) { v3 = f; pass(v4) }; c(loopy) },\n";
+    let ma_relay = "    1 => { let e = fn(g: () -> Int) { g }; v4 = e(v3); one },\n";
+    let (mo1, mu1) = run(&make_match(ma_feed, ma_relay));
+    let (mo2, mu2) = run(&make_match(ma_relay, ma_feed));
+    assert_eq!((mo1, mu1), (mo2, mu2));
+
+    // 4. Two equally near loop seeds through local closures name the loop
+    //    written earlier in the file in both closure definition orders.
+    let tie_pre = "\
+fn loop_a() -> Int { while false {}; 1 }
+fn loop_b() -> Int { while false {}; 2 }
+fn one() -> Int { 1 }
+total fn run_it(f: total () -> Int) -> Int { f() }
+fn go() -> Int {
+  var cb = one
+";
+    let w_a = "  let wa = fn() { loop_a }\n";
+    let w_b = "  let wb = fn() { loop_b }\n";
+    let tie_post = "  cb = wa()\n  cb = wb()\n  run_it(cb)\n}\n";
+    let (to1, tu1) = run(&format!("{tie_pre}{w_a}{w_b}{tie_post}"));
+    let (to2, tu2) = run(&format!("{tie_pre}{w_b}{w_a}{tie_post}"));
+    assert_eq!(to1, vec![("go".to_string(), ker::termination::graph::SeedKind::While, 1)]);
+    assert_eq!((to1, tu1), (to2, tu2));
+}
+
+#[test]
+fn plain_compounds_collapse_to_plain_while_named_types_and_params_stay_nodes() {
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+    use ker::termination::graph::{Graph, QId};
+    use ker::termination::qty::{ERow, QArg, QArgs, QRow, QTy};
+    use ker::types::TyCon;
+
+    let mut g = Graph::new();
+    let mut plain_fields = BTreeMap::new();
+    plain_fields.insert(".a".to_string(), QTy::Plain);
+    plain_fields.insert(".b".to_string(), QTy::Plain);
+
+    // All-Plain tuple, array, and closed record collapse to `QTy::Plain`.
+    assert_eq!(QTy::tuple(vec![QTy::Plain, QTy::Plain], &mut g), QTy::Plain);
+    assert_eq!(QTy::array(QTy::Plain, &mut g), QTy::Plain);
+    assert_eq!(QTy::record(QRow { fields: plain_fields.clone(), tail: None }, &mut g), QTy::Plain);
+
+    // Open records, `Param`, and named `Con` types do not collapse.
+    let open_rec = QTy::record(QRow { fields: plain_fields, tail: Some(0) }, &mut g);
+    assert!(matches!(open_rec, QTy::Record(..)), "{open_rec:?}");
+    let param = QTy::param(0, &mut g);
+    assert!(matches!(param, QTy::Param(p) if p.index() == 0), "{param:?}");
+    let con = QTy::con(
+        TyCon::Cont,
+        QArgs { nodes: Rc::from([QArg::Ty(QTy::Plain)]), tys: Rc::from([]) },
+        &mut g,
+    );
+    assert!(matches!(con, QTy::Con(_)), "{con:?}");
+
+    // Compounds holding a non-Plain part (`Fn`, `Param`, or `Con`) do not collapse.
+    let fn_qty = QTy::fn_ty(Vec::new(), QTy::Plain, QId::FINISHES, Rc::new(ERow::default()));
+    for part in [fn_qty, param, con] {
+        assert!(matches!(QTy::tuple(vec![QTy::Plain, part.clone()], &mut g), QTy::Tuple(..)));
+        assert!(matches!(QTy::array(part.clone(), &mut g), QTy::Array(..)));
+        let mut fields = BTreeMap::new();
+        fields.insert(".a".to_string(), QTy::Plain);
+        fields.insert(".f".to_string(), part);
+        assert!(matches!(QTy::record(QRow { fields, tail: None }, &mut g), QTy::Record(..)));
+    }
+}
+
+#[test]
+fn plain_readers_check_the_inference_type() {
+    use ker::ast::ExprKind;
+    use ker::types::{Ty, TyCon};
+
+    type Mutator = fn(&mut driver::Checked);
+
+    fn replace_owner_tag_arg(checked: &mut driver::Checked, new_arg: Ty) {
+        let base_tr = checked.resolved.traits.iter().find(|tr| tr.name == "Base").unwrap().id;
+        let owner_imp = checked
+            .resolved
+            .impls
+            .iter()
+            .find(|i| i.trait_id == Some(base_tr))
+            .unwrap()
+            .id;
+        let head = checked.typed.impl_heads.get_mut(&owner_imp).unwrap();
+        let Ty::Fn(_, _, row) = &mut head.ty else { panic!("expected Fn head: {:?}", head.ty) };
+        let Ty::RowExt(_, args, _) = row.as_mut() else { panic!("expected RowExt: {row:?}") };
+        args[0] = new_arg;
+    }
+
+    let head_src = "\
+effect Tag[a] { tag(x: a) -> Int }
+trait Base[x] { type Out }
+trait Sub[x] : Base[x] { total fn f(v: x) -> Out }
+impl Base[() -> Int ! {Tag[(Int, Int)]}] { type Out = Int }
+impl Sub[() -> Int ! {Tag[(Int, Int)]}] { fn f(v) { 1 } }
+";
+
+    let mutate_index_base_to_dict: Mutator = |checked| {
+        let r = &checked.resolved;
+        let dict_tid = r.std_type("Dict").unwrap();
+        let d = r.defs.iter().find(|d| d.name == "f" && !r.modules[d.module].is_std()).unwrap();
+        let tail = r.fn_decl(d.id).unwrap().body.tail.as_ref().unwrap();
+        let ExprKind::Index(base, _) = &tail.kind else { panic!("expected Index") };
+        checked
+            .typed
+            .expr_types
+            .insert(base.id, Ty::Con(TyCon::Adt(dict_tid), vec![Ty::int(), Ty::int()]));
+    };
+    let mutate_owner_to_int: Mutator = |checked| replace_owner_tag_arg(checked, Ty::int());
+    let mutate_owner_to_empty_tuple: Mutator =
+        |checked| replace_owner_tag_arg(checked, Ty::Tuple(vec![]));
+
+    let rows: &[(&str, &str, Mutator, &str)] = &[
+        ("direct_index_plain_dict", "fn f(xs: Array[Int]) -> Int { xs[0] }\n", mutate_index_base_to_dict, "index_shape_mismatch"),
+        ("owner_head_primitive_vs_tuple", head_src, mutate_owner_to_int, "owner_head_shape_mismatch"),
+        ("owner_head_empty_tuple_vs_tuple", head_src, mutate_owner_to_empty_tuple, "owner_head_shape_mismatch"),
+    ];
+
+    for &(label, src, mutate, expected_kind) in rows {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let mut checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{label}: {}", checked.render());
+        let ok_res = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(ok_res.is_accepted(), "{label}: expected accepted, got {ok_res:?}");
+
+        mutate(&mut checked);
+        let bad_res = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+        let kinds: Vec<_> = bad_res.unsupported.iter().map(|u| u.kind).collect();
+        assert_eq!(kinds, vec![expected_kind], "{label}: got {bad_res:?}");
+    }
+}
+
+#[test]
+fn plain_compounds_destructured_in_total_fn_are_accepted() {
+    let src = "\
+total fn take_apart(
+    p: (Int, (Int, Int)),
+    xs: Array[Int],
+    ps: Array[(Int, Int)],
+    r: { a: Int, b: Int },
+) -> Int {
+    let (x, (y, z)) = p;
+    let p0 = p.0 + p.1.0 + p.1.1;
+    let { a, b } = r;
+    let r2 = { ..r, a: a + 1 };
+    let rsum = r.a + r.b + r2.a + b;
+    var ys = xs;
+    var total_sum = p0 + rsum;
+    if 0 < len(ys) {
+        ys[0] = x + y + z;
+        total_sum += ys[0]
+    };
+    for v in xs {
+        total_sum += v
+    };
+    for (k, v) in ps {
+        total_sum += k + v
+    };
+    total_sum
+}
+";
+    let (_, res) = check_labels_off(src);
+    assert!(res.is_accepted(), "expected accepted: {res:?}");
+}
+
+#[test]
+fn compounds_with_functions_hold_marks_across_positions() {
+    let pre = "fn spin() -> Int { while false {}; 1 }\nfn one() -> Int { 1 }\n";
+    let cases: &[(&str, &str)] = &[
+        // Tuple: pattern binding in `total fn`.
+        ("total fn t() -> Int { let (f, _) = (spin, 1); f() }\n",
+         "total fn t() -> Int { let (f, _) = (one, 1); f() }\n"),
+        // Tuple: projection into a `total` slot.
+        ("fn u() -> Int { let p = (1, spin); let g: total () -> Int = p.1; g() }\n",
+         "fn u() -> Int { let p = (1, one); let g: total () -> Int = p.1; g() }\n"),
+        // Array: direct indexing in `total fn`.
+        ("total fn t() -> Int { let xs = [spin]; xs[0]() }\n",
+         "total fn t() -> Int { let xs = [one]; xs[0]() }\n"),
+        // Array: `for` element in `total fn`.
+        ("total fn t() -> Int { var n = 0; for f in [spin] { n += f() }; n }\n",
+         "total fn t() -> Int { var n = 0; for f in [one] { n += f() }; n }\n"),
+        // Record: field projection in `total fn`.
+        ("total fn t() -> Int { let r = { a: 1, f: spin }; (r.f)() }\n",
+         "total fn t() -> Int { let r = { a: 1, f: one }; (r.f)() }\n"),
+        // Record: update and pattern into a `total` slot.
+        ("fn u() -> Int { let r = { a: 1, f: one }; let r2 = { ..r, f: spin }; let { f, .. } = r2; let g: total () -> Int = f; g() }\n",
+         "fn u() -> Int { let r = { a: 1, f: one }; let r2 = { ..r, f: one }; let { f, .. } = r2; let g: total () -> Int = f; g() }\n"),
+    ];
+    for (bad, good) in cases {
+        let owner = if bad.starts_with("total fn t") { "t" } else { "u" };
+        assert_objection(&format!("{pre}{bad}"), &[owner], Some(SeedKind::While));
+        let good_src = format!("{pre}{good}");
+        assert!(check_labels_off(&good_src).1.is_accepted(), "expected accepted for:\n{good_src}");
+    }
+}
+
+#[test]
 fn head_requiring_finishing_fn_checked_across_calls_bounds_values_and_groups() {
     let pre = "fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\n";
     for (body, owner) in [
@@ -11548,9 +14139,9 @@ fn goals_of_impls_and_supertraits() {
 
     for (src, owner, seed) in [
         ("fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\ntrait Sub[a] : Run[a] { total fn sub1(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\nimpl Sub[total () -> Int] { fn sub1(x) { 1 } }\nfn f(x: a) -> Int where Sub[a] { run(x) }\nfn u() -> Int { f(spin) }\n", "u", SeedKind::While),
-        ("fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\ntrait Sub[a] : Run[a] { total fn sub1(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\nimpl Sub[() -> Int] { fn sub1(x) { 1 } }\nfn f(x: a) -> Int where Sub[a] { run(x) }\nfn u() -> Int { f(spin) }\n", "u", SeedKind::WrittenFn),
+        ("fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\ntrait Sub[a] : Run[a] { total fn sub1(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\nimpl Sub[() -> Int] { fn sub1(x) { 1 } }\nfn f(x: a) -> Int where Sub[a] { run(x) }\nfn u() -> Int { f(spin) }\n", "u", SeedKind::While),
         ("fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\nimpl Run[Option[total () -> Int]] { fn run(x) { match x { Some(k) => k(), None => 0 } } }\nfn f(x: a) -> Int where Run[Option[a]] { run(Some(x)) }\nfn u() -> Int { f(spin) }\n", "u", SeedKind::While),
-        ("fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\ntrait Sub[a] : Run[a] { total fn sub1(x: a) -> Int { run(x) } }\nimpl Run[total () -> Int] { fn run(x) { x() } }\nimpl Sub[() -> Int] { }\nfn u() -> Int { sub1(spin) }\n", "u", SeedKind::WrittenFn),
+        ("fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\ntrait Sub[a] : Run[a] { total fn sub1(x: a) -> Int { run(x) } }\nimpl Run[total () -> Int] { fn run(x) { x() } }\nimpl Sub[() -> Int] { }\nfn u() -> Int { sub1(spin) }\n", "u", SeedKind::While),
         ("fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\ntrait Sub[a] : Run[a] { total fn sub1(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\nimpl Sub[() -> Int] { fn sub1(x) { run(x) } }\n", "Sub.sub1", SeedKind::WrittenFn),
     ] {
         assert_objection(src, &[owner], Some(seed));
@@ -12422,6 +15013,29 @@ type Boxed[t] = Boxed(t)
 impl Base[Boxed[() -> Int ! {Eff[Int], Eff[() -> Int]}]] { type Out = Int
   fn id(x) { 1 } }
 impl Sub[Boxed[() -> Int ! {Eff[() -> Int], Eff[Int]}]] { fn get(x) { 1 } }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected accepted, got {s:?}");
+}
+
+#[test]
+fn subtrait_impl_failing_effect_candidate_leaves_no_binding_behind() {
+    // A candidate label that binds a type variable at its first argument and
+    // fails at its second argument leaves no binding behind when matching the
+    // candidate that fits.
+    let src = "\
+effect Pair[a, b] { pair(x: a) -> b }
+trait Base[x] { type Out
+  total fn id(v: x) -> Int }
+trait Sub[x] : Base[x] { total fn get(v: x) -> Out }
+type Boxed[t] = Boxed(t)
+impl Base[Boxed[(() -> Int ! {Pair[t, Int], Pair[() -> Int, () -> Int]}, t)]] {
+  type Out = t
+  fn id(v) { 1 }
+}
+impl Sub[Boxed[(() -> Int ! {Pair[() -> Int, () -> Int], Pair[Int, Int]}, Int)]] {
+  fn get(v) { 1 }
+}
 ";
     let (_, s) = check_labels_off(src);
     assert!(s.is_accepted(), "expected accepted, got {s:?}");
@@ -13436,4 +16050,461 @@ fn each(xs: Bag) -> Int where Iterable[Bag, Item = total () -> Int] {
 
     let concrete_for_called = format!("{concrete_for}fn go() -> Int {{ each(Bag(0)) }}\n");
     assert_objection(&concrete_for_called, &["go"], Some(SeedKind::WrittenFn));
+}
+
+#[test]
+fn impl_index_matches_constructor_blanket_tuple_and_fn_heads() {
+    // Constructor heads, blanket variable heads, tuple heads, and function
+    // heads are all found through the indexed lookup in declaration order.
+    let src = "\
+trait Tag[a] { total fn tag(x: a) -> Int }
+trait Run[a] { total fn run(x: a) -> Int }
+type Boxed[a] = Boxed(a)
+impl Tag[Boxed[Int]] { fn tag(x) { 1 } }
+impl Tag[(Int, Int)] { fn tag(x) { 2 } }
+impl Run[total () -> Int] { fn run(f) { f() } }
+trait Blanket[a] { total fn blk(x: a) -> Int }
+impl Blanket[a] { fn blk(x) { 0 } }
+type Nest[a] = NLeaf(a) | NStep(Nest[(a, a)])
+type Wrap[t] = Wrap(t)
+impl Show[Wrap[total () -> Int]] { fn show(x) { let Wrap(f) = x; \"{f()}\" } }
+
+fn use_all(k: total () -> Int) -> Int {
+  tag(Boxed(1)) + tag((1, 2)) + run(k) + blk(Boxed(1)) + blk((1, 2))
+}
+fn use_nest(x: Nest[Wrap[total () -> Int]]) -> String { show(x) }
+";
+    let (checked, res) = check_labels_off(src);
+    assert!(checked.ok(), "{}", checked.render());
+    assert!(res.is_unsupported(), "expected Nest[Wrap[total () -> Int]] derived_fn_instance");
+    assert_eq!(res.unsupported[0].kind, "derived_fn_instance");
+
+    let ok_only = "\
+trait Tag[a] { total fn tag(x: a) -> Int }
+trait Run[a] { total fn run(x: a) -> Int }
+type Boxed[a] = Boxed(a)
+impl Tag[Boxed[Int]] { fn tag(x) { 1 } }
+impl Tag[(Int, Int)] { fn tag(x) { 2 } }
+impl Run[total () -> Int] { fn run(f) { f() } }
+trait Blanket[a] { total fn blk(x: a) -> Int }
+impl Blanket[a] { fn blk(x) { 0 } }
+fn use_all(k: total () -> Int) -> Int {
+  tag(Boxed(1)) + tag((1, 2)) + run(k) + blk(Boxed(1)) + blk((1, 2))
+}
+";
+    assert!(check_labels_off(ok_only).1.is_accepted());
+
+    let bad_only = "\
+trait Run[a] { total fn run(x: a) -> Int }
+impl Run[total () -> Int] { fn run(f) { f() } }
+fn use_bad(k: () -> Int) -> Int { run(k) }
+";
+    assert_objection(bad_only, &["use_bad"], Some(SeedKind::WrittenFn));
+}
+
+#[test]
+fn byte_and_unit_counts_are_repeatable_across_runs() {
+    // Env shape near a hash-table resize threshold with repeated local closures
+    // inserting and removing parameters from `BodyWalker::env`.
+    let mut env_src = String::from(
+        "fn ap(f: (Int, Int, Int, Int, Int, Int, Int, Int) -> Int) -> Int { f(1, 1, 1, 1, 1, 1, 1, 1) }\n\
+         fn go() -> Int {\n",
+    );
+    for i in 0..430 {
+        env_src.push_str(&format!("  let x{i} = {i}\n"));
+    }
+    for _ in 0..12 {
+        env_src.push_str("  let _ = ap(fn(a0, a1, a2, a3, a4, a5, a6, a7) { a0 })\n");
+    }
+    env_src.push_str("  0\n}\nfn main() -> Int { 0 }\n");
+
+    let handler_src = "\
+effect E1 { op1(x: Int) -> Int }
+effect E2 { op2(x: Int) -> Int }
+fn run_nested() -> Int {
+  handle {
+    handle { op1(op2(1)) } { op2(x) => resume(x + 1) }
+  } { op1(x) => resume(x + 1) }
+}
+fn main() -> Int { run_nested() }
+";
+
+    let record_src = "\
+fn use_rec(r: { a: total () -> Int, b: Int, c: Int }) -> Int { (r.a)() + r.b + r.c }
+fn go() -> Int { use_rec({ a: fn() { 1 }, b: 2, c: 3 }) }
+";
+
+    let assoc_src = "\
+trait Step[a] { type Out
+  total fn step(x: a) -> Out }
+fn chain(x0) {
+  let x1 = step(x0)
+  let x2 = step(x1)
+  let x3 = step(x2)
+  x3
+}
+fn main() -> Int { 0 }
+";
+
+    let cases: [(&str, &str); 4] = [
+        ("env_threshold", &env_src),
+        ("nested_handlers", handler_src),
+        ("written_record", record_src),
+        ("assoc_chain", assoc_src),
+    ];
+
+    for (name, src) in cases {
+        let run_once = || {
+            let front = driver::load("det.ker", src, &driver::no_loader);
+            let checked = driver::check_labels_off(front);
+            assert!(checked.ok(), "{name}: {}", checked.render());
+            let (res, run) =
+                termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+            assert!(res.is_accepted(), "{name}: {res:?}");
+            (run.used, run.requested, run.peak)
+        };
+        let first = run_once();
+        let second = run_once();
+        assert_eq!(
+            first, second,
+            "{name}: counts drifted between runs: first={first:?}, second={second:?}"
+        );
+    }
+}
+
+#[test]
+fn shared_var_two_nested_sinks_charge_equal_units_in_both_orders() {
+    // A callable `c` reaches its own sink in round 1 and a nested callable's
+    // sink in round 2 (order `cd`) or both in round 1 (order `dc`). Tracking
+    // `sent_to_must_finish` keeps `to_must_finish` from firing a second time.
+    let pre = "\
+fn one() -> Int { 1 }
+fn go() -> Int {
+  var v1 = one
+  var v2 = one
+";
+    let fn_c = "\
+  let c = fn(f) {
+    v1 = f
+    total fn inner1() -> Int { f() }
+    total fn inner2() -> Int { v2() }
+    inner1() + inner2()
+  }
+";
+    let fn_d = "\
+  let d = fn() { v1 }
+";
+    let post = "\
+  v2 = d()
+  let _ = c(one)
+  let _ = c(one)
+  let _ = c(one)
+  let _ = c(one)
+  let _ = c(one)
+  let _ = c(one)
+  0
+}
+";
+    let run = |src: &str| {
+        let front = driver::load("two_sinks.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "{res:?}");
+        run.used
+    };
+    let u_cd = run(&format!("{pre}{fn_c}{fn_d}{post}"));
+    let u_dc = run(&format!("{pre}{fn_d}{fn_c}{post}"));
+    assert_eq!(u_cd, u_dc, "expected equal units across callable orders: cd={u_cd}, dc={u_dc}");
+}
+
+#[test]
+fn allocation_budget_stops_early_in_scheme_goals_supertrait_loop() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // A deep supertrait chain whose expansion in `scheme_goals` allocates
+    // many `Goal`s; the `over_limit()` check inside the supertrait loop stops
+    // expansion well before the full chain is allocated.
+    let mut traits = String::from("trait T0[a] { total fn m0(x: a) -> Int }\n");
+    for i in 1..220 {
+        traits.push_str(&format!(
+            "trait T{i}[a] : T{}[a] {{ total fn m{i}(x: a) -> Int }}\n",
+            i - 1
+        ));
+    }
+    let baseline_src = format!("{traits}fn main() -> Int {{ 0 }}\n");
+    let written_src = format!(
+        "{traits}fn use_w(x: a) -> Int where T219[a] {{ 0 }}\nfn main() -> Int {{ 0 }}\n"
+    );
+    let inferred_src = format!(
+        "{traits}fn use_i(x1, x2, x3) -> Int {{ m219(x1) + m219(x2) + m219(x3) }}\nfn main() -> Int {{ 0 }}\n"
+    );
+
+    let measure = |src: &str, lim_req: u64| {
+        let front = driver::load("supers.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let b = Budget::with_byte_limits(u64::MAX, lim_req, u64::MAX);
+        let res = termination::check_with_budget(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+            b.clone(),
+        );
+        (res, b.requested())
+    };
+
+    let (base_res, base_req) = measure(&baseline_src, u64::MAX);
+    assert!(base_res.is_accepted());
+
+    for (label, src) in [("written", &written_src), ("inferred", &inferred_src)] {
+        let (full_res, full_req) = measure(src, u64::MAX);
+        assert!(full_res.is_accepted(), "{label}: {full_res:?}");
+        let delta = full_req.saturating_sub(base_req);
+        assert!(delta > 20_000, "{label}: expected supertrait expansion >20KB, delta={delta}");
+        let tight = base_req + delta / 4;
+        let (cut_res, cut_req) = measure(src, tight);
+        assert_eq!(
+            cut_res.unsupported,
+            vec![Unsupported::new("too_large", 1)],
+            "{label}: expected too_large"
+        );
+        assert!(
+            cut_req < base_req + delta * 3 / 4,
+            "{label}: expected early stop in supertrait loop (base={base_req}, full={full_req}, tight={tight}, cut={cut_req})"
+        );
+    }
+}
+
+#[test]
+fn allocation_budget_final_read_catches_late_allocations() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // Many objections ensure `out.objections.sort_by` allocates after the
+    // interior `pass.budget.over_limit()` check, so setting `limit_requested`
+    // to `full - 1` relies on the final read in `check_with_budget`.
+    let mut src = String::new();
+    for i in 0..48 {
+        src.push_str(&format!("total fn f{i:02}() -> Int {{ while false {{}}; {i} }}\n"));
+    }
+    let front = driver::load("late_alloc.ker", &src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let full_b = Budget::unbounded();
+    let full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        full_b.clone(),
+    );
+    assert_eq!(full.objections.len(), 48);
+    let full_req = full_b.requested();
+
+    let cut = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::with_byte_limits(u64::MAX, full_req - 1, u64::MAX),
+    );
+    assert!(cut.objections.is_empty(), "{cut:?}");
+    assert_eq!(cut.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn supertraits_scope_bounds_handler_depth_and_nested_sinks_are_bounded() {
+    use ker::ids::TraitId;
+    use ker::termination::goals::ScopeBounds;
+    use ker::termination::solve::NestedSinks;
+    use ker::termination::walk::CallableId;
+    use ker::types::Ty;
+
+    // 1. `ScopeBounds` push, lookup, and truncate keep counts accurate.
+    let mut sb = ScopeBounds::default();
+    let k1 = (TraitId(1), Ty::int());
+    let k2 = (TraitId(2), Ty::bool());
+    sb.extend_slice(&[k1.clone(), k2.clone()]);
+    assert!(sb.contains(&k1) && sb.contains(&k2));
+    let mark = sb.len();
+    sb.extend_slice(std::slice::from_ref(&k1));
+    assert!(sb.contains(&k1));
+    sb.truncate(mark);
+    assert!(sb.contains(&k1) && sb.contains(&k2));
+    sb.truncate(0);
+    assert!(!sb.contains(&k1) && !sb.contains(&k2));
+
+    // 2. `NestedSinks::is_nested` binary search over many callables sharing one sink.
+    let mut g = Graph::new();
+    let shared_sink = g.fresh();
+    let other_sink = g.fresh();
+    let mut callables = vec![(None, shared_sink)];
+    for i in 1..=20 {
+        callables.push((Some(CallableId(i - 1)), shared_sink));
+    }
+    callables.push((Some(CallableId(10)), other_sink));
+    let sinks = NestedSinks::new(&callables, g.len() as usize);
+    assert!(sinks.is_nested(CallableId(0), shared_sink));
+    assert!(sinks.is_nested(CallableId(0), other_sink));
+    assert!(sinks.is_nested(CallableId(10), other_sink));
+    assert!(!sinks.is_nested(CallableId(11), other_sink));
+    assert!(sinks.is_nested(CallableId(20), shared_sink));
+
+    // 3. Supertrait expansion charges units proportionally to chain length.
+    let super_units = |depth: usize| {
+        let mut src = String::from("trait S0[a] { total fn f0(x: a) -> Int }\n");
+        for i in 1..depth {
+            src.push_str(&format!(
+                "trait S{i}[a] : S{}[a] {{ total fn f{i}(x: a) -> Int }}\n",
+                i - 1
+            ));
+        }
+        src.push_str(&format!(
+            "fn go(x: a) -> Int where S{}[a] {{ 0 }}\nfn main() -> Int {{ 0 }}\n",
+            depth - 1
+        ));
+        let front = driver::load("sup.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "{res:?}");
+        run.used
+    };
+    let u_small = super_units(10);
+    let u_large = super_units(60);
+    assert!(
+        u_large >= u_small + 100,
+        "expected supertrait expansion to charge units: small={u_small}, large={u_large}"
+    );
+
+    // 4. Loop-site enclosing handler indexing charges per enclosing handler.
+    let handle_units = |depth: usize| {
+        let mut src = String::new();
+        for i in 0..depth {
+            src.push_str(&format!("effect E{i} {{ op{i}() -> Int }}\n"));
+        }
+        src.push_str("fn go() -> Int {\n");
+        for _ in 0..depth {
+            src.push_str("  handle {\n");
+        }
+        src.push_str("    while false {}; while false {}; while false {}; 0\n");
+        for i in (0..depth).rev() {
+            src.push_str(&format!("  }} {{ op{i}() => resume(0) }}\n"));
+        }
+        src.push_str("}\nfn main() -> Int { go() }\n");
+        let front = driver::load("hdl.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "{res:?}");
+        run.used
+    };
+    let h_small = handle_units(2);
+    let h_large = handle_units(12);
+    assert!(
+        h_large > h_small + 30,
+        "expected enclosing handler walk per loop site to charge units: small={h_small}, large={h_large}"
+    );
+}
+
+#[test]
+fn instantiation_past_the_byte_limits_stops_before_allocating() {
+    use ker::alloc_meter::Count;
+    use ker::termination::goals::instantiate_ty_checked;
+    use ker::termination::graph::Budget;
+    use ker::termination::qty::zonk_ty;
+    use ker::types::Ty;
+
+    // `instantiate_ty_checked` estimates the instantiated type's node count
+    // through `Typed.subst` before calling `Ty::instantiate`, stopping without
+    // allocating when the result would pass the pass's byte limits, and
+    // returning the unchecked zonked result with no unit charged when it fits.
+    let front = driver::load("tiny.ker", "fn main() -> Int { 0 }\n", &driver::no_loader);
+    let mut checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let nodes = termination::typed_type_nodes(&checked.typed);
+    let make_budget = || {
+        Budget::with_byte_limits(
+            termination::unit_limit(nodes),
+            termination::bytes_requested_limit(nodes),
+            termination::bytes_live_limit(nodes),
+        )
+    };
+    const ONE_MB: u64 = 1024 * 1024;
+
+    // Oversized instantiation stops before allocating, leaving live and peak
+    // bytes below 1 MB above where they stood before the call.
+    let big_ty = Ty::Tuple(vec![Ty::Gen(0); 1_000]);
+    let big_arg = Ty::Tuple(vec![Ty::int(); 1_000]);
+    let big_args = vec![big_arg.clone()];
+    {
+        let budget = make_budget();
+        let meter = Count::begin();
+        let out = instantiate_ty_checked(&checked.typed, &big_ty, &big_args, &budget);
+        let live_after = meter.live();
+        let peak_during = meter.peak();
+        assert!(out.is_none());
+        assert!(budget.over_limit());
+        assert!(
+            live_after < ONE_MB && peak_during < ONE_MB,
+            "expected live ({live_after}) and peak ({peak_during}) below 1 MB"
+        );
+        drop(meter);
+    }
+
+    // Small instantiation returns the unchecked zonked result, stays within
+    // the budget, and charges no units.
+    let small_ty = Ty::Tuple(vec![Ty::Gen(0); 10]);
+    let small_arg = Ty::Tuple(vec![Ty::int(); 10]);
+    let small_args = vec![small_arg.clone()];
+    let expected_small = zonk_ty(&checked.typed, &small_ty.instantiate(&small_args));
+    {
+        let budget = make_budget();
+        let out = instantiate_ty_checked(&checked.typed, &small_ty, &small_args, &budget);
+        assert_eq!(out, Some(expected_small.clone()));
+        assert!(!budget.over_limit());
+        assert_eq!(budget.used(), 0);
+    }
+
+    // Bound variables in `Subst` are followed when counting nodes and zonking:
+    // the oversized argument behind a variable still stops before allocating,
+    // and the small argument behind a variable still matches unchecked zonking.
+    let big_var = checked.typed.subst.fresh_ty();
+    checked.typed.subst.unify(&big_var, &big_arg).unwrap();
+    let big_var_args = vec![big_var];
+    {
+        let budget = make_budget();
+        let meter = Count::begin();
+        let out = instantiate_ty_checked(&checked.typed, &big_ty, &big_var_args, &budget);
+        let live_after = meter.live();
+        let peak_during = meter.peak();
+        assert!(out.is_none());
+        assert!(budget.over_limit());
+        assert!(
+            live_after < ONE_MB && peak_during < ONE_MB,
+            "expected bound-var live ({live_after}) and peak ({peak_during}) below 1 MB"
+        );
+        drop(meter);
+    }
+
+    let small_var = checked.typed.subst.fresh_ty();
+    checked.typed.subst.unify(&small_var, &small_arg).unwrap();
+    let small_var_args = vec![small_var];
+    let expected_small_var = zonk_ty(&checked.typed, &small_ty.instantiate(&small_var_args));
+    assert_eq!(expected_small_var, expected_small);
+    {
+        let budget = make_budget();
+        let out = instantiate_ty_checked(&checked.typed, &small_ty, &small_var_args, &budget);
+        assert_eq!(out, Some(expected_small_var));
+        assert!(!budget.over_limit());
+        assert_eq!(budget.used(), 0);
+    }
 }

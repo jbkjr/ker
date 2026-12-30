@@ -9,23 +9,26 @@ use std::rc::Rc;
 
 use crate::ast::{ItemKind, NodeId, TypeExpr};
 use crate::ids::{ImplId, TraitId, TypeId};
-use crate::infer::payload::hides_contents;
+use crate::infer::payload::{hides_contents, Payload, Step};
 use crate::infer::{
-    answer, assoc_gives, builtin_assoc, builtin_instance, on_parts, shows_with, ty_eq_norm,
-    with_supers, Answer, By, ParamFlow, Reach, SiteProof, Typed, WhereKey, WrittenBound,
-    WrittenTy, MAX_GOAL_STEPS,
+    answer, assoc_gives, builtin_assoc, builtin_instance, is_derived_answer, on_parts, shows_with,
+    ty_eq_norm, with_supers, Answer, By, ParamFlow, Reach, SiteProof, Typed, WhereKey,
+    WrittenBound, WrittenTy, MAX_GOAL_STEPS,
 };
 use crate::resolve::{Resolved, UseAt};
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{Kind, Pred, Scheme, Ty, TyCon};
 
-use super::graph::{EdgeWhy, Graph, QId};
+use super::graph::{Budget, EdgeWhy, Graph, QId};
 use super::qty::{
     declared_field_with_ty, identity, qualify_args, qualify_ty, zonk_ty, ArgsOf, Dir, QArg, QArgs,
-    QTy, QualCtx, UseArgs,
+    QTy, QualCtx, SlotMap, UseArgs,
 };
 use super::sub::sub;
-use super::{is_library_def, is_library_module, Unsupported};
+use super::{
+    impl_order_key, is_library_def, is_library_module, module_key, scheme_goal_order_key,
+    Unsupported,
+};
 
 /// A trait that must hold of a type at a use. `at` is the type as it stands
 /// there; `assoc` gives, for each associated type of `tr` that the scheme
@@ -42,40 +45,170 @@ pub struct Goal {
     pub written_carries: bool,
 }
 
+/// Resolve leading `Ty::Var` indirections in `subst`.
+#[inline]
+fn resolve_head<'a>(subst: &'a crate::types::Subst, mut ty: &'a Ty) -> &'a Ty {
+    while let Ty::Var(v) = ty {
+        match subst.var_binding(*v) {
+            Some(b) => ty = b,
+            None => break,
+        }
+    }
+    ty
+}
+
+/// Count the `Ty` nodes in `ty` (following `subst`) without allocating copies.
+fn count_ty_nodes_resolved(subst: &crate::types::Subst, ty: &Ty) -> u64 {
+    let root = resolve_head(subst, ty);
+    match root {
+        Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::RowEmpty | Ty::Error => return 1,
+        Ty::Con(_, args) | Ty::Tuple(args) if args.is_empty() => return 1,
+        _ => {}
+    }
+    let mut total = 0u64;
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        let cur = resolve_head(subst, cur);
+        total = total.saturating_add(1);
+        match cur {
+            Ty::Con(_, args) | Ty::Tuple(args) => stack.extend(args.iter()),
+            Ty::Fn(ps, ret, row) => {
+                stack.extend(ps.iter());
+                stack.push(ret);
+                stack.push(row);
+            }
+            Ty::Record(row) => stack.push(row),
+            Ty::RowExt(_, args, rest) => {
+                stack.extend(args.iter());
+                stack.push(rest);
+            }
+            Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::RowEmpty | Ty::Error => {}
+        }
+    }
+    total
+}
+
+/// Count the `Ty` nodes that `ty.instantiate(args)` followed by `zonk_ty` will
+/// build, without allocating the result. Each referenced `args[i]` is counted
+/// at most once, without sizing any table to `args.len()`.
+fn instantiated_ty_nodes(subst: &crate::types::Subst, ty: &Ty, args: &[Ty]) -> u64 {
+    let root = resolve_head(subst, ty);
+    match root {
+        Ty::Gen(i) => {
+            return args
+                .get(*i as usize)
+                .map_or(1, |arg| count_ty_nodes_resolved(subst, arg));
+        }
+        Ty::Var(_) | Ty::Rigid(_) | Ty::RowEmpty | Ty::Error => return 1,
+        Ty::Con(_, a) | Ty::Tuple(a) if a.is_empty() => return 1,
+        _ => {}
+    }
+    let mut arg_sizes: Option<HashMap<u32, u64>> = None;
+    let mut total = 0u64;
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        let cur = resolve_head(subst, cur);
+        match cur {
+            Ty::Gen(i) => {
+                let n = if let Some(arg) = args.get(*i as usize) {
+                    let cache = arg_sizes.get_or_insert_with(HashMap::new);
+                    if let Some(&cached) = cache.get(i) {
+                        cached
+                    } else {
+                        let s = count_ty_nodes_resolved(subst, arg);
+                        cache.insert(*i, s);
+                        s
+                    }
+                } else {
+                    1
+                };
+                total = total.saturating_add(n);
+            }
+            Ty::Con(_, a) | Ty::Tuple(a) => {
+                total = total.saturating_add(1);
+                stack.extend(a.iter());
+            }
+            Ty::Fn(ps, ret, row) => {
+                total = total.saturating_add(1);
+                stack.extend(ps.iter());
+                stack.push(ret);
+                stack.push(row);
+            }
+            Ty::Record(row) => {
+                total = total.saturating_add(1);
+                stack.push(row);
+            }
+            Ty::RowExt(_, a, rest) => {
+                total = total.saturating_add(1);
+                stack.extend(a.iter());
+                stack.push(rest);
+            }
+            Ty::Var(_) | Ty::Rigid(_) | Ty::RowEmpty | Ty::Error => {
+                total = total.saturating_add(1);
+            }
+        }
+    }
+    total
+}
+
+/// Instantiate `ty` with `args` and zonk through `t.subst`, pre-checking the
+/// minimum byte size against `budget` before building the result. Charges no
+/// units; returns `None` (marking `budget` spent) if the allocation would pass
+/// either byte limit.
+pub fn instantiate_ty_checked(t: &Typed, ty: &Ty, args: &[Ty], budget: &Budget) -> Option<Ty> {
+    if budget.has_byte_limits() && !args.is_empty() {
+        let nodes = instantiated_ty_nodes(&t.subst, ty, args);
+        let min_bytes = nodes.saturating_mul(std::mem::size_of::<Ty>() as u64);
+        if !budget.reserve_bytes(min_bytes) {
+            return None;
+        }
+    }
+    let inst = if args.is_empty() { ty.clone() } else { ty.instantiate(args) };
+    Some(zonk_ty(t, &inst))
+}
+
 impl Goal {
     /// Collect every qualifier node carried by this goal with `Dir::Both`
     /// (both given and taken by the callable's interface).
-    pub fn collect_slots(&self, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
-        self.at.collect_slots(Dir::Both, param_flow, out);
+    pub fn collect_slots_from(
+        &self,
+        min_q: u32,
+        param_flow: &[Vec<ParamFlow>],
+        out: &mut Vec<(QId, Dir)>,
+    ) {
+        self.at.collect_slots_from(min_q, Dir::Both, param_flow, out);
         for (_, _, q) in &self.assoc {
-            q.collect_slots(Dir::Both, param_flow, out);
+            q.collect_slots_from(min_q, Dir::Both, param_flow, out);
         }
     }
 
     /// Instantiate this goal for one copy of a callable using the copy's
     /// `slot_map`, `use_args`, and recorded instantiation type arguments.
+    #[allow(clippy::too_many_arguments)]
     pub fn instantiate(
         &self,
-        slot_map: &HashMap<QId, QId>,
+        slot_map: &SlotMap,
         use_args: &UseArgs,
         owned_params: &[(u32, Kind)],
         inst_args: &[Ty],
         t: &Typed,
         line: usize,
+        g: &mut Graph,
     ) -> Result<Goal, Unsupported> {
-        let inst_ty = |ty: &Ty| {
-            let instantiated =
-                if inst_args.is_empty() { ty.clone() } else { ty.instantiate(inst_args) };
-            zonk_ty(t, &instantiated)
-        };
-        let ty = inst_ty(&self.ty);
-        let at = self.at.instantiate(slot_map, use_args, owned_params, line)?;
+        if !g.budget().step() {
+            return Err(Unsupported::new("too_large", 1));
+        }
+        let ty = instantiate_ty_checked(t, &self.ty, inst_args, g.budget())
+            .ok_or_else(|| Unsupported::new("too_large", 1))?;
+        let at = self.at.instantiate(slot_map, use_args, owned_params, line, g)?;
         let mut assoc = Vec::with_capacity(self.assoc.len());
         for (name, aty, aq) in &self.assoc {
+            let inst_aty = instantiate_ty_checked(t, aty, inst_args, g.budget())
+                .ok_or_else(|| Unsupported::new("too_large", 1))?;
             assoc.push((
                 name.clone(),
-                inst_ty(aty),
-                aq.instantiate(slot_map, use_args, owned_params, line)?,
+                inst_aty,
+                aq.instantiate(slot_map, use_args, owned_params, line, g)?,
             ));
         }
         Ok(Goal { tr: self.tr, ty, at, assoc, written_carries: self.written_carries })
@@ -104,6 +237,47 @@ pub struct Clause<'a> {
 pub struct SchemeGoals {
     pub scheme: Vec<Goal>,
     pub unproved: Vec<Goal>,
+}
+
+/// Indexed stack of trait bounds currently in scope, supporting O(1)
+/// membership lookup in [`goal_proved_in_scope`] and O(k) push/truncate on
+/// callable entry and exit without removing map entries.
+#[derive(Clone, Debug, Default)]
+pub struct ScopeBounds {
+    entries: Vec<(TraitId, Ty)>,
+    counts: HashMap<(TraitId, Ty), usize>,
+}
+
+impl ScopeBounds {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn extend_slice(&mut self, bounds: &[(TraitId, Ty)]) {
+        self.entries.reserve(bounds.len());
+        for entry in bounds {
+            self.entries.push(entry.clone());
+            *self.counts.entry(entry.clone()).or_insert(0) += 1;
+        }
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        while self.entries.len() > len {
+            if let Some(entry) = self.entries.pop() {
+                if let Some(c) = self.counts.get_mut(&entry) {
+                    *c = c.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    pub fn contains(&self, key: &(TraitId, Ty)) -> bool {
+        self.counts.get(key).copied().unwrap_or(0) > 0
+    }
 }
 
 /// One frame of enclosing `where`-clause goals in body-variable space, indexed
@@ -154,6 +328,40 @@ fn innermost_matching_frame<'a>(
     })
 }
 
+/// Same as [`innermost_matching_frame`], charging `budget` once per enclosing
+/// frame inspected past the first and once per bucket collision checked past
+/// the first.
+fn innermost_matching_frame_charged<'a>(
+    frames: &'a [BoundFrame],
+    tr: TraitId,
+    ty: &Ty,
+    budget: &Budget,
+) -> Result<Option<Vec<&'a Goal>>, Unsupported> {
+    let key = (tr, identity(ty));
+    for (frame_idx, frame) in frames.iter().rev().enumerate() {
+        if frame_idx > 0 && !budget.step() {
+            return Err(Unsupported::new("too_large", 1));
+        }
+        let Some(indices) = frame.index.get(&key) else {
+            continue;
+        };
+        let mut matches = Vec::new();
+        for (pos, &i) in indices.iter().enumerate() {
+            if pos > 0 && !budget.step() {
+                return Err(Unsupported::new("too_large", 1));
+            }
+            let goal = &frame.goals[i];
+            if ty_eq_norm(&goal.ty, ty) {
+                matches.push(goal);
+            }
+        }
+        if !matches.is_empty() {
+            return Ok(Some(matches));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether any frame in `frames` holds a bound matching `(tr, ty)` modulo row
 /// label order (`ty_eq_norm`).
 pub fn has_matching_frame(frames: &[BoundFrame], tr: TraitId, ty: &Ty) -> bool {
@@ -190,15 +398,19 @@ pub struct GoalState {
     /// Maximum number of goal steps permitted in one goal-meeting or
     /// unseen-impl search.
     limit: usize,
-    /// Cached answers of unseen-impl reachability per `(tr, ty, proved)`.
+    /// Shared allocation budget for the pass run.
+    budget: Budget,
+    /// Cached answers of unseen-impl reachability per `(tr, ty, proved)` with
+    /// variables renamed in order of first occurrence. Bounded by `budget.limit()`
+    /// because each miss charges at least one unit in [`search_marked_impls`]
+    /// and entries are inserted only while `!budget.over_limit()`.
     marked_cache: HashMap<(TraitId, Ty, bool), Result<bool, &'static str>>,
-    /// Cached answers of [`standin_may_run_marked_impl`] per `(tr, ty)`; no
-    /// `proved` flag is needed because a stand-in impl's bounds are never proved.
+    /// Cached answers of [`standin_may_run_marked_impl`] per `(tr, ty)` with
+    /// variables renamed in order of first occurrence; no `proved` flag is
+    /// needed because a stand-in impl's bounds are never proved. Bounded by
+    /// `budget.limit()` because each query corresponds to a goal popped in
+    /// [`meet_goals`] and entries are inserted only while `!budget.over_limit()`.
     standin_marked_cache: HashMap<(TraitId, Ty), Result<bool, &'static str>>,
-    /// `(tr, ty)` pairs already known to be answered by `Answer::Derived`,
-    /// avoiding repeated reachability walks inside [`answer`] during
-    /// [`meet_goals`].
-    derived_answers: HashSet<(TraitId, Ty)>,
     /// For each proof site met during the walk, the impls linked for it and
     /// the source location of the use that met it.
     pub met_proofs: HashMap<(NodeId, UseAt), MetProof>,
@@ -206,12 +418,21 @@ pub struct GoalState {
 
 impl GoalState {
     pub fn new(r: &Resolved, t: &Typed) -> Self {
-        Self::with_limit(r, t, MAX_GOAL_STEPS)
+        Self::build(r, t, MAX_GOAL_STEPS, Budget::unbounded())
+    }
+
+    /// Build a [`GoalState`] sharing `budget` with the pass run.
+    pub fn with_budget(r: &Resolved, t: &Typed, budget: Budget) -> Self {
+        Self::build(r, t, MAX_GOAL_STEPS, budget)
     }
 
     /// Build a [`GoalState`] with an explicit goal-step limit (used by unit
     /// tests of `bound_goal_limit`).
     pub fn with_limit(r: &Resolved, t: &Typed, limit: usize) -> Self {
+        Self::build(r, t, limit, Budget::unbounded())
+    }
+
+    fn build(r: &Resolved, t: &Typed, limit: usize, budget: Budget) -> Self {
         let mut marked_impls = HashSet::new();
         for imp in &r.impls {
             if is_library_module(&r.modules[imp.module]) {
@@ -226,9 +447,9 @@ impl GoalState {
         Self {
             marked_impls,
             limit,
+            budget,
             marked_cache: HashMap::new(),
             standin_marked_cache: HashMap::new(),
-            derived_answers: HashSet::new(),
             met_proofs: HashMap::new(),
         }
     }
@@ -269,41 +490,138 @@ impl GoalState {
             return Ok(false);
         }
         let ty_z = zonk_ty(t, ty);
-        let key = (tr, ty_z.clone(), proved);
+        let key = (tr, rename_type_vars(&ty_z), proved);
         if let Some(&cached) = self.marked_cache.get(&key) {
             return cached;
         }
-        let res = search_marked_impls(
-            r,
-            t,
-            &self.marked_impls,
-            VecDeque::from([(tr, ty_z, proved)]),
-            self.limit,
-        );
-        self.marked_cache.insert(key, res);
+        let res = search_marked_impls(r, t, &self.marked_impls, VecDeque::from([(tr, ty_z, proved)]), self.limit, &self.budget);
+        if !self.budget.over_limit() { self.marked_cache.insert(key, res); }
         res
     }
 
     /// Ask whether a stand-in impl may answer `(tr, ty)` in place of `ans`
-    /// once more is known about the type or the trait, caching per `(tr, ty)`.
+    /// once more is known about the type or the trait, caching per `(tr, ty)`
+    /// with variables renamed in order of first occurrence.
     fn standin_may_run_marked(
         &mut self,
         r: &Resolved,
         t: &Typed,
         tr: TraitId,
         ty: &Ty,
-        ans: &Answer,
+        ans: AnswerKind,
     ) -> Result<bool, &'static str> {
         if self.marked_impls.is_empty() {
             return Ok(false);
         }
-        let key = (tr, ty.clone());
+        let key = (tr, rename_type_vars(ty));
         if let Some(&cached) = self.standin_marked_cache.get(&key) {
             return cached;
         }
-        let res = standin_may_run_marked_impl(r, t, &self.marked_impls, tr, ty, ans, self.limit);
-        self.standin_marked_cache.insert(key, res);
+        let res = standin_may_run_marked_impl(r, t, &self.marked_impls, tr, ty, ans, self.limit, &self.budget);
+        if !self.budget.over_limit() { self.standin_marked_cache.insert(key, res); }
         res
+    }
+}
+
+/// Rename `Var`, `Rigid`, and `Gen` variables in `ty` to `0, 1, ...` in order
+/// of first occurrence while keeping each variant distinct.
+///
+/// Used only as a cache key for [`GoalState::marked_cache`] and
+/// [`GoalState::standin_marked_cache`]: the input type is already zonked
+/// through `Typed::subst` (so every remaining `Var` is unbound, and `Rigid` /
+/// `Gen` are never bound there), and every check in `search_marked_impls` and
+/// `standin_may_run_marked_impl` depends only on variable variant and variable
+/// equality within the type, never on numeric variable IDs.
+fn rename_type_vars(ty: &Ty) -> Ty {
+    let mut vars: Vec<u32> = Vec::new();
+    let mut rigids: Vec<u32> = Vec::new();
+    let mut gens: Vec<u32> = Vec::new();
+    let index_of = |list: &mut Vec<u32>, id: u32| -> u32 {
+        if let Some(pos) = list.iter().position(|&x| x == id) {
+            pos as u32
+        } else {
+            let pos = list.len() as u32;
+            list.push(id);
+            pos
+        }
+    };
+    ty.map_vars(&mut |t| match t {
+        Ty::Var(v) => Some(Ty::Var(index_of(&mut vars, *v))),
+        Ty::Rigid(v) => Some(Ty::Rigid(index_of(&mut rigids, *v))),
+        Ty::Gen(v) => Some(Ty::Gen(index_of(&mut gens, *v))),
+        _ => None,
+    })
+}
+
+/// Walk the payload of a derived structural instance `(field_tr, ty)` once,
+/// charging `budget` one unit per visited node and leaving immediately if the
+/// budget runs out.
+///
+/// Collects the same `subs` and `unknown` data types as [`answer`]'s derived
+/// branch, and (when `var_adts` is `Some`) every inner data type reached with
+/// a variable.
+#[allow(clippy::too_many_arguments)]
+fn walk_derived_payload(
+    r: &Resolved,
+    t: &Typed,
+    field_tr: TraitId,
+    ty: &Ty,
+    budget: &Budget,
+    subs: &mut Vec<(TraitId, Ty)>,
+    unknown: &mut HashSet<TypeId>,
+    mut var_adts: Option<&mut HashSet<TypeId>>,
+) -> Result<(), &'static str> {
+    let decls = t.decls(r);
+    let mut w = Payload::new(ty.clone(), ());
+    while let Some(n) = w.next() {
+        if !budget.step() {
+            return Err("too_large");
+        }
+        if n.effect_row {
+            w.step(decls, &n, Step::Over);
+            continue;
+        }
+        if n.approx {
+            if let Ty::Con(TyCon::Adt(u), _) = n.ty {
+                unknown.insert(u);
+            }
+            w.step(decls, &n, Step::Into);
+            continue;
+        }
+        let is_explicit = n.ty != *ty
+            && matches!(n.ty, Ty::Con(TyCon::Adt(_), _))
+            && t.explicit_instance(r, field_tr, &n.ty).is_some();
+        if matches!(n.ty, Ty::Var(_) | Ty::Rigid(_)) || is_explicit {
+            subs.push((field_tr, n.ty.clone()));
+        }
+        if let Some(ref mut adts) = var_adts {
+            if n.ty != *ty && ty_has_var(&n.ty) {
+                if let Ty::Con(TyCon::Adt(u), _) = n.ty {
+                    adts.insert(u);
+                }
+            }
+        }
+        w.step(decls, &n, if is_explicit { Step::Over } else { Step::Into });
+    }
+    Ok(())
+}
+
+/// Which kind of instance answered a goal, without the derived instance's
+/// collected inner impls and goals.
+#[derive(Clone, Copy)]
+enum AnswerKind {
+    Impl(ImplId),
+    Builtin,
+    Derived,
+}
+
+impl AnswerKind {
+    fn of(ans: &Answer) -> Self {
+        match ans {
+            Answer::Impl(imp, _) => Self::Impl(*imp),
+            Answer::Builtin(_) => Self::Builtin,
+            Answer::Derived(..) => Self::Derived,
+        }
     }
 }
 
@@ -343,9 +661,15 @@ struct SchemeGoalEntry<'a> {
     assoc: Option<(&'a str, &'a Ty)>,
 }
 
-/// List every goal a scheme asks for: its bounds, its trait predicates, and
-/// the owners and equations of its associated-type predicates.
-fn scheme_goal_entries(sc: &Scheme) -> impl Iterator<Item = SchemeGoalEntry<'_>> {
+/// List every goal a scheme asks for in canonical order: its bounds, its trait
+/// predicates, and the owners and equations of its associated-type predicates,
+/// sorted by `(trait module, trait name, canonical subject type, assoc name,
+/// canonical assoc value)` via [`scheme_goal_order_key`].
+fn scheme_goal_entries<'a>(
+    r: &Resolved,
+    t: &Typed,
+    sc: &'a Scheme,
+) -> Vec<SchemeGoalEntry<'a>> {
     let bounds = sc.bounds.iter().map(|(tr, bty)| SchemeGoalEntry {
         tr: *tr,
         subject: bty,
@@ -365,14 +689,24 @@ fn scheme_goal_entries(sc: &Scheme) -> impl Iterator<Item = SchemeGoalEntry<'_>>
         | Pred::Send(_)
         | Pred::Data(_) => None,
     });
-    bounds.chain(preds)
+    let mut entries: Vec<SchemeGoalEntry<'a>> = bounds.chain(preds).collect();
+    if entries.len() > 1 {
+        let key_of = scheme_goal_order_key(r, t, sc);
+        let mut keyed: Vec<_> = entries
+            .into_iter()
+            .map(|e| (key_of(e.tr, e.subject, e.assoc), e))
+            .collect();
+        keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
+        entries = keyed.into_iter().map(|(_, e)| e).collect();
+    }
+    entries
 }
 
 /// Whether a scheme's own bounds or equations name a function type or an
 /// effect-row argument before any argument of a use is put in, with types
 /// settled through `Typed.subst`.
 pub fn names_fn_in_bounds(r: &Resolved, t: &Typed, sc: &Scheme) -> bool {
-    scheme_goal_entries(sc).any(|entry| {
+    scheme_goal_entries(r, t, sc).into_iter().any(|entry| {
         ty_carries_fn(r, t, entry.subject)
             || entry.assoc.is_some_and(|(_, val)| ty_carries_fn(r, t, val))
     })
@@ -445,19 +779,29 @@ fn link_duplicate_goals(
     ctx: &QualCtx<'_>,
     g: &mut Graph,
 ) -> Result<(), Unsupported> {
-    let mut buckets: HashMap<(TraitId, Ty), Vec<usize>> = HashMap::new();
+    let mut bucket_index: HashMap<(TraitId, Ty), usize> = HashMap::new();
+    let mut buckets: Vec<Vec<usize>> = Vec::new();
     for (i, (goal, wty)) in goals.iter().zip(written_tys).enumerate() {
         for pos_a in 0..goal.assoc.len() {
             let (na, ta, qa) = &goal.assoc[pos_a];
             for (nb, tb, qb) in &goal.assoc[pos_a + 1..] {
+                if !g.budget().step() {
+                    return Err(Unsupported::new("too_large", 1));
+                }
                 if na == nb && ty_eq_norm(ta, tb) && (qa.contains_fn() || qb.contains_fn()) {
                     link_both(qa, qb, ctx, g)?;
                 }
             }
         }
-        buckets.entry(clause_goal_key(goal.tr, wty)).or_default().push(i);
+        let key = clause_goal_key(goal.tr, wty);
+        let idx = *bucket_index.entry(key).or_insert_with(|| {
+            let idx = buckets.len();
+            buckets.push(Vec::new());
+            idx
+        });
+        buckets[idx].push(i);
     }
-    for indices in buckets.values() {
+    for indices in &buckets {
         if indices.len() < 2 {
             continue;
         }
@@ -465,6 +809,9 @@ fn link_duplicate_goals(
             let idx_a = indices[pos_a];
             let a = &goals[idx_a];
             for &idx_b in &indices[pos_a + 1..] {
+                if !g.budget().step() {
+                    return Err(Unsupported::new("too_large", 1));
+                }
                 if !ty_eq_norm(&written_tys[idx_a], &written_tys[idx_b]) {
                     continue;
                 }
@@ -474,6 +821,9 @@ fn link_duplicate_goals(
                 }
                 for (na, ta, qa) in &a.assoc {
                     for (nb, tb, qb) in &b.assoc {
+                        if !g.budget().step() {
+                            return Err(Unsupported::new("too_large", 1));
+                        }
                         if na == nb
                             && ty_eq_norm(ta, tb)
                             && (qa.contains_fn() || qb.contains_fn())
@@ -559,7 +909,7 @@ pub fn scheme_goals(
     let mut sc_bound_buckets: HashMap<(TraitId, Ty), Vec<Ty>> = HashMap::new();
     let mut sc_eq_buckets: EqBuckets<'_> = HashMap::new();
     if let Some(sc) = clause.scheme {
-        for entry in scheme_goal_entries(sc) {
+        for entry in scheme_goal_entries(ctx.r, ctx.t, sc) {
             let subj = zonk_ty(ctx.t, entry.subject);
             let key = (entry.tr, identity(&subj));
             match entry.assoc {
@@ -647,6 +997,9 @@ pub fn scheme_goals(
         };
         let start = target.len();
         for s in with_supers(ctx.r, wb.tr) {
+            if !g.budget().step() {
+                return Err(Unsupported::new("too_large", 1));
+            }
             let pos = target.len();
             target.push(Goal {
                 tr: s,
@@ -677,6 +1030,9 @@ pub fn scheme_goals(
             } else {
                 let mut owner_pos = None;
                 for s in with_supers(ctx.r, owner) {
+                    if !g.budget().step() {
+                        return Err(Unsupported::new("too_large", 1));
+                    }
                     let pos = target.len();
                     target.push(Goal {
                         tr: s,
@@ -726,14 +1082,24 @@ pub fn scheme_goals(
         let find_scheme_goal = |buckets: &HashMap<(TraitId, Ty), Vec<usize>>,
                                 written_tys: &[Ty],
                                 tr: TraitId,
-                                written_ty: &Ty|
-         -> Option<usize> {
-            buckets.get(&clause_goal_key(tr, written_ty))?.iter().copied().find(|&pos| {
-                ty_eq_norm(&written_tys[pos], written_ty)
-            })
+                                written_ty: &Ty,
+                                budget: &Budget|
+         -> Result<Option<usize>, Unsupported> {
+            let Some(indices) = buckets.get(&clause_goal_key(tr, written_ty)) else {
+                return Ok(None);
+            };
+            for (k, &pos) in indices.iter().enumerate() {
+                if k > 0 && !budget.step() {
+                    return Err(Unsupported::new("too_large", 1));
+                }
+                if ty_eq_norm(&written_tys[pos], written_ty) {
+                    return Ok(Some(pos));
+                }
+            }
+            Ok(None)
         };
 
-        for entry in scheme_goal_entries(sc) {
+        for entry in scheme_goal_entries(ctx.r, ctx.t, sc) {
             let bty_z = zonk_ty(ctx.t, entry.subject);
             let bty_key = clause_goal_key(entry.tr, &bty_z);
             match entry.assoc {
@@ -747,8 +1113,14 @@ pub fn scheme_goals(
                     if ty_carries_fn(ctx.r, ctx.t, &bty_z) {
                         return Err(Unsupported::new("bound_fn_type", ctx.line));
                     }
-                    if find_scheme_goal(&scheme_buckets, &scheme_written, entry.tr, &bty_z)
-                        .is_some()
+                    if find_scheme_goal(
+                        &scheme_buckets,
+                        &scheme_written,
+                        entry.tr,
+                        &bty_z,
+                        g.budget(),
+                    )?
+                    .is_some()
                     {
                         continue;
                     }
@@ -756,7 +1128,18 @@ pub fn scheme_goals(
                     let bty_qual = to_qual_ty(&bty_z, ctx.t);
                     let at = qualify_goal_ty(&bty_qual, None, sc_kinds, ctx, g)?;
                     for s in with_supers(ctx.r, entry.tr) {
-                        if find_scheme_goal(&scheme_buckets, &scheme_written, s, &bty_z).is_none() {
+                        if !g.budget().step() {
+                            return Err(Unsupported::new("too_large", 1));
+                        }
+                        if find_scheme_goal(
+                            &scheme_buckets,
+                            &scheme_written,
+                            s,
+                            &bty_z,
+                            g.budget(),
+                        )?
+                        .is_none()
+                        {
                             let pos = scheme_out.len();
                             scheme_out.push(Goal {
                                 tr: s,
@@ -790,9 +1173,13 @@ pub fn scheme_goals(
                     let val_q = qualify_goal_ty(&val_qual, None, sc_kinds, ctx, g)?;
                     let val_goal_ty = to_goal_ty(&val_z, ctx.t);
                     let triple = (name.to_string(), val_goal_ty, val_q);
-                    if let Some(pos) =
-                        find_scheme_goal(&scheme_buckets, &scheme_written, entry.tr, &bty_z)
-                    {
+                    if let Some(pos) = find_scheme_goal(
+                        &scheme_buckets,
+                        &scheme_written,
+                        entry.tr,
+                        &bty_z,
+                        g.budget(),
+                    )? {
                         scheme_out[pos].assoc.push(triple);
                         continue;
                     }
@@ -801,9 +1188,16 @@ pub fn scheme_goals(
                     let at = qualify_goal_ty(&bty_qual, None, sc_kinds, ctx, g)?;
                     let mut own_pos = 0;
                     for s in with_supers(ctx.r, entry.tr) {
-                        let pos = if let Some(p) =
-                            find_scheme_goal(&scheme_buckets, &scheme_written, s, &bty_z)
-                        {
+                        if !g.budget().step() {
+                            return Err(Unsupported::new("too_large", 1));
+                        }
+                        let pos = if let Some(p) = find_scheme_goal(
+                            &scheme_buckets,
+                            &scheme_written,
+                            s,
+                            &bty_z,
+                            g.budget(),
+                        )? {
                             p
                         } else {
                             let p = scheme_out.len();
@@ -930,18 +1324,26 @@ pub fn read_impl_assoc(
 /// read back with `at`'s own arguments as `decl_args`.
 fn builtin_template(ty: &Ty, at: &QTy) -> Option<(Ty, QArgs)> {
     match (ty, at) {
-        (Ty::Con(TyCon::Array, ty_args), QTy::Array(elem)) if ty_args.len() == 1 => {
+        (Ty::Con(TyCon::Array, ty_args), QTy::Array(a)) if ty_args.len() == 1 => {
             let qargs = QArgs {
-                nodes: vec![QArg::Ty((**elem).clone())],
+                nodes: Rc::from([QArg::Ty(a.elem().clone())]),
                 tys: Rc::from([identity(&ty_args[0])]),
             };
             Some((Ty::Con(TyCon::Array, vec![Ty::Gen(0)]), qargs))
         }
-        (Ty::Con(con, ty_args), QTy::Con { con: qcon, args })
-            if con == qcon && ty_args.len() == args.nodes.len() =>
+        // `Plain` arm: reads `ty` as `TyCon::Array`; other shapes return `None` (`builtin_goal_mismatch`).
+        (Ty::Con(TyCon::Array, ty_args), QTy::Plain) if ty_args.len() == 1 => {
+            let qargs = QArgs {
+                nodes: Rc::from([QArg::Ty(QTy::Plain)]),
+                tys: Rc::from([identity(&ty_args[0])]),
+            };
+            Some((Ty::Con(TyCon::Array, vec![Ty::Gen(0)]), qargs))
+        }
+        (Ty::Con(con, ty_args), QTy::Con(c))
+            if *con == c.con() && ty_args.len() == c.args().nodes.len() =>
         {
             let gens = (0..ty_args.len() as u32).map(Ty::Gen).collect();
-            Some((Ty::Con(*con, gens), args.clone()))
+            Some((Ty::Con(*con, gens), c.args().clone()))
         }
         _ => None,
     }
@@ -1098,9 +1500,10 @@ fn derived_parts(
         written_carries: false,
     };
     match (ty, at) {
-        (Ty::Con(TyCon::Adt(tid), ty_args), QTy::Con { con: TyCon::Adt(qtid), args: qargs })
-            if tid == qtid && ty_args.len() == qargs.nodes.len() =>
+        (Ty::Con(TyCon::Adt(tid), ty_args), QTy::Con(c))
+            if c.con() == TyCon::Adt(*tid) && ty_args.len() == c.args().nodes.len() =>
         {
+            let qargs = c.args();
             if ctx.t.nested_types.contains_key(tid) {
                 return Err(Unsupported::new("derived_fn_instance", ctx.line));
             }
@@ -1120,27 +1523,31 @@ fn derived_parts(
                     let (declared, field_ty) = declared_field_with_ty(ctor, i, qargs, &field_ctx, g)?;
                     let mut slots = Vec::new();
                     declared.collect_slots(Dir::Forward, &ctx.t.param_flow, &mut slots);
-                    let mut copy = HashMap::new();
+                    let mut copy = SlotMap::new();
                     for (q, _) in slots {
                         // Keep nodes from the use's arguments shared so a
                         // self-containing type reaches the same key in `opened`.
-                        if q.0 >= before {
-                            copy.entry(q).or_insert_with(|| g.fresh());
+                        if q.0 >= before && !copy.contains_key(&q) {
+                            let fresh = g.fresh();
+                            if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
+                            copy.insert(q, fresh);
                         }
                     }
-                    let part = declared.instantiate(&copy, &UseArgs::default(), &[], ctx.line)?;
+                    let part = declared.instantiate(&copy, &UseArgs::default(), &[], ctx.line, g)?;
                     sub(&declared, &part, dir, &ctx.t.param_flow, EdgeWhy::WrittenMark(ctx.span), g)
                         .map_err(|kind| Unsupported::new(kind, ctx.line))?;
                     out.push(part_goal(zonk_ty(ctx.t, &field_ty.instantiate(ty_args)), part));
                 }
             }
             if hides_contents(ti) {
-                for ((arg_ty, qarg), kind) in ty_args.iter().zip(&qargs.nodes).zip(&ti.param_kinds) {
+                for ((arg_ty, qarg), kind) in
+                    ty_args.iter().zip(qargs.nodes.iter()).zip(&ti.param_kinds)
+                {
                     match (kind, qarg) {
                         (Kind::Type, QArg::Ty(q)) => out.push(part_goal(zonk_ty(ctx.t, arg_ty), q.clone())),
                         (Kind::RecordRow, QArg::RecordRow(qrow)) => out.push(part_goal(
                             Ty::Record(Box::new(zonk_ty(ctx.t, arg_ty))),
-                            QTy::Record(Rc::new(qrow.clone())),
+                            QTy::record(qrow.clone(), g),
                         )),
                         (Kind::EffectRow, QArg::EffectRow(..)) => {}
                         _ => return Err(Unsupported::new("derived_goal_mismatch", ctx.line)),
@@ -1149,33 +1556,46 @@ fn derived_parts(
             }
             Ok(out)
         }
-        (Ty::Tuple(items), QTy::Tuple(qitems)) if items.len() == qitems.len() => {
-            for (item_ty, item_q) in items.iter().zip(qitems) {
+        (Ty::Tuple(items), QTy::Tuple(t)) if items.len() == t.items().len() => {
+            for (item_ty, item_q) in items.iter().zip(t.items()) {
                 out.push(part_goal(zonk_ty(ctx.t, item_ty), item_q.clone()));
             }
             Ok(out)
         }
-        (Ty::Con(TyCon::Array, ty_args), QTy::Array(qelem)) if ty_args.len() == 1 => {
-            out.push(part_goal(zonk_ty(ctx.t, &ty_args[0]), (**qelem).clone()));
+        // `Plain` arm: reads `ty` as a non-empty `Ty::Tuple`; empty/other shapes report `derived_fn_instance`/`derived_goal_mismatch`.
+        (Ty::Tuple(items), QTy::Plain) if !items.is_empty() => {
+            for item_ty in items {
+                out.push(part_goal(zonk_ty(ctx.t, item_ty), QTy::Plain));
+            }
             Ok(out)
         }
-        (Ty::Con(TyCon::Tensor, ty_args), QTy::Con { con: TyCon::Tensor, args: qargs })
-            if ty_args.len() == qargs.nodes.len() =>
+        (Ty::Con(TyCon::Array, ty_args), QTy::Array(a)) if ty_args.len() == 1 => {
+            out.push(part_goal(zonk_ty(ctx.t, &ty_args[0]), a.elem().clone()));
+            Ok(out)
+        }
+        // `Plain` arm: reads `ty` as 1-arg `TyCon::Array`; other shapes report `derived_goal_mismatch`.
+        (Ty::Con(TyCon::Array, ty_args), QTy::Plain) if ty_args.len() == 1 => {
+            out.push(part_goal(zonk_ty(ctx.t, &ty_args[0]), QTy::Plain));
+            Ok(out)
+        }
+        (Ty::Con(TyCon::Tensor, ty_args), QTy::Con(c))
+            if c.con() == TyCon::Tensor && ty_args.len() == c.args().nodes.len() =>
         {
             if let Some(elem_ty) = ty_args.first() {
-                let Some(QArg::Ty(qelem)) = qargs.nodes.first() else {
+                let Some(QArg::Ty(qelem)) = c.args().nodes.first() else {
                     return Err(Unsupported::new("derived_goal_mismatch", ctx.line));
                 };
                 out.push(part_goal(zonk_ty(ctx.t, elem_ty), qelem.clone()));
             }
             Ok(out)
         }
-        (Ty::Con(TyCon::DynFin, ty_args), QTy::Con { con: TyCon::DynFin, args: qargs })
-            if ty_args.len() == qargs.nodes.len() =>
+        (Ty::Con(TyCon::DynFin, ty_args), QTy::Con(c))
+            if c.con() == TyCon::DynFin && ty_args.len() == c.args().nodes.len() =>
         {
             Ok(out)
         }
-        (Ty::Record(_) | Ty::RowExt(..) | Ty::RowEmpty, QTy::Record(qrow)) => {
+        (Ty::Record(_) | Ty::RowExt(..) | Ty::RowEmpty, QTy::Record(rec)) => {
+            let qrow = rec.row();
             let row = match ty { Ty::Record(r) => &**r, r => r };
             let (labels, tail) = row.row_parts();
             if labels.len() != qrow.fields.len() {
@@ -1186,6 +1606,21 @@ fn derived_parts(
                     return Err(Unsupported::new("derived_goal_mismatch", ctx.line));
                 };
                 out.push(part_goal(zonk_ty(ctx.t, &args[0]), fq.clone()));
+            }
+            match tail {
+                Ty::RowEmpty | Ty::Var(_) | Ty::Rigid(_) => Ok(out),
+                _ => Err(Unsupported::new("derived_goal_mismatch", ctx.line)),
+            }
+        }
+        // `Plain` arm: reads `ty` as `Ty::Record`/`RowExt`/`RowEmpty`, reporting `derived_goal_mismatch` on malformed fields or tail.
+        (Ty::Record(_) | Ty::RowExt(..) | Ty::RowEmpty, QTy::Plain) => {
+            let row = match ty { Ty::Record(r) => &**r, r => r };
+            let (labels, tail) = row.row_parts();
+            for (_, args) in labels {
+                if args.len() != 1 {
+                    return Err(Unsupported::new("derived_goal_mismatch", ctx.line));
+                }
+                out.push(part_goal(zonk_ty(ctx.t, &args[0]), QTy::Plain));
             }
             match tail {
                 Ty::RowEmpty | Ty::Var(_) | Ty::Rigid(_) => Ok(out),
@@ -1234,11 +1669,17 @@ fn enqueue_given_goals(
         };
         let mut shared_assoc = Vec::new();
         for shared_name in shared_assoc_names(r, from_tr, *given_tr) {
+            if !g.budget().step() {
+                return Err(Unsupported::new("too_large", 1));
+            }
             if let Some((_, shared_q)) = read_assoc(&shared_name, g)? {
                 shared_assoc.push((shared_name, shared_q, Dir::Forward));
             }
         }
         for s in with_supers(r, *given_tr) {
+            if !g.budget().step() {
+                return Err(Unsupported::new("too_large", 1));
+            }
             let assoc = if s == *given_tr { shared_assoc.clone() } else { Vec::new() };
             work.push_back(WorkGoal {
                 tr: s,
@@ -1349,6 +1790,7 @@ pub fn meet_goals(
     let mut steps = 0usize;
 
     while let Some(goal) = work.pop_front() {
+        if !g.budget().step() { return Err(Unsupported::new("too_large", 1)); }
         steps += 1;
         if steps > state.limit {
             return Err(Unsupported::new("bound_goal_limit", ctx.line));
@@ -1357,15 +1799,27 @@ pub fn meet_goals(
         let carries = goal.at.contains_fn() || goal.assoc.iter().any(|(_, q, _)| q.contains_fn());
         let gives_assoc = assoc_gives(ctx.r, goal.tr);
         // 1. A bound in reach, innermost frame first.
-        if let Some(frame_matches) = innermost_matching_frame(frames, goal.tr, &goal_ty) {
+        if let Some(frame_matches) =
+            innermost_matching_frame_charged(frames, goal.tr, &goal_ty, g.budget())?
+        {
             let mut fall_through_derived = false;
-            if let Some(ans) = answer(ctx.r, ctx.t, goal.tr, &goal_ty) {
-                match state.standin_may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty, &ans) {
+            let ans_kind = if is_derived_answer(ctx.r, ctx.t, goal.tr, &goal_ty) {
+                Some(AnswerKind::Derived)
+            } else {
+                answer(ctx.r, ctx.t, goal.tr, &goal_ty).map(|ans| {
+                    if matches!(ans, Answer::Derived(..)) {
+                        unreachable!("is_derived_answer is checked before calling answer");
+                    }
+                    AnswerKind::of(&ans)
+                })
+            };
+            if let Some(ans_kind) = ans_kind {
+                match state.standin_may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty, ans_kind) {
                     Ok(true) => return Err(Unsupported::new("derived_fn_instance", ctx.line)),
                     Ok(false) => {}
                     Err(kind) => return Err(Unsupported::new(kind, ctx.line)),
                 }
-                if matches!(ans, Answer::Derived(..)) {
+                if matches!(ans_kind, AnswerKind::Derived) {
                     if carries {
                         return Err(Unsupported::new("derived_fn_instance", ctx.line));
                     }
@@ -1386,6 +1840,9 @@ pub fn meet_goals(
                             // Duplicate entries of one name in `fg.assoc` are
                             // tied both ways when the clause is read.
                             for (an, _, fg_q) in &fg.assoc {
+                                if !g.budget().step() {
+                                    return Err(Unsupported::new("too_large", 1));
+                                }
                                 if an == name {
                                     link_dir(fg_q, assoc_q, *dir, ctx, g)?;
                                     found = true;
@@ -1411,8 +1868,8 @@ pub fn meet_goals(
             false
         };
 
-        let ans = if state.derived_answers.contains(&(goal.tr, goal_ty.clone())) {
-            Answer::Derived(Vec::new(), Vec::new())
+        let ans = if is_derived_answer(ctx.r, ctx.t, goal.tr, &goal_ty) {
+            None
         } else {
             let Some(ans) = answer(ctx.r, ctx.t, goal.tr, &goal_ty) else {
                 if carries {
@@ -1421,18 +1878,19 @@ pub fn meet_goals(
                 continue;
             };
             if matches!(ans, Answer::Derived(..)) {
-                state.derived_answers.insert((goal.tr, goal_ty.clone()));
+                unreachable!("is_derived_answer is checked before calling answer");
             }
-            ans
+            Some(ans)
         };
-        match state.standin_may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty, &ans) {
+        let ans_kind = ans.as_ref().map_or(AnswerKind::Derived, AnswerKind::of);
+        match state.standin_may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty, ans_kind) {
             Ok(true) => return Err(Unsupported::new("derived_fn_instance", ctx.line)),
             Ok(false) => {}
             Err(kind) => return Err(Unsupported::new(kind, ctx.line)),
         }
 
         match ans {
-            Answer::Impl(imp, imp_args) => {
+            Some(Answer::Impl(imp, imp_args)) => {
                 let head_sc = ctx
                     .t
                     .impl_heads
@@ -1497,6 +1955,9 @@ pub fn meet_goals(
                     }
                     for s in with_supers(ctx.r, goal.tr) {
                         if s != goal.tr {
+                            if !g.budget().step() {
+                                return Err(Unsupported::new("too_large", 1));
+                            }
                             match state.may_run_marked(ctx.r, ctx.t, s, &goal_ty) {
                                 Ok(true) => {
                                     return Err(Unsupported::new("derived_fn_instance", ctx.line));
@@ -1524,6 +1985,9 @@ pub fn meet_goals(
                     }
                     for s in with_supers(ctx.r, goal.tr) {
                         if s != goal.tr {
+                            if !g.budget().step() {
+                                return Err(Unsupported::new("too_large", 1));
+                            }
                             match state.may_run_marked(ctx.r, ctx.t, s, &goal_ty) {
                                 Ok(true) => {
                                     return Err(Unsupported::new("derived_fn_instance", ctx.line));
@@ -1533,7 +1997,9 @@ pub fn meet_goals(
                             }
                         }
                     }
-                    for (bt, bty) in impl_scheme_type_goals(ctx.t, imp, &imp_args) {
+                    for (bt, bty) in impl_scheme_type_goals(ctx.r, ctx.t, imp, &imp_args, g.budget())
+                        .map_err(|kind| Unsupported::new(kind, 1))?
+                    {
                         match state.may_run_marked(ctx.r, ctx.t, bt, &bty) {
                             Ok(true) => {
                                 return Err(Unsupported::new("derived_fn_instance", ctx.line))
@@ -1562,7 +2028,7 @@ pub fn meet_goals(
                     Ok(Some((ty, q)))
                 })?;
             }
-            Answer::Builtin(needs) => {
+            Some(Answer::Builtin(needs)) => {
                 let mut assoc_cache: HashMap<String, QTy> = HashMap::new();
                 let at_for_builtin = if carries || builtin_template(&goal_ty, &goal.at).is_some() {
                     goal.at.clone()
@@ -1674,7 +2140,10 @@ pub fn meet_goals(
                     Ok(Some((ty, q)))
                 })?;
             }
-            Answer::Derived(..) => {
+            Some(Answer::Derived(..)) => {
+                unreachable!("is_derived_answer is checked before calling answer");
+            }
+            None => {
                 if goal.written_carries {
                     return Err(Unsupported::new("derived_fn_instance", ctx.line));
                 }
@@ -1727,11 +2196,20 @@ fn head_var_rigids(kinds: &[Kind]) -> Vec<Ty> {
 /// Expand a scheme's bounds and trait/equation predicates at its body
 /// variables `gvs`, including supertraits, as the `(TraitId, Ty)` facts in
 /// scope while walking its body.
-pub fn scheme_scope_bounds(r: &Resolved, t: &Typed, sc: &Scheme, gvs: &[Ty]) -> Vec<(TraitId, Ty)> {
+pub fn scheme_scope_bounds(
+    r: &Resolved,
+    t: &Typed,
+    sc: &Scheme,
+    gvs: &[Ty],
+    budget: &Budget,
+) -> Vec<(TraitId, Ty)> {
     let mut out = Vec::new();
-    for entry in scheme_goal_entries(sc) {
+    for entry in scheme_goal_entries(r, t, sc) {
         let subj = zonk_ty(t, &zonk_ty(t, entry.subject).instantiate(gvs));
         for tr in with_supers(r, entry.tr) {
+            if !budget.step() {
+                return out;
+            }
             out.push((tr, subj.clone()));
         }
     }
@@ -1740,17 +2218,24 @@ pub fn scheme_scope_bounds(r: &Resolved, t: &Typed, sc: &Scheme, gvs: &[Ty]) -> 
 
 /// Whether `scope_bounds` proves `(tr, ty)` directly or through the sub-goals
 /// of `answer` (for instance `Ord[Option[k]]` from `where Ord[k]`).
+///
+/// Charges `budget` once per goal taken from the queue; returns `false`
+/// immediately if `budget` passes its limit.
 pub fn goal_proved_in_scope(
     r: &Resolved,
     t: &Typed,
     tr: TraitId,
     ty: &Ty,
-    scope_bounds: &[(TraitId, Ty)],
+    scope_bounds: &ScopeBounds,
+    budget: &Budget,
 ) -> bool {
     let mut work = VecDeque::from([(tr, zonk_ty(t, ty))]);
     let mut seen = HashSet::new();
     let mut steps = 0usize;
     while let Some((cur_tr, cur_ty)) = work.pop_front() {
+        if !budget.step() {
+            return false;
+        }
         if !seen.insert((cur_tr, cur_ty.clone())) {
             continue;
         }
@@ -1758,22 +2243,50 @@ pub fn goal_proved_in_scope(
         if steps > MAX_GOAL_STEPS {
             return false;
         }
-        if scope_bounds.iter().any(|(bt, bty)| *bt == cur_tr && *bty == cur_ty) {
+        if scope_bounds.contains(&(cur_tr, cur_ty.clone())) {
             continue;
         }
         if !ty_has_var(&cur_ty) {
             continue;
         }
+        if is_derived_answer(r, t, cur_tr, &cur_ty) {
+            let mut subs = Vec::new();
+            let mut unknown = HashSet::new();
+            if walk_derived_payload(
+                r,
+                t,
+                shows_with(r, cur_tr),
+                &cur_ty,
+                budget,
+                &mut subs,
+                &mut unknown,
+                None,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            for (st, sty) in subs {
+                work.push_back((st, zonk_ty(t, &sty)));
+            }
+            continue;
+        }
         match answer(r, t, cur_tr, &cur_ty) {
             Some(Answer::Impl(imp, args)) => {
-                for (bt, bty) in impl_scheme_type_goals(t, imp, &args) {
+                let Ok(sub_goals) = impl_scheme_type_goals(r, t, imp, &args, budget) else {
+                    return false;
+                };
+                for (bt, bty) in sub_goals {
                     work.push_back((bt, bty));
                 }
             }
-            Some(Answer::Builtin(subs)) | Some(Answer::Derived(_, subs)) => {
+            Some(Answer::Builtin(subs)) => {
                 for (st, sty) in subs {
                     work.push_back((st, zonk_ty(t, &sty)));
                 }
+            }
+            Some(Answer::Derived(..)) => {
+                unreachable!("is_derived_answer is checked before calling answer");
             }
             None => return false,
         }
@@ -1782,20 +2295,33 @@ pub fn goal_proved_in_scope(
 }
 
 /// Every goal of `imp`'s own scheme at `args`: its bounds, trait predicates,
-/// and equation owners.
-fn impl_scheme_type_goals(t: &Typed, imp: ImplId, args: &[Ty]) -> Vec<(TraitId, Ty)> {
+/// and equation owners. Pre-checks each instantiated type's minimum byte size
+/// against `budget` before building it.
+fn impl_scheme_type_goals(
+    r: &Resolved,
+    t: &Typed,
+    imp: ImplId,
+    args: &[Ty],
+    budget: &Budget,
+) -> Result<Vec<(TraitId, Ty)>, &'static str> {
     let Some(head_sc) = t.impl_heads.get(&imp) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    scheme_goal_entries(head_sc)
-        .map(|entry| (entry.tr, zonk_ty(t, &zonk_ty(t, entry.subject).instantiate(args))))
-        .collect()
+    let entries = scheme_goal_entries(r, t, head_sc);
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(ty) = instantiate_ty_checked(t, entry.subject, args, budget) else {
+            return Err("too_large");
+        };
+        out.push((entry.tr, ty));
+    }
+    Ok(out)
 }
 
 /// Select every impl of `tr` (filtered to data type `adt` when `Some`),
 /// queueing its own scheme goals at the variables of its head as unproved:
 /// the enclosing function only proved what the selected answer needs, not the
-/// `where` bounds of an impl that may stand in for it later. Returns `true`
+/// `where` bounds of an impl that may stand in for it later. Returns `Ok(true)`
 /// immediately if any selected impl is marked.
 fn enqueue_impls(
     r: &Resolved,
@@ -1804,33 +2330,41 @@ fn enqueue_impls(
     tr: TraitId,
     adt: Option<TypeId>,
     work: &mut VecDeque<(TraitId, Ty, bool)>,
-) -> bool {
-    for imp in &r.impls {
-        if imp.trait_id != Some(tr) {
-            continue;
+    budget: &Budget,
+) -> Result<bool, &'static str> {
+    let mut matching = Vec::new();
+    let ids = match adt {
+        Some(u) => t.impl_index.for_con(tr, TyCon::Adt(u)),
+        None => t.impl_index.for_trait(tr),
+    };
+    for &imp_id in ids {
+        if marked.contains(&imp_id) {
+            return Ok(true);
         }
-        let head_sc = t.impl_heads.get(&imp.id);
-        if let Some(u) = adt {
-            if !matches!(head_sc.map(|s| &s.ty), Some(Ty::Con(TyCon::Adt(v), _)) if *v == u) {
-                continue;
-            }
-        }
-        if marked.contains(&imp.id) {
-            return true;
-        }
-        if let Some(head_sc) = head_sc {
-            let rigids = head_var_rigids(&head_sc.kinds);
-            for (bt, bty) in impl_scheme_type_goals(t, imp.id, &rigids) {
-                work.push_back((bt, bty, false));
-            }
+        if let Some(head_sc) = t.impl_heads.get(&imp_id) {
+            matching.push((&r.impls[imp_id.index()], head_sc));
         }
     }
-    false
+    if matching.len() > 1 {
+        let mut keyed: Vec<_> = matching
+            .into_iter()
+            .map(|(imp, sc)| (impl_order_key(r, t, imp), imp, sc))
+            .collect();
+        keyed.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
+        matching = keyed.into_iter().map(|(_, imp, sc)| (imp, sc)).collect();
+    }
+    for (imp, head_sc) in matching {
+        let rigids = head_var_rigids(&head_sc.kinds);
+        for (bt, bty) in impl_scheme_type_goals(r, t, imp.id, &rigids, budget)? {
+            work.push_back((bt, bty, false));
+        }
+    }
+    Ok(false)
 }
 
 /// Queue the impls that may answer `(tr, ty)` in place of `ans` once more is
 /// known about the type or the trait, with their bounds unproved via
-/// [`enqueue_impls`]. Returns `true` if one of them is marked.
+/// [`enqueue_impls`]. Returns `Ok(true)` if one of them is marked.
 ///
 /// - `Answer::Impl(imp, _)` when `shows_with(r, tr) != tr` (`Display`):
 ///   - answered by an impl of `tr`: queue `shows_with(r, tr)` at `ty`, unproved;
@@ -1846,60 +2380,65 @@ fn enqueue_standins(
     marked: &HashSet<ImplId>,
     tr: TraitId,
     ty: &Ty,
-    ans: &Answer,
+    ans: AnswerKind,
     work: &mut VecDeque<(TraitId, Ty, bool)>,
-) -> bool {
+    budget: &Budget,
+) -> Result<bool, &'static str> {
     let field_tr = shows_with(r, tr);
     match ans {
-        Answer::Impl(imp, _) => {
+        AnswerKind::Impl(imp) => {
             if field_tr == tr {
-                return false;
+                return Ok(false);
             }
             if r.impls[imp.index()].trait_id == Some(tr) {
                 work.push_back((field_tr, ty.clone(), false));
             } else if ty_has_var(ty) {
                 if let Ty::Con(TyCon::Adt(u), _) = ty {
-                    return enqueue_impls(r, t, marked, tr, Some(*u), work);
+                    return enqueue_impls(r, t, marked, tr, Some(*u), work, budget);
                 }
             }
-            false
+            Ok(false)
         }
-        Answer::Derived(..) => {
+        AnswerKind::Derived => {
             if ty_has_var(ty) {
                 if let Ty::Con(TyCon::Adt(u), _) = ty {
-                    if enqueue_impls(r, t, marked, tr, Some(*u), work) {
-                        return true;
+                    if enqueue_impls(r, t, marked, tr, Some(*u), work, budget)? {
+                        return Ok(true);
                     }
-                    if field_tr != tr && enqueue_impls(r, t, marked, field_tr, Some(*u), work) {
-                        return true;
+                    if field_tr != tr
+                        && enqueue_impls(r, t, marked, field_tr, Some(*u), work, budget)?
+                    {
+                        return Ok(true);
                     }
                 }
             }
-            false
+            Ok(false)
         }
-        Answer::Builtin(_) => false,
+        AnswerKind::Builtin => Ok(false),
     }
 }
 
 /// Ask whether a stand-in impl that may answer `(tr, ty)` in place of `ans`
 /// could reach a marked impl.
+#[allow(clippy::too_many_arguments)]
 fn standin_may_run_marked_impl(
     r: &Resolved,
     t: &Typed,
     marked: &HashSet<ImplId>,
     tr: TraitId,
     ty: &Ty,
-    ans: &Answer,
+    ans: AnswerKind,
     limit: usize,
+    budget: &Budget,
 ) -> Result<bool, &'static str> {
     let mut work = VecDeque::new();
-    if enqueue_standins(r, t, marked, tr, ty, ans, &mut work) {
+    if enqueue_standins(r, t, marked, tr, ty, ans, &mut work, budget)? {
         return Ok(true);
     }
     if work.is_empty() {
         return Ok(false);
     }
-    search_marked_impls(r, t, marked, work, limit)
+    search_marked_impls(r, t, marked, work, limit, budget)
 }
 
 /// Core type-only reachability search for unseen marked impls.
@@ -1923,11 +2462,13 @@ fn search_marked_impls(
     marked: &HashSet<ImplId>,
     mut work: VecDeque<(TraitId, Ty, bool)>,
     limit: usize,
+    budget: &Budget,
 ) -> Result<bool, &'static str> {
     let mut seen: HashSet<(TraitId, Ty, bool)> = HashSet::new();
     let mut steps = 0usize;
 
     while let Some((tr, ty, proved)) = work.pop_front() {
+        if !budget.step() { return Err("too_large"); }
         if (proved && seen.contains(&(tr, ty.clone(), false)))
             || !seen.insert((tr, ty.clone(), proved))
         {
@@ -1939,25 +2480,82 @@ fn search_marked_impls(
         }
         for s in with_supers(r, tr) {
             if s != tr {
+                if !budget.step() {
+                    return Err("too_large");
+                }
                 work.push_back((s, ty.clone(), proved));
             }
         }
         let field_tr = shows_with(r, tr);
+        if is_derived_answer(r, t, tr, &ty) {
+            let mut subs = Vec::new();
+            let mut unknown = HashSet::new();
+            let mut reached_var_adts = HashSet::new();
+            walk_derived_payload(
+                r,
+                t,
+                field_tr,
+                &ty,
+                budget,
+                &mut subs,
+                &mut unknown,
+                Some(&mut reached_var_adts),
+            )?;
+            if unknown.iter().any(|&u| {
+                t.impl_index
+                    .for_con(field_tr, TyCon::Adt(u))
+                    .iter()
+                    .any(|imp_id| marked.contains(imp_id))
+            }) {
+                return Ok(true);
+            }
+            for (st, sty) in subs {
+                work.push_back((st, zonk_ty(t, &sty), proved));
+            }
+            if enqueue_standins(r, t, marked, tr, &ty, AnswerKind::Derived, &mut work, budget)? {
+                return Ok(true);
+            }
+            reached_var_adts.extend(unknown);
+            let mut adts: Vec<TypeId> = reached_var_adts.into_iter().collect();
+            adts.sort_by_key(|&u| (module_key(&r.modules[r.ty(u).module]), r.ty(u).name.as_str()));
+            for u in adts {
+                if enqueue_impls(r, t, marked, field_tr, Some(u), &mut work, budget)? {
+                    return Ok(true);
+                }
+            }
+            continue;
+        }
         match answer(r, t, tr, &ty) {
             Some(ans) => match &ans {
                 Answer::Impl(imp, args) => {
                     if marked.contains(imp) {
                         return Ok(true);
                     }
-                    for (bt, bty) in impl_scheme_type_goals(t, *imp, args) {
+                    for (bt, bty) in impl_scheme_type_goals(r, t, *imp, args, budget)? {
                         work.push_back((bt, bty, proved));
                     }
                     for (given_tr, assoc_name) in assoc_gives(r, tr) {
-                        if let Some(assoc_ty) = t.assoc_type(r, tr, assoc_name, &ty) {
+                        if let Some(raw_assoc) = t.impl_assoc.get(&(*imp, assoc_name.to_string())) {
+                            let Some(assoc_ty) =
+                                instantiate_ty_checked(t, raw_assoc, args, budget)
+                            else {
+                                return Err("too_large");
+                            };
+                            work.push_back((given_tr, assoc_ty, proved));
+                        } else if let Some(assoc_ty) = t.assoc_type(r, tr, assoc_name, &ty) {
                             work.push_back((given_tr, zonk_ty(t, &assoc_ty), proved));
                         }
                     }
-                    if enqueue_standins(r, t, marked, tr, &ty, &ans, &mut work) {
+                    if enqueue_standins(
+                        r,
+                        t,
+                        marked,
+                        tr,
+                        &ty,
+                        AnswerKind::of(&ans),
+                        &mut work,
+                        budget,
+                    )? {
                         return Ok(true);
                     }
                 }
@@ -1971,42 +2569,18 @@ fn search_marked_impls(
                         }
                     }
                 }
-                Answer::Derived(imps, subs) => {
-                    for imp in imps {
-                        if marked.contains(imp) {
-                            return Ok(true);
-                        }
-                    }
-                    for (st, sty) in subs {
-                        work.push_back((*st, zonk_ty(t, sty), proved));
-                    }
-                    if enqueue_standins(r, t, marked, tr, &ty, &ans, &mut work) {
-                        return Ok(true);
-                    }
-                    let mut reached_var_adts: HashSet<TypeId> = HashSet::new();
-                    let unknown = t.reach_core(r, field_tr, &ty, true, &mut |x| {
-                        if x != &ty && ty_has_var(x) {
-                            if let Ty::Con(TyCon::Adt(u), _) = x {
-                                reached_var_adts.insert(*u);
-                            }
-                        }
-                    });
-                    reached_var_adts.extend(unknown);
-                    for u in reached_var_adts {
-                        if enqueue_impls(r, t, marked, field_tr, Some(u), &mut work) {
-                            return Ok(true);
-                        }
-                    }
+                Answer::Derived(..) => {
+                    unreachable!("is_derived_answer is checked before calling answer");
                 }
             },
             None => {
                 if !proved {
                     if r.trait_(tr).structural {
-                        if enqueue_impls(r, t, marked, tr, None, &mut work) {
+                        if enqueue_impls(r, t, marked, tr, None, &mut work, budget)? {
                             return Ok(true);
                         }
                         if field_tr != tr
-                            && enqueue_impls(r, t, marked, field_tr, None, &mut work)
+                            && enqueue_impls(r, t, marked, field_tr, None, &mut work, budget)?
                         {
                             return Ok(true);
                         }
@@ -2036,11 +2610,11 @@ fn proof_line(r: &Resolved, sources: &SourceMap, sp: &SiteProof) -> usize {
         let ti = r.trait_(tr);
         let source = r.modules[ti.module].source;
         let span = ti.methods.get(mi as usize).map_or(Span::DUMMY, |m| m.span);
-        return sources.get(source).line_col(span.start).line;
+        return sources.get(source).line(span.start);
     }
     if let Some(d) = sp.def {
         let di = r.def(d);
-        return sources.get(di.source).line_col(di.span.start).line;
+        return sources.get(di.source).line(di.span.start);
     }
     0
 }
@@ -2059,21 +2633,40 @@ pub fn check_proof_nets(
     t: &Typed,
     sources: &SourceMap,
     state: &mut GoalState,
-) -> Vec<Unsupported> {
-    let mut candidates: Vec<(usize, u32, ImplId, Ty, Reach)> = Vec::new();
+) -> Result<Vec<Unsupported>, Unsupported> {
+    let use_at_tag = |at: UseAt| match at {
+        UseAt::Expr => 0u8,
+        UseAt::Interp => 1,
+        UseAt::Place => 2,
+    };
+
+    let mut candidates = Vec::new();
     for (key, met) in &state.met_proofs {
         let Some(sp) = t.proofs.get(key) else { continue };
-        let line = sources.get(met.source).line_col(met.span.start).line;
-        for st in &sp.steps {
+        let (owner_key, owner_start) = super::proof_owner_order_key(r, sp);
+        let rel_offset = met.span.start.saturating_sub(owner_start);
+        let at_tag = use_at_tag(key.1);
+        let line = sources.get(met.source).line(met.span.start);
+        for (step_idx, st) in sp.steps.iter().enumerate() {
             if let By::Impl(imp, ty) = &st.by {
                 if ty_carries_fn(r, t, ty) && !met.linked.contains(imp) {
-                    candidates.push((line, key.0.0, *imp, ty.clone(), st.reach));
+                    let imp_key = super::impl_order_key(r, t, &r.impls[imp.index()]);
+                    let ty_key = super::canonical_ty_key(r, &t.subst, ty);
+                    candidates.push((
+                        (owner_key, rel_offset, at_tag, step_idx, imp_key, ty_key),
+                        line,
+                        key.0.0,
+                        *imp,
+                        ty.clone(),
+                        st.reach,
+                    ));
                 }
             }
         }
     }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
     let mut use_reports: BTreeMap<(usize, u32), &'static str> = BTreeMap::new();
-    for (line, node_id, imp, ty, reach) in candidates {
+    for (_, line, node_id, imp, ty, reach) in candidates {
         if use_reports.contains_key(&(line, node_id)) {
             continue;
         }
@@ -2083,6 +2676,7 @@ pub fn check_proof_nets(
             match state.may_run_marked(r, t, tr, &ty) {
                 Ok(true) => Some("derived_fn_instance"),
                 Ok(false) => None,
+                Err("too_large") => return Err(Unsupported::new("too_large", 1)),
                 Err(k) => Some(k),
             }
         } else {
@@ -2097,25 +2691,56 @@ pub fn check_proof_nets(
         .map(|((line, _), kind)| Unsupported::new(kind, line))
         .collect();
 
-    let mut unmet_lines: Vec<usize> = Vec::new();
+    let mut unmet_entries = Vec::new();
     for (key, sp) in &t.proofs {
         if !proof_in_program(r, sp) || state.met_proofs.contains_key(key) {
             continue;
         }
-        let has_marked = sp.steps.iter().any(|st| match &st.by {
-            By::Impl(imp, ty) => {
-                ty_carries_fn(r, t, ty)
-                    || r.impls[imp.index()]
-                        .trait_id
-                        .is_some_and(|tr| state.may_run_marked(r, t, tr, ty) != Ok(false))
+        let (owner_key, _) = super::proof_owner_order_key(r, sp);
+        let step_keys: Vec<_> = sp
+            .steps
+            .iter()
+            .filter_map(|st| match &st.by {
+                By::Impl(imp, ty) => Some((
+                    super::impl_order_key(r, t, &r.impls[imp.index()]),
+                    super::canonical_ty_key(r, &t.subst, ty),
+                )),
+                By::Given(..) | By::Index(..) => None,
+            })
+            .collect();
+        unmet_entries.push(((owner_key, step_keys, use_at_tag(key.1)), sp));
+    }
+    unmet_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut unmet_lines: Vec<usize> = Vec::new();
+    for (_, sp) in unmet_entries {
+        let mut has_marked = false;
+        for st in &sp.steps {
+            let By::Impl(imp, ty) = &st.by else { continue };
+            if ty_carries_fn(r, t, ty) {
+                has_marked = true;
+                break;
             }
-            By::Given(..) | By::Index(..) => false,
-        });
+            if let Some(tr) = r.impls[imp.index()].trait_id {
+                match state.may_run_marked(r, t, tr, ty) {
+                    Ok(true) => {
+                        has_marked = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err("too_large") => return Err(Unsupported::new("too_large", 1)),
+                    Err(_) => {
+                        has_marked = true;
+                        break;
+                    }
+                }
+            }
+        }
         if has_marked {
             unmet_lines.push(proof_line(r, sources, sp));
         }
     }
     unmet_lines.sort_unstable();
     out.extend(unmet_lines.into_iter().map(|line| Unsupported::new("goal_not_met", line)));
-    out
+    Ok(out)
 }

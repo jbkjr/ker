@@ -126,11 +126,22 @@ pub(crate) fn with_supers(r: &Resolved, tr: TraitId) -> Vec<TraitId> {
 /// on.
 fn given(r: &Resolved, tr: TraitId, follow: impl Fn(Via) -> bool) -> Vec<TraitId> {
     let mut out = vec![tr];
+    let mut seen: Option<HashSet<TraitId>> = None;
     let mut k = 0;
     while k < out.len() {
         for (y, via) in gives(r, out[k]) {
-            if follow(via) && !out.contains(&y) {
+            if !follow(via) {
+                continue;
+            }
+            let already = match &mut seen {
+                Some(set) => !set.insert(y),
+                None => out.contains(&y),
+            };
+            if !already {
                 out.push(y);
+                if seen.is_none() && out.len() > 8 {
+                    seen = Some(out.iter().copied().collect());
+                }
             }
         }
         k += 1;
@@ -2282,31 +2293,53 @@ pub(crate) enum Answer {
     Derived(Vec<ImplId>, Vec<(TraitId, Ty)>),
 }
 
+/// Whether `tr[ty]` is answered by a derived instance before walking its
+/// parts: `tr` is structural, `ty` is not a variable, and no written impl of
+/// `tr` or of the trait it shows with matches `ty`.
+pub(crate) fn is_derived_answer(r: &Resolved, t: &Typed, tr: TraitId, ty: &Ty) -> bool {
+    if !r.trait_(tr).structural || matches!(ty, Ty::Var(_) | Ty::Rigid(_)) {
+        return false;
+    }
+    if let Ty::Con(TyCon::Adt(_), _) = ty {
+        let field_tr = shows_with(r, tr);
+        if t.explicit_instance(r, tr, ty).is_some()
+            || (field_tr != tr && t.explicit_instance(r, field_tr, ty).is_some())
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Which instance answers `tr[ty]`, by the solver's selection at a finished
 /// type ([`Infer::instance_goals`]): `None` when no single instance answers.
 /// A blanket impl answers on a type variable too.
 pub(crate) fn answer(r: &Resolved, t: &Typed, tr: TraitId, ty: &Ty) -> Option<Answer> {
-    let ti = r.trait_(tr);
-    if !ti.structural {
-        if let Some(subs) = builtin_instance(r, tr, ty) {
-            return Some(Answer::Builtin(subs));
+    if !is_derived_answer(r, t, tr, ty) {
+        let ti = r.trait_(tr);
+        if !ti.structural {
+            if let Some(subs) = builtin_instance(r, tr, ty) {
+                return Some(Answer::Builtin(subs));
+            }
+            let Some(Instance::Impl(imp, args)) = t.explicit_instance(r, tr, ty) else { return None };
+            return Some(Answer::Impl(imp, args));
         }
-        let Some(Instance::Impl(imp, args)) = t.explicit_instance(r, tr, ty) else { return None };
-        return Some(Answer::Impl(imp, args));
-    }
-    if matches!(ty, Ty::Var(_) | Ty::Rigid(_)) {
-        return None;
-    }
-    // `Display` on a data type with a hand-written `Show` runs it, and
-    // shows the parts of any other value with `Show`.
-    let field_tr = shows_with(r, tr);
-    if let Ty::Con(TyCon::Adt(_), _) = ty {
-        for c in [tr, field_tr] {
-            if let Some(Instance::Impl(imp, args)) = t.explicit_instance(r, c, ty) {
-                return Some(Answer::Impl(imp, args));
+        if matches!(ty, Ty::Var(_) | Ty::Rigid(_)) {
+            return None;
+        }
+        // `Display` on a data type with a hand-written `Show` runs it, and
+        // shows the parts of any other value with `Show`.
+        let field_tr = shows_with(r, tr);
+        if let Ty::Con(TyCon::Adt(_), _) = ty {
+            for c in [tr, field_tr] {
+                if let Some(Instance::Impl(imp, args)) = t.explicit_instance(r, c, ty) {
+                    return Some(Answer::Impl(imp, args));
+                }
             }
         }
+        return None;
     }
+    let field_tr = shows_with(r, tr);
     // A derived instance: the hand-written impls and the type variables
     // inside, and every impl of a data type reached at instantiations
     // the walk doesn't know.

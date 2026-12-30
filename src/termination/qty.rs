@@ -67,6 +67,54 @@ pub fn identity(ty: &Ty) -> Ty {
     }
 }
 
+/// Substitution map from interface qualifier nodes to fresh copy nodes,
+/// tracking the smallest substituted `QId` once as entries are inserted so
+/// [`ERow::is_unchanged`] checks a row's watermark in O(1).
+#[derive(Clone, Debug)]
+pub struct SlotMap {
+    map: HashMap<QId, QId>,
+    min_key: u32,
+}
+
+impl Default for SlotMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SlotMap {
+    pub fn new() -> Self {
+        Self { map: HashMap::new(), min_key: u32::MAX }
+    }
+
+    pub fn insert(&mut self, from: QId, to: QId) {
+        self.min_key = self.min_key.min(from.0);
+        self.map.insert(from, to);
+    }
+
+    pub fn contains_key(&self, q: &QId) -> bool {
+        self.map.contains_key(q)
+    }
+
+    pub fn get(&self, q: &QId) -> Option<QId> {
+        self.map.get(q).copied()
+    }
+
+    pub fn min_key(&self) -> u32 {
+        self.min_key
+    }
+}
+
+impl FromIterator<(QId, QId)> for SlotMap {
+    fn from_iter<T: IntoIterator<Item = (QId, QId)>>(iter: T) -> Self {
+        let mut out = Self::new();
+        for (from, to) in iter {
+            out.insert(from, to);
+        }
+        out
+    }
+}
+
 /// What the parameters of a definition stand for at one use.
 #[derive(Default)]
 pub struct UseArgs {
@@ -228,22 +276,33 @@ pub struct QRow {
 }
 
 impl QRow {
-    pub fn collect_slots(&self, dir: Dir, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
+    pub fn collect_slots_from(
+        &self,
+        min_q: u32,
+        dir: Dir,
+        param_flow: &[Vec<ParamFlow>],
+        out: &mut Vec<(QId, Dir)>,
+    ) {
         for ft in self.fields.values() {
-            ft.collect_slots(dir, param_flow, out);
+            ft.collect_slots_from(min_q, dir, param_flow, out);
         }
+    }
+
+    pub fn collect_slots(&self, dir: Dir, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
+        self.collect_slots_from(0, dir, param_flow, out);
     }
 
     pub fn instantiate(
         &self,
-        slot_map: &HashMap<QId, QId>,
+        slot_map: &SlotMap,
         use_args: &UseArgs,
         owned_params: &[(u32, Kind)],
         line: usize,
+        g: &mut Graph,
     ) -> Result<QRow, Unsupported> {
         let mut fields = BTreeMap::new();
         for (k, v) in &self.fields {
-            fields.insert(k.clone(), v.instantiate(slot_map, use_args, owned_params, line)?);
+            fields.insert(k.clone(), v.instantiate(slot_map, use_args, owned_params, line, g)?);
         }
         let tail = match self.tail {
             None => None,
@@ -287,45 +346,184 @@ pub struct ELabel {
 }
 
 /// An effect row: its unnamed labels that carry arguments, innermost first,
-/// and its open row variable parameter index if any.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// and its open row variable parameter index if any. Nested `handle` bodies
+/// prepend one label onto a shared outer `ERow` via `rest` without copying
+/// the outer labels.
+#[derive(Clone, Default, Eq)]
 pub struct ERow {
-    pub labels: Vec<ELabel>,
-    pub tail: Option<u32>,
+    labels: Vec<ELabel>,
+    tail: Option<u32>,
+    rest: Option<Rc<ERow>>,
+    /// Exclusive upper bound on `QId`s inside this row (`0` when empty,
+    /// `u32::MAX` when unknown, or the graph watermark at `prepend`).
+    max_qid: u32,
+}
+
+impl std::fmt::Debug for ERow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Labels<'a>(&'a ERow);
+        impl std::fmt::Debug for Labels<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_list().entries(self.0.iter_labels()).finish()
+            }
+        }
+        f.debug_struct("ERow")
+            .field("labels", &Labels(self))
+            .field("tail", &self.tail)
+            .finish()
+    }
+}
+
+impl PartialEq for ERow {
+    fn eq(&self, other: &Self) -> bool {
+        self.tail == other.tail
+            && self.len() == other.len()
+            && self.iter_labels().eq(other.iter_labels())
+    }
+}
+
+impl Drop for ERow {
+    fn drop(&mut self) {
+        let mut cur = self.rest.take();
+        while let Some(rc) = cur {
+            cur = Rc::try_unwrap(rc).ok().and_then(|mut row| row.rest.take());
+        }
+    }
+}
+
+/// Innermost-first iterator over the labels of an [`ERow`], following shared
+/// `rest` links iteratively.
+pub struct ERowIter<'a> {
+    cur: Option<&'a ERow>,
+    idx: usize,
+}
+
+impl<'a> Iterator for ERowIter<'a> {
+    type Item = &'a ELabel;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let row = self.cur?;
+            if self.idx < row.labels.len() {
+                let item = &row.labels[self.idx];
+                self.idx += 1;
+                return Some(item);
+            }
+            self.cur = row.rest.as_deref();
+            self.idx = 0;
+        }
+    }
 }
 
 impl ERow {
+    /// Build a flat effect row from `labels` and `tail`.
+    pub fn new(labels: Vec<ELabel>, tail: Option<u32>) -> Self {
+        let max_qid = if labels.is_empty() { 0 } else { u32::MAX };
+        Self { labels, tail, rest: None, max_qid }
+    }
+
+    /// Build a flat effect row whose `QId`s all lie strictly below `watermark`.
+    pub(crate) fn with_watermark(labels: Vec<ELabel>, tail: Option<u32>, watermark: u32) -> Self {
+        let max_qid = if labels.is_empty() { 0 } else { watermark };
+        Self { labels, tail, rest: None, max_qid }
+    }
+
+    /// Prepend one `label` onto `outer` without copying `outer`'s labels.
+    /// `watermark` is an exclusive upper bound on every `QId` in `label` and `outer`.
+    pub fn prepend(label: ELabel, outer: Rc<ERow>, watermark: u32) -> Rc<ERow> {
+        let tail = outer.tail;
+        let rest = if outer.is_empty() { None } else { Some(outer) };
+        Rc::new(Self { labels: vec![label], tail, rest, max_qid: watermark })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.labels.is_empty() && self.rest.as_ref().is_none_or(|r| r.is_empty())
+    }
+
+    pub fn len(&self) -> usize {
+        let mut total = 0;
+        let mut cur = Some(self);
+        while let Some(r) = cur {
+            total += r.labels.len();
+            cur = r.rest.as_deref();
+        }
+        total
+    }
+
+    pub fn tail(&self) -> Option<u32> {
+        self.tail
+    }
+
+    pub fn iter_labels(&self) -> ERowIter<'_> {
+        ERowIter { cur: Some(self), idx: 0 }
+    }
+
+    /// True when `instantiate` cannot change any node, parameter, or tail in `self`.
+    pub fn is_unchanged(
+        &self,
+        slot_map: &SlotMap,
+        use_args: &UseArgs,
+        owned_params: &[(u32, Kind)],
+    ) -> bool {
+        !self.tail.is_some_and(|i| use_args.rows.contains_key(&i))
+            && owned_params.is_empty()
+            && use_args.nodes.is_empty()
+            && use_args.tys.is_empty()
+            && (self.max_qid == 0
+                || (self.max_qid < u32::MAX && self.max_qid <= slot_map.min_key()))
+    }
+
+    /// Collect all qualifier slots inside the row's label arguments in order,
+    /// always with `Dir::Both` (given and taken), skipping any segment whose
+    /// `QId`s all lie strictly below `min_q`.
+    pub fn collect_slots_from(
+        &self,
+        min_q: u32,
+        param_flow: &[Vec<ParamFlow>],
+        out: &mut Vec<(QId, Dir)>,
+    ) {
+        let mut cur = Some(self);
+        while let Some(row) = cur {
+            if row.max_qid <= min_q {
+                break;
+            }
+            for label in &row.labels {
+                for arg in label.args.nodes.iter() {
+                    arg.collect_slots_from(min_q, Dir::Both, param_flow, out);
+                }
+            }
+            cur = row.rest.as_deref();
+        }
+    }
+
     /// Collect all qualifier slots inside the row's label arguments in order,
     /// always with `Dir::Both` (given and taken).
     pub fn collect_slots(&self, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
-        for label in &self.labels {
-            for arg in &label.args.nodes {
-                arg.collect_slots(Dir::Both, param_flow, out);
-            }
-        }
+        self.collect_slots_from(0, param_flow, out);
     }
 
     /// Instantiate each label's arguments and splice an owned tail variable
     /// from `use_args.rows` behind the row's own labels, in order.
     pub fn instantiate(
         &self,
-        slot_map: &HashMap<QId, QId>,
+        slot_map: &SlotMap,
         use_args: &UseArgs,
         owned_params: &[(u32, Kind)],
         line: usize,
+        g: &mut Graph,
     ) -> Result<ERow, Unsupported> {
-        let mut labels = Vec::with_capacity(self.labels.len());
-        for label in &self.labels {
+        let mut labels = Vec::with_capacity(self.len());
+        for label in self.iter_labels() {
             labels.push(ELabel {
                 effect: label.effect,
-                args: label.args.instantiate(slot_map, use_args, owned_params, line)?,
+                args: label.args.instantiate(slot_map, use_args, owned_params, line, g)?,
             });
         }
         let tail = match self.tail {
             None => None,
             Some(i) => {
                 if let Some(extra) = use_args.rows.get(&i) {
-                    labels.extend(extra.labels.iter().cloned());
+                    labels.extend(extra.iter_labels().cloned());
                     extra.tail
                 } else if owned_params.iter().any(|&(idx, k)| idx == i && k == Kind::EffectRow) {
                     return Err(Unsupported::new("missing_inst_arg", line));
@@ -334,7 +532,7 @@ impl ERow {
                 }
             }
         };
-        Ok(ERow { labels, tail })
+        Ok(ERow::new(labels, tail))
     }
 }
 
@@ -348,26 +546,36 @@ pub enum QArg {
 }
 
 impl QArg {
+    pub fn collect_slots_from(
+        &self,
+        min_q: u32,
+        dir: Dir,
+        param_flow: &[Vec<ParamFlow>],
+        out: &mut Vec<(QId, Dir)>,
+    ) {
+        match self {
+            QArg::Ty(t) => t.collect_slots_from(min_q, dir, param_flow, out),
+            QArg::EffectRow(q, row) => {
+                out.push((*q, dir));
+                row.collect_slots_from(min_q, param_flow, out);
+            }
+            QArg::RecordRow(row) => row.collect_slots_from(min_q, dir, param_flow, out),
+        }
+    }
+
     /// Collect every qualifier slot occurring in `self` with flow direction
     /// `dir`. Label arguments carried inside an effect-row argument are always
     /// collected with `Dir::Both`.
     pub fn collect_slots(&self, dir: Dir, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
-        match self {
-            QArg::Ty(t) => t.collect_slots(dir, param_flow, out),
-            QArg::EffectRow(q, row) => {
-                out.push((*q, dir));
-                row.collect_slots(param_flow, out);
-            }
-            QArg::RecordRow(row) => row.collect_slots(dir, param_flow, out),
-        }
+        self.collect_slots_from(0, dir, param_flow, out);
     }
 }
 
-/// Type arguments: a node for each, and the recorded type identity each was
-/// read from.
+/// Type arguments: a shared slice of nodes for each, and the recorded type
+/// identity each was read from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QArgs {
-    pub nodes: Vec<QArg>,
+    pub nodes: Rc<[QArg]>,
     /// `QualCtx::recorded` of each argument. In the type of a named handler the
     /// last entry is the instance, which has no node. The value `resume` has none.
     pub tys: Rc<[Ty]>,
@@ -375,7 +583,7 @@ pub struct QArgs {
 
 impl Default for QArgs {
     fn default() -> Self {
-        Self { nodes: Vec::new(), tys: Rc::from([]) }
+        Self { nodes: Rc::from([]), tys: Rc::from([]) }
     }
 }
 
@@ -383,30 +591,36 @@ impl QArgs {
     /// Instantiate each node, and the identities with [`instantiate_tys`].
     pub fn instantiate(
         &self,
-        slot_map: &HashMap<QId, QId>,
+        slot_map: &SlotMap,
         use_args: &UseArgs,
         owned_params: &[(u32, Kind)],
         line: usize,
+        g: &mut Graph,
     ) -> Result<QArgs, Unsupported> {
         let nodes = self
             .nodes
             .iter()
             .map(|a| match a {
-                QArg::Ty(t) => Ok(QArg::Ty(t.instantiate(slot_map, use_args, owned_params, line)?)),
+                QArg::Ty(t) => Ok(QArg::Ty(t.instantiate(slot_map, use_args, owned_params, line, g)?)),
                 QArg::EffectRow(q, row) => Ok(QArg::EffectRow(
-                    *slot_map.get(q).unwrap_or(q),
-                    Rc::new(row.instantiate(slot_map, use_args, owned_params, line)?),
+                    slot_map.get(q).unwrap_or(*q),
+                    if row.is_unchanged(slot_map, use_args, owned_params) {
+                        Rc::clone(row)
+                    } else {
+                        Rc::new(row.instantiate(slot_map, use_args, owned_params, line, g)?)
+                    },
                 )),
                 QArg::RecordRow(row) => Ok(QArg::RecordRow(row.instantiate(
                     slot_map,
                     use_args,
                     owned_params,
                     line,
+                    g,
                 )?)),
             })
             .collect::<Result<Vec<_>, _>>()?;
         let tys = instantiate_tys(&self.tys, use_args);
-        Ok(QArgs { nodes, tys })
+        Ok(QArgs { nodes: Rc::from(nodes), tys })
     }
 }
 
@@ -432,67 +646,233 @@ fn instantiate_tys(tys: &Rc<[Ty]>, use_args: &UseArgs) -> Rc<[Ty]> {
     }
 }
 
+/// Type parameter node carrying its quantified index (`Gen(idx)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParamNode(u32);
+
+impl ParamNode {
+    pub fn index(self) -> u32 {
+        self.0
+    }
+}
+
+/// Qualified function type node `(params) -> ret ! own` with its effect row.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FnNode {
+    params: Vec<QTy>,
+    ret: QTy,
+    own: QId,
+    row: Rc<ERow>,
+}
+
+impl FnNode {
+    pub fn params(&self) -> &[QTy] {
+        &self.params
+    }
+
+    pub fn ret(&self) -> &QTy {
+        &self.ret
+    }
+
+    pub fn own(&self) -> QId {
+        self.own
+    }
+
+    pub fn row(&self) -> &Rc<ERow> {
+        &self.row
+    }
+}
+
+/// Qualified tuple node `(T0, T1, ...)`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TupleNode(Vec<QTy>);
+
+impl TupleNode {
+    pub fn items(&self) -> &[QTy] {
+        &self.0
+    }
+}
+
+/// Qualified array node `Array[T]`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ArrayNode(QTy);
+
+impl ArrayNode {
+    pub fn elem(&self) -> &QTy {
+        &self.0
+    }
+}
+
+/// Qualified named-constructor node (`Adt`, `Tensor`, `DynFin`, `Cont`, `Cap`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConNode {
+    con: TyCon,
+    args: QArgs,
+}
+
+impl ConNode {
+    pub fn con(&self) -> TyCon {
+        self.con
+    }
+
+    pub fn args(&self) -> &QArgs {
+        &self.args
+    }
+}
+
+/// Qualified structural record node `{ f: T, ... [| s] }`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RecordNode(QRow);
+
+impl RecordNode {
+    pub fn row(&self) -> &QRow {
+        &self.0
+    }
+}
+
 /// Qualified mirror of a zonked [`Ty`].
 ///
 /// Function type occurrences always carry their own [`QId`] allocated per
-/// source occurrence, never keyed by inference unification variables.
+/// source occurrence, never keyed by inference unification variables. Every
+/// non-`Plain` variant wraps an immutable node struct with private fields
+/// (shared behind [`Rc`] for compound nodes), so code outside this module can
+/// construct nodes only through [`QTy::param`], [`QTy::fn_ty`], [`QTy::tuple`],
+/// [`QTy::array`], [`QTy::record`], and [`QTy::con`], and cloning allocates
+/// nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QTy {
-    /// Primitive or non-function value with no embedded qualifiers.
+    /// A type with no qualifier slot: no function type, no type parameter, and
+    /// no named type anywhere inside it (a scalar, a compound of such parts, or
+    /// a value that never arrives). The pass keeps no shape for `Plain`.
     Plain,
     /// Quantified type parameter (`Gen(idx)`) inside a generic body or summary.
-    Param(u32),
+    Param(ParamNode),
     /// Function type `(params) -> ret ! own` with its effect row.
-    Fn {
-        params: Vec<QTy>,
-        ret: Box<QTy>,
-        own: QId,
-        row: Rc<ERow>,
-    },
+    Fn(Rc<FnNode>),
     /// Tuple `(T0, T1, ...)`.
-    Tuple(Vec<QTy>),
+    Tuple(Rc<TupleNode>),
     /// Immutable array `Array[T]`.
-    Array(Box<QTy>),
+    Array(Rc<ArrayNode>),
     /// User-defined type (`Adt(id)`), built-in parametric type (`Tensor`,
     /// `DynFin`), continuation (`Cont`, whose one argument is the type of
     /// `resume` as a function), or named handler of an effect (`Cap(id)`).
-    Con {
-        con: TyCon,
-        args: QArgs,
-    },
+    Con(Rc<ConNode>),
     /// Structural record `{ f: T, ... [| s] }`.
-    Record(Rc<QRow>),
+    Record(Rc<RecordNode>),
 }
 
 impl QTy {
+    /// Build a quantified type parameter node `Param(idx)`. Never collapses to
+    /// `Plain`; this is the one place a `Param` node is constructed.
+    pub fn param(idx: u32, _g: &mut Graph) -> QTy {
+        QTy::Param(ParamNode(idx))
+    }
+
+    /// Build a shared function type node `(params) -> ret ! own` with effect
+    /// row `row`, taking the qualifier `own` already allocated for it. Never
+    /// collapses to `Plain`; this is the one place a `Fn` node is constructed.
+    pub fn fn_ty(params: Vec<QTy>, ret: QTy, own: QId, row: Rc<ERow>) -> QTy {
+        QTy::Fn(Rc::new(FnNode { params, ret, own, row }))
+    }
+
+    /// Build a shared tuple node from `items`, or return `QTy::Plain` when
+    /// every item is `QTy::Plain` (including an empty slice). This is the one
+    /// place a `Tuple` node is constructed.
+    pub fn tuple(items: Vec<QTy>, _g: &mut Graph) -> QTy {
+        if items.iter().all(|t| matches!(t, QTy::Plain)) {
+            return QTy::Plain;
+        }
+        QTy::Tuple(Rc::new(TupleNode(items)))
+    }
+
+    /// Build a shared array node for element `elem`, or return `QTy::Plain`
+    /// when `elem` is `QTy::Plain`. This is the one place an `Array` node is
+    /// constructed.
+    pub fn array(elem: QTy, _g: &mut Graph) -> QTy {
+        if matches!(elem, QTy::Plain) {
+            return QTy::Plain;
+        }
+        QTy::Array(Rc::new(ArrayNode(elem)))
+    }
+
+    /// Build a shared record node for `row`, or return `QTy::Plain` when `row`
+    /// is closed (`row.tail.is_none()`) and every field is `QTy::Plain`. This
+    /// is the one place a `Record` node is constructed.
+    pub fn record(row: QRow, _g: &mut Graph) -> QTy {
+        if row.tail.is_none() && row.fields.values().all(|t| matches!(t, QTy::Plain)) {
+            return QTy::Plain;
+        }
+        QTy::Record(Rc::new(RecordNode(row)))
+    }
+
+    /// Build a shared named-constructor node for `con` and `args`. Named types
+    /// never collapse to `Plain`; this is the one place a `Con` node is
+    /// constructed.
+    pub fn con(con: TyCon, args: QArgs, _g: &mut Graph) -> QTy {
+        QTy::Con(Rc::new(ConNode { con, args }))
+    }
+
+    fn build_tuple<E>(
+        len: usize,
+        g: &mut Graph,
+        mut elem: impl FnMut(usize, &mut Graph) -> Result<QTy, E>,
+    ) -> Result<QTy, E> {
+        let mut out: Option<Vec<QTy>> = None;
+        for i in 0..len {
+            let q = elem(i, g)?;
+            if let Some(ref mut v) = out {
+                v.push(q);
+            } else if !matches!(q, QTy::Plain) {
+                let mut v = Vec::with_capacity(len);
+                v.resize(i, QTy::Plain);
+                v.push(q);
+                out = Some(v);
+            }
+        }
+        // `Vec::new()` allocates nothing and passes through `QTy::tuple`'s collapse check.
+        Ok(QTy::tuple(out.unwrap_or_default(), g))
+    }
+
+    /// Collect every [`QId`] occurring in `self` together with its flow
+    /// direction, skipping `ERow` chains whose `QId`s all lie strictly below `min_q`.
+    pub fn collect_slots_from(
+        &self,
+        min_q: u32,
+        dir: Dir,
+        param_flow: &[Vec<ParamFlow>],
+        out: &mut Vec<(QId, Dir)>,
+    ) {
+        match self {
+            QTy::Plain | QTy::Param(_) => {}
+            QTy::Fn(f) => {
+                let pdir = dir.flip();
+                for p in f.params() {
+                    p.collect_slots_from(min_q, pdir, param_flow, out);
+                }
+                f.ret().collect_slots_from(min_q, dir, param_flow, out);
+                f.row().collect_slots_from(min_q, param_flow, out);
+                out.push((f.own(), dir));
+            }
+            QTy::Tuple(t) => {
+                for it in t.items() {
+                    it.collect_slots_from(min_q, dir, param_flow, out);
+                }
+            }
+            QTy::Array(a) => a.elem().collect_slots_from(min_q, dir, param_flow, out),
+            QTy::Con(c) => {
+                for (i, arg) in c.args().nodes.iter().enumerate() {
+                    let arg_dir = dir.combine(con_param_dir(c.con(), i, param_flow));
+                    arg.collect_slots_from(min_q, arg_dir, param_flow, out);
+                }
+            }
+            QTy::Record(r) => r.row().collect_slots_from(min_q, dir, param_flow, out),
+        }
+    }
+
     /// Collect every [`QId`] occurring in `self` together with its flow
     /// direction, in a deterministic structural order.
     pub fn collect_slots(&self, dir: Dir, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
-        match self {
-            QTy::Plain | QTy::Param(_) => {}
-            QTy::Fn { params, ret, own, row } => {
-                let pdir = dir.flip();
-                for p in params {
-                    p.collect_slots(pdir, param_flow, out);
-                }
-                ret.collect_slots(dir, param_flow, out);
-                row.collect_slots(param_flow, out);
-                out.push((*own, dir));
-            }
-            QTy::Tuple(items) => {
-                for it in items {
-                    it.collect_slots(dir, param_flow, out);
-                }
-            }
-            QTy::Array(elem) => elem.collect_slots(dir, param_flow, out),
-            QTy::Con { con, args } => {
-                for (i, arg) in args.nodes.iter().enumerate() {
-                    let arg_dir = dir.combine(con_param_dir(*con, i, param_flow));
-                    arg.collect_slots(arg_dir, param_flow, out);
-                }
-            }
-            QTy::Record(row) => row.collect_slots(dir, param_flow, out),
-        }
+        self.collect_slots_from(0, dir, param_flow, out);
     }
 
     /// Replace every `QId` using `slot_map` (allocating fresh qualifiers for a
@@ -502,52 +882,54 @@ impl QTy {
     /// or `Kind::RecordRow` parameter has no argument in `use_args`.
     pub fn instantiate(
         &self,
-        slot_map: &HashMap<QId, QId>,
+        slot_map: &SlotMap,
         use_args: &UseArgs,
         owned_params: &[(u32, Kind)],
         line: usize,
+        g: &mut Graph,
     ) -> Result<QTy, Unsupported> {
         Ok(match self {
             QTy::Plain => QTy::Plain,
-            QTy::Param(i) => {
-                if let Some(arg) = use_args.nodes.get(i) {
+            QTy::Param(p) => {
+                let i = p.index();
+                if let Some(arg) = use_args.nodes.get(&i) {
                     match arg {
                         QArg::Ty(qt) => qt.clone(),
                         _ => return Err(Unsupported::new("type_param_arg_mismatch", line)),
                     }
-                } else if owned_params.iter().any(|&(idx, k)| idx == *i && k == Kind::Type) {
+                } else if owned_params.iter().any(|&(idx, k)| idx == i && k == Kind::Type) {
                     return Err(Unsupported::new("missing_type_param_arg", line));
                 } else {
-                    QTy::Param(*i)
+                    QTy::param(i, g)
                 }
             }
-            QTy::Fn { params, ret, own, row } => QTy::Fn {
-                params: params
+            QTy::Fn(f) => QTy::fn_ty(
+                f.params()
                     .iter()
-                    .map(|p| p.instantiate(slot_map, use_args, owned_params, line))
+                    .map(|p| p.instantiate(slot_map, use_args, owned_params, line, g))
                     .collect::<Result<Vec<_>, _>>()?,
-                ret: Box::new(ret.instantiate(slot_map, use_args, owned_params, line)?),
-                own: *slot_map.get(own).unwrap_or(own),
-                row: Rc::new(row.instantiate(slot_map, use_args, owned_params, line)?),
-            },
-            QTy::Tuple(items) => QTy::Tuple(
-                items
-                    .iter()
-                    .map(|it| it.instantiate(slot_map, use_args, owned_params, line))
-                    .collect::<Result<Vec<_>, _>>()?,
+                f.ret().instantiate(slot_map, use_args, owned_params, line, g)?,
+                slot_map.get(&f.own()).unwrap_or(f.own()),
+                if f.row().is_unchanged(slot_map, use_args, owned_params) {
+                    Rc::clone(f.row())
+                } else {
+                    Rc::new(f.row().instantiate(slot_map, use_args, owned_params, line, g)?)
+                },
             ),
-            QTy::Array(elem) => QTy::Array(Box::new(elem.instantiate(
-                slot_map,
-                use_args,
-                owned_params,
-                line,
-            )?)),
-            QTy::Con { con, args } => QTy::Con {
-                con: *con,
-                args: args.instantiate(slot_map, use_args, owned_params, line)?,
-            },
-            QTy::Record(row) => {
-                QTy::Record(Rc::new(row.instantiate(slot_map, use_args, owned_params, line)?))
+            QTy::Tuple(t) => QTy::build_tuple(t.items().len(), g, |i, g| {
+                t.items()[i].instantiate(slot_map, use_args, owned_params, line, g)
+            })?,
+            QTy::Array(a) => {
+                let e = a.elem().instantiate(slot_map, use_args, owned_params, line, g)?;
+                QTy::array(e, g)
+            }
+            QTy::Con(c) => {
+                let a = c.args().instantiate(slot_map, use_args, owned_params, line, g)?;
+                QTy::con(c.con(), a, g)
+            }
+            QTy::Record(r) => {
+                let row = r.row().instantiate(slot_map, use_args, owned_params, line, g)?;
+                QTy::record(row, g)
             }
         })
     }
@@ -558,15 +940,15 @@ impl QTy {
     pub fn contains_fn(&self) -> bool {
         match self {
             QTy::Plain | QTy::Param(_) => false,
-            QTy::Fn { .. } => true,
-            QTy::Tuple(items) => items.iter().any(QTy::contains_fn),
-            QTy::Array(elem) => elem.contains_fn(),
-            QTy::Con { args, .. } => args.nodes.iter().any(|a| match a {
+            QTy::Fn(_) => true,
+            QTy::Tuple(t) => t.items().iter().any(QTy::contains_fn),
+            QTy::Array(a) => a.elem().contains_fn(),
+            QTy::Con(c) => c.args().nodes.iter().any(|a| match a {
                 QArg::Ty(t) => t.contains_fn(),
                 QArg::EffectRow(_, _) => true,
                 QArg::RecordRow(row) => row.contains_fn(),
             }),
-            QTy::Record(row) => row.contains_fn(),
+            QTy::Record(r) => r.row().contains_fn(),
         }
     }
 
@@ -574,15 +956,15 @@ impl QTy {
     pub fn is_plain(&self) -> bool {
         match self {
             QTy::Plain => true,
-            QTy::Param(_) | QTy::Fn { .. } => false,
-            QTy::Tuple(items) => items.iter().all(QTy::is_plain),
-            QTy::Array(elem) => elem.is_plain(),
-            QTy::Con { args, .. } => args.nodes.iter().all(|a| match a {
+            QTy::Param(_) | QTy::Fn(_) => false,
+            QTy::Tuple(t) => t.items().iter().all(QTy::is_plain),
+            QTy::Array(a) => a.elem().is_plain(),
+            QTy::Con(c) => c.args().nodes.iter().all(|a| match a {
                 QArg::Ty(t) => t.is_plain(),
                 QArg::EffectRow(_, _) => false,
                 QArg::RecordRow(row) => row.is_plain(),
             }),
-            QTy::Record(row) => row.is_plain(),
+            QTy::Record(r) => r.row().is_plain(),
         }
     }
 }
@@ -861,6 +1243,7 @@ fn pair_written_row<'w>(
     wr: &'w WrittenRow,
     from_two_decls: bool,
     is_impl_own: bool,
+    budget: &super::graph::Budget,
 ) -> Option<Vec<Option<&'w [WrittenArg]>>> {
     if is_impl_own {
         if let Some(wtail) = &wr.tail {
@@ -934,6 +1317,9 @@ fn pair_written_row<'w>(
                 let mut total_matches = 0usize;
                 let mut first_unpaired: Option<usize> = None;
                 for &i in candidates {
+                    if !budget.step() {
+                        return None;
+                    }
                     let (_, args) = &labels[i];
                     if args.len() != wargs.len() {
                         continue;
@@ -1056,8 +1442,17 @@ fn qualify_effect_row_inner(
     let paired = match written {
         None => None,
         Some(wr) => {
-            match pair_written_row(ctx, &labels, &tail, wr, ctx.from_two_decls, is_impl_own) {
+            match pair_written_row(
+                ctx,
+                &labels,
+                &tail,
+                wr,
+                ctx.from_two_decls,
+                is_impl_own,
+                g.budget(),
+            ) {
                 Some(p) => Some(p),
+                None if g.over_limit() => return Err(Unsupported::new("too_large", 1)),
                 None => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
             }
         }
@@ -1088,7 +1483,7 @@ fn qualify_effect_row_inner(
         Ty::Error => return Err(Unsupported::new("error_type", ctx.line)),
         Ty::Gen(_) | Ty::Var(_) | Ty::Rigid(_) if ctx.decl_args.is_some() => {
             let (_, brought) = ctx.decl_effect_row(&tail)?;
-            elabels.extend(brought.labels.iter().cloned());
+            elabels.extend(brought.iter_labels().cloned());
             brought.tail
         }
         Ty::Gen(_) | Ty::Var(_) | Ty::Rigid(_) => {
@@ -1103,7 +1498,7 @@ fn qualify_effect_row_inner(
         _ => return Err(Unsupported::new("malformed_effect_row", ctx.line)),
     };
 
-    Ok(ERow { labels: elabels, tail: qtail })
+    Ok(ERow::with_watermark(elabels, qtail, g.len()))
 }
 
 /// Whether `rw` contains a written `_` placeholder (`TypeExpr::Infer`) of
@@ -1181,7 +1576,7 @@ fn written_ty_matches_ty(ctx: &QualCtx<'_>, ty: &Ty, wty: &WrittenTy) -> bool {
         WrittenTy::Record { fields, rest } => match &zt {
             Ty::Record(row) => {
                 let (rlabels, rtail) = row.row_parts();
-                let mut rmap: HashMap<&str, &Ty> = HashMap::with_capacity(rlabels.len());
+                let mut rmap: BTreeMap<&str, &Ty> = BTreeMap::new();
                 for (label, args) in &rlabels {
                     if args.len() != 1 || rmap.insert(label.as_str(), &args[0]).is_some() {
                         return false;
@@ -1293,7 +1688,9 @@ pub fn qualify_args(
                     }
                     ctx.decl_effect_row(&tail)?.0
                 } else {
-                    g.fresh()
+                    let q = g.fresh();
+                    if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
+                    q
                 };
                 nodes.push(QArg::EffectRow(q, erow));
             }
@@ -1310,7 +1707,7 @@ pub fn qualify_args(
         tys.push(ctx.recorded(arg_ty));
     }
     tys.extend(args[kinds.len()..].iter().map(|instance| ctx.recorded(instance)));
-    Ok(QArgs { nodes, tys: Rc::from(tys) })
+    Ok(QArgs { nodes: Rc::from(nodes), tys: Rc::from(tys) })
 }
 
 /// Build a [`QTy`] from a final [`Ty`] and its optional recorded [`WrittenTy`].
@@ -1353,7 +1750,7 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                     _ => Err(Unsupported::new("decl_arg_mismatch", ctx.line)),
                 }
             } else {
-                Ok(QTy::Param(*i))
+                Ok(QTy::param(*i, g))
             }
         }
         Ty::Var(_) | Ty::Rigid(_) => {
@@ -1361,7 +1758,7 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 return Err(Unsupported::new("written_shape_mismatch", ctx.line));
             }
             if let Some(&idx) = ctx.gen_map.get(ty) {
-                Ok(QTy::Param(idx))
+                Ok(QTy::param(idx, g))
             } else if ctx.decl_args.is_some() {
                 // A declaration read without its body names every variable
                 // of its type: one it does not name is reported.
@@ -1384,12 +1781,9 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 Some(WrittenTy::Tuple(ws)) if ws.len() == items.len() => Some(ws.as_slice()),
                 _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
             };
-            let mut out = Vec::with_capacity(items.len());
-            for (i, it) in items.iter().enumerate() {
-                let w = witems.and_then(|ws| ws.get(i));
-                out.push(qualify_ty(it, w, ctx, g)?);
-            }
-            Ok(QTy::Tuple(out))
+            QTy::build_tuple(items.len(), g, |i, g| {
+                qualify_ty(&items[i], witems.and_then(|ws| ws.get(i)), ctx, g)
+            })
         }
         Ty::Fn(params, ret, row) => {
             let (wparams, wret, wmark) = match written {
@@ -1437,7 +1831,8 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                     }
                 }
             };
-            Ok(QTy::Fn { params: qparams, ret: Box::new(qret), own, row: qrow })
+            if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
+            Ok(QTy::fn_ty(qparams, qret, own, qrow))
         }
         Ty::Con(con, args) => match con {
             TyCon::Unit => {
@@ -1487,7 +1882,7 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                     _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
                 };
                 let qelem = qualify_ty(elem_ty, welem, ctx, g)?;
-                Ok(QTy::Array(Box::new(qelem)))
+                Ok(QTy::array(qelem, g))
             }
             TyCon::Adt(tid) => {
                 let ti = ctx.r.ty(*tid);
@@ -1499,7 +1894,7 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                     _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
                 };
                 let qargs = qualify_args(ArgsOf::Data, args, &ti.param_kinds, wargs, ctx, g)?;
-                Ok(QTy::Con { con: *con, args: qargs })
+                Ok(QTy::con(*con, qargs, g))
             }
             TyCon::Cont => {
                 let wargs = match written {
@@ -1510,7 +1905,7 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                     _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
                 };
                 let qargs = qualify_args(ArgsOf::Cont, args, &[Kind::Type], wargs, ctx, g)?;
-                Ok(QTy::Con { con: TyCon::Cont, args: qargs })
+                Ok(QTy::con(TyCon::Cont, qargs, g))
             }
             TyCon::Cap(eff) => {
                 if written.is_some() {
@@ -1518,7 +1913,7 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 }
                 let param_kinds = &ctx.r.effect(*eff).param_kinds;
                 let qargs = qualify_args(ArgsOf::Cap, args, param_kinds, None, ctx, g)?;
-                Ok(QTy::Con { con: *con, args: qargs })
+                Ok(QTy::con(*con, qargs, g))
             }
             TyCon::Tensor | TyCon::DynFin => {
                 let wargs = match written {
@@ -1530,7 +1925,7 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 };
                 let kinds = vec![Kind::Type; args.len()];
                 let qargs = qualify_args(ArgsOf::Data, args, &kinds, wargs, ctx, g)?;
-                Ok(QTy::Con { con: *con, args: qargs })
+                Ok(QTy::con(*con, qargs, g))
             }
         },
         Ty::Record(row) => {
@@ -1541,7 +1936,7 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 }
                 _ => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
             };
-            Ok(QTy::Record(Rc::new(qualify_record_row(row, wfields, whas_rest, ctx, g)?)))
+            Ok(QTy::record(qualify_record_row(row, wfields, whas_rest, ctx, g)?, g))
         }
         Ty::RowEmpty | Ty::RowExt(..) => Err(Unsupported::new("row_in_value_position", ctx.line)),
     }
@@ -1556,10 +1951,10 @@ pub fn qualify_record_row(
     ctx: &mut QualCtx<'_>,
     g: &mut Graph,
 ) -> Result<QRow, Unsupported> {
-    let mut wmap: Option<HashMap<String, &WrittenTy>> = match written_fields {
+    let mut wmap: Option<BTreeMap<String, &WrittenTy>> = match written_fields {
         None => None,
         Some(wfs) => {
-            let mut m = HashMap::with_capacity(wfs.len());
+            let mut m = BTreeMap::new();
             for (name, wty) in wfs {
                 if m.insert(field_label(name), wty).is_some() {
                     return Err(Unsupported::new("duplicate_record_field", ctx.line));

@@ -1,7 +1,7 @@
 //! Solved function summaries for top-level definitions, local `fn`s, and
 //! lambdas.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use crate::ids::{BuiltinId, CtorId, DefId, OpId, TraitId};
@@ -13,11 +13,14 @@ use crate::span::{SourceId, Span};
 use crate::types::{Kind, Scheme, Ty, TyCon};
 
 use super::goals::{scheme_goals, Clause, Goal};
-use super::graph::{EdgeWhy, Graph, LoopReach, QId, Reached, Search, SeedInfo, SeedKind, SummaryOrigin};
+use super::graph::{
+    Budget, EdgeWhy, Graph, LoopReach, QId, Reached, RoundReach, Search, SeedInfo, SeedKind,
+    SummaryOrigin,
+};
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, qualify_effect_row, qualify_ty,
     qualify_type_args, zonk_ty, zonk_tys, Dir, ELabel, ERow, OpSlot, QArg, QArgs, QRow, QTy,
-    QualCtx,
+    QualCtx, SlotMap,
 };
 use super::Unsupported;
 
@@ -28,6 +31,19 @@ pub struct Slot {
     pub q: QId,
     pub gives: bool,
     pub takes: bool,
+}
+
+/// Summary edges discovered during one `close_group` round: identical to
+/// [`SummaryEdges`] except that `from_may_loop` records only slot indices
+/// without selecting a seed yet.
+#[derive(Clone, Debug)]
+pub(crate) struct RoundEdges {
+    pub origin: SummaryOrigin,
+    pub from_may_loop: Vec<usize>,
+    pub edges: Vec<(usize, usize)>,
+    pub to_must_finish: Vec<usize>,
+    pub from_captured: Vec<(QId, usize)>,
+    pub to_captured: Vec<(usize, QId)>,
 }
 
 /// Solved summary edges of a callable over its `slots`, without repeating the
@@ -79,9 +95,9 @@ pub fn collect_interface_slots(
     param_flow: &[Vec<ParamFlow>],
 ) -> Vec<Slot> {
     let mut raw = Vec::new();
-    interface.collect_slots(Dir::Forward, param_flow, &mut raw);
+    interface.collect_slots_from(mark, Dir::Forward, param_flow, &mut raw);
     for goal in goals {
-        goal.collect_slots(param_flow, &mut raw);
+        goal.collect_slots_from(mark, param_flow, &mut raw);
     }
     let mut slots: Vec<Slot> = Vec::new();
     let mut index: HashMap<QId, usize> = HashMap::new();
@@ -102,11 +118,15 @@ pub fn collect_interface_slots(
 }
 
 /// The searches from one slot of a callable, kept so that a later solve
-/// continues them.
+/// continues them without re-emitting already-reported summary facts.
 #[derive(Debug)]
 pub struct SlotSearches {
     /// One search of each kind, in the order of [`SearchKind`].
     pub by_kind: [Search; 3],
+    /// Whether `from_may_loop` has already been reported for this slot.
+    pub sent_seed: bool,
+    /// Whether `to_must_finish` has already been reported for this slot.
+    pub sent_to_must_finish: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,7 +141,11 @@ pub enum SearchKind {
 
 impl SlotSearches {
     pub fn new(slot: &Slot) -> Self {
-        Self { by_kind: std::array::from_fn(|_| Search::new(slot.q)) }
+        Self {
+            by_kind: std::array::from_fn(|_| Search::new(slot.q)),
+            sent_seed: false,
+            sent_to_must_finish: false,
+        }
     }
 }
 
@@ -151,23 +175,102 @@ impl SlotSearches {
 ///   reaching each interface slot without passing through an earlier recordable
 ///   node. Every captured node is recordable except for a `total` callable's
 ///   own slot, where `from_may_loop` is omitted and only captured nodes in
-///   `handed_in` (inputs of enclosing callables) are recordable; other captured
-///   nodes are traversed without being recorded.
+///   `is_handed_in` (inputs of enclosing callables) are recordable; other
+///   captured nodes are traversed without being recorded.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_summary_edges(
     origin: SummaryOrigin,
     slots: &[Slot],
     own: QId,
     is_total: bool,
-    handed_in: &HashSet<QId>,
+    is_handed_in: impl Fn(QId) -> bool,
     is_nested_sink: impl Fn(QId) -> bool,
     mark: u32,
     loops: &LoopReach,
     g: &Graph,
     searches: &mut [SlotSearches],
-    mut followed: impl FnMut(QId, usize, SearchKind),
+    followed: impl FnMut(QId, usize, SearchKind),
 ) -> SummaryEdges {
-    let mut solved = SummaryEdges {
+    let mut from_may_loop = Vec::new();
+    let round = solve_edges_core(
+        origin,
+        slots,
+        own,
+        is_total,
+        is_handed_in,
+        is_nested_sink,
+        mark,
+        loops.edges_read(),
+        |q| {
+            if let Some(seed) = loops.first_seed_to(q) {
+                from_may_loop.push(seed);
+                true
+            } else {
+                false
+            }
+        },
+        g,
+        searches,
+        followed,
+    );
+    SummaryEdges {
+        origin: round.origin,
+        from_may_loop: round.from_may_loop.into_iter().zip(from_may_loop).collect(),
+        edges: round.edges,
+        to_must_finish: round.to_must_finish,
+        from_captured: round.from_captured,
+        to_captured: round.to_captured,
+    }
+}
+
+/// Incremental summary solve used inside `close_group` rounds, reading only
+/// boolean reachability from `reach`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_round_edges(
+    origin: SummaryOrigin,
+    slots: &[Slot],
+    own: QId,
+    is_total: bool,
+    is_handed_in: impl Fn(QId) -> bool,
+    is_nested_sink: impl Fn(QId) -> bool,
+    mark: u32,
+    reach: &RoundReach,
+    g: &Graph,
+    searches: &mut [SlotSearches],
+    followed: impl FnMut(QId, usize, SearchKind),
+) -> RoundEdges {
+    solve_edges_core(
+        origin,
+        slots,
+        own,
+        is_total,
+        is_handed_in,
+        is_nested_sink,
+        mark,
+        reach.edges_read(),
+        |q| reach.is_reached(q),
+        g,
+        searches,
+        followed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_edges_core(
+    origin: SummaryOrigin,
+    slots: &[Slot],
+    own: QId,
+    is_total: bool,
+    is_handed_in: impl Fn(QId) -> bool,
+    is_nested_sink: impl Fn(QId) -> bool,
+    mark: u32,
+    edges_read: usize,
+    mut on_reached_output: impl FnMut(QId) -> bool,
+    g: &Graph,
+    searches: &mut [SlotSearches],
+    mut followed: impl FnMut(QId, usize, SearchKind),
+) -> RoundEdges {
+    let mut solved = RoundEdges {
         origin,
         from_may_loop: Vec::new(),
         edges: Vec::new(),
@@ -175,6 +278,9 @@ pub fn solve_summary_edges(
         from_captured: Vec::new(),
         to_captured: Vec::new(),
     };
+    if g.over_limit() {
+        return solved;
+    }
     let is_captured = |u: QId| u.0 >= 2 && u.0 < mark;
     let first_slot = slots.iter().map(|s| s.q).min().unwrap_or(QId::FINISHES);
     let last_slot = slots.iter().map(|s| s.q).max().unwrap_or(QId::FINISHES);
@@ -184,14 +290,16 @@ pub fn solve_summary_edges(
     let mut new = Reached::default();
     for (i, (slot, searches)) in slots.iter().zip(searches).enumerate() {
         let is_total_own = is_total && slot.q == own;
-        if slot.gives && !is_total_own {
-            if let Some(seed) = loops.first_seed_to(slot.q) {
-                solved.from_may_loop.push((i, seed));
-            }
+        if slot.gives && !is_total_own && !searches.sent_seed && on_reached_output(slot.q) {
+            searches.sent_seed = true;
+            solved.from_may_loop.push(i);
         }
 
         let [all, to_captured, from_captured] = &mut searches.by_kind;
         all.run_forward(g, |_| false, &mut new);
+        if g.over_limit() {
+            return solved;
+        }
         let mut reaches_sink = false;
         for &q in &new.followed {
             followed(q, i, SearchKind::All);
@@ -214,7 +322,8 @@ pub fn solve_summary_edges(
                 }
             }
         }
-        if reaches_sink {
+        if reaches_sink && !searches.sent_to_must_finish {
+            searches.sent_to_must_finish = true;
             solved.to_must_finish.push(i);
         }
 
@@ -223,13 +332,19 @@ pub fn solve_summary_edges(
             continue;
         }
         to_captured.run_forward(g, is_captured, &mut new);
+        if g.over_limit() {
+            return solved;
+        }
         for &q in &new.followed {
             followed(q, i, SearchKind::ToCaptured);
         }
         solved.to_captured.extend(new.stopped.iter().map(|&u| (i, u)));
         let is_recordable =
-            |u: QId| is_captured(u) && (!is_total_own || handed_in.contains(&u));
-        from_captured.run_backward(g, loops.edges_read(), is_recordable, &mut new);
+            |u: QId| is_captured(u) && (!is_total_own || is_handed_in(u));
+        from_captured.run_backward(g, edges_read, is_recordable, &mut new);
+        if g.over_limit() {
+            return solved;
+        }
         for &q in &new.followed {
             followed(q, i, SearchKind::FromCaptured);
         }
@@ -249,7 +364,7 @@ pub fn solve_summary(
     slots: Vec<Slot>,
     own: QId,
     is_total: bool,
-    handed_in: &HashSet<QId>,
+    is_handed_in: impl Fn(QId) -> bool,
     is_nested_sink: impl Fn(QId) -> bool,
     mark: u32,
     loops: &LoopReach,
@@ -260,7 +375,7 @@ pub fn solve_summary(
         &slots,
         own,
         is_total,
-        handed_in,
+        is_handed_in,
         is_nested_sink,
         mark,
         loops,
@@ -289,15 +404,68 @@ pub fn allocate_copy(
     g: &mut Graph,
 ) -> Result<(QTy, Vec<QId>, Vec<Goal>), Unsupported> {
     let use_args = qualify_type_args(params, inst_args, ctx, g)?;
-    let fresh: Vec<QId> = slots.iter().map(|_| g.fresh()).collect();
-    let slot_map: HashMap<QId, QId> =
-        slots.iter().map(|s| s.q).zip(fresh.iter().copied()).collect();
-    let qty = interface.instantiate(&slot_map, &use_args, params, ctx.line)?;
+    let mut fresh = Vec::with_capacity(slots.len());
+    for _ in slots {
+        fresh.push(g.fresh());
+        if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
+    }
+    let slot_map: SlotMap = slots.iter().map(|s| s.q).zip(fresh.iter().copied()).collect();
+    let qty = interface.instantiate(&slot_map, &use_args, params, ctx.line, g)?;
     let mut copy_goals = Vec::with_capacity(goals.len());
     for goal in goals {
-        copy_goals.push(goal.instantiate(&slot_map, &use_args, params, inst_args, ctx.t, ctx.line)?);
+        copy_goals.push(goal.instantiate(&slot_map, &use_args, params, inst_args, ctx.t, ctx.line, g)?);
     }
     Ok((qty, fresh, copy_goals))
+}
+
+/// Apply a callable's round edges to a copy during `close_group`. Reachability
+/// from `MAY_LOOP` is propagated via an unseeded summary edge and recorded in
+/// `summary_seeds` as `(callee_slot, copy_slot)` for the finished-graph seed
+/// pass.
+pub(crate) fn apply_round_summary(
+    solved: &RoundEdges,
+    callee_slots: &[Slot],
+    fresh: &[QId],
+    use_sink: QId,
+    use_span: Span,
+    g: &mut Graph,
+    summary_seeds: &mut Vec<(QId, QId)>,
+) {
+    if g.over_limit() {
+        return;
+    }
+    let why = EdgeWhy::Summary(solved.origin, use_span);
+    for &j in &solved.from_may_loop {
+        g.edge(QId::MAY_LOOP, fresh[j], why);
+        summary_seeds.push((callee_slots[j].q, fresh[j]));
+        if g.over_limit() {
+            return;
+        }
+    }
+    for &(i, j) in &solved.edges {
+        g.edge(fresh[i], fresh[j], why);
+        if g.over_limit() {
+            return;
+        }
+    }
+    for &i in &solved.to_must_finish {
+        g.edge(fresh[i], use_sink, why);
+        if g.over_limit() {
+            return;
+        }
+    }
+    for &(cap, j) in &solved.from_captured {
+        g.edge(cap, fresh[j], why);
+        if g.over_limit() {
+            return;
+        }
+    }
+    for &(i, cap) in &solved.to_captured {
+        g.edge(fresh[i], cap, why);
+        if g.over_limit() {
+            return;
+        }
+    }
 }
 
 /// Apply a callable's solved summary edges to a previously allocated copy.
@@ -322,6 +490,7 @@ fn apply_summary_edges(
     certified: bool,
     g: &mut Graph,
 ) {
+    if g.over_limit() { return; }
     let why = EdgeWhy::Summary(solved.origin, use_span);
     for &(j, seed) in &solved.from_may_loop {
         // Net: `certified` is only true for a copy of an extern's summary,
@@ -331,18 +500,23 @@ fn apply_summary_edges(
             continue;
         }
         g.seed(fresh[j], seed);
+        if g.over_limit() { return; }
     }
     for &(i, j) in &solved.edges {
         g.edge(fresh[i], fresh[j], why);
+        if g.over_limit() { return; }
     }
     for &i in &solved.to_must_finish {
         g.edge(fresh[i], use_sink, why);
+        if g.over_limit() { return; }
     }
     for &(cap, j) in &solved.from_captured {
         g.edge(cap, fresh[j], why);
+        if g.over_limit() { return; }
     }
     for &(i, cap) in &solved.to_captured {
         g.edge(fresh[i], cap, why);
+        if g.over_limit() { return; }
     }
 }
 
@@ -351,6 +525,10 @@ fn apply_summary_edges(
 /// `Kind::EffectRow` variable's qualifier node gets an edge into `sink` (used
 /// when checking an impl's method or a default body against its trait
 /// declaration).
+///
+/// If `cg` passes its budget limit while allocating effect-row nodes, the loop
+/// stops immediately and returns shortened parallel vectors; callers must
+/// check `cg.over_limit()` before indexing or reading the result.
 pub fn init_decl_params(
     param_kinds: &[Kind],
     row_sink: Option<(QId, Span)>,
@@ -364,15 +542,16 @@ pub fn init_decl_params(
         params.push((idx, kind));
         tys.push(Ty::Gen(idx));
         match kind {
-            Kind::Type => nodes.push(QArg::Ty(QTy::Param(idx))),
+            Kind::Type => nodes.push(QArg::Ty(QTy::param(idx, cg))),
             Kind::EffectRow => {
                 let q = cg.fresh();
                 if let Some((sink, span)) = row_sink {
                     cg.edge(q, sink, EdgeWhy::WrittenMark(span));
                 }
+                if cg.over_limit() { break; }
                 nodes.push(QArg::EffectRow(
                     q,
-                    Rc::new(ERow { labels: Vec::new(), tail: Some(idx) }),
+                    Rc::new(ERow::new(Vec::new(), Some(idx))),
                 ));
             }
             Kind::RecordRow => nodes.push(QArg::RecordRow(QRow {
@@ -381,7 +560,7 @@ pub fn init_decl_params(
             })),
         }
     }
-    (params, QArgs { nodes, tys: Rc::from(tys) })
+    (params, QArgs { nodes: Rc::from(nodes), tys: Rc::from(tys) })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -398,9 +577,14 @@ fn finish_decl_summary(
     seed_to_sink_kind: &'static str,
     line: usize,
 ) -> Result<Summary, Unsupported> {
+    if cg.over_limit() {
+        return Err(Unsupported::new("too_large", 1));
+    }
     let slots = collect_interface_slots(&interface, &goals, 2, param_flow);
     let loops = LoopReach::of(cg);
-    let empty_handed = HashSet::new();
+    if cg.over_limit() {
+        return Err(Unsupported::new("too_large", 1));
+    }
     let summary = solve_summary(
         origin,
         interface,
@@ -409,12 +593,15 @@ fn finish_decl_summary(
         slots,
         own,
         is_total,
-        &empty_handed,
+        |_| false,
         |q| q == sink,
         2,
         &loops,
         cg,
     );
+    if cg.over_limit() {
+        return Err(Unsupported::new("too_large", 1));
+    }
     // Inference refuses a written `total` combined with `Diverge`, so report
     // rather than assume if a seed reaches the declaration's sink.
     if loops.first_seed_to(sink).is_some() {
@@ -550,10 +737,11 @@ fn read_fn_decl(
             cg.edge(q, sink, EdgeWhy::WrittenMark(span));
             q
         };
+        if cg.over_limit() { return Err(Unsupported::new("too_large", 1)); }
         (own, qrow)
     };
 
-    Ok(QTy::Fn { params: qparams, ret: Box::new(qret), own, row: qrow })
+    Ok(QTy::fn_ty(qparams, qret, own, qrow))
 }
 
 /// Build the solved summary of a bodyless callable (a library function, a
@@ -564,13 +752,16 @@ fn build_fn_decl_summary(
     t: &Typed,
     spec: FnDeclSpec<'_>,
     line: usize,
+    budget: Budget,
 ) -> Result<Summary, Unsupported> {
-    let mut cg = Graph::new();
+    let mut cg = Graph::with_budget(budget);
     let sink = cg.fresh();
     let (params, decl_args) = init_decl_params(spec.param_kinds, None, &mut cg);
+    if cg.over_limit() { return Err(Unsupported::new("too_large", 1)); }
     let interface = read_fn_decl(r, t, &spec, &decl_args, sink, line, &mut cg)?;
-    let QTy::Fn { own, .. } = interface else {
-        unreachable!("read_fn_decl always returns QTy::Fn");
+    let own = match &interface {
+        QTy::Fn(f) => f.own(),
+        _ => unreachable!("read_fn_decl always returns QTy::Fn"),
     };
     let clause = Clause {
         scheme: Some(spec.scheme),
@@ -643,19 +834,21 @@ fn fn_decl_head<'a>(
 }
 
 /// Build the solved summary of an `extern "C"` function from its declared
-/// scheme. An extern has no Ker body and may run for ever unless its certified
-/// wrapper calls it, so its own qualifier carries a [`SeedKind::ExternFn`] seed
-/// at its declaration name. The C destructor named in `type T drop f` is
-/// trusted to return (declaring the handle is its certificate), so dropping a
-/// foreign handle adds no seed and a `total fn`, check, or certified wrapper
-/// may hold a handle and let it go. Written types and rows are omitted because
-/// an `out` parameter reshapes the scheme's parameter and return types, and
-/// externs carry no function types or written marks.
+/// scheme, charging graph allocations against the pass's shared `budget`. An
+/// extern has no Ker body and may run for ever unless its certified wrapper
+/// calls it, so its own qualifier carries a [`SeedKind::ExternFn`] seed at its
+/// declaration name. The C destructor named in `type T drop f` is trusted to
+/// return (declaring the handle is its certificate), so dropping a foreign
+/// handle adds no seed and a `total fn`, check, or certified wrapper may hold
+/// a handle and let it go. Written types and rows are omitted because an `out`
+/// parameter reshapes the scheme's parameter and return types, and externs
+/// carry no function types or written marks.
 pub fn build_extern_fn_summary(
     r: &Resolved,
     t: &Typed,
     d: DefId,
     line: usize,
+    budget: Budget,
 ) -> Result<Summary, Unsupported> {
     let di = r.def(d);
     let head = fn_decl_head(r, t, d, line)?;
@@ -686,6 +879,7 @@ pub fn build_extern_fn_summary(
             name_span: f.name_span,
         },
         line,
+        budget,
     )
 }
 
@@ -697,6 +891,19 @@ pub fn build_lib_fn_summary(
     d: DefId,
     line: usize,
 ) -> Result<Summary, Unsupported> {
+    build_lib_fn_summary_with_budget(r, t, d, line, Budget::unbounded())
+}
+
+/// Build the solved summary of a library function from its declared signature
+/// without walking its body, charging allocations against the pass's shared
+/// `budget`.
+pub(crate) fn build_lib_fn_summary_with_budget(
+    r: &Resolved,
+    t: &Typed,
+    d: DefId,
+    line: usize,
+    budget: Budget,
+) -> Result<Summary, Unsupported> {
     let di = r.def(d);
     let head = fn_decl_head(r, t, d, line)?;
     let f = head.f;
@@ -704,7 +911,7 @@ pub fn build_lib_fn_summary(
     // did, this hands it to `build_extern_fn_summary` so it is summarized like
     // any other extern.
     if f.ext.is_some() {
-        return build_extern_fn_summary(r, t, d, line);
+        return build_extern_fn_summary(r, t, d, line, budget);
     }
 
     let mut gen_map = HashMap::new();
@@ -781,6 +988,7 @@ pub fn build_lib_fn_summary(
             name_span: f.name_span,
         },
         line,
+        budget,
     )
 }
 
@@ -857,6 +1065,19 @@ pub fn build_builtin_summary(
     b: BuiltinId,
     line: usize,
 ) -> Result<Summary, Unsupported> {
+    build_builtin_summary_with_budget(r, t, b, line, Budget::unbounded())
+}
+
+/// Build the solved summary of an ordinary built-in function from its recorded
+/// scheme and written marks, charging allocations against the pass's shared
+/// `budget`.
+pub(crate) fn build_builtin_summary_with_budget(
+    r: &Resolved,
+    t: &Typed,
+    b: BuiltinId,
+    line: usize,
+    budget: Budget,
+) -> Result<Summary, Unsupported> {
     let Some(bf) = r.builtins.get(b.index()) else {
         return Err(Unsupported::new("missing_builtin", line));
     };
@@ -909,22 +1130,26 @@ pub fn build_builtin_summary(
             name_span: Span::DUMMY,
         },
         line,
+        budget,
     )
 }
 
 /// Build the solved summary of a constructor with fields from its declared
-/// field types (`declared_field`).
+/// field types (`declared_field`), charging allocations against the pass's
+/// shared `budget`.
 pub fn build_ctor_summary(
     r: &Resolved,
     t: &Typed,
     ctor: CtorId,
     line: usize,
+    budget: Budget,
 ) -> Result<Summary, Unsupported> {
     let ci = r.ctor(ctor);
     let ti = r.ty(ci.type_id);
-    let mut cg = Graph::new();
+    let mut cg = Graph::with_budget(budget);
     let sink = cg.fresh();
     let (params, decl_args) = init_decl_params(&ti.param_kinds, None, &mut cg);
+    if cg.over_limit() { return Err(Unsupported::new("too_large", 1)); }
 
     let empty_gen = HashMap::new();
     let ctx = QualCtx {
@@ -943,12 +1168,12 @@ pub fn build_ctor_summary(
         qfields.push(declared_field(ctor, fi, &decl_args, &ctx, &mut cg)?);
     }
 
-    let interface = QTy::Fn {
-        params: qfields,
-        ret: Box::new(QTy::Con { con: TyCon::Adt(ci.type_id), args: decl_args }),
-        own: QId::FINISHES,
-        row: Rc::new(ERow::default()),
-    };
+    let interface = QTy::fn_ty(
+        qfields,
+        QTy::con(TyCon::Adt(ci.type_id), decl_args, &mut cg),
+        QId::FINISHES,
+        Rc::new(ERow::default()),
+    );
     finish_decl_summary(
         SummaryOrigin::Value(ValueRef::Ctor(ctor)),
         interface,
@@ -965,23 +1190,26 @@ pub fn build_ctor_summary(
 }
 
 /// Build the solved summary of an effect operation from its declared scheme
-/// (`Typed.op_schemes`) and written marks (`Typed.written_ops`). Its own
-/// qualifier finishes: performing adds no loop to the performer. Its effect row
-/// carries one label for the effect when the effect has parameters.
+/// (`Typed.op_schemes`) and written marks (`Typed.written_ops`), charging
+/// allocations against the pass's shared `budget`. Its own qualifier finishes:
+/// performing adds no loop to the performer. Its effect row carries one label
+/// for the effect when the effect has parameters.
 pub fn build_op_summary(
     r: &Resolved,
     t: &Typed,
     op: OpId,
     line: usize,
+    budget: Budget,
 ) -> Result<Summary, Unsupported> {
     let op_info = r.op(op);
     let eff = r.effect(op_info.effect);
     let Some(sc) = t.op_schemes.get(op.index()) else {
         return Err(Unsupported::new("missing_op_scheme", line));
     };
-    let mut cg = Graph::new();
+    let mut cg = Graph::with_budget(budget);
     let sink = cg.fresh();
     let (params, decl_args) = init_decl_params(&sc.kinds, None, &mut cg);
+    if cg.over_limit() { return Err(Unsupported::new("too_large", 1)); }
 
     let empty_gen = HashMap::new();
     let ctx = QualCtx {
@@ -1006,20 +1234,12 @@ pub fn build_op_summary(
         Rc::new(ERow::default())
     } else {
         let label_args = QArgs {
-            nodes: decl_args.nodes[..np].to_vec(),
+            nodes: Rc::from(&decl_args.nodes[..np]),
             tys: Rc::from(&decl_args.tys[..np]),
         };
-        Rc::new(ERow {
-            labels: vec![ELabel { effect: op_info.effect, args: label_args }],
-            tail: None,
-        })
+        Rc::new(ERow::new(vec![ELabel { effect: op_info.effect, args: label_args }], None))
     };
-    let interface = QTy::Fn {
-        params: qparams,
-        ret: Box::new(qret),
-        own: QId::FINISHES,
-        row,
-    };
+    let interface = QTy::fn_ty(qparams, qret, QId::FINISHES, row);
     finish_decl_summary(
         SummaryOrigin::Value(ValueRef::Op(op)),
         interface,
@@ -1110,8 +1330,21 @@ pub fn build_method_summary(
     mi: u32,
     line: usize,
 ) -> Result<Summary, Unsupported> {
+    build_method_summary_with_budget(r, t, tr, mi, line, Budget::unbounded())
+}
+
+/// Build the solved summary of a trait method from its declared scheme and
+/// written marks, charging allocations against the pass's shared `budget`.
+pub(crate) fn build_method_summary_with_budget(
+    r: &Resolved,
+    t: &Typed,
+    tr: TraitId,
+    mi: u32,
+    line: usize,
+    budget: Budget,
+) -> Result<Summary, Unsupported> {
     let spec = method_decl_spec(r, t, tr, mi, line)?;
-    build_fn_decl_summary(r, t, spec, line)
+    build_fn_decl_summary(r, t, spec, line, budget)
 }
 
 /// Instantiate a finalized [`Summary`] from an earlier group at a use site by

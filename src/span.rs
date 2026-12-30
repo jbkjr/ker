@@ -115,6 +115,11 @@ impl SourceFile {
         &self.digest
     }
 
+    /// 1-based line holding byte `offset`, without counting the column.
+    pub fn line(&self, offset: usize) -> usize {
+        self.lines.line(offset.min(self.text.len())) + 1
+    }
+
     pub fn line_col(&self, offset: usize) -> LineCol {
         let offset = offset.min(self.text.len());
         let line_idx = self.lines.line(offset);

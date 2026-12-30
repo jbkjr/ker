@@ -682,6 +682,16 @@ impl Subst {
         self.bindings.len() as u32
     }
 
+    /// Direct binding of unification variable `v`, if bound.
+    pub fn var_binding(&self, v: u32) -> Option<&Ty> {
+        self.bindings.get(v as usize).and_then(Option::as_ref)
+    }
+
+    /// Raw slice of variable bindings, indexed by unification variable id.
+    pub fn bindings(&self) -> &[Option<Ty>] {
+        &self.bindings
+    }
+
     /// Start recording bindings; returns whether recording was already on
     /// and the position to read from (see [`Subst::trail_since`]).
     pub fn trail_start(&mut self) -> (bool, usize) {

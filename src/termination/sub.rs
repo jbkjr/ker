@@ -2,7 +2,7 @@
 //! `sub(actual, expected, dir, ...)` records flow between `actual` and
 //! `expected` in one walk carrying `dir` (`Forward`, `Back`, or `Both`).
 
-use std::cell::OnceCell;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -14,19 +14,16 @@ use super::graph::{EdgeWhy, Graph, QId};
 use super::qty::{con_param_dir, Dir, ELabel, ERow, QArg, QArgs, QRow, QTy};
 
 /// Add qualifier flow edge(s) between `a` and `b` according to `dir`.
-pub fn sub_q(a: QId, b: QId, dir: Dir, why: EdgeWhy, g: &mut Graph) {
+pub fn sub_q(a: QId, b: QId, dir: Dir, why: EdgeWhy, g: &mut Graph) -> Result<(), &'static str> {
     match dir {
-        Dir::Forward => {
-            g.edge(a, b, why);
-        }
-        Dir::Back => {
-            g.edge(b, a, why);
-        }
+        Dir::Forward => { g.edge(a, b, why); }
+        Dir::Back => { g.edge(b, a, why); }
         Dir::Both => {
             g.edge(a, b, why);
-            g.edge(b, a, why);
+            if !g.over_limit() { g.edge(b, a, why); }
         }
     }
+    if g.over_limit() { Err("too_large") } else { Ok(()) }
 }
 
 /// Record directed flow between `actual` and `expected` in direction `dir`:
@@ -36,11 +33,12 @@ pub fn sub_q(a: QId, b: QId, dir: Dir, why: EdgeWhy, g: &mut Graph) {
 /// - `Con`: each argument in the direction its parameter is used.
 /// - `Record` and a record-row argument: label by label; the field sets and
 ///   the tails must be equal.
-/// - `Plain` fits anything only under `Forward` on the actual side and `Back`
-///   on the expected side; under `Both`, `Plain` against a non-plain type is
-///   `sub_shape_mismatch`.
-/// - Any mismatched shape/arity returns an explicit unsupported kind instead
-///   of silently dropping flow.
+/// - `Plain` carries no qualifier slots and no shape: two `Plain` values always
+///   fit; against a non-plain type, `Plain` fits only under `Forward` on the
+///   actual side and `Back` on the expected side, reporting `sub_into_plain` in
+///   the opposite direction and `sub_shape_mismatch` under `Both`.
+/// - Any mismatched shape/arity between two non-plain nodes returns an explicit
+///   unsupported kind.
 pub fn sub(
     actual: &QTy,
     expected: &QTy,
@@ -49,6 +47,7 @@ pub fn sub(
     why: EdgeWhy,
     g: &mut Graph,
 ) -> Result<(), &'static str> {
+    if g.over_limit() { return Err("too_large"); }
     match (actual, expected) {
         (QTy::Plain, QTy::Plain) => Ok(()),
         (QTy::Plain, _) => match dir {
@@ -61,38 +60,33 @@ pub fn sub(
             Dir::Back => Ok(()),
             Dir::Both => Err("sub_shape_mismatch"),
         },
-        (QTy::Param(a), QTy::Param(b)) if a == b => Ok(()),
-        (
-            QTy::Fn { params: p1, ret: r1, own: q1, row: row1 },
-            QTy::Fn { params: p2, ret: r2, own: q2, row: row2 },
-        ) if p1.len() == p2.len() => {
+        (QTy::Param(a), QTy::Param(b)) if a.index() == b.index() => Ok(()),
+        (QTy::Fn(f1), QTy::Fn(f2)) if f1.params().len() == f2.params().len() => {
             let pdir = dir.flip();
-            for (a, b) in p1.iter().zip(p2.iter()) {
+            for (a, b) in f1.params().iter().zip(f2.params().iter()) {
                 sub(a, b, pdir, param_flow, why, g)?;
             }
-            sub(r1, r2, dir, param_flow, why, g)?;
-            sub_effect_row(row1, row2, dir, param_flow, why, g)?;
-            sub_q(*q1, *q2, dir, why, g);
-            Ok(())
+            sub(f1.ret(), f2.ret(), dir, param_flow, why, g)?;
+            sub_effect_row(f1.row(), f2.row(), dir, param_flow, why, g)?;
+            sub_q(f1.own(), f2.own(), dir, why, g)
         }
-        (QTy::Tuple(a), QTy::Tuple(b)) if a.len() == b.len() => {
-            for (x, y) in a.iter().zip(b.iter()) {
+        (QTy::Tuple(a), QTy::Tuple(b)) if a.items().len() == b.items().len() => {
+            for (x, y) in a.items().iter().zip(b.items().iter()) {
                 sub(x, y, dir, param_flow, why, g)?;
             }
             Ok(())
         }
-        (QTy::Array(a), QTy::Array(b)) => sub(a, b, dir, param_flow, why, g),
-        (
-            QTy::Con { con: c1, args: a1 },
-            QTy::Con { con: c2, args: a2 },
-        ) if c1 == c2 && a1.nodes.len() == a2.nodes.len() => {
-            for (i, (x, y)) in a1.nodes.iter().zip(a2.nodes.iter()).enumerate() {
-                let arg_dir = dir.combine(con_param_dir(*c1, i, param_flow));
+        (QTy::Array(a), QTy::Array(b)) => sub(a.elem(), b.elem(), dir, param_flow, why, g),
+        (QTy::Con(c1), QTy::Con(c2))
+            if c1.con() == c2.con() && c1.args().nodes.len() == c2.args().nodes.len() =>
+        {
+            for (i, (x, y)) in c1.args().nodes.iter().zip(c2.args().nodes.iter()).enumerate() {
+                let arg_dir = dir.combine(con_param_dir(c1.con(), i, param_flow));
                 sub_qarg(x, y, arg_dir, param_flow, why, g)?;
             }
             Ok(())
         }
-        (QTy::Record(rx), QTy::Record(ry)) => sub_row(rx, ry, dir, param_flow, why, g),
+        (QTy::Record(rx), QTy::Record(ry)) => sub_row(rx.row(), ry.row(), dir, param_flow, why, g),
         _ => Err("sub_shape_mismatch"),
     }
 }
@@ -109,7 +103,7 @@ fn sub_qarg(
     match (x, y) {
         (QArg::Ty(tx), QArg::Ty(ty)) => sub(tx, ty, dir, param_flow, why, g),
         (QArg::EffectRow(qx, rx), QArg::EffectRow(qy, ry)) => {
-            sub_q(*qx, *qy, dir, why, g);
+            sub_q(*qx, *qy, dir, why, g)?;
             sub_effect_row(rx, ry, dir, param_flow, why, g)
         }
         (QArg::RecordRow(rx), QArg::RecordRow(ry)) => sub_row(rx, ry, dir, param_flow, why, g),
@@ -175,7 +169,7 @@ impl NumberedLabels {
     }
 
     fn of_row(row: &ERow) -> Self {
-        Self::of(row.labels.iter().map(|l| (l.effect, Rc::clone(&l.args.tys))))
+        Self::of(row.iter_labels().map(|l| (l.effect, Rc::clone(&l.args.tys))))
     }
 
     fn count(&self, identity: &LabelIdentity) -> usize {
@@ -189,29 +183,60 @@ impl NumberedLabels {
 }
 
 /// The effect row that calls land on: that of the function or the handled body
-/// around them. The row and the index over its labels are one value, so that
-/// whoever puts another row in its place and later puts this one back cannot
-/// leave one with the other's index.
+/// around them. Pushing and popping a handled effect label updates the row and
+/// any built lookup stacks in O(1) without copying outer labels.
 #[derive(Default)]
 pub struct AmbientRow {
     row: Rc<ERow>,
-    /// Made by the first call that needs it.
-    places: OnceCell<HashMap<LabelKey, usize>>,
+    /// Lazily built stack per `LabelIdentity` (outermost first, innermost at top).
+    stacks: RefCell<Option<HashMap<LabelIdentity, Vec<ELabel>>>>,
 }
 
 impl AmbientRow {
     /// `row` as the ambient row, not indexed yet.
     pub fn of(row: Rc<ERow>) -> Self {
-        Self { row, places: OnceCell::new() }
+        Self { row, stacks: RefCell::new(None) }
     }
 
     pub fn row(&self) -> &Rc<ERow> {
         &self.row
     }
 
-    fn get(&self, key: &LabelKey) -> Option<&ELabel> {
-        let places = self.places.get_or_init(|| NumberedLabels::of_row(&self.row).places());
-        places.get(key).map(|&i| &self.row.labels[i])
+    /// Push one handled effect label onto the front of this ambient row in O(1).
+    /// Returns the previous row and identity key needed by [`Self::pop_label`].
+    pub fn push_label(&mut self, label: ELabel, watermark: u32) -> (Rc<ERow>, LabelIdentity) {
+        let prev = Rc::clone(&self.row);
+        let id: LabelIdentity = (label.effect, Rc::clone(&label.args.tys));
+        self.row = ERow::prepend(label.clone(), Rc::clone(&self.row), watermark);
+        if let Some(map) = self.stacks.get_mut() {
+            map.entry(id.clone()).or_default().push(label);
+        }
+        (prev, id)
+    }
+
+    /// Pop the label pushed by the matching [`Self::push_label`] in O(1).
+    pub fn pop_label(&mut self, prev: Rc<ERow>, id: &LabelIdentity) {
+        self.row = prev;
+        if let Some(map) = self.stacks.get_mut() {
+            if let Some(stack) = map.get_mut(id) {
+                stack.pop();
+            }
+        }
+    }
+
+    fn get(&self, key: &LabelKey) -> Option<ELabel> {
+        let mut guard = self.stacks.borrow_mut();
+        let map = guard.get_or_insert_with(|| {
+            let all: Vec<&ELabel> = self.row.iter_labels().collect();
+            let mut m: HashMap<LabelIdentity, Vec<ELabel>> = HashMap::new();
+            for l in all.into_iter().rev() {
+                m.entry((l.effect, Rc::clone(&l.args.tys))).or_default().push(l.clone());
+            }
+            m
+        });
+        let stack = map.get(&key.identity)?;
+        let idx = stack.len().checked_sub(1 + key.nth)?;
+        Some(stack[idx].clone())
     }
 }
 
@@ -238,8 +263,7 @@ fn label_mismatch_kind(
 ) -> &'static str {
     let has_var = label.args.tys.iter().chain(extra).any(ty_has_unsettled_var)
         || other
-            .labels
-            .iter()
+            .iter_labels()
             .any(|l| l.effect == label.effect && l.args.tys.iter().any(ty_has_unsettled_var));
     if has_var {
         "effect_label_ambiguous"
@@ -263,13 +287,15 @@ pub fn sub_effect_row(
     why: EdgeWhy,
     g: &mut Graph,
 ) -> Result<(), &'static str> {
+    if g.over_limit() { return Err("too_large"); }
+    let exp_labels: Vec<&ELabel> = expected.iter_labels().collect();
     let places = NumberedLabels::of_row(expected).places();
-    let mut met = vec![false; expected.labels.len()];
-    for (a, key) in actual.labels.iter().zip(&NumberedLabels::of_row(actual).keys) {
+    let mut met = vec![false; exp_labels.len()];
+    for (a, key) in actual.iter_labels().zip(&NumberedLabels::of_row(actual).keys) {
         match places.get(key) {
             Some(&i) => {
                 met[i] = true;
-                sub_label_args(&a.args, &expected.labels[i].args, param_flow, why, g)?;
+                sub_label_args(&a.args, &exp_labels[i].args, param_flow, why, g)?;
             }
             None if dir == Dir::Back => {}
             None => return Err(label_mismatch_kind(a, &[], expected, "effect_label_mismatch")),
@@ -278,7 +304,7 @@ pub fn sub_effect_row(
     if dir == Dir::Forward {
         return Ok(());
     }
-    match expected.labels.iter().zip(met).find(|&(_, met)| !met) {
+    match exp_labels.into_iter().zip(met).find(|&(_, met)| !met) {
         Some((b, _)) => Err(label_mismatch_kind(b, &[], actual, "effect_label_mismatch")),
         None => Ok(()),
     }
@@ -338,24 +364,25 @@ pub fn link_effect_row(
     why: EdgeWhy,
     g: &mut Graph,
 ) -> Result<Vec<(Ty, QTy)>, &'static str> {
-    if callee_row.labels.is_empty() {
+    if g.over_limit() { return Err("too_large"); }
+    if callee_row.is_empty() {
         return Ok(Vec::new());
     }
     let mut tables: HashMap<EffectId, CallTable<'_>> = HashMap::new();
     for entry in coercions {
-        if callee_row.labels.iter().any(|l| l.effect == entry.effect)
+        if callee_row.iter_labels().any(|l| l.effect == entry.effect)
             && tables.insert(entry.effect, CallTable::of(entry, record_ty)).is_some()
         {
             return Err("duplicate_row_coercion");
         }
     }
     let mut converted = Vec::new();
-    for (label, key) in callee_row.labels.iter().zip(NumberedLabels::of_row(callee_row).keys) {
+    for (label, key) in callee_row.iter_labels().zip(NumberedLabels::of_row(callee_row).keys) {
         let lands_on = match tables.get(&label.effect) {
             None => key,
             Some(table) => match table.targets.get(&key) {
                 Some((callee_label, CoercionTarget::Converted(_))) => {
-                    match (callee_label.args.as_slice(), label.args.nodes.as_slice()) {
+                    match (callee_label.args.as_slice(), &*label.args.nodes) {
                         ([thrown_ty], [QArg::Ty(thrown_qty)]) => {
                             converted.push((thrown_ty.clone(), thrown_qty.clone()));
                             continue;
