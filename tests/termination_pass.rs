@@ -17175,3 +17175,63 @@ fn call_add(a: Tensor[Elem[total () -> Int], Fin[1]], b: Tensor[Elem[total () ->
         Some(SeedKind::WrittenFn),
     );
 }
+
+#[test]
+fn checked_specialized_show_standin_accepts_safe_call() {
+    // A specialized Show impl whose bounds match the derived instance is accepted at a safe call.
+    let src = "\
+type F[t] = F(t)
+impl Show[F[total () -> Int]] { fn show(x) { let F(k) = x; \"{k()}\" } }
+type W[t] = W(t)
+impl Show[W[Option[t]]] where Show[t] {
+  fn show(x) { let W(o) = x; match o { Some(v) => show(v), None => \"-\" } }
+}
+total fn f(w: W[a]) -> String where Show[a] { show(w) }
+total fn u() -> String { f(W(Some(3))) }
+";
+    assert_accepted(src);
+    let (_, j) = check_with_labels(src);
+    assert!(j.is_accepted(), "expected pass with labels accepted, got {:?}", j);
+}
+
+#[test]
+fn checked_specialized_show_standin_objects_at_caller_with_plain_fn() {
+    // When a specialized Show impl's bound is proved by the caller's Show bound, a plain function at the call objects at the caller.
+    let src = "\
+trait Run[a] { total fn run(x: a) -> Int }
+impl Run[total () -> Int] { fn run(f) { f() } }
+type V[t] = V(t)
+type W[t] = W(t)
+impl Show[V[t]] where Run[t] { fn show(x) { let V(k) = x; \"{run(k)}\" } }
+impl Show[W[V[t]]] where Run[t] { fn show(x) { let W(V(k)) = x; \"{run(k)}\" } }
+total fn f(w: W[a]) -> String where Show[a] { show(w) }
+total fn u(k: () -> Int) -> String { f(W(V(k))) }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported: {:?}", s.unsupported);
+    assert_eq!(s.objections.len(), 1, "expected 1 objection: {:?}", s.objections);
+    let o = &s.objections[0];
+    assert_eq!(o.owner_name(), "u");
+    assert_eq!(o.owner_line, 8);
+    assert_eq!(o.seed.kind, SeedKind::WrittenFn);
+    assert_eq!(o.seed_line, 8);
+}
+
+#[test]
+fn checked_specialized_ord_standin_accepts_safe_call() {
+    // A specialized Ord impl whose bounds match the derived instance is accepted at a safe call.
+    let src = "\
+trait Run[a] { total fn run(x: a) -> Int }
+impl Run[total () -> Int] { fn run(f) { f() } }
+impl Run[Int] { fn run(n) { n } }
+type V[t] = V(t)
+type W[t] = W(t)
+impl Ord[V[t]] where Run[t] { fn cmp(x, y) { let V(k) = x; let V(j) = y; cmp(run(k), run(j)) } }
+impl Ord[W[V[t]]] where Run[t] { fn cmp(x, y) { let W(V(k)) = x; let W(V(j)) = y; cmp(run(j), run(k)) } }
+total fn f(w: W[a]) -> Bool where Ord[a] { w < w }
+total fn u() -> Bool { f(W(V(3))) }
+";
+    assert_accepted(src);
+    let (_, j) = check_with_labels(src);
+    assert!(j.is_accepted(), "expected pass with labels accepted, got {:?}", j);
+}

@@ -407,9 +407,10 @@ pub struct GoalState {
     marked_cache: HashMap<(TraitId, Ty, bool), Result<bool, &'static str>>,
     /// Cached answers of [`standin_may_run_marked_impl`] per `(tr, ty)` with
     /// variables renamed in order of first occurrence; no `proved` flag is
-    /// needed because a stand-in impl's bounds are never proved. Bounded by
-    /// `budget.limit()` because each query corresponds to a goal popped in
-    /// [`meet_goals`] and entries are inserted only while `!budget.over_limit()`.
+    /// needed because every caller in [`meet_goals`] holds a proved goal.
+    /// Bounded by `budget.limit()` because each query corresponds to a goal
+    /// popped in [`meet_goals`] and entries are inserted only while
+    /// `!budget.over_limit()`.
     standin_marked_cache: HashMap<(TraitId, Ty), Result<bool, &'static str>>,
     /// For each proof site met during the walk, the impls linked for it and
     /// the source location of the use that met it.
@@ -2332,16 +2333,19 @@ fn impl_scheme_type_goals(
 }
 
 /// Select every impl of `tr` (filtered to data type `adt` when `Some`),
-/// queueing its own scheme goals at the variables of its head as unproved:
-/// the enclosing function only proved what the selected answer needs, not the
-/// `where` bounds of an impl that may stand in for it later. Returns `Ok(true)`
-/// immediately if any selected impl is marked.
+/// queueing its own scheme goals at the variables of its head. Each queued
+/// goal is marked proved only when `trust_checked` is true and inference
+/// recorded the impl in [`Typed::checked_specialized_overrides`]; otherwise it
+/// stays unproved. Returns `Ok(true)` immediately if any selected impl is
+/// marked.
+#[allow(clippy::too_many_arguments)]
 fn enqueue_impls(
     r: &Resolved,
     t: &Typed,
     marked: &HashSet<ImplId>,
     tr: TraitId,
     adt: Option<TypeId>,
+    trust_checked: bool,
     work: &mut VecDeque<(TraitId, Ty, bool)>,
     budget: &Budget,
 ) -> Result<bool, &'static str> {
@@ -2367,24 +2371,26 @@ fn enqueue_impls(
         matching = keyed.into_iter().map(|(_, imp, sc)| (imp, sc)).collect();
     }
     for (imp, head_sc) in matching {
+        let bound_proved = trust_checked && t.checked_specialized_overrides.contains(&imp.id);
         let rigids = head_var_rigids(&head_sc.kinds);
         for (bt, bty) in impl_scheme_type_goals(r, t, imp.id, &rigids, budget)? {
-            work.push_back((bt, bty, false));
+            work.push_back((bt, bty, bound_proved));
         }
     }
     Ok(false)
 }
 
 /// Queue the impls that may answer `(tr, ty)` in place of `ans` once more is
-/// known about the type or the trait, with their bounds unproved via
-/// [`enqueue_impls`]. Returns `Ok(true)` if one of them is marked.
+/// known about the type or the trait via [`enqueue_impls`]. Returns
+/// `Ok(true)` if one of them is marked.
 ///
 /// - `Answer::Impl(imp, _)` when `shows_with(r, tr) != tr` (`Display`):
 ///   - answered by an impl of `tr`: queue `shows_with(r, tr)` at `ty`, unproved;
 ///   - answered by an impl of `shows_with(r, tr)` at a type with a variable:
-///     select every impl of `tr` for that data type.
+///     select every impl of `tr` for that data type, unproved.
 /// - `Answer::Derived(..)` at a data type with a variable: select every impl
-///   of that data type for `tr` and for `shows_with(r, tr)`.
+///   of that data type for `tr` (trusting checked overrides when `proved` is
+///   true) and for `shows_with(r, tr)` (unproved).
 /// - `Answer::Builtin(_)`: nothing.
 #[allow(clippy::too_many_arguments)]
 fn enqueue_standins(
@@ -2394,6 +2400,7 @@ fn enqueue_standins(
     tr: TraitId,
     ty: &Ty,
     ans: AnswerKind,
+    proved: bool,
     work: &mut VecDeque<(TraitId, Ty, bool)>,
     budget: &Budget,
 ) -> Result<bool, &'static str> {
@@ -2407,7 +2414,7 @@ fn enqueue_standins(
                 work.push_back((field_tr, ty.clone(), false));
             } else if ty_has_var(ty) {
                 if let Ty::Con(TyCon::Adt(u), _) = ty {
-                    return enqueue_impls(r, t, marked, tr, Some(*u), work, budget);
+                    return enqueue_impls(r, t, marked, tr, Some(*u), false, work, budget);
                 }
             }
             Ok(false)
@@ -2415,11 +2422,11 @@ fn enqueue_standins(
         AnswerKind::Derived => {
             if ty_has_var(ty) {
                 if let Ty::Con(TyCon::Adt(u), _) = ty {
-                    if enqueue_impls(r, t, marked, tr, Some(*u), work, budget)? {
+                    if enqueue_impls(r, t, marked, tr, Some(*u), proved, work, budget)? {
                         return Ok(true);
                     }
                     if field_tr != tr
-                        && enqueue_impls(r, t, marked, field_tr, Some(*u), work, budget)?
+                        && enqueue_impls(r, t, marked, field_tr, Some(*u), false, work, budget)?
                     {
                         return Ok(true);
                     }
@@ -2445,7 +2452,7 @@ fn standin_may_run_marked_impl(
     budget: &Budget,
 ) -> Result<bool, &'static str> {
     let mut work = VecDeque::new();
-    if enqueue_standins(r, t, marked, tr, ty, ans, &mut work, budget)? {
+    if enqueue_standins(r, t, marked, tr, ty, ans, true, &mut work, budget)? {
         return Ok(true);
     }
     if work.is_empty() {
@@ -2465,7 +2472,8 @@ fn standin_may_run_marked_impl(
 /// - Stand-in impls that may answer `(tr, ty)` once more is known about the
 ///   type or trait ([`enqueue_standins`]).
 /// - Behind a derived answer: every impl of `shows_with(tr)` at each data type
-///   `reach_core` reaches with a variable or in approximation mode.
+///   `reach_core` reaches with a variable (trusting checked overrides when
+///   `proved` and `shows_with(tr) == tr`) or in approximation mode (unproved).
 /// - A goal with no answer: ends if proved by a bound; if unproved, selects
 ///   every impl of a structural trait (and `shows_with`) unproved, or answers
 ///   `true` for a non-structural trait.
@@ -2525,14 +2533,14 @@ fn search_marked_impls(
             for (st, sty) in subs {
                 work.push_back((st, zonk_ty(t, &sty), proved));
             }
-            if enqueue_standins(r, t, marked, tr, &ty, AnswerKind::Derived, &mut work, budget)? {
+            if enqueue_standins(r, t, marked, tr, &ty, AnswerKind::Derived, proved, &mut work, budget)? {
                 return Ok(true);
             }
-            reached_var_adts.extend(unknown);
-            let mut adts: Vec<TypeId> = reached_var_adts.into_iter().collect();
+            let mut adts: Vec<TypeId> = reached_var_adts.union(&unknown).copied().collect();
             adts.sort_by_key(|&u| (module_key(&r.modules[r.ty(u).module]), r.ty(u).name.as_str()));
             for u in adts {
-                if enqueue_impls(r, t, marked, field_tr, Some(u), &mut work, budget)? {
+                let trust = proved && field_tr == tr && !unknown.contains(&u);
+                if enqueue_impls(r, t, marked, field_tr, Some(u), trust, &mut work, budget)? {
                     return Ok(true);
                 }
             }
@@ -2566,6 +2574,7 @@ fn search_marked_impls(
                         tr,
                         &ty,
                         AnswerKind::of(&ans),
+                        false,
                         &mut work,
                         budget,
                     )? {
@@ -2589,11 +2598,11 @@ fn search_marked_impls(
             None => {
                 if !proved {
                     if r.trait_(tr).structural {
-                        if enqueue_impls(r, t, marked, tr, None, &mut work, budget)? {
+                        if enqueue_impls(r, t, marked, tr, None, false, &mut work, budget)? {
                             return Ok(true);
                         }
                         if field_tr != tr
-                            && enqueue_impls(r, t, marked, field_tr, None, &mut work, budget)?
+                            && enqueue_impls(r, t, marked, field_tr, None, false, &mut work, budget)?
                         {
                             return Ok(true);
                         }

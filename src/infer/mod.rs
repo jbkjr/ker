@@ -409,6 +409,9 @@ pub struct Typed {
     pub(crate) impl_index: ImplIndex,
     /// `type Item = T` in an impl, over the impl head's `Gen` variables.
     pub impl_assoc: HashMap<(ImplId, String), Ty>,
+    /// Specialized structural impls whose `where` bounds and predicates were
+    /// verified against an exact derived walk in [`Infer::check_specialized_overrides`].
+    pub checked_specialized_overrides: HashSet<ImplId>,
     pub negative_types: HashSet<TypeId>,
     /// By `TypeId`, then parameter: does a value of the type give the parameter
     /// out, take it in, or both. For a parameter of kind effect row the entry

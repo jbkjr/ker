@@ -24,12 +24,23 @@ pub(super) struct Selection {
     /// Impls a derived instance may run inside a nested data type, at
     /// instantiations the walk doesn't know, each with the type as declared.
     pub reaches: Vec<(ImplId, Ty)>,
+    /// Whether a derived walk met no competing impl on an inner data type.
+    pub exact: bool,
 }
 
 impl Selection {
     fn goals(subs: Vec<(TraitId, Ty)>, preds: Vec<Pred>) -> Selection {
-        Selection { subs, preds, imp: None, reaches: Vec::new() }
+        Selection { subs, preds, imp: None, reaches: Vec::new(), exact: true }
     }
+}
+
+/// What the derived structural instance of a data type needs down to its type
+/// parameters, together with whether the walk met no competing impl on an inner
+/// data type.
+struct DerivedNeeds {
+    givens: Vec<(TraitId, Ty)>,
+    preds: Vec<Pred>,
+    exact: bool,
 }
 
 /// Goals already proved under one definition's givens, by goal and the role
@@ -155,6 +166,25 @@ pub(crate) fn shows_with(r: &Resolved, tr: TraitId) -> TraitId {
     gives(r, tr).find(|g| g.1 == Via::Parts).map_or(tr, |g| g.0)
 }
 
+/// The trait paired with `tr` by [`shows_with`] in the other direction
+/// (`Display` for `Show`), if any.
+fn shown_by(r: &Resolved, tr: TraitId) -> Option<TraitId> {
+    let ti = r.trait_(tr);
+    (ti.name == "Show" && r.modules[ti.module].is_std()).then(|| r.trait_named("Display")).flatten()
+}
+
+/// Whether `head` targets a data type with concrete or repeated type arguments.
+fn is_specialized_adt_head(head: &Scheme) -> bool {
+    let Ty::Con(TyCon::Adt(_), hargs) = &head.ty else { return false };
+    for (i, a) in hargs.iter().enumerate() {
+        let Ty::Gen(k) = a else { return true };
+        if hargs[..i].iter().any(|b| matches!(b, Ty::Gen(j) if j == k)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The `(trait, associated type name)` pairs a dictionary of `tr` gives at an
 /// associated type ([`Via::Assoc`]): `Iterator` at `Iter` for `Iterable`.
 pub(crate) fn assoc_gives(r: &Resolved, tr: TraitId) -> Vec<(TraitId, &'static str)> {
@@ -224,7 +254,7 @@ impl Typed {
             let head = &self.impl_heads[&imp];
             let subs = head.bounds.iter().map(|(bt, b)| (*bt, b.instantiate(&args))).collect();
             let preds = head.preds.iter().map(|p| p.map(&mut |x| x.instantiate(&args))).collect();
-            Some(Selection { subs, preds, imp: Some(imp), reaches: Vec::new() })
+            Some(Selection { subs, preds, imp: Some(imp), reaches: Vec::new(), exact: true })
         };
         if !r.trait_(tr).structural {
             return builtin_instance(r, tr, t).map(|subs| Selection::goals(subs, vec![])).or_else(|| by_impl(tr)).ok_or(());
@@ -256,6 +286,37 @@ impl Typed {
             _ => return Err(()),
         };
         Ok(Selection::goals(subs, vec![]))
+    }
+
+    /// Whether the program holds a hand-written impl of `tr`, or of a trait
+    /// paired with it via [`shows_with`] / [`shown_by`], targeting data type
+    /// `u` with concrete or repeated type arguments.
+    fn has_specialized_adt_impl(&self, r: &Resolved, tr: TraitId, u: TypeId) -> bool {
+        let specialized = |c: TraitId| {
+            self.impl_index
+                .for_con(c, TyCon::Adt(u))
+                .iter()
+                .filter_map(|id| self.impl_heads.get(id))
+                .any(is_specialized_adt_head)
+        };
+        if specialized(tr) {
+            return true;
+        }
+        let parts = shows_with(r, tr);
+        if parts != tr && specialized(parts) {
+            return true;
+        }
+        shown_by(r, tr).is_some_and(specialized)
+    }
+
+    /// Whether data type `u`, met inside a derived walk for `tr` (using
+    /// `field_tr` on fields), has an impl that may answer at a concrete type
+    /// in place of the walk.
+    fn has_competing_adt_impl(&self, r: &Resolved, tr: TraitId, field_tr: TraitId, u: TypeId) -> bool {
+        if field_tr != tr && !self.impl_index.for_con(tr, TyCon::Adt(u)).is_empty() {
+            return true;
+        }
+        self.has_specialized_adt_impl(r, field_tr, u)
     }
 
     /// Structural trait sub-goals for a nominal ADT `tid[args]` that has no
@@ -295,6 +356,9 @@ impl Typed {
                 Ty::Con(TyCon::Adt(u), _) => {
                     let u_info = r.ty(*u);
                     let at_root = std::mem::replace(&mut is_root, false);
+                    if !at_root && self.has_competing_adt_impl(r, tr, field_tr, *u) {
+                        sel.exact = false;
+                    }
                     if n.approx {
                         // Its arguments are unknown, but they are visited
                         // and must satisfy `tr` themselves; the fields too,
@@ -867,8 +931,7 @@ impl<'r> Infer<'r> {
             let Some(tr) = imp.trait_id.filter(|t| r.trait_(*t).structural) else { continue };
             let Some(head) = self.out.impl_heads.get(&imp.id).cloned() else { continue };
             let Ty::Con(TyCon::Adt(tid), hargs) = &head.ty else { continue };
-            let distinct: HashSet<&Ty> = hargs.iter().filter(|a| matches!(a, Ty::Gen(_))).collect();
-            if distinct.len() == hargs.len() || (head.bounds.is_empty() && head.preds.is_empty()) {
+            if !is_specialized_adt_head(&head) || (head.bounds.is_empty() && head.preds.is_empty()) {
                 continue;
             }
             let saved_s = self.s.clone();
@@ -877,7 +940,7 @@ impl<'r> Infer<'r> {
             let args: Vec<Ty> = hargs.iter().map(|a| a.instantiate(&skolems)).collect();
             // What the derived instance needs, down to the type parameters.
             // When it can't hold, no caller reaches this impl through it.
-            if let Some((givens, derived_preds)) = self.derived_needs(tr, *tid, &args) {
+            if let Some(DerivedNeeds { givens, preds: derived_preds, exact }) = self.derived_needs(tr, *tid, &args) {
                 let saved_preds = std::mem::replace(&mut self.pred_givens, derived_preds);
                 let givens = self.with_supers(givens);
                 let mut extra: Vec<String> = Vec::new();
@@ -910,6 +973,8 @@ impl<'r> Infer<'r> {
                     self.source = r.def(imp.def).source;
                     let span = r.def(imp.def).span;
                     self.error("E_SPECIALIZED_IMPL_BOUND", span, msg).hint = Some(format!("Drop the extra bounds, or write the impl for every `{ty_name}` (`impl {trn}[{ty_name}[...]]` with distinct type parameters), so each use asks for them."));
+                } else if exact {
+                    self.out.checked_specialized_overrides.insert(imp.id);
                 }
             }
             self.s = saved_s;
@@ -918,27 +983,38 @@ impl<'r> Infer<'r> {
     }
 
     /// The trait goals on type parameters and the predicates that the derived
-    /// structural `tr` for `tid[args]` needs, or `None` when it can't hold.
-    fn derived_needs(&mut self, tr: TraitId, tid: TypeId, args: &[Ty]) -> Option<(Vec<(TraitId, Ty)>, Vec<Pred>)> {
-        let Selection { subs: mut work, mut preds, .. } = self.out.derived_goals(self.r, tr, tid, args, self.module, &self.s).ok()?;
+    /// structural `tr` for `tid[args]` needs, together with whether the walk
+    /// met no competing impl on an inner data type; or `None` when it can't hold.
+    fn derived_needs(&mut self, tr: TraitId, tid: TypeId, args: &[Ty]) -> Option<DerivedNeeds> {
+        let Selection { subs: mut work, mut preds, mut exact, .. } = self.out.derived_goals(self.r, tr, tid, args, self.module, &self.s).ok()?;
         let mut atoms: Vec<(TraitId, Ty)> = Vec::new();
         let mut seen: HashSet<(TraitId, Ty)> = HashSet::new();
         while let Some((t, ty)) = work.pop() {
             let z = self.s.zonk(&ty);
-            if !seen.insert((t, z.clone())) || seen.len() > MAX_GOAL_STEPS {
+            if !seen.insert((t, z.clone())) {
+                continue;
+            }
+            if seen.len() > MAX_GOAL_STEPS {
+                exact = false;
                 continue;
             }
             match z {
                 Ty::Rigid(_) | Ty::Var(_) => atoms.push((t, z)),
                 Ty::Error => {}
                 _ => {
+                    if let Ty::Con(TyCon::Adt(u), _) = &z {
+                        if self.out.has_specialized_adt_impl(self.r, t, *u) {
+                            exact = false;
+                        }
+                    }
                     let sel = self.instance_goals(t, &z).ok()?;
+                    exact &= sel.exact;
                     work.extend(sel.subs);
                     preds.extend(sel.preds);
                 }
             }
         }
-        Some((atoms, preds))
+        Some(DerivedNeeds { givens: atoms, preds, exact })
     }
 
     // -----------------------------------------------------------------------
@@ -984,7 +1060,7 @@ impl<'r> Infer<'r> {
         }
         let subs = head.bounds.iter().map(|(bt, b)| (*bt, b.instantiate(&args))).collect();
         let preds = head.preds.iter().map(|p| p.map(&mut |x| x.instantiate(&args))).collect();
-        Ok(Some(Selection { subs, preds, imp: Some(imp), reaches: Vec::new() }))
+        Ok(Some(Selection { subs, preds, imp: Some(imp), reaches: Vec::new(), exact: true }))
     }
 
     /// The impl of `tr` whose head the shared matcher ([`Typed::matching_head`]) finds
@@ -1282,7 +1358,7 @@ impl<'r> Infer<'r> {
                         return;
                     }
                     match self.instance_goals(w.tr, &t) {
-                        Ok(Selection { subs, preds, imp, reaches }) => {
+                        Ok(Selection { subs, preds, imp, reaches, .. }) => {
                             w.spent.set(w.spent.get() + 1);
                             // Only a goal on a known type proved without
                             // predicates may be reused.
