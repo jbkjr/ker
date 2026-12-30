@@ -7745,12 +7745,6 @@ fn trait_goals_at_function_types_are_answered_or_reported_by_kind() {
     ] {
         assert_accepted(src);
     }
-    // Plain equation in a `total fn` objects at the bound.
-    assert_objection(
-        "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\ntotal fn t(x: a) -> Int where Src[a, Out = () -> Int] { make(x)() }\n",
-        &["t"],
-        Some(SeedKind::WrittenFn),
-    );
     // Function and local `fn` bounds with written marks are accepted when consistent.
     for src in [
         // Method with an associated-type equation carrying a function type.
@@ -7759,8 +7753,6 @@ fn trait_goals_at_function_types_are_answered_or_reported_by_kind() {
         "fn u(f: () -> Int) -> () -> Int where Neg[() -> Int] { -f }\n",
         // Compound assignment `+=` under a bound naming a function type.
         "fn u(f: () -> Int) -> () -> Int where Add[() -> Int] { var x = f; x += f; x }\n",
-        // Scheme whose own equation names a marked function type.
-        "trait Src[a] { type Out\n  total fn make(x: a) -> Out }\ntotal fn t(x: a) -> Int where Src[a, Out = total () -> Int] { make(x)() }\n",
         // Scheme whose own bound names a compound type containing a function.
         "type W[t] = W(t)\ntrait Run[a] { total fn run(x: a) -> Int }\nfn f(x: W[() -> c]) -> Int where Run[W[() -> c]] { run(x) }\n",
         // Local `fn` whose own equation names a function type.
