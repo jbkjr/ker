@@ -1965,10 +1965,10 @@ pub(crate) fn scheme_goal_order_key<'a>(
         })
         .collect();
     if !eqs.is_empty() {
+        type ReadyAssocEq<'b> = ((OwnedModuleKey, String), CanonTy, &'b str, usize);
         let mut remaining: Vec<usize> = vec![0; eqs.len()];
         let mut waiters: DetHashMap<u32, Vec<usize>> = DetHashMap::default();
-        let mut ready: BinaryHeap<Reverse<((OwnedModuleKey, String), CanonTy, &str, usize)>> =
-            BinaryHeap::new();
+        let mut ready: BinaryHeap<Reverse<ReadyAssocEq<'_>>> = BinaryHeap::new();
 
         let make_ready_key = |idx: usize, numbered: &HashMap<u32, u32>| {
             let (owner, subj, name, _) = eqs[idx];

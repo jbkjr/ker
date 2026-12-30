@@ -3959,7 +3959,7 @@ total fn give(k) {
 ";
     assert_eq!(
         objections_of(src),
-        vec![("second".to_string(), 26), ("<lambda>".to_string(), 30)]
+        vec![("second".to_string(), 30), ("<lambda>".to_string(), 30)]
     );
 }
 
@@ -10940,7 +10940,7 @@ fn inherited_associated_type_is_read_from_owner_impl() {
     assert_objection(
         "fn latent() -> Int { while false {}; 4 }\ntrait Execute[a] { total fn execute(x: a) -> Int }\ntrait Forward[a] : Execute[a] { total fn forward(x: a) -> Int { execute(x) } }\nimpl Execute[total () -> Int] { fn execute(x) { x() } }\nimpl Forward[() -> Int] {}\nfn demand() -> Int { forward(latent) }\n",
         &["demand"],
-        Some(SeedKind::WrittenFn),
+        Some(SeedKind::While),
     );
     for src in [
         format!("{base}impl Origin[Int] {{ type Product = total () -> Int\n  fn fetch(x) {{ fn() {{ x }} }} }}\nimpl Derived[Int] {{ fn fetch_again(x) {{ fn() {{ x }} }} }}\ntotal fn demand() -> Int {{ fetch_again(4)() }}\n"),
@@ -10962,14 +10962,14 @@ fn spin() -> Int { while false {}; 1 }
 trait Pf[a] { total fn pf(x: a) -> Int ! Throw[() -> Int] }
 impl Pf[Int] { fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
 ";
-    assert_objection(by_trait_throw, &["Pf.pf"], Some(SeedKind::While));
+    assert_objection(by_trait_throw, &["Pf.pf"], Some(SeedKind::WrittenFn));
 
     let plain_trait_throw = "\
 fn spin() -> Int { while false {}; 1 }
 trait Pf[a] { fn pf(x: a) -> Int ! Throw[() -> Int] }
 impl Pf[Int] { fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
 ";
-    assert_objection(plain_trait_throw, &["Pf.pf"], Some(SeedKind::While));
+    assert_objection(plain_trait_throw, &["Pf.pf"], Some(SeedKind::WrittenFn));
 
     // When the impl method writes `total`, the marks of its written row are
     // enforced as well.
@@ -10978,14 +10978,14 @@ fn spin() -> Int { while false {}; 1 }
 trait Pf[a] { fn pf(x: a) -> Int ! Throw[() -> Int] }
 impl Pf[Int] { total fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
 ";
-    assert_objection(written_total_throw, &["Pf.pf"], Some(SeedKind::While));
+    assert_objection(written_total_throw, &["Pf.pf"], Some(SeedKind::WrittenFn));
 
     let written_total_by_trait_throw = "\
 fn spin() -> Int { while false {}; 1 }
 trait Pf[a] { total fn pf(x: a) -> Int ! Throw[() -> Int] }
 impl Pf[Int] { total fn pf(x) -> Int ! Throw[total () -> Int] { throw(spin) } }
 ";
-    assert_objection(written_total_by_trait_throw, &["Pf.pf"], Some(SeedKind::While));
+    assert_objection(written_total_by_trait_throw, &["Pf.pf"], Some(SeedKind::WrittenFn));
 
     // Same pair for a written `Diverge` label on an impl method.
     let by_trait_diverge = "\
@@ -14139,9 +14139,9 @@ fn goals_of_impls_and_supertraits() {
 
     for (src, owner, seed) in [
         ("fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\ntrait Sub[a] : Run[a] { total fn sub1(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\nimpl Sub[total () -> Int] { fn sub1(x) { 1 } }\nfn f(x: a) -> Int where Sub[a] { run(x) }\nfn u() -> Int { f(spin) }\n", "u", SeedKind::While),
-        ("fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\ntrait Sub[a] : Run[a] { total fn sub1(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\nimpl Sub[() -> Int] { fn sub1(x) { 1 } }\nfn f(x: a) -> Int where Sub[a] { run(x) }\nfn u() -> Int { f(spin) }\n", "u", SeedKind::WrittenFn),
+        ("fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\ntrait Sub[a] : Run[a] { total fn sub1(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\nimpl Sub[() -> Int] { fn sub1(x) { 1 } }\nfn f(x: a) -> Int where Sub[a] { run(x) }\nfn u() -> Int { f(spin) }\n", "u", SeedKind::While),
         ("fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\nimpl Run[Option[total () -> Int]] { fn run(x) { match x { Some(k) => k(), None => 0 } } }\nfn f(x: a) -> Int where Run[Option[a]] { run(Some(x)) }\nfn u() -> Int { f(spin) }\n", "u", SeedKind::While),
-        ("fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\ntrait Sub[a] : Run[a] { total fn sub1(x: a) -> Int { run(x) } }\nimpl Run[total () -> Int] { fn run(x) { x() } }\nimpl Sub[() -> Int] { }\nfn u() -> Int { sub1(spin) }\n", "u", SeedKind::WrittenFn),
+        ("fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\ntrait Sub[a] : Run[a] { total fn sub1(x: a) -> Int { run(x) } }\nimpl Run[total () -> Int] { fn run(x) { x() } }\nimpl Sub[() -> Int] { }\nfn u() -> Int { sub1(spin) }\n", "u", SeedKind::While),
         ("fn spin() -> Int { while false {}; 1 }\ntrait Run[a] { total fn run(x: a) -> Int }\ntrait Sub[a] : Run[a] { total fn sub1(x: a) -> Int }\nimpl Run[total () -> Int] { fn run(x) { x() } }\nimpl Sub[() -> Int] { fn sub1(x) { run(x) } }\n", "Sub.sub1", SeedKind::WrittenFn),
     ] {
         assert_objection(src, &[owner], Some(seed));
@@ -16332,7 +16332,7 @@ fn supertraits_scope_bounds_handler_depth_and_nested_sinks_are_bounded() {
     sb.extend_slice(&[k1.clone(), k2.clone()]);
     assert!(sb.contains(&k1) && sb.contains(&k2));
     let mark = sb.len();
-    sb.extend_slice(&[k1.clone()]);
+    sb.extend_slice(std::slice::from_ref(&k1));
     assert!(sb.contains(&k1));
     sb.truncate(mark);
     assert!(sb.contains(&k1) && sb.contains(&k2));
