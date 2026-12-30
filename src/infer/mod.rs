@@ -31,7 +31,7 @@ pub use polarity::ParamFlow;
 pub use solve::dispatch_edges;
 pub(crate) use solve::{answer, assoc_gives, implied_traits, is_derived_answer, method_runs, on_parts, shows_with, with_supers, Answer};
 pub(crate) use solve::trait_assoc_of;
-pub(crate) use tables::{builtin_assoc, builtin_instance, effect_law_eq_impls};
+pub(crate) use tables::{builtin_assoc, builtin_instance, effect_law_eq_impls, ImplIndex};
 pub(crate) use tensor::tensor_dtype_error;
 
 use payload::Step;
@@ -405,6 +405,8 @@ pub struct Typed {
     pub builtin_schemes: Vec<Scheme>,
     pub method_schemes: HashMap<(TraitId, u32), Scheme>,
     pub impl_heads: HashMap<ImplId, Scheme>,
+    /// Impls indexed once by trait and head type constructor, preserving `r.impls` order.
+    pub(crate) impl_index: ImplIndex,
     /// `type Item = T` in an impl, over the impl head's `Gen` variables.
     pub impl_assoc: HashMap<(ImplId, String), Ty>,
     pub negative_types: HashSet<TypeId>,

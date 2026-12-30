@@ -11,6 +11,89 @@ use super::payload::{self, Decls, Step};
 use super::polarity::SelfRef;
 use super::{match_head, type_vars_of, ArgSource, CallInfo, DefaultArg, HeadMatch, Infer, Instance, Mode, Typed};
 
+/// Impls grouped by trait and head type constructor, built once after
+/// `impl_heads` is populated. Each bucket preserves `Resolved::impls` order;
+/// impls whose head has no `TyCon` (variables, tuples, functions, records,
+/// rows, or errors) sit in `wild` and are merged in `ImplId` order into every
+/// lookup for that trait.
+#[derive(Debug, Default)]
+pub(crate) struct ImplIndex {
+    by_trait: HashMap<TraitId, Vec<ImplId>>,
+    by_con: HashMap<(TraitId, TyCon), Vec<ImplId>>,
+    wild: HashMap<TraitId, Vec<ImplId>>,
+}
+
+/// Iterator merging a constructor bucket and the wildcard bucket in `ImplId`
+/// (`Resolved::impls`) order.
+pub(crate) struct ImplCandidates<'a> {
+    a: &'a [ImplId],
+    b: &'a [ImplId],
+}
+
+impl Iterator for ImplCandidates<'_> {
+    type Item = ImplId;
+
+    #[inline]
+    fn next(&mut self) -> Option<ImplId> {
+        match (self.a.first(), self.b.first()) {
+            (Some(&x), Some(&y)) => {
+                if x.0 <= y.0 {
+                    self.a = &self.a[1..];
+                    Some(x)
+                } else {
+                    self.b = &self.b[1..];
+                    Some(y)
+                }
+            }
+            (Some(&x), None) => {
+                self.a = &self.a[1..];
+                Some(x)
+            }
+            (None, Some(&y)) => {
+                self.b = &self.b[1..];
+                Some(y)
+            }
+            (None, None) => None,
+        }
+    }
+}
+
+impl ImplIndex {
+    pub(crate) fn build(r: &Resolved, impl_heads: &HashMap<ImplId, Scheme>) -> Self {
+        let mut idx = Self::default();
+        for (pos, imp) in r.impls.iter().enumerate() {
+            debug_assert_eq!(imp.id.index(), pos);
+            let Some(tr) = imp.trait_id else { continue };
+            idx.by_trait.entry(tr).or_default().push(imp.id);
+            let Some(head) = impl_heads.get(&imp.id) else { continue };
+            match &head.ty {
+                Ty::Con(con, _) => idx.by_con.entry((tr, *con)).or_default().push(imp.id),
+                _ => idx.wild.entry(tr).or_default().push(imp.id),
+            }
+        }
+        idx
+    }
+
+    pub(crate) fn for_trait(&self, tr: TraitId) -> &[ImplId] {
+        self.by_trait.get(&tr).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn for_con(&self, tr: TraitId, con: TyCon) -> &[ImplId] {
+        self.by_con.get(&(tr, con)).map_or(&[], Vec::as_slice)
+    }
+
+    /// Candidate impls of `tr` that can match `ty` under [`match_head`], in
+    /// `Resolved::impls` order.
+    pub(crate) fn candidates(&self, tr: TraitId, ty: &Ty) -> ImplCandidates<'_> {
+        let wild: &[ImplId] = self.wild.get(&tr).map_or(&[], Vec::as_slice);
+        match ty {
+            Ty::Con(con, _) => ImplCandidates { a: self.for_con(tr, *con), b: wild },
+            Ty::Error => ImplCandidates { a: self.for_trait(tr), b: &[] },
+            _ => ImplCandidates { a: wild, b: &[] },
+        }
+    }
+}
+
 impl Typed {
     /// What call expression `e` makes, as inference checked it: its head,
     /// its explicit arguments in call order (receiver first for a dot-call),
@@ -97,15 +180,15 @@ impl Typed {
     /// everything after it select an impl by this one rule. A head that has
     /// an error may be meant for any type that fits the rest of it, so it
     /// answers only where no other impl does.
-    pub(super) fn matching_head(&self, r: &Resolved, tr: TraitId, ty: &Ty) -> Option<(ImplId, HeadMatch)> {
+    pub(super) fn matching_head(&self, _r: &Resolved, tr: TraitId, ty: &Ty) -> Option<(ImplId, HeadMatch)> {
         let mut meant = None;
-        for imp in r.impls.iter().filter(|i| i.trait_id == Some(tr)) {
-            let Some(head) = self.impl_heads.get(&imp.id) else { continue };
+        for imp_id in self.impl_index.candidates(tr, ty) {
+            let Some(head) = self.impl_heads.get(&imp_id) else { continue };
             let Some(m) = match_head(head, ty) else { continue };
             if !head.ty.has_error() {
-                return Some((imp.id, m));
+                return Some((imp_id, m));
             }
-            meant = meant.or(Some((imp.id, m)));
+            meant = meant.or(Some((imp_id, m)));
         }
         meant
     }
@@ -691,6 +774,7 @@ impl<'r> Infer<'r> {
                 self.out.impl_heads.insert(imp.id, Scheme { kinds, names, bounds, preds, ty: head });
             }
         }
+        self.out.impl_index = ImplIndex::build(r, &self.out.impl_heads);
         // D2: negatively recursive types; D3: self-referential effects. Both
         // work on the checked types, so aliases are already expanded and
         // recursion through other data types is followed. A data type is

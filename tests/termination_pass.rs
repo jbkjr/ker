@@ -16011,3 +16011,53 @@ fn each(xs: Bag) -> Int where Iterable[Bag, Item = total () -> Int] {
     let concrete_for_called = format!("{concrete_for}fn go() -> Int {{ each(Bag(0)) }}\n");
     assert_objection(&concrete_for_called, &["go"], Some(SeedKind::WrittenFn));
 }
+
+#[test]
+fn impl_index_matches_constructor_blanket_tuple_and_fn_heads() {
+    // Constructor heads, blanket variable heads, tuple heads, and function
+    // heads are all found through the indexed lookup in declaration order.
+    let src = "\
+trait Tag[a] { total fn tag(x: a) -> Int }
+trait Run[a] { total fn run(x: a) -> Int }
+type Boxed[a] = Boxed(a)
+impl Tag[Boxed[Int]] { fn tag(x) { 1 } }
+impl Tag[(Int, Int)] { fn tag(x) { 2 } }
+impl Run[total () -> Int] { fn run(f) { f() } }
+trait Blanket[a] { total fn blk(x: a) -> Int }
+impl Blanket[a] { fn blk(x) { 0 } }
+type Nest[a] = NLeaf(a) | NStep(Nest[(a, a)])
+type Wrap[t] = Wrap(t)
+impl Show[Wrap[total () -> Int]] { fn show(x) { let Wrap(f) = x; \"{f()}\" } }
+
+fn use_all(k: total () -> Int) -> Int {
+  tag(Boxed(1)) + tag((1, 2)) + run(k) + blk(Boxed(1)) + blk((1, 2))
+}
+fn use_nest(x: Nest[Wrap[total () -> Int]]) -> String { show(x) }
+";
+    let (checked, res) = check_labels_off(src);
+    assert!(checked.ok(), "{}", checked.render());
+    assert!(res.is_unsupported(), "expected Nest[Wrap[total () -> Int]] derived_fn_instance");
+    assert_eq!(res.unsupported[0].kind, "derived_fn_instance");
+
+    let ok_only = "\
+trait Tag[a] { total fn tag(x: a) -> Int }
+trait Run[a] { total fn run(x: a) -> Int }
+type Boxed[a] = Boxed(a)
+impl Tag[Boxed[Int]] { fn tag(x) { 1 } }
+impl Tag[(Int, Int)] { fn tag(x) { 2 } }
+impl Run[total () -> Int] { fn run(f) { f() } }
+trait Blanket[a] { total fn blk(x: a) -> Int }
+impl Blanket[a] { fn blk(x) { 0 } }
+fn use_all(k: total () -> Int) -> Int {
+  tag(Boxed(1)) + tag((1, 2)) + run(k) + blk(Boxed(1)) + blk((1, 2))
+}
+";
+    assert!(check_labels_off(ok_only).1.is_accepted());
+
+    let bad_only = "\
+trait Run[a] { total fn run(x: a) -> Int }
+impl Run[total () -> Int] { fn run(f) { f() } }
+fn use_bad(k: () -> Int) -> Int { run(k) }
+";
+    assert_objection(bad_only, &["use_bad"], Some(SeedKind::WrittenFn));
+}

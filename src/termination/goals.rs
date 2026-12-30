@@ -2053,21 +2053,16 @@ fn enqueue_impls(
     work: &mut VecDeque<(TraitId, Ty, bool)>,
 ) -> bool {
     let mut matching = Vec::new();
-    for imp in &r.impls {
-        if imp.trait_id != Some(tr) {
-            continue;
-        }
-        let head_sc = t.impl_heads.get(&imp.id);
-        if let Some(u) = adt {
-            if !matches!(head_sc.map(|s| &s.ty), Some(Ty::Con(TyCon::Adt(v), _)) if *v == u) {
-                continue;
-            }
-        }
-        if marked.contains(&imp.id) {
+    let ids = match adt {
+        Some(u) => t.impl_index.for_con(tr, TyCon::Adt(u)),
+        None => t.impl_index.for_trait(tr),
+    };
+    for &imp_id in ids {
+        if marked.contains(&imp_id) {
             return true;
         }
-        if let Some(head_sc) = head_sc {
-            matching.push((imp, head_sc));
+        if let Some(head_sc) = t.impl_heads.get(&imp_id) {
+            matching.push((&r.impls[imp_id.index()], head_sc));
         }
     }
     if matching.len() > 1 {
@@ -2220,16 +2215,12 @@ fn search_marked_impls(
                 &mut unknown,
                 Some(&mut reached_var_adts),
             )?;
-            if !unknown.is_empty()
-                && r.impls.iter().any(|i| {
-                    i.trait_id == Some(field_tr)
-                        && marked.contains(&i.id)
-                        && matches!(
-                            t.impl_heads.get(&i.id).map(|h| &h.ty),
-                            Some(Ty::Con(TyCon::Adt(u), _)) if unknown.contains(u)
-                        )
-                })
-            {
+            if unknown.iter().any(|&u| {
+                t.impl_index
+                    .for_con(field_tr, TyCon::Adt(u))
+                    .iter()
+                    .any(|imp_id| marked.contains(imp_id))
+            }) {
                 return Ok(true);
             }
             for (st, sty) in subs {
