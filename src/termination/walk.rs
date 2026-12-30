@@ -324,7 +324,7 @@ pub fn prepare_callable(
     if let Some(owner) = spec.loop_owner {
         visited_owners.insert(owner);
     }
-    let line_of = |span: Span| sources.get(spec.source).line_col(span.start).line;
+    let line_of = |span: Span| sources.get(spec.source).line(span.start);
     let impl_method = match spec.origin {
         SummaryOrigin::Def(d) if r.def(d).kind == DefKind::ImplMethod => Some(d),
         _ => None,
@@ -659,7 +659,7 @@ impl<'a> BodyWalker<'a> {
     }
 
     fn line(&self, span: Span) -> usize {
-        self.sources.get(self.source).line_col(span.start).line
+        self.sources.get(self.source).line(span.start)
     }
 
     fn note_unsupported(&mut self, kind: &'static str, span: Span) {
@@ -692,7 +692,7 @@ impl<'a> BodyWalker<'a> {
             .and_then(|id| self.t.coercions.get(&id))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let line = self.sources.get(self.source).line_col(span.start).line;
+        let line = self.sources.get(self.source).line(span.start);
         let ctx = QualCtx {
             r: self.r,
             t: self.t,
@@ -3135,7 +3135,7 @@ impl<'a> BodyWalker<'a> {
         }
         for ann in &binding.anns {
             if self.g.over_limit() { return QTy::Plain; }
-            let line = self.sources.get(ann.let_source).line_col(ann.ann_span.start).line;
+            let line = self.sources.get(ann.let_source).line(ann.ann_span.start);
             let mut ctx = QualCtx {
                 r: self.r,
                 t: self.t,

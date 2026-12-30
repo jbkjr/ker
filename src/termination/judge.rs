@@ -140,8 +140,8 @@ pub fn judge_owner(
 ) -> Option<Objection> {
     for &target in targets {
         if let Some(seed) = loops.first_seed_to(target) {
-            let owner_line = sources.get(owner_source).line_col(owner_span.start).line;
-            let seed_line = sources.get(seed.source).line_col(seed.span.start).line;
+            let owner_line = sources.get(owner_source).line(owner_span.start);
+            let seed_line = sources.get(seed.source).line(seed.span.start);
             return Some(Objection {
                 owner: owner.clone(),
                 owner_source,

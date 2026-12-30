@@ -400,12 +400,12 @@ pub fn check_with_budget(
             Some(owner) => {
                 by_owner.entry(owner).or_default().push(site);
                 if is_seed && is_user {
-                    let line = sources.get(site.source).line_col(site.span.start).line;
+                    let line = sources.get(site.source).line(site.span.start);
                     user_seed_sites.push((owner, line));
                 }
             }
             None if is_seed && is_user => {
-                let line = sources.get(site.source).line_col(site.span.start).line;
+                let line = sources.get(site.source).line(site.span.start);
                 out.unsupported.push(Unsupported::new("loop_site_no_owner", line));
             }
             None => {}
@@ -419,7 +419,7 @@ pub fn check_with_budget(
             // occur; stop and report `handler_within_cycle` as a safety net.
             if seen_handles.contains(&p.handle) {
                 if is_seed && is_user {
-                    let line = sources.get(site.source).line_col(site.span.start).line;
+                    let line = sources.get(site.source).line(site.span.start);
                     out.unsupported.push(Unsupported::new("handler_within_cycle", line));
                 }
                 break;
@@ -430,7 +430,7 @@ pub fn check_with_budget(
                 Some(info) => info.within,
                 None => {
                     if is_seed && is_user {
-                        let line = sources.get(site.source).line_col(site.span.start).line;
+                        let line = sources.get(site.source).line(site.span.start);
                         out.unsupported.push(Unsupported::new("handler_without_info", line));
                     }
                     break;
@@ -449,7 +449,7 @@ pub fn check_with_budget(
         if is_library_module(&r.modules[def.module]) {
             continue;
         }
-        let line = sources.get(def.source).line_col(def.span.start).line;
+        let line = sources.get(def.source).line(def.span.start);
         match def.kind {
             DefKind::Fn => {
                 let Some(f) = r.fn_decl(def.id) else {
@@ -541,7 +541,7 @@ pub fn check_with_budget(
             for def in &r.defs {
                 if let Some(WalkedDef::Prop(_, pd)) = walked_defs.get(&def.id) {
                     if pd.law.as_ref().is_some_and(|l| l.is_effect) {
-                        let line = sources.get(def.source).line_col(def.span.start).line;
+                        let line = sources.get(def.source).line(def.span.start);
                         out.unsupported.push(Unsupported::new(kind, line));
                     }
                 }
@@ -615,7 +615,7 @@ pub fn contracts_not_walked(
     let mut check_fn = |f: &FnDecl, source: SourceId| {
         for c in &f.contracts {
             if !visited.contains(&LoopOwner::Check(c.expr.id)) {
-                let line = sources.get(source).line_col(c.span.start).line;
+                let line = sources.get(source).line(c.span.start);
                 out.push(Unsupported::new("contract_not_walked", line));
             }
         }
@@ -638,7 +638,7 @@ pub fn contracts_not_walked(
         if def.kind == DefKind::Type && !is_library_module(&r.modules[def.module]) {
             for inv in type_invariants(r, def.id) {
                 if !visited.contains(&LoopOwner::Check(inv.expr.id)) {
-                    let line = sources.get(def.source).line_col(inv.span.start).line;
+                    let line = sources.get(def.source).line(inv.span.start);
                     out.push(Unsupported::new("invariant_not_walked", line));
                 }
             }
@@ -674,7 +674,7 @@ fn spec_of_def<'a>(
     match walked {
         WalkedDef::Fn(d, f) | WalkedDef::ImplMethod { def: d, f, .. } => {
             let di = r.def(d);
-            let name_line = sources.get(di.source).line_col(f.name_span.start).line;
+            let name_line = sources.get(di.source).line(f.name_span.start);
             let sc = t
                 .schemes
                 .get(&d)
@@ -754,7 +754,7 @@ fn spec_of_def<'a>(
         }
         WalkedDef::Let(d, l) => {
             let di = r.def(d);
-            let name_line = sources.get(di.source).line_col(l.name_span.start).line;
+            let name_line = sources.get(di.source).line(l.name_span.start);
             // Net: inference inserts every `DefKind::Let` into `def_types`; no
             // program is known to get here.
             let ret_ty = t
@@ -806,7 +806,7 @@ fn spec_of_def<'a>(
                 ),
                 WalkedDef::Prop(d, pd) => {
                     let di = r.def(d);
-                    let line = sources.get(di.source).line_col(di.span.start).line;
+                    let line = sources.get(di.source).line(di.span.start);
                     let Some(Ty::Fn(param_tys, ret_ty, row_ty)) = t.def_types.get(&d).cloned()
                     else {
                         // Net: no program is known to reach this.
@@ -858,7 +858,7 @@ fn spec_of_def<'a>(
         }
         WalkedDef::TraitDefault { tr, mi, m, body } => {
             let source = r.modules[tr.module].source;
-            let line = sources.get(source).line_col(m.name_span.start).line;
+            let line = sources.get(source).line(m.name_span.start);
             let ms = t
                 .method_schemes
                 .get(&(tr.id, mi))
@@ -943,7 +943,7 @@ struct PassCtx<'a> {
 
 impl<'a> PassCtx<'a> {
     fn line(&self, source: SourceId, span: Span) -> usize {
-        self.sources.get(source).line_col(span.start).line
+        self.sources.get(source).line(span.start)
     }
 
     fn walker<'w>(

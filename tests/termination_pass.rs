@@ -7621,6 +7621,16 @@ fn unsupported_forms_report_their_kinds() {
 }
 
 #[test]
+fn source_file_line_matches_line_col_line() {
+    use ker::span::{SourceFile, SourceId};
+
+    let f = SourceFile::new(SourceId(0), "t", vec![], "ab\ncdé\nx\n");
+    for offset in 0..=f.text.len() + 2 {
+        assert_eq!(f.line(offset), f.line_col(offset).line, "mismatch at offset {offset}");
+    }
+}
+
+#[test]
 fn total_library_trait_methods_are_accepted_directly_as_values_and_through_bounds() {
     for src in [
         "total fn t(xs: Array[Int]) -> Int { len(xs) }\n",
