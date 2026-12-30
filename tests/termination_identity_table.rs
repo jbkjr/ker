@@ -35,22 +35,25 @@ fn oracle_recorded(ty: &Ty, gen_map: &HashMap<Ty, u32>, decl_tys: Option<&[Ty]>)
     identity(&ty.map_vars(&mut |x| param_index(x).and_then(arg)))
 }
 
-/// Reference implementation matching `qty::instantiate_tys`.
-fn oracle_instantiate_tys(tys: &[Ty], env: &HashMap<u32, Ty>) -> (Vec<Ty>, bool) {
+/// Reference implementation matching `qty::instantiate_tys`, returning both the
+/// raw mapped types (whose `intern_identity` yields the expected handle when
+/// `replaced` is true) and the decoded expected types.
+fn oracle_instantiate_tys(tys: &[Ty], env: &HashMap<u32, Ty>) -> (Vec<Ty>, Vec<Ty>, bool) {
     let mut replaced = false;
-    let new_tys: Vec<Ty> = tys
+    let mapped: Vec<Ty> = tys
         .iter()
         .map(|ty| {
-            identity(&ty.map_vars(&mut |x| match x {
+            ty.map_vars(&mut |x| match x {
                 Ty::Gen(i) => env.get(i).cloned().inspect(|_| replaced = true),
                 _ => None,
-            }))
+            })
         })
         .collect();
     if replaced {
-        (new_tys, true)
+        let norm: Vec<Ty> = mapped.iter().map(identity).collect();
+        (mapped, norm, true)
     } else {
-        (tys.to_vec(), false)
+        (mapped, tys.to_vec(), false)
     }
 }
 
@@ -337,8 +340,6 @@ fn identity_oracle_and_pairwise_equality() {
         corpus.push(gen_ty(&mut rng, depth));
     }
 
-    let mut ids = Vec::with_capacity(corpus.len());
-    let mut expected = Vec::with_capacity(corpus.len());
     let mut ty_to_id: HashMap<Ty, IdTy> = HashMap::new();
     let mut id_to_ty: HashMap<IdTy, Ty> = HashMap::new();
 
@@ -356,24 +357,7 @@ fn identity_oracle_and_pairwise_equality() {
         if let Some(prev_ty) = id_to_ty.get(&id) {
             assert_eq!(prev_ty, &exp, "distinct identities shared one ID for {ty:?}");
         } else {
-            id_to_ty.insert(id, exp.clone());
-        }
-
-        ids.push(id);
-        expected.push(exp);
-    }
-
-    // Explicit O(N^2) pairwise check over the fixed corpus plus 500 generated types.
-    let pairwise_limit = (fixed_corpus().len() + 500).min(corpus.len());
-    for i in 0..pairwise_limit {
-        for j in i..pairwise_limit {
-            assert_eq!(
-                ids[i] == ids[j],
-                expected[i] == expected[j],
-                "pairwise mismatch between {:?} and {:?}",
-                corpus[i],
-                corpus[j]
-            );
+            id_to_ty.insert(id, exp);
         }
     }
 
@@ -423,9 +407,28 @@ fn recorded_oracle_pairwise_and_qual_ctx_parity() {
     let tail_row_id = table.intern_identity(&tail_row_raw).unwrap();
     let tail_row_ty = table.decode(tail_row_id);
 
+    let row_non_normal_arg_raw = Ty::RowExt(
+        ".y".into(),
+        vec![Ty::RowExt("E".into(), vec![], Box::new(Ty::Tuple(vec![])))],
+        Box::new(Ty::RowEmpty),
+    );
+    let row_non_normal_arg_id = table.intern_identity(&row_non_normal_arg_raw).unwrap();
+    let row_non_normal_arg_ty = table.decode(row_non_normal_arg_id);
+
+    let raw_fn_eff_id = table
+        .intern_identity(&Ty::RowExt(
+            "E".into(),
+            vec![],
+            Box::new(Ty::Fn(vec![Ty::int()], Box::new(Ty::bool()), Box::new(Ty::Var(3)))),
+        ))
+        .unwrap();
+    let raw_fn_eff_ty = table.decode(raw_fn_eff_id);
+    let row_empty_id = table.intern_identity(&Ty::RowEmpty).unwrap();
+
     // Context 1: gen_map only (no decl_args).
     // Context 2: gen_map + normal decl_args with missing slot 2.
-    // Context 3: gen_map + decl_args containing a raw non-normal Tuple([]) and a RecordRow.
+    // Context 3: gen_map + decl_args with raw Tuple([]) and a RecordRow.
+    // Context 4: gen_map + decl_args with non-normal row arg, raw FnWithRow, and RowEmpty.
     let ctx2_tys = vec![Ty::string(), tail_row_ty.clone()];
     let ctx2_ids = table
         .intern_list(&[table.intern_identity(&Ty::string()).unwrap(), tail_row_id])
@@ -434,15 +437,17 @@ fn recorded_oracle_pairwise_and_qual_ctx_parity() {
     let ctx3_tys = vec![raw_tuple_ty, tail_row_ty];
     let ctx3_ids = table.intern_list(&[raw_tuple_id, tail_row_id]).unwrap();
 
+    let ctx4_tys = vec![row_non_normal_arg_ty, raw_fn_eff_ty, Ty::RowEmpty];
+    let ctx4_ids = table.intern_list(&[row_non_normal_arg_id, raw_fn_eff_id, row_empty_id]).unwrap();
+
     let configs: Vec<(Option<&[Ty]>, Option<IdList>)> = vec![
         (None, None),
         (Some(&ctx2_tys), Some(ctx2_ids)),
         (Some(&ctx3_tys), Some(ctx3_ids)),
+        (Some(&ctx4_tys), Some(ctx4_ids)),
     ];
 
     for (decl_tys, decl_ids) in configs {
-        let mut ids = Vec::with_capacity(corpus.len());
-        let mut expected = Vec::with_capacity(corpus.len());
         let mut ty_to_id: HashMap<Ty, IdTy> = HashMap::new();
         let mut id_to_ty: HashMap<IdTy, Ty> = HashMap::new();
 
@@ -459,17 +464,7 @@ fn recorded_oracle_pairwise_and_qual_ctx_parity() {
             if let Some(prev) = id_to_ty.get(&id) {
                 assert_eq!(prev, &exp);
             } else {
-                id_to_ty.insert(id, exp.clone());
-            }
-
-            ids.push(id);
-            expected.push(exp);
-        }
-
-        let pairwise_limit = (fixed_corpus().len() + 300).min(corpus.len());
-        for i in 0..pairwise_limit {
-            for j in i..pairwise_limit {
-                assert_eq!(ids[i] == ids[j], expected[i] == expected[j]);
+                id_to_ty.insert(id, exp);
             }
         }
     }
@@ -623,6 +618,23 @@ fn substitution_oracle_and_edge_cases() {
         vec![Ty::RowExt(".x".into(), vec![Ty::int()], Box::new(Ty::Tuple(vec![])))]
     );
 
+    // Composite node cached in normal mode must not be reused for a raw tail.
+    let arr_norm = table.intern_identity_list(&[Ty::array(Ty::Gen(0))]).unwrap();
+    let arr_norm_out = sess_raw_tuple.instantiate_list(&table, arr_norm).unwrap();
+    assert_eq!(table.decode_list(arr_norm_out), vec![Ty::array(Ty::unit())]);
+    let arr_as_tail = table
+        .intern_identity_list(&[Ty::RowExt(
+            ".x".into(),
+            vec![Ty::int()],
+            Box::new(Ty::array(Ty::Gen(0))),
+        )])
+        .unwrap();
+    let arr_tail_out = sess_raw_tuple.instantiate_list(&table, arr_as_tail).unwrap();
+    assert_eq!(
+        table.decode_list(arr_tail_out),
+        vec![Ty::RowExt(".x".into(), vec![Ty::int()], Box::new(Ty::array(Ty::Tuple(vec![]))))]
+    );
+
     // Record tail extension keeps duplicate labels in prefix-before-tail order.
     let prefix_rec = Ty::RowExt(".x".into(), vec![Ty::int()], Box::new(Ty::Gen(0)));
     let tail_rec = Ty::RowExt(
@@ -648,20 +660,40 @@ fn substitution_oracle_and_edge_cases() {
         )]
     );
 
-    // Randomized substitution oracle across 1,500 generated lists.
+    // Randomized substitution oracle across 1,500 generated lists, checked by
+    // decoded value and by exact handle number.
     let mut rng = Rng::new(0xdead_beef_4242_1337);
+    let row_non_normal_arg = table
+        .intern_identity(&Ty::RowExt(
+            ".y".into(),
+            vec![Ty::RowExt("E".into(), vec![], Box::new(Ty::Tuple(vec![])))],
+            Box::new(Ty::RowEmpty),
+        ))
+        .unwrap();
+    let raw_fn_eff = table
+        .intern_identity(&Ty::RowExt(
+            "E".into(),
+            vec![],
+            Box::new(Ty::Fn(vec![Ty::int()], Box::new(Ty::bool()), Box::new(Ty::Var(3)))),
+        ))
+        .unwrap();
+    let row_empty_id = table.intern_identity(&Ty::RowEmpty).unwrap();
+    let tail_rec_norm = identity(&tail_rec);
+
     let env_tys: HashMap<u32, Ty> = HashMap::from([
         (0, Ty::Gen(1)),
-        (1, Ty::string()),
-        (62, Ty::int()),
-        (63, tail_rec.clone()),
+        (1, table.decode(row_non_normal_arg)),
+        (2, Ty::RowEmpty),
+        (62, table.decode(raw_fn_eff)),
+        (63, tail_rec_norm),
         (64, Ty::Tuple(vec![])),
         (105, Ty::array(Ty::bool())),
     ]);
     let env_ids: HashMap<u32, IdTy> = HashMap::from([
         (0, gen1_id),
-        (1, str_id),
-        (62, int_id),
+        (1, row_non_normal_arg),
+        (2, row_empty_id),
+        (62, raw_fn_eff),
         (63, tail_rec_id),
         (64, raw_tuple_id),
         (105, table.intern_identity(&Ty::array(Ty::bool())).unwrap()),
@@ -678,12 +710,254 @@ fn substitution_oracle_and_edge_cases() {
         let norm_tys: Vec<Ty> = raw_tys.iter().map(identity).collect();
         let list = table.intern_identity_list(&raw_tys).unwrap();
         let out_list = sess.instantiate_list(&table, list).unwrap();
-        let (exp_tys, exp_replaced) = oracle_instantiate_tys(&norm_tys, &env_tys);
+        let (mapped_raw, exp_tys, exp_replaced) = oracle_instantiate_tys(&norm_tys, &env_tys);
         assert_eq!(table.decode_list(out_list), exp_tys, "subst mismatch on {norm_tys:?}");
-        if !exp_replaced {
+        if exp_replaced {
+            let expected_list = table.intern_identity_list(&mapped_raw).unwrap();
+            assert_eq!(
+                out_list, expected_list,
+                "substituted IdList number diverged on {norm_tys:?}"
+            );
+        } else {
             assert_eq!(out_list, list, "unchanged list did not reuse IdList on {norm_tys:?}");
         }
     }
+}
+
+/// Assert that replacing `Gen(0)` with `repl` inside `template` yields the
+/// exact same handle as `intern_identity(want)` through both substitution and
+/// `intern_recorded`.
+fn assert_replacement_matches_number(table: &IdTable, template: Ty, repl: IdTy, want: Ty) {
+    let list = table.intern_identity_list(std::slice::from_ref(&template)).unwrap();
+    let env = HashMap::from([(0u32, repl)]);
+    let got = SubstSession::new(&env).instantiate_list(table, list).unwrap();
+    let want_id = table.intern_identity(&want).unwrap();
+    let want_list = table.intern_list(&[want_id]).unwrap();
+    assert_eq!(table.decode_list(got), table.decode_list(want_list));
+    assert_eq!(got, want_list);
+
+    let decl = table.intern_list(&[repl]).unwrap();
+    let rec = table.intern_recorded(&template, &HashMap::new(), Some(decl)).unwrap();
+    assert_eq!(rec, want_id);
+}
+
+#[test]
+fn row_tail_replacement_drops_non_field_labels() {
+    let table = IdTable::new();
+    let wrapped = Ty::RowExt(
+        ".x".into(),
+        vec![Ty::int()],
+        Box::new(Ty::Record(Box::new(Ty::RowExt(
+            "F".into(),
+            vec![],
+            Box::new(Ty::RowEmpty),
+        )))),
+    );
+    let wrapped_id = table.intern_identity(&wrapped).unwrap();
+    let IdNode::RecordRow { tail, .. } = table.node(wrapped_id) else {
+        panic!("expected RecordRow");
+    };
+    let IdNode::Record(raw_row_id) = table.node(tail) else {
+        panic!("expected Record");
+    };
+
+    assert_replacement_matches_number(
+        &table,
+        Ty::RowExt(".a".into(), vec![Ty::int()], Box::new(Ty::Gen(0))),
+        raw_row_id,
+        Ty::RowExt(".a".into(), vec![Ty::int()], Box::new(Ty::RowEmpty)),
+    );
+}
+
+#[test]
+fn row_tail_replacement_normalizes_field_arguments() {
+    let table = IdTable::new();
+    let raw_field_row = Ty::RowExt(
+        ".x".into(),
+        vec![Ty::RowExt("E".into(), vec![], Box::new(Ty::Tuple(vec![])))],
+        Box::new(Ty::RowEmpty),
+    );
+    let repl_id = table.intern_identity(&raw_field_row).unwrap();
+    assert_eq!(
+        table.decode(repl_id),
+        Ty::RowExt(".x".into(), vec![Ty::Tuple(vec![])], Box::new(Ty::RowEmpty))
+    );
+
+    assert_replacement_matches_number(
+        &table,
+        Ty::RowExt(".a".into(), vec![Ty::int()], Box::new(Ty::Gen(0))),
+        repl_id,
+        Ty::RowExt(
+            ".a".into(),
+            vec![Ty::int()],
+            Box::new(Ty::RowExt(".x".into(), vec![Ty::unit()], Box::new(Ty::RowEmpty))),
+        ),
+    );
+}
+
+#[test]
+fn raw_effect_replaced_by_empty_row_becomes_plain_fn() {
+    let table = IdTable::new();
+    let empty_row = table.intern_identity(&Ty::RowEmpty).unwrap();
+    let fn_with = |eff| Ty::Fn(vec![], Box::new(Ty::bool()), Box::new(eff));
+
+    assert_replacement_matches_number(
+        &table,
+        Ty::RowExt(".x".into(), vec![Ty::int()], Box::new(fn_with(Ty::Gen(0)))),
+        empty_row,
+        Ty::RowExt(".x".into(), vec![Ty::int()], Box::new(fn_with(Ty::RowEmpty))),
+    );
+}
+
+#[test]
+fn raw_row_tail_replaced_by_row_merges_into_single_row() {
+    let table = IdTable::new();
+    let repl_row = table
+        .intern_identity(&Ty::RowExt(".a".into(), vec![Ty::bool()], Box::new(Ty::RowEmpty)))
+        .unwrap();
+    let wrap = |tail| {
+        Ty::RowExt(
+            ".x".into(),
+            vec![Ty::int()],
+            Box::new(Ty::Record(Box::new(Ty::RowExt("F".into(), vec![], Box::new(tail))))),
+        )
+    };
+
+    assert_replacement_matches_number(
+        &table,
+        wrap(Ty::Gen(0)),
+        repl_row,
+        wrap(Ty::RowExt(".a".into(), vec![Ty::bool()], Box::new(Ty::RowEmpty))),
+    );
+}
+
+#[test]
+fn memo_entry_for_normal_ty_not_reused_as_raw_tail() {
+    let table = IdTable::new();
+    let empty_map = HashMap::new();
+    let row_ty = Ty::RowExt(".x".into(), vec![Ty::int()], Box::new(Ty::array(Ty::Tuple(vec![]))));
+    let Ty::RowExt(_, _, tail) = &row_ty else {
+        unreachable!();
+    };
+    let mut memo = QualMemo::for_ty(&row_ty, &empty_map, None);
+    let tail_norm = table.intern_recorded_with_memo(tail, &mut memo).unwrap();
+    assert_eq!(table.decode(tail_norm), Ty::array(Ty::unit()));
+
+    let row_memo = table.intern_recorded_with_memo(&row_ty, &mut memo).unwrap();
+    let row_plain = table.intern_recorded(&row_ty, &empty_map, None).unwrap();
+    assert_eq!(row_memo, row_plain);
+    assert_eq!(table.decode(row_memo), identity(&row_ty));
+}
+
+#[test]
+fn raw_fn_with_all_normal_children_normalizes_when_substituted() {
+    let table = IdTable::new();
+    let raw_fn_ty = Ty::RowExt(
+        "E".into(),
+        vec![],
+        Box::new(Ty::Fn(vec![Ty::int()], Box::new(Ty::bool()), Box::new(Ty::Var(0)))),
+    );
+    let raw_fn_id = table.intern_identity(&raw_fn_ty).unwrap();
+    let plain_fn_ty = Ty::Fn(vec![Ty::int()], Box::new(Ty::bool()), Box::new(Ty::RowEmpty));
+
+    assert_replacement_matches_number(&table, Ty::Gen(0), raw_fn_id, plain_fn_ty.clone());
+    assert_replacement_matches_number(
+        &table,
+        Ty::array(Ty::Gen(0)),
+        raw_fn_id,
+        Ty::array(plain_fn_ty),
+    );
+}
+
+#[test]
+fn large_unsorted_row_preserves_duplicate_label_order() {
+    let table = IdTable::new();
+    let mut row_ty = Ty::RowEmpty;
+    let dup_tys = [Ty::int(), Ty::string(), Ty::bool(), Ty::unit()];
+    // Build > 20 unsorted fields with four repeated `.a` labels carrying distinct types.
+    for i in 0..32usize {
+        let (label, arg) = match i {
+            3 => (".a".to_owned(), dup_tys[0].clone()),
+            11 => (".a".to_owned(), dup_tys[1].clone()),
+            22 => (".a".to_owned(), dup_tys[2].clone()),
+            29 => (".a".to_owned(), dup_tys[3].clone()),
+            k => (format!(".f{:02}", 31 - k), Ty::Con(TyCon::Adt(TypeId(k as u32)), vec![])),
+        };
+        row_ty = Ty::RowExt(label, vec![arg], Box::new(row_ty));
+    }
+
+    let id = table.intern_identity(&row_ty).unwrap();
+    let expected = identity(&row_ty);
+    assert_eq!(table.decode(id), expected);
+    assert_eq!(id, table.intern_identity(&expected).unwrap());
+}
+
+#[test]
+fn raw_fn_with_matching_gen_only_in_erased_effect_normalizes() {
+    let table = IdTable::new();
+    let raw_fn = table
+        .intern_identity(&Ty::RowExt(
+            "E".into(),
+            vec![],
+            Box::new(Ty::Fn(
+                vec![Ty::int()],
+                Box::new(Ty::bool()),
+                Box::new(Ty::RowExt("F".into(), vec![], Box::new(Ty::Gen(0)))),
+            )),
+        ))
+        .unwrap();
+    let list = table.intern_list(&[raw_fn]).unwrap();
+    let str_id = table.intern_identity(&Ty::string()).unwrap();
+
+    // Matching parameter inside the erased effect marks replaced and normalizes to plain Fn.
+    let env_hit = HashMap::from([(0u32, str_id)]);
+    let got_hit = SubstSession::new(&env_hit).instantiate_list(&table, list).unwrap();
+    let want = table
+        .intern_identity_list(&[Ty::Fn(
+            vec![Ty::int()],
+            Box::new(Ty::bool()),
+            Box::new(Ty::RowEmpty),
+        )])
+        .unwrap();
+    assert_eq!(got_hit, want);
+
+    // Non-matching parameter leaves the raw function untouched and reuses `list`.
+    let env_miss = HashMap::from([(1u32, str_id)]);
+    let got_miss = SubstSession::new(&env_miss).instantiate_list(&table, list).unwrap();
+    assert_eq!(got_miss, list);
+}
+
+#[test]
+fn raw_row_with_matching_gen_only_under_dropped_label_normalizes() {
+    let table = IdTable::new();
+    let wrapped = table
+        .intern_identity(&Ty::RowExt(
+            ".x".into(),
+            vec![Ty::int()],
+            Box::new(Ty::Record(Box::new(Ty::RowExt(
+                "F".into(),
+                vec![Ty::Gen(0)],
+                Box::new(Ty::RowEmpty),
+            )))),
+        ))
+        .unwrap();
+    let IdNode::RecordRow { tail, .. } = table.node(wrapped) else {
+        panic!("expected RecordRow");
+    };
+    let IdNode::Record(raw_row_id) = table.node(tail) else {
+        panic!("expected Record");
+    };
+    let list = table.intern_list(&[raw_row_id]).unwrap();
+    let str_id = table.intern_identity(&Ty::string()).unwrap();
+
+    let env_hit = HashMap::from([(0u32, str_id)]);
+    let got_hit = SubstSession::new(&env_hit).instantiate_list(&table, list).unwrap();
+    let want = table.intern_identity_list(&[Ty::RowEmpty]).unwrap();
+    assert_eq!(got_hit, want);
+
+    let env_miss = HashMap::from([(1u32, str_id)]);
+    let got_miss = SubstSession::new(&env_miss).instantiate_list(&table, list).unwrap();
+    assert_eq!(got_miss, list);
 }
 
 #[test]
@@ -782,64 +1056,234 @@ fn two_seeded_tables_agree_on_numbers_and_bytes() {
 #[test]
 fn arena_blocks_never_move_and_early_view_stays_valid() {
     let table = IdTable::new();
-    let early_ty = Ty::Con(TyCon::Adt(TypeId(0)), vec![Ty::int(), Ty::string()]);
-    let early_id = table.intern_identity(&early_ty).unwrap();
-    let early_ptr = table.node_slot_ptr(early_id);
-    let early_view = TyView::Interned(early_id);
+    let early_con_ty = Ty::Con(TyCon::Adt(TypeId(0)), vec![Ty::int(), Ty::string()]);
+    let early_con_id = table.intern_identity(&early_con_ty).unwrap();
+    let early_ptr = table.node_slot_ptr(early_con_id);
+    let early_con_view = TyView::Interned(early_con_id);
 
+    let early_list = table
+        .intern_list(&[
+            table.intern_identity(&Ty::int()).unwrap(),
+            table.intern_identity(&Ty::bool()).unwrap(),
+        ])
+        .unwrap();
+
+    let early_rec_ty = Ty::Record(Box::new(Ty::RowExt(
+        ".alpha".into(),
+        vec![Ty::int()],
+        Box::new(Ty::RowExt(".beta".into(), vec![Ty::string()], Box::new(Ty::RowEmpty))),
+    )));
+    let early_rec_id = table.intern_identity(&early_rec_ty).unwrap();
+    let early_rec_view = TyView::Interned(early_rec_id);
+
+    // Grow nodes, lists, field names, and field lists across many blocks.
     for i in 1..=100_000u32 {
         let ty = Ty::Con(TyCon::Adt(TypeId(i)), vec![]);
-        let _ = table.intern_identity(&ty).unwrap();
+        let id = table.intern_identity(&ty).unwrap();
+        if i <= 1_000 {
+            let _ = table.intern_list(&[id]).unwrap();
+            let row = Ty::RowExt(format!(".f{i:04}"), vec![ty], Box::new(Ty::RowEmpty));
+            let _ = table.intern_identity(&row).unwrap();
+        }
     }
 
-    assert_eq!(table.node_slot_ptr(early_id), early_ptr);
-    assert_eq!(table.view_con(early_view), Some((TyCon::Adt(TypeId(0)), 2)));
-    let arg0 = table.view_con_arg(early_view, 0).unwrap();
-    let arg1 = table.view_con_arg(early_view, 1).unwrap();
+    assert_eq!(table.node_slot_ptr(early_con_id), early_ptr);
+    assert_eq!(table.view_con(early_con_view), Some((TyCon::Adt(TypeId(0)), 2)));
+    let arg0 = table.view_con_arg(early_con_view, 0).unwrap();
+    let arg1 = table.view_con_arg(early_con_view, 1).unwrap();
     assert!(table.view_is_empty_con(arg0, TyCon::Int));
     assert!(table.view_is_empty_con(arg1, TyCon::String));
-    assert_eq!(table.decode(early_id), early_ty);
+    assert_eq!(table.decode(early_con_id), early_con_ty);
+
+    assert_eq!(table.list_len(early_list), 2);
+    assert!(table.view_is_empty_con(TyView::Interned(table.list_get(early_list, 0).unwrap()), TyCon::Int));
+    assert!(table.view_is_empty_con(TyView::Interned(table.list_get(early_list, 1).unwrap()), TyCon::Bool));
+
+    let row_view = table.view_record_row(early_rec_view).unwrap();
+    let (fields, tail) = table.view_row_fields(row_view);
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].0, ".alpha");
+    assert_eq!(fields[1].0, ".beta");
+    assert!(table.view_is_empty_con(fields[0].1[0], TyCon::Int));
+    assert!(table.view_is_empty_con(fields[1].1[0], TyCon::String));
+    assert!(table.view_is_plain_record_tail(tail));
+    assert_eq!(table.decode(early_rec_id), early_rec_ty);
 }
 
 #[test]
-fn depth_100k_iterative() {
+fn depth_100k_every_position() {
     const DEPTH: usize = 100_000;
-    let mut deep = Ty::Gen(0);
-    for _ in 0..DEPTH {
-        deep = Ty::array(deep);
-    }
-
     let table = IdTable::new();
-    let id = table.intern_identity(&deep).unwrap();
-
     let empty_map = HashMap::new();
-    let mut memo = QualMemo::for_ty(&deep, &empty_map, None);
-    let rec_id = table.intern_recorded_with_memo(&deep, &mut memo).unwrap();
-    assert_eq!(id, rec_id);
-
     let int_id = table.intern_identity(&Ty::int()).unwrap();
-    let mut env = HashMap::new();
-    env.insert(0u32, int_id);
-    let mut sess = SubstSession::new(&env);
-    let inst_id = sess.instantiate_ty(&table, id).unwrap();
-    assert_ne!(inst_id, id);
+    let env = HashMap::from([(0u32, int_id)]);
 
-    let decoded = table.decode(inst_id);
-    let mut cur = &decoded;
-    let mut count = 0usize;
-    while let Ty::Con(TyCon::Array, args) = cur {
-        assert_eq!(args.len(), 1);
-        cur = &args[0];
-        count += 1;
+    // 1. Constructor argument
+    {
+        let mut deep = Ty::Gen(0);
+        for _ in 0..DEPTH {
+            deep = Ty::array(deep);
+        }
+        let id = table.intern_identity(&deep).unwrap();
+        let mut memo = QualMemo::for_ty(&deep, &empty_map, None);
+        assert_eq!(id, table.intern_recorded_with_memo(&deep, &mut memo).unwrap());
+        let list = table.intern_list(&[id]).unwrap();
+        let inst = SubstSession::new(&env).instantiate_list(&table, list).unwrap();
+        let decoded = table.decode(table.list_get(inst, 0).unwrap());
+        let mut cur = &decoded;
+        let mut count = 0usize;
+        while let Ty::Con(TyCon::Array, args) = cur {
+            cur = &args[0];
+            count += 1;
+        }
+        assert_eq!(count, DEPTH);
+        assert_eq!(*cur, Ty::int());
+        drop(memo);
+        drop_ty_iteratively(decoded);
+        drop_ty_iteratively(deep);
     }
-    assert_eq!(count, DEPTH);
-    assert_eq!(*cur, Ty::int());
 
-    drop(memo);
-    drop(sess);
+    // 2. Tuple item
+    {
+        let mut deep = Ty::Gen(0);
+        for _ in 0..DEPTH {
+            deep = Ty::Tuple(vec![deep]);
+        }
+        let id = table.intern_identity(&deep).unwrap();
+        let list = table.intern_list(&[id]).unwrap();
+        let inst = SubstSession::new(&env).instantiate_list(&table, list).unwrap();
+        let decoded = table.decode(table.list_get(inst, 0).unwrap());
+        let mut cur = &decoded;
+        let mut count = 0usize;
+        while let Ty::Tuple(items) = cur {
+            cur = &items[0];
+            count += 1;
+        }
+        assert_eq!(count, DEPTH);
+        assert_eq!(*cur, Ty::int());
+        drop_ty_iteratively(decoded);
+        drop_ty_iteratively(deep);
+    }
+
+    // 3. Function parameter
+    {
+        let mut deep = Ty::Gen(0);
+        for _ in 0..DEPTH {
+            deep = Ty::Fn(vec![deep], Box::new(Ty::bool()), Box::new(Ty::RowEmpty));
+        }
+        let id = table.intern_identity(&deep).unwrap();
+        let list = table.intern_list(&[id]).unwrap();
+        let inst = SubstSession::new(&env).instantiate_list(&table, list).unwrap();
+        let decoded = table.decode(table.list_get(inst, 0).unwrap());
+        let mut cur = &decoded;
+        let mut count = 0usize;
+        while let Ty::Fn(params, _, _) = cur {
+            cur = &params[0];
+            count += 1;
+        }
+        assert_eq!(count, DEPTH);
+        assert_eq!(*cur, Ty::int());
+        drop_ty_iteratively(decoded);
+        drop_ty_iteratively(deep);
+    }
+
+    // 4. Function result
+    {
+        let mut deep = Ty::Gen(0);
+        for _ in 0..DEPTH {
+            deep = Ty::Fn(vec![], Box::new(deep), Box::new(Ty::RowEmpty));
+        }
+        let id = table.intern_identity(&deep).unwrap();
+        let list = table.intern_list(&[id]).unwrap();
+        let inst = SubstSession::new(&env).instantiate_list(&table, list).unwrap();
+        let decoded = table.decode(table.list_get(inst, 0).unwrap());
+        let mut cur = &decoded;
+        let mut count = 0usize;
+        while let Ty::Fn(_, ret, _) = cur {
+            cur = ret;
+            count += 1;
+        }
+        assert_eq!(count, DEPTH);
+        assert_eq!(*cur, Ty::int());
+        drop_ty_iteratively(decoded);
+        drop_ty_iteratively(deep);
+    }
+
+    // 5. Record field
+    {
+        let mut deep = Ty::Gen(0);
+        for _ in 0..DEPTH {
+            deep = Ty::Record(Box::new(Ty::RowExt(
+                ".a".into(),
+                vec![deep],
+                Box::new(Ty::RowEmpty),
+            )));
+        }
+        let id = table.intern_identity(&deep).unwrap();
+        let list = table.intern_list(&[id]).unwrap();
+        let inst = SubstSession::new(&env).instantiate_list(&table, list).unwrap();
+        let decoded = table.decode(table.list_get(inst, 0).unwrap());
+        let mut cur = &decoded;
+        let mut count = 0usize;
+        while let Ty::Record(row) = cur {
+            let Ty::RowExt(_, args, _) = row.as_ref() else {
+                panic!("expected RowExt");
+            };
+            cur = &args[0];
+            count += 1;
+        }
+        assert_eq!(count, DEPTH);
+        assert_eq!(*cur, Ty::int());
+        drop_ty_iteratively(decoded);
+        drop_ty_iteratively(deep);
+    }
+
+    // 6. Row tail chain
+    {
+        let mut deep = Ty::Gen(0);
+        for _ in 0..DEPTH {
+            deep = Ty::RowExt(".a".into(), vec![Ty::bool()], Box::new(deep));
+        }
+        let id = table.intern_identity(&deep).unwrap();
+        let list = table.intern_list(&[id]).unwrap();
+        let inst = SubstSession::new(&env).instantiate_list(&table, list).unwrap();
+        let decoded = table.decode(table.list_get(inst, 0).unwrap());
+        let mut cur = &decoded;
+        let mut count = 0usize;
+        while let Ty::RowExt(_, _, rest) = cur {
+            cur = rest;
+            count += 1;
+        }
+        assert_eq!(count, DEPTH);
+        assert_eq!(*cur, Ty::int());
+        drop_ty_iteratively(decoded);
+        drop_ty_iteratively(deep);
+    }
+
+    // 7. Deep raw tail normalized through declaration replacement
+    {
+        let mut inner_raw = Ty::Tuple(vec![]);
+        for _ in 0..DEPTH {
+            inner_raw = Ty::array(inner_raw);
+        }
+        let raw_holder = Ty::RowExt("E".into(), vec![], Box::new(inner_raw));
+        let raw_id = table.intern_identity(&raw_holder).unwrap();
+        let decl = table.intern_list(&[raw_id]).unwrap();
+        let norm_id = table.intern_recorded(&Ty::Gen(0), &empty_map, Some(decl)).unwrap();
+        let decoded = table.decode(norm_id);
+        let mut cur = &decoded;
+        let mut count = 0usize;
+        while let Ty::Con(TyCon::Array, args) = cur {
+            cur = &args[0];
+            count += 1;
+        }
+        assert_eq!(count, DEPTH);
+        assert_eq!(*cur, Ty::unit());
+        drop_ty_iteratively(decoded);
+        drop_ty_iteratively(raw_holder);
+    }
+
     drop(table);
-    drop_ty_iteratively(decoded);
-    drop_ty_iteratively(deep);
 }
 
 #[test]
@@ -886,6 +1330,40 @@ fn cap_exhaustion_returns_too_large_cleanly() {
     );
     let err = t_fields.intern_identity(&r).unwrap_err();
     assert_eq!(err.kind, "too_large");
+
+    // Field pool cap (single field name `.a`, 5 entries exceed cap 4)
+    let t_fpool = IdTable::with_cap(4);
+    let mut r_pool = Ty::RowEmpty;
+    for _ in 0..5 {
+        r_pool = Ty::RowExt(".a".into(), vec![], Box::new(r_pool));
+    }
+    let err = t_fpool.intern_identity(&r_pool).unwrap_err();
+    assert_eq!(err.kind, "too_large");
+
+    // Field list cap: fill all 4 field-list slots using 4 field names (empty args),
+    // then build a 5th distinct field list reusing existing names to hit `field_spans` cap.
+    let t_flists = IdTable::with_cap(4);
+    for lbl in [".a", ".b", ".c"] {
+        t_flists
+            .intern_identity(&Ty::RowExt(lbl.into(), vec![], Box::new(Ty::RowEmpty)))
+            .unwrap();
+    }
+    // 4th row fills field name `.d` and the 4th field list before failing on node cap.
+    let err_node = t_flists
+        .intern_identity(&Ty::RowExt(".d".into(), vec![], Box::new(Ty::RowEmpty)))
+        .unwrap_err();
+    assert_eq!(err_node.kind, "too_large");
+    assert_eq!(t_flists.stats().field_lists, 4);
+    // 5th distinct field list reuses `.a` and `.b` and hits the field-list cap directly.
+    let err_fl = t_flists
+        .intern_identity(&Ty::RowExt(
+            ".a".into(),
+            vec![],
+            Box::new(Ty::RowExt(".b".into(), vec![], Box::new(Ty::RowEmpty))),
+        ))
+        .unwrap_err();
+    assert_eq!(err_fl.kind, "too_large");
+    assert_eq!(t_flists.stats().field_lists, 4);
 }
 
 #[test]
