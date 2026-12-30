@@ -104,11 +104,15 @@ pub fn collect_interface_slots(
 }
 
 /// The searches from one slot of a callable, kept so that a later solve
-/// continues them.
+/// continues them without re-emitting already-reported summary facts.
 #[derive(Debug)]
 pub struct SlotSearches {
     /// One search of each kind, in the order of [`SearchKind`].
     pub by_kind: [Search; 3],
+    /// Whether `from_may_loop` has already been reported for this slot.
+    pub sent_seed: bool,
+    /// Whether `to_must_finish` has already been reported for this slot.
+    pub sent_to_must_finish: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,7 +127,11 @@ pub enum SearchKind {
 
 impl SlotSearches {
     pub fn new(slot: &Slot) -> Self {
-        Self { by_kind: std::array::from_fn(|_| Search::new(slot.q)) }
+        Self {
+            by_kind: std::array::from_fn(|_| Search::new(slot.q)),
+            sent_seed: false,
+            sent_to_must_finish: false,
+        }
     }
 }
 
@@ -189,8 +197,9 @@ pub fn solve_summary_edges(
     let mut new = Reached::default();
     for (i, (slot, searches)) in slots.iter().zip(searches).enumerate() {
         let is_total_own = is_total && slot.q == own;
-        if slot.gives && !is_total_own {
+        if slot.gives && !is_total_own && !searches.sent_seed {
             if let Some(seed) = loops.first_seed_to(slot.q) {
+                searches.sent_seed = true;
                 solved.from_may_loop.push((i, seed));
             }
         }
@@ -222,7 +231,8 @@ pub fn solve_summary_edges(
                 }
             }
         }
-        if reaches_sink {
+        if reaches_sink && !searches.sent_to_must_finish {
+            searches.sent_to_must_finish = true;
             solved.to_must_finish.push(i);
         }
 

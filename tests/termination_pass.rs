@@ -13166,6 +13166,69 @@ fn run(f: () -> Int) -> Int {
 }
 
 #[test]
+fn shared_var_writer_and_reader_charge_equal_units_in_both_orders() {
+    let run = |src: &str| -> (bool, u64) {
+        let front = driver::load("var_order.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, b) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.unsupported.is_empty(), "{res:?}");
+        (res.is_accepted(), b.used)
+    };
+
+    // 1. Local functions sharing a `var` holding a function.
+    let w_def = "  fn writer(f: () -> Int) { cb = f; 0 }\n";
+    let r_def = "  fn reader() { cb() }\n";
+    let local_pair = |a: &str, b: &str, calls: usize| {
+        let mut s = String::from("fn one() -> Int { 1 }\nfn go() -> Int {\n  var cb: () -> Int = one\n");
+        s.push_str(a);
+        s.push_str(b);
+        for _ in 0..calls {
+            s.push_str("  let _ = writer(one)\n");
+        }
+        s.push_str("  reader()\n}\n");
+        s
+    };
+    let (a1, u1) = run(&local_pair(w_def, r_def, 1));
+    let (a2, u2) = run(&local_pair(r_def, w_def, 1));
+    assert_eq!((a1, u1), (a2, u2), "local fn order: ({a1},{u1}) vs ({a2},{u2})");
+
+    // 2. Writer called many times.
+    let (ma1, mu1) = run(&local_pair(w_def, r_def, 25));
+    let (ma2, mu2) = run(&local_pair(r_def, w_def, 25));
+    assert_eq!((ma1, mu1), (ma2, mu2), "many writer calls: ({ma1},{mu1}) vs ({ma2},{mu2})");
+
+    // 3. Clauses of one `handle` sharing a `var`.
+    let h_pre = "\
+effect RW {
+  put(f: () -> Int) -> Int
+  get() -> Int
+}
+fn one() -> Int { 1 }
+fn body() -> Int ! {RW} { let _ = put(one); get() }
+fn go() -> Int {
+  var cb: () -> Int = one
+  handle body() {
+";
+    let hc_w = "    put(f) => { cb = f; resume(0) }\n";
+    let hc_r = "    get() => { resume(cb()) }\n";
+    let h_post = "  }\n}\n";
+    let (ha1, hu1) = run(&format!("{h_pre}{hc_w}{hc_r}{h_post}"));
+    let (ha2, hu2) = run(&format!("{h_pre}{hc_r}{hc_w}{h_post}"));
+    assert_eq!((ha1, hu1), (ha2, hu2), "handle clauses: ({ha1},{hu1}) vs ({ha2},{hu2})");
+
+    // 4. Arms of one `match` sharing a `var` through local closures.
+    let m_pre = "fn one() -> Int { 1 }\nfn go(k: Int) -> Int {\n  var cb: () -> Int = one\n  match k {\n";
+    let ma_w = "    0 => { let w = fn(f: () -> Int) { cb = f; 0 }; w(one) },\n";
+    let ma_r = "    1 => { let r = fn() { cb() }; r() },\n";
+    let m_post = "    _ => 0\n  }\n}\n";
+    let (xa1, xu1) = run(&format!("{m_pre}{ma_w}{ma_r}{m_post}"));
+    let (xa2, xu2) = run(&format!("{m_pre}{ma_r}{ma_w}{m_post}"));
+    assert_eq!((xa1, xu1), (xa2, xu2), "match arms: ({xa1},{xu1}) vs ({xa2},{xu2})");
+}
+
+#[test]
 fn plain_compounds_collapse_to_plain_while_named_types_and_params_stay_nodes() {
     use std::collections::BTreeMap;
     use std::rc::Rc;
