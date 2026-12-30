@@ -1420,13 +1420,16 @@ fn shared_assoc_names(r: &Resolved, from_tr: TraitId, to_tr: TraitId) -> Vec<Str
 }
 
 /// Internal worklist entry for [`meet_goals`], carrying the flow direction for
-/// each associated-type link (`Dir::Both` for equations on a goal;
-/// `Dir::Forward` from a given trait's shared associated type into the giving
-/// instance's).
+/// the subject (`Dir::Both` for direct goals; `Dir::Forward` from a giving
+/// instance's written associated type into the given trait's head or enclosing
+/// bound) and for each associated-type link (`Dir::Both` for equations on a
+/// goal; `Dir::Forward` from a given trait's shared associated type into the
+/// giving instance's).
 struct WorkGoal {
     tr: TraitId,
     ty: Ty,
     at: QTy,
+    at_dir: Dir,
     assoc: Vec<(String, QTy, Dir)>,
     written_carries: bool,
     from_derived: bool,
@@ -1438,6 +1441,7 @@ impl From<Goal> for WorkGoal {
             tr: goal.tr,
             ty: goal.ty,
             at: goal.at,
+            at_dir: Dir::Both,
             assoc: goal.assoc.into_iter().map(|(n, _, q)| (n, q, Dir::Both)).collect(),
             written_carries: goal.written_carries,
             from_derived: false,
@@ -1652,8 +1656,10 @@ fn derived_parts(
 }
 
 /// Queue every trait goal an answering impl or built-in instance gives at one
-/// of its associated types (`assoc_gives`), tying each shared associated type
-/// forward from the given trait into the giving one.
+/// of its associated types (`assoc_gives`), flowing the subject forward from
+/// the giving instance's written associated type into the given trait's head
+/// (`Dir::Forward`; `Dir::Both` on supertraits) and tying each shared
+/// associated type forward from the given trait into the giving one.
 fn enqueue_given_goals(
     r: &Resolved,
     from_tr: TraitId,
@@ -1680,11 +1686,13 @@ fn enqueue_given_goals(
             if !g.budget().step() {
                 return Err(Unsupported::new("too_large", 1));
             }
+            let at_dir = if s == *given_tr { Dir::Forward } else { Dir::Both };
             let assoc = if s == *given_tr { shared_assoc.clone() } else { Vec::new() };
             work.push_back(WorkGoal {
                 tr: s,
                 ty: given_ty.clone(),
                 at: given_at.clone(),
+                at_dir,
                 assoc,
                 written_carries: false,
                 from_derived,
@@ -1742,10 +1750,12 @@ fn enqueue_impl_goals(
 /// written associated types:
 /// - An enclosing bound in `frames` is asked first via
 ///   [`innermost_matching_frame`]. When one matches (and neither a stand-in
-///   nor a carrying derived answer blocks it), carrying goals link both ways
-///   with the frame's subject and named equations, reporting `bound_fn_type`
-///   when a carrying equation is absent from a matching bound, and no given
-///   trait (`assoc_gives`) is queued at that place.
+///   nor a carrying derived answer blocks it), carrying goals link their
+///   subject in `goal.at_dir` (both ways for direct goals; forward from a
+///   giving instance's written associated type into the frame) and their named
+///   equations against the frame, reporting `bound_fn_type` when a carrying
+///   equation is absent from a matching bound, and no given trait
+///   (`assoc_gives`) is queued at that place.
 /// - A goal whose type and associated types carry no qualifier is dropped
 ///   unless an unseen marked impl could run behind it ([`GoalState::may_run_marked`]),
 ///   in which case it is followed like a carrying goal, except that a goal
@@ -1760,8 +1770,10 @@ fn enqueue_impl_goals(
 ///   against `sink`, and its own scheme goals are queued.
 /// - Where an impl or built-in instance answers a trait with `assoc_gives`,
 ///   the associated type it writes (read once if the goal also names it) is
-///   queued as the given trait's goal, with each shared associated type tied
-///   forward from the given trait's instance into the giving instance's.
+///   queued as the given trait's goal with its subject flowing forward into the
+///   given trait's head (`Dir::Forward`; `Dir::Both` on supertraits) and each
+///   shared associated type tied forward from the given trait's instance into
+///   the giving instance's.
 /// - A built-in instance links its associated types (`read_builtin_assoc`) and
 ///   queues the goals it needs (`builtin_instance`) at `at`'s own nodes.
 /// - A derived instance queues the goals of its parts ([`derived_parts`]) once
@@ -1831,7 +1843,7 @@ pub fn meet_goals(
             if !fall_through_derived {
                 if carries {
                     for fg in &frame_matches {
-                        link_both(&fg.at, &goal.at, ctx, g)?;
+                        link_dir(&goal.at, &fg.at, goal.at_dir, ctx, g)?;
                         for (name, assoc_q, dir) in &goal.assoc {
                             if !assoc_q.contains_fn() {
                                 continue;
@@ -1932,7 +1944,7 @@ pub fn meet_goals(
                 if carries || follow_plain {
                     let head_q =
                         read_impl_head(ctx.r, ctx.t, imp, &imp_qargs, sink, ctx.line, g)?;
-                    link_both(&head_q, &goal.at, ctx, g)?;
+                    link_dir(&goal.at, &head_q, goal.at_dir, ctx, g)?;
                     for (name, assoc_q, dir) in &goal.assoc {
                         let written_assoc = read_assoc(name, g)?;
                         link_dir(&written_assoc, assoc_q, *dir, ctx, g)?;
@@ -2106,6 +2118,7 @@ pub fn meet_goals(
                                 tr: need_tr,
                                 ty: zonk_ty(ctx.t, &need_ty),
                                 at: need_at,
+                                at_dir: Dir::Both,
                                 assoc: Vec::new(),
                                 written_carries: false,
                                 from_derived: goal.from_derived,
