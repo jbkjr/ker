@@ -18,8 +18,8 @@ use std::rc::Rc;
 use crate::ast::{Block, FnDecl, Invariant, ItemKind, LetDecl, NodeId, OpSig, PropDecl, TestDecl};
 use crate::ids::{DefId, TraitId, TypeId};
 use crate::infer::{
-    answer, effect_law_eq_impls, Answer, By, HandlerPart, LoopOwner, LoopSite, Typed, WrittenArg,
-    WrittenKey, WrittenRow, WrittenTy,
+    answer, effect_law_eq_impls, Answer, By, HandlerPart, LoopOwner, LoopSite, Typed, WhereKey,
+    WrittenArg, WrittenKey, WrittenRow, WrittenTy,
 };
 use crate::resolve::{
     law_of, type_invariants, DefKind, ImplInfo, LoadedModule, MustFinish, Resolved, TraitInfo,
@@ -30,7 +30,7 @@ use crate::types::{label_base, Kind, Pred, Scheme, Ty, TyCon, DIVERGE};
 
 use goals::{
     check_proof_nets, names_fn_in_bounds, read_builtin_assoc, read_impl_assoc, read_impl_head,
-    scheme_scope_bounds, ty_carries_fn, GoalState,
+    scheme_scope_bounds, ty_carries_fn, Clause, GoalState,
 };
 use graph::{EdgeWhy, Graph, LoopReach, QId, SeedInfo, SeedKind, SummaryOrigin};
 use judge::{judge_owner, Objection, OwnerKind};
@@ -367,7 +367,7 @@ enum WalkedDef<'a> {
 /// up here.
 fn spec_of_def<'a>(
     r: &'a Resolved,
-    t: &Typed,
+    t: &'a Typed,
     sources: &SourceMap,
     walked: WalkedDef<'a>,
 ) -> Result<CallableSpec<'a>, Unsupported> {
@@ -403,6 +403,39 @@ fn spec_of_def<'a>(
                 span: f.name_span,
             });
 
+            let clause = match walked {
+                WalkedDef::Fn(_, f) => Clause {
+                    scheme: Some(sc),
+                    written: t.written_where.get(&WhereKey::Fn(f.id)).map_or(&[], Vec::as_slice),
+                    written_in_gen: false,
+                    body_vars: gvs.clone(),
+                    source: Some(di.source),
+                    name_span: f.name_span,
+                },
+                WalkedDef::ImplMethod { .. } => {
+                    let (written, source) = di
+                        .impl_id
+                        .map(|id| {
+                            (
+                                t.written_where
+                                    .get(&WhereKey::Impl(id))
+                                    .map_or(&[][..], Vec::as_slice),
+                                r.modules[r.impls[id.index()].module].source,
+                            )
+                        })
+                        .unwrap_or((&[][..], di.source));
+                    Clause {
+                        scheme: Some(sc),
+                        written,
+                        written_in_gen: true,
+                        body_vars: gvs.clone(),
+                        source: Some(source),
+                        name_span: f.name_span,
+                    }
+                }
+                _ => unreachable!(),
+            };
+
             Ok(CallableSpec {
                 origin: SummaryOrigin::Def(d),
                 owner,
@@ -427,6 +460,7 @@ fn spec_of_def<'a>(
                 loop_owner: Some(LoopOwner::Def(d)),
                 own_params,
                 next_param_idx: sc.kinds.len() as u32,
+                clause,
                 scope_bounds: scheme_scope_bounds(r, t, sc, &gvs),
                 capture_mark: 2,
                 returns: Returns::Own,
@@ -467,6 +501,7 @@ fn spec_of_def<'a>(
                 loop_owner: Some(LoopOwner::Def(d)),
                 own_params: Vec::new(),
                 next_param_idx: 0,
+                clause: Clause::empty(),
                 scope_bounds: Vec::new(),
                 capture_mark: 2,
                 returns: Returns::Own,
@@ -529,6 +564,7 @@ fn spec_of_def<'a>(
                 loop_owner: Some(LoopOwner::Def(d)),
                 own_params: Vec::new(),
                 next_param_idx: 0,
+                clause: Clause::empty(),
                 scope_bounds: Vec::new(),
                 capture_mark: 2,
                 returns: Returns::Own,
@@ -583,6 +619,14 @@ fn spec_of_def<'a>(
                 loop_owner: Some(LoopOwner::Default(tr.id, mi)),
                 own_params,
                 next_param_idx: ms.kinds.len() as u32,
+                clause: Clause {
+                    scheme: Some(ms),
+                    written: &[],
+                    written_in_gen: false,
+                    body_vars: gvs.clone(),
+                    source: Some(source),
+                    name_span: m.name_span,
+                },
                 scope_bounds: scheme_scope_bounds(r, t, ms, &gvs),
                 capture_mark: 2,
                 returns: Returns::Own,
@@ -776,6 +820,7 @@ impl<'a> PassCtx<'a> {
             let summary = solve_summary(
                 rec.origin,
                 rec.interface.clone(),
+                rec.goals.clone(),
                 rec.own_params.clone(),
                 rec.slots.clone(),
                 rec.own,

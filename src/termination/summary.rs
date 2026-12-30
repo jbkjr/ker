@@ -10,13 +10,14 @@ use crate::resolve::{
     split_default_helper_name, BuiltinFn, Resolved, ValueRef, STD_PRIVATE_SUB,
 };
 use crate::span::{SourceId, Span};
-use crate::types::{Kind, Ty, TyCon};
+use crate::types::{Kind, Scheme, Ty, TyCon};
 
+use super::goals::{scheme_goals, Clause, Goal};
 use super::graph::{EdgeWhy, Graph, LoopReach, QId, Reached, Search, SeedInfo, SeedKind, SummaryOrigin};
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, qualify_effect_row, qualify_ty,
     qualify_type_args, zonk_ty, zonk_tys, Dir, ELabel, ERow, OpSlot, QArg, QArgs, QRow, QTy,
-    QualCtx, UseArgs,
+    QualCtx,
 };
 use super::Unsupported;
 
@@ -54,26 +55,34 @@ pub struct Summary {
     /// Interface type (`QTy::Fn { params, ret, own }`), referencing `Param(idx)`
     /// for quantified `Kind::Type` parameters and the `QId`s listed in `slots`.
     pub interface: QTy,
+    /// Trait goals belonging to this callable's scheme, over the scheme's `Gen`
+    /// variables and interface nodes.
+    pub goals: Vec<Goal>,
     /// Quantified `(param_idx, kind)` pairs owned by this callable, in
     /// instantiation argument order.
     pub params: Vec<(u32, Kind)>,
-    /// Unique `QId`s owned by this callable's interface (`>= mark`), each with
-    /// whether the interface gives it out, takes it in, or both.
+    /// Unique `QId`s owned by this callable's interface and goals (`>= mark`),
+    /// each with whether the interface gives it out, takes it in, or both.
     pub slots: Vec<Slot>,
     /// Solved reachability edges over `slots`.
     pub solved: SummaryEdges,
 }
 
-/// Collect unique [`Slot`] entries from `interface` whose node id is at least
-/// `mark` (excluding `FINISHES` and `MAY_LOOP`). A node met more than once
+/// Collect unique [`Slot`] entries from `interface` and `goals` whose node id
+/// is at least `mark` (excluding `FINISHES` and `MAY_LOOP`). Goal nodes are
+/// appended after interface nodes with `Dir::Both`. A node met more than once
 /// gets the union of its `gives` and `takes` flags.
 pub fn collect_interface_slots(
     interface: &QTy,
+    goals: &[Goal],
     mark: u32,
     param_flow: &[Vec<ParamFlow>],
 ) -> Vec<Slot> {
     let mut raw = Vec::new();
     interface.collect_slots(Dir::Forward, param_flow, &mut raw);
+    for goal in goals {
+        goal.collect_slots(param_flow, &mut raw);
+    }
     let mut slots: Vec<Slot> = Vec::new();
     let mut index: HashMap<QId, usize> = HashMap::new();
     for (q, dir) in raw {
@@ -235,6 +244,7 @@ pub fn solve_summary_edges(
 pub fn solve_summary(
     origin: SummaryOrigin,
     interface: QTy,
+    goals: Vec<Goal>,
     params: Vec<(u32, Kind)>,
     slots: Vec<Slot>,
     own: QId,
@@ -258,32 +268,36 @@ pub fn solve_summary(
         &mut slots.iter().map(SlotSearches::new).collect::<Vec<_>>(),
         |_, _, _| {},
     );
-    Summary { interface, params, slots, solved }
+    Summary { interface, goals, params, slots, solved }
 }
 
 /// Allocate fresh qualifier nodes for a use of a callable, qualify its
 /// instantiation arguments once, and return `(instantiated_qty, fresh_slots,
-/// use_args)`.
+/// copy_goals)`.
 ///
-/// The copy's own qualified arguments are returned so that trait goals of this
-/// use link against the exact qualifier nodes embedded in this copy's
-/// parameter and result types. Qualifying the use's type arguments a second
-/// time would create disconnected nodes that nothing joins to the copy,
-/// causing an impl head's marks to miss the copy altogether.
+/// Each goal of the callable is instantiated with the copy's own slot map and
+/// qualified arguments so trait goals link directly against the nodes of this
+/// copy.
+#[allow(clippy::too_many_arguments)]
 pub fn allocate_copy(
     interface: &QTy,
+    goals: &[Goal],
     slots: &[Slot],
     params: &[(u32, Kind)],
     inst_args: &[Ty],
     ctx: &mut QualCtx<'_>,
     g: &mut Graph,
-) -> Result<(QTy, Vec<QId>, UseArgs), Unsupported> {
+) -> Result<(QTy, Vec<QId>, Vec<Goal>), Unsupported> {
     let use_args = qualify_type_args(params, inst_args, ctx, g)?;
     let fresh: Vec<QId> = slots.iter().map(|_| g.fresh()).collect();
     let slot_map: HashMap<QId, QId> =
         slots.iter().map(|s| s.q).zip(fresh.iter().copied()).collect();
     let qty = interface.instantiate(&slot_map, &use_args, params, ctx.line)?;
-    Ok((qty, fresh, use_args))
+    let mut copy_goals = Vec::with_capacity(goals.len());
+    for goal in goals {
+        copy_goals.push(goal.instantiate(&slot_map, &use_args, params, inst_args, ctx.t, ctx.line)?);
+    }
+    Ok((qty, fresh, copy_goals))
 }
 
 /// Apply a callable's solved summary edges to a previously allocated copy.
@@ -374,6 +388,7 @@ pub fn init_decl_params(
 fn finish_decl_summary(
     origin: SummaryOrigin,
     interface: QTy,
+    goals: Vec<Goal>,
     params: Vec<(u32, Kind)>,
     own: QId,
     is_total: bool,
@@ -383,12 +398,13 @@ fn finish_decl_summary(
     seed_to_sink_kind: &'static str,
     line: usize,
 ) -> Result<Summary, Unsupported> {
-    let slots = collect_interface_slots(&interface, 2, param_flow);
+    let slots = collect_interface_slots(&interface, &goals, 2, param_flow);
     let loops = LoopReach::of(cg);
     let empty_handed = HashSet::new();
     let summary = solve_summary(
         origin,
         interface,
+        goals,
         params,
         slots,
         own,
@@ -409,6 +425,7 @@ fn finish_decl_summary(
 
 struct FnDeclSpec<'a> {
     origin: SummaryOrigin,
+    scheme: &'a Scheme,
     param_kinds: &'a [Kind],
     param_tys: &'a [Ty],
     param_spans: Vec<Span>,
@@ -552,9 +569,29 @@ fn build_fn_decl_summary(
     let QTy::Fn { own, .. } = interface else {
         unreachable!("read_fn_decl always returns QTy::Fn");
     };
+    let clause = Clause {
+        scheme: Some(spec.scheme),
+        written: &[],
+        written_in_gen: false,
+        body_vars: Vec::new(),
+        source: Some(spec.source),
+        name_span: spec.name_span,
+    };
+    let mut goal_ctx = QualCtx {
+        r,
+        t,
+        gen_map: &spec.gen_map,
+        must_finish: sink,
+        source: spec.source,
+        span: spec.name_span,
+        line,
+        decl_args: Some(&decl_args),
+    };
+    let goals = scheme_goals(&clause, &decl_args.tys, &mut goal_ctx, &mut cg)?;
     finish_decl_summary(
         spec.origin,
         interface,
+        goals,
         params,
         own,
         spec.is_total,
@@ -628,6 +665,7 @@ pub fn build_extern_fn_summary(
         t,
         FnDeclSpec {
             origin: SummaryOrigin::Def(d),
+            scheme: head.sc,
             param_kinds: &head.sc.kinds,
             param_tys: &head.param_tys,
             param_spans,
@@ -722,6 +760,7 @@ pub fn build_lib_fn_summary(
         t,
         FnDeclSpec {
             origin: SummaryOrigin::Def(d),
+            scheme: head.sc,
             param_kinds: &head.sc.kinds,
             param_tys: &head.param_tys,
             param_spans,
@@ -849,6 +888,7 @@ pub fn build_builtin_summary(
         t,
         FnDeclSpec {
             origin: SummaryOrigin::Value(ValueRef::Builtin(b)),
+            scheme: sc,
             param_kinds: &sc.kinds,
             param_tys,
             param_spans: vec![Span::DUMMY; param_tys.len()],
@@ -908,6 +948,7 @@ pub fn build_ctor_summary(
     finish_decl_summary(
         SummaryOrigin::Value(ValueRef::Ctor(ctor)),
         interface,
+        Vec::new(),
         params,
         QId::FINISHES,
         true,
@@ -977,6 +1018,7 @@ pub fn build_op_summary(
     finish_decl_summary(
         SummaryOrigin::Value(ValueRef::Op(op)),
         interface,
+        Vec::new(),
         params,
         QId::FINISHES,
         true,
@@ -1016,6 +1058,7 @@ fn method_decl_spec<'a>(
     let row_span = m.row.as_ref().map_or(m.name_span, |rw| rw.span);
     Ok(FnDeclSpec {
         origin: SummaryOrigin::Value(ValueRef::Method(tr, mi)),
+        scheme: sc,
         param_kinds: &sc.kinds,
         param_tys,
         param_spans,
@@ -1068,8 +1111,7 @@ pub fn build_method_summary(
 
 /// Instantiate a finalized [`Summary`] from an earlier group at a use site by
 /// allocating its copy and immediately applying its edges. Returns the
-/// instantiated type together with the copy's own qualified [`UseArgs`] so
-/// trait goals link against the copy's nodes (see [`allocate_copy`]). When
+/// instantiated type together with the copy's own instantiated [`Goal`]s. When
 /// `certified` is true (a verified wrapper's direct call of its certified
 /// `extern "C"` function), the extern's `ExternFn` seed is omitted on this
 /// copy.
@@ -1080,9 +1122,10 @@ pub fn instantiate_summary(
     certified: bool,
     ctx: &mut QualCtx<'_>,
     g: &mut Graph,
-) -> Result<(QTy, UseArgs), Unsupported> {
-    let (qty, fresh, use_args) = allocate_copy(
+) -> Result<(QTy, Vec<Goal>), Unsupported> {
+    let (qty, fresh, copy_goals) = allocate_copy(
         &summary.interface,
+        &summary.goals,
         &summary.slots,
         &summary.params,
         inst_args,
@@ -1090,5 +1133,5 @@ pub fn instantiate_summary(
         g,
     )?;
     apply_summary_edges(&summary.solved, &fresh, ctx.must_finish, use_span, certified, g);
-    Ok((qty, use_args))
+    Ok((qty, copy_goals))
 }

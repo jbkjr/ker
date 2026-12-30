@@ -17,7 +17,7 @@ use std::rc::Rc;
 use crate::ast::*;
 use crate::ids::{CtorId, DefId, OpId, TraitId, TypeId};
 use crate::infer::{
-    ArgSource, DefaultArg, HandlerPart, LoopOwner, ParamFlow, Target, Typed, WrittenKey,
+    ArgSource, DefaultArg, HandlerPart, LoopOwner, ParamFlow, Target, Typed, WhereKey, WrittenKey,
     WrittenRow, WrittenTy,
 };
 use crate::resolve::{DefKind, LocalId, Res, Resolved, UseAt, ValueRef};
@@ -26,7 +26,7 @@ use crate::types::{field_label, label_base, Kind, Scheme, Ty, TyCon};
 
 use super::goals::{
     goal_proved_in_scope, meet_goals, names_fn_in_bounds, scheme_goals, scheme_scope_bounds,
-    ty_has_var, use_args_to_qargs, Goal, GoalState,
+    ty_has_var, Clause, Goal, GoalState,
 };
 use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::judge::{CheckKind, OwnerKind};
@@ -34,7 +34,7 @@ use super::qty::{
     classify_written_mark, declared_field, declared_op_type, head_ty, identity,
     is_ignored_effect_label, qualify_args, qualify_effect_row, qualify_ty,
     written_row_matches_exact, zonk_ty, zonk_tys, ArgsOf, Dir, ELabel, ERow, OpSlot, QArg, QArgs,
-    QRow, QTy, QualCtx, UseArgs,
+    QRow, QTy, QualCtx,
 };
 use super::sub::{link_effect_row, sub, sub_effect_row, AmbientRow};
 use super::summary::{
@@ -61,6 +61,9 @@ pub struct CallableRecord {
     pub source: SourceId,
     pub is_total: bool,
     pub interface: QTy,
+    /// Trait goals belonging to this callable's scheme, over the scheme's `Gen`
+    /// variables and interface nodes.
+    pub goals: Vec<Goal>,
     /// Unique interface qualifier slots (`>= mark`), with `gives` and `takes` flags.
     pub slots: Vec<Slot>,
     pub own: QId,
@@ -111,7 +114,7 @@ impl GroupState {
         param_flow: &[Vec<ParamFlow>],
     ) -> CallableId {
         let id = CallableId(self.callables.len());
-        let slots = collect_interface_slots(&prep.interface, prep.mark, param_flow);
+        let slots = collect_interface_slots(&prep.interface, &prep.goals, prep.mark, param_flow);
         self.callables.push(CallableRecord {
             id,
             origin: spec.origin,
@@ -120,6 +123,7 @@ impl GroupState {
             source: spec.source,
             is_total: spec.is_total,
             interface: prep.interface.clone(),
+            goals: prep.goals.clone(),
             slots,
             own: prep.own,
             sink: prep.must_finish,
@@ -257,6 +261,8 @@ pub struct CallableSpec<'a> {
     /// Quantified variables owned by this callable: `(body_var, param_idx, kind)`.
     pub own_params: Vec<(Option<Ty>, u32, Kind)>,
     pub next_param_idx: u32,
+    /// The callable's `where` clause (scheme and written bounds), or empty.
+    pub clause: Clause<'a>,
     /// Trait bounds introduced by this callable's scheme in body-variable space.
     pub scope_bounds: Vec<(TraitId, Ty)>,
     /// Watermark below which nodes are captured outer nodes (`2` for top-level
@@ -275,6 +281,7 @@ pub struct CallableSpec<'a> {
 pub struct PreparedCallable {
     pub mark: u32,
     pub interface: QTy,
+    pub goals: Vec<Goal>,
     pub params: Vec<QTy>,
     pub ret: QTy,
     pub row: Rc<ERow>,
@@ -462,9 +469,26 @@ pub fn prepare_callable(
         own: qown,
         row: Rc::clone(&qrow),
     };
+    if !spec.own_params.is_empty() && spec.clause.scheme.is_none() {
+        return Err(Unsupported::new("missing_scheme", line_of(spec.name_span)));
+    }
+    let goals = {
+        let mut clause_ctx = QualCtx {
+            r,
+            t,
+            gen_map: &gen_map,
+            must_finish,
+            source: spec.source,
+            span: spec.name_span,
+            line: line_of(spec.name_span),
+            decl_args: None,
+        };
+        scheme_goals(&spec.clause, &[], &mut clause_ctx, g)?
+    };
     Ok(PreparedCallable {
         mark: spec.capture_mark,
         interface,
+        goals,
         params: qparams,
         ret: qret,
         row: qrow,
@@ -1090,6 +1114,7 @@ impl<'a> BodyWalker<'a> {
             loop_owner: Some(LoopOwner::Check(e.id)),
             own_params: Vec::new(),
             next_param_idx: self.next_param_idx,
+            clause: Clause::empty(),
             scope_bounds: Vec::new(),
             capture_mark: self.g.len(),
             returns: Returns::Check,
@@ -1221,30 +1246,20 @@ impl<'a> BodyWalker<'a> {
         };
         let rec = &self.group.callables[callee.0];
         let own_params = rec.own_params.clone();
-        let is_generic = !own_params.is_empty();
-        let scheme = match rec.origin {
-            SummaryOrigin::Def(d) => self.t.schemes.get(&d),
-            SummaryOrigin::Local(binder) => self.t.local_fn_schemes.get(&binder),
-            SummaryOrigin::Value(v) => self.t.scheme_of(v),
-        };
-        match allocate_copy(&rec.interface, &rec.slots, &own_params, inst_args, &mut ctx, self.g) {
-            Ok((qty, fresh_slots, use_args)) => {
+        match allocate_copy(
+            &rec.interface,
+            &rec.goals,
+            &rec.slots,
+            &own_params,
+            inst_args,
+            &mut ctx,
+            self.g,
+        ) {
+            Ok((qty, fresh_slots, copy_goals)) => {
                 self.group.callables[callee.0].has_use = true;
                 self.group.uses.push(RecordedUse { callee, fresh_slots, sink: use_sink, span });
-                match scheme {
-                    Some(sc) => {
-                        self.meet_scheme_goals(
-                            sc,
-                            &own_params,
-                            inst_args,
-                            &use_args,
-                            use_sink,
-                            proof_key,
-                            span,
-                        );
-                    }
-                    None if is_generic => self.note_unsupported("missing_scheme", span),
-                    None => {}
+                if !copy_goals.is_empty() || proof_key.is_some() {
+                    self.meet_goals(copy_goals, use_sink, proof_key, span);
                 }
                 qty
             }
@@ -1354,6 +1369,7 @@ impl<'a> BodyWalker<'a> {
             loop_owner: Some(LoopOwner::With(expr.id)),
             own_params: Vec::new(),
             next_param_idx: self.next_param_idx,
+            clause: Clause::empty(),
             scope_bounds: Vec::new(),
             capture_mark: self.g.len(),
             returns: Returns::Enclosing,
@@ -2135,6 +2151,7 @@ impl<'a> BodyWalker<'a> {
             loop_owner: Some(LoopOwner::Lambda(lam_expr.id)),
             own_params: Vec::new(),
             next_param_idx: self.next_param_idx,
+            clause: Clause::empty(),
             scope_bounds: Vec::new(),
             capture_mark: self.g.len(),
             returns: Returns::Own,
@@ -2213,12 +2230,22 @@ impl<'a> BodyWalker<'a> {
             loop_owner: Some(LoopOwner::LocalFn(f.id)),
             own_params,
             next_param_idx,
+            clause: Clause {
+                scheme: self.t.local_fn_schemes.get(&f.id),
+                written: self.t.written_where.get(&WhereKey::Fn(f.id)).map_or(&[], Vec::as_slice),
+                written_in_gen: false,
+                body_vars: local_gvs,
+                source: Some(self.source),
+                name_span: f.name_span,
+            },
             scope_bounds,
             capture_mark: self.g.len(),
             returns: Returns::Own,
             shares_sink: None,
         };
-        let _ = self.analyze_local_callable(&spec, Some(f.id));
+        if self.analyze_local_callable(&spec, Some(f.id)).is_none() {
+            self.env.insert(f.id, QTy::Plain);
+        }
     }
 
     pub fn walk_expr(&mut self, e: &Expr) -> QTy {
@@ -2642,52 +2669,15 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Build the goals of scheme `sc` at the copy's own arguments (`use_args`)
-    /// and meet them against `use_sink`.
-    #[allow(clippy::too_many_arguments)]
-    fn meet_scheme_goals(
-        &mut self,
-        sc: &Scheme,
-        own_params: &[(u32, Kind)],
-        args: &[Ty],
-        use_args: &UseArgs,
-        use_sink: QId,
-        proof_key: Option<(NodeId, UseAt)>,
-        span: Span,
-    ) {
-        let line = self.line(span);
-        let decl_args = match use_args_to_qargs(own_params, use_args, line, self.g) {
-            Ok(d) => d,
-            Err(u) => {
-                self.unsupported.push(u);
-                return;
-            }
-        };
-        let mut ctx = QualCtx {
-            r: self.r,
-            t: self.t,
-            gen_map: &self.gen_map,
-            must_finish: use_sink,
-            source: self.source,
-            span,
-            line,
-            decl_args: None,
-        };
-        match scheme_goals(sc, args, &decl_args, &mut ctx, self.g) {
-            Ok(goals) => self.meet_goals(goals, use_sink, proof_key, span),
-            Err(u) => self.unsupported.push(u),
-        }
-    }
-
     /// A copy of `summary`, that of `target`, for a use with the type arguments
-    /// `args`, with the goals of its scheme met. An `extern "C"` function may
+    /// `args`, with the copy's own goals met. An `extern "C"` function may
     /// run for ever unless its certified wrapper calls it directly: when
     /// `use_expr` is in [`Typed::certified_calls`], the extern's `ExternFn`
     /// seed is omitted on this copy.
     #[allow(clippy::too_many_arguments)]
     fn inst_summary(
         &mut self,
-        target: ValueRef,
+        _target: ValueRef,
         summary: &Summary,
         args: &[Ty],
         use_expr: Option<NodeId>,
@@ -2708,21 +2698,9 @@ impl<'a> BodyWalker<'a> {
             decl_args: None,
         };
         match instantiate_summary(summary, args, span, certified, &mut ctx, self.g) {
-            Ok((q, use_args)) => {
-                match self.t.scheme_of(target) {
-                    Some(sc) => {
-                        self.meet_scheme_goals(
-                            sc,
-                            &summary.params,
-                            args,
-                            &use_args,
-                            use_sink,
-                            proof_key,
-                            span,
-                        );
-                    }
-                    None if summary.params.is_empty() => {}
-                    None => self.note_unsupported("missing_scheme", span),
+            Ok((q, copy_goals)) => {
+                if !copy_goals.is_empty() || proof_key.is_some() {
+                    self.meet_goals(copy_goals, use_sink, proof_key, span);
                 }
                 q
             }
@@ -3822,6 +3800,7 @@ impl<'a> BodyWalker<'a> {
                 loop_owner: None,
                 own_params: Vec::new(),
                 next_param_idx: self.next_param_idx,
+                clause: Clause::empty(),
                 scope_bounds: Vec::new(),
                 capture_mark: self.g.len(),
                 returns: Returns::Enclosing,
@@ -3890,6 +3869,7 @@ impl<'a> BodyWalker<'a> {
                 loop_owner: None,
                 own_params: Vec::new(),
                 next_param_idx: self.next_param_idx,
+                clause: Clause::empty(),
                 scope_bounds: Vec::new(),
                 capture_mark,
                 returns: Returns::Enclosing,
@@ -4130,8 +4110,11 @@ impl<'a> BodyWalker<'a> {
                 self.note_unsupported("row_in_value_position", iter.span);
                 return QTy::Plain;
             }
-            Ty::Con(TyCon::Array, _) => match &iter_qty {
-                QTy::Array(el) => ((**el).clone(), Some(iter_qty)),
+            Ty::Con(TyCon::Array, args) => match &iter_qty {
+                QTy::Array(el) => (
+                    (**el).clone(),
+                    Some((iter_qty, args.first().map(|a| zonk_ty(self.t, a)).unwrap_or_else(Ty::unit))),
+                ),
                 QTy::Plain
                 | QTy::Param(_)
                 | QTy::Fn { .. }
@@ -4155,7 +4138,7 @@ impl<'a> BodyWalker<'a> {
                 if self.unsupported.len() > prev_unsup {
                     return QTy::Plain;
                 }
-                (item_qty, Some(iter_qty))
+                (item_qty, Some((iter_qty, item_ty)))
             }
             Ty::Var(_)
             | Ty::Rigid(_)
@@ -4196,7 +4179,7 @@ impl<'a> BodyWalker<'a> {
                 (elem, None)
             }
         };
-        if let Some(at) = finite_collection {
+        if let Some((at, item_ty)) = finite_collection {
             let Some(tr) = self.r.trait_named("Iterable") else {
                 self.note_unsupported("missing_trait", e.span);
                 return QTy::Plain;
@@ -4205,7 +4188,7 @@ impl<'a> BodyWalker<'a> {
                 tr,
                 ty: zonk_ty(self.t, &iter_ty),
                 at,
-                assoc: vec![("Item".to_string(), elem_qty.clone())],
+                assoc: vec![("Item".to_string(), item_ty, elem_qty.clone())],
             };
             self.meet_goals(vec![goal], self.must_finish, Some((e.id, UseAt::Expr)), e.span);
             if self.unsupported.len() > prev_unsup {

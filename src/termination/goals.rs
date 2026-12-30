@@ -12,7 +12,7 @@ use crate::ids::{ImplId, TraitId, TypeId};
 use crate::infer::payload::hides_contents;
 use crate::infer::{
     answer, assoc_gives, builtin_assoc, builtin_instance, on_parts, shows_with, with_supers,
-    Answer, By, Reach, SiteProof, Typed, MAX_GOAL_STEPS,
+    Answer, By, ParamFlow, Reach, SiteProof, Typed, WrittenBound, MAX_GOAL_STEPS,
 };
 use crate::resolve::{Resolved, UseAt};
 use crate::span::{SourceId, SourceMap, Span};
@@ -28,12 +28,77 @@ use super::{is_library_def, is_library_module, Unsupported};
 
 /// A trait that must hold of a type at a use. `at` is the type as it stands
 /// there; `assoc` gives, for each associated type of `tr` that the scheme
-/// names, the type it has there. Both are nodes of the use itself.
+/// names, its recorded type and qualified nodes. Both are nodes of the use
+/// itself.
+#[derive(Clone, Debug)]
 pub struct Goal {
     pub tr: TraitId,
     pub ty: Ty,
     pub at: QTy,
-    pub assoc: Vec<(String, QTy)>,
+    pub assoc: Vec<(String, Ty, QTy)>,
+}
+
+impl Goal {
+    /// Collect every qualifier node carried by this goal with `Dir::Both`
+    /// (both given and taken by the callable's interface).
+    pub fn collect_slots(&self, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
+        self.at.collect_slots(Dir::Both, param_flow, out);
+        for (_, _, q) in &self.assoc {
+            q.collect_slots(Dir::Both, param_flow, out);
+        }
+    }
+
+    /// Instantiate this goal for one copy of a callable using the copy's
+    /// `slot_map`, `use_args`, and recorded instantiation type arguments.
+    pub fn instantiate(
+        &self,
+        slot_map: &HashMap<QId, QId>,
+        use_args: &UseArgs,
+        owned_params: &[(u32, Kind)],
+        inst_args: &[Ty],
+        t: &Typed,
+        line: usize,
+    ) -> Result<Goal, Unsupported> {
+        let inst_ty = |ty: &Ty| {
+            let instantiated =
+                if inst_args.is_empty() { ty.clone() } else { ty.instantiate(inst_args) };
+            zonk_ty(t, &instantiated)
+        };
+        let ty = inst_ty(&self.ty);
+        let at = self.at.instantiate(slot_map, use_args, owned_params, line)?;
+        let mut assoc = Vec::with_capacity(self.assoc.len());
+        for (name, aty, aq) in &self.assoc {
+            assoc.push((
+                name.clone(),
+                inst_ty(aty),
+                aq.instantiate(slot_map, use_args, owned_params, line)?,
+            ));
+        }
+        Ok(Goal { tr: self.tr, ty, at, assoc })
+    }
+}
+
+/// The `where` clause of a callable or impl, pairing its inferred `Scheme` (if
+/// any) with the bounds and equations written in source.
+#[derive(Clone, Default)]
+pub struct Clause<'a> {
+    pub scheme: Option<&'a Scheme>,
+    pub written: &'a [WrittenBound],
+    /// Whether `written` types are over the scheme's `Gen` variables (an impl)
+    /// rather than over the body's variables (a function).
+    pub written_in_gen: bool,
+    /// Body variables in scheme `Gen` order (`0..scheme.kinds.len()`).
+    pub body_vars: Vec<Ty>,
+    /// Source file where `written` stands.
+    pub source: Option<SourceId>,
+    /// Fallback span for reporting an unwritten carrying entry.
+    pub name_span: Span,
+}
+
+impl<'a> Clause<'a> {
+    pub fn empty() -> Self {
+        Self::default()
+    }
 }
 
 /// Proof-site tracking entry recorded during goal meeting for the proof nets.
@@ -239,55 +304,22 @@ pub fn names_fn_in_bounds(r: &Resolved, t: &Typed, sc: &Scheme) -> bool {
     })
 }
 
-/// Build declaration arguments in scheme order (`0..own_params.len()`) from
-/// the [`UseArgs`] allocated for a copy.
-pub fn use_args_to_qargs(
-    own_params: &[(u32, Kind)],
-    use_args: &UseArgs,
-    line: usize,
-    g: &mut Graph,
-) -> Result<QArgs, Unsupported> {
-    let mut nodes = Vec::with_capacity(own_params.len());
-    let mut tys = Vec::with_capacity(own_params.len());
-    for &(param_idx, kind) in own_params {
-        let Some(ty) = use_args.tys.get(&param_idx) else {
-            return Err(Unsupported::new("missing_inst_arg", line));
-        };
-        let arg = match kind {
-            Kind::Type | Kind::RecordRow => use_args
-                .nodes
-                .get(&param_idx)
-                .cloned()
-                .ok_or_else(|| Unsupported::new("missing_inst_arg", line))?,
-            Kind::EffectRow => {
-                let row = use_args
-                    .rows
-                    .get(&param_idx)
-                    .cloned()
-                    .ok_or_else(|| Unsupported::new("missing_inst_arg", line))?;
-                // A bound or equation can name a scheme's own effect-row
-                // variable only inside a function type or an effect-row
-                // argument, in which case `names_fn_in_bounds` has already
-                // reported the scheme; no goal ever reads this node.
-                QArg::EffectRow(g.fresh(), row)
-            }
-        };
-        nodes.push(arg);
-        tys.push(ty.clone());
-    }
-    Ok(QArgs { nodes, tys: Rc::from(tys) })
-}
-
 /// Qualify a settled type appearing in a scheme bound or equation, reading a
 /// bare record row as the record made of it.
-fn qualify_goal_ty(ty: &Ty, ctx: &mut QualCtx<'_>, g: &mut Graph) -> Result<QTy, Unsupported> {
+fn qualify_goal_ty(
+    ty: &Ty,
+    sc_kinds: Option<&[Kind]>,
+    ctx: &mut QualCtx<'_>,
+    g: &mut Graph,
+) -> Result<QTy, Unsupported> {
     let is_record_row = match ty {
         Ty::RowEmpty | Ty::RowExt(..) => true,
-        Ty::Gen(i) => matches!(
-            ctx.decl_args.and_then(|d| d.nodes.get(*i as usize)),
-            Some(QArg::RecordRow(_))
-        ),
+        Ty::Gen(i) => match ctx.decl_args {
+            Some(d) => matches!(d.nodes.get(*i as usize), Some(QArg::RecordRow(_))),
+            None => sc_kinds.and_then(|ks| ks.get(*i as usize)) == Some(&Kind::RecordRow),
+        },
         Ty::Var(v) => ctx.t.subst.var_kind(*v) == Kind::RecordRow,
+        Ty::Rigid(v) => ctx.t.subst.rigid_kind(*v) == Kind::RecordRow,
         _ => false,
     };
     if is_record_row {
@@ -297,8 +329,12 @@ fn qualify_goal_ty(ty: &Ty, ctx: &mut QualCtx<'_>, g: &mut Graph) -> Result<QTy,
     }
 }
 
-/// Turn the bounds and equations of `sc` into [`Goal`]s at `args_ty` (recorded
-/// types with effects) and `decl_args` (qualified nodes in scheme order).
+/// Turn the bounds and equations of `clause` into [`Goal`]s.
+///
+/// When `ctx.decl_args` is `Some`, reads the scheme's types at `ctx.decl_args`
+/// and instantiates `Goal::ty` with `args_ty`. When `ctx.decl_args` is `None`,
+/// qualifies over `clause.body_vars` with `ctx.gen_map` and keeps `Goal::ty`
+/// over the scheme's own `Gen` variables.
 ///
 /// Each bound produces a goal for its trait and every supertrait
 /// (`with_supers`) at the same type and nodes. Each equation
@@ -307,12 +343,14 @@ fn qualify_goal_ty(ty: &Ty, ctx: &mut QualCtx<'_>, g: &mut Graph) -> Result<QTy,
 /// `bound_fn_type` before reading any type if `sc` names a function type or an
 /// effect-row argument in its own bounds or equations.
 pub fn scheme_goals(
-    sc: &Scheme,
+    clause: &Clause<'_>,
     args_ty: &[Ty],
-    decl_args: &QArgs,
     ctx: &mut QualCtx<'_>,
     g: &mut Graph,
 ) -> Result<Vec<Goal>, Unsupported> {
+    let Some(sc) = clause.scheme else {
+        return Ok(Vec::new());
+    };
     if names_fn_in_bounds(ctx.r, ctx.t, sc) {
         return Err(Unsupported::new("bound_fn_type", ctx.line));
     }
@@ -321,41 +359,48 @@ pub fn scheme_goals(
         return Ok(Vec::new());
     }
 
-    let mut goal_ctx = QualCtx {
-        r: ctx.r,
-        t: ctx.t,
-        gen_map: ctx.gen_map,
-        must_finish: ctx.must_finish,
-        source: ctx.source,
-        span: ctx.span,
-        line: ctx.line,
-        decl_args: Some(decl_args),
-    };
-    // Track each goal's settled pre-instantiation subject so equations attach
-    // to the exact goal of the scheme parameter they name.
     let mut keys: Vec<(TraitId, Ty)> = Vec::new();
     let mut goals: Vec<Goal> = Vec::new();
+
+    let has_decl_args = ctx.decl_args.is_some();
+    let to_qual_ty = |ty: &Ty, t: &Typed| -> Ty {
+        if has_decl_args || clause.body_vars.is_empty() {
+            ty.clone()
+        } else {
+            zonk_ty(t, &ty.instantiate(&clause.body_vars))
+        }
+    };
+    let to_goal_ty = |ty: &Ty, t: &Typed| -> Ty {
+        if has_decl_args && !args_ty.is_empty() {
+            zonk_ty(t, &ty.instantiate(args_ty))
+        } else {
+            ty.clone()
+        }
+    };
 
     for entry in entries {
         let assoc = match entry.assoc {
             Some((name, val)) => {
-                let val_z = zonk_ty(goal_ctx.t, val);
-                let val_q = qualify_goal_ty(&val_z, &mut goal_ctx, g)?;
-                Some((name.to_string(), val_q))
+                let val_z = zonk_ty(ctx.t, val);
+                let val_qual_ty = to_qual_ty(&val_z, ctx.t);
+                let val_q = qualify_goal_ty(&val_qual_ty, Some(&sc.kinds), ctx, g)?;
+                let val_goal_ty = to_goal_ty(&val_z, ctx.t);
+                Some((name.to_string(), val_goal_ty, val_q))
             }
             None => None,
         };
-        let bty_z = zonk_ty(goal_ctx.t, entry.subject);
+        let bty_z = zonk_ty(ctx.t, entry.subject);
         if let Some(pos) = keys.iter().position(|(kt, kty)| *kt == entry.tr && *kty == bty_z) {
-            if let Some(pair) = assoc {
-                goals[pos].assoc.push(pair);
+            if let Some(triple) = assoc {
+                goals[pos].assoc.push(triple);
             }
             continue;
         }
-        let ty = zonk_ty(goal_ctx.t, &bty_z.instantiate(args_ty));
-        let at = qualify_goal_ty(&bty_z, &mut goal_ctx, g)?;
+        let ty = to_goal_ty(&bty_z, ctx.t);
+        let bty_qual = to_qual_ty(&bty_z, ctx.t);
+        let at = qualify_goal_ty(&bty_qual, Some(&sc.kinds), ctx, g)?;
         let mut own_pos = 0;
-        for s in with_supers(goal_ctx.r, entry.tr) {
+        for s in with_supers(ctx.r, entry.tr) {
             let pos = if let Some(p) = keys.iter().position(|(kt, kty)| *kt == s && *kty == bty_z) {
                 p
             } else {
@@ -368,8 +413,8 @@ pub fn scheme_goals(
                 own_pos = pos;
             }
         }
-        if let Some(pair) = assoc {
-            goals[own_pos].assoc.push(pair);
+        if let Some(triple) = assoc {
+            goals[own_pos].assoc.push(triple);
         }
     }
 
@@ -570,7 +615,7 @@ impl From<Goal> for WorkGoal {
             tr: goal.tr,
             ty: goal.ty,
             at: goal.at,
-            assoc: goal.assoc.into_iter().map(|(n, q)| (n, q, Dir::Both)).collect(),
+            assoc: goal.assoc.into_iter().map(|(n, _, q)| (n, q, Dir::Both)).collect(),
         }
     }
 }
@@ -741,6 +786,40 @@ fn derived_parts(
     }
 }
 
+/// Queue every trait goal an answering impl, built-in instance, or enclosing
+/// bound gives at one of its associated types (`assoc_gives`), tying each
+/// shared associated type forward from the given trait into the giving one.
+fn enqueue_given_goals(
+    r: &Resolved,
+    from_tr: TraitId,
+    gives_assoc: &[(TraitId, &str)],
+    work: &mut VecDeque<WorkGoal>,
+    g: &mut Graph,
+    mut read_assoc: impl FnMut(&str, &mut Graph) -> Result<Option<(Ty, QTy)>, Unsupported>,
+) -> Result<(), Unsupported> {
+    for (given_tr, assoc_name) in gives_assoc {
+        let Some((given_ty, given_at)) = read_assoc(assoc_name, g)? else {
+            continue;
+        };
+        let mut shared_assoc = Vec::new();
+        for shared_name in shared_assoc_names(r, from_tr, *given_tr) {
+            if let Some((_, shared_q)) = read_assoc(&shared_name, g)? {
+                shared_assoc.push((shared_name, shared_q, Dir::Forward));
+            }
+        }
+        for s in with_supers(r, *given_tr) {
+            let assoc = if s == *given_tr { shared_assoc.clone() } else { Vec::new() };
+            work.push_back(WorkGoal {
+                tr: s,
+                ty: given_ty.clone(),
+                at: given_at.clone(),
+                assoc,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Meet the trait goals of a use against `sink`, linking each carrying goal
 /// with the selected impl's written head and associated types (or built-in
 /// instance), following derived instances into their parts, following each
@@ -879,8 +958,25 @@ pub fn meet_goals(
                     }
                     linked_impls.insert(imp);
 
-                    let sub_goals =
-                        scheme_goals(head_sc, &imp_args, &imp_qargs, &mut arg_ctx, g)?;
+                    let imp_clause = Clause {
+                        scheme: Some(head_sc),
+                        written: &[],
+                        written_in_gen: true,
+                        body_vars: Vec::new(),
+                        source: Some(ctx.r.modules[ctx.r.impls[imp.index()].module].source),
+                        name_span: ctx.r.def(ctx.r.impls[imp.index()].def).span,
+                    };
+                    let mut imp_ctx = QualCtx {
+                        r: ctx.r,
+                        t: ctx.t,
+                        gen_map: ctx.gen_map,
+                        must_finish: sink,
+                        source: ctx.source,
+                        span: ctx.span,
+                        line: ctx.line,
+                        decl_args: Some(&imp_qargs),
+                    };
+                    let sub_goals = scheme_goals(&imp_clause, &imp_args, &mut imp_ctx, g)?;
                     work.extend(sub_goals.into_iter().map(WorkGoal::from));
                 } else {
                     if state.marked_impls.contains(&imp) {
@@ -897,30 +993,16 @@ pub fn meet_goals(
                     }
                 }
 
-                for (given_tr, assoc_name) in &gives_assoc {
+                enqueue_given_goals(ctx.r, goal.tr, &gives_assoc, &mut work, g, |name, g| {
                     let raw_assoc_ty = ctx
                         .t
                         .impl_assoc
-                        .get(&(imp, (*assoc_name).to_string()))
+                        .get(&(imp, name.to_string()))
                         .ok_or_else(|| Unsupported::new("missing_impl_assoc", ctx.line))?;
-                    let given_ty = zonk_ty(ctx.t, &raw_assoc_ty.instantiate(&imp_args));
-                    let given_at = read_assoc(assoc_name, g)?;
-                    let mut shared_assoc = Vec::new();
-                    for shared_name in shared_assoc_names(ctx.r, goal.tr, *given_tr) {
-                        let shared_q = read_assoc(&shared_name, g)?;
-                        shared_assoc.push((shared_name, shared_q, Dir::Forward));
-                    }
-                    for s in with_supers(ctx.r, *given_tr) {
-                        let assoc =
-                            if s == *given_tr { shared_assoc.clone() } else { Vec::new() };
-                        work.push_back(WorkGoal {
-                            tr: s,
-                            ty: given_ty.clone(),
-                            at: given_at.clone(),
-                            assoc,
-                        });
-                    }
-                }
+                    let ty = zonk_ty(ctx.t, &raw_assoc_ty.instantiate(&imp_args));
+                    let q = read_assoc(name, g)?;
+                    Ok(Some((ty, q)))
+                })?;
             }
             Answer::Builtin(needs) => {
                 let mut assoc_cache: HashMap<String, QTy> = HashMap::new();
@@ -1015,27 +1097,13 @@ pub fn meet_goals(
                     }
                 }
 
-                for (given_tr, assoc_name) in &gives_assoc {
-                    let given_ty = builtin_assoc(ctx.r, goal.tr, assoc_name, &goal_ty)
+                enqueue_given_goals(ctx.r, goal.tr, &gives_assoc, &mut work, g, |name, g| {
+                    let ty = builtin_assoc(ctx.r, goal.tr, name, &goal_ty)
                         .ok_or_else(|| Unsupported::new("missing_builtin_assoc", ctx.line))?;
-                    let given_ty = zonk_ty(ctx.t, &given_ty);
-                    let given_at = read_assoc(assoc_name, g)?;
-                    let mut shared_assoc = Vec::new();
-                    for shared_name in shared_assoc_names(ctx.r, goal.tr, *given_tr) {
-                        let shared_q = read_assoc(&shared_name, g)?;
-                        shared_assoc.push((shared_name, shared_q, Dir::Forward));
-                    }
-                    for s in with_supers(ctx.r, *given_tr) {
-                        let assoc =
-                            if s == *given_tr { shared_assoc.clone() } else { Vec::new() };
-                        work.push_back(WorkGoal {
-                            tr: s,
-                            ty: given_ty.clone(),
-                            at: given_at.clone(),
-                            assoc,
-                        });
-                    }
-                }
+                    let ty = zonk_ty(ctx.t, &ty);
+                    let q = read_assoc(name, g)?;
+                    Ok(Some((ty, q)))
+                })?;
             }
             Answer::Derived(..) => {
                 if !carries && !follow_plain {
