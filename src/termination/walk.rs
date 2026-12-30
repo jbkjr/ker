@@ -2280,7 +2280,6 @@ impl<'a> BodyWalker<'a> {
                 written_in_gen: false,
                 body_vars: local_gvs,
                 source: Some(self.source),
-                name_span: f.name_span,
             },
             scope_bounds,
             capture_mark: self.g.len(),
@@ -2715,15 +2714,13 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// A copy of `summary`, that of `target`, for a use with the type arguments
-    /// `args`, with the copy's own goals met. An `extern "C"` function may
-    /// run for ever unless its certified wrapper calls it directly: when
-    /// `use_expr` is in [`Typed::certified_calls`], the extern's `ExternFn`
-    /// seed is omitted on this copy.
-    #[allow(clippy::too_many_arguments)]
+    /// A copy of `summary` for a use with the type arguments `args`, with the
+    /// copy's own goals met. An `extern "C"` function may run for ever unless
+    /// its certified wrapper calls it directly: when `use_expr` is in
+    /// [`Typed::certified_calls`], the extern's `ExternFn` seed is omitted on
+    /// this copy.
     fn inst_summary(
         &mut self,
-        _target: ValueRef,
         summary: &Summary,
         args: &[Ty],
         use_expr: Option<NodeId>,
@@ -2963,7 +2960,6 @@ impl<'a> BodyWalker<'a> {
                         .unwrap_or_default(),
                 };
                 let copy = self.inst_summary(
-                    target,
                     &summary,
                     &args,
                     Some(val_expr_id),
@@ -3471,7 +3467,7 @@ impl<'a> BodyWalker<'a> {
         }
         let summary = self.summaries[&v].clone();
         let prev_unsup = self.unsupported.len();
-        let callee = self.inst_summary(v, &summary, args, None, self.must_finish, proof_key, span);
+        let callee = self.inst_summary(&summary, args, None, self.must_finish, proof_key, span);
         if self.unsupported.len() > prev_unsup {
             return QTy::Plain;
         }

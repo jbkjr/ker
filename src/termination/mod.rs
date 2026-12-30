@@ -30,16 +30,15 @@ use crate::types::{label_base, Kind, Pred, Scheme, Ty, TyCon, DIVERGE};
 
 use goals::{
     check_proof_nets, impl_clause, meet_goals, read_builtin_assoc, read_impl_assoc, read_impl_head,
-    scheme_goals, scheme_scope_bounds, ty_carries_fn, BoundFrame, Clause, Goal, GoalState,
+    scheme_goals, scheme_scope_bounds, BoundFrame, Clause, Goal, GoalState, SchemeGoals,
 };
 use graph::{EdgeWhy, Graph, LoopReach, QId, SeedInfo, SeedKind, SummaryOrigin};
 use judge::{judge_owner, Objection, OwnerKind};
 use qty::{
-    identity, is_ignored_effect_label, qualify_args, qualify_ty, zonk_ty, zonk_tys, ArgsOf, Dir,
-    ERow, QArg, QArgs, QRow, QTy, QualCtx,
+    identity, is_ignored_effect_label, qualify_args, zonk_ty, zonk_tys, ArgsOf, ERow, QArg, QArgs,
+    QRow, QTy, QualCtx,
 };
 use solve::{close_group, NestedSinks};
-use sub::sub;
 use summary::{
     build_extern_fn_summary, init_decl_params, instantiate_summary, read_method_decl,
     solve_summary, Summary,
@@ -428,29 +427,17 @@ fn spec_of_def<'a>(
                     written_in_gen: false,
                     body_vars: gvs.clone(),
                     source: Some(di.source),
-                    name_span: f.name_span,
                 },
-                WalkedDef::ImplMethod { .. } => {
-                    let (written, source) = di
-                        .impl_id
-                        .map(|id| {
-                            (
-                                t.written_where
-                                    .get(&WhereKey::Impl(id))
-                                    .map_or(&[][..], Vec::as_slice),
-                                r.modules[r.impls[id.index()].module].source,
-                            )
-                        })
-                        .unwrap_or((&[][..], di.source));
-                    Clause {
+                WalkedDef::ImplMethod { .. } => match di.impl_id {
+                    Some(id) => impl_clause(r, t, id, sc, gvs.clone()),
+                    None => Clause {
                         scheme: Some(sc),
-                        written,
+                        written: &[],
                         written_in_gen: true,
                         body_vars: gvs.clone(),
-                        source: Some(source),
-                        name_span: f.name_span,
-                    }
-                }
+                        source: Some(di.source),
+                    },
+                },
                 _ => unreachable!(),
             };
 
@@ -643,7 +630,6 @@ fn spec_of_def<'a>(
                     written_in_gen: false,
                     body_vars: gvs.clone(),
                     source: Some(source),
-                    name_span: m.name_span,
                 },
                 scope_bounds: scheme_scope_bounds(r, t, ms, &gvs),
                 capture_mark: 2,
@@ -1108,7 +1094,7 @@ impl<'a> PassCtx<'a> {
             let mut g = Graph::new();
             let sink = g.fresh();
             let (_, p_args) = init_decl_params(&head_sc.kinds, Some((sink, imp_def.span)), &mut g);
-            let clause = impl_clause(self.r, self.t, imp.id, head_sc, Vec::new(), imp_def.span);
+            let clause = impl_clause(self.r, self.t, imp.id, head_sc, Vec::new());
             let empty_gen = HashMap::new();
             let mut clause_ctx = QualCtx {
                 r: self.r,
@@ -1539,11 +1525,12 @@ impl<'a> ImplDeclCtx<'a> {
     ///
     /// When `owner == self.impl_trait`, reads the impl's own written associated
     /// type via [`read_impl_assoc`]. When `owner` is a supertrait, checks the
-    /// impl's own equations, then asks [`answer`] for the owner's instance at
-    /// the same head: a hand-written impl is read via [`read_impl_assoc`] with
-    /// its arguments qualified under `head_params`, a built-in instance via
-    /// [`builtin_assoc`] at `head_q`'s arguments, and an abstract bound stays
-    /// a plain variable without marks.
+    /// impl's own equations already read by [`scheme_goals`] in `clause_goals`,
+    /// then asks [`answer`] for the owner's instance at the same head: a
+    /// hand-written impl is read via [`read_impl_assoc`] with its arguments
+    /// qualified under `head_params`, a built-in instance via [`builtin_assoc`]
+    /// at `head_q`'s arguments, and an abstract bound stays a plain variable
+    /// without marks.
     #[allow(clippy::too_many_arguments)]
     fn read_assoc_by_owner(
         &self,
@@ -1551,6 +1538,8 @@ impl<'a> ImplDeclCtx<'a> {
         name: &str,
         head_q: &QTy,
         head_params: &QArgs,
+        clause_goals: &SchemeGoals,
+        head_gvs: &[Ty],
         sink: QId,
         method_line: usize,
         g: &mut Graph,
@@ -1568,6 +1557,25 @@ impl<'a> ImplDeclCtx<'a> {
             );
         }
         let head_ty = zonk_ty(self.t, &self.head_sc.ty);
+        let head_ty_gvs = if head_gvs.is_empty() {
+            head_ty.clone()
+        } else {
+            zonk_ty(self.t, &head_ty.instantiate(head_gvs))
+        };
+        for goal in clause_goals.scheme.iter().chain(&clause_goals.unproved) {
+            if goal.tr == owner && ty_eq_norm(&goal.ty, &head_ty_gvs) {
+                if let Some((_, eq_ty, eq_q)) = goal.assoc.iter().find(|(n, _, _)| n == name) {
+                    let gen_eq_ty = if head_gvs.is_empty() {
+                        eq_ty.clone()
+                    } else {
+                        eq_ty.map_vars(&mut |x| {
+                            head_gvs.iter().position(|v| v == x).map(|i| Ty::Gen(i as u32))
+                        })
+                    };
+                    return Ok((eq_q.clone(), identity(&gen_eq_ty)));
+                }
+            }
+        }
         let imp_source = self.r.modules[self.imp.module].source;
         let imp_span = self.r.def(self.imp.def).span;
         let empty_gen = HashMap::new();
@@ -1581,52 +1589,6 @@ impl<'a> ImplDeclCtx<'a> {
             line: method_line,
             decl_args: Some(head_params),
         };
-        if let Some(wbs) = self.t.written_where.get(&WhereKey::Impl(self.imp.id)) {
-            let mut matched: Option<(QTy, Ty)> = None;
-            for wb in wbs {
-                if !ty_eq_norm(&zonk_ty(self.t, &wb.ty), &head_ty) {
-                    continue;
-                }
-                for eq in &wb.equations {
-                    if eq.owner == owner && eq.name == name {
-                        let rhs_z = zonk_ty(self.t, &eq.ty);
-                        head_ctx.span = eq.span;
-                        let q_rhs = qualify_ty(&rhs_z, Some(&eq.written), &mut head_ctx, g)?;
-                        if let Some((first_q, _)) = &matched {
-                            if first_q.contains_fn() || q_rhs.contains_fn() {
-                                sub(
-                                    first_q,
-                                    &q_rhs,
-                                    Dir::Both,
-                                    &self.t.param_flow,
-                                    EdgeWhy::WrittenMark(eq.span),
-                                    g,
-                                )
-                                .map_err(|kind| Unsupported::new(kind, method_line))?;
-                            }
-                        } else {
-                            matched = Some((q_rhs, identity(&rhs_z)));
-                        }
-                    }
-                }
-            }
-            if let Some(found) = matched {
-                return Ok(found);
-            }
-        }
-        head_ctx.span = imp_span;
-        for pred in &self.head_sc.preds {
-            if let Pred::AssocEq(o, subj, n, rhs) = pred {
-                if *o == owner && n == name && ty_eq_norm(&zonk_ty(self.t, subj), &head_ty) {
-                    if ty_carries_fn(self.r, self.t, rhs) {
-                        return Err(Unsupported::new("bound_fn_type", method_line));
-                    }
-                    let rhs_z = zonk_ty(self.t, rhs);
-                    let q_rhs = qualify_ty(&rhs_z, None, &mut head_ctx, g)?;
-                    return Ok((q_rhs, identity(&rhs_z)));
-                }
-            }
-        }
         match answer(self.r, self.t, owner, &head_ty) {
             Some(Answer::Impl(owner_imp, owner_args)) => {
                 let owner_head = self
@@ -1729,6 +1691,22 @@ impl<'a> ImplDeclCtx<'a> {
         if method_sc.kinds.len() != self.head_sc.kinds.len() + own_count {
             return Err(Unsupported::new("decl_arg_mismatch", method_line));
         }
+        let imp_source = self.r.modules[self.imp.module].source;
+        let imp_clause = impl_clause(self.r, self.t, self.imp.id, self.head_sc, Vec::new());
+        let empty_gen = HashMap::new();
+        let mut clause_ctx = QualCtx {
+            r: self.r,
+            t: self.t,
+            gen_map: &empty_gen,
+            must_finish: sink,
+            source: imp_source,
+            span: method_span,
+            line: method_line,
+            decl_args: Some(&p_args),
+        };
+        let head_gvs = &gvs[..self.head_sc.kinds.len().min(gvs.len())];
+        let clause_goals = scheme_goals(&imp_clause, head_gvs, &mut clause_ctx, g)?;
+
         let mut decl_nodes: Vec<QArg> = Vec::with_capacity(ms.kinds.len());
         let mut decl_tys: Vec<Ty> = Vec::with_capacity(ms.kinds.len());
         decl_nodes.push(QArg::Ty(head_q.clone()));
@@ -1742,40 +1720,23 @@ impl<'a> ImplDeclCtx<'a> {
                 decl_tys.push(Ty::unit());
                 continue;
             }
-            let (q_assoc, assoc_id) =
-                self.read_assoc_by_owner(owner, name, &head_q, &p_args, sink, method_line, g)?;
+            let (q_assoc, assoc_id) = self.read_assoc_by_owner(
+                owner,
+                name,
+                &head_q,
+                &p_args,
+                &clause_goals,
+                head_gvs,
+                sink,
+                method_line,
+                g,
+            )?;
             decl_nodes.push(QArg::Ty(q_assoc));
             decl_tys.push(assoc_id);
         }
         decl_nodes.extend(p_args.nodes[self.head_sc.kinds.len()..].iter().cloned());
         decl_tys.extend(p_args.tys[self.head_sc.kinds.len()..].iter().cloned());
-        let imp_source = self.r.modules[self.imp.module].source;
-        let imp_clause = Clause {
-            scheme: Some(self.head_sc),
-            written: self
-                .t
-                .written_where
-                .get(&WhereKey::Impl(self.imp.id))
-                .map_or(&[], Vec::as_slice),
-            written_in_gen: true,
-            body_vars: Vec::new(),
-            source: Some(imp_source),
-            name_span: method_span,
-        };
-        let empty_gen = HashMap::new();
-        let mut clause_ctx = QualCtx {
-            r: self.r,
-            t: self.t,
-            gen_map: &empty_gen,
-            must_finish: sink,
-            source: imp_source,
-            span: method_span,
-            line: method_line,
-            decl_args: Some(&p_args),
-        };
-        let head_gvs = &gvs[..self.head_sc.kinds.len().min(gvs.len())];
-        let decl_goals = scheme_goals(&imp_clause, head_gvs, &mut clause_ctx, g)?.scheme;
-        Ok((QArgs { nodes: decl_nodes, tys: Rc::from(decl_tys) }, decl_goals))
+        Ok((QArgs { nodes: decl_nodes, tys: Rc::from(decl_tys) }, clause_goals.scheme))
     }
 }
 

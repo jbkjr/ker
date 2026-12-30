@@ -575,7 +575,6 @@ fn build_fn_decl_summary(
         written_in_gen: false,
         body_vars: Vec::new(),
         source: Some(spec.source),
-        name_span: spec.name_span,
     };
     let mut goal_ctx = QualCtx {
         r,

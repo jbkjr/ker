@@ -95,8 +95,6 @@ pub struct Clause<'a> {
     pub body_vars: Vec<Ty>,
     /// Source file where `written` stands.
     pub source: Option<SourceId>,
-    /// Fallback span for reporting an unwritten carrying entry.
-    pub name_span: Span,
 }
 
 /// Output of [`scheme_goals`]: the goals that belong to the callable's scheme
@@ -125,10 +123,6 @@ impl BoundFrame {
         Self { goals, index }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.goals.is_empty()
-    }
-
     /// Goals in this frame matching `(tr, ty)` modulo row label order
     /// (`ty_eq_norm`).
     pub fn matching<'a>(&'a self, tr: TraitId, ty: &Ty) -> Vec<&'a Goal> {
@@ -143,10 +137,27 @@ impl BoundFrame {
     }
 }
 
+/// Return the goals in the innermost frame of `frames` that matches `(tr, ty)`
+/// modulo row label order (`ty_eq_norm`), or `None` if no frame matches.
+///
+/// Frames are searched innermost-first; two frames in reach cannot match the
+/// same goal because a bound stays in a local function's scheme only when it
+/// names that function's own variables, which no enclosing frame can mention.
+fn innermost_matching_frame<'a>(
+    frames: &'a [BoundFrame],
+    tr: TraitId,
+    ty: &Ty,
+) -> Option<Vec<&'a Goal>> {
+    frames.iter().rev().find_map(|frame| {
+        let matches = frame.matching(tr, ty);
+        (!matches.is_empty()).then_some(matches)
+    })
+}
+
 /// Whether any frame in `frames` holds a bound matching `(tr, ty)` modulo row
 /// label order (`ty_eq_norm`).
 pub fn has_matching_frame(frames: &[BoundFrame], tr: TraitId, ty: &Ty) -> bool {
-    frames.iter().rev().any(|frame| !frame.matching(tr, ty).is_empty())
+    innermost_matching_frame(frames, tr, ty).is_some()
 }
 
 /// Look up the recorded type of associated type `name` on `(tr, ty)` from the
@@ -154,17 +165,11 @@ pub fn has_matching_frame(frames: &[BoundFrame], tr: TraitId, ty: &Ty) -> bool {
 /// type name in a bound are tied both ways when the clause is read, so the
 /// first matching entry carries the same type and marks as any other.
 pub fn frame_assoc_ty(frames: &[BoundFrame], tr: TraitId, ty: &Ty, name: &str) -> Option<Ty> {
-    for frame in frames.iter().rev() {
-        let matches = frame.matching(tr, ty);
-        if matches.is_empty() {
-            continue;
+    let matches = innermost_matching_frame(frames, tr, ty)?;
+    for fg in matches {
+        if let Some((_, aty, _)) = fg.assoc.iter().find(|(n, _, _)| n == name) {
+            return Some(aty.clone());
         }
-        for fg in matches {
-            if let Some((_, aty, _)) = fg.assoc.iter().find(|(n, _, _)| n == name) {
-                return Some(aty.clone());
-            }
-        }
-        return None;
     }
     None
 }
@@ -179,7 +184,8 @@ pub struct MetProof {
 /// Shared state for goal meeting, unseen-impl queries, and proof nets across
 /// one termination pass run.
 pub struct GoalState {
-    /// Non-library impls of the program whose written head carries a qualifier.
+    /// Non-library impls of the program whose written head or `where` clause
+    /// carries a qualifier.
     pub marked_impls: HashSet<ImplId>,
     /// Maximum number of goal steps permitted in one goal-meeting or
     /// unseen-impl search.
@@ -386,7 +392,6 @@ pub fn impl_clause<'a>(
     imp: ImplId,
     scheme: &'a Scheme,
     body_vars: Vec<Ty>,
-    name_span: Span,
 ) -> Clause<'a> {
     Clause {
         scheme: Some(scheme),
@@ -394,7 +399,6 @@ pub fn impl_clause<'a>(
         written_in_gen: true,
         body_vars,
         source: Some(r.modules[r.impls[imp.index()].module].source),
-        name_span,
     }
 }
 
@@ -1243,24 +1247,63 @@ fn enqueue_given_goals(
     Ok(())
 }
 
-/// Meet the trait goals of a use against `sink`, linking each carrying goal
-/// with the selected impl's written head and associated types (or built-in
-/// instance), following derived instances into their parts, following each
-/// selected impl's own scheme goals and every goal an answering instance gives
-/// at one of its associated types (`assoc_gives`), and checking unseen marked
-/// impls.
+/// Read `imp`'s `where` clause at `imp_args` / `imp_qargs` and push its scheme
+/// goals onto `work`, carrying `from_derived`.
+#[allow(clippy::too_many_arguments)]
+fn enqueue_impl_goals(
+    imp: ImplId,
+    head_sc: &Scheme,
+    imp_args: &[Ty],
+    imp_qargs: &QArgs,
+    sink: QId,
+    from_derived: bool,
+    ctx: &QualCtx<'_>,
+    work: &mut VecDeque<WorkGoal>,
+    g: &mut Graph,
+) -> Result<(), Unsupported> {
+    let imp_clause = impl_clause(ctx.r, ctx.t, imp, head_sc, Vec::new());
+    let mut imp_ctx = QualCtx {
+        r: ctx.r,
+        t: ctx.t,
+        gen_map: ctx.gen_map,
+        must_finish: sink,
+        source: ctx.source,
+        span: ctx.span,
+        line: ctx.line,
+        decl_args: Some(imp_qargs),
+    };
+    let sub_goals = scheme_goals(&imp_clause, imp_args, &mut imp_ctx, g)?.scheme;
+    work.extend(sub_goals.into_iter().map(|sg| {
+        let mut wg = WorkGoal::from(sg);
+        wg.from_derived = from_derived;
+        wg
+    }));
+    Ok(())
+}
+
+/// Meet the trait goals of a use against `sink`, checking enclosing
+/// [`BoundFrame`]s first, then linking each carrying goal with the selected
+/// impl's written head and associated types (or built-in instance), following
+/// derived instances into their parts, following each selected impl's own
+/// scheme goals and every goal an answering instance gives at one of its
+/// associated types (`assoc_gives`), and checking unseen marked impls.
 ///
 /// Every impl of the program is walked and held to its declaration whether
 /// used or not, and every use reads the trait declaration. What use and impl
 /// communicate beyond the declaration stands in the impl's written head and
 /// written associated types:
+/// - An enclosing bound in `frames` is asked first via
+///   [`innermost_matching_frame`]. When one matches (and neither a stand-in
+///   nor a carrying derived answer blocks it), carrying goals link both ways
+///   with the frame's subject and named equations, reporting `bound_fn_type`
+///   when a carrying equation is absent from a matching bound, and no given
+///   trait (`assoc_gives`) is queued at that place.
 /// - A goal whose type and associated types carry no qualifier is dropped
 ///   unless an unseen marked impl could run behind it ([`GoalState::may_run_marked`]),
-///   in which case it is followed like a carrying goal and dropped if answered
-///   by an enclosing bound, except that a goal whose trait gives another trait
-///   at an associated type (`assoc_gives`) still queues that given goal
-///   whenever an impl or built-in instance answers, while treating the giving
-///   goal itself as a non-carrying goal.
+///   in which case it is followed like a carrying goal, except that a goal
+///   whose trait gives another trait at an associated type (`assoc_gives`)
+///   still queues that given goal whenever an impl or built-in instance
+///   answers, while treating the giving goal itself as a non-carrying goal.
 /// - For every goal with an instance answer, [`GoalState::standin_may_run_marked`]
 ///   checks whether a stand-in impl that may be selected once more is known about
 ///   the type or trait could reach a marked impl (`derived_fn_instance`).
@@ -1277,7 +1320,7 @@ fn enqueue_given_goals(
 ///   per `(trait, type, nodes)` in this meeting, reporting `derived_fn_instance`
 ///   for nested data types and `derived_goal_mismatch` on a shape mismatch or
 ///   non-empty `assoc`.
-/// - A carrying goal with no single instance answer (met by an enclosing bound)
+/// - A carrying goal answered by neither a frame in reach nor an instance
 ///   reports `bound_fn_type`, and a non-carrying one is dropped.
 /// - Exceeding `state.limit` reports `bound_goal_limit`.
 ///
@@ -1307,10 +1350,7 @@ pub fn meet_goals(
         let carries = goal.at.contains_fn() || goal.assoc.iter().any(|(_, q, _)| q.contains_fn());
         let gives_assoc = assoc_gives(ctx.r, goal.tr);
         // 1. A bound in reach, innermost frame first.
-        if let Some(frame_matches) = frames.iter().rev().find_map(|frame| {
-            let matches = frame.matching(goal.tr, &goal_ty);
-            (!matches.is_empty()).then_some(matches)
-        }) {
+        if let Some(frame_matches) = innermost_matching_frame(frames, goal.tr, &goal_ty) {
             let mut fall_through_derived = false;
             if let Some(ans) = answer(ctx.r, ctx.t, goal.tr, &goal_ty) {
                 match state.standin_may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty, &ans) {
@@ -1432,36 +1472,17 @@ pub fn meet_goals(
                         link_dir(&written_assoc, assoc_q, *dir, ctx, g)?;
                     }
                     linked_impls.insert(imp);
-
-                    let imp_clause = Clause {
-                        scheme: Some(head_sc),
-                        written: ctx
-                            .t
-                            .written_where
-                            .get(&WhereKey::Impl(imp))
-                            .map_or(&[], Vec::as_slice),
-                        written_in_gen: true,
-                        body_vars: Vec::new(),
-                        source: Some(ctx.r.modules[ctx.r.impls[imp.index()].module].source),
-                        name_span: ctx.r.def(ctx.r.impls[imp.index()].def).span,
-                    };
-                    let mut imp_ctx = QualCtx {
-                        r: ctx.r,
-                        t: ctx.t,
-                        gen_map: ctx.gen_map,
-                        must_finish: sink,
-                        source: ctx.source,
-                        span: ctx.span,
-                        line: ctx.line,
-                        decl_args: Some(&imp_qargs),
-                    };
-                    let sub_goals = scheme_goals(&imp_clause, &imp_args, &mut imp_ctx, g)?.scheme;
-                    let from_derived = goal.from_derived;
-                    work.extend(sub_goals.into_iter().map(|sg| {
-                        let mut wg = WorkGoal::from(sg);
-                        wg.from_derived = from_derived;
-                        wg
-                    }));
+                    enqueue_impl_goals(
+                        imp,
+                        head_sc,
+                        &imp_args,
+                        &imp_qargs,
+                        sink,
+                        goal.from_derived,
+                        ctx,
+                        &mut work,
+                        g,
+                    )?;
                 } else if names_fn_in_bounds(ctx.r, ctx.t, head_sc) {
                     if ty_carries_fn(ctx.r, ctx.t, &head_sc.ty) {
                         return Err(Unsupported::new("derived_fn_instance", ctx.line));
@@ -1478,35 +1499,17 @@ pub fn meet_goals(
                         }
                     }
                     linked_impls.insert(imp);
-                    let imp_clause = Clause {
-                        scheme: Some(head_sc),
-                        written: ctx
-                            .t
-                            .written_where
-                            .get(&WhereKey::Impl(imp))
-                            .map_or(&[], Vec::as_slice),
-                        written_in_gen: true,
-                        body_vars: Vec::new(),
-                        source: Some(ctx.r.modules[ctx.r.impls[imp.index()].module].source),
-                        name_span: ctx.r.def(ctx.r.impls[imp.index()].def).span,
-                    };
-                    let mut imp_ctx = QualCtx {
-                        r: ctx.r,
-                        t: ctx.t,
-                        gen_map: ctx.gen_map,
-                        must_finish: sink,
-                        source: ctx.source,
-                        span: ctx.span,
-                        line: ctx.line,
-                        decl_args: Some(&imp_qargs),
-                    };
-                    let sub_goals = scheme_goals(&imp_clause, &imp_args, &mut imp_ctx, g)?.scheme;
-                    let from_derived = goal.from_derived;
-                    work.extend(sub_goals.into_iter().map(|sg| {
-                        let mut wg = WorkGoal::from(sg);
-                        wg.from_derived = from_derived;
-                        wg
-                    }));
+                    enqueue_impl_goals(
+                        imp,
+                        head_sc,
+                        &imp_args,
+                        &imp_qargs,
+                        sink,
+                        goal.from_derived,
+                        ctx,
+                        &mut work,
+                        g,
+                    )?;
                 } else {
                     if state.marked_impls.contains(&imp) {
                         return Err(Unsupported::new("derived_fn_instance", ctx.line));
