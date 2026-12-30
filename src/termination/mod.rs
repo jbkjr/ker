@@ -379,9 +379,6 @@ fn spec_of_def<'a>(
                 .schemes
                 .get(&d)
                 .ok_or_else(|| Unsupported::new("missing_scheme", name_line))?;
-            if matches!(walked, WalkedDef::Fn(..)) && names_fn_in_bounds(r, t, sc) {
-                return Err(Unsupported::new("bound_fn_type", name_line));
-            }
             let gvs = def_generic_vars(t, d);
             let BodySig { param_tys, ret_ty, row_ty, own_params } =
                 scheme_body_sig(t, sc, &gvs, name_line)?;

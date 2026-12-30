@@ -25,8 +25,8 @@ use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{field_label, label_base, Kind, Scheme, Ty, TyCon};
 
 use super::goals::{
-    goal_proved_in_scope, meet_goals, names_fn_in_bounds, scheme_goals, scheme_scope_bounds,
-    ty_has_var, Clause, Goal, GoalState,
+    frame_assoc_ty, goal_proved_in_scope, meet_goals, scheme_goals, scheme_scope_bounds,
+    ty_has_var, BoundFrame, Clause, Goal, GoalState, SchemeGoals,
 };
 use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::judge::{CheckKind, OwnerKind};
@@ -282,6 +282,8 @@ pub struct PreparedCallable {
     pub mark: u32,
     pub interface: QTy,
     pub goals: Vec<Goal>,
+    pub body_goals: Vec<Goal>,
+    pub unproved: Vec<Goal>,
     pub params: Vec<QTy>,
     pub ret: QTy,
     pub row: Rc<ERow>,
@@ -472,7 +474,7 @@ pub fn prepare_callable(
     if !spec.own_params.is_empty() && spec.clause.scheme.is_none() {
         return Err(Unsupported::new("missing_scheme", line_of(spec.name_span)));
     }
-    let goals = {
+    let SchemeGoals { scheme: goals, unproved } = {
         let mut clause_ctx = QualCtx {
             r,
             t,
@@ -485,10 +487,32 @@ pub fn prepare_callable(
         };
         scheme_goals(&spec.clause, &[], &mut clause_ctx, g)?
     };
+    let body_goals = if spec.clause.body_vars.is_empty() {
+        goals.clone()
+    } else {
+        goals
+            .iter()
+            .map(|goal| Goal {
+                tr: goal.tr,
+                ty: zonk_ty(t, &goal.ty.instantiate(&spec.clause.body_vars)),
+                at: goal.at.clone(),
+                assoc: goal
+                    .assoc
+                    .iter()
+                    .map(|(n, aty, aq)| {
+                        (n.clone(), zonk_ty(t, &aty.instantiate(&spec.clause.body_vars)), aq.clone())
+                    })
+                    .collect(),
+                written_carries: goal.written_carries,
+            })
+            .collect()
+    };
     Ok(PreparedCallable {
         mark: spec.capture_mark,
         interface,
         goals,
+        body_goals,
+        unproved,
         params: qparams,
         ret: qret,
         row: qrow,
@@ -568,6 +592,7 @@ pub struct BodyWalker<'a> {
     pub gen_map: HashMap<Ty, u32>,
     pub next_param_idx: u32,
     pub scope_bounds: Vec<(TraitId, Ty)>,
+    pub bound_frames: Vec<BoundFrame>,
     pub ambient: QId,
     pub ambient_row: AmbientRow,
     pub ret_target: QTy,
@@ -614,6 +639,7 @@ impl<'a> BodyWalker<'a> {
             gen_map: HashMap::new(),
             next_param_idx: 0,
             scope_bounds: Vec::new(),
+            bound_frames: Vec::new(),
             ambient: QId::FINISHES,
             ambient_row: AmbientRow::default(),
             ret_target: QTy::Plain,
@@ -794,6 +820,12 @@ impl<'a> BodyWalker<'a> {
         self.ambient = prep.own;
         self.must_finish = prep.must_finish;
         self.next_param_idx = prep.next_param_idx;
+        let pushed_frame = if !prep.body_goals.is_empty() {
+            self.bound_frames.push(BoundFrame::new(prep.body_goals.clone()));
+            true
+        } else {
+            false
+        };
 
         let mut saved_params = Vec::with_capacity(spec.params.len());
         for (p, pq) in spec.params.iter().zip(prep.params.iter()) {
@@ -818,8 +850,13 @@ impl<'a> BodyWalker<'a> {
         // open against this check's `must_finish` sink without becoming
         // interface parameters or entering `handed_in`.
         let prev_unsup = self.unsupported.len();
-        if let Some(tid) = spec.fields_of {
-            self.bind_invariant_fields(tid, spec.name_span, &mut saved_params);
+        if !prep.unproved.is_empty() {
+            self.meet_goals(prep.unproved.clone(), prep.must_finish, None, spec.name_span);
+        }
+        if self.unsupported.len() == prev_unsup {
+            if let Some(tid) = spec.fields_of {
+                self.bind_invariant_fields(tid, spec.name_span, &mut saved_params);
+            }
         }
         if self.unsupported.len() == prev_unsup {
             self.walk_contracts(spec.contracts, &prep.ret);
@@ -887,6 +924,9 @@ impl<'a> BodyWalker<'a> {
         self.gen_map = saved_gen_map;
         self.next_param_idx = saved_next_param;
         self.scope_bounds.truncate(saved_bounds_len);
+        if pushed_frame {
+            self.bound_frames.pop();
+        }
     }
 
     /// Shared preparation, registration, and body walk for any local callable
@@ -1070,7 +1110,13 @@ impl<'a> BodyWalker<'a> {
             if self.unsupported.len() > prev_unsup {
                 return;
             }
-            let goal = Goal { tr: ord_tr, ty: key_ty, at: key_qty, assoc: Vec::new() };
+            let goal = Goal {
+                tr: ord_tr,
+                ty: key_ty,
+                at: key_qty,
+                assoc: Vec::new(),
+                written_carries: false,
+            };
             self.meet_goals(vec![goal], self.must_finish, None, prop_span);
             if self.unsupported.len() > prev_unsup {
                 return;
@@ -1880,7 +1926,13 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("missing_trait_method", span);
             return;
         };
-        let goal = Goal { tr: ord, ty: key_ty.clone(), at: dict_key.clone(), assoc: Vec::new() };
+        let goal = Goal {
+            tr: ord,
+            ty: key_ty.clone(),
+            at: dict_key.clone(),
+            assoc: Vec::new(),
+            written_carries: false,
+        };
         self.meet_goals(vec![goal], self.must_finish, proof_key, span);
     }
 
@@ -2161,14 +2213,6 @@ impl<'a> BodyWalker<'a> {
     }
 
     fn walk_local_fn(&mut self, f: &FnDecl) {
-        if let Some(sc) = self.t.local_fn_schemes.get(&f.id) {
-            if names_fn_in_bounds(self.r, self.t, sc) {
-                self.note_unsupported("bound_fn_type", f.name_span);
-                self.env.insert(f.id, QTy::Plain);
-                return;
-            }
-        }
-
         let Some(bty) = self.t.binder_types.get(&f.id).cloned() else {
             self.note_unsupported("missing_binder_type", f.name_span);
             return;
@@ -2664,7 +2708,9 @@ impl<'a> BodyWalker<'a> {
             line: self.line(span),
             decl_args: None,
         };
-        if let Err(u) = meet_goals(goals, sink, proof_key, &ctx, self.goals, self.g) {
+        if let Err(u) =
+            meet_goals(goals, sink, &self.bound_frames, proof_key, &ctx, self.goals, self.g)
+        {
             self.unsupported.push(u);
         }
     }
@@ -4018,22 +4064,16 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("missing_trait_method", e.span);
             return None;
         };
-        // When `Iterable[iter_ty]` is met by an enclosing `where` bound rather
-        // than an impl (for any subject shape: a bare type variable, a nominal
-        // type `C`, or `C[a]`), `assoc_type` has no instance to read and
-        // `for_expr` records no `Iter` type. Whoever meets that `Iterable`
-        // bound meets the `Iterator` instance at its `Iter` (via `meet_goals`
-        // and `search_marked_impls`), so this body links nothing through the
-        // `Ty::unit()` stand-in: no `Iterator` impl can match `Unit` (orphan
-        // rules), any carrying `iter_ty` or `item_ty` stops with
-        // `bound_fn_type` in `Iterable.iter` before `Iterator.next` runs, and
-        // otherwise `Iterator.next` yields the item's node while
-        // `SeedKind::ForLoop` is already seeded on `self.ambient`.
+        // Read `Iter` from the concrete instance (`assoc_type`) or from an
+        // enclosing `Iterable` bound in reach (`frame_assoc_ty`). When neither
+        // names `Iter`, the collection is abstract: seed `ForLoop`, link `Item`
+        // against the enclosing `Iterable` bound, and rely on whoever meets
+        // that bound to meet the `Iterator` instance at its concrete `Iter`.
         let iterator_ty = self
             .t
             .assoc_type(self.r, iterable_tr, "Iter", iter_ty)
             .map(|it| zonk_ty(self.t, &it))
-            .unwrap_or_else(Ty::unit);
+            .or_else(|| frame_assoc_ty(&self.bound_frames, iterable_tr, iter_ty, "Iter"));
 
         // Seed `for_loop` on `self.ambient` before calling `next` so
         // `LoopReach` attributes the loop to `for_loop` rather than
@@ -4045,6 +4085,24 @@ impl<'a> BodyWalker<'a> {
 
         let prev_unsup = self.unsupported.len();
         let proof_key = Some((e.id, UseAt::Expr));
+        let Some(iterator_ty) = iterator_ty else {
+            let item_qty = self.qualify(&item_ty, None, e.span);
+            if self.unsupported.len() > prev_unsup {
+                return None;
+            }
+            let goal = Goal {
+                tr: iterable_tr,
+                ty: zonk_ty(self.t, iter_ty),
+                at: iter_qty,
+                assoc: vec![("Item".to_string(), item_ty, item_qty.clone())],
+                written_carries: false,
+            };
+            self.meet_goals(vec![goal], self.must_finish, proof_key, e.span);
+            if self.unsupported.len() > prev_unsup {
+                return None;
+            }
+            return Some(item_qty);
+        };
         let iterator_qty = self.call_std_method(
             "Iterable",
             "iter",
@@ -4189,6 +4247,7 @@ impl<'a> BodyWalker<'a> {
                 ty: zonk_ty(self.t, &iter_ty),
                 at,
                 assoc: vec![("Item".to_string(), item_ty, elem_qty.clone())],
+                written_carries: false,
             };
             self.meet_goals(vec![goal], self.must_finish, Some((e.id, UseAt::Expr)), e.span);
             if self.unsupported.len() > prev_unsup {

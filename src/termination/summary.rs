@@ -587,7 +587,7 @@ fn build_fn_decl_summary(
         line,
         decl_args: Some(&decl_args),
     };
-    let goals = scheme_goals(&clause, &decl_args.tys, &mut goal_ctx, &mut cg)?;
+    let goals = scheme_goals(&clause, &decl_args.tys, &mut goal_ctx, &mut cg)?.scheme;
     finish_decl_summary(
         spec.origin,
         interface,
