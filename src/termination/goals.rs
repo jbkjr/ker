@@ -794,6 +794,9 @@ pub fn scheme_goals(
         };
         let start = target.len();
         for s in with_supers(ctx.r, wb.tr) {
+            if g.over_limit() {
+                return Err(Unsupported::new("too_large", 1));
+            }
             let pos = target.len();
             target.push(Goal {
                 tr: s,
@@ -824,6 +827,9 @@ pub fn scheme_goals(
             } else {
                 let mut owner_pos = None;
                 for s in with_supers(ctx.r, owner) {
+                    if g.over_limit() {
+                        return Err(Unsupported::new("too_large", 1));
+                    }
                     let pos = target.len();
                     target.push(Goal {
                         tr: s,
@@ -903,6 +909,9 @@ pub fn scheme_goals(
                     let bty_qual = to_qual_ty(&bty_z, ctx.t);
                     let at = qualify_goal_ty(&bty_qual, None, sc_kinds, ctx, g)?;
                     for s in with_supers(ctx.r, entry.tr) {
+                        if g.over_limit() {
+                            return Err(Unsupported::new("too_large", 1));
+                        }
                         if find_scheme_goal(&scheme_buckets, &scheme_written, s, &bty_z).is_none() {
                             let pos = scheme_out.len();
                             scheme_out.push(Goal {
@@ -948,6 +957,9 @@ pub fn scheme_goals(
                     let at = qualify_goal_ty(&bty_qual, None, sc_kinds, ctx, g)?;
                     let mut own_pos = 0;
                     for s in with_supers(ctx.r, entry.tr) {
+                        if g.over_limit() {
+                            return Err(Unsupported::new("too_large", 1));
+                        }
                         let pos = if let Some(p) =
                             find_scheme_goal(&scheme_buckets, &scheme_written, s, &bty_z)
                         {

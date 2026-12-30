@@ -4,6 +4,9 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+#[global_allocator]
+static ALLOC: ker::alloc_meter::Counting = ker::alloc_meter::Counting;
+
 use ker::driver::{self, Checked};
 use ker::pkg::kiface::BuildCoordinator;
 use ker::pkg::manifest::MANIFEST_FILE;
@@ -143,6 +146,10 @@ fn run() -> i32 {
                         eprintln!(
                             "S-UNITS nodes={} limit={} units={}",
                             run.type_nodes, run.limit, run.used
+                        );
+                        eprintln!(
+                            "S-BYTES requested={} peak={} limit_requested={} limit_peak={}",
+                            run.requested, run.peak, run.limit_requested, run.limit_peak
                         );
                     }
                     if !s.is_unsupported() && !s.objections.is_empty() {

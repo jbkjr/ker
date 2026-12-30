@@ -7,6 +7,9 @@
 //! - the termination pass on inference with loop labels switched off
 //!   (`check_labels_off`).
 
+#[global_allocator]
+static ALLOC: ker::alloc_meter::Counting = ker::alloc_meter::Counting;
+
 use ker::driver::{self, Checked};
 use ker::ids::BuiltinId;
 use ker::resolve::{BuiltinFn, STD_PRIVATE_SUB};
@@ -12660,6 +12663,196 @@ fn allocation_budget_charges_entry_throws() {
     );
     assert!(cut.objections.is_empty());
     assert_eq!(cut.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_enforces_byte_requested_and_peak_limits() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // A generated program with a `while false {}` seed and a chain of functions
+    // so both `requested` and `peak` bytes are substantial and measurable.
+    let mut src = String::from("total fn f0() -> Int { 1 }\n");
+    for i in 1..=20 {
+        src.push_str(&format!("total fn f{i}() -> Int {{ f{}() }}\n", i - 1));
+    }
+    src.push_str("total fn go() -> Int { while false {}; f20() }\n");
+    let front = driver::load("bytes_limit.ker", &src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let full_b = Budget::unbounded();
+    let full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        full_b.clone(),
+    );
+    assert!(full.unsupported.is_empty(), "{full:?}");
+    assert_eq!(owner_names(&full), vec!["go"]);
+    let req = full_b.requested();
+    let peak = full_b.peak();
+    assert!(req > 0 && peak > 0 && req >= peak, "req={req} peak={peak}");
+
+    // Bytes requested: just below gives only `too_large` at line 1; at limit gives the full answer.
+    let cut_req = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::with_byte_limits(u64::MAX, req - 1, u64::MAX),
+    );
+    assert!(cut_req.objections.is_empty(), "{cut_req:?}");
+    assert_eq!(cut_req.unsupported, vec![Unsupported::new("too_large", 1)]);
+
+    let ok_req = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::with_byte_limits(u64::MAX, req, u64::MAX),
+    );
+    assert_eq!(ok_req.unsupported, full.unsupported);
+    assert_eq!(owner_names(&ok_req), vec!["go"]);
+
+    // Peak live bytes: just below gives only `too_large` at line 1; at limit gives the full answer.
+    let cut_peak = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::with_byte_limits(u64::MAX, u64::MAX, peak - 1),
+    );
+    assert!(cut_peak.objections.is_empty(), "{cut_peak:?}");
+    assert_eq!(cut_peak.unsupported, vec![Unsupported::new("too_large", 1)]);
+
+    let ok_peak = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::with_byte_limits(u64::MAX, u64::MAX, peak),
+    );
+    assert_eq!(ok_peak.unsupported, full.unsupported);
+    assert_eq!(owner_names(&ok_peak), vec!["go"]);
+}
+
+#[test]
+fn allocation_byte_counts_are_repeatable_and_order_independent() {
+    use ker::termination::graph::Budget;
+
+    let d1 = "fn a(f: total () -> Int) -> Int { f() }\n";
+    let d2 = "fn b(f: total () -> Int) -> Int { a(f) + a(fn() { 1 }) }\n";
+    let d3 = "total fn c() -> Int { b(fn() { 1 }) }\n";
+
+    let measure = |src: &str| {
+        let front = driver::load("repeat.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let b1 = Budget::unbounded();
+        let r1 = termination::check_with_budget(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+            b1.clone(),
+        );
+        assert!(r1.is_accepted(), "{r1:?}");
+        let b2 = Budget::unbounded();
+        let r2 = termination::check_with_budget(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+            b2.clone(),
+        );
+        assert!(r2.is_accepted(), "{r2:?}");
+        // Two runs of the same program give identical requested and peak counts.
+        assert_eq!(b1.requested(), b2.requested());
+        assert_eq!(b1.peak(), b2.peak());
+        assert!(b1.requested() > 0 && b1.peak() > 0);
+        b1.requested()
+    };
+
+    let req_fwd = measure(&format!("{d1}{d2}{d3}"));
+    let req_rev = measure(&format!("{d3}{d2}{d1}"));
+    assert_eq!(req_fwd, req_rev, "requested bytes moved across definition orders");
+}
+
+#[test]
+fn allocation_meter_inactive_outside_pass_and_after_too_large() {
+    use ker::alloc_meter;
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    let wait_zero = |stage: &str| {
+        assert!(!alloc_meter::is_active_on_thread(), "meter still active on thread: {stage}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while alloc_meter::active_count() != 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(alloc_meter::active_count(), 0, "ACTIVE non-zero: {stage}");
+    };
+
+    wait_zero("before check");
+
+    let src = "fn f(x: total () -> Int) -> Int { x() }\ntotal fn g() -> Int { f(fn() { 1 }) }\n";
+    let front = driver::load("active.ker", src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let ok = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::unbounded(),
+    );
+    assert!(ok.is_accepted(), "{ok:?}");
+    wait_zero("after accepted check");
+
+    let stop = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::with_byte_limits(u64::MAX, 1, u64::MAX),
+    );
+    assert_eq!(stop.unsupported, vec![Unsupported::new("too_large", 1)]);
+    wait_zero("after too_large check");
+}
+
+#[test]
+fn allocation_meter_nested_count_restores_outer_numbers() {
+    use ker::alloc_meter::Count;
+
+    let outer = Count::begin();
+    let v_outer: Vec<u8> = vec![1u8; 4096];
+    std::hint::black_box(&v_outer);
+    let req_before = outer.requested();
+    let peak_before = outer.peak();
+    assert!(req_before >= 4096 && peak_before >= 4096);
+
+    {
+        let inner = Count::begin();
+        assert_eq!(inner.requested(), 0);
+        assert_eq!(inner.peak(), 0);
+        let v_inner: Vec<u8> = vec![2u8; 8192];
+        std::hint::black_box(&v_inner);
+        assert!(inner.requested() >= 8192);
+        assert!(inner.peak() >= 8192);
+        drop(v_inner);
+    }
+
+    assert_eq!(outer.requested(), req_before);
+    assert_eq!(outer.peak(), peak_before);
+    let v_outer2: Vec<u8> = vec![3u8; 2048];
+    std::hint::black_box(&v_outer2);
+    assert!(outer.requested() >= req_before + 2048);
+    drop(v_outer2);
+    drop(v_outer);
+    drop(outer);
 }
 
 #[test]

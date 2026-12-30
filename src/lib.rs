@@ -5,6 +5,7 @@
 //! consumed by the reference evaluator ([`eval`]) and the native backend
 //! ([`native`]). [`driver`] ties the stages together for tools.
 
+pub mod alloc_meter;
 pub mod ast;
 pub mod bindgen;
 pub mod c_emit_v2;

@@ -1,7 +1,7 @@
 //! Directed qualifier constraint graph (`Finishes <= MayLoop`) and the searches
 //! over it.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::rc::Rc;
@@ -121,11 +121,20 @@ pub enum EdgeWhy {
 struct BudgetInner {
     used: Cell<u64>,
     limit: u64,
+    limit_requested: u64,
+    limit_peak: u64,
+    requested: Cell<u64>,
+    peak: Cell<u64>,
+    count: RefCell<Option<crate::alloc_meter::Count>>,
 }
 
 /// Shared budget for one run of the termination pass.
 ///
-/// 1. **Charged (1 unit each):**
+/// The pass is spent, with the one answer `too_large` at line 1 of the entry
+/// file (no objection and no other report), when any of three counts passes its
+/// limit:
+///
+/// 1. **Units** (`super::UNITS_PER_TYPE_NODE * T`), 1 unit each for:
 ///    - allocating a graph node other than each graph's two sentinel slots
 ///      `FINISHES` and `MAY_LOOP` ([`Graph::fresh`]),
 ///    - requesting an edge ([`Graph::edge`], including [`Graph::seed`]),
@@ -133,44 +142,120 @@ struct BudgetInner {
 ///      [`Search::run`], each search notified in `Searches::announce`, and
 ///      each out-edge scanned from a queued node in [`LoopReach::catch_up`],
 ///    - taking a goal from any of the three goal queues (`meet_goals`,
-///      `search_marked_impls`, `goal_proved_in_scope`).
+///      `search_marked_impls`, `goal_proved_in_scope`) and visiting a node in
+///      `walk_derived_payload`.
 ///
 ///    Loops that read each edge of a graph once since the last read
 ///    ([`Graph::edges_since`] and the initial edge scan of
-///    [`LoopReach::catch_up`]) are not charged again. Type trees are already
-///    built and capped by inference, and the per-search goal limits stay
-///    intact.
-/// 2. **Limit:** [`super::UNITS_PER_TYPE_NODE`] times the number of type nodes
-///    recorded by inference across all loaded modules, the library included
-///    ([`super::typed_type_nodes`]), each type counted as a tree after
-///    substitution without building copies.
-/// 3. **Spent means one answer:** as soon as a charge would pass the limit,
-///    no further allocation or walk occurs, every caller checks the limit and
-///    returns at once without reading a cut-short search as unreachable, and
-///    `termination::check` returns only one `Unsupported` (`too_large`, line 1
-///    of the entry file) with no objection and no other report.
-/// 4. **Canonical order and report:** externs, SCCs, group members, invariant
-///    types, impls, impl methods, traits, trait default bodies, and unseen-impl
-///    search queues are walked in a canonical order independent of source order
-///    (by module, name, and canonical type structure), so units and stops do
-///    not depend on definition order. When multiple independent definitions
-///    have no answer, the canonically first one is reported.
-/// 5. **No honest program stops:** `UNITS_PER_TYPE_NODE` is the smallest power
-///    of two keeping every measured honest program at or under one eighth of
-///    its limit.
+///    [`LoopReach::catch_up`]) are not charged again.
+/// 2. **Bytes requested** (`super::BYTES_REQUESTED_PER_TYPE_NODE * T`): every
+///    `alloc`, `alloc_zeroed`, and `realloc` (new size) on the pass's thread
+///    while the pass runs adds the size asked for. It never goes down.
+/// 3. **Peak live bytes** (`super::BYTES_LIVE_PER_TYPE_NODE * T`): highest
+///    net live bytes above the level at which the pass began (`alloc` adds,
+///    `dealloc` subtracts, `realloc` adds the difference).
+///
+/// `T` is [`super::typed_type_nodes`]: the number of type nodes recorded by
+/// inference across all loaded modules (the library included), counted as a
+/// tree after substitution without building copies. Because bytes requested and
+/// the peak never go down, whether a run is spent does not depend on where the
+/// pass reads its limit, only how soon it stops: the last read, at the end of
+/// `termination::check`, sees the whole run.
+///
+/// Units are canonical: independent of definition order (walked in canonical
+/// order by module, name, and canonical type structure) and build. The two byte
+/// counts are those of this build of the compiler on this target: the same
+/// binary on the same file always gives the same counts; definition order does
+/// not move bytes requested and can move the peak by a few percent. Every
+/// honest program stays at or under one eighth of each of the three limits, so
+/// only a synthetic program can approach one.
 #[derive(Clone, Debug)]
 pub struct Budget(Rc<BudgetInner>);
 
+/// RAII guard that finishes the [`Budget`]'s active byte count on every return
+/// path, snapshotting `requested` and `peak` before dropping the allocator
+/// [`Count`](crate::alloc_meter::Count).
+pub(crate) struct BudgetCountGuard<'a>(&'a Budget);
+
+impl Drop for BudgetCountGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_count();
+    }
+}
+
 impl Budget {
-    pub fn new(limit: u64) -> Self { Self(Rc::new(BudgetInner { used: Cell::new(0), limit })) }
-    pub fn unbounded() -> Self { Self::new(u64::MAX) }
+    pub fn new(limit: u64) -> Self {
+        Self::with_byte_limits(limit, u64::MAX, u64::MAX)
+    }
+
+    pub fn with_byte_limits(limit: u64, limit_requested: u64, limit_peak: u64) -> Self {
+        Self(Rc::new(BudgetInner {
+            used: Cell::new(0),
+            limit,
+            limit_requested,
+            limit_peak,
+            requested: Cell::new(0),
+            peak: Cell::new(0),
+            count: RefCell::new(None),
+        }))
+    }
+
+    pub fn unbounded() -> Self {
+        Self::new(u64::MAX)
+    }
+
+    pub(crate) fn begin_count(&self) -> BudgetCountGuard<'_> {
+        *self.0.count.borrow_mut() = Some(crate::alloc_meter::Count::begin());
+        BudgetCountGuard(self)
+    }
+
+    fn finish_count(&self) {
+        if let Some(c) = self.0.count.borrow_mut().take() {
+            self.0.requested.set(c.requested());
+            self.0.peak.set(c.peak());
+            drop(c);
+        }
+    }
+
     pub fn used(&self) -> u64 { self.0.used.get() }
     pub fn limit(&self) -> u64 { self.0.limit }
+    pub fn limit_requested(&self) -> u64 { self.0.limit_requested }
+    pub fn limit_peak(&self) -> u64 { self.0.limit_peak }
+
     #[inline]
-    pub fn over_limit(&self) -> bool { self.0.used.get() > self.0.limit }
+    pub fn requested(&self) -> u64 {
+        match self.0.count.borrow().as_ref() {
+            Some(c) => c.requested(),
+            None => self.0.requested.get(),
+        }
+    }
+
+    #[inline]
+    pub fn peak(&self) -> u64 {
+        match self.0.count.borrow().as_ref() {
+            Some(c) => c.peak(),
+            None => self.0.peak.get(),
+        }
+    }
+
+    #[inline]
+    fn bytes_over_limit(&self) -> bool {
+        if self.0.limit_requested == u64::MAX && self.0.limit_peak == u64::MAX {
+            return false;
+        }
+        self.requested() > self.0.limit_requested || self.peak() > self.0.limit_peak
+    }
+
+    #[inline]
+    pub fn over_limit(&self) -> bool {
+        self.0.used.get() > self.0.limit || self.bytes_over_limit()
+    }
 
     #[inline]
     pub(crate) fn step(&self) -> bool {
+        if self.bytes_over_limit() {
+            return false;
+        }
         let used = self.0.used.get();
         if used < self.0.limit {
             self.0.used.set(used + 1);

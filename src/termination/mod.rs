@@ -82,12 +82,23 @@ impl CheckResult {
 /// modules, the library included).
 pub const UNITS_PER_TYPE_NODE: u64 = 8;
 
-/// Measured type-node count, unit limit, and units spent by one pass run.
+/// Peak live bytes above start allowed per type node recorded by inference.
+pub const BYTES_LIVE_PER_TYPE_NODE: u64 = 512;
+
+/// Cumulative bytes requested allowed per type node recorded by inference.
+pub const BYTES_REQUESTED_PER_TYPE_NODE: u64 = 4_096;
+
+/// Measured type-node count, unit limit and count, and byte limits and counts
+/// for one pass run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunBudget {
     pub type_nodes: u64,
     pub limit: u64,
     pub used: u64,
+    pub limit_requested: u64,
+    pub requested: u64,
+    pub limit_peak: u64,
+    pub peak: u64,
 }
 
 struct TypeNodeCounter<'a> {
@@ -325,6 +336,16 @@ pub fn unit_limit(type_nodes: u64) -> u64 {
     type_nodes.saturating_mul(UNITS_PER_TYPE_NODE)
 }
 
+/// Cumulative requested-bytes limit for `type_nodes` recorded type nodes.
+pub fn bytes_requested_limit(type_nodes: u64) -> u64 {
+    type_nodes.saturating_mul(BYTES_REQUESTED_PER_TYPE_NODE)
+}
+
+/// Peak live-bytes limit for `type_nodes` recorded type nodes.
+pub fn bytes_live_limit(type_nodes: u64) -> u64 {
+    type_nodes.saturating_mul(BYTES_LIVE_PER_TYPE_NODE)
+}
+
 /// Whether a loaded module belongs to the standard library (the prelude or one
 /// of the embedded `std` modules) and is read by declaration rather than
 /// walked.
@@ -353,7 +374,7 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
 }
 
 /// Run the termination pass and return both the verdict and the budget counts
-/// (type nodes, limit, and units spent).
+/// (type nodes, unit and byte limits, and amounts spent).
 pub fn check_with_units(
     r: &Resolved,
     t: &Typed,
@@ -361,9 +382,24 @@ pub fn check_with_units(
     labels_off: bool,
 ) -> (CheckResult, RunBudget) {
     let type_nodes = typed_type_nodes(t);
-    let budget = Budget::new(unit_limit(type_nodes));
+    let budget = Budget::with_byte_limits(
+        unit_limit(type_nodes),
+        bytes_requested_limit(type_nodes),
+        bytes_live_limit(type_nodes),
+    );
     let res = check_with_budget(r, t, sources, labels_off, budget.clone());
-    (res, RunBudget { type_nodes, limit: budget.limit(), used: budget.used() })
+    (
+        res,
+        RunBudget {
+            type_nodes,
+            limit: budget.limit(),
+            used: budget.used(),
+            limit_requested: budget.limit_requested(),
+            requested: budget.requested(),
+            limit_peak: budget.limit_peak(),
+            peak: budget.peak(),
+        },
+    )
 }
 
 /// Run the termination pass with a caller-supplied [`Budget`].
@@ -385,7 +421,11 @@ pub fn check_derived_answer_walks(
     labels_off: bool,
 ) -> (CheckResult, u64) {
     let type_nodes = typed_type_nodes(t);
-    let budget = Budget::new(unit_limit(type_nodes));
+    let budget = Budget::with_byte_limits(
+        unit_limit(type_nodes),
+        bytes_requested_limit(type_nodes),
+        bytes_live_limit(type_nodes),
+    );
     check_with_budget_and_counts(r, t, sources, labels_off, budget)
 }
 
@@ -395,6 +435,27 @@ fn check_with_budget_and_counts(
     sources: &SourceMap,
     labels_off: bool,
     budget: Budget,
+) -> (CheckResult, u64) {
+    let _count_guard = budget.begin_count();
+    let (res, derived_walks) = check_with_budget_body(r, t, sources, labels_off, &budget);
+    if budget.over_limit() {
+        return (
+            CheckResult {
+                objections: Vec::new(),
+                unsupported: vec![Unsupported::new("too_large", 1)],
+            },
+            derived_walks,
+        );
+    }
+    (res, derived_walks)
+}
+
+fn check_with_budget_body(
+    r: &Resolved,
+    t: &Typed,
+    sources: &SourceMap,
+    labels_off: bool,
+    budget: &Budget,
 ) -> (CheckResult, u64) {
     let mut out = CheckResult::default();
 
@@ -585,7 +646,7 @@ fn check_with_budget_and_counts(
         visited_owners: HashSet::new(),
         summaries: HashMap::new(),
         goals,
-        budget,
+        budget: budget.clone(),
         out,
     };
     let run_res = pass.run(&extern_defs, &walked_defs, &type_inv_defs, &impl_method_decls);
