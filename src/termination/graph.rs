@@ -139,15 +139,17 @@ struct BudgetInner {
 ///      `FINISHES` and `MAY_LOOP` ([`Graph::fresh`]),
 ///    - requesting an edge ([`Graph::edge`], including [`Graph::seed`]),
 ///    - looking along an edge during a graph walk: each neighbor scanned in
-///      [`Search::run`], each search notified in `Searches::announce`, and
-///      each out-edge scanned from a queued node in [`LoopReach::catch_up`],
+///      [`Search::run`], each search notified in `Searches::announce`, each
+///      edge scanned from a reached node in [`RoundReach::catch_up`], and each
+///      out-edge scanned from a settled node in [`LoopReach`],
 ///    - taking a goal from any of the three goal queues (`meet_goals`,
 ///      `search_marked_impls`, `goal_proved_in_scope`) and visiting a node in
 ///      `walk_derived_payload`.
 ///
 ///    Loops that read each edge of a graph once since the last read
 ///    ([`Graph::edges_since`] and the initial edge scan of
-///    [`LoopReach::catch_up`]) are not charged again.
+///    [`RoundReach::catch_up`] and [`LoopReach::of_with_links`]) are not
+///    charged again.
 /// 2. **Bytes requested** (`super::BYTES_REQUESTED_PER_TYPE_NODE * T`): every
 ///    `alloc`, `alloc_zeroed`, and `realloc` (new size) on the pass's thread
 ///    while the pass runs adds the size asked for. It never goes down.
@@ -366,20 +368,91 @@ impl Graph {
     }
 }
 
+/// Incremental reachability from `MAY_LOOP` used during `close_group` rounds.
+///
+/// Tracks only whether each node is reached (never a seed or step count). Every
+/// non-`MAY_LOOP` edge leaving a reached node in the finished graph is scanned
+/// and charged once across all rounds, regardless of when the edge was added.
+#[derive(Default)]
+pub struct RoundReach {
+    edges_read: usize,
+    reached: Vec<bool>,
+}
+
+impl RoundReach {
+    /// Advance reachability over edges added to `g` since the last call.
+    /// Returns nodes newly reached from `MAY_LOOP`.
+    pub fn catch_up(&mut self, g: &Graph) -> Vec<QId> {
+        if g.over_limit() {
+            return Vec::new();
+        }
+        self.reached.resize(g.out.len(), false);
+        let mut pending = Vec::new();
+        for &(from, to, _) in &g.edges[self.edges_read..] {
+            if from == QId::MAY_LOOP {
+                pending.push(to);
+            } else if self.reached[from.index()] {
+                if !g.budget.step() {
+                    return Vec::new();
+                }
+                pending.push(to);
+            }
+        }
+        let mut newly = Vec::new();
+        let mut queue = Vec::new();
+        for to in pending {
+            if to != QId::MAY_LOOP && !self.reached[to.index()] {
+                self.reached[to.index()] = true;
+                queue.push(to);
+                newly.push(to);
+            }
+        }
+        while let Some(u) = queue.pop() {
+            for &v in &g.out[u.index()] {
+                if !g.budget.step() {
+                    return Vec::new();
+                }
+                if v != QId::MAY_LOOP && !self.reached[v.index()] {
+                    self.reached[v.index()] = true;
+                    queue.push(v);
+                    newly.push(v);
+                }
+            }
+        }
+        self.edges_read = g.edges.len();
+        newly
+    }
+
+    /// Number of edges this reachability was computed over.
+    pub fn edges_read(&self) -> usize {
+        self.edges_read
+    }
+
+    /// Whether `target` is reached from `MAY_LOOP`.
+    pub fn is_reached(&self, target: QId) -> bool {
+        self.reached.get(target.index()).copied().unwrap_or(false)
+    }
+}
+
+/// Tie-break key among equally near loops: source file, start byte offset
+/// (line then column within a file), end offset, and seed kind.
+type ArrivalRank = (u32, u8, u32, usize, usize, u8);
+
 /// How `MAY_LOOP` reaches a node: over a path with the fewest edges and, among
-/// those, one whose first edge was added earliest.
+/// those, the seed written earliest in source order.
 #[derive(Clone, Copy)]
 struct Arrival {
     steps: u32,
-    /// Number of the path's first edge.
-    first_edge: usize,
     /// The seed on the path's first edge.
     seed: Option<SeedInfo>,
 }
 
 impl Arrival {
-    fn rank(&self) -> (u32, usize) {
-        (self.steps, self.first_edge)
+    fn rank(&self) -> ArrivalRank {
+        match self.seed {
+            Some(s) => (self.steps, 0, s.source.0, s.span.start, s.span.end, s.kind as u8),
+            None => (self.steps, 1, u32::MAX, usize::MAX, usize::MAX, u8::MAX),
+        }
     }
 }
 
@@ -392,51 +465,68 @@ pub struct LoopReach {
 }
 
 impl LoopReach {
-    /// Reachability over all edges of `g`.
+    /// Reachability over all edges of a finished graph `g`.
     pub fn of(g: &Graph) -> Self {
-        let mut reach = Self::default();
-        reach.catch_up(g);
-        reach
+        Self::of_with_links(g, &[])
     }
 
-    /// Read the edges added to `g` since the last call. Returns the nodes that
-    /// had no seed before and were reached now (a node may be listed twice).
-    pub fn catch_up(&mut self, g: &Graph) -> Vec<QId> {
-        if g.over_limit() { return Vec::new(); }
-        self.arrivals.resize(g.out.len(), None);
-        let mut newly = Vec::new();
-        // Nodes whose arrival improved, best first. The entry of a node that
-        // improved again before its turn is out of date and skipped.
+    /// One best-first pass over the finished graph `g` together with
+    /// `(callee_output_slot, copy_slot)` seed links collected during
+    /// `close_group`. Each settled node's out-edges and links are scanned and
+    /// charged once.
+    pub fn of_with_links(g: &Graph, extra_links: &[(QId, QId)]) -> Self {
+        let mut reach = Self::default();
+        if g.over_limit() {
+            return reach;
+        }
+        let n_nodes = g.out.len();
+        reach.arrivals.resize(n_nodes, None);
+        let mut extra_out: Vec<Vec<QId>> = if extra_links.is_empty() {
+            Vec::new()
+        } else {
+            let mut adj = vec![Vec::new(); n_nodes];
+            for &(from, to) in extra_links {
+                if from.index() < n_nodes {
+                    adj[from.index()].push(to);
+                }
+            }
+            adj
+        };
         let mut queue = BinaryHeap::new();
-        // Each edge of `g` is read once here as `self.edges_read` advances,
-        // so this scan needs no charge.
-        for (n, &(from, to, why)) in g.edges.iter().enumerate().skip(self.edges_read) {
-            let arrival = if from == QId::MAY_LOOP {
-                let seed = match why {
-                    EdgeWhy::Seed(info) => Some(info),
-                    _ => None,
-                };
-                Some(Arrival { steps: 1, first_edge: n, seed })
-            } else {
-                self.arrivals[from.index()].map(|a| Arrival { steps: a.steps + 1, ..a })
-            };
-            if let Some(a) = arrival {
-                self.improve(to, a, &mut newly, &mut queue);
+        for &(from, to, why) in &g.edges {
+            if from == QId::MAY_LOOP {
+                if let EdgeWhy::Seed(info) = why {
+                    reach.improve(to, Arrival { steps: 1, seed: Some(info) }, &mut queue);
+                }
             }
         }
+        let mut settled = vec![false; n_nodes];
         while let Some(Reverse((rank, u))) = queue.pop() {
-            let Some(a) = self.arrivals[u.index()].filter(|a| a.rank() == rank) else {
+            if settled[u.index()] {
+                continue;
+            }
+            let Some(a) = reach.arrivals[u.index()].filter(|a| a.rank() == rank) else {
                 continue;
             };
+            settled[u.index()] = true;
             for &v in &g.out[u.index()] {
                 if !g.budget.step() {
-                    return Vec::new();
+                    return reach;
                 }
-                self.improve(v, Arrival { steps: a.steps + 1, ..a }, &mut newly, &mut queue);
+                reach.improve(v, Arrival { steps: a.steps + 1, ..a }, &mut queue);
+            }
+            if !extra_out.is_empty() {
+                for &v in &extra_out[u.index()] {
+                    if !g.budget.step() {
+                        return reach;
+                    }
+                    reach.improve(v, Arrival { steps: a.steps + 1, ..a }, &mut queue);
+                }
+                extra_out[u.index()].clear();
             }
         }
-        self.edges_read = g.edges.len();
-        newly
+        reach.edges_read = g.edges.len();
+        reach
     }
 
     /// Record `new` as the arrival at `q` if it is better than the known one.
@@ -444,8 +534,7 @@ impl LoopReach {
         &mut self,
         q: QId,
         new: Arrival,
-        newly: &mut Vec<QId>,
-        queue: &mut BinaryHeap<Reverse<((u32, usize), QId)>>,
+        queue: &mut BinaryHeap<Reverse<(ArrivalRank, QId)>>,
     ) {
         if q == QId::MAY_LOOP {
             return;
@@ -453,9 +542,6 @@ impl LoopReach {
         let known = &mut self.arrivals[q.index()];
         if known.is_some_and(|k| k.rank() <= new.rank()) {
             return;
-        }
-        if known.and_then(|k| k.seed).is_none() {
-            newly.push(q);
         }
         *known = Some(new);
         queue.push(Reverse((new.rank(), q)));

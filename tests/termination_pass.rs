@@ -4049,8 +4049,7 @@ fn an_input_run_through_a_captured_node_reaches_a_sink_from_outside_the_callable
 
     let slots =
         [Slot { q: input, gives: false, takes: true }, Slot { q: own, gives: true, takes: false }];
-    let mut loops = LoopReach::default();
-    loops.catch_up(&g);
+    let loops = LoopReach::of(&g);
     let solved = solve_summary_edges(
         SummaryOrigin::Local(NodeId(0)),
         &slots,
@@ -12598,11 +12597,12 @@ fn g(k: Int, c: Bool, x: P4) -> P4 {
 #[test]
 fn allocation_budget_charges_loop_reach_catch_up() {
     use ker::span::{SourceId, Span};
-    use ker::termination::graph::{Budget, EdgeWhy, Graph, LoopReach, SeedInfo, SeedKind};
+    use ker::termination::graph::{Budget, EdgeWhy, Graph, LoopReach, RoundReach, SeedInfo, SeedKind};
     use ker::termination::Unsupported;
 
-    // Build a 40-edge chain before seeding its start so `LoopReach::catch_up` walks all
-    // 40 out-edges from its queue, charging one unit per out-edge scanned.
+    // Build a 40-edge chain before seeding its start so `LoopReach::of` and
+    // `RoundReach::catch_up` walk all 40 out-edges, charging one unit per
+    // out-edge scanned.
     let len = 40usize;
     let seed = SeedInfo { kind: SeedKind::While, source: SourceId(0), span: Span::DUMMY };
     let build_chain = |limit: u64| {
@@ -12620,17 +12620,28 @@ fn allocation_budget_charges_loop_reach_catch_up() {
 
     let (g_full, nodes_full) = build_chain(u64::MAX);
     let before = g_full.budget().used();
-    let mut reach = LoopReach::default();
-    let _ = reach.catch_up(&g_full);
+    let reach = LoopReach::of(&g_full);
     assert_eq!(g_full.budget().used(), before + len as u64);
     assert!(reach.first_seed_to(nodes_full[len]).is_some());
 
-    // A limit above the build cost and below build + catch_up stops mid-walk.
+    let (g_round, nodes_round) = build_chain(u64::MAX);
+    let before_round = g_round.budget().used();
+    let mut round = RoundReach::default();
+    let _ = round.catch_up(&g_round);
+    assert_eq!(g_round.budget().used(), before_round + len as u64);
+    assert!(round.is_reached(nodes_round[len]));
+
+    // A limit above the build cost and below build + walk stops mid-walk.
     let (g_tight, _) = build_chain(before + 10);
     assert!(!g_tight.over_limit());
-    let mut reach_tight = LoopReach::default();
-    let _ = reach_tight.catch_up(&g_tight);
+    let _ = LoopReach::of(&g_tight);
     assert!(g_tight.over_limit());
+
+    let (g_round_tight, _) = build_chain(before_round + 10);
+    assert!(!g_round_tight.over_limit());
+    let mut round_tight = RoundReach::default();
+    let _ = round_tight.catch_up(&g_round_tight);
+    assert!(g_round_tight.over_limit());
 
     // End-to-end check: a cut-short `LoopReach` is never read as accepted.
     let mut src = String::from("total fn chain(c: Bool) -> Int {\n  let f0 = fn() { while false {}; 1 }\n");
@@ -13661,6 +13672,125 @@ fn go() -> Int {
     let (xa1, xu1) = run(&format!("{m_pre}{ma_w}{ma_r}{m_post}"));
     let (xa2, xu2) = run(&format!("{m_pre}{ma_r}{ma_w}{m_post}"));
     assert_eq!((xa1, xu1), (xa2, xu2), "match arms: ({xa1},{xu1}) vs ({xa2},{xu2})");
+}
+
+#[test]
+fn group_rounds_and_finished_graph_seed_pass_are_order_independent() {
+    let run = |src: &str| {
+        let front = driver::load("round_reach.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, b) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.unsupported.is_empty(), "{res:?}");
+        let objs: Vec<_> =
+            res.objections.iter().map(|o| (o.owner_name().to_string(), o.seed.kind, o.seed_line)).collect();
+        (objs, b.used)
+    };
+
+    // 1. Two local functions linked through shared `var`s with a loop seed and
+    //    many downstream uses charge equal units in both definition orders.
+    let make_local = |first: &str, second: &str| {
+        let mut s = String::from(
+            "fn one() -> Int { 1 }\n\
+             fn loopy() -> Int { while false {}; 1 }\n\
+             fn go() -> Int {\n\
+               var v3: () -> Int = one\n\
+               var v4: () -> Int = one\n\
+               fn pass(f: () -> Int) -> () -> Int { f }\n",
+        );
+        s.push_str(first);
+        s.push_str(second);
+        s.push_str("  v4 = relay(v3)\n  let r = feed(loopy)\n");
+        for i in 0..20 {
+            s.push_str(&format!("  var u{i}: () -> Int = r\n"));
+        }
+        s.push_str("  u0()\n}\n");
+        s
+    };
+    let fn_feed = "  fn feed(f: () -> Int) -> () -> Int { v3 = f; pass(v4) }\n";
+    let fn_relay = "  fn relay(g: () -> Int) -> () -> Int { g }\n";
+    let (lo1, lu1) = run(&make_local(fn_feed, fn_relay));
+    let (lo2, lu2) = run(&make_local(fn_relay, fn_feed));
+    assert_eq!((lo1, lu1), (lo2, lu2));
+
+    // 2. Same shape with the two bodies as clauses of one `handle`.
+    let make_handle = |first: &str, second: &str| {
+        let mut s = String::from(
+            "effect Flow {\n\
+               feed(f: () -> Int) -> () -> Int\n\
+               relay(g: () -> Int) -> () -> Int\n\
+             }\n\
+             fn one() -> Int { 1 }\n\
+             fn loopy() -> Int { while false {}; 1 }\n\
+             fn go() -> Int {\n\
+               var v3: () -> Int = one\n\
+               var v4: () -> Int = one\n\
+               fn pass(f: () -> Int) -> () -> Int { f }\n\
+               let r = handle {\n\
+                 let g = relay(v3)\n\
+                 v4 = g\n\
+                 feed(loopy)\n\
+               } {\n",
+        );
+        s.push_str(first);
+        s.push_str(second);
+        s.push_str("  }\n");
+        for i in 0..20 {
+            s.push_str(&format!("  var u{i}: () -> Int = r\n"));
+        }
+        s.push_str("  u0()\n}\n");
+        s
+    };
+    let hc_feed = "    feed(f) => { v3 = f; resume(pass(v4)) }\n";
+    let hc_relay = "    relay(g) => { resume(g) }\n";
+    let (ho1, hu1) = run(&make_handle(hc_feed, hc_relay));
+    let (ho2, hu2) = run(&make_handle(hc_relay, hc_feed));
+    assert_eq!((ho1, hu1), (ho2, hu2));
+
+    // 3. Same shape with the two bodies as arms of one `match`.
+    let make_match = |first: &str, second: &str| {
+        let mut s = String::from(
+            "fn one() -> Int { 1 }\n\
+             fn loopy() -> Int { while false {}; 1 }\n\
+             fn go(k: Int) -> Int {\n\
+               var v3: () -> Int = one\n\
+               var v4: () -> Int = one\n\
+               fn pass(f: () -> Int) -> () -> Int { f }\n\
+               let r = match k {\n",
+        );
+        s.push_str(first);
+        s.push_str(second);
+        s.push_str("    _ => one\n  }\n");
+        for i in 0..20 {
+            s.push_str(&format!("  var u{i}: () -> Int = r\n"));
+        }
+        s.push_str("  u0()\n}\n");
+        s
+    };
+    let ma_feed = "    0 => { let c = fn(f: () -> Int) { v3 = f; pass(v4) }; c(loopy) },\n";
+    let ma_relay = "    1 => { let e = fn(g: () -> Int) { g }; v4 = e(v3); one },\n";
+    let (mo1, mu1) = run(&make_match(ma_feed, ma_relay));
+    let (mo2, mu2) = run(&make_match(ma_relay, ma_feed));
+    assert_eq!((mo1, mu1), (mo2, mu2));
+
+    // 4. Two equally near loop seeds through local closures name the loop
+    //    written earlier in the file in both closure definition orders.
+    let tie_pre = "\
+fn loop_a() -> Int { while false {}; 1 }
+fn loop_b() -> Int { while false {}; 2 }
+fn one() -> Int { 1 }
+total fn run_it(f: total () -> Int) -> Int { f() }
+fn go() -> Int {
+  var cb = one
+";
+    let w_a = "  let wa = fn() { loop_a }\n";
+    let w_b = "  let wb = fn() { loop_b }\n";
+    let tie_post = "  cb = wa()\n  cb = wb()\n  run_it(cb)\n}\n";
+    let (to1, tu1) = run(&format!("{tie_pre}{w_a}{w_b}{tie_post}"));
+    let (to2, tu2) = run(&format!("{tie_pre}{w_b}{w_a}{tie_post}"));
+    assert_eq!(to1, vec![("go".to_string(), ker::termination::graph::SeedKind::While, 1)]);
+    assert_eq!((to1, tu1), (to2, tu2));
 }
 
 #[test]

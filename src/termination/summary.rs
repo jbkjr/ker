@@ -14,7 +14,8 @@ use crate::types::{Kind, Scheme, Ty, TyCon};
 
 use super::goals::{scheme_goals, Clause, Goal};
 use super::graph::{
-    Budget, EdgeWhy, Graph, LoopReach, QId, Reached, Search, SeedInfo, SeedKind, SummaryOrigin,
+    Budget, EdgeWhy, Graph, LoopReach, QId, Reached, RoundReach, Search, SeedInfo, SeedKind,
+    SummaryOrigin,
 };
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, qualify_effect_row, qualify_ty,
@@ -30,6 +31,19 @@ pub struct Slot {
     pub q: QId,
     pub gives: bool,
     pub takes: bool,
+}
+
+/// Summary edges discovered during one `close_group` round: identical to
+/// [`SummaryEdges`] except that `from_may_loop` records only slot indices
+/// without selecting a seed yet.
+#[derive(Clone, Debug)]
+pub(crate) struct RoundEdges {
+    pub origin: SummaryOrigin,
+    pub from_may_loop: Vec<usize>,
+    pub edges: Vec<(usize, usize)>,
+    pub to_must_finish: Vec<usize>,
+    pub from_captured: Vec<(QId, usize)>,
+    pub to_captured: Vec<(usize, QId)>,
 }
 
 /// Solved summary edges of a callable over its `slots`, without repeating the
@@ -175,9 +189,88 @@ pub fn solve_summary_edges(
     loops: &LoopReach,
     g: &Graph,
     searches: &mut [SlotSearches],
-    mut followed: impl FnMut(QId, usize, SearchKind),
+    followed: impl FnMut(QId, usize, SearchKind),
 ) -> SummaryEdges {
-    let mut solved = SummaryEdges {
+    let mut from_may_loop = Vec::new();
+    let round = solve_edges_core(
+        origin,
+        slots,
+        own,
+        is_total,
+        is_handed_in,
+        is_nested_sink,
+        mark,
+        loops.edges_read(),
+        |q| {
+            if let Some(seed) = loops.first_seed_to(q) {
+                from_may_loop.push(seed);
+                true
+            } else {
+                false
+            }
+        },
+        g,
+        searches,
+        followed,
+    );
+    SummaryEdges {
+        origin: round.origin,
+        from_may_loop: round.from_may_loop.into_iter().zip(from_may_loop).collect(),
+        edges: round.edges,
+        to_must_finish: round.to_must_finish,
+        from_captured: round.from_captured,
+        to_captured: round.to_captured,
+    }
+}
+
+/// Incremental summary solve used inside `close_group` rounds, reading only
+/// boolean reachability from `reach`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_round_edges(
+    origin: SummaryOrigin,
+    slots: &[Slot],
+    own: QId,
+    is_total: bool,
+    is_handed_in: impl Fn(QId) -> bool,
+    is_nested_sink: impl Fn(QId) -> bool,
+    mark: u32,
+    reach: &RoundReach,
+    g: &Graph,
+    searches: &mut [SlotSearches],
+    followed: impl FnMut(QId, usize, SearchKind),
+) -> RoundEdges {
+    solve_edges_core(
+        origin,
+        slots,
+        own,
+        is_total,
+        is_handed_in,
+        is_nested_sink,
+        mark,
+        reach.edges_read(),
+        |q| reach.is_reached(q),
+        g,
+        searches,
+        followed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_edges_core(
+    origin: SummaryOrigin,
+    slots: &[Slot],
+    own: QId,
+    is_total: bool,
+    is_handed_in: impl Fn(QId) -> bool,
+    is_nested_sink: impl Fn(QId) -> bool,
+    mark: u32,
+    edges_read: usize,
+    mut on_reached_output: impl FnMut(QId) -> bool,
+    g: &Graph,
+    searches: &mut [SlotSearches],
+    mut followed: impl FnMut(QId, usize, SearchKind),
+) -> RoundEdges {
+    let mut solved = RoundEdges {
         origin,
         from_may_loop: Vec::new(),
         edges: Vec::new(),
@@ -197,11 +290,9 @@ pub fn solve_summary_edges(
     let mut new = Reached::default();
     for (i, (slot, searches)) in slots.iter().zip(searches).enumerate() {
         let is_total_own = is_total && slot.q == own;
-        if slot.gives && !is_total_own && !searches.sent_seed {
-            if let Some(seed) = loops.first_seed_to(slot.q) {
-                searches.sent_seed = true;
-                solved.from_may_loop.push((i, seed));
-            }
+        if slot.gives && !is_total_own && !searches.sent_seed && on_reached_output(slot.q) {
+            searches.sent_seed = true;
+            solved.from_may_loop.push(i);
         }
 
         let [all, to_captured, from_captured] = &mut searches.by_kind;
@@ -250,7 +341,7 @@ pub fn solve_summary_edges(
         solved.to_captured.extend(new.stopped.iter().map(|&u| (i, u)));
         let is_recordable =
             |u: QId| is_captured(u) && (!is_total_own || is_handed_in(u));
-        from_captured.run_backward(g, loops.edges_read(), is_recordable, &mut new);
+        from_captured.run_backward(g, edges_read, is_recordable, &mut new);
         if g.over_limit() {
             return solved;
         }
@@ -325,6 +416,56 @@ pub fn allocate_copy(
         copy_goals.push(goal.instantiate(&slot_map, &use_args, params, inst_args, ctx.t, ctx.line, g)?);
     }
     Ok((qty, fresh, copy_goals))
+}
+
+/// Apply a callable's round edges to a copy during `close_group`. Reachability
+/// from `MAY_LOOP` is propagated via an unseeded summary edge and recorded in
+/// `summary_seeds` as `(callee_slot, copy_slot)` for the finished-graph seed
+/// pass.
+pub(crate) fn apply_round_summary(
+    solved: &RoundEdges,
+    callee_slots: &[Slot],
+    fresh: &[QId],
+    use_sink: QId,
+    use_span: Span,
+    g: &mut Graph,
+    summary_seeds: &mut Vec<(QId, QId)>,
+) {
+    if g.over_limit() {
+        return;
+    }
+    let why = EdgeWhy::Summary(solved.origin, use_span);
+    for &j in &solved.from_may_loop {
+        g.edge(QId::MAY_LOOP, fresh[j], why);
+        summary_seeds.push((callee_slots[j].q, fresh[j]));
+        if g.over_limit() {
+            return;
+        }
+    }
+    for &(i, j) in &solved.edges {
+        g.edge(fresh[i], fresh[j], why);
+        if g.over_limit() {
+            return;
+        }
+    }
+    for &i in &solved.to_must_finish {
+        g.edge(fresh[i], use_sink, why);
+        if g.over_limit() {
+            return;
+        }
+    }
+    for &(cap, j) in &solved.from_captured {
+        g.edge(cap, fresh[j], why);
+        if g.over_limit() {
+            return;
+        }
+    }
+    for &(i, cap) in &solved.to_captured {
+        g.edge(fresh[i], cap, why);
+        if g.over_limit() {
+            return;
+        }
+    }
 }
 
 /// Apply a callable's solved summary edges to a previously allocated copy.

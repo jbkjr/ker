@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::graph::{Budget, Graph, LoopReach, QId};
-use super::summary::{apply_summary, solve_summary_edges, SearchKind, SlotSearches};
+use super::graph::{Budget, Graph, LoopReach, QId, RoundReach};
+use super::summary::{apply_round_summary, solve_round_edges, SearchKind, SlotSearches};
 use super::walk::{CallableId, CallableRecord, GroupState};
 
 /// Says of a node whether it is the sink of a callable or of one nested in it,
@@ -103,10 +103,11 @@ impl NestedSinks {
 /// ends when a round begins with no callable to solve. Every summary has then
 /// been read from the finished graph and applied.
 ///
-/// Which seed a function is blamed on depends on the order in which seeds are
-/// added. Leaving out a callable leaves that order alone, because its solve
-/// would add no edge. Another order of the callables, or a fresher `loops`
-/// within a round, would reach the same edges but could blame other seeds.
+/// During the rounds, reachability from `MAY_LOOP` is tracked only as reached
+/// or not (`RoundReach`), so each out-edge of a reached node is scanned and
+/// charged once. Once no callable waits, one best-first pass (`LoopReach`)
+/// over the finished graph assigns the nearest seed (breaking ties by source
+/// position) to every reached node.
 pub fn close_group(group: &GroupState, sinks: &NestedSinks, g: &mut Graph) -> LoopReach {
     let mut uses_of = vec![Vec::new(); group.callables.len()];
     for u in &group.uses {
@@ -134,6 +135,12 @@ pub fn close_group(group: &GroupState, sinks: &NestedSinks, g: &mut Graph) -> Lo
             }
         }
     }
+    if g.over_limit() {
+        return LoopReach::default();
+    }
+    if waiting.is_empty() {
+        return LoopReach::of(g);
+    }
     // For each kind of search and each node, the slots whose search of that
     // kind follows the node's edges: those leaving it for the two kinds that go
     // forward, those entering it for the kind that goes backward.
@@ -141,27 +148,25 @@ pub fn close_group(group: &GroupState, sinks: &NestedSinks, g: &mut Graph) -> Lo
     let mut followers: [Vec<Followers>; 3] =
         std::array::from_fn(|_| vec![Followers::default(); g.len() as usize]);
 
-    let mut loops = LoopReach::default();
-    if g.over_limit() {
-        return loops;
-    }
+    let mut reach = RoundReach::default();
+    let mut summary_seeds: Vec<(QId, QId)> = Vec::new();
     loop {
-        // Reads each edge of `g` once since `loops.edges_read()`, so this
+        // Reads each edge of `g` once since `reach.edges_read()`, so this
         // outer loop needs no charge; `announce` charges each search notified.
-        for (from, to) in g.edges_since(loops.edges_read()) {
+        for (from, to) in g.edges_since(reach.edges_read()) {
             let at = &followers[SearchKind::FromCaptured as usize][to.index()];
             searches.announce(at, SearchKind::FromCaptured, from, &mut waiting, g.budget());
             if g.over_limit() {
-                return loops;
+                return LoopReach::default();
             }
         }
-        let newly = loops.catch_up(g);
+        let newly = reach.catch_up(g);
         if g.over_limit() {
-            return loops;
+            return LoopReach::default();
         }
         waiting.extend(newly.iter().filter_map(|q| owner_of_output.get(q)));
         if waiting.is_empty() {
-            return loops;
+            return LoopReach::of_with_links(g, &summary_seeds);
         }
 
         let mut next = 0;
@@ -170,7 +175,7 @@ pub fn close_group(group: &GroupState, sinks: &NestedSinks, g: &mut Graph) -> Lo
             next = c + 1;
             let rec = &group.callables[c];
             let first = first_slot[c];
-            let solved = solve_summary_edges(
+            let solved = solve_round_edges(
                 rec.origin,
                 &rec.slots,
                 rec.own,
@@ -178,29 +183,37 @@ pub fn close_group(group: &GroupState, sinks: &NestedSinks, g: &mut Graph) -> Lo
                 |u| sinks.is_handed_in(rec.id, u),
                 |q| sinks.is_nested(rec.id, q),
                 rec.mark,
-                &loops,
+                &reach,
                 g,
                 &mut searches.by_slot[first..first + rec.slots.len()],
                 |q, slot, kind| followers[kind as usize][q.index()].add(first + slot, slot_count),
             );
             if g.over_limit() {
-                return loops;
+                return LoopReach::default();
             }
             let known = g.edge_count();
             for u in &uses_of[c] {
-                apply_summary(&solved, &u.fresh_slots, u.sink, u.span, g);
+                apply_round_summary(
+                    &solved,
+                    &rec.slots,
+                    &u.fresh_slots,
+                    u.sink,
+                    u.span,
+                    g,
+                    &mut summary_seeds,
+                );
                 if g.over_limit() {
-                    return loops;
+                    return LoopReach::default();
                 }
             }
-            // Reads each edge added by `apply_summary` once since `known`, so
+            // Reads each edge added by `apply_round_summary` once since `known`, so
             // this outer loop needs no charge; `announce` charges each search.
             for (from, to) in g.edges_since(known) {
                 for kind in [SearchKind::All, SearchKind::ToCaptured] {
                     let at = &followers[kind as usize][from.index()];
                     searches.announce(at, kind, to, &mut waiting, g.budget());
                     if g.over_limit() {
-                        return loops;
+                        return LoopReach::default();
                     }
                 }
             }
