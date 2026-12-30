@@ -14896,6 +14896,480 @@ total fn go() -> Int { get((fn() { 1 }, fn() { 1 }))() }
 }
 
 #[test]
+fn subtrait_impl_assoc_type_in_effect_labels_reads_at_impl_args() {
+    // An associated type read through a more specific impl is read at that impl's
+    // arguments across own rows, callback rows, return rows, and higher-order callbacks.
+    let own_row = "\
+type Boxed[t] = Boxed(t)
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a) -> Int ! Throw[Product] }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x) -> Int ! Throw[Int] { 1 } }
+";
+    let (_, s) = check_labels_off(own_row);
+    assert!(s.is_accepted(), "own row expected accepted, got {s:?}");
+
+    let cb_written_ok = "\
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a, k: () -> Int ! Pass[Product, total () -> Int]) -> Int }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x, k: () -> Int ! Pass[Int, total () -> Int]) -> Int { 1 } }
+";
+    let (_, s) = check_labels_off(cb_written_ok);
+    assert!(s.is_accepted(), "written callback row expected accepted, got {s:?}");
+
+    let cb_written_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a, k: () -> Int ! Pass[Product, total () -> Int]) -> Int }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x, k: () -> Int ! Pass[Int, total () -> Int]) -> Int { let f = if true { k } else { fn() { send(1, spin) } }; 1 } }
+";
+    assert_objection(cb_written_bad, &["Derived.again"], Some(SeedKind::While));
+
+    let cb_unwritten_ok = "\
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { total fn again(x: a, k: () -> Int ! Pass[Product, total () -> Int]) -> Int }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x, k) { 1 } }
+";
+    let (_, s) = check_labels_off(cb_unwritten_ok);
+    assert!(s.is_accepted(), "unwritten callback row expected accepted, got {s:?}");
+
+    let cb_unwritten_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { total fn again(x: a, k: () -> Int ! Pass[Product, total () -> Int]) -> Int }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x, k) { let f = if true { k } else { fn() { send(1, spin) } }; 1 } }
+";
+    assert_objection(cb_unwritten_bad, &["Derived.again"], Some(SeedKind::While));
+
+    let ret_ok = "\
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a) -> () -> Int ! Pass[Product, total () -> Int] }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x) -> () -> Int ! Pass[Int, total () -> Int] { fn() { send(1, fn() { 1 }) } } }
+";
+    let (_, s) = check_labels_off(ret_ok);
+    assert!(s.is_accepted(), "return fn row expected accepted, got {s:?}");
+
+    let ret_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a) -> () -> Int ! Pass[Product, total () -> Int] }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x) { fn() { send(1, spin) } } }
+";
+    assert_objection(ret_bad, &["Derived.again"], Some(SeedKind::While));
+
+    let ho_ok = "\
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a, k: (() -> Int ! Pass[Product, total () -> Int]) -> Int) -> Int }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x, k: (() -> Int ! Pass[Int, total () -> Int]) -> Int) -> Int { k(fn() { send(1, fn() { 1 }) }) } }
+";
+    let (_, s) = check_labels_off(ho_ok);
+    assert!(s.is_accepted(), "higher-order callback expected accepted, got {s:?}");
+
+    let ho_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a, k: (() -> Int ! Pass[Product, total () -> Int]) -> Int) -> Int }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x, k) { k(fn() { send(1, spin) }) } }
+";
+    assert_objection(ho_bad, &["Derived.again"], Some(SeedKind::While));
+}
+
+#[test]
+fn subtrait_impl_compound_and_ancestor_assoc_types_in_effect_labels() {
+    // Compound associated types and associated types owned two supertraits up
+    // are read at the owner impl's arguments.
+    let nested_opt = "\
+type Boxed[t] = Boxed(t)
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a, k: () -> Int ! Throw[Product]) -> Int }
+impl Origin[Boxed[t]] { type Product = Option[t]
+  fn fetch(x) { let Boxed(v) = x; Some(v) } }
+impl Derived[Boxed[Int]] { fn again(x, k: () -> Int ! Throw[Option[Int]]) -> Int { 1 } }
+";
+    let (_, s) = check_labels_off(nested_opt);
+    assert!(s.is_accepted(), "Option[t] assoc expected accepted, got {s:?}");
+
+    let tuple_ok = "\
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a) -> Int ! Pass[(Product, Bool), total () -> Int] }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x) -> Int ! Pass[(Int, Bool), total () -> Int] { send((1, true), fn() { 1 }) } }
+";
+    let (_, s) = check_labels_off(tuple_ok);
+    assert!(s.is_accepted(), "(Product, Bool) expected accepted, got {s:?}");
+
+    let tuple_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a) -> Int ! Pass[(Product, Bool), total () -> Int] }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x) { send((1, true), spin) } }
+";
+    assert_objection(tuple_bad, &["Derived.again"], Some(SeedKind::While));
+
+    let cb_param = "\
+type Boxed[t] = Boxed(t)
+effect Cb[f] { reg(cb: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a, k: () -> Int ! Cb[(Product) -> Int]) -> Int }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x, k: () -> Int ! Cb[(Int) -> Int]) -> Int { 1 } }
+";
+    let (_, s) = check_labels_off(cb_param);
+    assert!(s.is_accepted(), "Cb[(Product) -> Int] expected accepted, got {s:?}");
+
+    let fn_assoc_ok = "\
+type Boxed[t] = Boxed(t)
+effect Hold[f] { hold(g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a) -> Int ! Hold[Product] }
+impl Origin[Boxed[t]] { type Product = total () -> t
+  fn fetch(x) { let Boxed(v) = x; fn() { v } } }
+impl Derived[Boxed[Int]] { fn again(x) -> Int ! Hold[total () -> Int] { hold(fn() { 1 }) } }
+";
+    let (_, s) = check_labels_off(fn_assoc_ok);
+    assert!(s.is_accepted(), "Hold[total () -> t] expected accepted, got {s:?}");
+
+    let fn_assoc_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type Boxed[t] = Boxed(t)
+effect Hold[f] { hold(g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a) -> Int ! Hold[Product] }
+impl Origin[Boxed[t]] { type Product = total () -> t
+  fn fetch(x) { let Boxed(v) = x; fn() { v } } }
+impl Derived[Boxed[Int]] { fn again(x) { hold(spin) } }
+";
+    assert_objection(fn_assoc_bad, &["Derived.again"], Some(SeedKind::While));
+
+    let ancestor_ok = "\
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Root[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Mid[a] : Root[a] { fn mid(x: a) -> Int }
+trait Leaf[a] : Mid[a] { fn again(x: a) -> Int ! Pass[Product, total () -> Int] }
+impl Root[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Mid[Boxed[t]] { fn mid(x) { 1 } }
+impl Leaf[Boxed[Int]] { fn again(x) -> Int ! Pass[Int, total () -> Int] { send(1, fn() { 1 }) } }
+";
+    let (_, s) = check_labels_off(ancestor_ok);
+    assert!(s.is_accepted(), "two supertraits up expected accepted, got {s:?}");
+
+    let ancestor_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Root[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Mid[a] : Root[a] { fn mid(x: a) -> Int }
+trait Leaf[a] : Mid[a] { fn again(x: a) -> Int ! Pass[Product, total () -> Int] }
+impl Root[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Mid[Boxed[t]] { fn mid(x) { 1 } }
+impl Leaf[Boxed[Int]] { fn again(x) { send(1, spin) } }
+";
+    assert_objection(ancestor_bad, &["Leaf.again"], Some(SeedKind::While));
+}
+
+#[test]
+fn subtrait_impl_shifted_and_swapped_params_in_effect_labels() {
+    // Associated types stay in the subtrait impl's parameter space when type
+    // parameters shift down, shift up, specialize in one slot, or swap positions.
+    let shift_down_ok = "\
+type Pair[a, b] = Pair(a, b)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a) -> Int ! Pass[Product, total () -> Int] }
+impl Origin[Pair[p, q]] { type Product = q
+  fn fetch(x) { let Pair(_, v) = x; v } }
+impl Derived[Pair[Int, a]] { fn again(x) -> Int ! Pass[a, total () -> Int] { let Pair(_, v) = x; send(v, fn() { 1 }) } }
+";
+    let (_, s) = check_labels_off(shift_down_ok);
+    assert!(s.is_accepted(), "shift down expected accepted, got {s:?}");
+
+    let shift_down_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type Pair[a, b] = Pair(a, b)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a) -> Int ! Pass[Product, total () -> Int] }
+impl Origin[Pair[p, q]] { type Product = q
+  fn fetch(x) { let Pair(_, v) = x; v } }
+impl Derived[Pair[Int, a]] { fn again(x) { let Pair(_, v) = x; send(v, spin) } }
+";
+    assert_objection(shift_down_bad, &["Derived.again"], Some(SeedKind::While));
+
+    let shift_method_gen_ok = "\
+type Pair[a, b] = Pair(a, b)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a, y: u) -> Int ! {Pass[Product, total () -> Int], Pass[u, () -> Int]} }
+impl Origin[Pair[p, q]] { type Product = q
+  fn fetch(x) { let Pair(_, v) = x; v } }
+impl Derived[Pair[Int, a]] { fn again(x, y: u) -> Int ! {Pass[a, total () -> Int], Pass[u, () -> Int]} { let Pair(_, v) = x; send(v, fn() { 1 }) } }
+";
+    let (_, s) = check_labels_off(shift_method_gen_ok);
+    assert!(s.is_accepted(), "shift with method generic expected accepted, got {s:?}");
+
+    let shift_method_gen_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type Pair[a, b] = Pair(a, b)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a, y: u) -> Int ! {Pass[Product, total () -> Int], Pass[u, () -> Int]} }
+impl Origin[Pair[p, q]] { type Product = q
+  fn fetch(x) { let Pair(_, v) = x; v } }
+impl Derived[Pair[Int, a]] { fn again(x, y: u) { let Pair(_, v) = x; send(v, spin) } }
+";
+    assert_objection(shift_method_gen_bad, &["Derived.again"], Some(SeedKind::While));
+
+    let shift_up_ok = "\
+type Pair[a, b] = Pair(a, b)
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a, k: () -> Int ! Throw[Product]) -> Int }
+impl Origin[Pair[p, q]] { type Product = q
+  fn fetch(x) { let Pair(_, v) = x; v } }
+impl Derived[Pair[Pair[a, b], c]] { fn again(x, k: () -> Int ! Throw[c]) -> Int { 1 } }
+";
+    let (_, s) = check_labels_off(shift_up_ok);
+    assert!(s.is_accepted(), "shift up expected accepted, got {s:?}");
+
+    let one_of_two_first = "\
+type Pair[a, b] = Pair(a, b)
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a, k: () -> Int ! Throw[Product]) -> Int }
+impl Origin[Pair[p, q]] { type Product = p
+  fn fetch(x) { let Pair(v, _) = x; v } }
+impl Derived[Pair[Int, b]] { fn again(x, k: () -> Int ! Throw[Int]) -> Int { 1 } }
+";
+    let (_, s) = check_labels_off(one_of_two_first);
+    assert!(s.is_accepted(), "specific first of two expected accepted, got {s:?}");
+
+    let one_of_two_both_ok = "\
+type Pair[a, b] = Pair(a, b)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a) -> Int ! Pass[Product, total () -> Int] }
+impl Origin[Pair[p, q]] { type Product = (p, q)
+  fn fetch(x) { let Pair(u, v) = x; (u, v) } }
+impl Derived[Pair[Int, b]] { fn again(x) -> Int ! Pass[(Int, b), total () -> Int] { let Pair(u, v) = x; send((u, v), fn() { 1 }) } }
+";
+    let (_, s) = check_labels_off(one_of_two_both_ok);
+    assert!(s.is_accepted(), "specific one of two tuple expected accepted, got {s:?}");
+
+    let one_of_two_both_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type Pair[a, b] = Pair(a, b)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a) -> Int ! Pass[Product, total () -> Int] }
+impl Origin[Pair[p, q]] { type Product = (p, q)
+  fn fetch(x) { let Pair(u, v) = x; (u, v) } }
+impl Derived[Pair[Int, b]] { fn again(x) { let Pair(u, v) = x; send((u, v), spin) } }
+";
+    assert_objection(one_of_two_both_bad, &["Derived.again"], Some(SeedKind::While));
+
+    let swapped_single = "\
+type Boxed[t] = Boxed(t)
+trait Origin[r] { type P
+  fn fetch(x: r) -> P }
+trait Derived[r] : Origin[r] { fn again(x: r, k: () -> Int ! Throw[P]) -> Int }
+impl Origin[Boxed[{x: p, y: q}]] { type P = p
+  fn fetch(r) { let Boxed(v) = r; v.x } }
+impl Derived[Boxed[{y: b, x: a}]] { fn again(r, k: () -> Int ! Throw[a]) -> Int { 1 } }
+";
+    let (_, s) = check_labels_off(swapped_single);
+    assert!(s.is_accepted(), "swapped single label expected accepted, got {s:?}");
+
+    let swapped_pair_ok = "\
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[r] { type P
+  type Q
+  fn fetch(x: r) -> P }
+trait Derived[r] : Origin[r] { fn again(x: r) -> Int ! {Pass[P, total () -> Int], Pass[Q, () -> Int]} }
+impl Origin[Boxed[{x: p, y: q}]] { type P = p
+  type Q = q
+  fn fetch(r) { let Boxed(v) = r; v.x } }
+impl Derived[Boxed[{y: b, x: a}]] { fn again(r) -> Int ! {Pass[a, total () -> Int], Pass[b, () -> Int]} { let Boxed(v) = r; send(v.x, fn() { 1 }) } }
+";
+    let (_, s) = check_labels_off(swapped_pair_ok);
+    assert!(s.is_accepted(), "swapped paired labels expected accepted, got {s:?}");
+
+    let swapped_pair_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[r] { type P
+  type Q
+  fn fetch(x: r) -> P }
+trait Derived[r] : Origin[r] { fn again(x: r) -> Int ! {Pass[P, total () -> Int], Pass[Q, () -> Int]} }
+impl Origin[Boxed[{x: p, y: q}]] { type P = p
+  type Q = q
+  fn fetch(r) { let Boxed(v) = r; v.x } }
+impl Derived[Boxed[{y: b, x: a}]] { fn again(r) { let Boxed(v) = r; send(v.x, spin) } }
+";
+    assert_objection(swapped_pair_bad, &["Derived.again"], Some(SeedKind::While));
+}
+
+#[test]
+fn subtrait_impl_collapsing_effect_labels_after_specialization() {
+    // Two trait row labels that coincide after reading the associated type at
+    // the subtrait impl's arguments pair in row order and keep each slot's marks.
+    let ok = "\
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a) -> Int ! {Pass[Product, total () -> Int], Pass[Int, () -> Int]} }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x) { send(1, fn() { 1 }) } }
+";
+    let (_, s) = check_labels_off(ok);
+    assert!(s.is_accepted(), "collapsing labels const expected accepted, got {s:?}");
+
+    let bad = "\
+fn spin() -> Int { while false {}; 1 }
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a) -> Int ! {Pass[Product, total () -> Int], Pass[Int, () -> Int]} }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x) { send(1, spin) } }
+";
+    assert_objection(bad, &["Derived.again"], Some(SeedKind::While));
+
+    let second_slot_unmarked_ok = "\
+fn spin() -> Int { while false {}; 1 }
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a) -> Int ! {Pass[Int, () -> Int], Pass[Product, total () -> Int]} }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x) { send(1, spin) } }
+";
+    let (_, s) = check_labels_off(second_slot_unmarked_ok);
+    assert!(s.is_accepted(), "unmarked first slot expected accepted, got {s:?}");
+
+    let second_slot_marked_bad = "\
+fn spin() -> Int { while false {}; 1 }
+type Boxed[t] = Boxed(t)
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+fn mask_pass(f: () -> Int ! e) -> Int ! {Pass[Int, g] | e} { f() }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a) -> Int ! {Pass[Int, () -> Int], Pass[Product, total () -> Int]} }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x) { mask_pass(fn() { send(1, spin) }) } }
+";
+    assert_objection(second_slot_marked_bad, &["Derived.again"], Some(SeedKind::While));
+}
+
+#[test]
+fn subtrait_impl_named_handler_label_beside_unnamed_assoc_label() {
+    // An associated type read at the subtrait impl's arguments pairs an unnamed
+    // label sitting beside a named handler's label.
+    let ok = "\
+type Boxed[t] = Boxed(t)
+effect Bin[t] { put(x: t) -> Int }
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a, k: () -> Int ! {Bin[Product]@s, Pass[Product, total () -> Int]}) -> Int }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x, k: () -> Int ! {Bin[Int]@s, Pass[Int, total () -> Int]}) -> Int { 1 } }
+";
+    let (_, s) = check_labels_off(ok);
+    assert!(s.is_accepted(), "named handler beside unnamed expected accepted, got {s:?}");
+
+    let bad = "\
+fn spin() -> Int { while false {}; 1 }
+type Boxed[t] = Boxed(t)
+effect Bin[t] { put(x: t) -> Int }
+effect Pass[t, f] { send(tag: t, g: f) -> Int }
+trait Origin[a] { type Product
+  fn fetch(x: a) -> Product }
+trait Derived[a] : Origin[a] { fn again(x: a, k: () -> Int ! {Bin[Product]@s, Pass[Product, total () -> Int]}) -> Int }
+impl Origin[Boxed[t]] { type Product = t
+  fn fetch(x) { let Boxed(v) = x; v } }
+impl Derived[Boxed[Int]] { fn again(x, k) { let f = if true { k } else { fn() { send(1, spin) } }; 1 } }
+";
+    assert_objection(bad, &["Derived.again"], Some(SeedKind::While));
+}
+
+#[test]
 fn subtrait_impl_reads_associated_type_from_own_equation_and_builtin_instance() {
     // Subtrait impl whose supertrait associated type comes from the impl's own equation.
     let eq_pre = "\
