@@ -17912,3 +17912,58 @@ fn derived_var_adt_sort_allocates_no_scratch_buffer() {
         "expected no heap scratch jump at 1025 types: req_1024={req_1024}, req_1025={req_1025} (+{delta_1025}), req_1026={req_1026} (+{delta_1026})"
     );
 }
+
+#[test]
+fn contracts_not_walked_sorts_in_place_and_orders_equal_lines() {
+    use std::collections::HashSet;
+    use ker::alloc_meter::Count;
+    use ker::infer::LoopOwner;
+    use ker::termination::Unsupported;
+
+    // Build 180 local functions with unwalked contracts (above the 170-entry
+    // 4 KiB stack threshold for `Vec<Unsupported>`) plus a contract and a type
+    // invariant on line 1 across two modules.
+    let lib_src = "pub struct S { n: Int } invariant n > 0\n";
+    let mut main_src = String::from("fn top(x: Int) -> Int requires x > 0 { x }\nuse lib\nfn host(x: Int) -> Int {\n");
+    for i in 0..180 {
+        main_src.push_str(&format!("  fn l{i:03}(y: Int) -> Int requires y > 0 {{ y }}\n"));
+    }
+    main_src.push_str("  x\n}\n");
+
+    let loader = driver::memory_loader(vec![("lib.ker".to_string(), lib_src.to_string())]);
+    let front = driver::load("main.ker", &main_src, &loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let r = &checked.resolved;
+    let top_def = r.defs.iter().find(|d| d.name == "top").expect("top def").id;
+    let mut visited: HashSet<LoopOwner> = HashSet::new();
+    visited.insert(LoopOwner::Def(top_def));
+    for &binder in r.local_fns.keys() {
+        visited.insert(LoopOwner::LocalFn(binder));
+    }
+
+    for m in &r.modules {
+        let _ = checked.sources.get(m.source).line(0);
+    }
+
+    let meter = Count::begin();
+    let out = termination::contracts_not_walked(r, &checked.sources, &visited);
+    let peak = meter.peak();
+    drop(meter);
+
+    assert_eq!(out.len(), 182);
+    assert_eq!(
+        &out[..2],
+        &[
+            Unsupported::new("contract_not_walked", 1),
+            Unsupported::new("invariant_not_walked", 1),
+        ]
+    );
+    let vec_bytes = (out.capacity() * std::mem::size_of::<Unsupported>()) as u64;
+    let sort_scratch = (out.len() * std::mem::size_of::<Unsupported>()) as u64;
+    assert!(
+        peak < vec_bytes + sort_scratch / 2,
+        "expected in-place sort without a {sort_scratch}-byte scratch buffer (vec={vec_bytes}), got peak={peak}"
+    );
+}

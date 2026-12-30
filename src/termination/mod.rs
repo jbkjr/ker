@@ -746,7 +746,8 @@ pub fn contracts_not_walked(
             }
         }
     }
-    out.sort_by_key(|u| u.line);
+    // Sort in place with no scratch allocation; `(line, kind)` orders every entry fully.
+    out.sort_unstable_by_key(|u| (u.line, u.kind));
     out
 }
 
