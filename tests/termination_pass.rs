@@ -6235,8 +6235,10 @@ fn operation_on_a_handle_that_never_arrives_reads_recorded_handle_type() {
         assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
     }
 
-    // A handle that is plain because of a form reported earlier gets no second
-    // report.
+    // Derived `Show` over an array of `W[() -> Int]` is followed into its
+    // parts, so this is accepted. A handle that is plain because of a form
+    // the pass reports (a nested data type, `derived_fn_instance`) gets no
+    // second report.
     let (_, s_after) = check_labels_off(
         "effect Bin[a] { put(x: a) -> Int }\n\
          type W[t] = W(t)\n\
@@ -6244,7 +6246,16 @@ fn operation_on_a_handle_that_never_arrives_reads_recorded_handle_type() {
          fn pass(u: Unit, cb: () -> a) -> a { cb() }\n\
          fn go() -> Int { handle { let k = { with pass({ let _ = show([W(fn() { 1 })]); () }); h }; k.put(fn() { 1 }) } as h { put(x) => resume(x()) } }\n",
     );
-    let kinds_after: Vec<&str> = s_after.unsupported.iter().map(|u| u.kind).collect();
+    assert!(s_after.is_accepted(), "expected accepted, got {s_after:?}");
+    let (_, s_after_unsup) = check_labels_off(
+        "effect Bin[a] { put(x: a) -> Int }\n\
+         type W[t] = W(t)\n\
+         impl Show[W[total () -> Int]] { fn show(x) { let W(a) = x; \"{a()}\" } }\n\
+         type Nest[a] = NLeaf(a) | NStep(Nest[(a, a)])\n\
+         fn pass(u: Unit, cb: () -> a) -> a { cb() }\n\
+         fn go() -> Int { handle { let k = { with pass({ let _ = show(NLeaf(W(fn() { 1 }))); () }); h }; k.put(fn() { 1 }) } as h { put(x) => resume(x()) } }\n",
+    );
+    let kinds_after: Vec<&str> = s_after_unsup.unsupported.iter().map(|u| u.kind).collect();
     assert_eq!(kinds_after, vec!["derived_fn_instance"]);
     let (_, s_for_bound) = check_labels_off(
         "effect Bin[a] { put(x: a) -> Int }\n\
@@ -8545,7 +8556,8 @@ test \"p\" (w: W) { w.n == 1 }
     assert_eq!(s.objections[0].owner, OwnerKind::method("Arbitrary", "arbitrary"));
 
     // Property inputs whose type carries a function link with hand-written
-    // `Arbitrary` instances and report `derived_fn_instance` for derived ones.
+    // `Arbitrary` instances and follow derived `Arbitrary` instances into their
+    // parts (phantom parameters carry no constructor field, so they accept).
     assert_objection(
         "\
 struct W[a] { v: a }
@@ -8564,30 +8576,19 @@ test \"p\" (w: W[total () -> Int]) { hold(w.v) == 1 }
 ";
     let (_, s) = check_labels_off(total_arb);
     assert!(s.is_accepted(), "expected accepted for:\n{total_arb}\ngot {s:?}");
-    for (src, expected_line) in [
-        (
-            "\
+    for src in [
+        "\
 type Ph[a] = Ph(Int)
 test \"p\" (x: Ph[() -> Int]) { true }
 ",
-            2,
-        ),
-        (
-            "\
+        "\
 type Ph[a] = Ph(Int)
 type Holder = Holder(Dict[Ph[() -> Int], Int])
 test \"p\" (h: Holder) { true }
 ",
-            3,
-        ),
     ] {
         let (_, s) = check_labels_off(src);
-        assert!(
-            s.unsupported
-                .iter()
-                .any(|u| u.kind == "derived_fn_instance" && u.line == expected_line),
-            "expected unsupported `derived_fn_instance` at line {expected_line} for:\n{src}\ngot {s:?}"
-        );
+        assert!(s.is_accepted(), "expected accepted for:\n{src}\ngot {s:?}");
     }
 }
 
@@ -11885,7 +11886,7 @@ trait Count[a] : Iterable[a] { fn count_all(self: a) -> Int { var n = 0; for x i
 impl Count[Box1] {}
 fn go() -> Int { count_all(Box1(1)) }
 ";
-    assert_eq!(reports(default_bad), [("derived_fn_instance", 15)]);
+    assert_objection(default_bad, &["go"], Some(SeedKind::WrittenFn));
 
     let default_ok = "\
 fn plain() -> Int { 1 }
@@ -11927,7 +11928,7 @@ impl Work[Wrap[a]] where Iterable[a, Item = Int] {
 }
 fn go() -> Int { work(Wrap(Box1(1))) }
 ";
-    assert_eq!(reports(impl_bound_bad), [("derived_fn_instance", 18)]);
+    assert_objection(impl_bound_bad, &["go"], Some(SeedKind::WrittenFn));
 
     let impl_bound_ok = "\
 fn plain() -> Int { 1 }
