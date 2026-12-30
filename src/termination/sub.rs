@@ -38,7 +38,7 @@ pub fn sub_q(a: QId, b: QId, dir: Dir, why: EdgeWhy, g: &mut Graph) -> Result<()
 ///   actual side and `Back` on the expected side, reporting `sub_into_plain` in
 ///   the opposite direction and `sub_shape_mismatch` under `Both`.
 /// - Any mismatched shape/arity between two non-plain nodes returns an explicit
-///   unsupported kind instead of silently dropping flow.
+///   unsupported kind.
 pub fn sub(
     actual: &QTy,
     expected: &QTy,

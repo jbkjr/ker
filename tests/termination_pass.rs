@@ -12408,8 +12408,8 @@ fn main() -> Int { 0 }
 fn allocation_budget_enforced_through_check_entry_point() {
     use ker::termination::{typed_type_nodes, unit_limit, Unsupported, UNITS_PER_TYPE_NODE};
 
-    // Build a small terminating program (no recursion; `while false {}` only) whose
-    // constraint graph grows quadratically in tuple width, exceeding `UNITS_PER_TYPE_NODE * T`.
+    // Build a small terminating program with large types (no recursion; `while false {}`
+    // only) whose units exceed `UNITS_PER_TYPE_NODE * T`.
     let depth = 8usize;
     let mut src = String::from(
         "total fn a_obj() -> Int { while false {}; 1 }\nalias P0 = () -> Int ! {}\n",
@@ -12997,8 +12997,8 @@ fn use_tag() -> Int { tag(1) }
     let checked = driver::check_labels_off(front);
     assert!(checked.ok(), "{}", checked.render());
 
-    // Direct call to `check_proof_nets` with a spent budget must return `Err(too_large 1)`
-    // rather than misreading `Err("too_large")` from `may_run_marked` as `goal_not_met`.
+    // A direct call to `check_proof_nets` with a spent budget returns `Err(too_large 1)`,
+    // not `goal_not_met`.
     let mut state = GoalState::with_budget(&checked.resolved, &checked.typed, Budget::new(0));
     let err = check_proof_nets(&checked.resolved, &checked.typed, &checked.sources, &mut state)
         .unwrap_err();
@@ -13081,7 +13081,7 @@ test laws Tick for run
     let law_b = format!("{types}{imp_marked}{imp_plain}{law_tail}");
 
     let load = |src: &str| {
-        let front = driver::load("order_w4.ker", src, &driver::no_loader);
+        let front = driver::load("order.ker", src, &driver::no_loader);
         let checked = driver::check_labels_off(front);
         assert!(checked.ok(), "{}", checked.render());
         checked
