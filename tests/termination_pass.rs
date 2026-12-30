@@ -569,7 +569,7 @@ fn sub_reports_shape_mismatch_instead_of_dropping_flow() {
         sub(&f, &QTy::Plain, Dir::Both, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
         Err("sub_shape_mismatch")
     );
-    let tup = QTy::Tuple(vec![QTy::Plain]);
+    let tup = QTy::tuple(vec![f.clone()], &mut g);
     assert_eq!(
         sub(&f, &tup, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
         Err("sub_shape_mismatch")
@@ -4995,7 +4995,7 @@ fn capability_type_with_effect_parameters_keeps_args_and_instance() {
     let q = qualify_ty(&cap_ty, None, &mut ctx, &mut g)
         .expect("expected Cap with parametric effect to qualify");
     match q {
-        QTy::Con { con, args } => {
+        QTy::Con { con, args, .. } => {
             assert_eq!(con, ker::types::TyCon::Cap(throw_eff));
             assert_eq!(args.nodes.len(), 1);
             assert_eq!(args.tys.as_ref(), &[Ty::int(), Ty::Rigid(0)]);
@@ -5745,7 +5745,10 @@ fn instantiate_copy_replaces_owned_gen_and_splices_row_tail() {
             labels: vec![ELabel {
                 effect: eff,
                 args: QArgs {
-                    nodes: vec![QArg::Ty(QTy::Param(0)), QArg::Ty(QTy::Param(5))],
+                    nodes: vec![
+                        QArg::Ty(QTy::param(0, &mut g)),
+                        QArg::Ty(QTy::param(5, &mut g)),
+                    ],
                     tys: Rc::from([Ty::Gen(0), Ty::Gen(5)]),
                 },
             }],
@@ -5773,7 +5776,7 @@ fn instantiate_copy_replaces_owned_gen_and_splices_row_tail() {
     use_args.tys.insert(1, Ty::Gen(9));
 
     let owned_params = vec![(0, Kind::Type), (1, Kind::EffectRow)];
-    let copy = f_qty.instantiate(&slot_map, &use_args, &owned_params, 1).unwrap();
+    let copy = f_qty.instantiate(&slot_map, &use_args, &owned_params, 1, &mut g).unwrap();
     let QTy::Fn { own, row, .. } = copy else { panic!("expected Fn") };
     assert_eq!(own, own_new);
     assert_eq!(row.tail, Some(9));

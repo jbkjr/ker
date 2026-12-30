@@ -1893,24 +1893,24 @@ impl<'a> BodyWalker<'a> {
     /// `base_qty`. Shared by field reads and place field segments.
     fn step_field(&mut self, base_qty: &QTy, name: &str, span: Span) -> QTy {
         match base_qty {
-            QTy::Tuple(elems) => match name.parse::<usize>() {
+            QTy::Tuple(elems, _) => match name.parse::<usize>() {
                 Ok(idx) if idx < elems.len() => elems[idx].clone(),
                 _ => {
                     self.note_unsupported("tuple_field_mismatch", span);
                     QTy::Plain
                 }
             },
-            QTy::Record(row) => match row.fields.get(&field_label(name)) {
+            QTy::Record(row, _) => match row.fields.get(&field_label(name)) {
                 Some(ft) => ft.clone(),
                 None => {
                     self.note_unsupported("record_field_missing", span);
                     QTy::Plain
                 }
             },
-            QTy::Con { con: TyCon::Adt(tid), args } => {
+            QTy::Con { con: TyCon::Adt(tid), args, .. } => {
                 self.open_struct_field(*tid, args, name, span)
             }
-            QTy::Plain | QTy::Param(_) | QTy::Fn { .. } | QTy::Array(_) | QTy::Con { .. } => {
+            QTy::Plain | QTy::Param(..) | QTy::Fn { .. } | QTy::Array(..) | QTy::Con { .. } => {
                 if self.unsupported.is_empty() {
                     self.note_unsupported("field_access_mismatch", span);
                 }
@@ -2029,8 +2029,8 @@ impl<'a> BodyWalker<'a> {
         span: Span,
     ) -> QTy {
         match base_qty {
-            QTy::Array(elem) => (**elem).clone(),
-            QTy::Con { con: TyCon::Adt(tid), args } if is_prelude_dict(self.r, *tid) => {
+            QTy::Array(elem, _) => (**elem).clone(),
+            QTy::Con { con: TyCon::Adt(tid), args, .. } if is_prelude_dict(self.r, *tid) => {
                 let Some((dict_key, val)) = self.dict_key_val(args, span) else {
                     return QTy::Plain;
                 };
@@ -2041,10 +2041,10 @@ impl<'a> BodyWalker<'a> {
                 val
             }
             QTy::Plain
-            | QTy::Param(_)
+            | QTy::Param(..)
             | QTy::Fn { .. }
-            | QTy::Tuple(_)
-            | QTy::Record(_)
+            | QTy::Tuple(..)
+            | QTy::Record(..)
             | QTy::Con { .. } => {
                 if self.unsupported.is_empty() {
                     self.note_unsupported("index_shape_mismatch", span);
@@ -2113,7 +2113,7 @@ impl<'a> BodyWalker<'a> {
                 self.bind_pat(inner, val);
             }
             PatKind::Tuple(ps) => match val {
-                QTy::Tuple(elems) if elems.len() == ps.len() => {
+                QTy::Tuple(elems, _) if elems.len() == ps.len() => {
                     for (p, el) in ps.iter().zip(elems.iter()) {
                         self.bind_pat(p, el);
                     }
@@ -2130,7 +2130,7 @@ impl<'a> BodyWalker<'a> {
                 };
                 match val {
                     QTy::Plain => self.bind_pat_from_pat_type(pat),
-                    QTy::Con { con: TyCon::Adt(tid), args }
+                    QTy::Con { con: TyCon::Adt(tid), args, .. }
                         if *tid == self.r.ctor(ctor).type_id =>
                     {
                         if ps.len() != self.r.ctor(ctor).fields.len() {
@@ -2154,7 +2154,7 @@ impl<'a> BodyWalker<'a> {
                 };
                 match val {
                     QTy::Plain => self.bind_pat_from_pat_type(pat),
-                    QTy::Con { con: TyCon::Adt(tid), args }
+                    QTy::Con { con: TyCon::Adt(tid), args, .. }
                         if *tid == self.r.ctor(ctor).type_id =>
                     {
                         if self.r.ctor(ctor).field_names.is_none() {
@@ -2183,7 +2183,7 @@ impl<'a> BodyWalker<'a> {
             }
             PatKind::Record(fields, _rest) => match val {
                 QTy::Plain => self.bind_pat_from_pat_type(pat),
-                QTy::Record(row) => {
+                QTy::Record(row, _) => {
                     for (fname, sub_pat, binder_id) in fields {
                         let label = field_label(fname);
                         let field_span = sub_pat.as_ref().map(|p| p.span).unwrap_or(pat.span);
@@ -2399,7 +2399,7 @@ impl<'a> BodyWalker<'a> {
                 let prev_unsup = self.unsupported.len();
                 let res = self.qualify(&res_ty, None, e.span);
                 let elem_qty = match &res {
-                    QTy::Array(el) => (**el).clone(),
+                    QTy::Array(el, _) => (**el).clone(),
                     _ => {
                         if self.unsupported.len() == prev_unsup {
                             self.note_unsupported("array_non_array_type", e.span);
@@ -2458,7 +2458,7 @@ impl<'a> BodyWalker<'a> {
                     if self.g.over_limit() { return QTy::Plain; }
                     qtys.push(self.walk_expr(it));
                 }
-                QTy::Tuple(qtys)
+                QTy::tuple(qtys, self.g)
             }
             ExprKind::Field(base, name, _nspan) => {
                 let prev_unsup = self.unsupported.len();
@@ -2487,7 +2487,7 @@ impl<'a> BodyWalker<'a> {
                         self.note_unsupported("duplicate_record_field", f.name_span);
                     }
                 }
-                QTy::Record(Rc::new(QRow { fields: map, tail: None }))
+                QTy::record(QRow { fields: map, tail: None }, self.g)
             }
             ExprKind::RecordUpdate(base, fields) => {
                 let base_qty = self.walk_expr(base);
@@ -2508,7 +2508,7 @@ impl<'a> BodyWalker<'a> {
                 }
                 self.fit(&base_qty, &res, EdgeWhy::RecordUpdate(base.span), base.span);
                 match &res {
-                    QTy::Record(row) => {
+                    QTy::Record(row, _) => {
                         for (label, fspan, fq) in &field_qtys {
                             if self.g.over_limit() { return QTy::Plain; }
                             match row.fields.get(label) {
@@ -2559,7 +2559,7 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 }
                 let args = match &res {
-                    QTy::Con { con: TyCon::Adt(tid), args }
+                    QTy::Con { con: TyCon::Adt(tid), args, .. }
                         if *tid == self.r.ctor(ctor).type_id =>
                     {
                         args.clone()
@@ -2669,13 +2669,13 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 }
                 let Some((key_qty, val_qty)) = (match &res {
-                    QTy::Con { con: TyCon::Adt(_), args } => self.dict_key_val(args, e.span),
+                    QTy::Con { con: TyCon::Adt(_), args, .. } => self.dict_key_val(args, e.span),
                     QTy::Plain
-                    | QTy::Param(_)
+                    | QTy::Param(..)
                     | QTy::Fn { .. }
-                    | QTy::Tuple(_)
-                    | QTy::Array(_)
-                    | QTy::Record(_)
+                    | QTy::Tuple(..)
+                    | QTy::Array(..)
+                    | QTy::Record(..)
                     | QTy::Con { .. } => {
                         self.note_unsupported("malformed_dict_type", e.span);
                         None
@@ -2720,10 +2720,11 @@ impl<'a> BodyWalker<'a> {
                 };
                 // Without recorded identities: only those of effect labels and of
                 // the arguments of data types are ever read.
-                return QTy::Con {
-                    con: TyCon::Cont,
-                    args: QArgs { nodes: vec![QArg::Ty(resume_fn)], tys: Rc::from([]) },
-                };
+                return QTy::con(
+                    TyCon::Cont,
+                    QArgs { nodes: vec![QArg::Ty(resume_fn)], tys: Rc::from([]) },
+                    self.g,
+                );
             }
         }
         let prev_unsup = self.unsupported.len();
@@ -2832,7 +2833,8 @@ impl<'a> BodyWalker<'a> {
             QTy::Fn { params, ret, own, row } => {
                 for label in &row.labels {
                     if self.g.over_limit() { return QTy::Plain; }
-                    self.fit(&label_value(label.clone()), handle, EdgeWhy::Arg(span), span);
+                    let lv = label_value(label.clone(), self.g);
+                    self.fit(&lv, handle, EdgeWhy::Arg(span), span);
                 }
                 QTy::Fn { params, ret, own, row: Rc::new(ERow::default()) }
             }
@@ -3282,7 +3284,7 @@ impl<'a> BodyWalker<'a> {
         call_span: Span,
     ) -> QTy {
         let callee_qty = match callee_qty {
-            QTy::Con { con: TyCon::Cont, mut args } if args.nodes.len() == 1 => {
+            QTy::Con { con: TyCon::Cont, mut args, .. } if args.nodes.len() == 1 => {
                 match args.nodes.pop() {
                     Some(QArg::Ty(inner)) => inner,
                     _ => {
@@ -3410,7 +3412,7 @@ impl<'a> BodyWalker<'a> {
                         return;
                     }
                     for (side_q, side_span) in [lhs, rhs] {
-                        if let QTy::Con { con: TyCon::Adt(_), args } = side_q {
+                        if let QTy::Con { con: TyCon::Adt(_), args, .. } = side_q {
                             if let Some((side_key, _)) = self.dict_key_val(args, side_span) {
                                 self.fit(
                                     &side_key,
@@ -3847,7 +3849,8 @@ impl<'a> BodyWalker<'a> {
                 return QTy::Plain;
             }
             let label = ELabel { effect, args: handler_label_args.clone() };
-            self.fit(&label_value(label), &handle, EdgeWhy::Arg(e.span), e.span);
+            let lv = label_value(label, self.g);
+            self.fit(&lv, &handle, EdgeWhy::Arg(e.span), e.span);
             self.env.insert(*as_id, handle);
         }
         if let Some((state_id, cell)) = state_cell {
@@ -3979,8 +3982,8 @@ impl<'a> BodyWalker<'a> {
             let mut params: Vec<SpecParam<'_>> = c.params.iter().map(SpecParam::Pat).collect();
             let mut args = vec![(QTy::Plain, c.span); c.params.len()];
             params.push(SpecParam::Label);
-            param_qtys.push(label_value(ELabel { effect, args: label_args }));
-            args.push((label_value(ELabel { effect, args: handler_label_args.clone() }), c.span));
+            param_qtys.push(label_value(ELabel { effect, args: label_args }, self.g));
+            args.push((label_value(ELabel { effect, args: handler_label_args.clone() }, self.g), c.span));
             let spec = CallableSpec {
                 origin: SummaryOrigin::Local(c.resume_id),
                 owner: OwnerKind::HandlerClause(self.r.op(op).name.clone()),
@@ -4101,19 +4104,19 @@ impl<'a> BodyWalker<'a> {
             return QTy::Plain;
         }
         let parts = match &operand {
-            QTy::Con { con: TyCon::Adt(tid), args } if self.r.std_type("Result") == Some(*tid) => {
+            QTy::Con { con: TyCon::Adt(tid), args, .. } if self.r.std_type("Result") == Some(*tid) => {
                 match (&args.nodes[..], &args.tys[..]) {
                     ([QArg::Ty(ok), err @ QArg::Ty(_)], [_, err_ty]) => Some((ok, err, err_ty)),
                     _ => None,
                 }
             }
             QTy::Plain
-            | QTy::Param(_)
+            | QTy::Param(..)
             | QTy::Fn { .. }
-            | QTy::Tuple(_)
-            | QTy::Array(_)
+            | QTy::Tuple(..)
+            | QTy::Array(..)
             | QTy::Con { .. }
-            | QTy::Record(_) => None,
+            | QTy::Record(..) => None,
         };
         let Some((ok, err, err_ty)) = parts else {
             if self.unsupported.is_empty() {
@@ -4231,7 +4234,7 @@ impl<'a> BodyWalker<'a> {
     /// `Iterator.next`, reporting `for_next_shape` if the return shape differs.
     fn extract_next_item(&mut self, next_ret: QTy, span: Span) -> Option<QTy> {
         if let QTy::Con { args, .. } = next_ret {
-            if let Some(QArg::Ty(QTy::Tuple(mut pair))) = args.nodes.into_iter().next() {
+            if let Some(QArg::Ty(QTy::Tuple(mut pair, _))) = args.nodes.into_iter().next() {
                 if pair.len() == 2 {
                     return Some(pair.swap_remove(0));
                 }
@@ -4266,16 +4269,16 @@ impl<'a> BodyWalker<'a> {
                 return QTy::Plain;
             }
             Ty::Con(TyCon::Array, args) => match &iter_qty {
-                QTy::Array(el) => (
+                QTy::Array(el, _) => (
                     (**el).clone(),
                     Some((iter_qty, args.first().map(|a| zonk_ty(self.t, a)).unwrap_or_else(Ty::unit))),
                 ),
                 QTy::Plain
-                | QTy::Param(_)
+                | QTy::Param(..)
                 | QTy::Fn { .. }
-                | QTy::Tuple(_)
+                | QTy::Tuple(..)
                 | QTy::Con { .. }
-                | QTy::Record(_) => {
+                | QTy::Record(..) => {
                     if self.unsupported.is_empty() {
                         self.note_unsupported("for_array_mismatch", iter.span);
                     }
@@ -4369,8 +4372,8 @@ impl<'a> BodyWalker<'a> {
 /// value it is fitted like any argument. A handle both gives and takes what the
 /// effect's parameters stand for (`con_param_dir`), so the arguments of the two
 /// labels are linked in both directions, as where two rows meet.
-fn label_value(label: ELabel) -> QTy {
-    QTy::Con { con: TyCon::Cap(label.effect), args: label.args }
+fn label_value(label: ELabel, g: &mut Graph) -> QTy {
+    QTy::con(TyCon::Cap(label.effect), label.args, g)
 }
 
 fn is_prelude_dict(r: &Resolved, tid: TypeId) -> bool {

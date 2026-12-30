@@ -54,6 +54,7 @@ impl Goal {
 
     /// Instantiate this goal for one copy of a callable using the copy's
     /// `slot_map`, `use_args`, and recorded instantiation type arguments.
+    #[allow(clippy::too_many_arguments)]
     pub fn instantiate(
         &self,
         slot_map: &HashMap<QId, QId>,
@@ -62,6 +63,7 @@ impl Goal {
         inst_args: &[Ty],
         t: &Typed,
         line: usize,
+        g: &mut Graph,
     ) -> Result<Goal, Unsupported> {
         let inst_ty = |ty: &Ty| {
             let instantiated =
@@ -69,13 +71,13 @@ impl Goal {
             zonk_ty(t, &instantiated)
         };
         let ty = inst_ty(&self.ty);
-        let at = self.at.instantiate(slot_map, use_args, owned_params, line)?;
+        let at = self.at.instantiate(slot_map, use_args, owned_params, line, g)?;
         let mut assoc = Vec::with_capacity(self.assoc.len());
         for (name, aty, aq) in &self.assoc {
             assoc.push((
                 name.clone(),
                 inst_ty(aty),
-                aq.instantiate(slot_map, use_args, owned_params, line)?,
+                aq.instantiate(slot_map, use_args, owned_params, line, g)?,
             ));
         }
         Ok(Goal { tr: self.tr, ty, at, assoc, written_carries: self.written_carries })
@@ -936,14 +938,14 @@ pub fn read_impl_assoc(
 /// read back with `at`'s own arguments as `decl_args`.
 fn builtin_template(ty: &Ty, at: &QTy) -> Option<(Ty, QArgs)> {
     match (ty, at) {
-        (Ty::Con(TyCon::Array, ty_args), QTy::Array(elem)) if ty_args.len() == 1 => {
+        (Ty::Con(TyCon::Array, ty_args), QTy::Array(elem, _)) if ty_args.len() == 1 => {
             let qargs = QArgs {
                 nodes: vec![QArg::Ty((**elem).clone())],
                 tys: Rc::from([identity(&ty_args[0])]),
             };
             Some((Ty::Con(TyCon::Array, vec![Ty::Gen(0)]), qargs))
         }
-        (Ty::Con(con, ty_args), QTy::Con { con: qcon, args })
+        (Ty::Con(con, ty_args), QTy::Con { con: qcon, args, .. })
             if con == qcon && ty_args.len() == args.nodes.len() =>
         {
             let gens = (0..ty_args.len() as u32).map(Ty::Gen).collect();
@@ -1104,7 +1106,7 @@ fn derived_parts(
         written_carries: false,
     };
     match (ty, at) {
-        (Ty::Con(TyCon::Adt(tid), ty_args), QTy::Con { con: TyCon::Adt(qtid), args: qargs })
+        (Ty::Con(TyCon::Adt(tid), ty_args), QTy::Con { con: TyCon::Adt(qtid), args: qargs, .. })
             if tid == qtid && ty_args.len() == qargs.nodes.len() =>
         {
             if ctx.t.nested_types.contains_key(tid) {
@@ -1135,7 +1137,7 @@ fn derived_parts(
                             if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
                         }
                     }
-                    let part = declared.instantiate(&copy, &UseArgs::default(), &[], ctx.line)?;
+                    let part = declared.instantiate(&copy, &UseArgs::default(), &[], ctx.line, g)?;
                     sub(&declared, &part, dir, &ctx.t.param_flow, EdgeWhy::WrittenMark(ctx.span), g)
                         .map_err(|kind| Unsupported::new(kind, ctx.line))?;
                     out.push(part_goal(zonk_ty(ctx.t, &field_ty.instantiate(ty_args)), part));
@@ -1147,7 +1149,7 @@ fn derived_parts(
                         (Kind::Type, QArg::Ty(q)) => out.push(part_goal(zonk_ty(ctx.t, arg_ty), q.clone())),
                         (Kind::RecordRow, QArg::RecordRow(qrow)) => out.push(part_goal(
                             Ty::Record(Box::new(zonk_ty(ctx.t, arg_ty))),
-                            QTy::Record(Rc::new(qrow.clone())),
+                            QTy::record(qrow.clone(), g),
                         )),
                         (Kind::EffectRow, QArg::EffectRow(..)) => {}
                         _ => return Err(Unsupported::new("derived_goal_mismatch", ctx.line)),
@@ -1156,17 +1158,17 @@ fn derived_parts(
             }
             Ok(out)
         }
-        (Ty::Tuple(items), QTy::Tuple(qitems)) if items.len() == qitems.len() => {
+        (Ty::Tuple(items), QTy::Tuple(qitems, _)) if items.len() == qitems.len() => {
             for (item_ty, item_q) in items.iter().zip(qitems) {
                 out.push(part_goal(zonk_ty(ctx.t, item_ty), item_q.clone()));
             }
             Ok(out)
         }
-        (Ty::Con(TyCon::Array, ty_args), QTy::Array(qelem)) if ty_args.len() == 1 => {
+        (Ty::Con(TyCon::Array, ty_args), QTy::Array(qelem, _)) if ty_args.len() == 1 => {
             out.push(part_goal(zonk_ty(ctx.t, &ty_args[0]), (**qelem).clone()));
             Ok(out)
         }
-        (Ty::Con(TyCon::Tensor, ty_args), QTy::Con { con: TyCon::Tensor, args: qargs })
+        (Ty::Con(TyCon::Tensor, ty_args), QTy::Con { con: TyCon::Tensor, args: qargs, .. })
             if ty_args.len() == qargs.nodes.len() =>
         {
             if let Some(elem_ty) = ty_args.first() {
@@ -1177,12 +1179,12 @@ fn derived_parts(
             }
             Ok(out)
         }
-        (Ty::Con(TyCon::DynFin, ty_args), QTy::Con { con: TyCon::DynFin, args: qargs })
+        (Ty::Con(TyCon::DynFin, ty_args), QTy::Con { con: TyCon::DynFin, args: qargs, .. })
             if ty_args.len() == qargs.nodes.len() =>
         {
             Ok(out)
         }
-        (Ty::Record(_) | Ty::RowExt(..) | Ty::RowEmpty, QTy::Record(qrow)) => {
+        (Ty::Record(_) | Ty::RowExt(..) | Ty::RowEmpty, QTy::Record(qrow, _)) => {
             let row = match ty { Ty::Record(r) => &**r, r => r };
             let (labels, tail) = row.row_parts();
             if labels.len() != qrow.fields.len() {

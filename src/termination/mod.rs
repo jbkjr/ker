@@ -1865,7 +1865,7 @@ fn match_head_args(
     match pat {
         Ty::Gen(i) => bind_matched_arg(*i, Kind::Type, QArg::Ty(q.clone()), kinds, matched, line),
         Ty::Con(TyCon::Array, a1) => match q {
-            QTy::Array(q_elem) if a1.len() == 1 => {
+            QTy::Array(q_elem, _) if a1.len() == 1 => {
                 match_head_args(r, &a1[0], q_elem, kinds, matched, line)
             }
             _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
@@ -1899,7 +1899,7 @@ fn match_head_args(
             }
         }
         Ty::Con(TyCon::Cap(eff), a1) => match q {
-            QTy::Con { con: TyCon::Cap(eff2), args: a2 }
+            QTy::Con { con: TyCon::Cap(eff2), args: a2, .. }
                 if eff == eff2 && a1.len() == a2.nodes.len() + 1 =>
             {
                 for (t, qa) in a1.iter().zip(&a2.nodes) {
@@ -1911,7 +1911,7 @@ fn match_head_args(
         },
         Ty::Con(c1 @ (TyCon::Adt(_) | TyCon::Cont | TyCon::Tensor | TyCon::DynFin), a1) => {
             match q {
-                QTy::Con { con: c2, args: a2 } if c1 == c2 && a1.len() == a2.nodes.len() => {
+                QTy::Con { con: c2, args: a2, .. } if c1 == c2 && a1.len() == a2.nodes.len() => {
                     for (t, qa) in a1.iter().zip(&a2.nodes) {
                         match_head_qarg(r, t, qa, kinds, matched, line)?;
                     }
@@ -1928,7 +1928,7 @@ fn match_head_args(
                 return Err(Unsupported::new("owner_head_shape_mismatch", line));
             }
             match q {
-                QTy::Tuple(q_elems) if a1.len() == q_elems.len() => {
+                QTy::Tuple(q_elems, _) if a1.len() == q_elems.len() => {
                     for (t, qt) in a1.iter().zip(q_elems) {
                         match_head_args(r, t, qt, kinds, matched, line)?;
                     }
@@ -1948,7 +1948,7 @@ fn match_head_args(
             _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
         },
         Ty::Record(row1) => match q {
-            QTy::Record(qrow) => match_head_record_row(r, row1, qrow, kinds, matched, line),
+            QTy::Record(qrow, _) => match_head_record_row(r, row1, qrow, kinds, matched, line),
             _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
         },
         Ty::Var(_) | Ty::Rigid(_) | Ty::RowEmpty | Ty::RowExt(..) | Ty::Error => {

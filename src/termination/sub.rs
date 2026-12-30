@@ -59,7 +59,7 @@ pub fn sub(
             Dir::Back => Ok(()),
             Dir::Both => Err("sub_shape_mismatch"),
         },
-        (QTy::Param(a), QTy::Param(b)) if a == b => Ok(()),
+        (QTy::Param(a, _), QTy::Param(b, _)) if a == b => Ok(()),
         (
             QTy::Fn { params: p1, ret: r1, own: q1, row: row1 },
             QTy::Fn { params: p2, ret: r2, own: q2, row: row2 },
@@ -72,16 +72,16 @@ pub fn sub(
             sub_effect_row(row1, row2, dir, param_flow, why, g)?;
             sub_q(*q1, *q2, dir, why, g)
         }
-        (QTy::Tuple(a), QTy::Tuple(b)) if a.len() == b.len() => {
+        (QTy::Tuple(a, _), QTy::Tuple(b, _)) if a.len() == b.len() => {
             for (x, y) in a.iter().zip(b.iter()) {
                 sub(x, y, dir, param_flow, why, g)?;
             }
             Ok(())
         }
-        (QTy::Array(a), QTy::Array(b)) => sub(a, b, dir, param_flow, why, g),
+        (QTy::Array(a, _), QTy::Array(b, _)) => sub(a, b, dir, param_flow, why, g),
         (
-            QTy::Con { con: c1, args: a1 },
-            QTy::Con { con: c2, args: a2 },
+            QTy::Con { con: c1, args: a1, .. },
+            QTy::Con { con: c2, args: a2, .. },
         ) if c1 == c2 && a1.nodes.len() == a2.nodes.len() => {
             for (i, (x, y)) in a1.nodes.iter().zip(a2.nodes.iter()).enumerate() {
                 let arg_dir = dir.combine(con_param_dir(*c1, i, param_flow));
@@ -89,7 +89,7 @@ pub fn sub(
             }
             Ok(())
         }
-        (QTy::Record(rx), QTy::Record(ry)) => sub_row(rx, ry, dir, param_flow, why, g),
+        (QTy::Record(rx, _), QTy::Record(ry, _)) => sub_row(rx, ry, dir, param_flow, why, g),
         _ => Err("sub_shape_mismatch"),
     }
 }

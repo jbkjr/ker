@@ -310,10 +310,10 @@ pub fn allocate_copy(
     }
     let slot_map: HashMap<QId, QId> =
         slots.iter().map(|s| s.q).zip(fresh.iter().copied()).collect();
-    let qty = interface.instantiate(&slot_map, &use_args, params, ctx.line)?;
+    let qty = interface.instantiate(&slot_map, &use_args, params, ctx.line, g)?;
     let mut copy_goals = Vec::with_capacity(goals.len());
     for goal in goals {
-        copy_goals.push(goal.instantiate(&slot_map, &use_args, params, inst_args, ctx.t, ctx.line)?);
+        copy_goals.push(goal.instantiate(&slot_map, &use_args, params, inst_args, ctx.t, ctx.line, g)?);
     }
     Ok((qty, fresh, copy_goals))
 }
@@ -392,7 +392,7 @@ pub fn init_decl_params(
         params.push((idx, kind));
         tys.push(Ty::Gen(idx));
         match kind {
-            Kind::Type => nodes.push(QArg::Ty(QTy::Param(idx))),
+            Kind::Type => nodes.push(QArg::Ty(QTy::param(idx, cg))),
             Kind::EffectRow => {
                 let q = cg.fresh();
                 if let Some((sink, span)) = row_sink {
@@ -1020,7 +1020,7 @@ pub fn build_ctor_summary(
 
     let interface = QTy::Fn {
         params: qfields,
-        ret: Box::new(QTy::Con { con: TyCon::Adt(ci.type_id), args: decl_args }),
+        ret: Box::new(QTy::con(TyCon::Adt(ci.type_id), decl_args, &mut cg)),
         own: QId::FINISHES,
         row: Rc::new(ERow::default()),
     };
