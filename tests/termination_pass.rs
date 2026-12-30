@@ -8215,6 +8215,8 @@ fn for_loop_over_bounded_collection_checks_written_iter_and_item_marks() {
         "type C = C(Int)\nimpl Iterator[C] { type Item = total () -> Int\n  fn next(self) { None } }\nimpl Iterable[C] { type Item = total () -> Int\n  type Iter = C\n  fn iter(self) { self } }\nfn f(xs: c) -> Int where Iterable[c, Item = total () -> Int] { var n = 0; for x in xs { let g: total () -> Int = x; n += g() }; n }\nfn u() -> Int { f(C(1)) }\n",
         // `Iter` with `total` in the bound handed to a plain `Iterator` impl inside `f` alone.
         "type It[f] = It(f)\nimpl Iterator[It[() -> Int]] { type Item = Int\n  fn next(self) { None } }\nfn f(xs: c) -> Int where Iterable[c, Item = Int, Iter = It[total () -> Int]] { var n = 0; for x in xs { n += x }; n }\n",
+        // `Iter` with `total` in the bound flows one way into a plain `Iterator` impl at the call.
+        "type It[f] = It(f)\nimpl Iterator[It[() -> Int]] { type Item = Int\n  fn next(self) { None } }\ntype C = C(Int)\nimpl Iterable[C] { type Item = Int\n  type Iter = It[total () -> Int]\n  fn iter(self) { It(fn() { 1 }) } }\nfn f(xs: c) -> Int where Iterable[c, Item = Int, Iter = It[total () -> Int]] { var n = 0; for x in xs { n += x }; n }\nfn u() -> Int { f(C(1)) }\n",
     ] {
         assert!(check_labels_off(src).1.is_accepted(), "expected accepted for:\n{src}");
     }
@@ -8241,12 +8243,6 @@ fn for_loop_over_bounded_collection_checks_written_iter_and_item_marks() {
         (
             "fn f(xs: c) -> Int where Iterable[c, Item = () -> Int] { var n = 0; for x in xs { let g: total () -> Int = x; n += g() }; n }\n",
             "f",
-            SeedKind::WrittenFn,
-        ),
-        // `Iter` with `total` in the bound against a plain `Iterator` impl: caller answers.
-        (
-            "type It[f] = It(f)\nimpl Iterator[It[() -> Int]] { type Item = Int\n  fn next(self) { None } }\ntype C = C(Int)\nimpl Iterable[C] { type Item = Int\n  type Iter = It[total () -> Int]\n  fn iter(self) { It(fn() { 1 }) } }\nfn f(xs: c) -> Int where Iterable[c, Item = Int, Iter = It[total () -> Int]] { var n = 0; for x in xs { n += x }; n }\nfn u() -> Int { f(C(1)) }\n",
-            "u",
             SeedKind::WrittenFn,
         ),
         // `Iter` plain in the bound, run by `for` against a `total` `Iterator` impl inside `f`.
@@ -16981,4 +16977,201 @@ fn instantiation_past_the_byte_limits_stops_before_allocating() {
         assert!(!budget.over_limit());
         assert_eq!(budget.used(), 0);
     }
+}
+
+#[test]
+fn for_loop_over_direct_iterable_links_iter_one_way_into_iterator() {
+    // An Iterable impl's written Iter flows one way into its Iterator impl's head.
+    assert_accepted(
+        "\
+type Step[t] = Step(Int, t)
+impl Iterator[Step[() -> Int]] {
+  type Item = Int
+  fn next(self) { None }
+}
+type Bag = Bag(Int)
+impl Iterable[Bag] {
+  type Item = Int
+  type Iter = Step[total () -> Int]
+  fn iter(self) { Step(0, fn() { 1 }) }
+}
+fn go() -> Int { var n = 0; for x in Bag(1) { n += x }; n }
+",
+    );
+}
+
+#[test]
+fn for_loop_through_iterable_bound_and_subtrait_links_iter_one_way() {
+    // A `for` through an Iterable bound or a subtrait of Iterable links Iter one way into Iterator.
+    assert_accepted(
+        "\
+type Step[t] = Step(Int, t)
+impl Iterator[Step[() -> Int]] {
+  type Item = Int
+  fn next(self) { None }
+}
+type Bag = Bag(Int)
+impl Iterable[Bag] {
+  type Item = Int
+  type Iter = Step[total () -> Int]
+  fn iter(self) { Step(0, fn() { 1 }) }
+}
+fn count(xs: c) -> Int where Iterable[c] { var n = 0; for _ in xs { n += 1 }; n }
+fn go() -> Int { count(Bag(1)) }
+",
+    );
+    assert_accepted(
+        "\
+type Step[t] = Step(Int, t)
+impl Iterator[Step[() -> Int]] {
+  type Item = Int
+  fn next(self) { None }
+}
+type Bag = Bag(Int)
+impl Iterable[Bag] {
+  type Item = Int
+  type Iter = Step[total () -> Int]
+  fn iter(self) { Step(0, fn() { 1 }) }
+}
+trait Sequence[c] : Iterable[c] {}
+impl Sequence[Bag] {}
+fn count(xs: c) -> Int where Sequence[c] { var n = 0; for _ in xs { n += 1 }; n }
+fn go() -> Int { count(Bag(1)) }
+",
+    );
+}
+
+#[test]
+fn for_loop_iter_with_contravariant_callback_flips_one_way_tie() {
+    // Contravariant callback inside Iter flips the one-way tie: plain into total callback objects, total into plain callback accepts.
+    assert_accepted(
+        "\
+total fn ok() -> Int { 1 }
+fn ignore_fn(k: () -> Int) -> Int { 1 }
+type Step[t] = Step(Int, (t) -> Int)
+impl Iterator[Step[total () -> Int]] {
+  type Item = Int
+  fn next(self) { let Step(n, cb) = self; if n == 0 { None } else { Some((cb(ok), Step(0, cb))) } }
+}
+type Bag = Bag(Int)
+impl Iterable[Bag] {
+  type Item = Int
+  type Iter = Step[() -> Int]
+  fn iter(self) { Step(1, ignore_fn) }
+}
+fn walk_all(xs: c) -> Int where Iterable[c, Item = Int] { var n = 0; for x in xs { n += x }; n }
+fn go() -> Int { walk_all(Bag(1)) }
+",
+    );
+    assert_objection(
+        "\
+fn plain() -> Int { 1 }
+total fn call_total(k: total () -> Int) -> Int { k() }
+type Step[t] = Step(Int, (t) -> Int)
+impl Iterator[Step[() -> Int]] {
+  type Item = Int
+  fn next(self) { let Step(n, cb) = self; if n == 0 { None } else { Some((cb(plain), Step(0, cb))) } }
+}
+type Bag = Bag(Int)
+impl Iterable[Bag] {
+  type Item = Int
+  type Iter = Step[total () -> Int]
+  fn iter(self) { Step(1, call_total) }
+}
+fn walk_all(xs: c) -> Int where Iterable[c, Item = Int] { var n = 0; for x in xs { n += x }; n }
+fn go() -> Int { walk_all(Bag(1)) }
+",
+        &["go"],
+        Some(SeedKind::WrittenFn),
+    );
+}
+
+#[test]
+fn direct_next_on_iter_keeps_both_way_tie_on_rest() {
+    // Calling `next` directly links the iterator state both ways, so reading `rest` into a total consumer objects.
+    assert_objection(
+        "\
+fn plain() -> Int { 1 }
+total fn call_total(k: total () -> Int) -> Int { k() }
+type Step[t] = Step(Int, t)
+impl Iterator[Step[() -> Int]] {
+  type Item = Int
+  fn next(self) { let Step(n, _) = self; if n == 0 { None } else { Some((1, Step(0, plain))) } }
+}
+type Bag = Bag(Int)
+impl Iterable[Bag] {
+  type Item = Int
+  type Iter = Step[total () -> Int]
+  fn iter(self) { Step(1, fn() { 1 }) }
+}
+fn go() -> Int {
+  match next(iter(Bag(1))) {
+    None => 0,
+    Some((_, r)) => { let Step(_, f) = r; call_total(f) }
+  }
+}
+",
+        &["go"],
+        Some(SeedKind::WrittenFn),
+    );
+}
+
+#[test]
+fn enclosing_iterator_frame_obeys_one_way_iter_tie() {
+    // An enclosing Iterator bound met by a concrete Iterable's given goal links Iter one way into the bound.
+    assert_accepted(
+        "\
+type It[t] = It(Int, t)
+type C = C(Int)
+impl Iterable[C] {
+  type Item = Int
+  type Iter = It[total () -> Int]
+  fn iter(self) { It(1, fn() { 1 }) }
+}
+fn run_for(xs: C) -> Int where Iterator[It[() -> Int], Item = Int] {
+  var n = 0
+  for x in xs { n += x }
+  n
+}
+",
+    );
+    assert_objection(
+        "\
+type It[t] = It(Int, t)
+type C = C(Int)
+impl Iterable[C] {
+  type Item = Int
+  type Iter = It[() -> Int]
+  fn iter(self) { It(1, fn() { 1 }) }
+}
+fn run_for(xs: C) -> Int where Iterator[It[total () -> Int], Item = Int] {
+  var n = 0
+  for x in xs { n += x }
+  n
+}
+",
+        &["run_for"],
+        Some(SeedKind::WrittenFn),
+    );
+}
+
+#[test]
+fn builtin_instance_needs_link_both_ways() {
+    // A built-in instance queues its needed trait goals with a both-way tie, so marks from the selected element impl flow back to the caller.
+    assert_objection(
+        "\
+fn spin() -> Int { while false {}; 1 }
+total fn run_tot(k: total () -> Int) -> Int { k() }
+type Elem[t] = Elem(Int, t)
+impl Add[Elem[() -> Int]] { fn add(a, b) { Elem(0, spin) } }
+fn add_gen(x: t, y: t) -> t where Add[t] { x + y }
+fn call_add(a: Tensor[Elem[total () -> Int], Fin[1]], b: Tensor[Elem[total () -> Int], Fin[1]]) -> Int {
+  let c: Tensor[Elem[total () -> Int], Fin[1]] = add_gen(a, b)
+  let Elem(_, f) = c[0]
+  run_tot(f)
+}
+",
+        &["call_add"],
+        Some(SeedKind::WrittenFn),
+    );
 }
