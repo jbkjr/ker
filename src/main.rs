@@ -1,3 +1,4 @@
+// The termination pass's byte limits count through this allocator.
 #[global_allocator]
 static ALLOC: ker::alloc_meter::Counting = ker::alloc_meter::Counting;
 
@@ -16,4 +17,19 @@ fn main() {
         .join()
         .unwrap_or(101);
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn counting_allocator_is_installed() {
+        let guard = ker::alloc_meter::Count::begin();
+        let buf = std::hint::black_box(vec![0u8; 4096]);
+        assert!(
+            guard.requested() >= 4096,
+            "expected at least 4096 requested bytes, got {}",
+            guard.requested()
+        );
+        drop(buf);
+    }
 }
