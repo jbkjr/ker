@@ -21,10 +21,17 @@ use std::rc::Rc;
 /// Hash map with a fixed, unseeded hasher so table growth and slot reuse after
 /// removals depend only on the input program, keeping byte counts identical
 /// across runs of the same binary on the same file.
+///
+/// Only maps and sets that remove entries and are keyed solely by compiler-assigned
+/// ids (`NodeId`, `CallableId`, `EffectId`, a `Gen` index, or a callable index)
+/// may use this fixed hasher. Any map or set whose key contains a `Ty`, a
+/// program-written `String`/`&str`, or anything built from them must keep the
+/// standard seeded `HashMap`/`HashSet` and never remove entries (growing strictly
+/// by entry count), or use `BTreeMap`/`BTreeSet`.
 pub(crate) type DetHashMap<K, V> = HashMap<K, V, BuildHasherDefault<DefaultHasher>>;
 
-/// Hash set with a fixed, unseeded hasher for deterministic table growth
-/// across runs of the same binary on the same file.
+/// Hash set with a fixed, unseeded hasher; follows the same key and removal
+/// discipline as [`DetHashMap`].
 pub(crate) type DetHashSet<T> = HashSet<T, BuildHasherDefault<DefaultHasher>>;
 
 use crate::ast::{Block, FnDecl, Invariant, ItemKind, LetDecl, NodeId, OpSig, PropDecl, TestDecl};

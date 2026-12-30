@@ -27,7 +27,7 @@ use super::qty::{
 use super::sub::sub;
 use super::{
     impl_order_key, is_library_def, is_library_module, module_key, scheme_goal_order_key,
-    DetHashMap, Unsupported,
+    Unsupported,
 };
 
 /// A trait that must hold of a type at a use. `at` is the type as it stands
@@ -103,7 +103,7 @@ fn instantiated_ty_nodes(subst: &crate::types::Subst, ty: &Ty, args: &[Ty]) -> u
         Ty::Con(_, a) | Ty::Tuple(a) if a.is_empty() => return 1,
         _ => {}
     }
-    let mut arg_sizes: Option<super::DetHashMap<u32, u64>> = None;
+    let mut arg_sizes: Option<HashMap<u32, u64>> = None;
     let mut total = 0u64;
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
@@ -111,7 +111,7 @@ fn instantiated_ty_nodes(subst: &crate::types::Subst, ty: &Ty, args: &[Ty]) -> u
         match cur {
             Ty::Gen(i) => {
                 let n = if let Some(arg) = args.get(*i as usize) {
-                    let cache = arg_sizes.get_or_insert_with(super::DetHashMap::default);
+                    let cache = arg_sizes.get_or_insert_with(HashMap::new);
                     if let Some(&cached) = cache.get(i) {
                         cached
                     } else {
@@ -245,7 +245,7 @@ pub struct SchemeGoals {
 #[derive(Clone, Debug, Default)]
 pub struct ScopeBounds {
     entries: Vec<(TraitId, Ty)>,
-    counts: DetHashMap<(TraitId, Ty), usize>,
+    counts: HashMap<(TraitId, Ty), usize>,
 }
 
 impl ScopeBounds {
