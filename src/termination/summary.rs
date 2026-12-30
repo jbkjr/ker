@@ -419,6 +419,60 @@ pub fn allocate_copy(
     Ok((qty, fresh, copy_goals))
 }
 
+/// Build the optional `(source, EdgeWhy::Through)` log entry for one summary
+/// edge when a use site is being recorded.
+fn through_reason(
+    site: Option<(UseId, SourceId)>,
+    from: End,
+    to: End,
+) -> Option<(SourceId, EdgeWhy)> {
+    site.map(|(site, source)| (source, EdgeWhy::Through { site, from, to }))
+}
+
+/// Apply the four non-seed edge lists of a round or solved summary to `fresh`,
+/// sharing the `End`/`Through` mapping across both callers.
+#[allow(clippy::too_many_arguments)]
+fn apply_non_seed_summary_edges(
+    edges: &[(usize, usize)],
+    to_must_finish: &[usize],
+    from_captured: &[(QId, usize)],
+    to_captured: &[(usize, QId)],
+    fresh: &[QId],
+    use_sink: QId,
+    why: EdgeWhy,
+    site: Option<(UseId, SourceId)>,
+    g: &mut Graph,
+) {
+    for &(i, j) in edges {
+        let through = through_reason(site, End::Slot(i as u32), End::Slot(j as u32));
+        g.edge_through(fresh[i], fresh[j], why, through);
+        if g.over_limit() {
+            return;
+        }
+    }
+    for &i in to_must_finish {
+        let through = through_reason(site, End::Slot(i as u32), End::MustFinish);
+        g.edge_through(fresh[i], use_sink, why, through);
+        if g.over_limit() {
+            return;
+        }
+    }
+    for &(cap, j) in from_captured {
+        let through = through_reason(site, End::Around(cap), End::Slot(j as u32));
+        g.edge_through(cap, fresh[j], why, through);
+        if g.over_limit() {
+            return;
+        }
+    }
+    for &(i, cap) in to_captured {
+        let through = through_reason(site, End::Slot(i as u32), End::Around(cap));
+        g.edge_through(fresh[i], cap, why, through);
+        if g.over_limit() {
+            return;
+        }
+    }
+}
+
 /// Apply a callable's round edges to a copy during `close_group`. Reachability
 /// from `MAY_LOOP` is propagated via an unseeded summary edge and recorded in
 /// `summary_seeds` as `(callee_slot, copy_slot)` for the finished-graph seed
@@ -438,53 +492,26 @@ pub(crate) fn apply_round_summary(
         return;
     }
     let why = EdgeWhy::Summary(solved.origin, use_span);
-    let site_source = site.map(|s| g.use_site(s).source);
+    let site_loc = site.map(|s| (s, g.use_site(s).source));
     for &j in &solved.from_may_loop {
-        let through = site.zip(site_source).map(|(site, source)| {
-            (source, EdgeWhy::Through { site, from: End::Loop, to: End::Slot(j as u32) })
-        });
+        let through = through_reason(site_loc, End::Loop, End::Slot(j as u32));
         g.edge_through(QId::MAY_LOOP, fresh[j], why, through);
         summary_seeds.push((callee_slots[j].q, fresh[j]));
         if g.over_limit() {
             return;
         }
     }
-    for &(i, j) in &solved.edges {
-        let through = site.zip(site_source).map(|(site, source)| {
-            (source, EdgeWhy::Through { site, from: End::Slot(i as u32), to: End::Slot(j as u32) })
-        });
-        g.edge_through(fresh[i], fresh[j], why, through);
-        if g.over_limit() {
-            return;
-        }
-    }
-    for &i in &solved.to_must_finish {
-        let through = site.zip(site_source).map(|(site, source)| {
-            (source, EdgeWhy::Through { site, from: End::Slot(i as u32), to: End::MustFinish })
-        });
-        g.edge_through(fresh[i], use_sink, why, through);
-        if g.over_limit() {
-            return;
-        }
-    }
-    for &(cap, j) in &solved.from_captured {
-        let through = site.zip(site_source).map(|(site, source)| {
-            (source, EdgeWhy::Through { site, from: End::Around(cap), to: End::Slot(j as u32) })
-        });
-        g.edge_through(cap, fresh[j], why, through);
-        if g.over_limit() {
-            return;
-        }
-    }
-    for &(i, cap) in &solved.to_captured {
-        let through = site.zip(site_source).map(|(site, source)| {
-            (source, EdgeWhy::Through { site, from: End::Slot(i as u32), to: End::Around(cap) })
-        });
-        g.edge_through(fresh[i], cap, why, through);
-        if g.over_limit() {
-            return;
-        }
-    }
+    apply_non_seed_summary_edges(
+        &solved.edges,
+        &solved.to_must_finish,
+        &solved.from_captured,
+        &solved.to_captured,
+        fresh,
+        use_sink,
+        why,
+        site_loc,
+        g,
+    );
 }
 
 /// Apply a callable's solved summary edges to a previously allocated copy.
@@ -510,9 +537,11 @@ fn apply_summary_edges(
     certified: bool,
     g: &mut Graph,
 ) {
-    if g.over_limit() { return; }
+    if g.over_limit() {
+        return;
+    }
     let why = EdgeWhy::Summary(solved.origin, use_span);
-    let site_source = site.map(|s| g.use_site(s).source);
+    let site_loc = site.map(|s| (s, g.use_site(s).source));
     for &(j, seed) in &solved.from_may_loop {
         // Net: `certified` is only true for a copy of an extern's summary,
         // whose sole seed is `ExternFn`; checking the kind ensures no other
@@ -520,40 +549,23 @@ fn apply_summary_edges(
         if certified && seed.kind == SeedKind::ExternFn {
             continue;
         }
-        let through = site.zip(site_source).map(|(site, source)| {
-            (source, EdgeWhy::Through { site, from: End::Loop, to: End::Slot(j as u32) })
-        });
+        let through = through_reason(site_loc, End::Loop, End::Slot(j as u32));
         g.edge_through(QId::MAY_LOOP, fresh[j], EdgeWhy::Seed(seed), through);
-        if g.over_limit() { return; }
+        if g.over_limit() {
+            return;
+        }
     }
-    for &(i, j) in &solved.edges {
-        let through = site.zip(site_source).map(|(site, source)| {
-            (source, EdgeWhy::Through { site, from: End::Slot(i as u32), to: End::Slot(j as u32) })
-        });
-        g.edge_through(fresh[i], fresh[j], why, through);
-        if g.over_limit() { return; }
-    }
-    for &i in &solved.to_must_finish {
-        let through = site.zip(site_source).map(|(site, source)| {
-            (source, EdgeWhy::Through { site, from: End::Slot(i as u32), to: End::MustFinish })
-        });
-        g.edge_through(fresh[i], use_sink, why, through);
-        if g.over_limit() { return; }
-    }
-    for &(cap, j) in &solved.from_captured {
-        let through = site.zip(site_source).map(|(site, source)| {
-            (source, EdgeWhy::Through { site, from: End::Around(cap), to: End::Slot(j as u32) })
-        });
-        g.edge_through(cap, fresh[j], why, through);
-        if g.over_limit() { return; }
-    }
-    for &(i, cap) in &solved.to_captured {
-        let through = site.zip(site_source).map(|(site, source)| {
-            (source, EdgeWhy::Through { site, from: End::Slot(i as u32), to: End::Around(cap) })
-        });
-        g.edge_through(fresh[i], cap, why, through);
-        if g.over_limit() { return; }
-    }
+    apply_non_seed_summary_edges(
+        &solved.edges,
+        &solved.to_must_finish,
+        &solved.from_captured,
+        &solved.to_captured,
+        fresh,
+        use_sink,
+        why,
+        site_loc,
+        g,
+    );
 }
 
 /// Build `(param_idx, kind)` pairs and `QArgs` for the quantified variables of

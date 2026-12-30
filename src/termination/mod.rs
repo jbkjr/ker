@@ -823,14 +823,7 @@ fn check_with_budget_body(
     }
 
     if !budget.record_ways() {
-        out.objections.sort_by(|a, b| {
-            (a.owner_source, a.owner_span.start, a.owner_span.end, a.owner_name()).cmp(&(
-                b.owner_source,
-                b.owner_span.start,
-                b.owner_span.end,
-                b.owner_name(),
-            ))
-        });
+        out.objections.sort_by(|a, b| objection_sort_key(a).cmp(&objection_sort_key(b)));
         return (out, had_way_state);
     }
 
@@ -838,9 +831,7 @@ fn check_with_budget_body(
         let ways_state = ways.expect("way state must exist when way recording is enabled");
         let mut explainer = Explainer::new(r, sources, &ways_state.solved_summaries, budget);
         let mut ways_by_idx: Vec<Vec<Step>> = vec![Vec::new(); out.objections.len()];
-        let mut pw_by_idx: Vec<Option<usize>> = vec![None; out.objections.len()];
-        for (pi, pw) in ways_state.pending_ways.iter().enumerate() {
-            pw_by_idx[pw.obj_index] = Some(pi);
+        for pw in &ways_state.pending_ways {
             ways_by_idx[pw.obj_index] = explainer.explain(pw);
             if budget.over_limit() {
                 return (
@@ -855,15 +846,13 @@ fn check_with_budget_body(
         }
         let mut order: Vec<usize> = (0..out.objections.len()).collect();
         order.sort_by(|&ia, &ib| {
-            let (a, b) = (&out.objections[ia], &out.objections[ib]);
-            (a.owner_source, a.owner_span.start, a.owner_span.end, a.owner_name()).cmp(&(
-                b.owner_source,
-                b.owner_span.start,
-                b.owner_span.end,
-                b.owner_name(),
-            ))
+            objection_sort_key(&out.objections[ia]).cmp(&objection_sort_key(&out.objections[ib]))
         });
         if let Some(buf) = dump_edges {
+            let mut pw_by_idx: Vec<Option<usize>> = vec![None; out.objections.len()];
+            for (pi, pw) in ways_state.pending_ways.iter().enumerate() {
+                pw_by_idx[pw.obj_index] = Some(pi);
+            }
             explainer.dump_graphs(buf);
             for (sorted_idx, &orig_idx) in order.iter().enumerate() {
                 if let Some(pi) = pw_by_idx[orig_idx] {
@@ -888,6 +877,12 @@ fn check_with_budget_body(
     }
 
     (out, had_way_state)
+}
+
+/// Sort key for ordering [`Objection`] entries consistently across flag-off
+/// and flag-on runs.
+fn objection_sort_key(o: &Objection) -> (SourceId, usize, usize, &str) {
+    (o.owner_source, o.owner_span.start, o.owner_span.end, o.owner_name())
 }
 
 /// The contract clauses of the walked functions and the invariants of the
