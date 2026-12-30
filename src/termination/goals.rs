@@ -1316,7 +1316,7 @@ pub fn read_impl_assoc(
         from_two_decls: false,
     };
     let q_assoc = qualify_ty(assoc_ty, Some(wassoc), &mut ctx, g)?;
-    Ok((q_assoc, identity(assoc_ty)))
+    Ok((q_assoc, ctx.recorded(assoc_ty)))
 }
 
 /// Extract `(template_ty, at_args)` from a goal's type and qualified nodes so
