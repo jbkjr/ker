@@ -12182,7 +12182,7 @@ fn main() { throw(W(one)) }
     }
 
     // A thrown data type whose field carries a `Show` impl with a marked head
-    // reports `derived_fn_instance` on `main`.
+    // follows derived `Display` into its field and objects on `main`.
     let nested_show = "\
 type W[a] = W(a)
 type Outer = Outer(W[() -> Int])
@@ -12192,12 +12192,7 @@ impl Show[W[total () -> Int]] {
 pub fn one() -> Int { 1 }
 fn main() { throw(Outer(W(one))) }
 ";
-    let (_, s) = check_labels_off(nested_show);
-    assert!(s.objections.is_empty(), "expected unsupported report, got {s:?}");
-    assert!(
-        s.unsupported.iter().any(|u| u.kind == "derived_fn_instance" && u.line == 7),
-        "expected derived_fn_instance at main line 7, got {s:?}"
-    );
+    assert_objection(nested_show, &["main"], Some(SeedKind::WrittenFn));
 
     // A thrown value carrying a function with no `Display` or `Show` impl at
     // all (structural printing) reports rather than accepting.
