@@ -11838,11 +11838,11 @@ fn allocation_budget_charges_nodes_edges_and_queued_goals() {
     assert_eq!(stop_node.unsupported, vec![Unsupported::new("too_large", 1)]);
 
     // Edges: a closed `total fn` adds one edge (`own -> sink`) and one forward
-    // search edge walk over the plain function; duplicate edge requests charge
-    // both the request and the existing neighbor scan on `Graph`.
+    // search edge walk over the plain function; every edge request (new or
+    // duplicate) charges one unit flat.
     let (_, closed_res, closed_u) = units_of("total fn closed() -> Int { 1 }\n");
     assert!(closed_res.is_accepted() && closed_u == plain_u + 2, "plain={plain_u} closed={closed_u}");
-    let mut g = Graph::with_budget(Budget::new(5));
+    let mut g = Graph::with_budget(Budget::new(4));
     let (a, b) = (g.fresh(), g.fresh());
     assert!(g.edge(a, b, EdgeWhy::Call(Span::DUMMY)));
     assert!(!g.edge(a, b, EdgeWhy::Call(Span::DUMMY)));
@@ -12153,7 +12153,7 @@ fn g(k: Int, c: Bool, x: P4) -> P4 {
     );
     assert!(full.is_accepted(), "{full:?}");
 
-    let between = 33_500u64;
+    let between = 25_000u64;
     assert!(
         full_budget.used() > between,
         "expected solver announcements to push units past {between}, got {}",
@@ -12443,6 +12443,107 @@ fn nesting_depth_scales_linearly_in_units_and_ancestry_table() {
     let u100 = run_units(100);
     let u300 = run_units(300);
     assert!(u300 <= 4 * u100, "units grew faster than depth: u100={u100} u300={u300}");
+}
+
+#[test]
+fn duplicate_edge_charges_flat_unit_independent_of_order() {
+    use ker::span::Span;
+    use ker::termination::graph::{EdgeWhy, Graph};
+
+    // One edge requested twice costs two units and is stored once.
+    let mut g = Graph::new();
+    let (a, b) = (g.fresh(), g.fresh());
+    let before = g.budget().used();
+    assert!(g.edge(a, b, EdgeWhy::Call(Span::DUMMY)));
+    assert!(!g.edge(a, b, EdgeWhy::Call(Span::DUMMY)));
+    assert_eq!(g.budget().used() - before, 2);
+    assert_eq!(g.edge_count(), 1);
+
+    // Requesting a duplicate after other edges from the same node costs the
+    // same regardless of which order the edges arrive in.
+    let mut g1 = Graph::new();
+    let (x1, y1, z1) = (g1.fresh(), g1.fresh(), g1.fresh());
+    let b1 = g1.budget().used();
+    assert!(g1.edge(x1, y1, EdgeWhy::Call(Span::DUMMY)));
+    assert!(g1.edge(x1, z1, EdgeWhy::Call(Span::DUMMY)));
+    assert!(!g1.edge(x1, y1, EdgeWhy::Call(Span::DUMMY)));
+    assert!(!g1.edge(x1, z1, EdgeWhy::Call(Span::DUMMY)));
+
+    let mut g2 = Graph::new();
+    let (x2, y2, z2) = (g2.fresh(), g2.fresh(), g2.fresh());
+    let b2 = g2.budget().used();
+    assert!(g2.edge(x2, z2, EdgeWhy::Call(Span::DUMMY)));
+    assert!(g2.edge(x2, y2, EdgeWhy::Call(Span::DUMMY)));
+    assert!(!g2.edge(x2, y2, EdgeWhy::Call(Span::DUMMY)));
+    assert!(!g2.edge(x2, z2, EdgeWhy::Call(Span::DUMMY)));
+
+    assert_eq!(g1.budget().used() - b1, 4);
+    assert_eq!(g2.budget().used() - b2, 4);
+    assert_eq!(g1.edge_count(), 2);
+    assert_eq!(g2.edge_count(), 2);
+}
+
+#[test]
+fn units_equal_across_definition_and_handler_clause_orders() {
+    let units_of = |src: &str| -> u64 {
+        let front = driver::load("order.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, b) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "{res:?}");
+        b.used
+    };
+
+    // Three definition orders for a nested-callable program.
+    let n_feed = "fn feed(f: () -> Int, k: (() -> Int) -> Int) -> Int { k(f) }\n";
+    let n_id = "fn id(f: () -> Int) -> () -> Int { f }\n";
+    let n_run = "\
+fn run(f0: () -> Int) -> Int {
+  with f1 <- feed(id(f0))
+  with f2 <- feed(id(f1))
+  with f3 <- feed(id(f2))
+  f3()
+}
+";
+    let nu0 = units_of(&format!("{n_feed}{n_id}{n_run}"));
+    let nu1 = units_of(&format!("{n_run}{n_feed}{n_id}"));
+    let nu2 = units_of(&format!("{n_id}{n_run}{n_feed}"));
+    assert_eq!((nu0, nu1), (nu0, nu2), "nesting def order: {nu0} {nu1} {nu2}");
+
+    // Three definition orders for a function-bearing compound program.
+    let c_mk = "fn mk(f: () -> Int) -> { a: () -> Int, b: (Int, () -> Int) } { { a: f, b: (1, f) } }\n";
+    let c_use = "fn use_rec(r: { a: () -> Int, b: (Int, () -> Int) }) -> Int { (r.a)() + (r.b.1)() }\n";
+    let c_top = "fn top() -> Int { let r = mk(fn() { 1 }); use_rec(r) }\n";
+    let cu0 = units_of(&format!("{c_mk}{c_use}{c_top}"));
+    let cu1 = units_of(&format!("{c_top}{c_mk}{c_use}"));
+    let cu2 = units_of(&format!("{c_use}{c_top}{c_mk}"));
+    assert_eq!((cu0, cu1), (cu0, cu2), "compound def order: {cu0} {cu1} {cu2}");
+
+    // Three orders of clauses in one `handle` where each clause asks for the
+    // same edges more than once (via `resume` and a shared local function).
+    let h_pre = "\
+effect E {
+  multi op1(x: Int) -> Int
+  multi op2(x: Int) -> Int
+  multi op3(x: Int) -> Int
+}
+fn use_e() -> Int ! {E} {
+  let a = op1(1)
+  let b = op2(a)
+  op3(b)
+}
+fn run(f: () -> Int) -> Int {
+  handle use_e() {
+";
+    let c1 = "    op1(x) => { let _ = f(); let a = resume(x); resume(a) }\n";
+    let c2 = "    op2(x) => { let _ = f(); let _ = f(); resume(x) }\n";
+    let c3 = "    op3(x) => { let a = resume(x); let _ = f(); resume(a) }\n";
+    let h_post = "  }\n}\n";
+    let hu0 = units_of(&format!("{h_pre}{c1}{c2}{c3}{h_post}"));
+    let hu1 = units_of(&format!("{h_pre}{c2}{c3}{c1}{h_post}"));
+    let hu2 = units_of(&format!("{h_pre}{c3}{c1}{c2}{h_post}"));
+    assert_eq!((hu0, hu1), (hu0, hu2), "handler clause order: {hu0} {hu1} {hu2}");
 }
 
 #[test]

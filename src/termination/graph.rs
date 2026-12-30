@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::NodeId;
@@ -128,9 +128,7 @@ struct BudgetInner {
 /// 1. **Charged (1 unit each):**
 ///    - allocating a graph node other than each graph's two sentinel slots
 ///      `FINISHES` and `MAY_LOOP` ([`Graph::fresh`]),
-///    - requesting an edge ([`Graph::edge`], including [`Graph::seed`]) and
-///      scanning existing neighbors in `out`/`into` while checking for
-///      duplicates,
+///    - requesting an edge ([`Graph::edge`], including [`Graph::seed`]),
 ///    - looking along an edge during a graph walk: each neighbor scanned in
 ///      [`Search::run`], each search notified in `Searches::announce`, and
 ///      each out-edge scanned from a queued node in [`LoopReach::catch_up`],
@@ -204,6 +202,8 @@ pub struct Graph {
     /// Sources and numbers of the edges entering each node, in ascending order
     /// of their numbers.
     into: Vec<Vec<(QId, usize)>>,
+    /// Deduplication set for `(from, to)` pairs; never iterated.
+    edge_set: HashSet<(QId, QId)>,
     /// Shared allocation budget for the pass run.
     budget: Budget,
 }
@@ -219,7 +219,13 @@ impl Graph {
 
     pub fn with_budget(budget: Budget) -> Self {
         // Reserve node 0 (FINISHES) and node 1 (MAY_LOOP).
-        Self { edges: Vec::new(), out: vec![Vec::new(); 2], into: vec![Vec::new(); 2], budget }
+        Self {
+            edges: Vec::new(),
+            out: vec![Vec::new(); 2],
+            into: vec![Vec::new(); 2],
+            edge_set: HashSet::new(),
+            budget,
+        }
     }
 
     pub fn budget(&self) -> &Budget { &self.budget }
@@ -249,44 +255,11 @@ impl Graph {
         if from == QId::FINISHES || to == QId::FINISHES || from == to {
             return false;
         }
-        // Look for the edge at whichever end has fewer: one node can have an
-        // edge to or from nearly every other. Charge each existing neighbor
-        // checked so dense graphs cannot scan adjacency lists uncharged.
-        let out = &mut self.out[from.index()];
-        let into = &mut self.into[to.index()];
-        let used = self.budget.used();
-        let limit = self.budget.limit();
-        let rem = limit.saturating_sub(used);
-        let known = if out.len() <= into.len() {
-            let check_len = out.len().min(rem as usize);
-            if let Some(pos) = out[..check_len].iter().position(|&dst| dst == to) {
-                self.budget.set_used(used + pos as u64 + 1);
-                true
-            } else if (out.len() as u64) > rem {
-                self.budget.set_used(limit.saturating_add(1));
-                return false;
-            } else {
-                self.budget.set_used(used + out.len() as u64);
-                false
-            }
-        } else {
-            let check_len = into.len().min(rem as usize);
-            if let Some(pos) = into[..check_len].iter().position(|&(src, _)| src == from) {
-                self.budget.set_used(used + pos as u64 + 1);
-                true
-            } else if (into.len() as u64) > rem {
-                self.budget.set_used(limit.saturating_add(1));
-                return false;
-            } else {
-                self.budget.set_used(used + into.len() as u64);
-                false
-            }
-        };
-        if known {
+        if !self.edge_set.insert((from, to)) {
             return false;
         }
-        out.push(to);
-        into.push((from, self.edges.len()));
+        self.out[from.index()].push(to);
+        self.into[to.index()].push((from, self.edges.len()));
         self.edges.push((from, to, why));
         true
     }
