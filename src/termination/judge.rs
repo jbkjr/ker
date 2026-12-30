@@ -105,6 +105,16 @@ impl OwnerKind {
     }
 }
 
+/// One step along the shortest way from a loop seed to a must-finish target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub word: &'static str,
+    pub source: SourceId,
+    pub span: Span,
+    pub from: (usize, QId),
+    pub to: (usize, QId),
+}
+
 /// An objection found by the termination pass: a must-finish owner reached by
 /// a `MayLoop` seed.
 #[derive(Clone, Debug, PartialEq, Eq)]

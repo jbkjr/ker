@@ -18495,3 +18495,560 @@ fn enclosing_handler_scope_walk_scales_across_clauses_and_depth() {
         "units grew faster than size: small={small}, large={large}"
     );
 }
+
+fn check_single_way(
+    src: &str,
+) -> (
+    ker::driver::Checked,
+    ker::termination::judge::Objection,
+    Vec<ker::termination::judge::Step>,
+    Vec<String>,
+) {
+    let front = driver::load("test.ker", src, &driver::no_loader);
+    let c = driver::check_labels_off(front);
+    assert!(c.ok(), "expected labels-off inference to succeed for:\n{src}\n{}", c.render());
+    let s = termination::check_with_ways(&c.resolved, &c.typed, &c.sources, true);
+    assert!(s.unsupported.is_empty(), "unexpected unsupported for:\n{src}\ngot {:?}", s.unsupported);
+    assert_eq!(s.objections.len(), 1, "expected 1 objection for:\n{src}\ngot {:?}", s.objections);
+    assert_eq!(s.ways.len(), 1, "expected 1 way for:\n{src}");
+    let obj = s.objections[0].clone();
+    let way = s.ways[0].clone();
+    assert!(!way.is_empty(), "expected non-empty way for:\n{src}");
+    assert_eq!(obj.seed.kind.as_str(), way[0].word, "seed kind != first step for:\n{src}");
+    let first_line = c.sources.get(way[0].source).line(way[0].span.start);
+    assert_eq!(obj.seed_line, first_line, "seed_line != first step line for:\n{src}");
+    let lines = way
+        .iter()
+        .map(|st| {
+            let lc = c.sources.get(st.source).line_col(st.span.start);
+            format!("{}:{} {}", lc.line, lc.col, st.word)
+        })
+        .collect();
+    (c, obj, way, lines)
+}
+
+#[test]
+fn ways_match_expected_steps_for_each_edge_reason() {
+    let spin = "fn spin() -> Int { while false {}; 1 }\n";
+    let cases: Vec<(&str, String, &[&str])> = vec![
+        (
+            "call_chain_assert",
+            "\
+fn low(n: Int) -> Bool { while false {}; n > 0 }
+fn mid(n: Int) -> Bool { low(n) }
+fn f(n: Int) -> Int { assert mid(n); n }
+"
+            .to_string(),
+            &["1:26 while", "2:26 out of", "2:26 runs", "3:30 out of", "3:30 runs"],
+        ),
+        (
+            "handed_closure_to_assert",
+            "\
+fn f(k) -> Int { assert k() == 1; 2 }
+fn mid(k) -> Int { f(k) }
+fn h() -> Int { mid(fn() { while false {}; 1 }) }
+"
+            .to_string(),
+            &[
+                "3:28 while",
+                "3:21 out of",
+                "3:21 handed over",
+                "3:17 into",
+                "2:22 handed over",
+                "2:20 into",
+                "1:25 runs",
+                "1:25 must finish",
+                "2:20 out of",
+                "3:17 out of",
+            ],
+        ),
+        (
+            "ensures_calling_result",
+            "fn f() spec ensures result() == 1 { fn() { while false {}; 1 } }\n".to_string(),
+            &["1:44 while", "1:37 out of", "1:35 given back", "1:21 runs"],
+        ),
+        (
+            "early_return",
+            format!("{spin}fn pass(b) {{ if b {{ return spin }}; fn() {{ 1 }} }}\ntotal fn go() -> Int {{ pass(true)() }}\n"),
+            &["1:20 while", "2:28 out of", "2:21 returned", "3:24 out of", "3:24 runs"],
+        ),
+        (
+            "var_assign",
+            format!("{spin}total fn go() -> Int {{\n    var f = fn() {{ 1 }}\n    f = spin\n    f()\n}}\n"),
+            &["1:20 while", "4:9 out of", "4:5 assigned", "5:5 runs"],
+        ),
+        (
+            "var_init",
+            format!("{spin}total fn go() -> Int {{\n    var f = spin\n    f()\n}}\n"),
+            &["1:20 while", "3:13 out of", "3:5 first value of a var", "4:5 runs"],
+        ),
+        (
+            "choice_if",
+            format!("{spin}total fn go(b: Bool) -> Int {{ let f = if b {{ spin }} else {{ fn() {{ 1 }} }}; f() }}\n"),
+            &["1:20 while", "2:46 out of", "2:39 one of the choices", "2:74 runs"],
+        ),
+        (
+            "record_update",
+            format!("{spin}total fn go() -> Int {{ let r = {{ f: spin, n: 1 }}; let s = {{ ..r, n: 2 }}; (s.f)() }}\n"),
+            &["1:20 while", "2:37 out of", "2:63 part of an update", "2:74 runs"],
+        ),
+        (
+            "array_elem",
+            "\
+fn swap(f: Array[total () -> Int]) -> Int { 1 }
+fn spin() -> Int { while false {}; 1 }
+fn go() -> Int { swap([spin]) }
+"
+            .to_string(),
+            &[
+                "2:20 while",
+                "3:24 out of",
+                "3:24 put in an array",
+                "3:23 handed over",
+                "3:18 into",
+                "1:9 must finish by its written type",
+                "3:18 out of",
+            ],
+        ),
+        (
+            "struct_field_init",
+            "\
+struct Job { run: total () -> Int }
+fn spin() -> Int { while false {}; 1 }
+fn go() -> Job { Job { run: spin } }
+"
+            .to_string(),
+            &["2:20 while", "3:29 out of", "3:29 put in a field", "1:8 must finish by its written type"],
+        ),
+        (
+            "handle_resume",
+            "\
+effect Asc { ctl asc() -> Int }
+fn go() -> Int { handle { while false {}; asc() } { asc() => { total fn t() -> Int { resume(1) }; t() } } }
+"
+            .to_string(),
+            &["2:27 while", "2:25 in a part of a handle", "2:18 resumed", "2:86 runs"],
+        ),
+        (
+            "handle_finally",
+            format!("{spin}effect Ask {{ ctl ask() -> Int }}\ntotal fn go() -> Int {{ handle {{ ask() }} {{ ask() => resume(1), finally => {{ let _ = spin() }} }} }}\n"),
+            &["1:20 while", "3:84 out of", "3:84 runs", "3:63 in a part of a handle", "3:24 run by a handle"],
+        ),
+        (
+            "effect_label_link",
+            "\
+effect Give[a] { give() -> a }
+fn spin() -> Int { while false {}; 1 }
+total fn act() -> Int ! {Give[total () -> Int]} { let f = give(); f() }
+fn go() -> Int { handle { act() } { give() => resume(spin) } }
+"
+            .to_string(),
+            &[
+                "2:20 while",
+                "4:54 out of",
+                "4:54 handed over",
+                "4:27 through an effect",
+                "4:27 into",
+                "3:25 must finish by its written type",
+                "4:27 out of",
+            ],
+        ),
+        (
+            "written_annotation",
+            format!("{spin}total fn go() -> Int {{ let g: total () -> Int = spin; 1 }}\n"),
+            &["1:20 while", "2:24 out of", "2:24 held to a written type", "2:31 must finish by its written type"],
+        ),
+        (
+            "recursion_seed",
+            "\
+fn count(n: Int, k) -> Int { if n <= 0 { k() } else { count(n - 1, k) } }
+total fn go() -> Int { count(2, fn() { 1 }) }
+"
+            .to_string(),
+            &["1:55 recursion", "2:24 out of", "2:24 runs"],
+        ),
+        (
+            "written_fn_field",
+            format!("{spin}struct Box {{ run: () -> Int, n: Int }}\ntotal fn go() -> Int {{ let b = Box {{ run: spin, n: 1 }}; let c = Box {{ ..b, n: 2 }}; (c.run)() }}\n"),
+            &["2:8 written_fn", "3:84 runs"],
+        ),
+        (
+            "trait_method_seed",
+            "\
+trait Pick[a] { fn pick(x: a) -> Int }
+fn use_it(x: a) -> Int where Pick[a] { pick(x) }
+total fn go(x: a) -> Int where Pick[a] { use_it(x) }
+"
+            .to_string(),
+            &["1:20 trait_method", "2:40 out of", "2:40 runs", "3:42 out of", "3:42 runs"],
+        ),
+        (
+            "impl_method_declared_total",
+            "\
+trait Pick[a] { total fn pick(x: a) -> Int }
+impl Pick[Int] { fn pick(x) { while false {}; x } }
+"
+            .to_string(),
+            &["2:31 while"],
+        ),
+        (
+            "impl_method_declared_total_return",
+            format!("{spin}trait Pick[a] {{ fn pick(x: a) -> total () -> Int }}\nimpl Pick[Int] {{ fn pick(x) {{ spin }} }}\n"),
+            &[
+                "1:20 while",
+                "3:31 out of",
+                "3:29 given back",
+                "3:21 out of",
+                "3:21 held to a written type",
+                "2:34 must finish by its written type",
+            ],
+        ),
+        (
+            "dict_val",
+            format!("{spin}total fn go() -> Int {{ let d: Dict[String, total () -> Int] = [\"k\": spin]; 1 }}\n"),
+            &[
+                "1:20 while",
+                "2:69 out of",
+                "2:69 put in a dictionary",
+                "2:24 held to a written type",
+                "2:31 must finish by its written type",
+            ],
+        ),
+        (
+            "struct_update_generic",
+            format!("{spin}struct Box[a] {{ run: a, n: Int }}\ntotal fn go() -> Int {{ let b = Box {{ run: spin, n: 1 }}; let c = Box {{ ..b, n: 2 }}; (c.run)() }}\n"),
+            &["1:20 while", "3:43 out of", "3:43 put in a field", "3:73 part of an update", "3:84 runs"],
+        ),
+    ];
+
+    for (name, src, want) in cases {
+        let (_, _, _, got) = check_single_way(&src);
+        let want: Vec<String> = want.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(got, want, "way mismatch for {name}:\n{src}");
+    }
+
+    // Verify `EdgeWhy::DictKey` ("a key") directly on a small graph.
+    {
+        use ker::span::{SourceId, Span};
+        use ker::termination::explain::{Explainer, PendingWay};
+        use ker::termination::graph::{Budget, EdgeWhy, Graph, SeedInfo, SeedKind};
+        use ker::termination::solve::{NestedSinks, Solved};
+        use std::collections::HashMap;
+        use std::rc::Rc;
+
+        let (c, _) = check_labels_off("total fn go() -> Int { 1 }\n");
+        let entry = c.resolved.modules[c.resolved.entry_module()].source;
+        let budget = Budget::with_byte_limits_and_ways(u64::MAX, u64::MAX, u64::MAX, true);
+        let mut g = Graph::with_budget(budget.clone());
+        g.set_source(entry);
+        let k = g.fresh();
+        let sink = g.fresh();
+        let seed = SeedInfo { kind: SeedKind::While, source: entry, span: Span::new(0, 5) };
+        g.seed(k, seed);
+        g.edge(k, sink, EdgeWhy::DictKey(Span::new(6, 10)));
+        let solved = Rc::new(Solved {
+            id: 0,
+            sinks: NestedSinks::new(&[(None, sink)], g.len() as usize),
+            slots: vec![vec![]],
+            graph: g,
+        });
+        let summaries = HashMap::new();
+        let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
+        let way = ex.explain(&PendingWay { obj_index: 0, target: sink, seed, solved });
+        assert_eq!(way.iter().map(|s| s.word).collect::<Vec<_>>(), vec!["while", "a key"]);
+        assert_eq!(way[1].source, SourceId(entry.0));
+    }
+
+    // Other seed kinds as first steps: kind and length.
+    let seed_cases: &[(&str, SeedKind, usize)] = &[
+        (
+            "effect Asc { ctl asc() -> Int }\ntotal fn go() -> Int { handle { asc() } { asc() => { let j = fn() { resume(1) }; j() } } }\n",
+            SeedKind::OneShotClosure,
+            7,
+        ),
+        (
+            "effect Asc { ctl asc() -> Int }\ntype Neg = Neg((Neg) -> Int)\nfn go() -> Int { handle { let n = Neg(fn(m) { 1 }); let r = match n { Neg(f) => f(n) }; asc() + r } { asc() => { total fn t() -> Int { resume(1) }; t() } } }\n",
+            SeedKind::NegativeType,
+            4,
+        ),
+        (
+            "effect Src { ctl next() -> (() -> Int ! Src) }\ntotal fn go() -> Int { handle { 1 } { next() => resume(fn() { 2 }) } }\n",
+            SeedKind::SelfRefEffect,
+            1,
+        ),
+        (
+            "pub fn ok(n: Int) -> Bool { n > 0 }\nfn f(n: Int) -> Int { assert ok(n); 1 }\n",
+            SeedKind::PubFn,
+            3,
+        ),
+        (
+            "fn f(n: Int) -> Int { fn low(m: Int) -> Bool { while false {}; m > 0 }; fn g(m: Int) -> Int spec requires low(m) { m }; g(n) }\n",
+            SeedKind::LocalFn,
+            3,
+        ),
+        (
+            "trait Run[a] { total fn run(x: a) -> Int }\nimpl Run[Int] { total fn run(x) -> Int ! {Diverge} { x } }\n",
+            SeedKind::WrittenDiverge,
+            1,
+        ),
+    ];
+    for &(src, want_kind, want_len) in seed_cases {
+        let (_, obj, way, _) = check_single_way(src);
+        assert_eq!(obj.seed.kind, want_kind, "seed kind for:\n{src}");
+        assert_eq!(way.len(), want_len, "way length for:\n{src}\nway: {way:?}");
+    }
+}
+
+#[test]
+fn way_picks_fewest_expanded_steps_to_named_loop() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+fn mid() -> Int { spin() }
+total fn go() -> Int { mid() + spin() }
+";
+    let (_, obj, _, lines) = check_single_way(src);
+    assert_eq!(obj.seed_line, 1);
+    assert_eq!(lines, ["1:20 while", "3:32 out of", "3:32 runs"]);
+}
+
+#[test]
+fn way_explains_the_loop_named_by_the_judge() {
+    // The judge names line 1 (`far`, equal unexpanded distance to `near` and
+    // written first); explanation must follow the named loop on line 1 rather
+    // than switching to line 3 (`near`).
+    let src = "\
+fn far() -> Int { while false {}; 1 }
+fn mid() -> Int { far() }
+fn near() -> Int { while false {}; 2 }
+total fn go() -> Int { mid() + near() }
+";
+    let (_, obj, _, lines) = check_single_way(src);
+    assert_eq!(obj.seed_line, 1);
+    assert_eq!(
+        lines,
+        ["1:19 while", "2:19 out of", "2:19 runs", "4:24 out of", "4:24 runs"]
+    );
+}
+
+#[test]
+fn way_breaks_equal_length_ties_by_last_step_and_earlier_steps() {
+    // Two equal-length ways to the same loop: last step decides, opposite to
+    // parameter order.
+    let src_za = "\
+fn both(a, z) { z(); a(); 0 }
+fn spin() { while false {}; 1 }
+total fn go() -> Int { both(spin, spin) }
+";
+    let (c_za, _, way_za, _) = check_single_way(src_za);
+    let last_arg_za = c_za.sources.get(way_za[4].source).slice(way_za[4].span);
+    assert_eq!(last_arg_za, "z()");
+
+    let src_az = src_za.replace("z(); a();", "a(); z();");
+    let (c_az, _, way_az, _) = check_single_way(&src_az);
+    let last_arg_az = c_az.sources.get(way_az[4].source).slice(way_az[4].span);
+    assert_eq!(last_arg_az, "a()");
+
+    // Equal last two steps (`runs` and `one of the choices`): earlier `out of`
+    // step decides (`if b { f2 } else { f1 }` chooses the branch earlier in `go`).
+    let src_earlier = "\
+fn spin() -> Int { while false {}; 1 }
+fn f1() -> Int { spin() }
+fn f2() -> Int { spin() }
+total fn go(b: Bool) -> Int {
+    let f = if b { f2 } else { f1 }
+    f()
+}
+";
+    let (c_e1, _, way_e1, _) = check_single_way(src_earlier);
+    assert_eq!(c_e1.sources.get(way_e1[3].source).slice(way_e1[3].span), "f2");
+    let src_earlier_swapped = src_earlier.replace("{ f2 } else { f1 }", "{ f1 } else { f2 }");
+    let (c_e2, _, way_e2, _) = check_single_way(&src_earlier_swapped);
+    assert_eq!(c_e2.sources.get(way_e2[3].source).slice(way_e2[3].span), "f1");
+
+    // Equal-length ways to the same loop whose last steps stand in different
+    // definitions: definition qualified name (`Box` < `go`) decides even when
+    // `Box` sits at a larger offset inside its definition than `f()` in `go`.
+    let def_box =
+        "struct                                              Box { f: total () -> Int }\n";
+    let def_mid = "fn mid() -> Int { while false {}; 1 }\n";
+    let def_go = "fn go() -> Box { let g: total () -> Int = mid; Box { f: mid } }\n";
+    for src in [
+        format!("{def_box}{def_mid}{def_go}"),
+        format!("{def_go}{def_mid}{def_box}"),
+        format!("{def_mid}{def_go}{def_box}"),
+    ] {
+        let (_, _, way, _) = check_single_way(&src);
+        assert_eq!(way.len(), 4, "expected 4 steps:\n{src}");
+        assert_eq!(way.last().unwrap().word, "must finish by its written type", "src:\n{src}");
+        assert_eq!(way[2].word, "put in a field", "expected Box path to beat go path:\n{src}");
+    }
+}
+
+#[test]
+fn step_after_closed_inner_def_belongs_to_enclosing_def() {
+    // Both paths reach the same loop (`s1`, 6 steps): one ends at `B.run`
+    // (`struct B`), the other at `type Out = total () -> Int` inside `impl A[Int]`.
+    // Placing `type Out` after `fn m` must still attribute it to `impl A[Int]`,
+    // not to the already-closed inner `fn m`.
+    let head = "\
+trait A[a] { type Out; fn m(x: a) -> Out }
+struct B { run: total () -> Int }
+fn s1() -> Int { while false {}; 1 }
+fn w() { s1 }
+";
+    let before = format!(
+        "{head}impl A[Int] {{\n    type Out = total () -> Int\n    fn m(x) {{ let _ = B {{ run: w() }}; s1 }}\n}}\n"
+    );
+    let after = format!(
+        "{head}impl A[Int] {{\n    fn m(x) {{ let _ = B {{ run: w() }}; s1 }}\n    type Out = total () -> Int\n}}\n"
+    );
+    let step_texts = |src: &str| -> (usize, Vec<(&'static str, String)>) {
+        let (c, obj, way, _) = check_single_way(src);
+        let texts = way
+            .iter()
+            .map(|st| (st.word, c.sources.get(st.source).slice(st.span).to_string()))
+            .collect();
+        (obj.seed_line, texts)
+    };
+    let (line_before, way_before) = step_texts(&before);
+    let (line_after, way_after) = step_texts(&after);
+    assert_eq!(line_before, 3);
+    assert_eq!(line_after, 3);
+    assert_eq!(way_before, way_after);
+}
+
+#[test]
+fn way_considers_every_reason_for_a_repeated_edge() {
+    use ker::span::Span;
+    use ker::termination::explain::{Explainer, PendingWay};
+    use ker::termination::graph::{Budget, EdgeWhy, Graph, SeedInfo, SeedKind};
+    use ker::termination::solve::{NestedSinks, Solved};
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    // A second reason for an existing `(from, to)` pair returns false, does not
+    // grow `edge_count`, stays visible to `all_edges` when way recording is on,
+    // and can win tie-breaking over the first reason when its step key is smaller.
+    let (c, _) = check_labels_off("total fn go() -> Int { 1 }\n");
+    let entry = c.resolved.modules[c.resolved.entry_module()].source;
+    let budget = Budget::with_byte_limits_and_ways(u64::MAX, u64::MAX, u64::MAX, true);
+    let mut g = Graph::with_budget(budget.clone());
+    g.set_source(entry);
+    let a = g.fresh();
+    let b = g.fresh();
+    let seed = SeedInfo { kind: SeedKind::While, source: entry, span: Span::new(0, 5) };
+    g.seed(a, seed);
+    assert!(g.edge(a, b, EdgeWhy::Call(Span::new(10, 12))));
+    assert!(!g.edge(a, b, EdgeWhy::Arg(Span::new(1, 2))));
+    assert_eq!(g.edge_count(), 2);
+    let edges: Vec<_> = g.all_edges().collect();
+    assert_eq!(edges.len(), 3);
+    let solved = Rc::new(Solved {
+        id: 0,
+        sinks: NestedSinks::new(&[(None, b)], g.len() as usize),
+        slots: vec![vec![]],
+        graph: g,
+    });
+    let summaries = HashMap::new();
+    let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
+    let way = ex.explain(&PendingWay { obj_index: 0, target: b, seed, solved });
+    assert_eq!(way.len(), 2);
+    assert_eq!(way[1].word, "handed over");
+}
+
+#[test]
+fn way_records_source_file_for_step_in_another_file() {
+    let src = "\
+use std::cli
+total fn go() -> Int { cli::with_args([\"a\"], fn() { 1 }) }
+";
+    let (c, obj, way, _) = check_single_way(src);
+    let entry = c.resolved.modules[c.resolved.entry_module()].source;
+    assert_ne!(way[0].source, entry);
+    assert_eq!(obj.seed.kind, SeedKind::PubFn);
+    let lib_line = c.sources.get(way[0].source).line(way[0].span.start);
+    assert_eq!(obj.seed_line, lib_line);
+
+    // A written mark declared in another module gets that module's `SourceId`
+    // via `edge_in`, even though the enclosing graph's current file is `main`.
+    let dir = std::env::temp_dir().join(format!("ker_way_edge_in_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let helper_path = dir.join("helper.ker");
+    let main_path = dir.join("main.ker");
+    std::fs::write(&helper_path, "pub struct Job { run: total () -> Int }\n").expect("write helper");
+    std::fs::write(
+        &main_path,
+        "\
+use helper
+fn spin() -> Int { while false {}; 1 }
+fn go() -> helper::Job { helper::Job { run: spin } }
+",
+    )
+    .expect("write main");
+    let front = ker::driver::load_path(&main_path).expect("load multi-file program");
+    let _ = std::fs::remove_dir_all(&dir);
+    let c2 = ker::driver::check_labels_off(front);
+    assert!(c2.ok(), "check_labels_off failed: {:?}", c2.errors().collect::<Vec<_>>());
+    let s2 = ker::termination::check_with_ways(&c2.resolved, &c2.typed, &c2.sources, true);
+    assert!(s2.unsupported.is_empty(), "unexpected unsupported: {:?}", s2.unsupported);
+    assert_eq!(s2.objections.len(), 1);
+    let entry2 = c2.resolved.modules[c2.resolved.entry_module()].source;
+    let last = s2.ways[0].last().unwrap();
+    assert_eq!(last.word, "must finish by its written type");
+    assert_ne!(last.source, entry2);
+}
+
+#[test]
+fn way_handles_long_call_chain_without_stack_overflow() {
+    let n = 2000usize;
+    let mut src = String::from(
+        "fn need(k: total () -> Int) -> Int { 1 }\nfn spin() -> Int { while false {}; 1 }\nfn f0(k) -> Int { need(k) }\n",
+    );
+    for i in 1..n {
+        src.push_str(&format!("fn f{i}(k) -> Int {{ f{}(k) }}\n", i - 1));
+    }
+    src.push_str(&format!("fn go() -> Int {{ f{}(spin) }}\n", n - 1));
+    let (_, obj, way, _) = check_single_way(&src);
+    assert_eq!(obj.seed.kind, SeedKind::While);
+    assert_eq!(obj.seed_line, 2);
+    assert_eq!(way.len(), 3 * n + 6);
+}
+
+#[test]
+fn flag_off_records_nothing_and_leaves_byte_counts_below_flag_on() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+fn mid() -> Int { spin() }
+total fn go() -> Int { mid() }
+";
+    let front = driver::load("flag.ker", src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let (res_off, run_off) =
+        termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+    let (res_on, run_on) = termination::check_with_units_and_ways(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+    );
+    assert_eq!(res_off.objections, res_on.objections);
+    assert_eq!(res_off.unsupported, res_on.unsupported);
+    assert!(res_off.ways.is_empty());
+    assert_eq!(res_on.ways.len(), 1);
+    assert!(!res_on.ways[0].is_empty());
+    assert!(
+        run_off.requested < run_on.requested,
+        "expected flag-off requested ({}) < flag-on requested ({})",
+        run_off.requested,
+        run_on.requested
+    );
+    assert!(
+        run_off.used < run_on.used,
+        "expected flag-off units ({}) < flag-on units ({})",
+        run_off.used,
+        run_on.used
+    );
+}
