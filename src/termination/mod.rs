@@ -374,11 +374,33 @@ pub fn check_with_budget(
     labels_off: bool,
     budget: Budget,
 ) -> CheckResult {
+    check_with_budget_and_counts(r, t, sources, labels_off, budget).0
+}
+
+#[doc(hidden)]
+pub fn check_derived_answer_walks(
+    r: &Resolved,
+    t: &Typed,
+    sources: &SourceMap,
+    labels_off: bool,
+) -> (CheckResult, u64) {
+    let type_nodes = typed_type_nodes(t);
+    let budget = Budget::new(unit_limit(type_nodes));
+    check_with_budget_and_counts(r, t, sources, labels_off, budget)
+}
+
+fn check_with_budget_and_counts(
+    r: &Resolved,
+    t: &Typed,
+    sources: &SourceMap,
+    labels_off: bool,
+    budget: Budget,
+) -> (CheckResult, u64) {
     let mut out = CheckResult::default();
 
     if labels_off && any_diverge_label_in_typed(t) {
         out.unsupported.push(Unsupported::new("leftover_diverge", 0));
-        return out;
+        return (out, 0);
     }
 
     // Index recorded loop sites by innermost enclosing callable, rejecting any
@@ -511,7 +533,7 @@ pub fn check_with_budget(
     }
 
     if !out.unsupported.is_empty() {
-        return out;
+        return (out, 0);
     }
 
     let mut goals = GoalState::with_budget(r, t, budget.clone());
@@ -547,7 +569,7 @@ pub fn check_with_budget(
                 }
             }
             if !out.unsupported.is_empty() {
-                return out;
+                return (out, 0);
             }
         }
     }
@@ -567,18 +589,22 @@ pub fn check_with_budget(
         out,
     };
     let run_res = pass.run(&extern_defs, &walked_defs, &type_inv_defs, &impl_method_decls);
+    let derived_walks = pass.goals.derived_answer_walks;
     if pass.budget.over_limit() {
-        return CheckResult {
-            objections: Vec::new(),
-            unsupported: vec![Unsupported::new("too_large", 1)],
-        };
+        return (
+            CheckResult {
+                objections: Vec::new(),
+                unsupported: vec![Unsupported::new("too_large", 1)],
+            },
+            derived_walks,
+        );
     }
     if let Err(u) = run_res {
         pass.out.unsupported.push(u);
-        return pass.out;
+        return (pass.out, derived_walks);
     }
     if !pass.out.unsupported.is_empty() {
-        return pass.out;
+        return (pass.out, derived_walks);
     }
 
     let PassCtx { visited_owners, mut goals, mut out, .. } = pass;
@@ -599,7 +625,7 @@ pub fn check_with_budget(
         ))
     });
 
-    out
+    (out, derived_walks)
 }
 
 /// The contract clauses of the walked functions and the invariants of the

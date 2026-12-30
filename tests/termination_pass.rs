@@ -11689,6 +11689,131 @@ fn main() -> Int { 0 }
 }
 
 #[test]
+fn derived_goals_across_type_var_ring_do_not_walk_answer_contents() {
+    let ring = |n: usize| {
+        let mut src = String::from(
+            "type Boxed[t] = Boxed(t)\n\
+             impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }\n",
+        );
+        for i in 0..n {
+            let next = (i + 1) % n;
+            src.push_str(&format!(
+                "type Ring{i}[a, b] = End{i} | Link{i}(Boxed[a], b, Ring{next}[a, b])\n\
+                 total fn show_ring{i}(x: Ring{i}[total () -> Int, b]) -> String where Show[b] {{ show(x) }}\n"
+            ));
+        }
+        src
+    };
+
+    let run = |n: usize| {
+        let src = ring(n);
+        let front = driver::load("test.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, walks) = termination::check_derived_answer_walks(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+        );
+        assert!(res.is_accepted(), "expected ring({n}) accepted, got {res:?}");
+        walks
+    };
+
+    let walks_20 = run(20);
+    let walks_40 = run(40);
+    assert!(
+        walks_40 * 2 <= walks_20 * 5,
+        "derived answer walks grew super-linearly: n=20 -> {walks_20}, n=40 -> {walks_40}"
+    );
+}
+
+#[test]
+fn derived_instances_over_inner_impl_bound_var_tensor_recursive_and_display() {
+    // Derived instance over a type containing a hand-written impl with a marked head.
+    let inner_impl_ok = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+type Holder[a] = Holder(Boxed[a])
+total fn ok_fn() -> Int { 1 }
+total fn show_holder() -> String { show(Holder(Boxed(ok_fn))) }
+";
+    let (_, s) = check_labels_off(inner_impl_ok);
+    assert!(s.is_accepted(), "expected inner impl accepted, got {s:?}");
+
+    let inner_impl_bad = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+type Holder[a] = Holder(Boxed[a])
+fn may_spin() -> Int { while false {}; 1 }
+total fn show_holder() -> String { show(Holder(Boxed(may_spin))) }
+";
+    assert_objection(inner_impl_bad, &["show_holder"], Some(SeedKind::While));
+
+    // Derived instance over a type variable with a trait bound.
+    let bound_var = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+type Pair[a, b] = Pair(Boxed[a], b)
+total fn show_pair(x: Pair[total () -> Int, b]) -> String where Show[b] { show(x) }
+";
+    let (_, s) = check_labels_off(bound_var);
+    assert!(s.is_accepted(), "expected bounded type variable accepted, got {s:?}");
+
+    // Derived instance over a `Tensor` carrying a hand-written impl on its element.
+    let tensor_ok = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+total fn show_tensor(x: Tensor[Boxed[total () -> Int], Fin[2]]) -> String { show(x) }
+";
+    let (_, s) = check_labels_off(tensor_ok);
+    assert!(s.is_accepted(), "expected tensor accepted, got {s:?}");
+
+    let tensor_bad = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+total fn show_tensor(x: Tensor[Boxed[() -> Int], Fin[2]]) -> String { show(x) }
+";
+    assert_objection(tensor_bad, &["show_tensor"], Some(SeedKind::WrittenFn));
+
+    // Derived instance over a recursive data type carrying a hand-written impl.
+    let recursive_ok = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+type Chain[a] = Nil | Cons(Boxed[a], Chain[a])
+total fn show_chain(x: Chain[total () -> Int]) -> String { show(x) }
+";
+    let (_, s) = check_labels_off(recursive_ok);
+    assert!(s.is_accepted(), "expected recursive type accepted, got {s:?}");
+
+    let recursive_bad = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+type Chain[a] = Nil | Cons(Boxed[a], Chain[a])
+total fn show_chain(x: Chain[() -> Int]) -> String { show(x) }
+";
+    assert_objection(recursive_bad, &["show_chain"], Some(SeedKind::WrittenFn));
+
+    // Derived `Display` showing parts with a hand-written `Show` impl.
+    let display_show_ok = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+type Wrap[a] = Wrap(Boxed[a])
+total fn display_wrap(x: Wrap[total () -> Int]) -> String { \"{x}\" }
+";
+    let (_, s) = check_labels_off(display_show_ok);
+    assert!(s.is_accepted(), "expected Display via Show accepted, got {s:?}");
+
+    let display_show_bad = "\
+type Boxed[a] = Boxed(a)
+impl Show[Boxed[total () -> Int]] { fn show(x) { let Boxed(f) = x; \"{f()}\" } }
+type Wrap[a] = Wrap(Boxed[a])
+total fn display_wrap(x: Wrap[() -> Int]) -> String { \"{x}\" }
+";
+    assert_objection(display_show_bad, &["display_wrap"], Some(SeedKind::WrittenFn));
+}
+
+#[test]
 fn allocation_budget_small_limit_returns_only_too_large_at_line_one() {
     use ker::termination::graph::Budget;
     use ker::termination::Unsupported;

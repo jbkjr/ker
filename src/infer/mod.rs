@@ -29,7 +29,7 @@ mod tyexpr;
 pub use device::{DeviceKernelMode, DeviceKernelRef};
 pub use polarity::ParamFlow;
 pub use solve::dispatch_edges;
-pub(crate) use solve::{answer, assoc_gives, implied_traits, method_runs, on_parts, shows_with, with_supers, Answer};
+pub(crate) use solve::{answer, assoc_gives, implied_traits, is_derived_answer, method_runs, on_parts, shows_with, with_supers, Answer};
 pub(crate) use solve::trait_assoc_of;
 pub(crate) use tables::{builtin_assoc, builtin_instance, effect_law_eq_impls};
 pub(crate) use tensor::tensor_dtype_error;

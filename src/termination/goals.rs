@@ -11,9 +11,9 @@ use crate::ast::{ItemKind, NodeId, TypeExpr};
 use crate::ids::{ImplId, TraitId, TypeId};
 use crate::infer::payload::hides_contents;
 use crate::infer::{
-    answer, assoc_gives, builtin_assoc, builtin_instance, on_parts, shows_with, ty_eq_norm,
-    with_supers, Answer, By, ParamFlow, Reach, SiteProof, Typed, WhereKey, WrittenBound,
-    WrittenTy, MAX_GOAL_STEPS,
+    answer, assoc_gives, builtin_assoc, builtin_instance, is_derived_answer, on_parts, shows_with,
+    ty_eq_norm, with_supers, Answer, By, ParamFlow, Reach, SiteProof, Typed, WhereKey,
+    WrittenBound, WrittenTy, MAX_GOAL_STEPS,
 };
 use crate::resolve::{Resolved, UseAt};
 use crate::span::{SourceId, SourceMap, Span};
@@ -204,10 +204,9 @@ pub struct GoalState {
     /// Cached answers of [`standin_may_run_marked_impl`] per `(tr, ty)`; no
     /// `proved` flag is needed because a stand-in impl's bounds are never proved.
     standin_marked_cache: HashMap<(TraitId, Ty), Result<bool, &'static str>>,
-    /// `(tr, ty)` pairs already known to be answered by `Answer::Derived`,
-    /// avoiding repeated reachability walks inside [`answer`] during
-    /// [`meet_goals`].
-    derived_answers: HashSet<(TraitId, Ty)>,
+    /// Number of times [`meet_goals`] asked [`answer`] for the contents of a
+    /// derived instance.
+    pub(crate) derived_answer_walks: u64,
     /// For each proof site met during the walk, the impls linked for it and
     /// the source location of the use that met it.
     pub met_proofs: HashMap<(NodeId, UseAt), MetProof>,
@@ -247,7 +246,7 @@ impl GoalState {
             budget,
             marked_cache: HashMap::new(),
             standin_marked_cache: HashMap::new(),
-            derived_answers: HashSet::new(),
+            derived_answer_walks: 0,
             met_proofs: HashMap::new(),
         }
     }
@@ -305,7 +304,7 @@ impl GoalState {
         t: &Typed,
         tr: TraitId,
         ty: &Ty,
-        ans: &Answer,
+        ans: AnswerKind,
     ) -> Result<bool, &'static str> {
         if self.marked_impls.is_empty() {
             return Ok(false);
@@ -317,6 +316,25 @@ impl GoalState {
         let res = standin_may_run_marked_impl(r, t, &self.marked_impls, tr, ty, ans, self.limit, &self.budget);
         if !self.budget.over_limit() { self.standin_marked_cache.insert(key, res); }
         res
+    }
+}
+
+/// Which kind of instance answered a goal, without the derived instance's
+/// collected inner impls and goals.
+#[derive(Clone, Copy)]
+enum AnswerKind {
+    Impl(ImplId),
+    Builtin,
+    Derived,
+}
+
+impl AnswerKind {
+    fn of(ans: &Answer) -> Self {
+        match ans {
+            Answer::Impl(imp, _) => Self::Impl(*imp),
+            Answer::Builtin(_) => Self::Builtin,
+            Answer::Derived(..) => Self::Derived,
+        }
     }
 }
 
@@ -1413,13 +1431,23 @@ pub fn meet_goals(
         // 1. A bound in reach, innermost frame first.
         if let Some(frame_matches) = innermost_matching_frame(frames, goal.tr, &goal_ty) {
             let mut fall_through_derived = false;
-            if let Some(ans) = answer(ctx.r, ctx.t, goal.tr, &goal_ty) {
-                match state.standin_may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty, &ans) {
+            let ans_kind = if is_derived_answer(ctx.r, ctx.t, goal.tr, &goal_ty) {
+                Some(AnswerKind::Derived)
+            } else {
+                answer(ctx.r, ctx.t, goal.tr, &goal_ty).map(|ans| {
+                    if matches!(ans, Answer::Derived(..)) {
+                        state.derived_answer_walks += 1;
+                    }
+                    AnswerKind::of(&ans)
+                })
+            };
+            if let Some(ans_kind) = ans_kind {
+                match state.standin_may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty, ans_kind) {
                     Ok(true) => return Err(Unsupported::new("derived_fn_instance", ctx.line)),
                     Ok(false) => {}
                     Err(kind) => return Err(Unsupported::new(kind, ctx.line)),
                 }
-                if matches!(ans, Answer::Derived(..)) {
+                if matches!(ans_kind, AnswerKind::Derived) {
                     if carries {
                         return Err(Unsupported::new("derived_fn_instance", ctx.line));
                     }
@@ -1465,8 +1493,8 @@ pub fn meet_goals(
             false
         };
 
-        let ans = if state.derived_answers.contains(&(goal.tr, goal_ty.clone())) {
-            Answer::Derived(Vec::new(), Vec::new())
+        let ans = if is_derived_answer(ctx.r, ctx.t, goal.tr, &goal_ty) {
+            None
         } else {
             let Some(ans) = answer(ctx.r, ctx.t, goal.tr, &goal_ty) else {
                 if carries {
@@ -1475,18 +1503,19 @@ pub fn meet_goals(
                 continue;
             };
             if matches!(ans, Answer::Derived(..)) {
-                state.derived_answers.insert((goal.tr, goal_ty.clone()));
+                state.derived_answer_walks += 1;
             }
-            ans
+            Some(ans)
         };
-        match state.standin_may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty, &ans) {
+        let ans_kind = ans.as_ref().map_or(AnswerKind::Derived, AnswerKind::of);
+        match state.standin_may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty, ans_kind) {
             Ok(true) => return Err(Unsupported::new("derived_fn_instance", ctx.line)),
             Ok(false) => {}
             Err(kind) => return Err(Unsupported::new(kind, ctx.line)),
         }
 
         match ans {
-            Answer::Impl(imp, imp_args) => {
+            Some(Answer::Impl(imp, imp_args)) => {
                 let head_sc = ctx
                     .t
                     .impl_heads
@@ -1616,7 +1645,7 @@ pub fn meet_goals(
                     Ok(Some((ty, q)))
                 })?;
             }
-            Answer::Builtin(needs) => {
+            Some(Answer::Builtin(needs)) => {
                 let mut assoc_cache: HashMap<String, QTy> = HashMap::new();
                 let at_for_builtin = if carries || builtin_template(&goal_ty, &goal.at).is_some() {
                     goal.at.clone()
@@ -1728,7 +1757,7 @@ pub fn meet_goals(
                     Ok(Some((ty, q)))
                 })?;
             }
-            Answer::Derived(..) => {
+            Some(Answer::Derived(..)) | None => {
                 if goal.written_carries {
                     return Err(Unsupported::new("derived_fn_instance", ctx.line));
                 }
@@ -1919,12 +1948,12 @@ fn enqueue_standins(
     marked: &HashSet<ImplId>,
     tr: TraitId,
     ty: &Ty,
-    ans: &Answer,
+    ans: AnswerKind,
     work: &mut VecDeque<(TraitId, Ty, bool)>,
 ) -> bool {
     let field_tr = shows_with(r, tr);
     match ans {
-        Answer::Impl(imp, _) => {
+        AnswerKind::Impl(imp) => {
             if field_tr == tr {
                 return false;
             }
@@ -1937,7 +1966,7 @@ fn enqueue_standins(
             }
             false
         }
-        Answer::Derived(..) => {
+        AnswerKind::Derived => {
             if ty_has_var(ty) {
                 if let Ty::Con(TyCon::Adt(u), _) = ty {
                     if enqueue_impls(r, t, marked, tr, Some(*u), work) {
@@ -1950,7 +1979,7 @@ fn enqueue_standins(
             }
             false
         }
-        Answer::Builtin(_) => false,
+        AnswerKind::Builtin => false,
     }
 }
 
@@ -1963,7 +1992,7 @@ fn standin_may_run_marked_impl(
     marked: &HashSet<ImplId>,
     tr: TraitId,
     ty: &Ty,
-    ans: &Answer,
+    ans: AnswerKind,
     limit: usize,
     budget: &Budget,
 ) -> Result<bool, &'static str> {
@@ -2034,7 +2063,7 @@ fn search_marked_impls(
                             work.push_back((given_tr, zonk_ty(t, &assoc_ty), proved));
                         }
                     }
-                    if enqueue_standins(r, t, marked, tr, &ty, &ans, &mut work) {
+                    if enqueue_standins(r, t, marked, tr, &ty, AnswerKind::of(&ans), &mut work) {
                         return Ok(true);
                     }
                 }
@@ -2057,7 +2086,7 @@ fn search_marked_impls(
                     for (st, sty) in subs {
                         work.push_back((*st, zonk_ty(t, sty), proved));
                     }
-                    if enqueue_standins(r, t, marked, tr, &ty, &ans, &mut work) {
+                    if enqueue_standins(r, t, marked, tr, &ty, AnswerKind::of(&ans), &mut work) {
                         return Ok(true);
                     }
                     let mut reached_var_adts: HashSet<TypeId> = HashSet::new();
