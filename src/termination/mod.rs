@@ -12,7 +12,8 @@ pub mod sub;
 pub mod summary;
 pub mod walk;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::{Block, FnDecl, Invariant, ItemKind, LetDecl, NodeId, OpSig, PropDecl, TestDecl};
@@ -1732,6 +1733,7 @@ struct CanonTyCtx<'a> {
     rigids: HashMap<u32, u32>,
     base_gens: Option<&'a HashMap<u32, u32>>,
     gens: HashMap<u32, u32>,
+    newly_numbered: Option<Vec<u32>>,
 }
 
 impl<'a> CanonTyCtx<'a> {
@@ -1755,7 +1757,16 @@ impl<'a> CanonTyCtx<'a> {
             return *self.gens.entry(i).or_insert(next);
         }
         let next = self.gens.len() as u32;
-        *self.gens.entry(i).or_insert(next)
+        match self.gens.entry(i) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(next);
+                if let Some(newly) = &mut self.newly_numbered {
+                    newly.push(i);
+                }
+                next
+            }
+        }
     }
 
     fn effect_label(&self, raw: &str) -> CanonEffectLabel {
@@ -1863,6 +1874,7 @@ pub(crate) fn canonical_ty_key<'a>(r: &'a Resolved, subst: &'a Subst, ty: &'a Ty
         rigids: HashMap::new(),
         base_gens: None,
         gens: HashMap::new(),
+        newly_numbered: None,
     };
     ctx.build(ty, false)
 }
@@ -1909,15 +1921,16 @@ pub(crate) struct SchemeGoalOrderKey {
     assoc_val: Option<CanonTy>,
 }
 
-/// Whether every `Ty::Gen` reachable in `ty` (after substitution) already has
-/// a number in `numbered`.
-fn all_gens_numbered(subst: &Subst, ty: &Ty, numbered: &HashMap<u32, u32>) -> bool {
+/// Collect every distinct `Ty::Gen` reachable in `ty` (after substitution)
+/// that does not yet have a number in `numbered`.
+fn unnumbered_gens(subst: &Subst, ty: &Ty, numbered: &HashMap<u32, u32>) -> Vec<u32> {
+    let mut out = Vec::new();
     let mut stack = vec![ty];
     while let Some(cur) = stack.pop() {
         match resolve_ty(subst, cur) {
             Ty::Gen(i) => {
                 if !numbered.contains_key(i) {
-                    return false;
+                    out.push(*i);
                 }
             }
             Ty::Var(_) | Ty::Rigid(_) | Ty::RowEmpty | Ty::Error => {}
@@ -1934,13 +1947,17 @@ fn all_gens_numbered(subst: &Subst, ty: &Ty, numbered: &HashMap<u32, u32>) -> bo
             }
         }
     }
-    true
+    if out.len() > 1 {
+        out.sort_unstable();
+        out.dedup();
+    }
+    out
 }
 
 /// Build a canonical key closure for goal entries of `sc`, numbering `Gen`
-/// variables by first appearance in `sc.ty` and then to a fixpoint from
-/// associated-type equations whose subject is fully numbered. Lookups read the
-/// completed table by reference without copying it per bound.
+/// variables by first appearance in `sc.ty` and then via a canonical priority
+/// queue over associated-type equations whose subject is fully numbered.
+/// Lookups read the completed table by reference without copying it per bound.
 pub(crate) fn scheme_goal_order_key<'a>(
     r: &'a Resolved,
     t: &'a Typed,
@@ -1953,11 +1970,12 @@ pub(crate) fn scheme_goal_order_key<'a>(
         rigids: HashMap::new(),
         base_gens: None,
         gens: HashMap::new(),
+        newly_numbered: None,
     };
     let _ = base.build(&sc.ty, false);
     let mut base_gens = base.gens;
 
-    let mut pending: Vec<(TraitId, &Ty, &str, &Ty)> = sc
+    let eqs: Vec<(TraitId, &Ty, &str, &Ty)> = sc
         .preds
         .iter()
         .filter_map(|pred| match pred {
@@ -1965,42 +1983,64 @@ pub(crate) fn scheme_goal_order_key<'a>(
             _ => None,
         })
         .collect();
-    while !pending.is_empty() {
-        let mut ready: Vec<((OwnedModuleKey, String), CanonTy, &str, &Ty)> = Vec::new();
-        let mut still_pending: Vec<(TraitId, &Ty, &str, &Ty)> = Vec::new();
-        for (owner, subj, name, val) in pending {
-            if all_gens_numbered(&t.subst, subj, &base_gens) {
-                let mut ctx = CanonTyCtx {
-                    r,
-                    subst: &t.subst,
-                    vars: HashMap::new(),
-                    rigids: HashMap::new(),
-                    base_gens: Some(&base_gens),
-                    gens: HashMap::new(),
-                };
-                let subj_key = ctx.build(subj, false);
-                ready.push((trait_order_key(r, owner), subj_key, name, val));
+    if !eqs.is_empty() {
+        let mut remaining: Vec<usize> = vec![0; eqs.len()];
+        let mut waiters: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut ready: BinaryHeap<Reverse<((OwnedModuleKey, String), CanonTy, &str, usize)>> =
+            BinaryHeap::new();
+
+        let make_ready_key = |idx: usize, numbered: &HashMap<u32, u32>| {
+            let (owner, subj, name, _) = eqs[idx];
+            let mut ctx = CanonTyCtx {
+                r,
+                subst: &t.subst,
+                vars: HashMap::new(),
+                rigids: HashMap::new(),
+                base_gens: Some(numbered),
+                gens: HashMap::new(),
+                newly_numbered: None,
+            };
+            let subj_key = ctx.build(subj, false);
+            Reverse((trait_order_key(r, owner), subj_key, name, idx))
+        };
+
+        for (idx, &(_, subj, _, _)) in eqs.iter().enumerate() {
+            let missing = unnumbered_gens(&t.subst, subj, &base_gens);
+            if missing.is_empty() {
+                ready.push(make_ready_key(idx, &base_gens));
             } else {
-                still_pending.push((owner, subj, name, val));
+                remaining[idx] = missing.len();
+                for g in missing {
+                    waiters.entry(g).or_default().push(idx);
+                }
             }
         }
-        if ready.is_empty() {
-            break;
-        }
-        ready.sort_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
-        let mut num_ctx = CanonTyCtx {
-            r,
-            subst: &t.subst,
-            vars: HashMap::new(),
-            rigids: HashMap::new(),
-            base_gens: None,
-            gens: base_gens,
-        };
-        for (_, _, _, val) in ready {
+
+        while let Some(Reverse((_, _, _, idx))) = ready.pop() {
+            let (_, _, _, val) = eqs[idx];
+            let mut num_ctx = CanonTyCtx {
+                r,
+                subst: &t.subst,
+                vars: HashMap::new(),
+                rigids: HashMap::new(),
+                base_gens: None,
+                gens: base_gens,
+                newly_numbered: Some(Vec::new()),
+            };
             let _ = num_ctx.build(val, false);
+            base_gens = num_ctx.gens;
+            let newly = num_ctx.newly_numbered.unwrap_or_default();
+            for g in newly {
+                if let Some(waiting_eqs) = waiters.remove(&g) {
+                    for w_idx in waiting_eqs {
+                        remaining[w_idx] -= 1;
+                        if remaining[w_idx] == 0 {
+                            ready.push(make_ready_key(w_idx, &base_gens));
+                        }
+                    }
+                }
+            }
         }
-        base_gens = num_ctx.gens;
-        pending = still_pending;
     }
 
     move |tr, subject, assoc| {
@@ -2011,6 +2051,7 @@ pub(crate) fn scheme_goal_order_key<'a>(
             rigids: HashMap::new(),
             base_gens: Some(&base_gens),
             gens: HashMap::new(),
+            newly_numbered: None,
         };
         let subject = ctx.build(subject, false);
         let (assoc_name, assoc_val) = match assoc {

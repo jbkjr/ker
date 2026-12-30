@@ -12045,6 +12045,53 @@ impl Maker[TagB] {
     assert_eq!(kinds_pq, vec![("derived_fn_instance", 24)]);
     assert_eq!(kinds_pq, kinds_qp);
     assert_eq!(units_pq, units_qp);
+
+    // Two-step chain (output of an output): `x`'s two-step output is numbered
+    // before `y`'s regardless of definition order.
+    let chain_header = "\
+trait Maker[a] {
+  type Made
+  total fn make(x: a) -> Made
+}
+trait StepTwo[a] { total fn step_two(x: a) -> Int }
+type Wrap[t] = Wrap(t)
+impl Show[Wrap[total () -> Int]] { fn show(x) { \"w\" } }
+type Nest[a] = NLeaf(a) | NStep(Nest[(a, a)])
+type StepOne[t] = StepOne(t)
+impl StepTwo[a] where Show[a] { fn step_two(x) { 1 } }
+impl Show[StepOne[a]] where StepTwo[a] { fn show(x) { \"s\" } }
+type TagA = TagA(Int)
+type TagB = TagB(Int)
+type MidA = MidA(Int)
+type MidB = MidB(Int)
+impl Maker[TagA] {
+  type Made = MidA
+  fn make(x) { MidA(1) }
+}
+impl Maker[MidA] {
+  type Made = StepOne[Nest[Wrap[total () -> Int]]]
+  fn make(x) { StepOne(NLeaf(Wrap(fn() { 1 }))) }
+}
+impl Maker[TagB] {
+  type Made = MidB
+  fn make(x) { MidB(1) }
+}
+impl Maker[MidB] {
+  type Made = Nest[Wrap[total () -> Int]]
+  fn make(x) { NLeaf(Wrap(fn() { 1 })) }
+}
+";
+    let chain_p =
+        "fn p(x, y, n: Int) -> String { if n <= 0 { show(make(make(x))) } else { q(x, y, n - 1) } }\n";
+    let chain_q =
+        "fn q(x, y, n: Int) -> String { if n <= 0 { show(make(make(y))) } else { p(x, y, n - 1) } }\n";
+    let chain_pq = format!("{chain_header}{chain_p}{chain_q}{caller}");
+    let chain_qp = format!("{chain_header}{chain_q}{chain_p}{caller}");
+    let (ckinds_pq, cunits_pq) = run(&chain_pq);
+    let (ckinds_qp, cunits_qp) = run(&chain_qp);
+    assert_eq!(ckinds_pq, vec![("derived_fn_instance", 34)]);
+    assert_eq!(ckinds_pq, ckinds_qp);
+    assert_eq!(cunits_pq, cunits_qp);
 }
 
 #[test]
