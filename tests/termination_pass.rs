@@ -17235,3 +17235,75 @@ total fn u() -> Bool { f(W(V(3))) }
     let (_, j) = check_with_labels(src);
     assert!(j.is_accepted(), "expected pass with labels accepted, got {:?}", j);
 }
+
+#[test]
+fn marked_impl_from_assoc_type_fn_reports() {
+    use ker::termination::Unsupported;
+
+    // An impl whose associated type carries a function type is marked and reported through an unproved goal.
+    let src = "\
+trait Sink[a] { type In; total fn send(x: a, v: In) -> Int }
+type Pair[t, s] = Pair(t, s)
+impl Sink[Int] { type In = total () -> Int; fn send(x, v) { 1 } }
+impl Eq[Pair[t, s]] { fn eq(x, y) { true } }
+impl Ord[Pair[t, s]] where Sink[t, In = s] { fn cmp(x, y) { Equal } }
+fn same(a, b) { assert a == b; 1 }
+";
+    let (_, res) = check_labels_off(src);
+    assert!(res.objections.is_empty(), "{res:?}");
+    assert_eq!(res.unsupported, vec![Unsupported::new("derived_fn_instance", 6)]);
+}
+
+#[test]
+fn marked_impl_from_assoc_type_wrapped_fn_reports() {
+    use ker::termination::Unsupported;
+
+    // An impl whose associated type wraps a function type in a data type is marked.
+    let src = "\
+trait Sink[a] { type In; total fn send(x: a, v: In) -> Int }
+type Cell[t] = Cell(t)
+type Pair[t, s] = Pair(t, s)
+impl Sink[Int] { type In = Cell[total () -> Int]; fn send(x, v) { 1 } }
+impl Eq[Pair[t, s]] { fn eq(x, y) { true } }
+impl Ord[Pair[t, s]] where Sink[t, In = s] { fn cmp(x, y) { Equal } }
+fn same(a, b) { assert a == b; 1 }
+";
+    let (_, res) = check_labels_off(src);
+    assert!(res.objections.is_empty(), "{res:?}");
+    assert_eq!(res.unsupported, vec![Unsupported::new("derived_fn_instance", 7)]);
+}
+
+#[test]
+fn marked_impl_from_supertrait_assoc_type_fn_reports() {
+    use ker::termination::Unsupported;
+
+    // An unproved goal on a subtrait reaches a supertrait impl marked by its associated type.
+    let src = "\
+trait BaseSink[a] { type In; total fn send(x: a, v: In) -> Int }
+trait SubSink[a] : BaseSink[a] { total fn tag(x: a) -> Int }
+type Pair[t, s] = Pair(t, s)
+impl BaseSink[Int] { type In = total () -> Int; fn send(x, v) { 1 } }
+impl SubSink[Int] { fn tag(x) { 1 } }
+impl Eq[Pair[t, s]] { fn eq(x, y) { true } }
+impl Ord[Pair[t, s]] where SubSink[t, In = s] { fn cmp(x, y) { Equal } }
+fn same(a, b) { assert a == b; 1 }
+";
+    let (_, res) = check_labels_off(src);
+    assert!(res.objections.is_empty(), "{res:?}");
+    assert_eq!(res.unsupported, vec![Unsupported::new("derived_fn_instance", 8)]);
+}
+
+#[test]
+fn unmarked_impl_from_plain_assoc_type_accepts() {
+    // An impl whose associated type carries no function type stays unmarked.
+    let src = "\
+trait Sink[a] { type In; total fn send(x: a, v: In) -> Int }
+type Pair[t, s] = Pair(t, s)
+impl Sink[Int] { type In = Int; fn send(x, v) { 1 } }
+impl Eq[Pair[t, s]] { fn eq(x, y) { true } }
+impl Ord[Pair[t, s]] where Sink[t, In = s] { fn cmp(x, y) { Equal } }
+fn same(a, b) { assert a == b; 1 }
+";
+    let (_, res) = check_labels_off(src);
+    assert!(res.is_accepted(), "expected accepted, got {res:?}");
+}

@@ -392,8 +392,8 @@ pub struct MetProof {
 /// Shared state for goal meeting, unseen-impl queries, and proof nets across
 /// one termination pass run.
 pub struct GoalState {
-    /// Non-library impls of the program whose written head or `where` clause
-    /// carries a qualifier.
+    /// Non-library impls of the program whose written head, `where` clause, or
+    /// associated type carries a qualifier.
     pub marked_impls: HashSet<ImplId>,
     /// Maximum number of goal steps permitted in one goal-meeting or
     /// unseen-impl search.
@@ -440,7 +440,10 @@ impl GoalState {
                 continue;
             }
             if let Some(head_sc) = t.impl_heads.get(&imp.id) {
-                if ty_carries_fn(r, t, &head_sc.ty) || names_fn_in_bounds(r, t, head_sc) {
+                if ty_carries_fn(r, t, &head_sc.ty)
+                    || names_fn_in_bounds(r, t, head_sc)
+                    || imp.trait_id.is_some_and(|tr| writes_fn_in_assoc(r, t, imp.id, tr))
+                {
                     marked_impls.insert(imp.id);
                 }
             }
@@ -701,6 +704,15 @@ fn scheme_goal_entries<'a>(
         entries = keyed.into_iter().map(|(_, e)| e).collect();
     }
     entries
+}
+
+/// Whether an associated type that the impl `imp` of trait `tr` writes carries
+/// a function type or an effect-row argument, with types settled through
+/// `Typed.subst`. The types are read by the trait's declared names in order.
+fn writes_fn_in_assoc(r: &Resolved, t: &Typed, imp: ImplId, tr: TraitId) -> bool {
+    r.trait_(tr).assoc_types.iter().any(|name| {
+        t.impl_assoc.get(&(imp, name.clone())).is_some_and(|ty| ty_carries_fn(r, t, ty))
+    })
 }
 
 /// Whether a scheme's own bounds or equations name a function type or an
@@ -1993,7 +2005,7 @@ pub fn meet_goals(
                         g,
                     )?;
                 } else {
-                    if state.marked_impls.contains(&imp) {
+                    if ty_carries_fn(ctx.r, ctx.t, &head_sc.ty) {
                         return Err(Unsupported::new("derived_fn_instance", ctx.line));
                     }
                     for s in with_supers(ctx.r, goal.tr) {
