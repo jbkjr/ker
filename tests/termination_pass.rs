@@ -569,6 +569,20 @@ fn sub_reports_shape_mismatch_instead_of_dropping_flow() {
         sub(&f, &tup, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
         Err("sub_shape_mismatch")
     );
+    let plain_tup = QTy::tuple(vec![QTy::Plain], &mut g);
+    assert_eq!(plain_tup, QTy::Plain);
+    assert_eq!(
+        sub(&f, &plain_tup, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
+        Err("sub_into_plain")
+    );
+    assert_eq!(
+        sub(&f, &plain_tup, Dir::Back, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
+        Ok(())
+    );
+    assert_eq!(
+        sub(&f, &plain_tup, Dir::Both, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
+        Err("sub_shape_mismatch")
+    );
 }
 
 #[test]
@@ -12265,6 +12279,71 @@ fn plain_compounds_collapse_to_plain_while_named_types_and_params_stay_nodes() {
         fields.insert(".a".to_string(), QTy::Plain);
         fields.insert(".f".to_string(), part);
         assert!(matches!(QTy::record(QRow { fields, tail: None }, &mut g), QTy::Record(..)));
+    }
+}
+
+#[test]
+fn plain_readers_check_the_inference_type() {
+    use ker::ast::ExprKind;
+    use ker::types::{Ty, TyCon};
+
+    type Mutator = fn(&mut driver::Checked);
+
+    fn replace_owner_tag_arg(checked: &mut driver::Checked, new_arg: Ty) {
+        let base_tr = checked.resolved.traits.iter().find(|tr| tr.name == "Base").unwrap().id;
+        let owner_imp = checked
+            .resolved
+            .impls
+            .iter()
+            .find(|i| i.trait_id == Some(base_tr))
+            .unwrap()
+            .id;
+        let head = checked.typed.impl_heads.get_mut(&owner_imp).unwrap();
+        let Ty::Fn(_, _, row) = &mut head.ty else { panic!("expected Fn head: {:?}", head.ty) };
+        let Ty::RowExt(_, args, _) = row.as_mut() else { panic!("expected RowExt: {row:?}") };
+        args[0] = new_arg;
+    }
+
+    let head_src = "\
+effect Tag[a] { tag(x: a) -> Int }
+trait Base[x] { type Out }
+trait Sub[x] : Base[x] { total fn f(v: x) -> Out }
+impl Base[() -> Int ! {Tag[(Int, Int)]}] { type Out = Int }
+impl Sub[() -> Int ! {Tag[(Int, Int)]}] { fn f(v) { 1 } }
+";
+
+    let mutate_index_base_to_dict: Mutator = |checked| {
+        let r = &checked.resolved;
+        let dict_tid = r.std_type("Dict").unwrap();
+        let d = r.defs.iter().find(|d| d.name == "f" && !r.modules[d.module].is_std()).unwrap();
+        let tail = r.fn_decl(d.id).unwrap().body.tail.as_ref().unwrap();
+        let ExprKind::Index(base, _) = &tail.kind else { panic!("expected Index") };
+        checked
+            .typed
+            .expr_types
+            .insert(base.id, Ty::Con(TyCon::Adt(dict_tid), vec![Ty::int(), Ty::int()]));
+    };
+    let mutate_owner_to_int: Mutator = |checked| replace_owner_tag_arg(checked, Ty::int());
+    let mutate_owner_to_empty_tuple: Mutator =
+        |checked| replace_owner_tag_arg(checked, Ty::Tuple(vec![]));
+
+    let rows: &[(&str, &str, Mutator, &str)] = &[
+        ("direct_index_plain_dict", "fn f(xs: Array[Int]) -> Int { xs[0] }\n", mutate_index_base_to_dict, "index_shape_mismatch"),
+        ("owner_head_primitive_vs_tuple", head_src, mutate_owner_to_int, "owner_head_shape_mismatch"),
+        ("owner_head_empty_tuple_vs_tuple", head_src, mutate_owner_to_empty_tuple, "owner_head_shape_mismatch"),
+    ];
+
+    for &(label, src, mutate, expected_kind) in rows {
+        let front = driver::load("test.ker", src, &driver::no_loader);
+        let mut checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{label}: {}", checked.render());
+        let ok_res = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(ok_res.is_accepted(), "{label}: expected accepted, got {ok_res:?}");
+
+        mutate(&mut checked);
+        let bad_res = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+        let kinds: Vec<_> = bad_res.unsupported.iter().map(|u| u.kind).collect();
+        assert_eq!(kinds, vec![expected_kind], "{label}: got {bad_res:?}");
     }
 }
 

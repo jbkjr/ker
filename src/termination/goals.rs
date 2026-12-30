@@ -945,6 +945,7 @@ fn builtin_template(ty: &Ty, at: &QTy) -> Option<(Ty, QArgs)> {
             };
             Some((Ty::Con(TyCon::Array, vec![Ty::Gen(0)]), qargs))
         }
+        // `Plain` arm: reads `ty` as `TyCon::Array`; other shapes return `None` (`builtin_goal_mismatch`).
         (Ty::Con(TyCon::Array, ty_args), QTy::Plain) if ty_args.len() == 1 => {
             let qargs = QArgs {
                 nodes: vec![QArg::Ty(QTy::Plain)],
@@ -1172,6 +1173,7 @@ fn derived_parts(
             }
             Ok(out)
         }
+        // `Plain` arm: reads `ty` as a non-empty `Ty::Tuple`; empty/other shapes report `derived_fn_instance`/`derived_goal_mismatch`.
         (Ty::Tuple(items), QTy::Plain) if !items.is_empty() => {
             for item_ty in items {
                 out.push(part_goal(zonk_ty(ctx.t, item_ty), QTy::Plain));
@@ -1182,6 +1184,7 @@ fn derived_parts(
             out.push(part_goal(zonk_ty(ctx.t, &ty_args[0]), a.elem().clone()));
             Ok(out)
         }
+        // `Plain` arm: reads `ty` as 1-arg `TyCon::Array`; other shapes report `derived_goal_mismatch`.
         (Ty::Con(TyCon::Array, ty_args), QTy::Plain) if ty_args.len() == 1 => {
             out.push(part_goal(zonk_ty(ctx.t, &ty_args[0]), QTy::Plain));
             Ok(out)
@@ -1220,6 +1223,7 @@ fn derived_parts(
                 _ => Err(Unsupported::new("derived_goal_mismatch", ctx.line)),
             }
         }
+        // `Plain` arm: reads `ty` as `Ty::Record`/`RowExt`/`RowEmpty`, reporting `derived_goal_mismatch` on malformed fields or tail.
         (Ty::Record(_) | Ty::RowExt(..) | Ty::RowEmpty, QTy::Plain) => {
             let row = match ty { Ty::Record(r) => &**r, r => r };
             let (labels, tail) = row.row_parts();

@@ -1874,6 +1874,7 @@ fn match_head_args(
                 };
                 match_head_args(r, &a1[0], act, a.elem(), kinds, matched, line)
             }
+            // `Plain` arm: reads `actual` as `TyCon::Array`, reporting `owner_head_shape_mismatch`.
             QTy::Plain if a1.len() == 1 => match actual {
                 Some(Ty::Con(TyCon::Array, b1)) if b1.len() == 1 => {
                     match_head_args(r, &a1[0], Some(&b1[0]), &QTy::Plain, kinds, matched, line)
@@ -1883,7 +1884,7 @@ fn match_head_args(
             _ => Err(Unsupported::new("owner_head_shape_mismatch", line)),
         },
         Ty::Con(
-            TyCon::Unit
+            con @ (TyCon::Unit
             | TyCon::Int
             | TyCon::Float
             | TyCon::I8
@@ -1901,10 +1902,18 @@ fn match_head_args(
             | TyCon::String
             | TyCon::BF16
             | TyCon::F16
-            | TyCon::Fin(_),
+            | TyCon::Fin(_)),
             a1,
         ) => {
-            if a1.is_empty() && matches!(q, QTy::Plain) {
+            // `Plain` arm: reads `actual` as the same primitive constructor
+            // (or empty tuple for `Unit`), reporting `owner_head_shape_mismatch`.
+            let actual_ok = match actual {
+                None => true,
+                Some(Ty::Con(c2, a2)) => c2 == con && a2.is_empty(),
+                Some(Ty::Tuple(bs)) if *con == TyCon::Unit && bs.is_empty() => true,
+                Some(_) => false,
+            };
+            if a1.is_empty() && matches!(q, QTy::Plain) && actual_ok {
                 Ok(())
             } else {
                 Err(Unsupported::new("owner_head_shape_mismatch", line))
@@ -1944,7 +1953,15 @@ fn match_head_args(
         }
         Ty::Tuple(a1) => {
             if a1.is_empty() {
-                if matches!(q, QTy::Plain) {
+                // `Plain` arm: reads `actual` as an empty tuple (or `Unit`),
+                // reporting `owner_head_shape_mismatch`.
+                let actual_ok = match actual {
+                    None => true,
+                    Some(Ty::Tuple(bs)) if bs.is_empty() => true,
+                    Some(Ty::Con(TyCon::Unit, a2)) if a2.is_empty() => true,
+                    Some(_) => false,
+                };
+                if matches!(q, QTy::Plain) && actual_ok {
                     return Ok(());
                 }
                 return Err(Unsupported::new("owner_head_shape_mismatch", line));
@@ -1960,6 +1977,8 @@ fn match_head_args(
                     }
                     Ok(())
                 }
+                // `Plain` arm: reads `actual` as `Ty::Tuple` of the same arity,
+                // reporting `owner_head_shape_mismatch`.
                 QTy::Plain => match actual {
                     Some(Ty::Tuple(bs)) if bs.len() == a1.len() => {
                         for (t, b) in a1.iter().zip(bs) {
@@ -1994,6 +2013,8 @@ fn match_head_args(
                 };
                 match_head_record_row(r, row1, act_row, rec.row(), kinds, matched, line)
             }
+            // `Plain` arm: reads `actual` as a closed/unmapped `Ty::Record`,
+            // reporting `owner_head_shape_mismatch`.
             QTy::Plain => match actual {
                 Some(Ty::Record(r2)) => {
                     let (labels, tail) = r2.row_parts();

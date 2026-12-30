@@ -1911,6 +1911,8 @@ impl<'a> BodyWalker<'a> {
                     QTy::Plain
                 }
             },
+            // `Plain` arm: reads `zonk_ty(base_ty)` as `Ty::Tuple` or `Ty::Record`,
+            // reporting `tuple_field_mismatch`, `record_field_missing`, or `field_access_mismatch`.
             QTy::Plain => match zonk_ty(self.t, base_ty) {
                 Ty::Tuple(elems) => match name.parse::<usize>() {
                     Ok(idx) if idx < elems.len() => QTy::Plain,
@@ -2055,6 +2057,7 @@ impl<'a> BodyWalker<'a> {
     ) -> QTy {
         match base_qty {
             QTy::Array(a) => a.elem().clone(),
+            // `Plain` arm: reads `base_ty` as `TyCon::Array`; non-arrays fall through to `index_shape_mismatch`.
             QTy::Plain if matches!(base_ty, Ty::Con(TyCon::Array, _)) => QTy::Plain,
             QTy::Con(c)
                 if matches!(c.con(), TyCon::Adt(tid) if is_prelude_dict(self.r, tid)) =>
@@ -2106,8 +2109,11 @@ impl<'a> BodyWalker<'a> {
 
     /// Open a compound pattern against its own recorded type in
     /// `Typed.pat_types` when the matched value qualified as `QTy::Plain`
-    /// (for example a `Never` scrutinee such as `match return 1 { .. }`).
-    /// Reports `plain_scrutinee` if the pattern's own type is also `Plain`.
+    /// (either a collapsed plain compound or a `Never` scrutinee such as
+    /// `match return 1 { .. }`). When the pattern's type also qualifies as
+    /// `QTy::Plain`, tuple and record patterns bind sub-patterns to `QTy::Plain`
+    /// using the zonked inference type and non-matching shapes report
+    /// `record_pat_missing_field` or `plain_scrutinee`.
     fn bind_pat_from_pat_type(&mut self, pat: &Pat) {
         let Some(ty) = self.t.pat_types.get(&pat.id).cloned() else {
             self.note_unsupported("missing_pat_type", pat.span);
@@ -2115,6 +2121,8 @@ impl<'a> BodyWalker<'a> {
         };
         let prev_unsup = self.unsupported.len();
         match self.qualify(&ty, None, pat.span) {
+            // `Plain` arm: reads `zonk_ty(&ty)` as `Ty::Tuple` or `Ty::Record`,
+            // reporting `record_pat_missing_field` or `plain_scrutinee`.
             QTy::Plain => {
                 if self.g.over_limit() || self.unsupported.len() > prev_unsup {
                     return;
@@ -2449,6 +2457,7 @@ impl<'a> BodyWalker<'a> {
                 let res = self.qualify(&res_ty, None, e.span);
                 let elem_qty = match &res {
                     QTy::Array(a) => a.elem().clone(),
+                    // `Plain` arm: reads `head_ty(&res_ty)` as `TyCon::Array`; non-arrays report `array_non_array_type`.
                     QTy::Plain if matches!(head_ty(self.t, &res_ty), Ty::Con(TyCon::Array, _)) => {
                         QTy::Plain
                     }
@@ -2576,6 +2585,8 @@ impl<'a> BodyWalker<'a> {
                             }
                         }
                     }
+                    // `Plain` arm: reads `head_ty`/`zonk_ty` of `res_ty` as `Ty::Record`,
+                    // reporting `record_update_missing_field` or `record_update_non_record_type`.
                     QTy::Plain if matches!(head_ty(self.t, &res_ty), Ty::Record(_)) => {
                         let Ty::Record(row) = zonk_ty(self.t, &res_ty) else { unreachable!() };
                         let row_labels = row.row_parts().0;
@@ -4295,6 +4306,7 @@ impl<'a> BodyWalker<'a> {
                 Some(QArg::Ty(QTy::Tuple(pair))) if pair.items().len() == 2 => {
                     return Some(pair.items()[0].clone());
                 }
+                // `Plain` arm: reads `args.tys[0]` as a 2-tuple; other shapes report `for_next_shape`.
                 Some(QArg::Ty(QTy::Plain))
                     if matches!(args.tys.first(), Some(Ty::Tuple(ts)) if ts.len() == 2) =>
                 {
@@ -4335,6 +4347,7 @@ impl<'a> BodyWalker<'a> {
                 let item_ty = args.first().map(|a| zonk_ty(self.t, a)).unwrap_or_else(Ty::unit);
                 match &iter_qty {
                     QTy::Array(a) => (a.elem().clone(), Some((iter_qty, item_ty))),
+                    // `Plain` arm: `iter_ty` is `TyCon::Array` (matched above); other shapes report `for_array_mismatch`.
                     QTy::Plain => (QTy::Plain, Some((QTy::Plain, item_ty))),
                     QTy::Param(_)
                     | QTy::Fn(_)
