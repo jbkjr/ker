@@ -390,9 +390,10 @@ pub fn is_library_def(r: &Resolved, d: DefId) -> bool {
 
 /// Recorded loop sites indexed by innermost callable or check and by
 /// enclosing `handle` expression, both preserving [`Typed::loop_sites`] order.
+/// Each `(handle, part)` scope keeps the first seed site reaching it.
 pub struct LoopSites<'a> {
     pub by_owner: HashMap<LoopOwner, Vec<&'a LoopSite>>,
-    pub by_handle: HashMap<NodeId, Vec<(HandlerPart, &'a LoopSite)>>,
+    pub by_handle: HashMap<NodeId, Vec<(HandlerPart, SeedInfo)>>,
 }
 
 /// Run the termination pass on a type-checked program.
@@ -474,11 +475,15 @@ fn check_with_budget_body(
         .map(|m| m.source)
         .collect();
     let mut by_owner: HashMap<LoopOwner, Vec<&LoopSite>> = HashMap::new();
-    let mut by_handle: HashMap<NodeId, Vec<(HandlerPart, &LoopSite)>> = HashMap::new();
+    let mut by_handle: HashMap<NodeId, Vec<(HandlerPart, SeedInfo)>> = HashMap::new();
+    let mut seen_scopes: HashSet<(NodeId, HandlerPart)> = HashSet::new();
+    let mut scope_err: HashMap<NodeId, &'static str> = HashMap::new();
     let mut user_seed_sites: Vec<(LoopOwner, usize)> = Vec::new();
     let mut seen_handles: DetHashSet<NodeId> = DetHashSet::default();
+    let mut walked_handles: Vec<NodeId> = Vec::new();
     for site in &t.loop_sites {
-        let is_seed = SeedKind::from_loop_kind(site.kind).is_some();
+        let seed_kind = SeedKind::from_loop_kind(site.kind);
+        let is_seed = seed_kind.is_some();
         let is_user = !lib_sources.contains(&site.source);
         match site.owner {
             Some(owner) => {
@@ -494,9 +499,14 @@ fn check_with_budget_body(
             }
             None => {}
         }
+        let Some(kind) = seed_kind else {
+            continue;
+        };
+        let seed = SeedInfo { kind, source: site.source, span: site.span };
         let mut place = site.part;
         if place.is_some() {
             seen_handles.clear();
+            walked_handles.clear();
         }
         while let Some(p) = place {
             if !budget.step() {
@@ -508,17 +518,36 @@ fn check_with_budget_body(
             // Inference always records the enclosing handle, so a cycle cannot
             // occur; stop and report `handler_within_cycle` as a safety net.
             if !seen_handles.insert(p.handle) {
-                if is_seed && is_user {
+                for &h in &walked_handles {
+                    scope_err.insert(h, "handler_within_cycle");
+                }
+                if is_user {
                     let line = sources.get(site.source).line(site.span.start);
                     out.unsupported.push(Unsupported::new("handler_within_cycle", line));
                 }
                 break;
             }
-            by_handle.entry(p.handle).or_default().push((p.part, site));
+            if !seen_scopes.insert((p.handle, p.part)) {
+                if let Some(&err) = scope_err.get(&p.handle) {
+                    for &h in &walked_handles {
+                        scope_err.insert(h, err);
+                    }
+                    if is_user {
+                        let line = sources.get(site.source).line(site.span.start);
+                        out.unsupported.push(Unsupported::new(err, line));
+                    }
+                }
+                break;
+            }
+            walked_handles.push(p.handle);
+            by_handle.entry(p.handle).or_default().push((p.part, seed));
             place = match t.handlers.get(&p.handle) {
                 Some(info) => info.within,
                 None => {
-                    if is_seed && is_user {
+                    for &h in &walked_handles {
+                        scope_err.insert(h, "handler_without_info");
+                    }
+                    if is_user {
                         let line = sources.get(site.source).line(site.span.start);
                         out.unsupported.push(Unsupported::new("handler_without_info", line));
                     }

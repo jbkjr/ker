@@ -18443,3 +18443,55 @@ fn place_assign_borrows_tuple_and_record_root_types_linearly() {
         "peak bytes grew faster than size: small={small_peak}, large={large_peak}"
     );
 }
+
+#[test]
+fn enclosing_handler_scope_walk_scales_across_clauses_and_depth() {
+    fn gen(n: usize) -> String {
+        let mut src = String::from(
+            "effect Multi {\n  m0() -> Int\n  m1() -> Int\n  m2() -> Int\n  m3() -> Int\n}\n",
+        );
+        for i in 0..n {
+            src.push_str(&format!("effect E{i} {{ op{i}() -> Int }}\n"));
+        }
+        src.push_str("fn go() -> Int {\n");
+        for _ in 0..n {
+            src.push_str("  handle {\n");
+        }
+        src.push_str("  handle {\n");
+        for _ in 0..n {
+            src.push_str("    while false {}\n");
+        }
+        src.push_str("    0\n  } {\n");
+        for k in 0..4 {
+            src.push_str(&format!("    m{k}() => {{\n"));
+            for _ in 0..n {
+                src.push_str("      while false {}\n");
+            }
+            src.push_str("      resume(0)\n    }\n");
+        }
+        src.push_str("  }\n");
+        for i in (0..n).rev() {
+            src.push_str(&format!("  }} {{ op{i}() => resume(0) }}\n"));
+        }
+        src.push_str("}\nfn main() -> Int { go() }\n");
+        src
+    }
+
+    let measure = |n: usize| -> u64 {
+        let src = gen(n);
+        let front = driver::load("hdl_scale.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "n={n}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "n={n}: {res:?}");
+        run.used
+    };
+
+    let small = measure(10);
+    let large = measure(40);
+    assert!(
+        large <= small * 6,
+        "units grew faster than size: small={small}, large={large}"
+    );
+}

@@ -3770,20 +3770,17 @@ impl<'a> BodyWalker<'a> {
             map.insert(part, node);
         }
         if let Some(entries) = self.loop_sites.by_handle.get(&handle_id) {
-            for &(part, site) in entries {
-                let Some(kind) = SeedKind::from_loop_kind(site.kind) else {
-                    continue;
-                };
+            for &(part, seed) in entries {
                 let target = match part {
                     HandlerPart::Whole => Some(handler),
                     other => map.get(&other).copied(),
                 };
                 match target {
                     Some(node) => {
-                        self.g.seed(node, SeedInfo { kind, source: site.source, span: site.span });
+                        self.g.seed(node, seed);
                         if self.g.over_limit() { return HashMap::new(); }
                     }
-                    None => self.note_unsupported("handle_part_not_found", site.span),
+                    None => self.note_unsupported("handle_part_not_found", seed.span),
                 }
             }
         }
