@@ -8,7 +8,7 @@ use crate::resolve::*;
 use crate::span::Span;
 use crate::types::*;
 
-use super::{Infer, Mode, Origin, Role, Wanted, WrittenArg, WrittenRow, WrittenTy};
+use super::{Infer, Mode, Origin, Role, Wanted, WrittenArg, WrittenBound, WrittenEquation, WrittenRow, WrittenTy};
 
 /// What expanding one written type may still cost. Once it is cut off
 /// (`stopped`), every level returns `Ty::Error`; a type nested too deeply
@@ -60,6 +60,12 @@ impl TypeBudget {
         }
         go(t, self, 1)
     }
+}
+
+pub(super) struct SplitBound {
+    pub bound: Option<(TraitId, Ty)>,
+    pub preds: Vec<(Pred, Span)>,
+    pub written: Option<WrittenBound>,
 }
 
 impl<'r> Infer<'r> {
@@ -116,21 +122,35 @@ impl<'r> Infer<'r> {
     /// bound, or the predicate of a built-in predicate trait (`OneShot`,
     /// `ThreadSafe`, `Send`, `Data`), and its associated-type equations
     /// (`Iterable[c, Item = Int]`) as predicates, each with its span.
-    pub(super) fn split_bound(&mut self, tr: TraitId, subject: Ty, b: &Bound, m: usize, scope: &mut HashMap<String, Ty>, mode: Mode) -> (Option<(TraitId, Ty)>, Vec<(Pred, Span)>) {
+    pub(super) fn split_bound(
+        &mut self,
+        tr: TraitId,
+        subject: (Ty, WrittenTy),
+        b: &Bound,
+        m: usize,
+        scope: &mut HashMap<String, Ty>,
+        mode: Mode,
+    ) -> SplitBound {
+        let (subject, wsubject) = subject;
         let mut preds = Vec::new();
+        let mut equations = Vec::new();
         for (n, te, sp) in &b.assoc_eqs {
             // `where` bound associated-type equation has no AST node id.
-            let et = self.texpr_in(te, m, scope, mode, None);
+            let (et, wet) = self.texpr_in_written(te, m, scope, mode);
             if let Some(owner) = self.trait_assoc.get(&tr).and_then(|v| v.iter().find(|(x, _)| x == n).map(|(_, o)| *o)) {
+                equations.push(WrittenEquation { owner, name: n.clone(), ty: et.clone(), written: wet, span: te.span() });
                 preds.push((Pred::AssocEq(owner, subject.clone(), n.clone(), et), *sp));
             }
         }
         match self.r.trait_(tr).builtin_pred {
             Some(bp) => {
                 preds.push((super::builtin_pred(bp, subject), b.span));
-                (None, preds)
+                SplitBound { bound: None, preds, written: None }
             }
-            None => (Some((tr, subject)), preds),
+            None => {
+                let wb = WrittenBound { tr, ty: subject.clone(), written: wsubject, span: b.ty.span(), equations };
+                SplitBound { bound: Some((tr, subject)), preds, written: Some(wb) }
+            }
         }
     }
 
@@ -138,7 +158,7 @@ impl<'r> Infer<'r> {
     /// trait's declared parameter kind (`OneShot[e]` takes an effect row,
     /// `Send[a]` a type): `OneShot[Int]` or a row variable given to a
     /// type-kinded trait is `E_KIND_MISMATCH`.
-    pub(super) fn bound_subject(&mut self, tr: TraitId, te: &TypeExpr, m: usize, scope: &mut HashMap<String, Ty>, mode: Mode) -> Ty {
+    pub(super) fn bound_subject(&mut self, tr: TraitId, te: &TypeExpr, m: usize, scope: &mut HashMap<String, Ty>, mode: Mode) -> (Ty, WrittenTy) {
         let ti = self.r.trait_(tr);
         let want = ti.param_kinds.first().copied().unwrap_or(Kind::Type);
         let tname = ti.name.clone();
@@ -154,22 +174,24 @@ impl<'r> Infer<'r> {
                 // every field in `r`.
                 let per_field = have == Some(Kind::RecordRow) && want == Kind::Type && (ti.structural || matches!(ti.builtin_pred, Some(BuiltinPred::Send | BuiltinPred::Data)));
                 if per_field {
-                    return self.tyvar(v, scope, mode, Kind::RecordRow, *span);
+                    let t = self.tyvar(v, scope, mode, Kind::RecordRow, *span);
+                    return (t.clone(), WrittenTy::Var(t));
                 }
                 if let Some(k) = have.filter(|k| *k != want) {
                     let msg = format!("`{}` takes {}, but `{}` is {} in this signature.", tname, want.describe(), v, k.describe());
                     self.error_in(m, "E_KIND_MISMATCH", *span, msg).hint = Some(format!("Constrain a variable of the right kind with `{}`.", tname));
-                    return Ty::Error;
+                    return (Ty::Error, WrittenTy::Opaque(Ty::Error));
                 }
-                self.tyvar(v, scope, mode, want, *span)
+                let t = self.tyvar(v, scope, mode, want, *span);
+                (t.clone(), WrittenTy::Var(t))
             }
             other if want.is_row() => {
                 let msg = format!("`{}` takes {}, but `{}` is a type.", tname, want.describe(), crate::fmt::type_to_string(other));
                 self.error_in(m, "E_KIND_MISMATCH", other.span(), msg).hint = Some(format!("Write `{}[e]` for a row variable `e` of the signature.", tname));
-                Ty::Error
+                (Ty::Error, WrittenTy::Opaque(Ty::Error))
             }
             // `where` bound subject has no AST node id.
-            other => self.texpr_in(other, m, scope, mode, None),
+            other => self.texpr_in_written(other, m, scope, mode),
         }
     }
 

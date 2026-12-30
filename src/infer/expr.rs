@@ -1934,11 +1934,11 @@ impl<'r> Infer<'r> {
         for b in &f.bounds {
             if let Some(tr) = self.r.lookup_trait(self.module, &b.trait_name) {
                 let mut scope = std::mem::take(&mut self.tvs);
-                let t = self.bound_subject(tr, &b.ty, self.module, &mut scope, Mode::Flex);
+                let subj = self.bound_subject(tr, &b.ty, self.module, &mut scope, Mode::Flex);
                 self.tvs = scope;
-                self.givens.push((tr, t.clone()));
-                self.written_bounds.push((tr, t.clone()));
-                subjects.push((tr, t, b));
+                self.givens.push((tr, subj.0.clone()));
+                self.written_bounds.push((tr, subj.0.clone()));
+                subjects.push((tr, subj, b));
             }
         }
         let params: Vec<Ty> = f
@@ -1967,10 +1967,14 @@ impl<'r> Infer<'r> {
         };
         let mut declared = Vec::new();
         let mut preds = Vec::new();
+        let mut written = Vec::new();
         for (tr, subj, b) in subjects {
             let mut scope = std::mem::take(&mut self.tvs);
-            let (bound, ps) = self.split_bound(tr, subj, b, self.module, &mut scope, Mode::Flex);
+            let super::tyexpr::SplitBound { bound, preds: ps, written: wb } = self.split_bound(tr, subj, b, self.module, &mut scope, Mode::Flex);
             self.tvs = scope;
+            if let Some(wb) = wb {
+                written.push(wb);
+            }
             if let Some((tr, ty)) = bound {
                 declared.push(Wanted { tr, ty, span: b.span, source: self.source, def: self.def, origin: Origin::Bound, site: None, spent: Default::default() });
             }
@@ -1981,6 +1985,9 @@ impl<'r> Infer<'r> {
                     preds.push((p, span));
                 }
             }
+        }
+        if !written.is_empty() {
+            self.out.written_where.insert(super::WhereKey::Fn(f.id), written);
         }
         self.givens.truncate(outer_givens_len);
         for p in self.proj_log.drain(proj_mark..).collect::<Vec<_>>() {

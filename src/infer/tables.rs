@@ -647,10 +647,11 @@ impl<'r> Infer<'r> {
                 }
                 let mut bounds = Vec::new();
                 let mut preds = Vec::new();
+                let mut written = Vec::new();
                 for b in &decl.bounds {
                     let Some(t) = r.lookup_trait(imp.module, &b.trait_name) else { continue };
                     let subject = self.bound_subject(t, &b.ty, imp.module, &mut scope, Mode::Fixed);
-                    if let Ty::Gen(i) = subject {
+                    if let Ty::Gen(i) = subject.0 {
                         let want = r.trait_(t).param_kinds.first().copied().unwrap_or(Kind::Type);
                         if let Some(&have) = kinds.get(i as usize) {
                             if have != want {
@@ -660,9 +661,15 @@ impl<'r> Infer<'r> {
                             }
                         }
                     }
-                    let (bound, ps) = self.split_bound(t, subject, b, imp.module, &mut scope, Mode::Fixed);
+                    let super::tyexpr::SplitBound { bound, preds: ps, written: wb } = self.split_bound(t, subject, b, imp.module, &mut scope, Mode::Fixed);
+                    if let Some(wb) = wb {
+                        written.push(wb);
+                    }
                     bounds.extend(bound);
                     preds.extend(ps.into_iter().map(|(p, _)| p));
+                }
+                if !written.is_empty() {
+                    self.out.written_where.insert(super::WhereKey::Impl(imp.id), written);
                 }
                 for (n, te, sp) in &decl.assoc_types {
                     let used = self.var_kinds_of(te, imp.module, &names);
