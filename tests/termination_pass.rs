@@ -13209,16 +13209,17 @@ impl Tag[W2[a]] where Tag[W1[a]] { fn tag(x) { 1 } }
 }
 
 #[test]
-fn check_proof_nets_candidates_order_keeps_units_equal_across_runs() {
+fn check_proof_nets_met_entries_order_keeps_units_equal_across_runs() {
     use ker::infer::{By, ProofStep, Reach, Role};
     use ker::resolve::UseAt;
     use ker::types::{Ty, TyCon};
 
     // Each `"{w1 + w2}"` expression records both `UseAt::Expr` (`Add`) and
-    // `UseAt::Interp` (`Display`) on the same node id. With `candidates`
-    // sorted canonically, `UseAt::Expr` (root report) always precedes
-    // `UseAt::Interp` (non-root reachability query), so `use_reports` skips
-    // the query and total units match across ten runs.
+    // `UseAt::Interp` (`Display`) on the same node id. With `met_entries`
+    // sorted by `(owner_key, rel_offset, at_tag, node_id)`, `UseAt::Expr`
+    // (root report) always precedes `UseAt::Interp` (non-root reachability
+    // query), so `use_reports` skips the query and total units match across
+    // ten runs.
     let mut src = String::from(
         "trait Mark[a] { total fn mark(x: a) -> Int }\n\
          impl Mark[() -> Int] { fn mark(f) { 1 } }\n\
