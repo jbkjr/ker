@@ -18092,7 +18092,8 @@ fn any_diverge_label_in_typed_byte_counts_are_independent_of_map_order() {
     // Table covering all twenty allocating map scans in `any_diverge_label_in_typed`.
     // Each entry places one `Diverge` label and twelve unequal-size non-label entries
     // in that map alone, leaving all earlier maps free of `Diverge`.
-    let cases: [(&str, fn(&mut Typed, bool)); 20] = [
+    type MapUpdater = fn(&mut Typed, bool);
+    let cases: [(&str, MapUpdater); 20] = [
         ("schemes", |t, init| seed_and_rebuild(&mut t.schemes, |k| DefId(u32::MAX - k), scheme, init)),
         ("prop_collections", |t, init| seed_and_rebuild(&mut t.prop_collections, |k| DefId(u32::MAX - k), |ty| vec![ty], init)),
         ("local_fn_schemes", |t, init| seed_and_rebuild(&mut t.local_fn_schemes, |k| NodeId(u32::MAX - k), scheme, init)),
