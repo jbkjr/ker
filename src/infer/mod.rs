@@ -29,8 +29,9 @@ mod tyexpr;
 pub use device::{DeviceKernelMode, DeviceKernelRef};
 pub use polarity::ParamFlow;
 pub use solve::dispatch_edges;
-pub(crate) use solve::{implied_traits, method_runs, shows_with, with_supers};
+pub(crate) use solve::{answer, assoc_gives, implied_traits, method_runs, shows_with, with_supers, Answer};
 pub(crate) use solve::trait_assoc_of;
+pub(crate) use tables::{builtin_assoc, builtin_instance, effect_law_eq_impls};
 pub(crate) use tensor::tensor_dtype_error;
 
 use payload::Step;
@@ -733,7 +734,7 @@ pub(super) enum Origin {
 /// also the longest chain of impls one dispatch use selects (review D1) ...
 pub(super) const MAX_GOAL_DEPTH: usize = 256;
 /// ... and the most instances it selects for one constraint ([`Wanted::spent`]).
-pub(super) const MAX_GOAL_STEPS: usize = 4096;
+pub(crate) const MAX_GOAL_STEPS: usize = 4096;
 
 /// A polymorphic numeric literal (`3` is `from_int(3)`, `2.5` is
 /// `from_float(2.5)`) awaiting its type: an `OpGoal` that is solved once the
@@ -3554,32 +3555,29 @@ impl<'r> Infer<'r> {
         }
         // `main` must only use host effects.
         let r = self.r;
-        let entry = r.entry_module();
-        if let Some(ValueRef::Def(d)) = r.scopes[entry].values.get("main").copied() {
-            if r.def(d).module == entry && r.def(d).kind == DefKind::Fn {
-                if let Some(Ty::Fn(params, _, row)) = self.out.schemes.get(&d).map(|s| s.ty.clone()) {
-                    self.source = r.def(d).source;
-                    let span = r.fn_decl(d).map(|f| f.name_span).unwrap_or_default();
-                    if !params.is_empty() {
-                        self.error("E_MAIN_SIGNATURE", span, "`main` must take no parameters.");
-                    }
-                    let (labels, _) = row.row_parts();
-                    let bad: Vec<String> = labels
-                        .into_iter()
-                        .map(|(l, _)| l)
-                        .filter(|l| {
-                            l != DIVERGE
-                                && l != FOREIGN_UNSYNC
-                                && !r.effect_by_label(l).is_some_and(|e| {
-                                    let ei = r.effect(e);
-                                    ei.host || (ei.name == "Throw" && r.modules[ei.module].is_std())
-                                })
-                        })
-                        .collect();
-                    if !bad.is_empty() {
-                        let msg = format!("`main` performs {} but nothing handles it. Only Console (Stdout, Stderr, Stdin), FS (ReadFS, WriteFS), Clock, Rand, RuntimeStats, Sync, Throw and Div are provided by the runtime.", bad.iter().map(|b| format!("`{}`", label_name(b))).collect::<Vec<_>>().join(", "));
-                        self.error("E_UNHANDLED_EFFECT", span, msg).hint = Some("Install a handler for these effects inside `main`.".into());
-                    }
+        if let Some(d) = r.entry_main() {
+            if let Some(Ty::Fn(params, _, row)) = self.out.schemes.get(&d).map(|s| s.ty.clone()) {
+                self.source = r.def(d).source;
+                let span = r.fn_decl(d).map(|f| f.name_span).unwrap_or_default();
+                if !params.is_empty() {
+                    self.error("E_MAIN_SIGNATURE", span, "`main` must take no parameters.");
+                }
+                let (labels, _) = row.row_parts();
+                let bad: Vec<String> = labels
+                    .into_iter()
+                    .map(|(l, _)| l)
+                    .filter(|l| {
+                        l != DIVERGE
+                            && l != FOREIGN_UNSYNC
+                            && !r.effect_by_label(l).is_some_and(|e| {
+                                let ei = r.effect(e);
+                                ei.host || (ei.name == "Throw" && r.modules[ei.module].is_std())
+                            })
+                    })
+                    .collect();
+                if !bad.is_empty() {
+                    let msg = format!("`main` performs {} but nothing handles it. Only Console (Stdout, Stderr, Stdin), FS (ReadFS, WriteFS), Clock, Rand, RuntimeStats, Sync, Throw and Div are provided by the runtime.", bad.iter().map(|b| format!("`{}`", label_name(b))).collect::<Vec<_>>().join(", "));
+                    self.error("E_UNHANDLED_EFFECT", span, msg).hint = Some("Install a handler for these effects inside `main`.".into());
                 }
             }
         }

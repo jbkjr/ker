@@ -144,6 +144,17 @@ pub(crate) fn shows_with(r: &Resolved, tr: TraitId) -> TraitId {
     gives(r, tr).find(|g| g.1 == Via::Parts).map_or(tr, |g| g.0)
 }
 
+/// The `(trait, associated type name)` pairs a dictionary of `tr` gives at an
+/// associated type ([`Via::Assoc`]): `Iterator` at `Iter` for `Iterable`.
+pub(crate) fn assoc_gives(r: &Resolved, tr: TraitId) -> Vec<(TraitId, &'static str)> {
+    gives(r, tr)
+        .filter_map(|(g, via)| match via {
+            Via::Assoc(name) => Some((g, name)),
+            Via::Type | Via::Parts => None,
+        })
+        .collect()
+}
+
 /// The method of trait `tr` that a call of method `m` of trait `called`
 /// runs, through an instance of `tr`: `m` itself when `called` is `tr`,
 /// and `show` when `called` shows with `tr` (`Display` on a type with a
@@ -2239,50 +2250,75 @@ impl<'a> Runs<'a> {
     }
 
     /// The impls that prove `tr[ty]` and the goals they need, by the
-    /// solver's selection at a finished type ([`Infer::instance_goals`]):
-    /// `None` when no single impl answers. A blanket impl answers on a type
-    /// variable too.
+    /// solver's selection at a finished type ([`answer`]).
     fn answer(&self, tr: TraitId, ty: &Ty) -> Option<(Vec<ImplId>, Vec<(TraitId, Ty)>)> {
-        let (r, t) = (self.r, self.t);
-        let by_impl = |imp: ImplId, args: Vec<Ty>| (vec![imp], t.impl_heads[&imp].bounds.iter().map(|(bt, b)| (*bt, b.instantiate(&args))).collect());
-        let ti = r.trait_(tr);
-        if !ti.structural {
-            if let Some(subs) = builtin_instance(r, tr, ty) {
-                return Some((Vec::new(), subs));
-            }
-            let Some(Instance::Impl(imp, args)) = t.explicit_instance(r, tr, ty) else { return None };
-            return Some(by_impl(imp, args));
+        match answer(self.r, self.t, tr, ty)? {
+            Answer::Impl(imp, args) => Some((
+                vec![imp],
+                self.t.impl_heads[&imp].bounds.iter().map(|(bt, b)| (*bt, b.instantiate(&args))).collect(),
+            )),
+            Answer::Builtin(subs) => Some((Vec::new(), subs)),
+            Answer::Derived(imps, subs) => Some((imps, subs)),
         }
-        if matches!(ty, Ty::Var(_) | Ty::Rigid(_)) {
-            return None;
-        }
-        // `Display` on a data type with a hand-written `Show` runs it, and
-        // shows the parts of any other value with `Show`.
-        let field_tr = shows_with(r, tr);
-        if let Ty::Con(TyCon::Adt(_), _) = ty {
-            for c in [tr, field_tr] {
-                if let Some(Instance::Impl(imp, args)) = t.explicit_instance(r, c, ty) {
-                    return Some(by_impl(imp, args));
-                }
-            }
-        }
-        // A derived instance: the hand-written impls and the type variables
-        // inside, and every impl of a data type reached at instantiations
-        // the walk doesn't know.
-        let mut subs = Vec::new();
-        let unknown = t.reach_core(r, field_tr, ty, true, &mut |x| {
-            let inner = match x {
-                Ty::Var(_) | Ty::Rigid(_) => true,
-                Ty::Con(TyCon::Adt(_), _) => x != ty && t.explicit_instance(r, field_tr, x).is_some(),
-                _ => false,
-            };
-            if inner {
-                subs.push((field_tr, x.clone()));
-            }
-        });
-        let imps = r.impls.iter().filter(|i| i.trait_id == Some(field_tr) && matches!(t.impl_heads.get(&i.id).map(|h| &h.ty), Some(Ty::Con(TyCon::Adt(u), _)) if unknown.contains(u))).map(|i| i.id).collect();
-        Some((imps, subs))
     }
+}
+
+/// Which instance answers a trait goal at a finished type ([`answer`]).
+pub(crate) enum Answer {
+    /// The impl, with what the variables of its head stand for.
+    Impl(ImplId, Vec<Ty>),
+    /// Built in, and the goals it needs.
+    Builtin(Vec<(TraitId, Ty)>),
+    /// Derived: the hand-written impls it may run on parts, and the goals left.
+    Derived(Vec<ImplId>, Vec<(TraitId, Ty)>),
+}
+
+/// Which instance answers `tr[ty]`, by the solver's selection at a finished
+/// type ([`Infer::instance_goals`]): `None` when no single instance answers.
+/// A blanket impl answers on a type variable too.
+pub(crate) fn answer(r: &Resolved, t: &Typed, tr: TraitId, ty: &Ty) -> Option<Answer> {
+    let ti = r.trait_(tr);
+    if !ti.structural {
+        if let Some(subs) = builtin_instance(r, tr, ty) {
+            return Some(Answer::Builtin(subs));
+        }
+        let Some(Instance::Impl(imp, args)) = t.explicit_instance(r, tr, ty) else { return None };
+        return Some(Answer::Impl(imp, args));
+    }
+    if matches!(ty, Ty::Var(_) | Ty::Rigid(_)) {
+        return None;
+    }
+    // `Display` on a data type with a hand-written `Show` runs it, and
+    // shows the parts of any other value with `Show`.
+    let field_tr = shows_with(r, tr);
+    if let Ty::Con(TyCon::Adt(_), _) = ty {
+        for c in [tr, field_tr] {
+            if let Some(Instance::Impl(imp, args)) = t.explicit_instance(r, c, ty) {
+                return Some(Answer::Impl(imp, args));
+            }
+        }
+    }
+    // A derived instance: the hand-written impls and the type variables
+    // inside, and every impl of a data type reached at instantiations
+    // the walk doesn't know.
+    let mut subs = Vec::new();
+    let unknown = t.reach_core(r, field_tr, ty, true, &mut |x| {
+        let inner = match x {
+            Ty::Var(_) | Ty::Rigid(_) => true,
+            Ty::Con(TyCon::Adt(_), _) => x != ty && t.explicit_instance(r, field_tr, x).is_some(),
+            _ => false,
+        };
+        if inner {
+            subs.push((field_tr, x.clone()));
+        }
+    });
+    let imps = r
+        .impls
+        .iter()
+        .filter(|i| i.trait_id == Some(field_tr) && matches!(t.impl_heads.get(&i.id).map(|h| &h.ty), Some(Ty::Con(TyCon::Adt(u), _)) if unknown.contains(u)))
+        .map(|i| i.id)
+        .collect();
+    Some(Answer::Derived(imps, subs))
 }
 
 impl<'r> Infer<'r> {
