@@ -550,28 +550,45 @@ impl Graph {
         id
     }
 
-    /// Add an edge with an explicit source file. When way recording is off,
-    /// behaves identically to recording `(from, to, why)` in `edges`. When way
-    /// recording is on, also stores `source` and keeps repeated reasons for
-    /// existing `(from, to)` pairs in `extra_edges`.
-    pub fn edge_in(&mut self, source: SourceId, from: QId, to: QId, why: EdgeWhy) -> bool {
-        if !self.budget.step() { return false; }
+    /// Admit one directed edge into the graph: charge one unit, refuse
+    /// `FINISHES` and self-edges, record repeated reasons in `way_log` when
+    /// `(from, to)` is already present, and append to `out`, `into`, `edges`,
+    /// and `way_log.recorded`.
+    fn admit_edge(
+        &mut self,
+        from: QId,
+        to: QId,
+        solver_why: EdgeWhy,
+        log_entry: Option<(SourceId, EdgeWhy)>,
+    ) -> bool {
+        if !self.budget.step() {
+            return false;
+        }
         if from == QId::FINISHES || to == QId::FINISHES || from == to {
             return false;
         }
         if !self.edge_set.insert((from, to)) {
-            if let Some(log) = &mut self.way_log {
+            if let (Some(log), Some((source, why))) = (&mut self.way_log, log_entry) {
                 log.extra_edges.push(Edge { from, to, source, why });
             }
             return false;
         }
         self.out[from.index()].push(to);
         self.into[to.index()].push((from, self.edges.len()));
-        self.edges.push((from, to, why));
+        self.edges.push((from, to, solver_why));
         if let Some(log) = &mut self.way_log {
-            log.recorded.push((source, why));
+            let entry = log_entry.unwrap_or((log.source, solver_why));
+            log.recorded.push(entry);
         }
         true
+    }
+
+    /// Add an edge with an explicit source file. When way recording is off,
+    /// behaves identically to recording `(from, to, why)` in `edges`. When way
+    /// recording is on, also stores `source` and keeps repeated reasons for
+    /// existing `(from, to)` pairs in `extra_edges`.
+    pub fn edge_in(&mut self, source: SourceId, from: QId, to: QId, why: EdgeWhy) -> bool {
+        self.admit_edge(from, to, why, Some((source, why)))
     }
 
     /// Add a summary edge keeping `solver_why` in `edges` for the solver while
@@ -584,24 +601,7 @@ impl Graph {
         solver_why: EdgeWhy,
         through: Option<(SourceId, EdgeWhy)>,
     ) -> bool {
-        if !self.budget.step() { return false; }
-        if from == QId::FINISHES || to == QId::FINISHES || from == to {
-            return false;
-        }
-        if !self.edge_set.insert((from, to)) {
-            if let (Some(log), Some((source, why))) = (&mut self.way_log, through) {
-                log.extra_edges.push(Edge { from, to, source, why });
-            }
-            return false;
-        }
-        self.out[from.index()].push(to);
-        self.into[to.index()].push((from, self.edges.len()));
-        self.edges.push((from, to, solver_why));
-        if let Some(log) = &mut self.way_log {
-            let entry = through.unwrap_or((log.source, solver_why));
-            log.recorded.push(entry);
-        }
-        true
+        self.admit_edge(from, to, solver_why, through)
     }
 
     pub fn edge(&mut self, from: QId, to: QId, why: EdgeWhy) -> bool {
