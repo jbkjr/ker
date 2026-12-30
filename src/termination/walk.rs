@@ -39,14 +39,13 @@ use super::qty::{
     zonk_ty, zonk_tys, ArgsOf, Dir, ELabel, ERow, OpSlot, QArg, QArgs,
     QRow, QTy, QualCtx,
 };
-use super::solve::Solved;
 use super::sub::{link_effect_row, sub, sub_effect_row, AmbientRow};
 use super::summary::{
     allocate_copy, build_builtin_summary_solved, build_ctor_summary_solved,
     build_lib_fn_summary_solved, build_method_summary_solved, build_op_summary_solved,
     callback_builtin, collect_interface_slots, instantiate_summary, CallbackBuiltin, Slot, Summary,
 };
-use super::{is_library_def, DetHashMap, LoopSites, Unsupported};
+use super::{is_library_def, DetHashMap, LoopSites, Unsupported, WayState};
 
 /// Index of a callable record inside one SCC's [`GroupState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -595,7 +594,7 @@ pub struct BodyWalker<'a> {
     pub sources: &'a SourceMap,
     pub source: SourceId,
     pub summaries: &'a mut HashMap<ValueRef, Summary>,
-    pub solved_summaries: &'a mut HashMap<ValueRef, (Rc<Solved>, CallableId)>,
+    pub(crate) ways: Option<&'a mut WayState>,
     pub group: &'a mut GroupState,
     pub loop_sites: &'a LoopSites<'a>,
     pub visited_owners: &'a mut HashSet<LoopOwner>,
@@ -628,7 +627,7 @@ impl<'a> BodyWalker<'a> {
         sources: &'a SourceMap,
         source: SourceId,
         summaries: &'a mut HashMap<ValueRef, Summary>,
-        solved_summaries: &'a mut HashMap<ValueRef, (Rc<Solved>, CallableId)>,
+        ways: Option<&'a mut WayState>,
         group: &'a mut GroupState,
         loop_sites: &'a LoopSites<'a>,
         visited_owners: &'a mut HashSet<LoopOwner>,
@@ -644,7 +643,7 @@ impl<'a> BodyWalker<'a> {
             sources,
             source,
             summaries,
-            solved_summaries,
+            ways,
             group,
             loop_sites,
             visited_owners,
@@ -1734,8 +1733,8 @@ impl<'a> BodyWalker<'a> {
         match built {
             Ok((summary, solved)) => {
                 self.summaries.insert(v, summary);
-                if let Some(solved) = solved {
-                    self.solved_summaries.insert(v, (solved, CallableId(0)));
+                if let (Some(ways), Some(solved)) = (&mut self.ways, solved) {
+                    ways.record_summary(v, solved, CallableId(0));
                 }
                 true
             }

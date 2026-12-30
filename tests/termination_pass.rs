@@ -19409,3 +19409,29 @@ fn explainer_charges_stale_heap_pops() {
         "expected popping {k} stale heap entries to charge at least {k} units: u1={used_u1}, t5={used_t5}"
     );
 }
+
+#[test]
+fn graph_with_flag_off_has_no_way_log() {
+    use ker::termination::graph::{Budget, Graph};
+
+    let off = Graph::with_budget(Budget::with_byte_limits(100, 1000, 1000));
+    assert!(!off.recording_ways(), "graph built with flag off must have no way log");
+
+    let on = Graph::with_budget(Budget::with_byte_limits_and_ways(100, 1000, 1000, true));
+    assert!(on.recording_ways(), "graph built with flag on must have a way log");
+}
+
+#[test]
+fn pass_with_flag_off_has_no_way_state() {
+    let src = "\
+fn spin() -> Int { while false {}; 1 }
+total fn go() -> Int { spin() }
+";
+    let front = driver::load("no_way_state.ker", src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+    assert!(
+        !termination::check_has_way_state(&checked.resolved, &checked.typed, &checked.sources, true),
+        "pass run with flag off must have no way state when it ends"
+    );
+}
