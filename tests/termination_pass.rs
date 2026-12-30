@@ -13053,12 +13053,12 @@ test laws Tick for run
 }
 
 #[test]
-fn effect_law_eq_check_spends_real_budget_and_reports_one_too_large() {
+fn effect_law_eq_check_spends_real_unit_limit_and_reports_one_too_large() {
     use ker::termination::Unsupported;
 
     // A supertrait chain plus concrete `Eq` impls whose `where` clauses name
-    // the top trait spend the pass's own unit limit inside the effect-law `Eq`
-    // check, returning one `too_large` at line 1 rather than one per law.
+    // the top trait spend the pass's real unit limit during the effect-law
+    // `Eq` check and report one `too_large` at line 1.
     let mut src = String::from(
         "trait Mark[a] { total fn mark(x: a) -> Int }\n\
          impl Mark[() -> Int] { fn mark(f) { 1 } }\n\
@@ -13097,8 +13097,8 @@ fn effect_law_eq_check_spends_real_budget_and_reports_one_too_large() {
     assert!(res.objections.is_empty(), "{res:?}");
     assert_eq!(res.unsupported, vec![Unsupported::new("too_large", 1)]);
     assert!(
-        run.used > run.limit || run.requested > run.limit_requested || run.peak > run.limit_peak,
-        "expected real limit exceeded: {run:?}"
+        run.used > run.limit,
+        "expected real unit limit exceeded: {run:?}"
     );
 }
 
@@ -17844,11 +17844,11 @@ fn derived_var_adt_sort_allocates_no_scratch_buffer() {
     use ker::termination::goals::GoalState;
     use ker::types::{Ty, TyCon};
 
-    // Reaching 1,024 vs 1,025 vs 1,026 generic data types behind a derived
-    // `Show` goal crosses the 4 KiB stack threshold of a scratch-allocating
-    // sort on `Vec<TypeId>`. One hundred plain types keep payload tables past
-    // 1,024 so only `reached_var_adts` crosses 1,024 -> 1,025 -> 1,026; sorting
-    // in place keeps the byte delta smooth with no 4 KiB jump.
+    // Covers 1,024, 1,025, and 1,026 distinct generic data types reached
+    // behind a derived `Show` goal (crossing the 4 KiB stack threshold for
+    // `Vec<TypeId>`). One hundred plain types keep payload tables past 1,024
+    // so only `reached_var_adts` crosses 1,024 -> 1,025 -> 1,026; sorting in
+    // place keeps the requested-byte delta smooth with no 4 KiB jump.
     let mut src = String::from(
         "trait Mark[a] { total fn mark(x: a) -> Int }\n\
          impl Mark[() -> Int] { fn mark(f) { 1 } }\n",
@@ -17921,9 +17921,9 @@ fn contracts_not_walked_sorts_in_place_and_orders_equal_lines() {
     use ker::infer::LoopOwner;
     use ker::termination::Unsupported;
 
-    // Build 180 local functions with unwalked contracts (above the 170-entry
-    // 4 KiB stack threshold for `Vec<Unsupported>`) plus a contract and a type
-    // invariant on line 1 across two modules.
+    // Covers 182 unwalked reports: 180 local functions (above the 170-entry
+    // 4 KiB stack threshold for `Vec<Unsupported>`) plus one contract and one
+    // type invariant on line 1 across two modules.
     let lib_src = "pub struct S { n: Int } invariant n > 0\n";
     let mut main_src = String::from("fn top(x: Int) -> Int requires x > 0 { x }\nuse lib\nfn host(x: Int) -> Int {\n");
     for i in 0..180 {
