@@ -851,6 +851,7 @@ impl<'a> PassCtx<'a> {
             span: f.name_span,
             line,
             decl_args: None,
+            from_two_decls: false,
         };
         let (main_copy, _) =
             instantiate_summary(&summary, &default_args, f.name_span, false, &mut ctx, &mut g)?;
@@ -1422,6 +1423,7 @@ impl<'a> ImplDeclCtx<'a> {
             span: imp_span,
             line: method_line,
             decl_args: Some(head_params),
+            from_two_decls: false,
         };
         for pred in &self.head_sc.preds {
             if let Pred::AssocEq(o, subj, n, rhs) = pred {

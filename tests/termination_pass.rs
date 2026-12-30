@@ -3131,7 +3131,7 @@ fn a_declaration_read_without_its_body_reports_a_type_variable_it_does_not_name(
     let unnamed = Ty::Var(u32::MAX);
     let open_record = Ty::Record(Box::new(Ty::RowExt("x".into(), vec![Ty::int()], Box::new(unnamed.clone()))));
     let empty_decl_args = QArgs::default();
-    let mut ctx = QualCtx { r, t, gen_map: &gen_map, must_finish, source, span: ker::span::Span::DUMMY, line: 1, decl_args: Some(&empty_decl_args) };
+    let mut ctx = QualCtx { r, t, gen_map: &gen_map, must_finish, source, span: ker::span::Span::DUMMY, line: 1, decl_args: Some(&empty_decl_args), from_two_decls: false };
     for ty in [&unnamed, &open_record] {
         let kind = qualify_ty(ty, None, &mut ctx, &mut g).err().map(|u| u.kind);
         assert_eq!(kind, Some("decl_type_var_unnamed"), "{ty:?}");
@@ -4990,6 +4990,7 @@ fn capability_type_with_effect_parameters_keeps_args_and_instance() {
         span: ker::span::Span::DUMMY,
         line: 1,
         decl_args: None,
+        from_two_decls: false,
     };
     let q = qualify_ty(&cap_ty, None, &mut ctx, &mut g)
         .expect("expected Cap with parametric effect to qualify");
@@ -5020,7 +5021,7 @@ fn malformed_types_and_rows_are_reported_by_what_is_malformed() {
     let must_finish = g.fresh();
     let source = r.modules[r.entry_module()].source;
     let span = ker::span::Span::DUMMY;
-    let mut ctx = QualCtx { r, t, gen_map: &gen_map, must_finish, source, span, line: 1, decl_args: None };
+    let mut ctx = QualCtx { r, t, gen_map: &gen_map, must_finish, source, span, line: 1, decl_args: None, from_two_decls: false };
 
     // One argument too few and one too many. A handle has its instance beside them.
     let (int, instance) = (Ty::int(), Ty::Rigid(0));
@@ -5220,6 +5221,7 @@ fn adt_effect_row_arg_with_parametric_label_keeps_row_labels() {
         span: ker::span::Span::DUMMY,
         line: 1,
         decl_args: None,
+        from_two_decls: false,
     };
     let q = qualify_ty(&job_ty, None, &mut ctx, &mut g)
         .expect("expected data type effect-row arg with parametric label to qualify");
@@ -5416,6 +5418,7 @@ fn qualify_effect_row_checks_written_prefix_and_reads_solved_tail_without_marks(
         span: ker::span::Span::DUMMY,
         line: 1,
         decl_args: None,
+        from_two_decls: false,
     };
 
     let row_bin = Ty::RowExt(bin_label.clone(), vec![Ty::int()], Box::new(Ty::RowEmpty));
@@ -10272,6 +10275,7 @@ fn projections_method_type_variables_and_closed_rows() {
             span: Span::new(0, 1),
             line: 1,
             decl_args: None,
+            from_two_decls: false,
         };
         let fn_ty = Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty));
         let err_fn = qualify_ty(&fn_ty, Some(&WrittenTy::Opaque(fn_ty.clone())), &mut ctx, &mut g)
@@ -10560,15 +10564,15 @@ impl Open[Int] { fn run(x: Int) -> Int ! {E1} { op1() } }
 }
 
 #[test]
-fn impl_method_written_row_differing_from_trait_reports_shape_mismatch() {
-    // An effect left out of a closed or open row reports `written_shape_mismatch`.
+fn impl_method_written_row_pairs_by_label_and_rejects_duplicate_written_targets() {
+    // An impl method's written row may omit effects from its trait's closed or open row.
     let left_out_closed = "\
 effect E1 { op1() -> Int }
 effect E2 { op2() -> Int }
 trait Both[a] { total fn run(x: a) -> Int ! {E1, E2} }
 impl Both[Int] { fn run(x: Int) -> Int ! {E1} { op1() } }
 ";
-    assert_eq!(reports(left_out_closed), [("written_shape_mismatch", 4)]);
+    assert!(check_labels_off(left_out_closed).1.is_accepted());
 
     let left_out_open = "\
 effect E1 { op1() -> Int }
@@ -10576,26 +10580,25 @@ effect E2 { op2() -> Int }
 trait Both[a] { total fn run(x: a) -> Int ! {E1, E2 | e} }
 impl Both[Int] { fn run(x: Int) -> Int ! {E1 | e} { op1() } }
 ";
-    assert_eq!(reports(left_out_open), [("written_shape_mismatch", 4)]);
+    assert!(check_labels_off(left_out_open).1.is_accepted());
 
-    // Effects written in another order report `written_shape_mismatch`, both for
-    // distinct effect names and for same-named labels with swapped type arguments.
+    // Effects written in another order pair by resolved effect and erased argument types.
     let reordered_names = "\
 effect E1 { op1() -> Int }
 effect E2 { op2() -> Int }
 trait Both[a] { total fn run(x: a) -> Int ! {E1, E2} }
 impl Both[Int] { fn run(x: Int) -> Int ! {E2, E1} { op1() + op2() } }
 ";
-    assert_eq!(reports(reordered_names), [("written_shape_mismatch", 4)]);
+    assert!(check_labels_off(reordered_names).1.is_accepted());
 
     let reordered_same_name = "\
 effect Call[f] { call(cb: f) -> Int }
 trait Pair[a] { total fn run(x: a, y: b, z: c) -> Int ! {Call[total () -> b], Call[() -> c]} }
 impl Pair[Int] { fn run(x: Int, y: b, z: c) -> Int ! {Call[() -> c], Call[total () -> b]} { call(fn() { y }) } }
 ";
-    assert_eq!(reports(reordered_same_name), [("written_shape_mismatch", 3)]);
+    assert!(check_labels_off(reordered_same_name).1.is_accepted());
 
-    // An effect named twice reports `written_shape_mismatch`.
+    // Naming one effect twice when the trait carries a single copy reports `written_shape_mismatch`.
     let repeated = "\
 effect E1 { op1() -> Int }
 trait Once[a] { total fn run(x: a) -> Int ! {E1} }
@@ -10717,6 +10720,7 @@ fn main() -> Int { 0 }
         span: Span::DUMMY,
         line: 1,
         decl_args: None,
+        from_two_decls: false,
     };
     let nested_qty: QTy = qualify_ty(&nested_ty, None, &mut ctx, &mut g).unwrap();
     let mut state = GoalState::with_limit(r, t, 2);

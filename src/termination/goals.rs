@@ -330,6 +330,7 @@ pub fn scheme_goals(
         span: ctx.span,
         line: ctx.line,
         decl_args: Some(decl_args),
+        from_two_decls: false,
     };
     // Track each goal's settled pre-instantiation subject so equations attach
     // to the exact goal of the scheme parameter they name.
@@ -410,6 +411,7 @@ pub fn read_impl_head(
         span: head_span,
         line,
         decl_args: Some(imp_args),
+        from_two_decls: false,
     };
     qualify_ty(&head_sc.ty, Some(whead), &mut ctx, g)
 }
@@ -457,6 +459,7 @@ pub fn read_impl_assoc(
         span: assoc_span,
         line,
         decl_args: Some(imp_args),
+        from_two_decls: false,
     };
     let q_assoc = qualify_ty(assoc_ty, Some(wassoc), &mut ctx, g)?;
     Ok((q_assoc, identity(assoc_ty)))
@@ -522,6 +525,7 @@ pub fn read_builtin_assoc(
         span,
         line,
         decl_args: Some(&at_args),
+        from_two_decls: false,
     };
     let q_assoc = qualify_ty(&tmpl_assoc, None, &mut tmpl_ctx, g)?;
     Ok((q_assoc, identity(&concrete)))
@@ -637,6 +641,7 @@ fn derived_parts(
             let field_ctx = QualCtx {
                 r: ctx.r, t: ctx.t, gen_map: ctx.gen_map, must_finish: sink,
                 source: ctx.source, span: ctx.span, line: ctx.line, decl_args: None,
+                from_two_decls: false,
             };
             let dir = derived_part_dir(ctx.r, tr);
             for &ctor in &ti.ctors {
@@ -849,6 +854,7 @@ pub fn meet_goals(
                     span: ctx.span,
                     line: ctx.line,
                     decl_args: None,
+                    from_two_decls: false,
                 };
                 let imp_qargs = qualify_args(
                     ArgsOf::ImplHead,
@@ -936,6 +942,7 @@ pub fn meet_goals(
                         span: ctx.span,
                         line: ctx.line,
                         decl_args: None,
+                        from_two_decls: false,
                     };
                     qualify_ty(&goal_ty, None, &mut arg_ctx, g)?
                 };
@@ -980,6 +987,7 @@ pub fn meet_goals(
                             span: ctx.span,
                             line: ctx.line,
                             decl_args: Some(&at_args),
+                            from_two_decls: false,
                         };
                         let Some(tmpl_needs) = builtin_instance(ctx.r, goal.tr, &tmpl_ty) else {
                             return Err(Unsupported::new("builtin_goal_mismatch", ctx.line));
