@@ -12250,6 +12250,167 @@ fn allocation_budget_charges_loop_reach_catch_up() {
 }
 
 #[test]
+fn allocation_budget_charges_declared_summary() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // A wide effect operation with 24 function parameters: `ensure_summary`
+    // builds its declared summary against the shared budget.
+    let params = (0..24).map(|i| format!("f{i}: () -> Int")).collect::<Vec<_>>().join(", ");
+    let args = (0..24).map(|_| "f").collect::<Vec<_>>().join(", ");
+    let src = format!(
+        "effect Wide {{ op({params}) -> Int }}\n\
+         fn caller(f: () -> Int) -> Int ! {{Wide}} {{ op({args}) }}\n"
+    );
+    let front = driver::load("wide_op.ker", &src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let full_b = Budget::unbounded();
+    let full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        full_b.clone(),
+    );
+    assert!(full.is_accepted(), "{full:?}");
+    let total = full_b.used();
+    let between = 135u64;
+    assert!(
+        total > between,
+        "expected declared summary to push units past {between}, got {total}"
+    );
+    let at_full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(total),
+    );
+    assert!(at_full.is_accepted(), "{at_full:?}");
+    let cut = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(between),
+    );
+    assert!(cut.objections.is_empty());
+    assert_eq!(cut.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_charges_extern_summaries() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // C ABI rules forbid function parameters on a single `extern "C"`, so a
+    // block of 24 scalar extern declarations exercises the shared budget in
+    // `build_extern_fn_summary` while the body itself spends only 2 units.
+    let t = ExternTemp::new("budget_extern");
+    let mut h = String::from("#include <stdint.h>\n");
+    let mut c = String::from("#include \"x.h\"\n");
+    let mut lib = String::from("extern \"C\" {\n");
+    for i in 0..24 {
+        h.push_str(&format!("int64_t ext_{i}(int64_t x);\n"));
+        c.push_str(&format!("int64_t ext_{i}(int64_t x) {{ return x + {i}; }}\n"));
+        lib.push_str(&format!("  fn ext_{i}(x: Int) -> Int ! Foreign\n"));
+    }
+    lib.push_str("}\nfn run() -> Int { 1 }\n");
+    t.write_native_pkg("p_ext_budget", &lib, &h, &c);
+    let (checked, _) = t.check_pkg_labels_off("p_ext_budget");
+
+    let full_b = Budget::unbounded();
+    let full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        full_b.clone(),
+    );
+    assert!(full.is_accepted(), "{full:?}");
+    let total = full_b.used();
+    let between = 40u64;
+    assert!(
+        total > between,
+        "expected extern summaries to push units past {between}, got {total}"
+    );
+    let at_full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(total),
+    );
+    assert!(at_full.is_accepted(), "{at_full:?}");
+    let cut = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(between),
+    );
+    assert!(cut.objections.is_empty());
+    assert_eq!(cut.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn allocation_budget_charges_entry_throws() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // An entry error type carrying 32 function slots in its type argument:
+    // `check_entry_throws` instantiates `main`'s summary against the shared budget.
+    let fields = (0..32).map(|_| "() -> Int").collect::<Vec<_>>().join(", ");
+    let make_src = |name: &str| {
+        format!(
+            "type Boxed[t] = Boxed(t)\n\
+             impl Display[Boxed[t]] {{ fn display(x) {{ \"e\" }} }}\n\
+             fn {name}() -> Int ! {{Throw[Boxed[({fields})]]}} {{ 0 }}\n"
+        )
+    };
+    let check_units = |src: &str| {
+        let front = driver::load("wide_entry.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let b = Budget::unbounded();
+        let res = termination::check_with_budget(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+            b.clone(),
+        );
+        assert!(res.is_accepted(), "{res:?}");
+        (checked, b.used())
+    };
+    let (_, u_without) = check_units(&make_src("not_main"));
+    let (entry_checked, u_with) = check_units(&make_src("main"));
+    assert!(
+        u_with >= u_without + 32,
+        "expected check_entry_throws to add at least 32 units: without={u_without}, with={u_with}"
+    );
+    let at_full = termination::check_with_budget(
+        &entry_checked.resolved,
+        &entry_checked.typed,
+        &entry_checked.sources,
+        true,
+        Budget::new(u_with),
+    );
+    assert!(at_full.is_accepted(), "{at_full:?}");
+    let cut = termination::check_with_budget(
+        &entry_checked.resolved,
+        &entry_checked.typed,
+        &entry_checked.sources,
+        true,
+        Budget::new(u_without + 16),
+    );
+    assert!(cut.objections.is_empty());
+    assert_eq!(cut.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
 fn handed_in_ancestry_distinguishes_one_level_two_levels_and_sibling() {
     use ker::ast::NodeId;
     use ker::span::{SourceId, Span};

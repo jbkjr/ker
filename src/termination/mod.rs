@@ -1010,6 +1010,9 @@ impl<'a> PassCtx<'a> {
         for d in sorted_externs {
             let di = self.r.def(d);
             let span = self.r.fn_decl(d).map_or(di.span, |f| f.name_span);
+            // C ABI rules (`infer::ffi`) reject function types and generics on
+            // `extern "C"`, so one extern cannot be wide in functions; the shared
+            // budget still bounds the loop over all extern declarations.
             let summary = build_extern_fn_summary(self.r, self.t, d, self.line(di.source, span), self.budget.clone())?;
             if self.budget.over_limit() { return Ok(()); }
             self.summaries.insert(ValueRef::Def(d), summary);
