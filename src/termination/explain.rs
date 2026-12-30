@@ -208,15 +208,16 @@ impl<'a> Explainer<'a> {
 
     /// Sort resolved definitions once by `(source, start, Reverse(end), qualified)`
     /// with a per-file running maximum `end` so step keys find the innermost
-    /// enclosing definition.
+    /// enclosing definition, charging one budget unit per resolved definition.
     fn defs(&self) -> &[DefSpan<'a>] {
         self.defs.get_or_init(|| {
-            let mut defs: Vec<_> = self
-                .r
-                .defs
-                .iter()
-                .map(|d| (d.source, d.span.start, d.span.end, 0usize, d.qualified.as_str()))
-                .collect();
+            let mut defs = Vec::with_capacity(self.r.defs.len());
+            for d in &self.r.defs {
+                if !self.budget.step() {
+                    return Vec::new();
+                }
+                defs.push((d.source, d.span.start, d.span.end, 0usize, d.qualified.as_str()));
+            }
             defs.sort_unstable_by(|a, b| {
                 (a.0, a.1, Reverse(a.2), a.4).cmp(&(b.0, b.1, Reverse(b.2), b.4))
             });
@@ -271,7 +272,8 @@ impl<'a> Explainer<'a> {
 
     /// Tie-break key of one expanded step: innermost enclosing definition's
     /// qualified name (empty if outside every definition), offset from its
-    /// start, span length, word, file name, start in file.
+    /// start, span length, word, file name, start in file. Charges one budget
+    /// unit for each enclosing definition inspected.
     fn step_key(
         &self,
         source: SourceId,
@@ -283,6 +285,9 @@ impl<'a> Explainer<'a> {
             defs.partition_point(|&(s, start, _, _, _)| (s, start) <= (source, span.start));
         let mut found = ("", span.start);
         while let Some(j) = k.checked_sub(1) {
+            if !self.budget.step() {
+                break;
+            }
             let (s, start, end, max_end, name) = defs[j];
             if s != source || max_end <= span.start {
                 break;
@@ -375,17 +380,14 @@ impl<'a> Explainer<'a> {
         }
         if self.graphs[g].solved.sinks.is_any_sink(q) {
             self.starts[s].settled_sinks.push(q);
-            let matched: Vec<_> = self.starts[s]
-                .waiting_sink
-                .iter()
-                .filter(|&&(cid, _)| self.graphs[g].solved.sinks.is_nested(cid, q))
-                .map(|&(_, w)| w)
-                .collect();
-            for w in matched {
+            for pos in 0..self.starts[s].waiting_sink.len() {
                 if !self.budget.step() {
                     return;
                 }
-                self.push_waiter(w, s, q, cost);
+                let (cid, w) = self.starts[s].waiting_sink[pos];
+                if self.graphs[g].solved.sinks.is_nested(cid, q) {
+                    self.push_waiter(w, s, q, cost);
+                }
             }
         }
         for pos in 0..self.graphs[g].out[q.index()].len() {
@@ -438,18 +440,15 @@ impl<'a> Explainer<'a> {
                 }
                 End::Around(tq) => self.watch_node(inner_s, tq, waiter),
                 End::MustFinish => {
-                    let already: Vec<_> = self.starts[inner_s]
-                        .settled_sinks
-                        .iter()
-                        .copied()
-                        .filter(|&t| self.graphs[cg].solved.sinks.is_nested(cid, t))
-                        .map(|t| (t, self.starts[inner_s].done[&t].0))
-                        .collect();
-                    for (t, icost) in already {
+                    for pos in 0..self.starts[inner_s].settled_sinks.len() {
                         if !self.budget.step() {
                             return;
                         }
-                        self.push_waiter(waiter, inner_s, t, icost);
+                        let t = self.starts[inner_s].settled_sinks[pos];
+                        if self.graphs[cg].solved.sinks.is_nested(cid, t) {
+                            let icost = self.starts[inner_s].done[&t].0;
+                            self.push_waiter(waiter, inner_s, t, icost);
+                        }
                     }
                     self.starts[inner_s].waiting_sink.push((cid, waiter));
                 }
@@ -484,6 +483,14 @@ impl<'a> Explainer<'a> {
         steps
     }
 
+    /// Pop one entry from the search heap, charging one budget unit.
+    fn pop_heap(&mut self) -> Option<(u32, usize, QId, Option<Via>)> {
+        if !self.budget.step() {
+            return None;
+        }
+        self.heap.pop().map(|Reverse(item)| item)
+    }
+
     /// Find the shortest expanded way from `pending.seed` to `pending.target`.
     /// Returns an empty vector if no way from `pending.seed` reaches
     /// `pending.target` or if the budget is spent.
@@ -504,18 +511,22 @@ impl<'a> Explainer<'a> {
         let first_search = self.open_search(g, QId::MAY_LOOP);
         let mut best_len = self.starts[first_search].done.get(&pending.target).map(|x| x.0);
 
-        while let Some(&Reverse((cost, s, q, via))) = self.heap.peek() {
+        while let Some(&Reverse((cost, s, q, _))) = self.heap.peek() {
             if self.budget.over_limit() || best_len.is_some_and(|limit| cost > limit) {
                 break;
             }
-            self.heap.pop();
+            let Some((_, _, _, via)) = self.pop_heap() else {
+                return Vec::new();
+            };
             let done = self.starts[s].done.contains_key(&q);
             let mut best_via = via;
-            while let Some(&Reverse((nc, ns, nq, nvia))) = self.heap.peek() {
+            while let Some(&Reverse((nc, ns, nq, _))) = self.heap.peek() {
                 if (nc, ns, nq) != (cost, s, q) {
                     break;
                 }
-                self.heap.pop();
+                let Some((_, _, _, nvia)) = self.pop_heap() else {
+                    return Vec::new();
+                };
                 if !done {
                     if let (Some(cur), Some(cand)) = (best_via, nvia) {
                         if self.cmp_ways(s, cand, s, cur) == Ordering::Less {

@@ -19052,3 +19052,360 @@ total fn go() -> Int { mid() }
         run_on.used
     );
 }
+
+#[test]
+fn explainer_charges_unmatched_waiting_sink_entries() {
+    use ker::span::Span;
+    use ker::termination::explain::{Explainer, PendingWay};
+    use ker::termination::graph::{
+        Budget, Callee, EdgeWhy, End, Graph, SeedInfo, SeedKind, UseSite,
+    };
+    use ker::termination::solve::{NestedSinks, Solved};
+    use ker::termination::walk::CallableId;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    let (c, _) = check_labels_off("total fn go() -> Int { 1 }\n");
+    let entry = c.resolved.modules[c.resolved.entry_module()].source;
+    let k = 40usize;
+
+    let run = |mark_s0_as_sink: bool| -> u64 {
+        let budget = Budget::with_byte_limits_and_ways(u64::MAX, u64::MAX, u64::MAX, true);
+        let mut g = Graph::with_budget(budget.clone());
+        g.set_source(entry);
+        let a = g.fresh();
+        let inner_start = g.fresh();
+        let s0 = g.fresh();
+        let mid = g.fresh();
+        let target = g.fresh();
+        let seed = SeedInfo { kind: SeedKind::While, source: entry, span: Span::new(0, 5) };
+        g.seed(a, seed);
+        g.edge(inner_start, s0, EdgeWhy::Call(Span::new(6, 7)));
+        g.edge(a, mid, EdgeWhy::Call(Span::new(8, 9)));
+        g.edge(mid, target, EdgeWhy::Call(Span::new(10, 11)));
+
+        // Callables 1..=k are siblings (not enclosing callable 0) that all share
+        // `inner_start` as slot 0 and wait on `MustFinish` when `a` settles.
+        let mut slots = vec![vec![inner_start]];
+        let mut sink_specs = vec![(None, if mark_s0_as_sink { s0 } else { g.fresh() })];
+        for i in 1..=k {
+            let own_sink = g.fresh();
+            let dst = g.fresh();
+            let site = g.add_use(UseSite {
+                callee: Callee::Here(CallableId(i)),
+                source: entry,
+                span: Span::new(12, 13),
+            });
+            g.edge_through(
+                a,
+                dst,
+                EdgeWhy::Call(Span::new(12, 13)),
+                Some((
+                    entry,
+                    EdgeWhy::Through { site, from: End::Slot(0), to: End::MustFinish },
+                )),
+            );
+            slots.push(vec![inner_start]);
+            sink_specs.push((None, own_sink));
+        }
+
+        let solved = Rc::new(Solved {
+            id: 0,
+            sinks: NestedSinks::new(&sink_specs, g.len() as usize),
+            slots,
+            graph: g,
+        });
+        let before = budget.used();
+        let summaries = HashMap::new();
+        let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
+        let way = ex.explain(&PendingWay { obj_index: 0, target, seed, solved });
+        assert_eq!(way.len(), 3);
+        budget.used() - before
+    };
+
+    let without_scan = run(false);
+    let with_scan = run(true);
+    assert!(
+        with_scan >= without_scan + k as u64,
+        "expected unmatched waiting_sink scan to charge at least {k} units: without={without_scan}, with={with_scan}"
+    );
+}
+
+#[test]
+fn explainer_charges_unmatched_settled_sinks() {
+    use ker::span::Span;
+    use ker::termination::explain::{Explainer, PendingWay};
+    use ker::termination::graph::{
+        Budget, Callee, EdgeWhy, End, Graph, SeedInfo, SeedKind, UseSite,
+    };
+    use ker::termination::solve::{NestedSinks, Solved};
+    use ker::termination::walk::CallableId;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    let (c, _) = check_labels_off("total fn go() -> Int { 1 }\n");
+    let entry = c.resolved.modules[c.resolved.entry_module()].source;
+    let k = 40usize;
+
+    let run = |mark_settled_as_sinks: bool| -> u64 {
+        let budget = Budget::with_byte_limits_and_ways(u64::MAX, u64::MAX, u64::MAX, true);
+        let mut g = Graph::with_budget(budget.clone());
+        g.set_source(entry);
+        let a = g.fresh();
+        let b = g.fresh();
+        let target = g.fresh();
+        let inner_start = g.fresh();
+        let dst = g.fresh();
+        let seed = SeedInfo { kind: SeedKind::While, source: entry, span: Span::new(0, 5) };
+        g.seed(a, seed);
+        g.edge(a, b, EdgeWhy::Call(Span::new(6, 7)));
+        g.edge(b, target, EdgeWhy::Call(Span::new(8, 9)));
+
+        // Trigger `open_search(g, inner_start)` at cost 1 (`a`), so `s_1..=s_k`
+        // settle in `inner_s` at cost 1 before `b` settles at cost 2 and checks
+        // `settled_sinks` for sibling callable 0 (`MustFinish`).
+        let mut slots = vec![vec![inner_start]];
+        let mut sink_specs = vec![(None, g.fresh())];
+        let trigger_site = g.add_use(UseSite {
+            callee: Callee::Here(CallableId(0)),
+            source: entry,
+            span: Span::new(10, 11),
+        });
+        let trigger_dst = g.fresh();
+        g.edge_through(
+            a,
+            trigger_dst,
+            EdgeWhy::Call(Span::new(10, 11)),
+            Some((
+                entry,
+                EdgeWhy::Through { site: trigger_site, from: End::Slot(0), to: End::Slot(0) },
+            )),
+        );
+        for _ in 0..k {
+            let s_i = g.fresh();
+            g.edge(inner_start, s_i, EdgeWhy::Call(Span::new(12, 13)));
+            slots.push(vec![inner_start]);
+            sink_specs.push((None, if mark_settled_as_sinks { s_i } else { g.fresh() }));
+        }
+        let check_site = g.add_use(UseSite {
+            callee: Callee::Here(CallableId(0)),
+            source: entry,
+            span: Span::new(14, 15),
+        });
+        g.edge_through(
+            b,
+            dst,
+            EdgeWhy::Call(Span::new(14, 15)),
+            Some((
+                entry,
+                EdgeWhy::Through { site: check_site, from: End::Slot(0), to: End::MustFinish },
+            )),
+        );
+
+        let solved = Rc::new(Solved {
+            id: 0,
+            sinks: NestedSinks::new(&sink_specs, g.len() as usize),
+            slots,
+            graph: g,
+        });
+        let before = budget.used();
+        let summaries = HashMap::new();
+        let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
+        let way = ex.explain(&PendingWay { obj_index: 0, target, seed, solved });
+        assert_eq!(way.len(), 3);
+        budget.used() - before
+    };
+
+    let without_scan = run(false);
+    let with_scan = run(true);
+    assert!(
+        with_scan >= without_scan + k as u64,
+        "expected unmatched settled_sinks scan to charge at least {k} units: without={without_scan}, with={with_scan}"
+    );
+}
+
+#[test]
+fn explainer_charges_step_key_definition_walk() {
+    use ker::span::Span;
+    use ker::termination::explain::{Explainer, PendingWay};
+    use ker::termination::graph::{Budget, EdgeWhy, Graph, SeedInfo, SeedKind};
+    use ker::termination::solve::{NestedSinks, Solved};
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    let k = 40usize;
+    let mut src = String::from("trait T[a] {\n  type Pre\n  type Post\n");
+    for i in 0..k {
+        src.push_str(&format!("  fn m_{i}(x: a) -> Int\n"));
+    }
+    src.push_str("}\nimpl T[Int] {\n  type Pre = Int\n");
+    for i in 0..k {
+        src.push_str(&format!("  fn m_{i}(x) {{ 1 }}\n"));
+    }
+    src.push_str("  type Post = Int\n}\n");
+
+    let (c, _) = check_labels_off(&src);
+    let entry = c.resolved.modules[c.resolved.entry_module()].source;
+    let pre_off = src.find("type Pre = Int").unwrap();
+    let post_off = src.find("type Post = Int").unwrap();
+
+    let run = |span_off: usize| -> u64 {
+        let budget = Budget::with_byte_limits_and_ways(u64::MAX, u64::MAX, u64::MAX, true);
+        let mut g = Graph::with_budget(budget.clone());
+        g.set_source(entry);
+        let a = g.fresh();
+        let b = g.fresh();
+        let seed = SeedInfo { kind: SeedKind::While, source: entry, span: Span::new(0, 5) };
+        g.seed(a, seed);
+        g.edge(a, b, EdgeWhy::Call(Span::new(span_off, span_off + 3)));
+        g.edge(a, b, EdgeWhy::Arg(Span::new(span_off, span_off + 3)));
+        let solved = Rc::new(Solved {
+            id: 0,
+            sinks: NestedSinks::new(&[(None, b)], g.len() as usize),
+            slots: vec![vec![]],
+            graph: g,
+        });
+        let before = budget.used();
+        let summaries = HashMap::new();
+        let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
+        let way = ex.explain(&PendingWay { obj_index: 0, target: b, seed, solved });
+        assert_eq!(way.len(), 2);
+        budget.used() - before
+    };
+
+    let used_pre = run(pre_off);
+    let used_post = run(post_off);
+    assert!(
+        used_post >= used_pre + 2 * k as u64,
+        "expected step_key walk past {k} closed defs to charge at least {} units: pre={used_pre}, post={used_post}",
+        2 * k
+    );
+}
+
+#[test]
+fn explainer_charges_defs_indexing() {
+    use ker::span::Span;
+    use ker::termination::explain::{Explainer, PendingWay};
+    use ker::termination::graph::{Budget, EdgeWhy, Graph, SeedInfo, SeedKind};
+    use ker::termination::solve::{NestedSinks, Solved};
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    let extra = 50usize;
+    let small_src = String::from("  \ntotal fn go() -> Int { 1 }\n");
+    let mut big_src = String::from("  \ntotal fn go() -> Int { 1 }\n");
+    for i in 0..extra {
+        big_src.push_str(&format!("fn d_{i}() -> Int {{ 1 }}\n"));
+    }
+
+    let run = |src: &str| -> u64 {
+        let (c, _) = check_labels_off(src);
+        let entry = c.resolved.modules[c.resolved.entry_module()].source;
+        let budget = Budget::with_byte_limits_and_ways(u64::MAX, u64::MAX, u64::MAX, true);
+        let mut g = Graph::with_budget(budget.clone());
+        g.set_source(entry);
+        let a = g.fresh();
+        let b = g.fresh();
+        let seed = SeedInfo { kind: SeedKind::While, source: entry, span: Span::new(0, 1) };
+        g.seed(a, seed);
+        // Span at 0..1 lies before every definition, so `step_key` does 0 walk iterations.
+        g.edge(a, b, EdgeWhy::Call(Span::new(0, 1)));
+        g.edge(a, b, EdgeWhy::Arg(Span::new(0, 1)));
+        let solved = Rc::new(Solved {
+            id: 0,
+            sinks: NestedSinks::new(&[(None, b)], g.len() as usize),
+            slots: vec![vec![]],
+            graph: g,
+        });
+        let before = budget.used();
+        let summaries = HashMap::new();
+        let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
+        let way = ex.explain(&PendingWay { obj_index: 0, target: b, seed, solved });
+        assert_eq!(way.len(), 2);
+        budget.used() - before
+    };
+
+    let used_small = run(&small_src);
+    let used_big = run(&big_src);
+    assert!(
+        used_big >= used_small + extra as u64,
+        "expected defs indexing to charge at least {extra} extra units: small={used_small}, big={used_big}"
+    );
+}
+
+#[test]
+fn explainer_charges_stale_heap_pops() {
+    use ker::span::Span;
+    use ker::termination::explain::{Explainer, PendingWay};
+    use ker::termination::graph::{
+        Budget, Callee, EdgeWhy, End, Graph, SeedInfo, SeedKind, UseSite,
+    };
+    use ker::termination::solve::{NestedSinks, Solved};
+    use ker::termination::walk::CallableId;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    let (c, _) = check_labels_off("total fn go() -> Int { 1 }\n");
+    let entry = c.resolved.modules[c.resolved.entry_module()].source;
+    let k = 40usize;
+
+    let run = |stop_at_t5: bool| -> u64 {
+        let budget = Budget::with_byte_limits_and_ways(u64::MAX, u64::MAX, u64::MAX, true);
+        let mut g = Graph::with_budget(budget.clone());
+        g.set_source(entry);
+        let a = g.fresh();
+        let m = g.fresh();
+        let u1 = g.fresh();
+        let u2 = g.fresh();
+        let t5 = g.fresh();
+        let inner_s0 = g.fresh();
+        let inner_s1 = g.fresh();
+        let seed = SeedInfo { kind: SeedKind::While, source: entry, span: Span::new(0, 5) };
+        g.seed(a, seed);
+        g.edge(a, m, EdgeWhy::Call(Span::new(6, 7)));
+        g.edge(m, u1, EdgeWhy::Call(Span::new(8, 9)));
+        g.edge(u1, u2, EdgeWhy::Call(Span::new(10, 11)));
+        g.edge(u2, t5, EdgeWhy::Call(Span::new(12, 13)));
+        g.edge(inner_s0, inner_s1, EdgeWhy::Call(Span::new(14, 15)));
+
+        // Queue `k` stale cost-4 entries for `m` (already settled at cost 2)
+        // via `Through` edges leaving `a` (cost 1) + inner cost 1 + extra 2 = 4.
+        for _ in 0..k {
+            let site = g.add_use(UseSite {
+                callee: Callee::Here(CallableId(0)),
+                source: entry,
+                span: Span::new(16, 17),
+            });
+            g.edge_through(
+                a,
+                m,
+                EdgeWhy::Call(Span::new(16, 17)),
+                Some((
+                    entry,
+                    EdgeWhy::Through { site, from: End::Slot(0), to: End::Slot(1) },
+                )),
+            );
+        }
+
+        let solved = Rc::new(Solved {
+            id: 0,
+            sinks: NestedSinks::new(&[(None, t5)], g.len() as usize),
+            slots: vec![vec![inner_s0, inner_s1]],
+            graph: g,
+        });
+        let before = budget.used();
+        let summaries = HashMap::new();
+        let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
+        let target = if stop_at_t5 { t5 } else { u1 };
+        let way = ex.explain(&PendingWay { obj_index: 0, target, seed, solved });
+        assert_eq!(way.len(), if stop_at_t5 { 5 } else { 3 });
+        budget.used() - before
+    };
+
+    let used_u1 = run(false);
+    let used_t5 = run(true);
+    assert!(
+        used_t5 >= used_u1 + k as u64,
+        "expected popping {k} stale heap entries to charge at least {k} units: u1={used_u1}, t5={used_t5}"
+    );
+}
