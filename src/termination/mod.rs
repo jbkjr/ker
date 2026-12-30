@@ -1281,8 +1281,11 @@ impl<'a> PassCtx<'a> {
             .iter()
             .map(|k| if k.is_row() { Ty::RowEmpty } else { Ty::unit() })
             .collect();
-        let mut g = Graph::new();
+        let mut g = Graph::with_budget(self.budget.clone());
         let sink = g.fresh();
+        if g.over_limit() {
+            return Err(Unsupported::new("too_large", 1));
+        }
         let empty_gen = HashMap::new();
         let mut ctx = QualCtx {
             r: self.r,
@@ -1299,6 +1302,9 @@ impl<'a> PassCtx<'a> {
             instantiate_summary(&summary, &default_args, f.name_span, false, &mut ctx, &mut g)?;
         meet_goals(main_goals, sink, &[], None, &ctx, &mut self.goals, &mut g)?;
         let loops = LoopReach::of(&g);
+        if g.over_limit() {
+            return Err(Unsupported::new("too_large", 1));
+        }
         let owner = OwnerKind::Fn(f.name.clone());
         if let Some(obj) = judge_owner(&loops, &[sink], &owner, di.source, f.name_span, self.sources)
         {
@@ -1506,9 +1512,15 @@ impl<'a> PassCtx<'a> {
         // Read the impl's own `where` clause once before walking methods so
         // clause checks hold whether or not the impl writes any method.
         {
-            let mut g = Graph::new();
+            let mut g = Graph::with_budget(self.budget.clone());
             let sink = g.fresh();
+            if g.over_limit() {
+                return Err(Unsupported::new("too_large", 1));
+            }
             let (_, p_args) = init_decl_params(&head_sc.kinds, Some((sink, imp_def.span)), &mut g);
+            if g.over_limit() {
+                return Err(Unsupported::new("too_large", 1));
+            }
             let clause = impl_clause(self.r, self.t, imp.id, head_sc, Vec::new());
             let empty_gen = HashMap::new();
             let mut clause_ctx = QualCtx {
@@ -1527,6 +1539,9 @@ impl<'a> PassCtx<'a> {
                 meet_goals(sg.unproved, sink, &[], None, &clause_ctx, &mut self.goals, &mut g)?;
             }
             let loops = LoopReach::of(&g);
+            if g.over_limit() {
+                return Err(Unsupported::new("too_large", 1));
+            }
             let owner = OwnerKind::Impl(ti.name.clone());
             if let Some(obj) =
                 judge_owner(&loops, &[sink], &owner, imp_source, imp_def.span, self.sources)

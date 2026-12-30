@@ -12720,6 +12720,102 @@ fn allocation_budget_charges_entry_throws() {
 }
 
 #[test]
+fn allocation_budget_charges_impl_where_clause_and_entry_goals() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    let fns = (0..16).map(|_| "() -> Int").collect::<Vec<_>>().join(", ");
+    let check_units = |src: &str| {
+        let front = driver::load("clause_budget.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let b = Budget::unbounded();
+        let res = termination::check_with_budget(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+            b.clone(),
+        );
+        assert!(res.is_accepted(), "{res:?}");
+        (checked, b.used())
+    };
+
+    // A method-free impl's `where` clause carries a wide function tuple and charges the
+    // shared pass budget inside `analyze_impl`'s `where`-clause block.
+    let impl_without = format!(
+        "trait Need[a] {{ fn need(x: a) -> Int }}\n\
+         trait Tag[a] {{}}\n\
+         type Boxed[a] = Boxed(a)\n\
+         impl Need[Boxed[({fns})]] {{ fn need(x) {{ 1 }} }}\n\
+         impl Tag[Int] {{}}\n"
+    );
+    let impl_with = format!(
+        "trait Need[a] {{ fn need(x: a) -> Int }}\n\
+         trait Tag[a] {{}}\n\
+         type Boxed[a] = Boxed(a)\n\
+         impl Need[Boxed[({fns})]] {{ fn need(x) {{ 1 }} }}\n\
+         impl Tag[Int] where Need[Boxed[({fns})]] {{}}\n"
+    );
+    let (_, u_impl_without) = check_units(&impl_without);
+    let (impl_checked, u_impl_with) = check_units(&impl_with);
+    assert!(
+        u_impl_with >= u_impl_without + 16,
+        "expected impl where clause to charge pass budget: without={u_impl_without}, with={u_impl_with}"
+    );
+    let at_impl = termination::check_with_budget(
+        &impl_checked.resolved,
+        &impl_checked.typed,
+        &impl_checked.sources,
+        true,
+        Budget::new(u_impl_with),
+    );
+    assert!(at_impl.is_accepted(), "{at_impl:?}");
+    let under_impl = termination::check_with_budget(
+        &impl_checked.resolved,
+        &impl_checked.typed,
+        &impl_checked.sources,
+        true,
+        Budget::new(u_impl_with - 1),
+    );
+    assert!(under_impl.objections.is_empty());
+    assert_eq!(under_impl.unsupported, vec![Unsupported::new("too_large", 1)]);
+
+    // An entry `main` with a `where` bound meets its entry goals against the shared pass budget.
+    let make_entry = |name: &str| {
+        format!(
+            "trait Need[a] {{ fn need(x: a) -> Int }}\n\
+             type Boxed[a] = Boxed(a)\n\
+             impl Need[Boxed[({fns})]] {{ fn need(x) {{ 1 }} }}\n\
+             fn {name}() -> Int where Need[Boxed[({fns})]] {{ 0 }}\n"
+        )
+    };
+    let (_, u_not_main) = check_units(&make_entry("not_main"));
+    let (entry_checked, u_main) = check_units(&make_entry("main"));
+    assert!(
+        u_main >= u_not_main + 16,
+        "expected check_entry_goals to charge pass budget: not_main={u_not_main}, main={u_main}"
+    );
+    let at_entry = termination::check_with_budget(
+        &entry_checked.resolved,
+        &entry_checked.typed,
+        &entry_checked.sources,
+        true,
+        Budget::new(u_main),
+    );
+    assert!(at_entry.is_accepted(), "{at_entry:?}");
+    let under_entry = termination::check_with_budget(
+        &entry_checked.resolved,
+        &entry_checked.typed,
+        &entry_checked.sources,
+        true,
+        Budget::new(u_main - 1),
+    );
+    assert!(under_entry.objections.is_empty());
+    assert_eq!(under_entry.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
 fn allocation_budget_enforces_byte_requested_and_peak_limits() {
     use ker::termination::graph::Budget;
     use ker::termination::Unsupported;
