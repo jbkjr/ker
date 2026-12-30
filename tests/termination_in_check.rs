@@ -169,8 +169,26 @@ fn f() -> Int ! Box[Int] { put() }
     assert_eq!(kinds, vec!["malformed_op_scheme"]);
 }
 
+fn assert_cli_check_ok(tag: &str, file_name: &str, src: &str) {
+    let dir = Scratch::new(tag);
+    let file = dir.write(file_name, src);
+    let path_str = file.to_str().unwrap();
+
+    let plain = ker_in(&dir.0, &["check", path_str]);
+    assert!(plain.status.success(), "stderr: {}", String::from_utf8_lossy(&plain.stderr));
+    assert_eq!(String::from_utf8_lossy(&plain.stdout).trim(), "ok: no errors");
+    assert!(plain.stderr.is_empty(), "unexpected stderr: {}", String::from_utf8_lossy(&plain.stderr));
+
+    let json_out = ker_in(&dir.0, &["check", "--json", path_str]);
+    assert!(json_out.status.success(), "stderr: {}", String::from_utf8_lossy(&json_out.stderr));
+    let parsed = Json::parse(&String::from_utf8_lossy(&json_out.stdout)).expect("valid json");
+    assert_eq!(parsed.get("ok").and_then(Json::as_bool), Some(true));
+    let diags = parsed.get("diagnostics").and_then(Json::as_array).expect("diagnostics array");
+    assert!(diags.is_empty(), "expected empty diagnostics array, got {:?}", diags);
+}
+
 #[test]
-fn spending_the_termination_limit_leaves_check_unchanged() {
+fn spending_the_unit_limit_leaves_check_unchanged() {
     let k = 6usize;
     let mut src = String::from("alias T0 = () -> Int ! {}\n");
     for i in 1..=k {
@@ -196,21 +214,15 @@ fn spending_the_termination_limit_leaves_check_unchanged() {
     assert!(res.objections.is_empty(), "expected no objections, got {:?}", res.objections);
     assert_eq!(res.unsupported, vec![Unsupported::new("too_large", 1)]);
 
-    let dir = Scratch::new("limit");
-    let file = dir.write("limit.ker", &src);
-    let path_str = file.to_str().unwrap();
+    let (direct, run) =
+        termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, false);
+    assert!(direct.objections.is_empty(), "expected no objections, got {:?}", direct.objections);
+    assert_eq!(direct.unsupported, vec![Unsupported::new("too_large", 1)]);
+    assert!(run.used > run.limit, "expected units over limit: {run:?}");
+    assert!(run.requested < run.limit_requested, "expected requested bytes under limit: {run:?}");
+    assert!(run.peak < run.limit_peak, "expected peak bytes under limit: {run:?}");
 
-    let plain = ker_in(&dir.0, &["check", path_str]);
-    assert!(plain.status.success(), "stderr: {}", String::from_utf8_lossy(&plain.stderr));
-    assert_eq!(String::from_utf8_lossy(&plain.stdout).trim(), "ok: no errors");
-    assert!(plain.stderr.is_empty(), "unexpected stderr: {}", String::from_utf8_lossy(&plain.stderr));
-
-    let json_out = ker_in(&dir.0, &["check", "--json", path_str]);
-    assert!(json_out.status.success(), "stderr: {}", String::from_utf8_lossy(&json_out.stderr));
-    let parsed = Json::parse(&String::from_utf8_lossy(&json_out.stdout)).expect("valid json");
-    assert_eq!(parsed.get("ok").and_then(Json::as_bool), Some(true));
-    let diags = parsed.get("diagnostics").and_then(Json::as_array).expect("diagnostics array");
-    assert!(diags.is_empty(), "expected empty diagnostics array, got {:?}", diags);
+    assert_cli_check_ok("limit", "limit.ker", &src);
 }
 
 #[test]
@@ -229,19 +241,12 @@ fn spending_the_byte_limit_leaves_check_unchanged() {
     assert!(res.objections.is_empty(), "expected no objections, got {:?}", res.objections);
     assert_eq!(res.unsupported, vec![Unsupported::new("too_large", 1)]);
 
-    let dir = Scratch::new("byte_limit");
-    let file = dir.write("byte_limit.ker", &src);
-    let path_str = file.to_str().unwrap();
+    let (direct, run) =
+        termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, false);
+    assert!(direct.objections.is_empty(), "expected no objections, got {:?}", direct.objections);
+    assert_eq!(direct.unsupported, vec![Unsupported::new("too_large", 1)]);
+    assert!(run.peak > run.limit_peak, "expected peak bytes over limit: {run:?}");
+    assert!(run.used < run.limit, "expected units under limit: {run:?}");
 
-    let plain = ker_in(&dir.0, &["check", path_str]);
-    assert!(plain.status.success(), "stderr: {}", String::from_utf8_lossy(&plain.stderr));
-    assert_eq!(String::from_utf8_lossy(&plain.stdout).trim(), "ok: no errors");
-    assert!(plain.stderr.is_empty(), "unexpected stderr: {}", String::from_utf8_lossy(&plain.stderr));
-
-    let json_out = ker_in(&dir.0, &["check", "--json", path_str]);
-    assert!(json_out.status.success(), "stderr: {}", String::from_utf8_lossy(&json_out.stderr));
-    let parsed = Json::parse(&String::from_utf8_lossy(&json_out.stdout)).expect("valid json");
-    assert_eq!(parsed.get("ok").and_then(Json::as_bool), Some(true));
-    let diags = parsed.get("diagnostics").and_then(Json::as_array).expect("diagnostics array");
-    assert!(diags.is_empty(), "expected empty diagnostics array, got {:?}", diags);
+    assert_cli_check_ok("byte_limit", "byte_limit.ker", &src);
 }
