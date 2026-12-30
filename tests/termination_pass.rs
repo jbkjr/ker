@@ -12970,3 +12970,23 @@ impl Run[Wrap[a]] where Give[a, Out = total () -> Int], Give[a, Out = total () -
         "expected methodless impl with matching marks to be accepted"
     );
 }
+
+#[test]
+fn plain_where_bound_at_function_holding_tuple_array_and_data_type() {
+    let pre = "\
+type Wrap[a] = Wrap(a)
+impl Show[Wrap[total () -> Int]] { fn show(x) { let Wrap(f) = x; \"{f()}\" } }
+type Bx[t] = Bx(t)
+impl Show[Bx[t]] where Show[t] { fn show(x) { let Bx(v) = x; show(v) } }
+type Holder[a, b] = Holder(a, b)
+";
+    for expr in ["Bx((Wrap(k), 1))", "Bx([Wrap(k)])", "Bx(Holder(Wrap(k), 1))"] {
+        let ok_src = format!("{pre}fn go(k: total () -> Int) -> String {{ show({expr}) }}\n");
+        assert!(
+            check_labels_off(&ok_src).1.is_accepted(),
+            "expected accepted for plain bound at {expr}:\n{ok_src}"
+        );
+        let bad_src = format!("{pre}fn go(k: () -> Int) -> String {{ show({expr}) }}\n");
+        assert_objection(&bad_src, &["go"], Some(SeedKind::WrittenFn));
+    }
+}

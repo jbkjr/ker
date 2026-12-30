@@ -630,8 +630,10 @@ pub fn scheme_goals(
             eq_items.push((eq.owner, eq.name.clone(), eq_gen_ty, eq_goal_ty, eq_q));
         }
 
-        let wb_written_carries =
-            at.contains_fn() || eq_items.iter().any(|(_, _, _, _, q)| q.contains_fn());
+        let wb_written_carries = ty_carries_fn(ctx.r, ctx.t, &wb_gen_ty)
+            || eq_items
+                .iter()
+                .any(|(_, _, eq_gen_ty, _, _)| ty_carries_fn(ctx.r, ctx.t, eq_gen_ty));
         let (target, target_written) = if in_scheme {
             (&mut scheme_out, &mut scheme_written)
         } else {
