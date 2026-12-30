@@ -125,19 +125,30 @@ struct BudgetInner {
 
 /// Shared allocation budget for one run of the termination pass.
 ///
-/// 1. **Charged (1 unit each):** allocating a graph node ([`Graph::fresh`]),
+/// 1. **Charged (1 unit each):** allocating a graph node other than each
+///    graph's two sentinel slots `FINISHES` and `MAY_LOOP` ([`Graph::fresh`]),
 ///    requesting an edge ([`Graph::edge`], including [`Graph::seed`]), and
-///    popping a goal from `meet_goals` or the unseen-impl search
-///    (`search_marked_impls`). Nothing else (`bound_goal_limit` stays as is).
-/// 2. **Limit:** [`super::UNITS_PER_BYTE`] times the bytes of every loaded
-///    source file in `SourceMap` (library included).
-/// 3. **Spent means one answer:** past the limit no further allocation occurs,
-///    every allocating loop returns at once, and `termination::check` returns
-///    only one `Unsupported` (`too_large`, line 1 of the entry file).
-/// 4. **Order independence:** groups, members, impls, and traits are walked in
-///    a canonical order independent of source order, so units and stops match.
-/// 5. **No honest program stops:** `UNITS_PER_BYTE` is the smallest power of
-///    two keeping the largest share of any measured honest program `<= 1/8`.
+///    taking a goal from any of the three goal queues (`meet_goals`,
+///    `search_marked_impls`, `goal_proved_in_scope`). Nothing else is charged
+///    here; type trees are already built and capped by inference, and the
+///    per-search goal-step limits stay intact.
+/// 2. **Limit:** [`super::UNITS_PER_TYPE_NODE`] times the number of type nodes
+///    recorded by inference across all loaded modules, the library included
+///    ([`super::typed_type_nodes`]), each type counted as a tree after
+///    substitution without building copies.
+/// 3. **Spent means one answer:** as soon as a charge would pass the limit,
+///    no further allocation occurs, every allocating loop returns at once, and
+///    `termination::check` returns only one `Unsupported` (`too_large`, line 1
+///    of the entry file) with no objection and no other report.
+/// 4. **Canonical order and report:** externs, SCCs, group members, invariant
+///    types, impls, impl methods, traits, trait default bodies, and unseen-impl
+///    search queues are walked in a canonical order independent of source order
+///    (by module, name, and canonical type structure), so units and stops do
+///    not depend on definition order. When multiple independent definitions
+///    have no answer, the canonically first one is reported.
+/// 5. **No honest program stops:** `UNITS_PER_TYPE_NODE` is the smallest power
+///    of two keeping every measured honest program at or under one eighth of
+///    its limit.
 #[derive(Clone, Debug)]
 pub struct Budget(Rc<BudgetInner>);
 

@@ -10110,26 +10110,26 @@ fn allocation_units_are_independent_of_definition_order_in_recursive_group() {
     let reversed: Vec<usize> = (0..n).rev().collect();
     let rotated: Vec<usize> = (0..n).map(|i| (i + 3) % n).collect();
 
-    let run = |order: &[usize]| -> (bool, usize, Vec<&'static str>, u64) {
+    let run = |order: &[usize]| -> (bool, usize, Vec<&'static str>, u64, u64) {
         let src = build(order);
         let front = driver::load("ring.ker", &src, &driver::no_loader);
         let checked = driver::check_labels_off(front);
         assert!(checked.ok(), "{}", checked.render());
-        let (res, used) =
+        let (res, run_b) =
             termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
         let unsup: Vec<&'static str> = res.unsupported.iter().map(|u| u.kind).collect();
-        (res.is_accepted(), res.objections.len(), unsup, used)
+        (res.is_accepted(), res.objections.len(), unsup, run_b.type_nodes, run_b.used)
     };
 
     let fwd = run(&forward);
     let rev = run(&reversed);
     let rot = run(&rotated);
-    assert!(fwd.0 && fwd.3 > 0, "expected accepted ring with positive units, got {fwd:?}");
+    assert!(fwd.0 && fwd.4 > 0, "expected accepted ring with positive units, got {fwd:?}");
     assert_eq!(fwd, rev, "forward vs reversed differed: fwd={fwd:?}, rev={rev:?}");
     assert_eq!(fwd, rot, "forward vs rotated differed: fwd={fwd:?}, rot={rot:?}");
 
-    let tight = fwd.3 / 2;
-    let run_tight = |order: &[usize]| -> (Vec<(usize, &'static str)>, u64) {
+    let tight = fwd.4 / 2;
+    let run_tight = |order: &[usize]| -> Vec<(usize, &'static str)> {
         let src = build(order);
         let front = driver::load("ring.ker", &src, &driver::no_loader);
         let checked = driver::check_labels_off(front);
@@ -10140,14 +10140,13 @@ fn allocation_units_are_independent_of_definition_order_in_recursive_group() {
             &checked.typed,
             &checked.sources,
             true,
-            budget.clone(),
+            budget,
         );
         assert!(res.objections.is_empty());
-        let unsup = res.unsupported.iter().map(|u| (u.line, u.kind)).collect();
-        (unsup, budget.used())
+        res.unsupported.iter().map(|u| (u.line, u.kind)).collect()
     };
     let tf = run_tight(&forward);
-    assert_eq!(tf.0, vec![(1, "too_large")]);
+    assert_eq!(tf, vec![(1, "too_large")]);
     assert_eq!(tf, run_tight(&reversed));
     assert_eq!(tf, run_tight(&rotated));
 }
@@ -11539,7 +11538,9 @@ fn allocation_budget_small_limit_returns_only_too_large_at_line_one() {
         let front = driver::load("test.ker", src, &driver::no_loader);
         let checked = driver::check_labels_off(front);
         assert!(checked.ok(), "{}", checked.render());
-        termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true)
+        let (res, run_b) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        (res, run_b.used)
     };
 
     // Program that would get an objection: stop after `a` records its objection so
@@ -11576,9 +11577,9 @@ fn f(x: () -> Int ! {Stdout | e}) -> Int {
 }
 
 #[test]
-fn allocation_budget_exact_boundary_and_source_bytes_scaling() {
+fn allocation_budget_exact_boundary_and_type_nodes_scaling() {
     use ker::termination::graph::Budget;
-    use ker::termination::{source_bytes, unit_limit, Unsupported};
+    use ker::termination::{typed_type_nodes, unit_limit, Unsupported};
 
     let load = |src: &str| {
         let front = driver::load("test.ker", src, &driver::no_loader);
@@ -11592,8 +11593,9 @@ fn allocation_budget_exact_boundary_and_source_bytes_scaling() {
         ("total fn bad() -> Int { while false {}; 1 }\n", false),
     ] {
         let checked = load(src);
-        let (full, used) =
+        let (full, run_b) =
             termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        let used = run_b.used;
         assert!(used > 0);
         assert_eq!(full.is_accepted(), expect_accepted);
 
@@ -11623,15 +11625,15 @@ fn allocation_budget_exact_boundary_and_source_bytes_scaling() {
     let padded_src = format!("{plain_src}// {}\n", "x".repeat(2048));
     let plain = load(plain_src);
     let padded = load(&padded_src);
-    let b_plain = source_bytes(&plain.sources);
-    let b_padded = source_bytes(&padded.sources);
-    assert!(b_padded > b_plain);
-    assert!(unit_limit(b_padded) > unit_limit(b_plain));
-    let (_, u_plain) =
+    let t_plain = typed_type_nodes(&plain.typed);
+    let t_padded = typed_type_nodes(&padded.typed);
+    assert_eq!(t_padded, t_plain);
+    assert_eq!(unit_limit(t_padded), unit_limit(t_plain));
+    let (_, b_plain) =
         termination::check_with_units(&plain.resolved, &plain.typed, &plain.sources, true);
-    let (_, u_padded) =
+    let (_, b_padded) =
         termination::check_with_units(&padded.resolved, &padded.typed, &padded.sources, true);
-    assert_eq!(u_plain, u_padded);
+    assert_eq!(b_plain, b_padded);
 }
 
 #[test]
@@ -11648,9 +11650,9 @@ fn allocation_budget_charges_nodes_edges_and_queued_goals() {
         let front = driver::load("test.ker", src, &driver::no_loader);
         let checked = driver::check_labels_off(front);
         assert!(checked.ok(), "{}", checked.render());
-        let (res, u) =
+        let (res, run_b) =
             termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
-        (checked, res, u)
+        (checked, res, run_b.used)
     };
 
     // Nodes: a plain function allocates only its sink and own nodes (no edges, no goals).

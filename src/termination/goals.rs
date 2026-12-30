@@ -17,7 +17,7 @@ use crate::infer::{
 };
 use crate::resolve::{Resolved, UseAt};
 use crate::span::{SourceId, SourceMap, Span};
-use crate::types::{Kind, Pred, Scheme, Ty, TyCon, TyPrinter};
+use crate::types::{Kind, Pred, Scheme, Ty, TyCon};
 
 use super::graph::{Budget, EdgeWhy, Graph, QId};
 use super::qty::{
@@ -25,7 +25,7 @@ use super::qty::{
     QTy, QualCtx, UseArgs,
 };
 use super::sub::sub;
-use super::{is_library_def, is_library_module, Unsupported};
+use super::{impl_order_key, is_library_def, is_library_module, module_key, Unsupported};
 
 /// A trait that must hold of a type at a use. `at` is the type as it stands
 /// there; `assoc` gives, for each associated type of `tr` that the scheme
@@ -207,18 +207,22 @@ pub struct GoalState {
 }
 
 impl GoalState {
-    pub fn new(r: &Resolved, t: &Typed) -> Self { Self::with_limit(r, t, MAX_GOAL_STEPS) }
+    pub fn new(r: &Resolved, t: &Typed) -> Self {
+        Self::build(r, t, MAX_GOAL_STEPS, Budget::unbounded())
+    }
 
     /// Build a [`GoalState`] sharing `budget` with the pass run.
     pub fn with_budget(r: &Resolved, t: &Typed, budget: Budget) -> Self {
-        let mut s = Self::with_limit(r, t, MAX_GOAL_STEPS);
-        s.budget = budget;
-        s
+        Self::build(r, t, MAX_GOAL_STEPS, budget)
     }
 
     /// Build a [`GoalState`] with an explicit goal-step limit (used by unit
     /// tests of `bound_goal_limit`).
     pub fn with_limit(r: &Resolved, t: &Typed, limit: usize) -> Self {
+        Self::build(r, t, limit, Budget::unbounded())
+    }
+
+    fn build(r: &Resolved, t: &Typed, limit: usize, budget: Budget) -> Self {
         let mut marked_impls = HashSet::new();
         for imp in &r.impls {
             if is_library_module(&r.modules[imp.module]) {
@@ -233,7 +237,7 @@ impl GoalState {
         Self {
             marked_impls,
             limit,
-            budget: Budget::unbounded(),
+            budget,
             marked_cache: HashMap::new(),
             standin_marked_cache: HashMap::new(),
             derived_answers: HashSet::new(),
@@ -1744,17 +1748,24 @@ pub fn scheme_scope_bounds(r: &Resolved, t: &Typed, sc: &Scheme, gvs: &[Ty]) -> 
 
 /// Whether `scope_bounds` proves `(tr, ty)` directly or through the sub-goals
 /// of `answer` (for instance `Ord[Option[k]]` from `where Ord[k]`).
+///
+/// Charges `budget` once per goal taken from the queue; returns `false`
+/// immediately if `budget` passes its limit.
 pub fn goal_proved_in_scope(
     r: &Resolved,
     t: &Typed,
     tr: TraitId,
     ty: &Ty,
     scope_bounds: &[(TraitId, Ty)],
+    budget: &Budget,
 ) -> bool {
     let mut work = VecDeque::from([(tr, zonk_ty(t, ty))]);
     let mut seen = HashSet::new();
     let mut steps = 0usize;
     while let Some((cur_tr, cur_ty)) = work.pop_front() {
+        if !budget.step() {
+            return false;
+        }
         if !seen.insert((cur_tr, cur_ty.clone())) {
             continue;
         }
@@ -1828,9 +1839,12 @@ fn enqueue_impls(
         }
     }
     if matching.len() > 1 {
-        matching.sort_by_key(|&(imp, sc)| {
-            (r.modules[imp.module].path.as_slice(), TyPrinter::new(r, &t.subst).qualified().ty(&sc.ty))
-        });
+        let mut keyed: Vec<_> = matching
+            .into_iter()
+            .map(|(imp, sc)| (impl_order_key(r, t, imp), imp, sc))
+            .collect();
+        keyed.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
+        matching = keyed.into_iter().map(|(_, imp, sc)| (imp, sc)).collect();
     }
     for (imp, head_sc) in matching {
         let rigids = head_var_rigids(&head_sc.kinds);
@@ -2010,7 +2024,7 @@ fn search_marked_impls(
                     });
                     reached_var_adts.extend(unknown);
                     let mut adts: Vec<TypeId> = reached_var_adts.into_iter().collect();
-                    adts.sort_by_key(|&u| (r.modules[r.ty(u).module].path.as_slice(), r.ty(u).name.as_str()));
+                    adts.sort_by_key(|&u| (module_key(&r.modules[r.ty(u).module]), r.ty(u).name.as_str()));
                     for u in adts {
                         if enqueue_impls(r, t, marked, field_tr, Some(u), &mut work) {
                             return Ok(true);

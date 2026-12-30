@@ -363,6 +363,10 @@ fn apply_summary_edges(
 /// `Kind::EffectRow` variable's qualifier node gets an edge into `sink` (used
 /// when checking an impl's method or a default body against its trait
 /// declaration).
+///
+/// If `cg` passes its budget limit while allocating effect-row nodes, the loop
+/// stops immediately and returns shortened parallel vectors; callers must
+/// check `cg.over_limit()` before indexing or reading the result.
 pub fn init_decl_params(
     param_kinds: &[Kind],
     row_sink: Option<(QId, Span)>,
@@ -662,14 +666,15 @@ fn fn_decl_head<'a>(
 }
 
 /// Build the solved summary of an `extern "C"` function from its declared
-/// scheme. An extern has no Ker body and may run for ever unless its certified
-/// wrapper calls it, so its own qualifier carries a [`SeedKind::ExternFn`] seed
-/// at its declaration name. The C destructor named in `type T drop f` is
-/// trusted to return (declaring the handle is its certificate), so dropping a
-/// foreign handle adds no seed and a `total fn`, check, or certified wrapper
-/// may hold a handle and let it go. Written types and rows are omitted because
-/// an `out` parameter reshapes the scheme's parameter and return types, and
-/// externs carry no function types or written marks.
+/// scheme, charging graph allocations against the pass's shared `budget`. An
+/// extern has no Ker body and may run for ever unless its certified wrapper
+/// calls it, so its own qualifier carries a [`SeedKind::ExternFn`] seed at its
+/// declaration name. The C destructor named in `type T drop f` is trusted to
+/// return (declaring the handle is its certificate), so dropping a foreign
+/// handle adds no seed and a `total fn`, check, or certified wrapper may hold
+/// a handle and let it go. Written types and rows are omitted because an `out`
+/// parameter reshapes the scheme's parameter and return types, and externs
+/// carry no function types or written marks.
 pub fn build_extern_fn_summary(
     r: &Resolved,
     t: &Typed,
@@ -721,6 +726,9 @@ pub fn build_lib_fn_summary(
     build_lib_fn_summary_with_budget(r, t, d, line, Budget::unbounded())
 }
 
+/// Build the solved summary of a library function from its declared signature
+/// without walking its body, charging allocations against the pass's shared
+/// `budget`.
 pub(crate) fn build_lib_fn_summary_with_budget(
     r: &Resolved,
     t: &Typed,
@@ -892,6 +900,9 @@ pub fn build_builtin_summary(
     build_builtin_summary_with_budget(r, t, b, line, Budget::unbounded())
 }
 
+/// Build the solved summary of an ordinary built-in function from its recorded
+/// scheme and written marks, charging allocations against the pass's shared
+/// `budget`.
 pub(crate) fn build_builtin_summary_with_budget(
     r: &Resolved,
     t: &Typed,
@@ -956,7 +967,8 @@ pub(crate) fn build_builtin_summary_with_budget(
 }
 
 /// Build the solved summary of a constructor with fields from its declared
-/// field types (`declared_field`).
+/// field types (`declared_field`), charging allocations against the pass's
+/// shared `budget`.
 pub fn build_ctor_summary(
     r: &Resolved,
     t: &Typed,
@@ -1010,9 +1022,10 @@ pub fn build_ctor_summary(
 }
 
 /// Build the solved summary of an effect operation from its declared scheme
-/// (`Typed.op_schemes`) and written marks (`Typed.written_ops`). Its own
-/// qualifier finishes: performing adds no loop to the performer. Its effect row
-/// carries one label for the effect when the effect has parameters.
+/// (`Typed.op_schemes`) and written marks (`Typed.written_ops`), charging
+/// allocations against the pass's shared `budget`. Its own qualifier finishes:
+/// performing adds no loop to the performer. Its effect row carries one label
+/// for the effect when the effect has parameters.
 pub fn build_op_summary(
     r: &Resolved,
     t: &Typed,
@@ -1160,6 +1173,8 @@ pub fn build_method_summary(
     build_method_summary_with_budget(r, t, tr, mi, line, Budget::unbounded())
 }
 
+/// Build the solved summary of a trait method from its declared scheme and
+/// written marks, charging allocations against the pass's shared `budget`.
 pub(crate) fn build_method_summary_with_budget(
     r: &Resolved,
     t: &Typed,

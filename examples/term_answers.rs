@@ -129,12 +129,10 @@ fn run() -> i32 {
     match check_target(path, target, true) {
         CheckOutcome::Checked(mut cs) => {
             if cs.ok() {
-                let (s, units) =
+                let (s, run) =
                     termination::check_with_units(&cs.resolved, &cs.typed, &cs.sources, true);
                 if std::env::var_os("KER_TERM_UNITS").is_some() {
-                    let bytes = termination::source_bytes(&cs.sources);
-                    let limit = termination::unit_limit(bytes);
-                    eprintln!("S-UNITS bytes={bytes} limit={limit} units={units}");
+                    eprintln!("S-UNITS nodes={} limit={} units={}", run.type_nodes, run.limit, run.used);
                 }
                 if !s.is_unsupported() && !s.objections.is_empty() {
                     print_pass_result("S", &s, &cs.sources, show_files);

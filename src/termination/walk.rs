@@ -2491,10 +2491,13 @@ impl<'a> BodyWalker<'a> {
             }
             ExprKind::RecordUpdate(base, fields) => {
                 let base_qty = self.walk_expr(base);
-                let field_qtys: Vec<(String, Span, QTy)> = fields
-                    .iter()
-                    .map(|f| (field_label(&f.name), f.value.span, self.walk_expr(&f.value)))
-                    .collect();
+                if self.g.over_limit() { return QTy::Plain; }
+                let mut field_qtys: Vec<(String, Span, QTy)> = Vec::with_capacity(fields.len());
+                for f in fields {
+                    let fq = self.walk_expr(&f.value);
+                    if self.g.over_limit() { return QTy::Plain; }
+                    field_qtys.push((field_label(&f.name), f.value.span, fq));
+                }
                 let Some(res_ty) = self.expr_ty(e.id, e.span) else {
                     return QTy::Plain;
                 };
@@ -2527,11 +2530,20 @@ impl<'a> BodyWalker<'a> {
             }
             ExprKind::StructLit { base, fields, .. } => {
                 let prev_unsup = self.unsupported.len();
-                let base_qty = base.as_deref().map(|b| (b.span, self.walk_expr(b)));
-                let field_qtys: Vec<(&str, Span, QTy)> = fields
-                    .iter()
-                    .map(|f| (f.name.as_str(), f.value.span, self.walk_expr(&f.value)))
-                    .collect();
+                let base_qty = match base.as_deref() {
+                    Some(b) => {
+                        let q = self.walk_expr(b);
+                        if self.g.over_limit() { return QTy::Plain; }
+                        Some((b.span, q))
+                    }
+                    None => None,
+                };
+                let mut field_qtys: Vec<(&str, Span, QTy)> = Vec::with_capacity(fields.len());
+                for f in fields {
+                    let fq = self.walk_expr(&f.value);
+                    if self.g.over_limit() { return QTy::Plain; }
+                    field_qtys.push((f.name.as_str(), f.value.span, fq));
+                }
                 if self.unsupported.len() > prev_unsup {
                     return QTy::Plain;
                 }
@@ -3380,7 +3392,17 @@ impl<'a> BodyWalker<'a> {
                     return;
                 };
                 let proved = !ty_has_var(&key_ty)
-                    || goal_proved_in_scope(self.r, self.t, ord, &key_ty, &self.scope_bounds);
+                    || goal_proved_in_scope(
+                        self.r,
+                        self.t,
+                        ord,
+                        &key_ty,
+                        &self.scope_bounds,
+                        self.g.budget(),
+                    );
+                if self.g.over_limit() {
+                    return;
+                }
                 if proved {
                     let prev_unsup = self.unsupported.len();
                     let key_qty = self.qualify(&key_ty, None, e.span);
@@ -3413,7 +3435,18 @@ impl<'a> BodyWalker<'a> {
                     self.note_unsupported("missing_trait_method", e.span);
                     return;
                 };
-                if !goal_proved_in_scope(self.r, self.t, ord, &cmp_ty, &self.scope_bounds) {
+                let proved = goal_proved_in_scope(
+                    self.r,
+                    self.t,
+                    ord,
+                    &cmp_ty,
+                    &self.scope_bounds,
+                    self.g.budget(),
+                );
+                if self.g.over_limit() {
+                    return;
+                }
+                if !proved {
                     match self.goals.may_run_marked_unproved(self.r, self.t, ord, &cmp_ty) {
                         Ok(true) => self.note_unsupported("derived_fn_instance", e.span),
                         Ok(false) => {}

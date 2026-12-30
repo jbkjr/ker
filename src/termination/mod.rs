@@ -26,7 +26,7 @@ use crate::resolve::{
     ValueRef, STD_MODULE,
 };
 use crate::span::{SourceId, SourceMap, Span};
-use crate::types::{label_base, Kind, Pred, Scheme, Ty, TyCon, TyPrinter, DIVERGE};
+use crate::types::{label_base, Kind, Pred, Scheme, Subst, Ty, TyCon, DIVERGE};
 
 use goals::{
     check_proof_nets, impl_clause, meet_goals, read_builtin_assoc, read_impl_assoc, read_impl_head,
@@ -78,16 +78,226 @@ impl CheckResult {
     }
 }
 
-/// Allocation units allowed per byte of loaded source file (library included).
-pub const UNITS_PER_BYTE: u64 = 2;
+/// Allocation units allowed per type node recorded by inference (all loaded
+/// modules, the library included).
+pub const UNITS_PER_TYPE_NODE: u64 = 4;
 
-/// Total byte length of every loaded source file, including the standard library.
-pub fn source_bytes(sources: &SourceMap) -> usize {
-    sources.files().iter().map(|f| f.text.len()).sum()
+/// Measured type-node count, unit limit, and units spent by one pass run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunBudget {
+    pub type_nodes: u64,
+    pub limit: u64,
+    pub used: u64,
 }
 
-/// Allocation limit for a program whose loaded sources total `bytes` bytes.
-pub fn unit_limit(bytes: usize) -> u64 { (bytes as u64).saturating_mul(UNITS_PER_BYTE) }
+struct TypeNodeCounter<'a> {
+    bindings: &'a [Option<Ty>],
+    var_sizes: Vec<u64>,
+    stack: Vec<&'a Ty>,
+}
+
+impl<'a> TypeNodeCounter<'a> {
+    #[inline(always)]
+    fn push_child(&mut self, ty: &'a Ty, total: &mut u64) {
+        match ty {
+            Ty::Con(_, args) | Ty::Tuple(args) if args.is_empty() => {
+                *total = total.saturating_add(1);
+            }
+            Ty::Rigid(_) | Ty::Gen(_) | Ty::RowEmpty | Ty::Error => {
+                *total = total.saturating_add(1);
+            }
+            Ty::Var(v) => {
+                if let Some(Some(_)) = self.bindings.get(*v as usize) {
+                    self.stack.push(ty);
+                } else {
+                    *total = total.saturating_add(1);
+                }
+            }
+            _ => self.stack.push(ty),
+        }
+    }
+
+    fn count_bound_var(&mut self, v: u32) -> u64 {
+        let idx = v as usize;
+        if self.var_sizes.is_empty() {
+            self.var_sizes.resize(self.bindings.len(), 0);
+        }
+        let cached = self.var_sizes[idx];
+        if cached != 0 {
+            return cached;
+        }
+        self.var_sizes[idx] = u64::MAX;
+        let bound = self.bindings[idx].as_ref().expect("bound variable");
+        let saved_len = self.stack.len();
+        let n = self.count_ty_from(bound, saved_len);
+        self.var_sizes[idx] = n;
+        n
+    }
+
+    fn count_ty_from(&mut self, mut cur: &'a Ty, base_len: usize) -> u64 {
+        let mut total = 0u64;
+        loop {
+            match cur {
+                Ty::RowExt(_, args, rest) => {
+                    total = total.saturating_add(1);
+                    for a in args {
+                        self.push_child(a, &mut total);
+                    }
+                    cur = rest;
+                    continue;
+                }
+                Ty::Con(_, args) | Ty::Tuple(args) => {
+                    total = total.saturating_add(1);
+                    if let Some((first, rest)) = args.split_first() {
+                        for a in rest {
+                            self.push_child(a, &mut total);
+                        }
+                        cur = first;
+                        continue;
+                    }
+                }
+                Ty::Fn(params, ret, row) => {
+                    total = total.saturating_add(1);
+                    for p in params {
+                        self.push_child(p, &mut total);
+                    }
+                    self.push_child(ret, &mut total);
+                    cur = row;
+                    continue;
+                }
+                Ty::Record(row) => {
+                    total = total.saturating_add(1);
+                    cur = row;
+                    continue;
+                }
+                Ty::Var(v) => {
+                    if let Some(Some(_)) = self.bindings.get(*v as usize) {
+                        let n = self.count_bound_var(*v);
+                        total = total.saturating_add(n);
+                    } else {
+                        total = total.saturating_add(1);
+                    }
+                }
+                Ty::Rigid(_) | Ty::Gen(_) | Ty::RowEmpty | Ty::Error => {
+                    total = total.saturating_add(1);
+                }
+            }
+            if self.stack.len() == base_len {
+                return total;
+            }
+            cur = self.stack.pop().expect("stack above base_len");
+        }
+    }
+
+    #[inline]
+    fn count_ty(&mut self, ty: &'a Ty) -> u64 {
+        let base_len = self.stack.len();
+        self.count_ty_from(ty, base_len)
+    }
+
+    fn count_scheme(&mut self, sc: &'a Scheme) -> u64 {
+        let mut total = self.count_ty(&sc.ty);
+        for (_, bty) in &sc.bounds {
+            total = total.saturating_add(self.count_ty(bty));
+        }
+        for pred in &sc.preds {
+            match pred {
+                Pred::Trait(_, ty)
+                | Pred::OneShot(ty)
+                | Pred::ThreadSafe(ty)
+                | Pred::Pure(ty)
+                | Pred::Send(ty)
+                | Pred::Data(ty) => {
+                    total = total.saturating_add(self.count_ty(ty));
+                }
+                Pred::AssocEq(_, a, _, b) | Pred::Carries(a, b) => {
+                    total = total.saturating_add(self.count_ty(a));
+                    total = total.saturating_add(self.count_ty(b));
+                }
+            }
+        }
+        total
+    }
+}
+
+/// Total number of type nodes recorded by inference across all loaded modules
+/// (the standard library included), counting each type as a tree after
+/// substitution without building zonked copies.
+///
+/// Tables counted in [`Typed`]:
+/// - Expression, pattern, binding, and definition types: `expr_types`,
+///   `pat_types`, `binder_types`, `def_types`.
+/// - Definition and declaration schemes (type, bounds, and predicates):
+///   `schemes`, `local_fn_schemes`, `method_schemes`, `ctor_schemes`,
+///   `op_schemes`, `builtin_schemes`, `impl_heads`, and `impl_assoc`.
+/// - Recorded instantiations: `insts` (both instantiated `ty` and `args`),
+///   `extra_inst_args`, and `local_insts`.
+pub fn typed_type_nodes(t: &Typed) -> u64 {
+    let mut counter = TypeNodeCounter {
+        bindings: t.subst.bindings(),
+        var_sizes: Vec::new(),
+        stack: Vec::with_capacity(64),
+    };
+    let mut total = 0u64;
+    for ty in t.expr_types.values() {
+        total = total.saturating_add(counter.count_ty(ty));
+    }
+    for ty in t.pat_types.values() {
+        total = total.saturating_add(counter.count_ty(ty));
+    }
+    for ty in t.binder_types.values() {
+        total = total.saturating_add(counter.count_ty(ty));
+    }
+    for ty in t.def_types.values() {
+        total = total.saturating_add(counter.count_ty(ty));
+    }
+    for sc in t.schemes.values() {
+        total = total.saturating_add(counter.count_scheme(sc));
+    }
+    for sc in t.local_fn_schemes.values() {
+        total = total.saturating_add(counter.count_scheme(sc));
+    }
+    for sc in t.method_schemes.values() {
+        total = total.saturating_add(counter.count_scheme(sc));
+    }
+    for sc in &t.ctor_schemes {
+        total = total.saturating_add(counter.count_scheme(sc));
+    }
+    for sc in &t.op_schemes {
+        total = total.saturating_add(counter.count_scheme(sc));
+    }
+    for sc in &t.builtin_schemes {
+        total = total.saturating_add(counter.count_scheme(sc));
+    }
+    for sc in t.impl_heads.values() {
+        total = total.saturating_add(counter.count_scheme(sc));
+    }
+    for ty in t.impl_assoc.values() {
+        total = total.saturating_add(counter.count_ty(ty));
+    }
+    for inst in t.insts.values() {
+        total = total.saturating_add(counter.count_ty(&inst.ty));
+        for a in &inst.args {
+            total = total.saturating_add(counter.count_ty(a));
+        }
+    }
+    for args in t.extra_inst_args.values() {
+        for a in args {
+            total = total.saturating_add(counter.count_ty(a));
+        }
+    }
+    for args in t.local_insts.values() {
+        for a in args {
+            total = total.saturating_add(counter.count_ty(a));
+        }
+    }
+    total
+}
+
+/// Allocation limit for a program whose recorded types total `type_nodes` nodes.
+pub fn unit_limit(type_nodes: u64) -> u64 {
+    type_nodes.saturating_mul(UNITS_PER_TYPE_NODE)
+}
 
 /// Whether a loaded module belongs to the standard library (the prelude or one
 /// of the embedded `std` modules) and is read by declaration rather than
@@ -116,11 +326,18 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
     check_with_units(r, t, sources, labels_off).0
 }
 
-/// Run the termination pass and return both the verdict and the units charged.
-pub fn check_with_units(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> (CheckResult, u64) {
-    let budget = Budget::new(unit_limit(source_bytes(sources)));
+/// Run the termination pass and return both the verdict and the budget counts
+/// (type nodes, limit, and units spent).
+pub fn check_with_units(
+    r: &Resolved,
+    t: &Typed,
+    sources: &SourceMap,
+    labels_off: bool,
+) -> (CheckResult, RunBudget) {
+    let type_nodes = typed_type_nodes(t);
+    let budget = Budget::new(unit_limit(type_nodes));
     let res = check_with_budget(r, t, sources, labels_off, budget.clone());
-    (res, budget.used())
+    (res, RunBudget { type_nodes, limit: budget.limit(), used: budget.used() })
 }
 
 /// Run the termination pass with a caller-supplied [`Budget`].
@@ -746,6 +963,15 @@ impl<'a> PassCtx<'a> {
         (sinks, loops)
     }
 
+    /// Walk every non-library extern, SCC (in canonical topological order),
+    /// entry-`Throw` formatting check, impl, and trait default body.
+    ///
+    /// Independent definitions are visited in canonical order by module, kind,
+    /// and name (and for impls, by impl module, trait module and name, and
+    /// canonical head type) rather than source order. When more than one
+    /// independent definition has no answer, the canonically first one is
+    /// reported so the verdict, report kind, and units do not depend on
+    /// definition order.
     fn run(
         &mut self,
         extern_defs: &[DefId],
@@ -754,7 +980,7 @@ impl<'a> PassCtx<'a> {
         impl_method_decls: &HashMap<DefId, &'a FnDecl>,
     ) -> Result<(), Unsupported> {
         let mut sorted_externs = extern_defs.to_vec();
-        sorted_externs.sort_by_key(|&d| (self.r.modules[self.r.def(d).module].path.as_slice(), self.r.def(d).qualified.as_str()));
+        sorted_externs.sort_by_key(|&d| (module_key(&self.r.modules[self.r.def(d).module]), self.r.def(d).qualified.as_str()));
         for d in sorted_externs {
             let di = self.r.def(d);
             let span = self.r.fn_decl(d).map_or(di.span, |f| f.name_span);
@@ -769,9 +995,9 @@ impl<'a> PassCtx<'a> {
                 let mut ms: Vec<_> = scc.iter().filter_map(|d| walked_defs.get(d).copied()).collect();
                 ms.sort_by_key(|&w| def_order_key(self.r, w));
                 let mut invs: Vec<_> = scc.iter().filter_map(|d| type_inv_defs.get(d).map(|&(tid, i)| (*d, tid, i))).collect();
-                invs.sort_by_key(|&(d, _, _)| (self.r.modules[self.r.def(d).module].path.as_slice(), self.r.def(d).qualified.as_str()));
+                invs.sort_by_key(|&(d, _, _)| (module_key(&self.r.modules[self.r.def(d).module]), self.r.def(d).qualified.as_str()));
                 let key = ms.first().map(|&w| def_order_key(self.r, w)).or_else(|| {
-                    invs.first().map(|&(d, _, _)| (self.r.modules[self.r.def(d).module].path.as_slice(), 6, self.r.def(d).qualified.as_str(), 0))
+                    invs.first().map(|&(d, _, _)| (module_key(&self.r.modules[self.r.def(d).module]), 6, self.r.def(d).qualified.as_str(), ""))
                 });
                 (ms, invs, key)
             }).collect();
@@ -806,11 +1032,8 @@ impl<'a> PassCtx<'a> {
         if self.budget.over_limit() || !self.out.unsupported.is_empty() { return Ok(()); }
         let mut user_impls: Vec<_> = self.r.impls.iter()
             .filter(|imp| !is_library_module(&self.r.modules[imp.module]))
-            .map(|imp| {
-                let head = self.t.impl_heads.get(&imp.id)
-                    .map(|sc| TyPrinter::new(self.r, &self.t.subst).qualified().ty(&sc.ty)).unwrap_or_default();
-                ((self.r.modules[imp.module].path.as_slice(), imp.trait_id.map_or("", |tr| self.r.trait_(tr).name.as_str()), head), imp)
-            }).collect();
+            .map(|imp| (impl_order_key(self.r, self.t, imp), imp))
+            .collect();
         user_impls.sort_by(|(a, _), (b, _)| a.cmp(b));
         for (_, imp) in user_impls {
             self.analyze_impl(imp, impl_method_decls)?;
@@ -819,7 +1042,7 @@ impl<'a> PassCtx<'a> {
         let mut user_traits: Vec<_> = self.r.traits.iter()
             .filter(|tr| !is_library_module(&self.r.modules[tr.module]))
             .collect();
-        user_traits.sort_by_key(|tr| (self.r.modules[tr.module].path.as_slice(), tr.name.as_str()));
+        user_traits.sort_by_key(|tr| (module_key(&self.r.modules[tr.module]), tr.name.as_str()));
         for tr in user_traits {
             self.analyze_default_bodies(tr)?;
             if self.budget.over_limit() || !self.out.unsupported.is_empty() { return Ok(()); }
@@ -1234,11 +1457,18 @@ impl<'a> PassCtx<'a> {
 
     /// Walk and judge every default method body of a non-library `trait`
     /// against its declaration at the trait's own variables (checked once
-    /// whether or not any impl inherits it).
+    /// whether or not any impl inherits it), in canonical method-name order
+    /// while preserving each method's original index for `method_schemes` and
+    /// [`WalkedDef::TraitDefault`].
     fn analyze_default_bodies(&mut self, tr: &'a TraitInfo) -> Result<(), Unsupported> {
-        for (i, m) in tr.methods.iter().enumerate() {
-            let Some(body) = &m.default_body else { continue };
-            let mi = i as u32;
+        let mut defaults: Vec<_> = tr
+            .methods
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| m.default_body.as_ref().map(|body| (i as u32, m, body)))
+            .collect();
+        defaults.sort_by_key(|&(_, m, _)| m.name.as_str());
+        for (mi, m, body) in defaults {
             let t = self.t;
             self.walk_and_fit_method(
                 WalkedDef::TraitDefault { tr, mi, m, body },
@@ -1262,18 +1492,251 @@ impl<'a> PassCtx<'a> {
     }
 }
 
+/// Canonical identity of a loaded module, independent of load order or spans.
+pub(crate) type ModuleKey<'a> = (Option<&'a str>, bool, &'a [String]);
+
+pub(crate) fn module_key(m: &LoadedModule) -> ModuleKey<'_> {
+    (m.origin.package.as_deref(), m.origin.is_dep, m.path.as_slice())
+}
+
+type OwnedModuleKey = (Option<String>, bool, Vec<String>);
+
+fn owned_module_key(m: &LoadedModule) -> OwnedModuleKey {
+    (m.origin.package.clone(), m.origin.is_dep, m.path.clone())
+}
+
+/// Canonical identity of an effect label inside an effect row.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CanonEffectLabel {
+    Effect {
+        module: OwnedModuleKey,
+        name: String,
+        instanced: bool,
+    },
+    Special {
+        label: String,
+        instanced: bool,
+    },
+}
+
+/// Canonical structural key for a type after substitution.
+///
+/// Built directly from `Ty` rather than a diagnostic printer so no module
+/// qualifier, effect identity, or deep subtree is dropped or truncated, and no
+/// allocation-order variable id or source position breaks a tie.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CanonTy {
+    Var(u32),
+    Rigid(u32),
+    Gen(u32),
+    Builtin(TyCon, Vec<CanonTy>),
+    Adt {
+        module: OwnedModuleKey,
+        name: String,
+        args: Vec<CanonTy>,
+    },
+    Cap {
+        module: OwnedModuleKey,
+        name: String,
+        args: Vec<CanonTy>,
+    },
+    Fn(Vec<CanonTy>, Box<CanonTy>, Box<CanonTy>),
+    Tuple(Vec<CanonTy>),
+    Record(Box<CanonTy>),
+    RecordRow(Vec<(String, Vec<CanonTy>)>, Box<CanonTy>),
+    EffectRow(Vec<(CanonEffectLabel, Vec<CanonTy>)>, Box<CanonTy>),
+    RowEmpty,
+    Error,
+}
+
+fn resolve_ty<'a>(subst: &'a Subst, mut ty: &'a Ty) -> &'a Ty {
+    while let Ty::Var(v) = ty {
+        match subst.var_binding(*v) {
+            Some(bound) => ty = bound,
+            None => break,
+        }
+    }
+    ty
+}
+
+struct CanonTyCtx<'a> {
+    r: &'a Resolved,
+    subst: &'a Subst,
+    vars: HashMap<u32, u32>,
+    rigids: HashMap<u32, u32>,
+    gens: HashMap<u32, u32>,
+}
+
+impl<'a> CanonTyCtx<'a> {
+    fn var_idx(&mut self, v: u32) -> u32 {
+        let next = self.vars.len() as u32;
+        *self.vars.entry(v).or_insert(next)
+    }
+
+    fn rigid_idx(&mut self, v: u32) -> u32 {
+        let next = self.rigids.len() as u32;
+        *self.rigids.entry(v).or_insert(next)
+    }
+
+    fn gen_idx(&mut self, i: u32) -> u32 {
+        let next = self.gens.len() as u32;
+        *self.gens.entry(i).or_insert(next)
+    }
+
+    fn effect_label(&self, raw: &str) -> CanonEffectLabel {
+        let (base, instanced) = label_base(raw);
+        if let Some(eid) = self.r.effect_by_label(base) {
+            let ei = self.r.effect(eid);
+            CanonEffectLabel::Effect {
+                module: owned_module_key(&self.r.modules[ei.module]),
+                name: ei.name.clone(),
+                instanced,
+            }
+        } else {
+            CanonEffectLabel::Special { label: base.to_string(), instanced }
+        }
+    }
+
+    fn build(&mut self, ty: &'a Ty, is_record_row: bool) -> CanonTy {
+        let subst = self.subst;
+        let ty = resolve_ty(subst, ty);
+        match ty {
+            Ty::Var(v) => CanonTy::Var(self.var_idx(*v)),
+            Ty::Rigid(v) => CanonTy::Rigid(self.rigid_idx(*v)),
+            Ty::Gen(i) => CanonTy::Gen(self.gen_idx(*i)),
+            Ty::Error => CanonTy::Error,
+            Ty::RowEmpty => CanonTy::RowEmpty,
+            Ty::Con(TyCon::Adt(tid), args) => {
+                let ti = self.r.ty(*tid);
+                let module = owned_module_key(&self.r.modules[ti.module]);
+                let name = ti.name.clone();
+                let cargs = args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| self.build(a, ti.param_kinds.get(i) == Some(&Kind::RecordRow)))
+                    .collect();
+                CanonTy::Adt { module, name, args: cargs }
+            }
+            Ty::Con(TyCon::Cap(eid), args) => {
+                let ei = self.r.effect(*eid);
+                let module = owned_module_key(&self.r.modules[ei.module]);
+                let name = ei.name.clone();
+                let cargs = args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| self.build(a, ei.param_kinds.get(i) == Some(&Kind::RecordRow)))
+                    .collect();
+                CanonTy::Cap { module, name, args: cargs }
+            }
+            Ty::Con(con, args) => {
+                CanonTy::Builtin(*con, args.iter().map(|a| self.build(a, false)).collect())
+            }
+            Ty::Tuple(items) if items.is_empty() => CanonTy::Builtin(TyCon::Unit, Vec::new()),
+            Ty::Tuple(items) => {
+                CanonTy::Tuple(items.iter().map(|a| self.build(a, false)).collect())
+            }
+            Ty::Fn(params, ret, row) => CanonTy::Fn(
+                params.iter().map(|p| self.build(p, false)).collect(),
+                Box::new(self.build(ret, false)),
+                Box::new(self.build(row, false)),
+            ),
+            Ty::Record(row) => CanonTy::Record(Box::new(self.build(row, true))),
+            Ty::RowExt(..) => {
+                let mut cur = ty;
+                if is_record_row {
+                    let mut raw_fields: Vec<(&str, &'a [Ty])> = Vec::new();
+                    while let Ty::RowExt(label, args, rest) = cur {
+                        raw_fields.push((label.as_str(), args.as_slice()));
+                        cur = resolve_ty(subst, rest);
+                    }
+                    raw_fields.sort_by_key(|&(label, _)| label);
+                    let fields = raw_fields
+                        .into_iter()
+                        .map(|(label, args)| {
+                            (label.to_string(), args.iter().map(|a| self.build(a, false)).collect())
+                        })
+                        .collect();
+                    let tail = self.build(cur, true);
+                    CanonTy::RecordRow(fields, Box::new(tail))
+                } else {
+                    let mut raw_labels: Vec<(CanonEffectLabel, &'a [Ty])> = Vec::new();
+                    while let Ty::RowExt(label, args, rest) = cur {
+                        raw_labels.push((self.effect_label(label), args.as_slice()));
+                        cur = resolve_ty(subst, rest);
+                    }
+                    raw_labels.sort_by(|(a, _), (b, _)| a.cmp(b));
+                    let mut labels: Vec<(CanonEffectLabel, Vec<CanonTy>)> = raw_labels
+                        .into_iter()
+                        .map(|(clabel, args)| {
+                            (clabel, args.iter().map(|a| self.build(a, false)).collect())
+                        })
+                        .collect();
+                    labels.sort();
+                    let tail = self.build(cur, false);
+                    CanonTy::EffectRow(labels, Box::new(tail))
+                }
+            }
+        }
+    }
+}
+
+fn canonical_ty_key<'a>(r: &'a Resolved, subst: &'a Subst, ty: &'a Ty) -> CanonTy {
+    let mut ctx = CanonTyCtx {
+        r,
+        subst,
+        vars: HashMap::new(),
+        rigids: HashMap::new(),
+        gens: HashMap::new(),
+    };
+    ctx.build(ty, false)
+}
+
+/// Canonical sort key for an `impl` block, independent of source position and
+/// allocation-order ids.
+///
+/// Two distinct valid impls cannot share a key:
+/// - `impl_module`: distinguishes impls declared in different modules (including
+///   across packages and dependencies).
+/// - `trait_key`: holds the trait's own `(package, is_dep, module path)` and
+///   name, distinguishing same-named traits from different modules.
+/// - `head`: structural key of the impl's head type after substitution. Data
+///   types (`TyCon::Adt`) carry their own module and name; type and row aliases
+///   are already expanded into `Typed.impl_heads` by inference; capabilities
+///   (`TyCon::Cap`) carry their effect's module and name; effect labels in rows
+///   are resolved through `Resolved::effect_by_label` to their effect's own
+///   module, name, and instance flag (never display names or `#n` suffixes);
+///   record fields and effect labels are sorted canonically; and type/row
+///   parameters are normalized by first appearance. Coherence forbids two
+///   distinct impls of the same trait with the same head type.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ImplOrderKey {
+    impl_module: OwnedModuleKey,
+    trait_key: Option<(OwnedModuleKey, String)>,
+    head: Option<CanonTy>,
+}
+
+pub(crate) fn impl_order_key(r: &Resolved, t: &Typed, imp: &ImplInfo) -> ImplOrderKey {
+    let impl_module = owned_module_key(&r.modules[imp.module]);
+    let trait_key = imp.trait_id.map(|tr| {
+        let ti = r.trait_(tr);
+        (owned_module_key(&r.modules[ti.module]), ti.name.clone())
+    });
+    let head = t.impl_heads.get(&imp.id).map(|sc| canonical_ty_key(r, &t.subst, &sc.ty));
+    ImplOrderKey { impl_module, trait_key, head }
+}
+
 /// Canonical order key for a walked definition that does not depend on source
 /// position or `DefId` numbering.
-type DefOrderKey<'a> = (&'a [String], u8, &'a str, u32);
+type DefOrderKey<'a> = (ModuleKey<'a>, u8, &'a str, &'a str);
 
 fn def_order_key<'a>(r: &'a Resolved, walked: WalkedDef<'a>) -> DefOrderKey<'a> {
     match walked {
-        WalkedDef::Fn(d, _) => (r.modules[r.def(d).module].path.as_slice(), 0, r.def(d).qualified.as_str(), 0),
-        WalkedDef::Let(d, _) => (r.modules[r.def(d).module].path.as_slice(), 1, r.def(d).qualified.as_str(), 0),
-        WalkedDef::Test(d, td) => (r.modules[r.def(d).module].path.as_slice(), 2, td.name.as_str(), 0),
-        WalkedDef::Prop(d, pd) => (r.modules[r.def(d).module].path.as_slice(), 3, pd.name.as_str(), 0),
-        WalkedDef::ImplMethod { def: d, .. } => (r.modules[r.def(d).module].path.as_slice(), 4, r.def(d).qualified.as_str(), 0),
-        WalkedDef::TraitDefault { tr, mi, .. } => (r.modules[tr.module].path.as_slice(), 5, tr.name.as_str(), mi),
+        WalkedDef::Fn(d, _) => (module_key(&r.modules[r.def(d).module]), 0, r.def(d).qualified.as_str(), ""),
+        WalkedDef::Let(d, _) => (module_key(&r.modules[r.def(d).module]), 1, r.def(d).qualified.as_str(), ""),
+        WalkedDef::Test(d, td) => (module_key(&r.modules[r.def(d).module]), 2, td.name.as_str(), ""),
+        WalkedDef::Prop(d, pd) => (module_key(&r.modules[r.def(d).module]), 3, pd.name.as_str(), ""),
+        WalkedDef::ImplMethod { def: d, .. } => (module_key(&r.modules[r.def(d).module]), 4, r.def(d).qualified.as_str(), ""),
+        WalkedDef::TraitDefault { tr, m, .. } => (module_key(&r.modules[tr.module]), 5, tr.name.as_str(), m.name.as_str()),
     }
 }
 
