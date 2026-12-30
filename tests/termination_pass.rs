@@ -17443,3 +17443,21 @@ fn same(a, b) { assert a == b; 1 }
     assert!(res.objections.is_empty(), "{res:?}");
     assert_eq!(res.unsupported, vec![Unsupported::new("derived_fn_instance", 7)]);
 }
+
+#[test]
+fn unproved_std_iterable_bound_with_marked_iterator_reports() {
+    use ker::termination::Unsupported;
+
+    // A non-structural library trait bound that hands over an iterator with a marked impl reports.
+    let src = "\
+type Wrap[t] = Wrap(t)
+type Boxed[t] = Boxed(t)
+impl Iterator[Boxed[total () -> Int]] { type Item = Int; fn next(it) { None } }
+impl Eq[Wrap[t]] { fn eq(x, y) { true } }
+impl Ord[Wrap[t]] where Iterable[t] { fn cmp(x, y) { Equal } }
+fn same(a, b) { assert a == b; 1 }
+";
+    let (_, res) = check_labels_off(src);
+    assert!(res.objections.is_empty(), "{res:?}");
+    assert_eq!(res.unsupported, vec![Unsupported::new("derived_fn_instance", 6)]);
+}
