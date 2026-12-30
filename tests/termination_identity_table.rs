@@ -1614,6 +1614,114 @@ fn kept_bytes_matches_alloc_meter_and_stays_under_budget() {
     drop(count);
     assert_eq!(kept, metered_live);
     assert!(metered_peak > kept);
+
+    // Repeated non-leaf lookups after warmup ask the allocator for zero bytes.
+    let box_con = TyCon::Adt(TypeId(u32::MAX - 5));
+    let sample = Ty::Con(box_con, vec![Ty::int()]);
+    let table = IdTable::new();
+    let _ = table.intern_identity(&sample).unwrap();
+    let count = Count::begin();
+    for _ in 0..100 {
+        let _ = table.intern_identity(&sample).unwrap();
+    }
+    let req_hits = count.requested();
+    drop(count);
+    assert_eq!(req_hits, 0, "warmed non-leaf lookup allocated {req_hits} bytes");
+}
+
+/// Prints elapsed milliseconds (lowest of three runs) and doubling ratios for
+/// small types (250k / 500k / 1M) and depth-1,000 types (250 / 500 / 1,000);
+/// run alone with `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn measure_linear_time_report() {
+    use std::time::Instant;
+
+    println!("=== Small distinct types: Con(Adt(i), [Gen(0)]) + subst {{0 -> Int}} ===");
+    println!("n\tintern_ms\tintern_ratio\tsubst_ms\tsubst_ratio");
+    let mut prev_i = 0.0f64;
+    let mut prev_s = 0.0f64;
+    for &n in &[250_000usize, 500_000, 1_000_000] {
+        let tys: Vec<Ty> = (0..n)
+            .map(|i| Ty::Con(TyCon::Adt(TypeId(i as u32)), vec![Ty::Gen(0)]))
+            .collect();
+        let mut best_i = f64::INFINITY;
+        let mut best_s = f64::INFINITY;
+        for _ in 0..3 {
+            let table = IdTable::new();
+            let t0 = Instant::now();
+            let mut ids = Vec::with_capacity(n);
+            for ty in &tys {
+                ids.push(table.intern_identity(ty).unwrap());
+            }
+            let elapsed_i = t0.elapsed().as_secs_f64() * 1_000.0;
+            let list = table.intern_list(&ids).unwrap();
+            let int_id = table.intern_identity(&Ty::int()).unwrap();
+            let env = HashMap::from([(0u32, int_id)]);
+            let t1 = Instant::now();
+            let mut sess = table.subst_session(&env);
+            let _ = sess.instantiate_list(list).unwrap();
+            let elapsed_s = t1.elapsed().as_secs_f64() * 1_000.0;
+            if elapsed_i < best_i {
+                best_i = elapsed_i;
+            }
+            if elapsed_s < best_s {
+                best_s = elapsed_s;
+            }
+        }
+        let ri = if prev_i > 0.0 { best_i / prev_i } else { 0.0 };
+        let rs = if prev_s > 0.0 { best_s / prev_s } else { 0.0 };
+        println!("{n}\t{best_i:.2}\t{ri:.2}x\t{best_s:.2}\t{rs:.2}x");
+        prev_i = best_i;
+        prev_s = best_s;
+    }
+
+    println!("\n=== Depth-1,000 types: Array^999[Con(Adt(i), [Gen(0)])] + subst {{0 -> Int}} ===");
+    println!("n\tintern_ms\tintern_ratio\tsubst_ms\tsubst_ratio");
+    prev_i = 0.0;
+    prev_s = 0.0;
+    for &n in &[250usize, 500, 1_000] {
+        let mut tys = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut t = Ty::Con(TyCon::Adt(TypeId(i as u32)), vec![Ty::Gen(0)]);
+            for _ in 0..999 {
+                t = Ty::array(t);
+            }
+            tys.push(t);
+        }
+        let mut best_i = f64::INFINITY;
+        let mut best_s = f64::INFINITY;
+        for _ in 0..3 {
+            let table = IdTable::new();
+            let t0 = Instant::now();
+            let mut ids = Vec::with_capacity(n);
+            for ty in &tys {
+                ids.push(table.intern_identity(ty).unwrap());
+            }
+            let elapsed_i = t0.elapsed().as_secs_f64() * 1_000.0;
+            let list = table.intern_list(&ids).unwrap();
+            let int_id = table.intern_identity(&Ty::int()).unwrap();
+            let env = HashMap::from([(0u32, int_id)]);
+            let t1 = Instant::now();
+            let mut sess = table.subst_session(&env);
+            let _ = sess.instantiate_list(list).unwrap();
+            let elapsed_s = t1.elapsed().as_secs_f64() * 1_000.0;
+            if elapsed_i < best_i {
+                best_i = elapsed_i;
+            }
+            if elapsed_s < best_s {
+                best_s = elapsed_s;
+            }
+        }
+        let ri = if prev_i > 0.0 { best_i / prev_i } else { 0.0 };
+        let rs = if prev_s > 0.0 { best_s / prev_s } else { 0.0 };
+        println!("{n}\t{best_i:.2}\t{ri:.2}x\t{best_s:.2}\t{rs:.2}x");
+        prev_i = best_i;
+        prev_s = best_s;
+        for t in tys {
+            drop_ty_iteratively(t);
+        }
+    }
 }
 
 /// Prints kept bytes, bytes per unit, and metered peak bytes across all

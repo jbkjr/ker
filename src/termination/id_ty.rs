@@ -58,6 +58,12 @@ const FLAG_HAS_VAR: u8 = 1 << 0;
 /// Bit flag: applying identity normalization to the decoded node or list can change it.
 const FLAG_NON_NORMAL: u8 = 1 << 1;
 
+/// Maximum retained frame/value capacity kept on [`IdTableInner`] between calls
+/// so repeated shallow non-leaf calls allocate nothing while wide outliers do
+/// not pin large scratch buffers.
+const MAX_RETAINED_INTERN_FRAMES: usize = 4;
+const MAX_RETAINED_INTERN_VALS: usize = 4;
+
 #[cfg(debug_assertions)]
 static NEXT_TABLE_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -345,6 +351,71 @@ enum Mode {
     Raw,
 }
 
+enum InternFrame {
+    Enter(*const Ty, Mode),
+    BuildCon {
+        src: *const Ty,
+        con: TyCon,
+        count: usize,
+        mode: Mode,
+    },
+    BuildTuple {
+        src: *const Ty,
+        count: usize,
+        mode: Mode,
+    },
+    BuildFn {
+        src: *const Ty,
+        param_count: usize,
+        with_row: bool,
+        mode: Mode,
+    },
+    BuildRecord {
+        src: *const Ty,
+        mode: Mode,
+    },
+    BuildRow {
+        src: *const Ty,
+        field_start: usize,
+        field_count: usize,
+        mode: Mode,
+    },
+}
+
+enum SubstFrame {
+    Enter(IdTy, Mode),
+    BuildCon {
+        orig: IdTy,
+        con: TyCon,
+        count: usize,
+        mode: Mode,
+    },
+    BuildTuple {
+        orig: IdTy,
+        count: usize,
+        mode: Mode,
+    },
+    BuildFn {
+        orig: IdTy,
+        param_count: usize,
+        with_row: bool,
+        eff_replaced: bool,
+        mode: Mode,
+    },
+    BuildRecord {
+        orig: IdTy,
+        mode: Mode,
+    },
+    BuildRow {
+        orig: IdTy,
+        orig_normal: bool,
+        field_start: usize,
+        field_count: usize,
+        dropped_replaced: bool,
+        mode: Mode,
+    },
+}
+
 struct IdTableInner {
     #[cfg(debug_assertions)]
     table_id: u32,
@@ -369,6 +440,9 @@ struct IdTableInner {
     field_pool: BlockArena<(FieldSym, IdList), ARENA_BLOCK>,
     field_spans: BlockArena<(u32, u32), FIELD_BLOCK>,
     field_list_index: OpenIndex,
+
+    intern_stack: Vec<InternFrame>,
+    intern_vals: Vec<IdTy>,
 }
 
 impl IdTableInner {
@@ -393,6 +467,8 @@ impl IdTableInner {
             field_pool: BlockArena::new(),
             field_spans: BlockArena::new(),
             field_list_index: OpenIndex::new(),
+            intern_stack: Vec::new(),
+            intern_vals: Vec::new(),
         }
     }
 
@@ -458,6 +534,8 @@ impl IdTableInner {
             + self.field_pool.heap_bytes()
             + self.field_spans.heap_bytes()
             + self.field_list_index.heap_bytes()
+            + self.intern_stack.capacity() * mem::size_of::<InternFrame>()
+            + self.intern_vals.capacity() * mem::size_of::<IdTy>()
     }
 
     #[inline]
@@ -892,46 +970,23 @@ impl IdTableInner {
             return Ok(id);
         }
 
-        enum Frame<'b> {
-            Enter(&'b Ty, Mode),
-            BuildCon {
-                src: &'b Ty,
-                con: TyCon,
-                count: usize,
-                mode: Mode,
-            },
-            BuildTuple {
-                src: &'b Ty,
-                count: usize,
-                mode: Mode,
-            },
-            BuildFn {
-                src: &'b Ty,
-                param_count: usize,
-                with_row: bool,
-                mode: Mode,
-            },
-            BuildRecord {
-                src: &'b Ty,
-                mode: Mode,
-            },
-            BuildRow {
-                src: &'b Ty,
-                labels: Vec<FieldSym>,
-                arg_counts: Vec<usize>,
-                mode: Mode,
-            },
-        }
-
-        let mut stack: Vec<Frame<'b>> = vec![Frame::Enter(root, Mode::Norm)];
-        let mut vals: Vec<IdTy> = Vec::new();
+        let mut stack = mem::take(&mut self.intern_stack);
+        let mut vals = mem::take(&mut self.intern_vals);
+        let mut row_specs: Vec<(FieldSym, usize)> = Vec::new();
+        stack.clear();
+        vals.clear();
+        stack.push(InternFrame::Enter(root as *const Ty, Mode::Norm));
 
         while let Some(frame) = stack.pop() {
             match frame {
-                Frame::Enter(ty, mode) => {
+                InternFrame::Enter(ty_ptr, mode) => {
+                    // SAFETY: Every pointer in `stack` originates from a reference
+                    // borrowed from `root: &'b Ty`, and `stack` is cleared or dropped
+                    // before this function returns.
+                    let ty: &'b Ty = unsafe { &*ty_ptr };
                     if mode == Mode::Norm {
                         if let Some(m) = memo.as_deref() {
-                            if let Some(&id) = m.get(&(ty as *const Ty)) {
+                            if let Some(&id) = m.get(&ty_ptr) {
                                 vals.push(id);
                                 continue;
                             }
@@ -941,7 +996,7 @@ impl IdTableInner {
                     if let Some(id) = self.intern_leaf_or_param(ty, rec_env, mode)? {
                         if mode == Mode::Norm {
                             if let Some(m) = memo.as_deref_mut() {
-                                m.insert(ty as *const Ty, id);
+                                m.insert(ty_ptr, id);
                             }
                         }
                         vals.push(id);
@@ -950,59 +1005,68 @@ impl IdTableInner {
 
                     match ty {
                         Ty::Tuple(ts) => {
-                            stack.push(Frame::BuildTuple { src: ty, count: ts.len(), mode });
+                            stack.push(InternFrame::BuildTuple {
+                                src: ty_ptr,
+                                count: ts.len(),
+                                mode,
+                            });
                             for t in ts.iter().rev() {
-                                stack.push(Frame::Enter(t, mode));
+                                stack.push(InternFrame::Enter(t as *const Ty, mode));
                             }
                         }
                         Ty::Con(c, args) => {
-                            stack.push(Frame::BuildCon {
-                                src: ty,
+                            stack.push(InternFrame::BuildCon {
+                                src: ty_ptr,
                                 con: *c,
                                 count: args.len(),
                                 mode,
                             });
                             for a in args.iter().rev() {
-                                stack.push(Frame::Enter(a, mode));
+                                stack.push(InternFrame::Enter(a as *const Ty, mode));
                             }
                         }
                         Ty::Fn(ps, ret, eff) => {
                             let with_row = mode == Mode::Raw;
-                            stack.push(Frame::BuildFn {
-                                src: ty,
+                            stack.push(InternFrame::BuildFn {
+                                src: ty_ptr,
                                 param_count: ps.len(),
                                 with_row,
                                 mode,
                             });
                             if with_row {
-                                stack.push(Frame::Enter(eff, Mode::Raw));
+                                stack.push(InternFrame::Enter(eff.as_ref() as *const Ty, Mode::Raw));
                             }
-                            stack.push(Frame::Enter(ret, mode));
+                            stack.push(InternFrame::Enter(ret.as_ref() as *const Ty, mode));
                             for p in ps.iter().rev() {
-                                stack.push(Frame::Enter(p, mode));
+                                stack.push(InternFrame::Enter(p as *const Ty, mode));
                             }
                         }
                         Ty::Record(row) => {
-                            stack.push(Frame::BuildRecord { src: ty, mode });
-                            stack.push(Frame::Enter(row, mode));
+                            stack.push(InternFrame::BuildRecord { src: ty_ptr, mode });
+                            stack.push(InternFrame::Enter(row.as_ref() as *const Ty, mode));
                         }
                         Ty::RowExt(..) => {
                             let (entries, tail) = split_row_ref(ty);
-                            let mut kept: Vec<(FieldSym, &'b [Ty])> = Vec::new();
+                            let field_start = row_specs.len();
+                            let mut kept_args: Vec<&'b [Ty]> = Vec::new();
                             for (l, a) in entries {
                                 if mode == Mode::Raw || l.starts_with(FIELD_PREFIX) {
                                     let sym = self.intern_field_name(l)?;
-                                    kept.push((sym, a));
+                                    row_specs.push((sym, a.len()));
+                                    kept_args.push(a);
                                 }
                             }
-                            let labels: Vec<FieldSym> = kept.iter().map(|&(s, _)| s).collect();
-                            let arg_counts: Vec<usize> =
-                                kept.iter().map(|&(_, a)| a.len()).collect();
-                            stack.push(Frame::BuildRow { src: ty, labels, arg_counts, mode });
-                            stack.push(Frame::Enter(tail, Mode::Raw));
-                            for &(_, args) in kept.iter().rev() {
+                            let field_count = row_specs.len() - field_start;
+                            stack.push(InternFrame::BuildRow {
+                                src: ty_ptr,
+                                field_start,
+                                field_count,
+                                mode,
+                            });
+                            stack.push(InternFrame::Enter(tail as *const Ty, Mode::Raw));
+                            for args in kept_args.into_iter().rev() {
                                 for a in args.iter().rev() {
-                                    stack.push(Frame::Enter(a, mode));
+                                    stack.push(InternFrame::Enter(a as *const Ty, mode));
                                 }
                             }
                         }
@@ -1013,31 +1077,31 @@ impl IdTableInner {
                         | Ty::Error => unreachable!("leaves handled by intern_leaf_or_param"),
                     }
                 }
-                Frame::BuildCon { src, con, count, mode } => {
+                InternFrame::BuildCon { src, con, count, mode } => {
                     let start = vals.len() - count;
                     let list = self.intern_list(&vals[start..])?;
                     vals.truncate(start);
                     let id = self.intern_node(IdNode::Con(con, list))?;
                     if mode == Mode::Norm {
                         if let Some(m) = memo.as_deref_mut() {
-                            m.insert(src as *const Ty, id);
+                            m.insert(src, id);
                         }
                     }
                     vals.push(id);
                 }
-                Frame::BuildTuple { src, count, mode } => {
+                InternFrame::BuildTuple { src, count, mode } => {
                     let start = vals.len() - count;
                     let list = self.intern_list(&vals[start..])?;
                     vals.truncate(start);
                     let id = self.intern_node(IdNode::Tuple(list))?;
                     if mode == Mode::Norm {
                         if let Some(m) = memo.as_deref_mut() {
-                            m.insert(src as *const Ty, id);
+                            m.insert(src, id);
                         }
                     }
                     vals.push(id);
                 }
-                Frame::BuildFn { src, param_count, with_row, mode } => {
+                InternFrame::BuildFn { src, param_count, with_row, mode } => {
                     let eff = if with_row { Some(vals.pop().unwrap()) } else { None };
                     let ret = vals.pop().unwrap();
                     let start = vals.len() - param_count;
@@ -1052,37 +1116,39 @@ impl IdTableInner {
                     let id = self.intern_node(node)?;
                     if mode == Mode::Norm {
                         if let Some(m) = memo.as_deref_mut() {
-                            m.insert(src as *const Ty, id);
+                            m.insert(src, id);
                         }
                     }
                     vals.push(id);
                 }
-                Frame::BuildRecord { src, mode } => {
+                InternFrame::BuildRecord { src, mode } => {
                     let row = vals.pop().unwrap();
                     let id = self.intern_node(IdNode::Record(row))?;
                     if mode == Mode::Norm {
                         if let Some(m) = memo.as_deref_mut() {
-                            m.insert(src as *const Ty, id);
+                            m.insert(src, id);
                         }
                     }
                     vals.push(id);
                 }
-                Frame::BuildRow { src, labels, arg_counts, mode } => {
+                InternFrame::BuildRow { src, field_start, field_count, mode } => {
                     let tail_id = vals.pop().unwrap();
-                    let total_args: usize = arg_counts.iter().sum();
+                    let specs = &row_specs[field_start..field_start + field_count];
+                    let total_args: usize = specs.iter().map(|&(_, c)| c).sum();
                     let start = vals.len() - total_args;
-                    let mut fields: Vec<(FieldSym, IdList)> = Vec::with_capacity(labels.len());
+                    let mut fields: Vec<(FieldSym, IdList)> = Vec::with_capacity(field_count);
                     let mut cursor = start;
-                    for (sym, count) in labels.into_iter().zip(arg_counts) {
+                    for &(sym, count) in specs {
                         let list = self.intern_list(&vals[cursor..cursor + count])?;
                         cursor += count;
                         fields.push((sym, list));
                     }
+                    row_specs.truncate(field_start);
                     vals.truncate(start);
                     let id = self.finish_row(fields, tail_id, mode, true)?;
                     if mode == Mode::Norm {
                         if let Some(m) = memo.as_deref_mut() {
-                            m.insert(src as *const Ty, id);
+                            m.insert(src, id);
                         }
                     }
                     vals.push(id);
@@ -1091,7 +1157,16 @@ impl IdTableInner {
         }
 
         debug_assert_eq!(vals.len(), 1);
-        Ok(vals.pop().unwrap())
+        let result = vals.pop().unwrap();
+        stack.clear();
+        vals.clear();
+        if stack.capacity() <= MAX_RETAINED_INTERN_FRAMES {
+            self.intern_stack = stack;
+        }
+        if vals.capacity() <= MAX_RETAINED_INTERN_VALS {
+            self.intern_vals = vals;
+        }
+        Ok(result)
     }
 
     /// Normalize an existing [`IdTy`] iteratively to its canonical identity form,
@@ -1474,6 +1549,10 @@ impl IdTable {
             raw_memo: HashMap::new(),
             list_memo: HashMap::new(),
             scratch: Vec::new(),
+            results_buf: Vec::new(),
+            subst_stack: Vec::new(),
+            subst_vals: Vec::new(),
+            subst_row_specs: Vec::new(),
         }
     }
 
@@ -1816,6 +1895,10 @@ pub struct SubstSession<'t, 'e> {
     raw_memo: HashMap<IdTy, (IdTy, bool)>,
     list_memo: HashMap<IdList, (IdList, bool)>,
     scratch: Vec<IdTy>,
+    results_buf: Vec<IdTy>,
+    subst_stack: Vec<SubstFrame>,
+    subst_vals: Vec<(IdTy, bool)>,
+    subst_row_specs: Vec<(FieldSym, usize)>,
 }
 
 impl<'t, 'e> SubstSession<'t, 'e> {
@@ -1833,7 +1916,8 @@ impl<'t, 'e> SubstSession<'t, 'e> {
             return Ok(if replaced { out } else { list });
         }
         let len = inner.list_len(list);
-        let mut results = Vec::with_capacity(len);
+        let mut results = mem::take(&mut self.results_buf);
+        results.clear();
         let mut any_replaced = false;
         for i in 0..len {
             let elem = inner.list_get(list, i).unwrap();
@@ -1841,12 +1925,16 @@ impl<'t, 'e> SubstSession<'t, 'e> {
             any_replaced |= rep;
             results.push(out);
         }
-        if !any_replaced {
+        let out_list = if !any_replaced {
             self.list_memo.insert(list, (list, false));
-            return Ok(list);
-        }
-        let out_list = inner.intern_list(&results)?;
-        self.list_memo.insert(list, (out_list, true));
+            list
+        } else {
+            let new_list = inner.intern_list(&results)?;
+            self.list_memo.insert(list, (new_list, true));
+            new_list
+        };
+        results.clear();
+        self.results_buf = results;
         Ok(out_list)
     }
 
@@ -1979,46 +2067,17 @@ impl<'t, 'e> SubstSession<'t, 'e> {
         inner: &mut IdTableInner,
         root: IdTy,
     ) -> Result<(IdTy, bool), IdError> {
-        enum Frame {
-            Enter(IdTy, Mode),
-            BuildCon {
-                orig: IdTy,
-                con: TyCon,
-                count: usize,
-                mode: Mode,
-            },
-            BuildTuple {
-                orig: IdTy,
-                count: usize,
-                mode: Mode,
-            },
-            BuildFn {
-                orig: IdTy,
-                param_count: usize,
-                with_row: bool,
-                eff_replaced: bool,
-                mode: Mode,
-            },
-            BuildRecord {
-                orig: IdTy,
-                mode: Mode,
-            },
-            BuildRow {
-                orig: IdTy,
-                orig_normal: bool,
-                labels: Vec<FieldSym>,
-                arg_counts: Vec<usize>,
-                dropped_replaced: bool,
-                mode: Mode,
-            },
-        }
-
-        let mut stack = vec![Frame::Enter(root, Mode::Norm)];
-        let mut vals: Vec<(IdTy, bool)> = Vec::new();
+        let mut stack = mem::take(&mut self.subst_stack);
+        let mut vals = mem::take(&mut self.subst_vals);
+        let mut row_specs = mem::take(&mut self.subst_row_specs);
+        stack.clear();
+        vals.clear();
+        row_specs.clear();
+        stack.push(SubstFrame::Enter(root, Mode::Norm));
 
         while let Some(frame) = stack.pop() {
             match frame {
-                Frame::Enter(id, mode) => {
+                SubstFrame::Enter(id, mode) => {
                     if (inner.node_gen_mask(id) & self.env_mask) == 0 {
                         if mode == Mode::Raw || !inner.node_non_normal(id) {
                             vals.push((id, false));
@@ -2062,30 +2121,39 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                         | IdNode::Error => unreachable!("non-Gen leaves have zero gen_mask"),
                         IdNode::Con(con, args) => {
                             let len = inner.list_len(args);
-                            stack.push(Frame::BuildCon { orig: id, con, count: len, mode });
+                            stack.push(SubstFrame::BuildCon { orig: id, con, count: len, mode });
                             for i in (0..len).rev() {
-                                stack.push(Frame::Enter(inner.list_get(args, i).unwrap(), mode));
+                                stack.push(SubstFrame::Enter(
+                                    inner.list_get(args, i).unwrap(),
+                                    mode,
+                                ));
                             }
                         }
                         IdNode::Tuple(elems) => {
                             let len = inner.list_len(elems);
-                            stack.push(Frame::BuildTuple { orig: id, count: len, mode });
+                            stack.push(SubstFrame::BuildTuple { orig: id, count: len, mode });
                             for i in (0..len).rev() {
-                                stack.push(Frame::Enter(inner.list_get(elems, i).unwrap(), mode));
+                                stack.push(SubstFrame::Enter(
+                                    inner.list_get(elems, i).unwrap(),
+                                    mode,
+                                ));
                             }
                         }
                         IdNode::Fn(params, ret) => {
                             let len = inner.list_len(params);
-                            stack.push(Frame::BuildFn {
+                            stack.push(SubstFrame::BuildFn {
                                 orig: id,
                                 param_count: len,
                                 with_row: false,
                                 eff_replaced: false,
                                 mode,
                             });
-                            stack.push(Frame::Enter(ret, mode));
+                            stack.push(SubstFrame::Enter(ret, mode));
                             for i in (0..len).rev() {
-                                stack.push(Frame::Enter(inner.list_get(params, i).unwrap(), mode));
+                                stack.push(SubstFrame::Enter(
+                                    inner.list_get(params, i).unwrap(),
+                                    mode,
+                                ));
                             }
                         }
                         IdNode::FnWithRow(params, ret, eff) => {
@@ -2096,7 +2164,7 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                             } else {
                                 self.has_matching_gen_iter(inner, eff)
                             };
-                            stack.push(Frame::BuildFn {
+                            stack.push(SubstFrame::BuildFn {
                                 orig: id,
                                 param_count: len,
                                 with_row,
@@ -2104,21 +2172,25 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                                 mode,
                             });
                             if with_row {
-                                stack.push(Frame::Enter(eff, Mode::Raw));
+                                stack.push(SubstFrame::Enter(eff, Mode::Raw));
                             }
-                            stack.push(Frame::Enter(ret, mode));
+                            stack.push(SubstFrame::Enter(ret, mode));
                             for i in (0..len).rev() {
-                                stack.push(Frame::Enter(inner.list_get(params, i).unwrap(), mode));
+                                stack.push(SubstFrame::Enter(
+                                    inner.list_get(params, i).unwrap(),
+                                    mode,
+                                ));
                             }
                         }
                         IdNode::Record(row) => {
-                            stack.push(Frame::BuildRecord { orig: id, mode });
-                            stack.push(Frame::Enter(row, mode));
+                            stack.push(SubstFrame::BuildRecord { orig: id, mode });
+                            stack.push(SubstFrame::Enter(row, mode));
                         }
                         IdNode::RecordRow { fields, tail } => {
                             let flen = inner.field_list_len(fields);
                             let orig_normal = !inner.node_non_normal(id);
-                            let mut kept: Vec<(FieldSym, IdList)> = Vec::with_capacity(flen);
+                            let field_start = row_specs.len();
+                            let mut kept_lists: Vec<IdList> = Vec::with_capacity(flen);
                             let mut dropped_replaced = false;
                             for i in 0..flen {
                                 let (sym, flist) = inner.field_list_get(fields, i).unwrap();
@@ -2126,28 +2198,27 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                                     || orig_normal
                                     || inner.field_name_str(sym).starts_with(FIELD_PREFIX)
                                 {
-                                    kept.push((sym, flist));
+                                    row_specs.push((sym, inner.list_len(flist)));
+                                    kept_lists.push(flist);
                                 } else if !dropped_replaced {
                                     dropped_replaced =
                                         self.has_matching_gen_list_iter(inner, flist);
                                 }
                             }
-                            let labels: Vec<FieldSym> = kept.iter().map(|&(s, _)| s).collect();
-                            let arg_counts: Vec<usize> =
-                                kept.iter().map(|&(_, l)| inner.list_len(l)).collect();
-                            stack.push(Frame::BuildRow {
+                            let field_count = row_specs.len() - field_start;
+                            stack.push(SubstFrame::BuildRow {
                                 orig: id,
                                 orig_normal,
-                                labels,
-                                arg_counts,
+                                field_start,
+                                field_count,
                                 dropped_replaced,
                                 mode,
                             });
-                            stack.push(Frame::Enter(tail, Mode::Raw));
-                            for &(_, flist) in kept.iter().rev() {
+                            stack.push(SubstFrame::Enter(tail, Mode::Raw));
+                            for flist in kept_lists.into_iter().rev() {
                                 let alen = inner.list_len(flist);
                                 for j in (0..alen).rev() {
-                                    stack.push(Frame::Enter(
+                                    stack.push(SubstFrame::Enter(
                                         inner.list_get(flist, j).unwrap(),
                                         mode,
                                     ));
@@ -2156,7 +2227,7 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                         }
                     }
                 }
-                Frame::BuildCon { orig, con, count, mode } => {
+                SubstFrame::BuildCon { orig, con, count, mode } => {
                     let start = vals.len() - count;
                     self.scratch.clear();
                     let mut rep = false;
@@ -2182,7 +2253,7 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                     }
                     vals.push(res);
                 }
-                Frame::BuildTuple { orig, count, mode } => {
+                SubstFrame::BuildTuple { orig, count, mode } => {
                     let start = vals.len() - count;
                     self.scratch.clear();
                     let mut rep = false;
@@ -2208,7 +2279,7 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                     }
                     vals.push(res);
                 }
-                Frame::BuildFn { orig, param_count, with_row, eff_replaced, mode } => {
+                SubstFrame::BuildFn { orig, param_count, with_row, eff_replaced, mode } => {
                     let (eff_opt, eff_rep) = if with_row {
                         let (e, er) = vals.pop().unwrap();
                         (Some(e), er)
@@ -2247,7 +2318,7 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                     }
                     vals.push(res);
                 }
-                Frame::BuildRecord { orig, mode } => {
+                SubstFrame::BuildRecord { orig, mode } => {
                     let (row_id, rep) = vals.pop().unwrap();
                     let out = if !rep && (mode == Mode::Raw || !inner.node_non_normal(orig)) {
                         orig
@@ -2265,16 +2336,17 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                     }
                     vals.push(res);
                 }
-                Frame::BuildRow {
+                SubstFrame::BuildRow {
                     orig,
                     orig_normal,
-                    labels,
-                    arg_counts,
+                    field_start,
+                    field_count,
                     dropped_replaced,
                     mode,
                 } => {
                     let (tail_id, tail_rep) = vals.pop().unwrap();
-                    let total: usize = arg_counts.iter().sum();
+                    let specs = &row_specs[field_start..field_start + field_count];
+                    let total: usize = specs.iter().map(|&(_, c)| c).sum();
                     let start = vals.len() - total;
                     let mut rep = dropped_replaced || tail_rep;
                     for &(_, crep) in &vals[start..] {
@@ -2282,6 +2354,7 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                     }
 
                     if !rep && (mode == Mode::Raw || orig_normal) {
+                        row_specs.truncate(field_start);
                         vals.truncate(start);
                         let res = (orig, false);
                         match mode {
@@ -2296,9 +2369,9 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                         continue;
                     }
 
-                    let mut fields: Vec<(FieldSym, IdList)> = Vec::with_capacity(labels.len());
+                    let mut fields: Vec<(FieldSym, IdList)> = Vec::with_capacity(field_count);
                     let mut cursor = start;
-                    for (sym, count) in labels.into_iter().zip(arg_counts) {
+                    for &(sym, count) in specs {
                         self.scratch.clear();
                         for &(aid, _) in &vals[cursor..cursor + count] {
                             self.scratch.push(aid);
@@ -2307,6 +2380,7 @@ impl<'t, 'e> SubstSession<'t, 'e> {
                         let flist = inner.intern_list(&self.scratch)?;
                         fields.push((sym, flist));
                     }
+                    row_specs.truncate(field_start);
                     vals.truncate(start);
 
                     let out = inner.finish_row(fields, tail_id, mode, !orig_normal)?;
@@ -2325,6 +2399,13 @@ impl<'t, 'e> SubstSession<'t, 'e> {
         }
 
         debug_assert_eq!(vals.len(), 1);
-        Ok(vals.pop().unwrap())
+        let result = vals.pop().unwrap();
+        stack.clear();
+        vals.clear();
+        row_specs.clear();
+        self.subst_stack = stack;
+        self.subst_vals = vals;
+        self.subst_row_specs = row_specs;
+        Ok(result)
     }
 }
