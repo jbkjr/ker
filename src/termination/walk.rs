@@ -3746,7 +3746,7 @@ impl<'a> BodyWalker<'a> {
     /// itself for [`HandlerPart::Whole`]).
     ///
     /// The sites are taken in the order they were recorded, whatever part they
-    /// are in: of loops equally far away, the first one seeded is reported.
+    /// are in: of two sites that seed one node, the first one seeded is kept.
     /// A recorded part that matches no node in `parts` reports
     /// `handle_part_not_found` as a safety net; no program is known to reach it.
     fn handler_parts(
