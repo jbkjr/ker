@@ -2560,7 +2560,8 @@ fn search_marked_impls(
                 return Ok(true);
             }
             let mut adts: Vec<TypeId> = reached_var_adts.union(&unknown).copied().collect();
-            adts.sort_by_key(|&u| (module_key(&r.modules[r.ty(u).module]), r.ty(u).name.as_str()));
+            // Sort in place with no scratch allocation; `(module, name)` is unique per type.
+            adts.sort_unstable_by_key(|&u| (module_key(&r.modules[r.ty(u).module]), r.ty(u).name.as_str()));
             for u in adts {
                 let trust = proved && field_tr == tr && !unknown.contains(&u);
                 if enqueue_impls(r, t, marked, field_tr, Some(u), trust, &mut work, budget)? {

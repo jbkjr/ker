@@ -17836,3 +17836,79 @@ fn same(a, b) { assert a == b; 1 }
     assert!(res.objections.is_empty(), "{res:?}");
     assert_eq!(res.unsupported, vec![Unsupported::new("derived_fn_instance", 6)]);
 }
+
+#[test]
+fn derived_var_adt_sort_allocates_no_scratch_buffer() {
+    use ker::alloc_meter::Count;
+    use ker::termination::goals::GoalState;
+    use ker::types::{Ty, TyCon};
+
+    // Reaching 1,024 vs 1,025 vs 1,026 generic data types behind a derived
+    // `Show` goal crosses the 4 KiB stack threshold of a scratch-allocating
+    // sort on `Vec<TypeId>`. One hundred plain types keep payload tables past
+    // 1,024 so only `reached_var_adts` crosses 1,024 -> 1,025 -> 1,026; sorting
+    // in place keeps the byte delta smooth with no 4 KiB jump.
+    let mut src = String::from(
+        "trait Mark[a] { total fn mark(x: a) -> Int }\n\
+         impl Mark[() -> Int] { fn mark(f) { 1 } }\n",
+    );
+    for i in 0..1026 {
+        src.push_str(&format!("type A{i:04}[a] = A{i:04}(a)\n"));
+    }
+    for i in 0..100 {
+        src.push_str(&format!("type P{i:02}[a] = P{i:02}(a)\n"));
+    }
+    src.push_str("fn main() -> Int { 0 }\n");
+
+    let front = driver::load("var_adt_sort.ker", &src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let show_tr = checked.resolved.trait_named("Show").unwrap();
+    let mut tids = Vec::with_capacity(1026);
+    for i in 0..1026 {
+        let name = format!("A{i:04}");
+        let tid = checked.resolved.types.iter().find(|ti| ti.name == name).unwrap().id;
+        tids.push(tid);
+    }
+    let mut plain_tids = Vec::with_capacity(100);
+    for i in 0..100 {
+        let name = format!("P{i:02}");
+        let tid = checked.resolved.types.iter().find(|ti| ti.name == name).unwrap().id;
+        plain_tids.push(tid);
+    }
+
+    let measure = |distinct: usize| -> u64 {
+        let mut elems = Vec::with_capacity(1400);
+        for &tid in &tids[..distinct] {
+            elems.push(Ty::Con(TyCon::Adt(tid), vec![Ty::Rigid(0)]));
+        }
+        for _ in 0..100 {
+            elems.push(Ty::Rigid(0));
+        }
+        for &ptid in &plain_tids {
+            elems.push(Ty::Con(TyCon::Adt(ptid), vec![Ty::int()]));
+        }
+        while elems.len() < 1400 {
+            elems.push(Ty::Con(TyCon::Adt(tids[0]), vec![Ty::Rigid(0)]));
+        }
+        let ty = Ty::Tuple(elems);
+        let mut state = GoalState::new(&checked.resolved, &checked.typed);
+        let meter = Count::begin();
+        let res = state.may_run_marked(&checked.resolved, &checked.typed, show_tr, &ty);
+        let req = meter.requested();
+        drop(meter);
+        assert_eq!(res, Ok(false));
+        req
+    };
+
+    let req_1024 = measure(1024);
+    let req_1025 = measure(1025);
+    let req_1026 = measure(1026);
+    let delta_1025 = req_1025.saturating_sub(req_1024);
+    let delta_1026 = req_1026.saturating_sub(req_1025);
+    assert!(
+        delta_1025.abs_diff(delta_1026) < 2048,
+        "expected no heap scratch jump at 1025 types: req_1024={req_1024}, req_1025={req_1025} (+{delta_1025}), req_1026={req_1026} (+{delta_1026})"
+    );
+}
