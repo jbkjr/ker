@@ -4,15 +4,16 @@
 //! their parts, checking unseen marked impls, and checking both proof nets
 //! against `Typed::proofs`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use crate::ast::{ItemKind, NodeId, TypeExpr};
 use crate::ids::{ImplId, TraitId, TypeId};
 use crate::infer::payload::hides_contents;
 use crate::infer::{
-    answer, assoc_gives, builtin_assoc, builtin_instance, on_parts, shows_with, with_supers,
-    Answer, By, Reach, SiteProof, Typed, MAX_GOAL_STEPS,
+    answer, assoc_gives, builtin_assoc, builtin_instance, on_parts, shows_with, ty_eq_norm,
+    with_supers, Answer, By, ParamFlow, Reach, SiteProof, Typed, WhereKey, WrittenBound,
+    WrittenTy, MAX_GOAL_STEPS,
 };
 use crate::resolve::{Resolved, UseAt};
 use crate::span::{SourceId, SourceMap, Span};
@@ -28,12 +29,149 @@ use super::{is_library_def, is_library_module, Unsupported};
 
 /// A trait that must hold of a type at a use. `at` is the type as it stands
 /// there; `assoc` gives, for each associated type of `tr` that the scheme
-/// names, the type it has there. Both are nodes of the use itself.
+/// names, its recorded type and qualified nodes. Both are nodes of the use
+/// itself.
+#[derive(Clone, Debug)]
 pub struct Goal {
     pub tr: TraitId,
     pub ty: Ty,
     pub at: QTy,
-    pub assoc: Vec<(String, QTy)>,
+    pub assoc: Vec<(String, Ty, QTy)>,
+    /// Whether this goal came from a written `where` bound or equation that
+    /// itself carried a function type before instantiation.
+    pub written_carries: bool,
+}
+
+impl Goal {
+    /// Collect every qualifier node carried by this goal with `Dir::Both`
+    /// (both given and taken by the callable's interface).
+    pub fn collect_slots(&self, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
+        self.at.collect_slots(Dir::Both, param_flow, out);
+        for (_, _, q) in &self.assoc {
+            q.collect_slots(Dir::Both, param_flow, out);
+        }
+    }
+
+    /// Instantiate this goal for one copy of a callable using the copy's
+    /// `slot_map`, `use_args`, and recorded instantiation type arguments.
+    pub fn instantiate(
+        &self,
+        slot_map: &HashMap<QId, QId>,
+        use_args: &UseArgs,
+        owned_params: &[(u32, Kind)],
+        inst_args: &[Ty],
+        t: &Typed,
+        line: usize,
+    ) -> Result<Goal, Unsupported> {
+        let inst_ty = |ty: &Ty| {
+            let instantiated =
+                if inst_args.is_empty() { ty.clone() } else { ty.instantiate(inst_args) };
+            zonk_ty(t, &instantiated)
+        };
+        let ty = inst_ty(&self.ty);
+        let at = self.at.instantiate(slot_map, use_args, owned_params, line)?;
+        let mut assoc = Vec::with_capacity(self.assoc.len());
+        for (name, aty, aq) in &self.assoc {
+            assoc.push((
+                name.clone(),
+                inst_ty(aty),
+                aq.instantiate(slot_map, use_args, owned_params, line)?,
+            ));
+        }
+        Ok(Goal { tr: self.tr, ty, at, assoc, written_carries: self.written_carries })
+    }
+}
+
+/// The `where` clause of a callable or impl, pairing its inferred `Scheme` (if
+/// any) with the bounds and equations written in source.
+#[derive(Clone, Default)]
+pub struct Clause<'a> {
+    pub scheme: Option<&'a Scheme>,
+    pub written: &'a [WrittenBound],
+    /// Whether `written` types are over the scheme's `Gen` variables (an impl)
+    /// rather than over the body's variables (a function).
+    pub written_in_gen: bool,
+    /// Body variables in scheme `Gen` order (`0..scheme.kinds.len()`).
+    pub body_vars: Vec<Ty>,
+    /// Source file where `written` stands.
+    pub source: Option<SourceId>,
+}
+
+/// Output of [`scheme_goals`]: the goals that belong to the callable's scheme
+/// (instantiated at every use and pushed onto the body's bound stack) and any
+/// written bounds that belong to no scheme (met once at the definition).
+#[derive(Clone, Debug, Default)]
+pub struct SchemeGoals {
+    pub scheme: Vec<Goal>,
+    pub unproved: Vec<Goal>,
+}
+
+/// One frame of enclosing `where`-clause goals in body-variable space, indexed
+/// by `(trait, identity(subject))` so lookup is constant-time per frame.
+#[derive(Clone, Debug, Default)]
+pub struct BoundFrame {
+    pub goals: Vec<Goal>,
+    index: HashMap<(TraitId, Ty), Vec<usize>>,
+}
+
+impl BoundFrame {
+    pub fn new(goals: Vec<Goal>) -> Self {
+        let mut index: HashMap<(TraitId, Ty), Vec<usize>> = HashMap::new();
+        for (i, goal) in goals.iter().enumerate() {
+            index.entry((goal.tr, identity(&goal.ty))).or_default().push(i);
+        }
+        Self { goals, index }
+    }
+
+    /// Goals in this frame matching `(tr, ty)` modulo row label order
+    /// (`ty_eq_norm`).
+    pub fn matching<'a>(&'a self, tr: TraitId, ty: &Ty) -> Vec<&'a Goal> {
+        let Some(indices) = self.index.get(&(tr, identity(ty))) else {
+            return Vec::new();
+        };
+        indices
+            .iter()
+            .map(|&i| &self.goals[i])
+            .filter(|g| ty_eq_norm(&g.ty, ty))
+            .collect()
+    }
+}
+
+/// Return the goals in the innermost frame of `frames` that matches `(tr, ty)`
+/// modulo row label order (`ty_eq_norm`), or `None` if no frame matches.
+///
+/// Frames are searched innermost-first; two frames in reach cannot match the
+/// same goal because a bound stays in a local function's scheme only when it
+/// names that function's own variables, which no enclosing frame can mention.
+fn innermost_matching_frame<'a>(
+    frames: &'a [BoundFrame],
+    tr: TraitId,
+    ty: &Ty,
+) -> Option<Vec<&'a Goal>> {
+    frames.iter().rev().find_map(|frame| {
+        let matches = frame.matching(tr, ty);
+        (!matches.is_empty()).then_some(matches)
+    })
+}
+
+/// Whether any frame in `frames` holds a bound matching `(tr, ty)` modulo row
+/// label order (`ty_eq_norm`).
+pub fn has_matching_frame(frames: &[BoundFrame], tr: TraitId, ty: &Ty) -> bool {
+    innermost_matching_frame(frames, tr, ty).is_some()
+}
+
+/// Look up the recorded type of associated type `name` on `(tr, ty)` from the
+/// innermost matching frame in `frames`. Duplicate entries of one associated
+/// type name in a bound are tied both ways when the clause is read, so the
+/// first matching entry carries the same type and marks as any other.
+pub fn frame_assoc_ty(frames: &[BoundFrame], tr: TraitId, ty: &Ty, name: &str) -> Option<Ty> {
+    let matches = innermost_matching_frame(frames, tr, ty)?;
+    for fg in matches {
+        if let Some((_, aty, _)) = fg.assoc.iter().find(|(n, _, _)| n == name) {
+            return Some(aty.clone());
+        }
+    }
+    None
 }
 
 /// Proof-site tracking entry recorded during goal meeting for the proof nets.
@@ -46,7 +184,8 @@ pub struct MetProof {
 /// Shared state for goal meeting, unseen-impl queries, and proof nets across
 /// one termination pass run.
 pub struct GoalState {
-    /// Non-library impls of the program whose written head carries a qualifier.
+    /// Non-library impls of the program whose written head or `where` clause
+    /// carries a qualifier.
     pub marked_impls: HashSet<ImplId>,
     /// Maximum number of goal steps permitted in one goal-meeting or
     /// unseen-impl search.
@@ -79,7 +218,7 @@ impl GoalState {
                 continue;
             }
             if let Some(head_sc) = t.impl_heads.get(&imp.id) {
-                if ty_carries_fn(r, t, &head_sc.ty) {
+                if ty_carries_fn(r, t, &head_sc.ty) || names_fn_in_bounds(r, t, head_sc) {
                     marked_impls.insert(imp.id);
                 }
             }
@@ -239,142 +378,463 @@ pub fn names_fn_in_bounds(r: &Resolved, t: &Typed, sc: &Scheme) -> bool {
     })
 }
 
-/// Build declaration arguments in scheme order (`0..own_params.len()`) from
-/// the [`UseArgs`] allocated for a copy.
-pub fn use_args_to_qargs(
-    own_params: &[(u32, Kind)],
-    use_args: &UseArgs,
-    line: usize,
-    g: &mut Graph,
-) -> Result<QArgs, Unsupported> {
-    let mut nodes = Vec::with_capacity(own_params.len());
-    let mut tys = Vec::with_capacity(own_params.len());
-    for &(param_idx, kind) in own_params {
-        let Some(ty) = use_args.tys.get(&param_idx) else {
-            return Err(Unsupported::new("missing_inst_arg", line));
-        };
-        let arg = match kind {
-            Kind::Type | Kind::RecordRow => use_args
-                .nodes
-                .get(&param_idx)
-                .cloned()
-                .ok_or_else(|| Unsupported::new("missing_inst_arg", line))?,
-            Kind::EffectRow => {
-                let row = use_args
-                    .rows
-                    .get(&param_idx)
-                    .cloned()
-                    .ok_or_else(|| Unsupported::new("missing_inst_arg", line))?;
-                // A bound or equation can name a scheme's own effect-row
-                // variable only inside a function type or an effect-row
-                // argument, in which case `names_fn_in_bounds` has already
-                // reported the scheme; no goal ever reads this node.
-                QArg::EffectRow(g.fresh(), row)
-            }
-        };
-        nodes.push(arg);
-        tys.push(ty.clone());
+impl<'a> Clause<'a> {
+    pub fn empty() -> Self {
+        Self::default()
     }
-    Ok(QArgs { nodes, tys: Rc::from(tys) })
+}
+
+/// Build the [`Clause`] for `imp`, paired with `scheme` (the impl head's own
+/// scheme or one of its methods' schemes) and `body_vars`.
+pub fn impl_clause<'a>(
+    r: &'a Resolved,
+    t: &'a Typed,
+    imp: ImplId,
+    scheme: &'a Scheme,
+    body_vars: Vec<Ty>,
+) -> Clause<'a> {
+    Clause {
+        scheme: Some(scheme),
+        written: t.written_where.get(&WhereKey::Impl(imp)).map_or(&[], Vec::as_slice),
+        written_in_gen: true,
+        body_vars,
+        source: Some(r.modules[r.impls[imp.index()].module].source),
+    }
 }
 
 /// Qualify a settled type appearing in a scheme bound or equation, reading a
 /// bare record row as the record made of it.
-fn qualify_goal_ty(ty: &Ty, ctx: &mut QualCtx<'_>, g: &mut Graph) -> Result<QTy, Unsupported> {
+fn qualify_goal_ty(
+    ty: &Ty,
+    written: Option<&WrittenTy>,
+    sc_kinds: Option<&[Kind]>,
+    ctx: &mut QualCtx<'_>,
+    g: &mut Graph,
+) -> Result<QTy, Unsupported> {
     let is_record_row = match ty {
         Ty::RowEmpty | Ty::RowExt(..) => true,
-        Ty::Gen(i) => matches!(
-            ctx.decl_args.and_then(|d| d.nodes.get(*i as usize)),
-            Some(QArg::RecordRow(_))
-        ),
+        Ty::Gen(i) => match ctx.decl_args {
+            Some(d) => matches!(d.nodes.get(*i as usize), Some(QArg::RecordRow(_))),
+            None => sc_kinds.and_then(|ks| ks.get(*i as usize)) == Some(&Kind::RecordRow),
+        },
         Ty::Var(v) => ctx.t.subst.var_kind(*v) == Kind::RecordRow,
+        Ty::Rigid(v) => ctx.t.subst.rigid_kind(*v) == Kind::RecordRow,
         _ => false,
     };
     if is_record_row {
-        qualify_ty(&Ty::Record(Box::new(ty.clone())), None, ctx, g)
+        qualify_ty(&Ty::Record(Box::new(ty.clone())), written, ctx, g)
     } else {
-        qualify_ty(ty, None, ctx, g)
+        qualify_ty(ty, written, ctx, g)
     }
 }
 
-/// Turn the bounds and equations of `sc` into [`Goal`]s at `args_ty` (recorded
-/// types with effects) and `decl_args` (qualified nodes in scheme order).
-///
-/// Each bound produces a goal for its trait and every supertrait
-/// (`with_supers`) at the same type and nodes. Each equation
-/// `Owner[s]::Name = v` attaches `v` to the goal of `Owner` at `s`, creating
-/// that goal (and its supertraits) if no bound gave it. Reports
-/// `bound_fn_type` before reading any type if `sc` names a function type or an
-/// effect-row argument in its own bounds or equations.
-pub fn scheme_goals(
-    sc: &Scheme,
-    args_ty: &[Ty],
-    decl_args: &QArgs,
-    ctx: &mut QualCtx<'_>,
+/// Bucket key for a goal in a clause, keyed by its trait and its written
+/// subject type before any use arguments are substituted.
+fn clause_goal_key(tr: TraitId, written_ty: &Ty) -> (TraitId, Ty) {
+    (tr, identity(written_ty))
+}
+
+/// Tie duplicate entries within a clause both ways so conflicting duplicate
+/// written bounds or equations are caught even when unused:
+/// - two entries of the same associated type name inside one bound, and
+/// - two bounds that share `(tr, written_ty)` modulo `ty_eq_norm`, on their
+///   subjects and on every associated type name both carry.
+fn link_duplicate_goals(
+    goals: &[Goal],
+    written_tys: &[Ty],
+    ctx: &QualCtx<'_>,
     g: &mut Graph,
-) -> Result<Vec<Goal>, Unsupported> {
-    if names_fn_in_bounds(ctx.r, ctx.t, sc) {
-        return Err(Unsupported::new("bound_fn_type", ctx.line));
-    }
-    let mut entries = scheme_goal_entries(sc).peekable();
-    if entries.peek().is_none() {
-        return Ok(Vec::new());
-    }
-
-    let mut goal_ctx = QualCtx {
-        r: ctx.r,
-        t: ctx.t,
-        gen_map: ctx.gen_map,
-        must_finish: ctx.must_finish,
-        source: ctx.source,
-        span: ctx.span,
-        line: ctx.line,
-        decl_args: Some(decl_args),
-        from_two_decls: false,
-    };
-    // Track each goal's settled pre-instantiation subject so equations attach
-    // to the exact goal of the scheme parameter they name.
-    let mut keys: Vec<(TraitId, Ty)> = Vec::new();
-    let mut goals: Vec<Goal> = Vec::new();
-
-    for entry in entries {
-        let assoc = match entry.assoc {
-            Some((name, val)) => {
-                let val_z = zonk_ty(goal_ctx.t, val);
-                let val_q = qualify_goal_ty(&val_z, &mut goal_ctx, g)?;
-                Some((name.to_string(), val_q))
+) -> Result<(), Unsupported> {
+    let mut buckets: HashMap<(TraitId, Ty), Vec<usize>> = HashMap::new();
+    for (i, (goal, wty)) in goals.iter().zip(written_tys).enumerate() {
+        for pos_a in 0..goal.assoc.len() {
+            let (na, ta, qa) = &goal.assoc[pos_a];
+            for (nb, tb, qb) in &goal.assoc[pos_a + 1..] {
+                if na == nb && ty_eq_norm(ta, tb) && (qa.contains_fn() || qb.contains_fn()) {
+                    link_both(qa, qb, ctx, g)?;
+                }
             }
-            None => None,
-        };
-        let bty_z = zonk_ty(goal_ctx.t, entry.subject);
-        if let Some(pos) = keys.iter().position(|(kt, kty)| *kt == entry.tr && *kty == bty_z) {
-            if let Some(pair) = assoc {
-                goals[pos].assoc.push(pair);
-            }
+        }
+        buckets.entry(clause_goal_key(goal.tr, wty)).or_default().push(i);
+    }
+    for indices in buckets.values() {
+        if indices.len() < 2 {
             continue;
         }
-        let ty = zonk_ty(goal_ctx.t, &bty_z.instantiate(args_ty));
-        let at = qualify_goal_ty(&bty_z, &mut goal_ctx, g)?;
-        let mut own_pos = 0;
-        for s in with_supers(goal_ctx.r, entry.tr) {
-            let pos = if let Some(p) = keys.iter().position(|(kt, kty)| *kt == s && *kty == bty_z) {
-                p
-            } else {
-                let p = goals.len();
-                keys.push((s, bty_z.clone()));
-                goals.push(Goal { tr: s, ty: ty.clone(), at: at.clone(), assoc: Vec::new() });
-                p
-            };
-            if s == entry.tr {
-                own_pos = pos;
+        for pos_a in 0..indices.len() {
+            let idx_a = indices[pos_a];
+            let a = &goals[idx_a];
+            for &idx_b in &indices[pos_a + 1..] {
+                if !ty_eq_norm(&written_tys[idx_a], &written_tys[idx_b]) {
+                    continue;
+                }
+                let b = &goals[idx_b];
+                if a.at.contains_fn() || b.at.contains_fn() {
+                    link_both(&a.at, &b.at, ctx, g)?;
+                }
+                for (na, ta, qa) in &a.assoc {
+                    for (nb, tb, qb) in &b.assoc {
+                        if na == nb
+                            && ty_eq_norm(ta, tb)
+                            && (qa.contains_fn() || qb.contains_fn())
+                        {
+                            link_both(qa, qb, ctx, g)?;
+                        }
+                    }
+                }
             }
         }
-        if let Some(pair) = assoc {
-            goals[own_pos].assoc.push(pair);
+    }
+    Ok(())
+}
+
+/// Turn the written bounds and inferred scheme entries of `clause` into
+/// [`SchemeGoals`].
+///
+/// Written bounds are qualified first, each on its own (keeping distinct marks
+/// when the same bound is written twice) with seeds and marks placed at each
+/// entry's span in the clause's source. Each written equation attaches to the
+/// goal of its declaring owner trait (`eq.owner`). Written bounds that belong
+/// to the scheme go into `SchemeGoals::scheme` (in scheme `Gen` space when
+/// reading a callable body, or at `args_ty` when `ctx.decl_args` is `Some`);
+/// written bounds in no scheme go into `SchemeGoals::unproved` (in body
+/// variable space) to be met once at the definition.
+///
+/// Any entry of `clause.scheme` not covered by a written entry is read without
+/// marks, or reports `bound_fn_type` if it carries a function type or an
+/// effect-row argument.
+pub fn scheme_goals(
+    clause: &Clause<'_>,
+    args_ty: &[Ty],
+    ctx: &mut QualCtx<'_>,
+    g: &mut Graph,
+) -> Result<SchemeGoals, Unsupported> {
+    if clause.scheme.is_none() && clause.written.is_empty() {
+        return Ok(SchemeGoals::default());
+    }
+
+    let has_decl_args = ctx.decl_args.is_some();
+    let sc_kinds = clause.scheme.map(|sc| sc.kinds.as_slice());
+    let clause_source = clause.source.unwrap_or(ctx.source);
+
+    let body_to_gen = |ty: &Ty| -> Ty {
+        if clause.body_vars.is_empty() {
+            ty.clone()
+        } else {
+            ty.map_vars(&mut |x| {
+                clause.body_vars.iter().position(|v| v == x).map(|i| Ty::Gen(i as u32))
+            })
+        }
+    };
+    let written_to_gen = |ty: &Ty, t: &Typed| -> Ty {
+        let z = zonk_ty(t, ty);
+        if clause.written_in_gen { z } else { body_to_gen(&z) }
+    };
+    let written_to_qual = |ty: &Ty, t: &Typed| -> Ty {
+        let z = zonk_ty(t, ty);
+        if !has_decl_args && clause.written_in_gen && !clause.body_vars.is_empty() {
+            zonk_ty(t, &z.instantiate(&clause.body_vars))
+        } else {
+            z
+        }
+    };
+    let written_to_goal = |ty: &Ty, gen_ty: &Ty, qual_ty: &Ty, in_scheme: bool, t: &Typed| -> Ty {
+        if has_decl_args {
+            if args_ty.is_empty() {
+                zonk_ty(t, ty)
+            } else {
+                zonk_ty(t, &zonk_ty(t, ty).instantiate(args_ty))
+            }
+        } else if in_scheme {
+            gen_ty.clone()
+        } else {
+            qual_ty.clone()
+        }
+    };
+
+    // Index scheme entries by `(tr, identity(subject))` to check membership
+    // and coverage in constant time.
+    type EqBuckets<'b> = HashMap<(TraitId, Ty), Vec<(&'b str, Ty, Ty)>>;
+    type CoveredEqs = HashMap<(TraitId, Ty), Vec<(String, Ty, Ty)>>;
+    let mut sc_bound_buckets: HashMap<(TraitId, Ty), Vec<Ty>> = HashMap::new();
+    let mut sc_eq_buckets: EqBuckets<'_> = HashMap::new();
+    if let Some(sc) = clause.scheme {
+        for entry in scheme_goal_entries(sc) {
+            let subj = zonk_ty(ctx.t, entry.subject);
+            let key = (entry.tr, identity(&subj));
+            match entry.assoc {
+                None => sc_bound_buckets.entry(key).or_default().push(subj),
+                Some((name, val)) => {
+                    sc_eq_buckets.entry(key).or_default().push((name, subj, zonk_ty(ctx.t, val)));
+                }
+            }
         }
     }
 
-    Ok(goals)
+    let mut scheme_out: Vec<Goal> = Vec::new();
+    let mut scheme_written: Vec<Ty> = Vec::new();
+    let mut scheme_buckets: HashMap<(TraitId, Ty), Vec<usize>> = HashMap::new();
+    let mut unproved_out: Vec<Goal> = Vec::new();
+    let mut unproved_written: Vec<Ty> = Vec::new();
+    let mut covered_bounds: HashMap<(TraitId, Ty), Vec<Ty>> = HashMap::new();
+    let mut covered_eqs: CoveredEqs = HashMap::new();
+
+    for wb in clause.written {
+        let wb_gen_ty = written_to_gen(&wb.ty, ctx.t);
+        let wb_qual_ty = written_to_qual(&wb.ty, ctx.t);
+        let wb_key = (wb.tr, identity(&wb_gen_ty));
+        let in_scheme = if clause.scheme.is_some() {
+            sc_bound_buckets
+                .get(&wb_key)
+                .is_some_and(|tys| tys.iter().any(|bty| ty_eq_norm(bty, &wb_gen_ty)))
+                || wb.equations.iter().any(|eq| {
+                    let eq_gen_ty = written_to_gen(&eq.ty, ctx.t);
+                    sc_eq_buckets.get(&(eq.owner, identity(&wb_gen_ty))).is_some_and(|eqs| {
+                        eqs.iter().any(|(n, s, v)| {
+                            *n == eq.name
+                                && ty_eq_norm(s, &wb_gen_ty)
+                                && ty_eq_norm(v, &eq_gen_ty)
+                        })
+                    })
+                })
+        } else {
+            false
+        };
+
+        let wb_goal_ty = written_to_goal(&wb.ty, &wb_gen_ty, &wb_qual_ty, in_scheme, ctx.t);
+        let mut wb_ctx = QualCtx {
+            r: ctx.r,
+            t: ctx.t,
+            gen_map: ctx.gen_map,
+            must_finish: ctx.must_finish,
+            source: clause_source,
+            span: wb.span,
+            line: ctx.line,
+            decl_args: ctx.decl_args,
+            from_two_decls: false,
+        };
+        let at = qualify_goal_ty(&wb_qual_ty, Some(&wb.written), sc_kinds, &mut wb_ctx, g)?;
+
+        let mut eq_items: Vec<(TraitId, String, Ty, Ty, QTy)> =
+            Vec::with_capacity(wb.equations.len());
+        for eq in &wb.equations {
+            let eq_gen_ty = written_to_gen(&eq.ty, ctx.t);
+            let eq_qual_ty = written_to_qual(&eq.ty, ctx.t);
+            let eq_goal_ty = written_to_goal(&eq.ty, &eq_gen_ty, &eq_qual_ty, in_scheme, ctx.t);
+            let mut eq_ctx = QualCtx {
+                r: ctx.r,
+                t: ctx.t,
+                gen_map: ctx.gen_map,
+                must_finish: ctx.must_finish,
+                source: clause_source,
+                span: eq.span,
+                line: ctx.line,
+                decl_args: ctx.decl_args,
+                from_two_decls: false,
+            };
+            let eq_q = qualify_goal_ty(&eq_qual_ty, Some(&eq.written), sc_kinds, &mut eq_ctx, g)?;
+            eq_items.push((eq.owner, eq.name.clone(), eq_gen_ty, eq_goal_ty, eq_q));
+        }
+
+        let wb_written_carries = ty_carries_fn(ctx.r, ctx.t, &wb_gen_ty)
+            || eq_items
+                .iter()
+                .any(|(_, _, eq_gen_ty, _, _)| ty_carries_fn(ctx.r, ctx.t, eq_gen_ty));
+        let (target, target_written) = if in_scheme {
+            (&mut scheme_out, &mut scheme_written)
+        } else {
+            (&mut unproved_out, &mut unproved_written)
+        };
+        let start = target.len();
+        for s in with_supers(ctx.r, wb.tr) {
+            let pos = target.len();
+            target.push(Goal {
+                tr: s,
+                ty: wb_goal_ty.clone(),
+                at: at.clone(),
+                assoc: Vec::new(),
+                written_carries: wb_written_carries,
+            });
+            target_written.push(wb_gen_ty.clone());
+            if in_scheme {
+                scheme_buckets.entry(clause_goal_key(s, &wb_gen_ty)).or_default().push(pos);
+                covered_bounds
+                    .entry(clause_goal_key(s, &wb_gen_ty))
+                    .or_default()
+                    .push(wb_gen_ty.clone());
+            }
+        }
+        for (owner, name, eq_gen_ty, eq_goal_ty, eq_q) in eq_items {
+            if in_scheme {
+                covered_eqs.entry(clause_goal_key(owner, &wb_gen_ty)).or_default().push((
+                    name.clone(),
+                    wb_gen_ty.clone(),
+                    eq_gen_ty,
+                ));
+            }
+            if let Some(goal) = target[start..].iter_mut().find(|g| g.tr == owner) {
+                goal.assoc.push((name, eq_goal_ty, eq_q));
+            } else {
+                let mut owner_pos = None;
+                for s in with_supers(ctx.r, owner) {
+                    let pos = target.len();
+                    target.push(Goal {
+                        tr: s,
+                        ty: wb_goal_ty.clone(),
+                        at: at.clone(),
+                        assoc: Vec::new(),
+                        written_carries: wb_written_carries,
+                    });
+                    target_written.push(wb_gen_ty.clone());
+                    if in_scheme {
+                        scheme_buckets
+                            .entry(clause_goal_key(s, &wb_gen_ty))
+                            .or_default()
+                            .push(pos);
+                        covered_bounds
+                            .entry(clause_goal_key(s, &wb_gen_ty))
+                            .or_default()
+                            .push(wb_gen_ty.clone());
+                    }
+                    if s == owner {
+                        owner_pos = Some(pos);
+                    }
+                }
+                if let Some(pos) = owner_pos {
+                    target[pos].assoc.push((name, eq_goal_ty, eq_q));
+                }
+            }
+        }
+    }
+
+    // Add scheme entries not covered by any written bound/equation.
+    if let Some(sc) = clause.scheme {
+        let to_qual_ty = |ty: &Ty, t: &Typed| -> Ty {
+            if has_decl_args || clause.body_vars.is_empty() {
+                ty.clone()
+            } else {
+                zonk_ty(t, &ty.instantiate(&clause.body_vars))
+            }
+        };
+        let to_goal_ty = |ty: &Ty, t: &Typed| -> Ty {
+            if has_decl_args && !args_ty.is_empty() {
+                zonk_ty(t, &ty.instantiate(args_ty))
+            } else {
+                ty.clone()
+            }
+        };
+        let find_scheme_goal = |buckets: &HashMap<(TraitId, Ty), Vec<usize>>,
+                                written_tys: &[Ty],
+                                tr: TraitId,
+                                written_ty: &Ty|
+         -> Option<usize> {
+            buckets.get(&clause_goal_key(tr, written_ty))?.iter().copied().find(|&pos| {
+                ty_eq_norm(&written_tys[pos], written_ty)
+            })
+        };
+
+        for entry in scheme_goal_entries(sc) {
+            let bty_z = zonk_ty(ctx.t, entry.subject);
+            let bty_key = clause_goal_key(entry.tr, &bty_z);
+            match entry.assoc {
+                None => {
+                    if covered_bounds
+                        .get(&bty_key)
+                        .is_some_and(|tys| tys.iter().any(|k| ty_eq_norm(k, &bty_z)))
+                    {
+                        continue;
+                    }
+                    if ty_carries_fn(ctx.r, ctx.t, &bty_z) {
+                        return Err(Unsupported::new("bound_fn_type", ctx.line));
+                    }
+                    if find_scheme_goal(&scheme_buckets, &scheme_written, entry.tr, &bty_z)
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    let ty = to_goal_ty(&bty_z, ctx.t);
+                    let bty_qual = to_qual_ty(&bty_z, ctx.t);
+                    let at = qualify_goal_ty(&bty_qual, None, sc_kinds, ctx, g)?;
+                    for s in with_supers(ctx.r, entry.tr) {
+                        if find_scheme_goal(&scheme_buckets, &scheme_written, s, &bty_z).is_none() {
+                            let pos = scheme_out.len();
+                            scheme_out.push(Goal {
+                                tr: s,
+                                ty: ty.clone(),
+                                at: at.clone(),
+                                assoc: Vec::new(),
+                                written_carries: false,
+                            });
+                            scheme_written.push(bty_z.clone());
+                            scheme_buckets
+                                .entry(clause_goal_key(s, &bty_z))
+                                .or_default()
+                                .push(pos);
+                        }
+                    }
+                }
+                Some((name, val)) => {
+                    let val_z = zonk_ty(ctx.t, val);
+                    if covered_eqs.get(&bty_key).is_some_and(|eqs| {
+                        eqs.iter().any(|(n, s, v)| {
+                            n == name && ty_eq_norm(s, &bty_z) && ty_eq_norm(v, &val_z)
+                        })
+                    }) {
+                        continue;
+                    }
+                    if ty_carries_fn(ctx.r, ctx.t, &bty_z) || ty_carries_fn(ctx.r, ctx.t, &val_z)
+                    {
+                        return Err(Unsupported::new("bound_fn_type", ctx.line));
+                    }
+                    let val_qual = to_qual_ty(&val_z, ctx.t);
+                    let val_q = qualify_goal_ty(&val_qual, None, sc_kinds, ctx, g)?;
+                    let val_goal_ty = to_goal_ty(&val_z, ctx.t);
+                    let triple = (name.to_string(), val_goal_ty, val_q);
+                    if let Some(pos) =
+                        find_scheme_goal(&scheme_buckets, &scheme_written, entry.tr, &bty_z)
+                    {
+                        scheme_out[pos].assoc.push(triple);
+                        continue;
+                    }
+                    let ty = to_goal_ty(&bty_z, ctx.t);
+                    let bty_qual = to_qual_ty(&bty_z, ctx.t);
+                    let at = qualify_goal_ty(&bty_qual, None, sc_kinds, ctx, g)?;
+                    let mut own_pos = 0;
+                    for s in with_supers(ctx.r, entry.tr) {
+                        let pos = if let Some(p) =
+                            find_scheme_goal(&scheme_buckets, &scheme_written, s, &bty_z)
+                        {
+                            p
+                        } else {
+                            let p = scheme_out.len();
+                            scheme_out.push(Goal {
+                                tr: s,
+                                ty: ty.clone(),
+                                at: at.clone(),
+                                assoc: Vec::new(),
+                                written_carries: false,
+                            });
+                            scheme_written.push(bty_z.clone());
+                            scheme_buckets
+                                .entry(clause_goal_key(s, &bty_z))
+                                .or_default()
+                                .push(p);
+                            p
+                        };
+                        if s == entry.tr {
+                            own_pos = pos;
+                        }
+                    }
+                    scheme_out[own_pos].assoc.push(triple);
+                }
+            }
+        }
+    }
+
+    link_duplicate_goals(&scheme_out, &scheme_written, ctx, g)?;
+    link_duplicate_goals(&unproved_out, &unproved_written, ctx, g)?;
+
+    Ok(SchemeGoals { scheme: scheme_out, unproved: unproved_out })
 }
 
 /// Read the written head of `imp` at `imp_args`, holding its written marks
@@ -566,6 +1026,8 @@ struct WorkGoal {
     ty: Ty,
     at: QTy,
     assoc: Vec<(String, QTy, Dir)>,
+    written_carries: bool,
+    from_derived: bool,
 }
 
 impl From<Goal> for WorkGoal {
@@ -574,7 +1036,9 @@ impl From<Goal> for WorkGoal {
             tr: goal.tr,
             ty: goal.ty,
             at: goal.at,
-            assoc: goal.assoc.into_iter().map(|(n, q)| (n, q, Dir::Both)).collect(),
+            assoc: goal.assoc.into_iter().map(|(n, _, q)| (n, q, Dir::Both)).collect(),
+            written_carries: goal.written_carries,
+            from_derived: false,
         }
     }
 }
@@ -626,7 +1090,13 @@ fn derived_parts(
 ) -> Result<Vec<Goal>, Unsupported> {
     let part_tr = shows_with(ctx.r, tr);
     let mut out = Vec::new();
-    let part_goal = |ty: Ty, at: QTy| Goal { tr: part_tr, ty, at, assoc: Vec::new() };
+    let part_goal = |ty: Ty, at: QTy| Goal {
+        tr: part_tr,
+        ty,
+        at,
+        assoc: Vec::new(),
+        written_carries: false,
+    };
     match (ty, at) {
         (Ty::Con(TyCon::Adt(tid), ty_args), QTy::Con { con: TyCon::Adt(qtid), args: qargs })
             if tid == qtid && ty_args.len() == qargs.nodes.len() =>
@@ -746,24 +1216,101 @@ fn derived_parts(
     }
 }
 
-/// Meet the trait goals of a use against `sink`, linking each carrying goal
-/// with the selected impl's written head and associated types (or built-in
-/// instance), following derived instances into their parts, following each
-/// selected impl's own scheme goals and every goal an answering instance gives
-/// at one of its associated types (`assoc_gives`), and checking unseen marked
-/// impls.
+/// Queue every trait goal an answering impl or built-in instance gives at one
+/// of its associated types (`assoc_gives`), tying each shared associated type
+/// forward from the given trait into the giving one.
+fn enqueue_given_goals(
+    r: &Resolved,
+    from_tr: TraitId,
+    from_derived: bool,
+    gives_assoc: &[(TraitId, &str)],
+    work: &mut VecDeque<WorkGoal>,
+    g: &mut Graph,
+    mut read_assoc: impl FnMut(&str, &mut Graph) -> Result<Option<(Ty, QTy)>, Unsupported>,
+) -> Result<(), Unsupported> {
+    for (given_tr, assoc_name) in gives_assoc {
+        let Some((given_ty, given_at)) = read_assoc(assoc_name, g)? else {
+            continue;
+        };
+        let mut shared_assoc = Vec::new();
+        for shared_name in shared_assoc_names(r, from_tr, *given_tr) {
+            if let Some((_, shared_q)) = read_assoc(&shared_name, g)? {
+                shared_assoc.push((shared_name, shared_q, Dir::Forward));
+            }
+        }
+        for s in with_supers(r, *given_tr) {
+            let assoc = if s == *given_tr { shared_assoc.clone() } else { Vec::new() };
+            work.push_back(WorkGoal {
+                tr: s,
+                ty: given_ty.clone(),
+                at: given_at.clone(),
+                assoc,
+                written_carries: false,
+                from_derived,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Read `imp`'s `where` clause at `imp_args` / `imp_qargs` and push its scheme
+/// goals onto `work`, carrying `from_derived`.
+#[allow(clippy::too_many_arguments)]
+fn enqueue_impl_goals(
+    imp: ImplId,
+    head_sc: &Scheme,
+    imp_args: &[Ty],
+    imp_qargs: &QArgs,
+    sink: QId,
+    from_derived: bool,
+    ctx: &QualCtx<'_>,
+    work: &mut VecDeque<WorkGoal>,
+    g: &mut Graph,
+) -> Result<(), Unsupported> {
+    let imp_clause = impl_clause(ctx.r, ctx.t, imp, head_sc, Vec::new());
+    let mut imp_ctx = QualCtx {
+        r: ctx.r,
+        t: ctx.t,
+        gen_map: ctx.gen_map,
+        must_finish: sink,
+        source: ctx.source,
+        span: ctx.span,
+        line: ctx.line,
+        decl_args: Some(imp_qargs),
+        from_two_decls: false,
+    };
+    let sub_goals = scheme_goals(&imp_clause, imp_args, &mut imp_ctx, g)?.scheme;
+    work.extend(sub_goals.into_iter().map(|sg| {
+        let mut wg = WorkGoal::from(sg);
+        wg.from_derived = from_derived;
+        wg
+    }));
+    Ok(())
+}
+
+/// Meet the trait goals of a use against `sink`, checking enclosing
+/// [`BoundFrame`]s first, then linking each carrying goal with the selected
+/// impl's written head and associated types (or built-in instance), following
+/// derived instances into their parts, following each selected impl's own
+/// scheme goals and every goal an answering instance gives at one of its
+/// associated types (`assoc_gives`), and checking unseen marked impls.
 ///
 /// Every impl of the program is walked and held to its declaration whether
 /// used or not, and every use reads the trait declaration. What use and impl
 /// communicate beyond the declaration stands in the impl's written head and
 /// written associated types:
+/// - An enclosing bound in `frames` is asked first via
+///   [`innermost_matching_frame`]. When one matches (and neither a stand-in
+///   nor a carrying derived answer blocks it), carrying goals link both ways
+///   with the frame's subject and named equations, reporting `bound_fn_type`
+///   when a carrying equation is absent from a matching bound, and no given
+///   trait (`assoc_gives`) is queued at that place.
 /// - A goal whose type and associated types carry no qualifier is dropped
 ///   unless an unseen marked impl could run behind it ([`GoalState::may_run_marked`]),
-///   in which case it is followed like a carrying goal and dropped if answered
-///   by an enclosing bound, except that a goal whose trait gives another trait
-///   at an associated type (`assoc_gives`) still queues that given goal
-///   whenever an impl or built-in instance answers, while treating the giving
-///   goal itself as a non-carrying goal.
+///   in which case it is followed like a carrying goal, except that a goal
+///   whose trait gives another trait at an associated type (`assoc_gives`)
+///   still queues that given goal whenever an impl or built-in instance
+///   answers, while treating the giving goal itself as a non-carrying goal.
 /// - For every goal with an instance answer, [`GoalState::standin_may_run_marked`]
 ///   checks whether a stand-in impl that may be selected once more is known about
 ///   the type or trait could reach a marked impl (`derived_fn_instance`).
@@ -780,7 +1327,7 @@ fn derived_parts(
 ///   per `(trait, type, nodes)` in this meeting, reporting `derived_fn_instance`
 ///   for nested data types and `derived_goal_mismatch` on a shape mismatch or
 ///   non-empty `assoc`.
-/// - A carrying goal with no single instance answer (met by an enclosing bound)
+/// - A carrying goal answered by neither a frame in reach nor an instance
 ///   reports `bound_fn_type`, and a non-carrying one is dropped.
 /// - Exceeding `state.limit` reports `bound_goal_limit`.
 ///
@@ -790,6 +1337,7 @@ fn derived_parts(
 pub fn meet_goals(
     goals: Vec<Goal>,
     sink: QId,
+    frames: &[BoundFrame],
     proof_key: Option<(NodeId, UseAt)>,
     ctx: &QualCtx<'_>,
     state: &mut GoalState,
@@ -808,6 +1356,51 @@ pub fn meet_goals(
         let goal_ty = zonk_ty(ctx.t, &goal.ty);
         let carries = goal.at.contains_fn() || goal.assoc.iter().any(|(_, q, _)| q.contains_fn());
         let gives_assoc = assoc_gives(ctx.r, goal.tr);
+        // 1. A bound in reach, innermost frame first.
+        if let Some(frame_matches) = innermost_matching_frame(frames, goal.tr, &goal_ty) {
+            let mut fall_through_derived = false;
+            if let Some(ans) = answer(ctx.r, ctx.t, goal.tr, &goal_ty) {
+                match state.standin_may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty, &ans) {
+                    Ok(true) => return Err(Unsupported::new("derived_fn_instance", ctx.line)),
+                    Ok(false) => {}
+                    Err(kind) => return Err(Unsupported::new(kind, ctx.line)),
+                }
+                if matches!(ans, Answer::Derived(..)) {
+                    if carries {
+                        return Err(Unsupported::new("derived_fn_instance", ctx.line));
+                    }
+                    if gives_assoc.is_empty() {
+                        fall_through_derived = true;
+                    }
+                }
+            }
+            if !fall_through_derived {
+                if carries {
+                    for fg in &frame_matches {
+                        link_both(&fg.at, &goal.at, ctx, g)?;
+                        for (name, assoc_q, dir) in &goal.assoc {
+                            if !assoc_q.contains_fn() {
+                                continue;
+                            }
+                            let mut found = false;
+                            // Duplicate entries of one name in `fg.assoc` are
+                            // tied both ways when the clause is read.
+                            for (an, _, fg_q) in &fg.assoc {
+                                if an == name {
+                                    link_dir(fg_q, assoc_q, *dir, ctx, g)?;
+                                    found = true;
+                                }
+                            }
+                            if !found {
+                                return Err(Unsupported::new("bound_fn_type", ctx.line));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
         let follow_plain = if !carries && gives_assoc.is_empty() {
             match state.may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty) {
                 Ok(true) => true,
@@ -845,6 +1438,9 @@ pub fn meet_goals(
                     .impl_heads
                     .get(&imp)
                     .ok_or_else(|| Unsupported::new("missing_impl_head", ctx.line))?;
+                if goal.from_derived && names_fn_in_bounds(ctx.r, ctx.t, head_sc) {
+                    return Err(Unsupported::new("derived_fn_instance", ctx.line));
+                }
                 let mut arg_ctx = QualCtx {
                     r: ctx.r,
                     t: ctx.t,
@@ -884,13 +1480,58 @@ pub fn meet_goals(
                         link_dir(&written_assoc, assoc_q, *dir, ctx, g)?;
                     }
                     linked_impls.insert(imp);
-
-                    let sub_goals =
-                        scheme_goals(head_sc, &imp_args, &imp_qargs, &mut arg_ctx, g)?;
-                    work.extend(sub_goals.into_iter().map(WorkGoal::from));
+                    enqueue_impl_goals(
+                        imp,
+                        head_sc,
+                        &imp_args,
+                        &imp_qargs,
+                        sink,
+                        goal.from_derived,
+                        ctx,
+                        &mut work,
+                        g,
+                    )?;
+                } else if names_fn_in_bounds(ctx.r, ctx.t, head_sc) {
+                    if ty_carries_fn(ctx.r, ctx.t, &head_sc.ty) {
+                        return Err(Unsupported::new("derived_fn_instance", ctx.line));
+                    }
+                    for s in with_supers(ctx.r, goal.tr) {
+                        if s != goal.tr {
+                            match state.may_run_marked(ctx.r, ctx.t, s, &goal_ty) {
+                                Ok(true) => {
+                                    return Err(Unsupported::new("derived_fn_instance", ctx.line));
+                                }
+                                Ok(false) => {}
+                                Err(kind) => return Err(Unsupported::new(kind, ctx.line)),
+                            }
+                        }
+                    }
+                    linked_impls.insert(imp);
+                    enqueue_impl_goals(
+                        imp,
+                        head_sc,
+                        &imp_args,
+                        &imp_qargs,
+                        sink,
+                        goal.from_derived,
+                        ctx,
+                        &mut work,
+                        g,
+                    )?;
                 } else {
                     if state.marked_impls.contains(&imp) {
                         return Err(Unsupported::new("derived_fn_instance", ctx.line));
+                    }
+                    for s in with_supers(ctx.r, goal.tr) {
+                        if s != goal.tr {
+                            match state.may_run_marked(ctx.r, ctx.t, s, &goal_ty) {
+                                Ok(true) => {
+                                    return Err(Unsupported::new("derived_fn_instance", ctx.line));
+                                }
+                                Ok(false) => {}
+                                Err(kind) => return Err(Unsupported::new(kind, ctx.line)),
+                            }
+                        }
                     }
                     for (bt, bty) in impl_scheme_type_goals(ctx.t, imp, &imp_args) {
                         match state.may_run_marked(ctx.r, ctx.t, bt, &bty) {
@@ -903,30 +1544,23 @@ pub fn meet_goals(
                     }
                 }
 
-                for (given_tr, assoc_name) in &gives_assoc {
+                enqueue_given_goals(
+                    ctx.r,
+                    goal.tr,
+                    goal.from_derived,
+                    &gives_assoc,
+                    &mut work,
+                    g,
+                    |name, g| {
                     let raw_assoc_ty = ctx
                         .t
                         .impl_assoc
-                        .get(&(imp, (*assoc_name).to_string()))
+                        .get(&(imp, name.to_string()))
                         .ok_or_else(|| Unsupported::new("missing_impl_assoc", ctx.line))?;
-                    let given_ty = zonk_ty(ctx.t, &raw_assoc_ty.instantiate(&imp_args));
-                    let given_at = read_assoc(assoc_name, g)?;
-                    let mut shared_assoc = Vec::new();
-                    for shared_name in shared_assoc_names(ctx.r, goal.tr, *given_tr) {
-                        let shared_q = read_assoc(&shared_name, g)?;
-                        shared_assoc.push((shared_name, shared_q, Dir::Forward));
-                    }
-                    for s in with_supers(ctx.r, *given_tr) {
-                        let assoc =
-                            if s == *given_tr { shared_assoc.clone() } else { Vec::new() };
-                        work.push_back(WorkGoal {
-                            tr: s,
-                            ty: given_ty.clone(),
-                            at: given_at.clone(),
-                            assoc,
-                        });
-                    }
-                }
+                    let ty = zonk_ty(ctx.t, &raw_assoc_ty.instantiate(&imp_args));
+                    let q = read_assoc(name, g)?;
+                    Ok(Some((ty, q)))
+                })?;
             }
             Answer::Builtin(needs) => {
                 let mut assoc_cache: HashMap<String, QTy> = HashMap::new();
@@ -1007,6 +1641,8 @@ pub fn meet_goals(
                                 ty: zonk_ty(ctx.t, &need_ty),
                                 at: need_at,
                                 assoc: Vec::new(),
+                                written_carries: false,
+                                from_derived: goal.from_derived,
                             });
                         }
                     }
@@ -1023,29 +1659,25 @@ pub fn meet_goals(
                     }
                 }
 
-                for (given_tr, assoc_name) in &gives_assoc {
-                    let given_ty = builtin_assoc(ctx.r, goal.tr, assoc_name, &goal_ty)
+                enqueue_given_goals(
+                    ctx.r,
+                    goal.tr,
+                    goal.from_derived,
+                    &gives_assoc,
+                    &mut work,
+                    g,
+                    |name, g| {
+                    let ty = builtin_assoc(ctx.r, goal.tr, name, &goal_ty)
                         .ok_or_else(|| Unsupported::new("missing_builtin_assoc", ctx.line))?;
-                    let given_ty = zonk_ty(ctx.t, &given_ty);
-                    let given_at = read_assoc(assoc_name, g)?;
-                    let mut shared_assoc = Vec::new();
-                    for shared_name in shared_assoc_names(ctx.r, goal.tr, *given_tr) {
-                        let shared_q = read_assoc(&shared_name, g)?;
-                        shared_assoc.push((shared_name, shared_q, Dir::Forward));
-                    }
-                    for s in with_supers(ctx.r, *given_tr) {
-                        let assoc =
-                            if s == *given_tr { shared_assoc.clone() } else { Vec::new() };
-                        work.push_back(WorkGoal {
-                            tr: s,
-                            ty: given_ty.clone(),
-                            at: given_at.clone(),
-                            assoc,
-                        });
-                    }
-                }
+                    let ty = zonk_ty(ctx.t, &ty);
+                    let q = read_assoc(name, g)?;
+                    Ok(Some((ty, q)))
+                })?;
             }
             Answer::Derived(..) => {
+                if goal.written_carries {
+                    return Err(Unsupported::new("derived_fn_instance", ctx.line));
+                }
                 if !carries && !follow_plain {
                     match state.may_run_marked(ctx.r, ctx.t, goal.tr, &goal_ty) {
                         Ok(true) => return Err(Unsupported::new("derived_fn_instance", ctx.line)),
@@ -1061,9 +1693,13 @@ pub fn meet_goals(
                 let nodes: Vec<QId> = slots.into_iter().map(|(q, _)| q).collect();
                 if opened.insert((goal.tr, goal_ty.clone(), nodes)) {
                     work.extend(
-                        derived_parts(goal.tr, &goal_ty, &goal.at, sink, ctx, g)?
-                            .into_iter()
-                            .map(WorkGoal::from),
+                        derived_parts(goal.tr, &goal_ty, &goal.at, sink, ctx, g)?.into_iter().map(
+                            |pg| {
+                                let mut wg = WorkGoal::from(pg);
+                                wg.from_derived = true;
+                                wg
+                            },
+                        ),
                     );
                 }
             }
@@ -1412,42 +2048,53 @@ fn proof_line(r: &Resolved, sources: &SourceMap, sp: &SiteProof) -> usize {
 /// Check both proof nets against `Typed::proofs` once a clean walk completes:
 /// - At each met use: every recorded `By::Impl` step at a type carrying a
 ///   qualifier must be among the impls linked for that use, else
-///   `derived_fn_instance`. An unmarked impl reached behind a derived part or
-///   an impl bound (`st.reach != Reach::Root`) carries no head marks and is
-///   permitted.
+///   `derived_fn_instance`. A non-root step (`st.reach != Reach::Root`) whose
+///   trait and type cannot reach any marked impl (`may_run_marked == Ok(false)`)
+///   is permitted.
 /// - Over all program entries in `Typed::proofs`: every entry containing a
-///   `By::Impl` step at a type carrying a qualifier must have been met by some
-///   use, else `goal_not_met`.
+///   `By::Impl` step at a type carrying a qualifier, or reaching a marked impl,
+///   must have been met by some use, else `goal_not_met`.
 pub fn check_proof_nets(
     r: &Resolved,
     t: &Typed,
     sources: &SourceMap,
-    state: &GoalState,
+    state: &mut GoalState,
 ) -> Vec<Unsupported> {
-    let mut use_reports: Vec<(usize, u32)> = Vec::new();
+    let mut candidates: Vec<(usize, u32, ImplId, Ty, Reach)> = Vec::new();
     for (key, met) in &state.met_proofs {
         let Some(sp) = t.proofs.get(key) else { continue };
-        let missed = sp.steps.iter().any(|st| match &st.by {
-            By::Impl(imp, ty) => {
-                if !ty_carries_fn(r, t, ty) || met.linked.contains(imp) {
-                    return false;
+        let line = sources.get(met.source).line_col(met.span.start).line;
+        for st in &sp.steps {
+            if let By::Impl(imp, ty) = &st.by {
+                if ty_carries_fn(r, t, ty) && !met.linked.contains(imp) {
+                    candidates.push((line, key.0.0, *imp, ty.clone(), st.reach));
                 }
-                if !state.marked_impls.contains(imp) && st.reach != Reach::Root {
-                    return false;
-                }
-                true
             }
-            By::Given(..) | By::Index(..) => false,
-        });
-        if missed {
-            let line = sources.get(met.source).line_col(met.span.start).line;
-            use_reports.push((line, key.0.0));
         }
     }
-    use_reports.sort_unstable();
+    let mut use_reports: BTreeMap<(usize, u32), &'static str> = BTreeMap::new();
+    for (line, node_id, imp, ty, reach) in candidates {
+        if use_reports.contains_key(&(line, node_id)) {
+            continue;
+        }
+        let kind = if reach == Reach::Root {
+            Some("derived_fn_instance")
+        } else if let Some(tr) = r.impls[imp.index()].trait_id {
+            match state.may_run_marked(r, t, tr, &ty) {
+                Ok(true) => Some("derived_fn_instance"),
+                Ok(false) => None,
+                Err(k) => Some(k),
+            }
+        } else {
+            Some("derived_fn_instance")
+        };
+        if let Some(k) = kind {
+            use_reports.insert((line, node_id), k);
+        }
+    }
     let mut out: Vec<Unsupported> = use_reports
         .into_iter()
-        .map(|(line, _)| Unsupported::new("derived_fn_instance", line))
+        .map(|((line, _), kind)| Unsupported::new(kind, line))
         .collect();
 
     let mut unmet_lines: Vec<usize> = Vec::new();
@@ -1455,11 +2102,16 @@ pub fn check_proof_nets(
         if !proof_in_program(r, sp) || state.met_proofs.contains_key(key) {
             continue;
         }
-        let has_carrying_impl = sp.steps.iter().any(|st| match &st.by {
-            By::Impl(_, ty) => ty_carries_fn(r, t, ty),
+        let has_marked = sp.steps.iter().any(|st| match &st.by {
+            By::Impl(imp, ty) => {
+                ty_carries_fn(r, t, ty)
+                    || r.impls[imp.index()]
+                        .trait_id
+                        .is_some_and(|tr| state.may_run_marked(r, t, tr, ty) != Ok(false))
+            }
             By::Given(..) | By::Index(..) => false,
         });
-        if has_carrying_impl {
+        if has_marked {
             unmet_lines.push(proof_line(r, sources, sp));
         }
     }

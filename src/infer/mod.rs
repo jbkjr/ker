@@ -578,7 +578,7 @@ pub struct DispatchEdges {
 
 
 /// Structural type equality modulo record-row and effect-row label order.
-fn ty_eq_norm(a: &Ty, b: &Ty) -> bool {
+pub(crate) fn ty_eq_norm(a: &Ty, b: &Ty) -> bool {
     match (a, b) {
         (Ty::RowEmpty, Ty::RowEmpty) => true,
         (Ty::Con(c1, a1), Ty::Con(c2, a2)) => c1 == c2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| ty_eq_norm(x, y)),

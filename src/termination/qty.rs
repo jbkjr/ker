@@ -1320,8 +1320,8 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
     // alone (preserving `Param` lookup on `ty`). `WrittenTy::Opaque(wt)` stands
     // for an associated-type projection `a::Out`: a variable has no marks of
     // its own and is read like `WrittenTy::Var`; a settled type is read without
-    // marks and reported if it carries a qualifier (whose marks stood in an
-    // unrecorded equation) or is an error type.
+    // marks and reported if it carries a qualifier (whose marks stand in a
+    // `where`-clause equation rather than the projection) or is an error type.
     let written = match written {
         Some(WrittenTy::Opaque(wt)) => {
             let wt = zonk_ty(ctx.t, wt);

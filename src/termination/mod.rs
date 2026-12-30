@@ -18,8 +18,8 @@ use std::rc::Rc;
 use crate::ast::{Block, FnDecl, Invariant, ItemKind, LetDecl, NodeId, OpSig, PropDecl, TestDecl};
 use crate::ids::{DefId, TraitId, TypeId};
 use crate::infer::{
-    answer, effect_law_eq_impls, Answer, By, HandlerPart, LoopOwner, LoopSite, Typed, WrittenArg,
-    WrittenKey, WrittenRow, WrittenTy,
+    answer, effect_law_eq_impls, ty_eq_norm, Answer, By, HandlerPart, LoopOwner, LoopSite, Typed,
+    WhereKey, WrittenArg, WrittenKey, WrittenRow, WrittenTy,
 };
 use crate::resolve::{
     law_of, type_invariants, DefKind, ImplInfo, LoadedModule, MustFinish, Resolved, TraitInfo,
@@ -29,14 +29,14 @@ use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{label_base, Kind, Pred, Scheme, Ty, TyCon, DIVERGE};
 
 use goals::{
-    check_proof_nets, names_fn_in_bounds, read_builtin_assoc, read_impl_assoc, read_impl_head,
-    scheme_scope_bounds, ty_carries_fn, GoalState,
+    check_proof_nets, impl_clause, meet_goals, read_builtin_assoc, read_impl_assoc, read_impl_head,
+    scheme_goals, scheme_scope_bounds, BoundFrame, Clause, Goal, GoalState, SchemeGoals,
 };
 use graph::{EdgeWhy, Graph, LoopReach, QId, SeedInfo, SeedKind, SummaryOrigin};
 use judge::{judge_owner, Objection, OwnerKind};
 use qty::{
-    identity, is_ignored_effect_label, qualify_args, qualify_ty, zonk_ty, zonk_tys, ArgsOf, ERow,
-    QArg, QArgs, QRow, QTy, QualCtx,
+    identity, is_ignored_effect_label, qualify_args, zonk_ty, zonk_tys, ArgsOf, ERow, QArg, QArgs,
+    QRow, QTy, QualCtx,
 };
 use solve::{close_group, NestedSinks};
 use summary::{
@@ -242,21 +242,41 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         return out;
     }
 
-    let goals = GoalState::new(r, t);
+    let mut goals = GoalState::new(r, t);
     // An effect law's structural comparison may run any hand-written `Eq` impl
-    // without type parameters (`effect_law_eq_impls`). When such an impl's head
-    // carries a function type, report every effect law of the program.
-    if effect_law_eq_impls(r, t).into_iter().any(|imp| goals.marked_impls.contains(&imp)) {
-        for def in &r.defs {
-            if let Some(WalkedDef::Prop(_, pd)) = walked_defs.get(&def.id) {
-                if pd.law.as_ref().is_some_and(|l| l.is_effect) {
-                    let line = sources.get(def.source).line_col(def.span.start).line;
-                    out.unsupported.push(Unsupported::new("law_eq_fn_impl", line));
+    // without type parameters (`effect_law_eq_impls`). Report every effect law
+    // when any such impl can reach a marked impl, or report the search's own
+    // kind on a search error.
+    if let Some(eq) = r.trait_named("Eq") {
+        let mut law_report: Option<&'static str> = None;
+        for imp in effect_law_eq_impls(r, t) {
+            let Some(head_sc) = t.impl_heads.get(&imp) else {
+                continue;
+            };
+            match goals.may_run_marked(r, t, eq, &head_sc.ty) {
+                Ok(true) => {
+                    law_report = Some("law_eq_fn_impl");
+                    break;
+                }
+                Ok(false) => {}
+                Err(kind) => {
+                    law_report = Some(kind);
+                    break;
                 }
             }
         }
-        if !out.unsupported.is_empty() {
-            return out;
+        if let Some(kind) = law_report {
+            for def in &r.defs {
+                if let Some(WalkedDef::Prop(_, pd)) = walked_defs.get(&def.id) {
+                    if pd.law.as_ref().is_some_and(|l| l.is_effect) {
+                        let line = sources.get(def.source).line_col(def.span.start).line;
+                        out.unsupported.push(Unsupported::new(kind, line));
+                    }
+                }
+            }
+            if !out.unsupported.is_empty() {
+                return out;
+            }
         }
     }
 
@@ -281,14 +301,14 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
         return pass.out;
     }
 
-    let PassCtx { visited_owners, goals, mut out, .. } = pass;
+    let PassCtx { visited_owners, mut goals, mut out, .. } = pass;
     for (owner, line) in user_seed_sites {
         if !visited_owners.contains(&owner) {
             out.unsupported.push(Unsupported::new("loop_site_unvisited_owner", line));
         }
     }
     out.unsupported.extend(contracts_not_walked(r, sources, &visited_owners));
-    out.unsupported.extend(check_proof_nets(r, t, sources, &goals));
+    out.unsupported.extend(check_proof_nets(r, t, sources, &mut goals));
 
     out.objections.sort_by(|a, b| {
         (a.owner_source, a.owner_span.start, a.owner_span.end, a.owner_name()).cmp(&(
@@ -367,7 +387,7 @@ enum WalkedDef<'a> {
 /// up here.
 fn spec_of_def<'a>(
     r: &'a Resolved,
-    t: &Typed,
+    t: &'a Typed,
     sources: &SourceMap,
     walked: WalkedDef<'a>,
 ) -> Result<CallableSpec<'a>, Unsupported> {
@@ -379,9 +399,6 @@ fn spec_of_def<'a>(
                 .schemes
                 .get(&d)
                 .ok_or_else(|| Unsupported::new("missing_scheme", name_line))?;
-            if matches!(walked, WalkedDef::Fn(..)) && names_fn_in_bounds(r, t, sc) {
-                return Err(Unsupported::new("bound_fn_type", name_line));
-            }
             let gvs = def_generic_vars(t, d);
             let BodySig { param_tys, ret_ty, row_ty, own_params } =
                 scheme_body_sig(t, sc, &gvs, name_line)?;
@@ -402,6 +419,27 @@ fn spec_of_def<'a>(
                 source: di.source,
                 span: f.name_span,
             });
+
+            let clause = match walked {
+                WalkedDef::Fn(_, f) => Clause {
+                    scheme: Some(sc),
+                    written: t.written_where.get(&WhereKey::Fn(f.id)).map_or(&[], Vec::as_slice),
+                    written_in_gen: false,
+                    body_vars: gvs.clone(),
+                    source: Some(di.source),
+                },
+                WalkedDef::ImplMethod { .. } => match di.impl_id {
+                    Some(id) => impl_clause(r, t, id, sc, gvs.clone()),
+                    None => Clause {
+                        scheme: Some(sc),
+                        written: &[],
+                        written_in_gen: true,
+                        body_vars: gvs.clone(),
+                        source: Some(di.source),
+                    },
+                },
+                _ => unreachable!(),
+            };
 
             Ok(CallableSpec {
                 origin: SummaryOrigin::Def(d),
@@ -427,6 +465,7 @@ fn spec_of_def<'a>(
                 loop_owner: Some(LoopOwner::Def(d)),
                 own_params,
                 next_param_idx: sc.kinds.len() as u32,
+                clause,
                 scope_bounds: scheme_scope_bounds(r, t, sc, &gvs),
                 capture_mark: 2,
                 returns: Returns::Own,
@@ -467,6 +506,7 @@ fn spec_of_def<'a>(
                 loop_owner: Some(LoopOwner::Def(d)),
                 own_params: Vec::new(),
                 next_param_idx: 0,
+                clause: Clause::empty(),
                 scope_bounds: Vec::new(),
                 capture_mark: 2,
                 returns: Returns::Own,
@@ -529,6 +569,7 @@ fn spec_of_def<'a>(
                 loop_owner: Some(LoopOwner::Def(d)),
                 own_params: Vec::new(),
                 next_param_idx: 0,
+                clause: Clause::empty(),
                 scope_bounds: Vec::new(),
                 capture_mark: 2,
                 returns: Returns::Own,
@@ -583,6 +624,13 @@ fn spec_of_def<'a>(
                 loop_owner: Some(LoopOwner::Default(tr.id, mi)),
                 own_params,
                 next_param_idx: ms.kinds.len() as u32,
+                clause: Clause {
+                    scheme: Some(ms),
+                    written: &[],
+                    written_in_gen: false,
+                    body_vars: gvs.clone(),
+                    source: Some(source),
+                },
                 scope_bounds: scheme_scope_bounds(r, t, ms, &gvs),
                 capture_mark: 2,
                 returns: Returns::Own,
@@ -688,6 +736,10 @@ impl<'a> PassCtx<'a> {
                 return Ok(());
             }
         }
+        self.check_entry_goals()?;
+        if !self.out.unsupported.is_empty() {
+            return Ok(());
+        }
         self.check_entry_throws()?;
         if !self.out.unsupported.is_empty() {
             return Ok(());
@@ -776,6 +828,7 @@ impl<'a> PassCtx<'a> {
             let summary = solve_summary(
                 rec.origin,
                 rec.interface.clone(),
+                rec.goals.clone(),
                 rec.own_params.clone(),
                 rec.slots.clone(),
                 rec.own,
@@ -787,6 +840,70 @@ impl<'a> PassCtx<'a> {
                 &g,
             );
             self.summaries.insert(ValueRef::Def(d), summary);
+        }
+        Ok(())
+    }
+
+    /// Meet the scheme goals of the program's entry `main` once at its default
+    /// arguments, as the runtime entry wrapper invokes `main` without any
+    /// source call site.
+    fn check_entry_goals(&mut self) -> Result<(), Unsupported> {
+        let Some(main_def) = self.r.entry_main() else {
+            return Ok(());
+        };
+        let di = self.r.def(main_def);
+        if is_library_module(&self.r.modules[di.module]) {
+            return Ok(());
+        }
+        let Some(f) = self.r.fn_decl(main_def) else {
+            return Ok(());
+        };
+        let Some(summary) = self.summaries.get(&ValueRef::Def(main_def)).cloned() else {
+            return Ok(());
+        };
+        if summary.goals.is_empty() {
+            return Ok(());
+        }
+        let line = self.line(di.source, f.name_span);
+        let sc = self
+            .t
+            .schemes
+            .get(&main_def)
+            .ok_or_else(|| Unsupported::new("missing_scheme", line))?;
+        let default_args: Vec<Ty> = sc
+            .kinds
+            .iter()
+            .map(|k| if k.is_row() { Ty::RowEmpty } else { Ty::unit() })
+            .collect();
+        let mut g = Graph::new();
+        let sink = g.fresh();
+        let empty_gen = HashMap::new();
+        let mut ctx = QualCtx {
+            r: self.r,
+            t: self.t,
+            gen_map: &empty_gen,
+            must_finish: sink,
+            source: di.source,
+            span: f.name_span,
+            line,
+            decl_args: None,
+            from_two_decls: false,
+        };
+        let (_, main_goals) =
+            instantiate_summary(&summary, &default_args, f.name_span, false, &mut ctx, &mut g)?;
+        meet_goals(main_goals, sink, &[], None, &ctx, &mut self.goals, &mut g)?;
+        let loops = LoopReach::of(&g);
+        let owner = OwnerKind::Fn(f.name.clone());
+        if let Some(obj) = judge_owner(&loops, &[sink], &owner, di.source, f.name_span, self.sources)
+        {
+            let already = self.out.objections.iter().any(|o| {
+                o.owner == obj.owner
+                    && o.owner_source == obj.owner_source
+                    && o.owner_span == obj.owner_span
+            });
+            if !already {
+                self.out.objections.push(obj);
+            }
         }
         Ok(())
     }
@@ -915,22 +1032,25 @@ impl<'a> PassCtx<'a> {
         tr: TraitId,
         mi: u32,
         written_total_only: bool,
-        build_decl_args: impl FnOnce(QId, &mut Graph) -> Result<QArgs, Unsupported>,
+        build_decl_args: impl FnOnce(QId, &[Ty], &mut Graph) -> Result<(QArgs, Vec<Goal>), Unsupported>,
     ) -> Result<(), Unsupported> {
         let Some(WalkedGroup { mut g, mut group, entries }) = self.walk_group(&[walked])? else {
             return Ok(());
         };
         let (cid, spec, prep) = &entries[0];
         let line = self.line(spec.source, spec.name_span);
-        let decl_args = build_decl_args(prep.must_finish, &mut g)?;
+        let gvs: Vec<Ty> = spec.own_params.iter().filter_map(|(v, _, _)| v.clone()).collect();
+        let (decl_args, decl_goals) = build_decl_args(prep.must_finish, &gvs, &mut g)?;
         let declared =
             read_method_decl(self.r, self.t, tr, mi, &decl_args, prep.must_finish, line, &mut g)?;
-        let gvs: Vec<Ty> = spec.own_params.iter().filter_map(|(v, _, _)| v.clone()).collect();
         {
             let mut walker = self.walker(spec.source, &mut group, &mut g, prep.must_finish);
             // The copy's type arguments are the method's own body variables, so
             // the method's `gen_map` must be active while allocating the copy.
             walker.gen_map = prep.gen_map.clone();
+            if !decl_goals.is_empty() {
+                walker.bound_frames.push(BoundFrame::new(decl_goals));
+            }
             let copy = walker.use_group_callable(*cid, &gvs, prep.must_finish, None, spec.name_span);
             if !walker.unsupported.is_empty() {
                 return Ok(());
@@ -965,16 +1085,42 @@ impl<'a> PassCtx<'a> {
             .impl_heads
             .get(&imp.id)
             .ok_or_else(|| Unsupported::new("missing_impl_head", imp_line))?;
-        let ItemKind::Impl(impl_decl) = &self.r.item(imp.def).kind else {
+        let ItemKind::Impl(_) = &self.r.item(imp.def).kind else {
             return Err(Unsupported::new("missing_impl_decl", imp_line));
         };
-        // Check the impl's own bounds and equations before reading any method.
-        let head_line = self.line(imp_source, impl_decl.ty.span());
-        if names_fn_in_bounds(self.r, self.t, head_sc) {
-            return Err(Unsupported::new("bound_fn_type", head_line));
-        }
 
         let ti = self.r.trait_(tr);
+        // Read the impl's own `where` clause once before walking methods so
+        // clause checks hold whether or not the impl writes any method.
+        {
+            let mut g = Graph::new();
+            let sink = g.fresh();
+            let (_, p_args) = init_decl_params(&head_sc.kinds, Some((sink, imp_def.span)), &mut g);
+            let clause = impl_clause(self.r, self.t, imp.id, head_sc, Vec::new());
+            let empty_gen = HashMap::new();
+            let mut clause_ctx = QualCtx {
+                r: self.r,
+                t: self.t,
+                gen_map: &empty_gen,
+                must_finish: sink,
+                source: imp_source,
+                span: imp_def.span,
+                line: imp_line,
+                decl_args: Some(&p_args),
+                from_two_decls: false,
+            };
+            let sg = scheme_goals(&clause, &[], &mut clause_ctx, &mut g)?;
+            if !sg.unproved.is_empty() {
+                meet_goals(sg.unproved, sink, &[], None, &clause_ctx, &mut self.goals, &mut g)?;
+            }
+            let loops = LoopReach::of(&g);
+            let owner = OwnerKind::Impl(ti.name.clone());
+            if let Some(obj) =
+                judge_owner(&loops, &[sink], &owner, imp_source, imp_def.span, self.sources)
+            {
+                self.out.objections.push(obj);
+            }
+        }
         let impl_ctx = ImplDeclCtx {
             r: self.r,
             t: self.t,
@@ -1004,9 +1150,9 @@ impl<'a> PassCtx<'a> {
                 tr,
                 mi,
                 self.r.must_finish(f) == Some(MustFinish::Written),
-                |sink, g| {
+                |sink, gvs, g| {
                     let sc = &t.schemes[&d];
-                    impl_ctx.method_decl_args(sc, ms, f.name_span, sink, method_line, g)
+                    impl_ctx.method_decl_args(sc, ms, gvs, f.name_span, sink, method_line, g)
                 },
             )?;
             if !self.out.unsupported.is_empty() {
@@ -1029,9 +1175,9 @@ impl<'a> PassCtx<'a> {
                 tr.id,
                 mi,
                 false,
-                |sink, g| {
+                |sink, _, g| {
                     let ms = &t.method_schemes[&(tr.id, mi)];
-                    Ok(init_decl_params(&ms.kinds, Some((sink, m.name_span)), g).1)
+                    Ok((init_decl_params(&ms.kinds, Some((sink, m.name_span)), g).1, Vec::new()))
                 },
             )?;
             if !self.out.unsupported.is_empty() {
@@ -1382,11 +1528,12 @@ impl<'a> ImplDeclCtx<'a> {
     ///
     /// When `owner == self.impl_trait`, reads the impl's own written associated
     /// type via [`read_impl_assoc`]. When `owner` is a supertrait, checks the
-    /// impl's own equations, then asks [`answer`] for the owner's instance at
-    /// the same head: a hand-written impl is read via [`read_impl_assoc`] with
-    /// its arguments qualified under `head_params`, a built-in instance via
-    /// [`builtin_assoc`] at `head_q`'s arguments, and an abstract bound stays
-    /// a plain variable without marks.
+    /// impl's own equations already read by [`scheme_goals`] in `clause_goals`,
+    /// then asks [`answer`] for the owner's instance at the same head: a
+    /// hand-written impl is read via [`read_impl_assoc`] with its arguments
+    /// qualified under `head_params`, a built-in instance via [`builtin_assoc`]
+    /// at `head_q`'s arguments, and an abstract bound stays a plain variable
+    /// without marks.
     #[allow(clippy::too_many_arguments)]
     fn read_assoc_by_owner(
         &self,
@@ -1394,6 +1541,8 @@ impl<'a> ImplDeclCtx<'a> {
         name: &str,
         head_q: &QTy,
         head_params: &QArgs,
+        clause_goals: &SchemeGoals,
+        head_gvs: &[Ty],
         sink: QId,
         method_line: usize,
         g: &mut Graph,
@@ -1411,6 +1560,25 @@ impl<'a> ImplDeclCtx<'a> {
             );
         }
         let head_ty = zonk_ty(self.t, &self.head_sc.ty);
+        let head_ty_gvs = if head_gvs.is_empty() {
+            head_ty.clone()
+        } else {
+            zonk_ty(self.t, &head_ty.instantiate(head_gvs))
+        };
+        for goal in clause_goals.scheme.iter().chain(&clause_goals.unproved) {
+            if goal.tr == owner && ty_eq_norm(&goal.ty, &head_ty_gvs) {
+                if let Some((_, eq_ty, eq_q)) = goal.assoc.iter().find(|(n, _, _)| n == name) {
+                    let gen_eq_ty = if head_gvs.is_empty() {
+                        eq_ty.clone()
+                    } else {
+                        eq_ty.map_vars(&mut |x| {
+                            head_gvs.iter().position(|v| v == x).map(|i| Ty::Gen(i as u32))
+                        })
+                    };
+                    return Ok((eq_q.clone(), identity(&gen_eq_ty)));
+                }
+            }
+        }
         let imp_source = self.r.modules[self.imp.module].source;
         let imp_span = self.r.def(self.imp.def).span;
         let empty_gen = HashMap::new();
@@ -1425,18 +1593,6 @@ impl<'a> ImplDeclCtx<'a> {
             decl_args: Some(head_params),
             from_two_decls: false,
         };
-        for pred in &self.head_sc.preds {
-            if let Pred::AssocEq(o, subj, n, rhs) = pred {
-                if *o == owner && n == name && zonk_ty(self.t, subj) == head_ty {
-                    if ty_carries_fn(self.r, self.t, rhs) {
-                        return Err(Unsupported::new("bound_fn_type", method_line));
-                    }
-                    let rhs_z = zonk_ty(self.t, rhs);
-                    let q_rhs = qualify_ty(&rhs_z, None, &mut head_ctx, g)?;
-                    return Ok((q_rhs, identity(&rhs_z)));
-                }
-            }
-        }
         match answer(self.r, self.t, owner, &head_ty) {
             Some(Answer::Impl(owner_imp, owner_args)) => {
                 let owner_head = self
@@ -1512,15 +1668,17 @@ impl<'a> ImplDeclCtx<'a> {
     /// `1..=assoc` are associated types read by owner at `P` (only where
     /// mentioned by `ms.ty`), and the trailing slots are the method's own
     /// variables from `P`.
+    #[allow(clippy::too_many_arguments)]
     fn method_decl_args(
         &self,
         method_sc: &Scheme,
         ms: &Scheme,
+        gvs: &[Ty],
         method_span: Span,
         sink: QId,
         method_line: usize,
         g: &mut Graph,
-    ) -> Result<QArgs, Unsupported> {
+    ) -> Result<(QArgs, Vec<Goal>), Unsupported> {
         let (_, p_args) = init_decl_params(&method_sc.kinds, Some((sink, method_span)), g);
         let head_q = read_impl_head(self.r, self.t, self.imp.id, &p_args, sink, method_line, g)?;
         let assoc_eqs: Vec<(TraitId, &str, u32)> = ms
@@ -1537,6 +1695,23 @@ impl<'a> ImplDeclCtx<'a> {
         if method_sc.kinds.len() != self.head_sc.kinds.len() + own_count {
             return Err(Unsupported::new("decl_arg_mismatch", method_line));
         }
+        let imp_source = self.r.modules[self.imp.module].source;
+        let imp_clause = impl_clause(self.r, self.t, self.imp.id, self.head_sc, Vec::new());
+        let empty_gen = HashMap::new();
+        let mut clause_ctx = QualCtx {
+            r: self.r,
+            t: self.t,
+            gen_map: &empty_gen,
+            must_finish: sink,
+            source: imp_source,
+            span: method_span,
+            line: method_line,
+            decl_args: Some(&p_args),
+            from_two_decls: false,
+        };
+        let head_gvs = &gvs[..self.head_sc.kinds.len().min(gvs.len())];
+        let clause_goals = scheme_goals(&imp_clause, head_gvs, &mut clause_ctx, g)?;
+
         let mut decl_nodes: Vec<QArg> = Vec::with_capacity(ms.kinds.len());
         let mut decl_tys: Vec<Ty> = Vec::with_capacity(ms.kinds.len());
         decl_nodes.push(QArg::Ty(head_q.clone()));
@@ -1550,14 +1725,23 @@ impl<'a> ImplDeclCtx<'a> {
                 decl_tys.push(Ty::unit());
                 continue;
             }
-            let (q_assoc, assoc_id) =
-                self.read_assoc_by_owner(owner, name, &head_q, &p_args, sink, method_line, g)?;
+            let (q_assoc, assoc_id) = self.read_assoc_by_owner(
+                owner,
+                name,
+                &head_q,
+                &p_args,
+                &clause_goals,
+                head_gvs,
+                sink,
+                method_line,
+                g,
+            )?;
             decl_nodes.push(QArg::Ty(q_assoc));
             decl_tys.push(assoc_id);
         }
         decl_nodes.extend(p_args.nodes[self.head_sc.kinds.len()..].iter().cloned());
         decl_tys.extend(p_args.tys[self.head_sc.kinds.len()..].iter().cloned());
-        Ok(QArgs { nodes: decl_nodes, tys: Rc::from(decl_tys) })
+        Ok((QArgs { nodes: decl_nodes, tys: Rc::from(decl_tys) }, clause_goals.scheme))
     }
 }
 

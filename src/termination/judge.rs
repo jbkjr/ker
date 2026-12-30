@@ -39,6 +39,8 @@ pub enum OwnerKind {
     Fn(String),
     /// A top-level `let` constant, carrying its written name.
     Const(String),
+    /// A trait impl block, carrying the trait name.
+    Impl(String),
     /// A trait impl method or default method body, formatted as `Trait.method`.
     Method(String),
     /// A default-value helper, naming its owner (`f`, `Trait.method`,
@@ -89,6 +91,7 @@ impl OwnerKind {
         match self {
             OwnerKind::Fn(name)
             | OwnerKind::Const(name)
+            | OwnerKind::Impl(name)
             | OwnerKind::Method(name)
             | OwnerKind::Default(name)
             | OwnerKind::Law(name)
