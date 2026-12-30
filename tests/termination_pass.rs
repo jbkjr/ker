@@ -17969,6 +17969,58 @@ fn contracts_not_walked_sorts_in_place_and_orders_equal_lines() {
 }
 
 #[test]
+fn contracts_not_walked_local_fn_order_keeps_peak_equal_across_runs() {
+    use std::collections::{HashMap, HashSet};
+    use ker::alloc_meter::Count;
+    use ker::infer::LoopOwner;
+
+    // Two local functions whose enclosing functions differ in contract count:
+    // one inside a large-contract host with no unwalked contracts of its own,
+    // and one inside a contract-free host with unwalked contracts. Ordering
+    // `r.local_fns` entries before calling `Resolved::local_fn` keeps peak
+    // live bytes equal across ten fresh map hashers.
+    let mut src = String::from("fn big_host(x: Int) -> Int\n");
+    for _ in 0..80 {
+        src.push_str("  requires x >= 0\n");
+    }
+    src.push_str("{\n  fn big_local(y: Int) -> Int { y }\n  big_local(x)\n}\n");
+    src.push_str("fn rep_host(x: Int) -> Int {\n  fn rep_local(y: Int) -> Int\n");
+    for _ in 0..20 {
+        src.push_str("    requires y >= 0\n");
+    }
+    src.push_str("  { y }\n  rep_local(x)\n}\n");
+
+    let front = driver::load("local_fn_peak.ker", &src, &driver::no_loader);
+    let mut checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+    assert_eq!(checked.resolved.local_fns.len(), 2);
+
+    let mut visited: HashSet<LoopOwner> = HashSet::new();
+    for &binder in checked.resolved.local_fns.keys() {
+        visited.insert(LoopOwner::LocalFn(binder));
+    }
+
+    let entries: Vec<_> =
+        checked.resolved.local_fns.iter().map(|(&b, &d)| (b, d)).collect();
+    let mut peaks = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let rebuilt: HashMap<_, _> = entries.iter().copied().collect();
+        checked.resolved.local_fns = rebuilt;
+        let meter = Count::begin();
+        let out = termination::contracts_not_walked(&checked.resolved, &checked.sources, &visited);
+        let peak = meter.peak();
+        drop(meter);
+        assert_eq!(out.len(), 20);
+        peaks.push(peak);
+    }
+    let first = peaks[0];
+    assert!(
+        peaks.iter().all(|&p| p == first),
+        "expected equal peak bytes across ten map orders, got {peaks:?}"
+    );
+}
+
+#[test]
 fn any_diverge_label_in_typed_byte_counts_are_independent_of_map_order() {
     use std::collections::HashMap;
     use ker::ids::DefId;
