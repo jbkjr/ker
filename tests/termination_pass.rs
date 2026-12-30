@@ -13351,6 +13351,44 @@ fn allocation_meter_nested_count_restores_outer_numbers() {
 }
 
 #[test]
+fn allocation_meter_realloc_counts_new_size_and_live_delta() {
+    use ker::alloc_meter::Count;
+
+    let count = Count::begin();
+    let mut v: Vec<u8> = Vec::with_capacity(1024);
+    let cap0 = v.capacity() as u64;
+    assert_eq!(cap0, 1024);
+    assert_eq!(count.requested(), cap0);
+    assert_eq!(count.peak(), cap0);
+
+    // Growing via `realloc` adds the new size to `requested` and the positive
+    // delta to `live` (raising `peak` to `cap1`).
+    v.reserve_exact(4096);
+    let cap1 = v.capacity() as u64;
+    assert_eq!(cap1, 4096);
+    assert_eq!(count.requested(), cap0 + cap1);
+    assert_eq!(count.peak(), cap1);
+
+    // Shrinking via `realloc` adds the new (smaller) size to `requested` and
+    // subtracts the freed delta from `live`.
+    v.shrink_to(2048);
+    let cap2 = v.capacity() as u64;
+    assert_eq!(cap2, 2048);
+    assert_eq!(count.requested(), cap0 + cap1 + cap2);
+    assert_eq!(count.peak(), cap1);
+
+    // Allocating another 2048 bytes stays at `cap1` only if shrink lowered `live`.
+    let v2: Vec<u8> = Vec::with_capacity(2048);
+    std::hint::black_box(&v2);
+    assert_eq!(count.requested(), cap0 + cap1 + cap2 + 2048);
+    assert_eq!(count.peak(), cap1);
+
+    drop(v2);
+    drop(v);
+    drop(count);
+}
+
+#[test]
 fn handed_in_ancestry_distinguishes_one_level_two_levels_and_sibling() {
     use ker::ast::NodeId;
     use ker::span::{SourceId, Span};
@@ -16130,4 +16168,149 @@ fn main() -> Int { 0 }
             "{name}: counts drifted between runs: first={first:?}, second={second:?}"
         );
     }
+}
+
+#[test]
+fn shared_var_two_nested_sinks_charge_equal_units_in_both_orders() {
+    // A callable `c` reaches its own sink in round 1 and a nested callable's
+    // sink in round 2 (order `cd`) or both in round 1 (order `dc`). Tracking
+    // `sent_to_must_finish` keeps `to_must_finish` from firing a second time.
+    let pre = "\
+fn one() -> Int { 1 }
+fn go() -> Int {
+  var v1 = one
+  var v2 = one
+";
+    let fn_c = "\
+  let c = fn(f) {
+    v1 = f
+    total fn inner1() -> Int { f() }
+    total fn inner2() -> Int { v2() }
+    inner1() + inner2()
+  }
+";
+    let fn_d = "\
+  let d = fn() { v1 }
+";
+    let post = "\
+  v2 = d()
+  let _ = c(one)
+  let _ = c(one)
+  let _ = c(one)
+  let _ = c(one)
+  let _ = c(one)
+  let _ = c(one)
+  0
+}
+";
+    let run = |src: &str| {
+        let front = driver::load("two_sinks.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "{res:?}");
+        run.used
+    };
+    let u_cd = run(&format!("{pre}{fn_c}{fn_d}{post}"));
+    let u_dc = run(&format!("{pre}{fn_d}{fn_c}{post}"));
+    assert_eq!(u_cd, u_dc, "expected equal units across callable orders: cd={u_cd}, dc={u_dc}");
+}
+
+#[test]
+fn allocation_budget_stops_early_in_scheme_goals_supertrait_loop() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // A deep supertrait chain whose expansion in `scheme_goals` allocates
+    // many `Goal`s; the `over_limit()` check inside the supertrait loop stops
+    // expansion well before the full chain is allocated.
+    let mut traits = String::from("trait T0[a] { total fn m0(x: a) -> Int }\n");
+    for i in 1..220 {
+        traits.push_str(&format!(
+            "trait T{i}[a] : T{}[a] {{ total fn m{i}(x: a) -> Int }}\n",
+            i - 1
+        ));
+    }
+    let baseline_src = format!("{traits}fn main() -> Int {{ 0 }}\n");
+    let written_src = format!(
+        "{traits}fn use_w(x: a) -> Int where T219[a] {{ 0 }}\nfn main() -> Int {{ 0 }}\n"
+    );
+    let inferred_src = format!(
+        "{traits}fn use_i(x1, x2, x3) -> Int {{ m219(x1) + m219(x2) + m219(x3) }}\nfn main() -> Int {{ 0 }}\n"
+    );
+
+    let measure = |src: &str, lim_req: u64| {
+        let front = driver::load("supers.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let b = Budget::with_byte_limits(u64::MAX, lim_req, u64::MAX);
+        let res = termination::check_with_budget(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+            b.clone(),
+        );
+        (res, b.requested())
+    };
+
+    let (base_res, base_req) = measure(&baseline_src, u64::MAX);
+    assert!(base_res.is_accepted());
+
+    for (label, src) in [("written", &written_src), ("inferred", &inferred_src)] {
+        let (full_res, full_req) = measure(src, u64::MAX);
+        assert!(full_res.is_accepted(), "{label}: {full_res:?}");
+        let delta = full_req.saturating_sub(base_req);
+        assert!(delta > 20_000, "{label}: expected supertrait expansion >20KB, delta={delta}");
+        let tight = base_req + delta / 4;
+        let (cut_res, cut_req) = measure(src, tight);
+        assert_eq!(
+            cut_res.unsupported,
+            vec![Unsupported::new("too_large", 1)],
+            "{label}: expected too_large"
+        );
+        assert!(
+            cut_req < base_req + delta * 3 / 4,
+            "{label}: expected early stop in supertrait loop (base={base_req}, full={full_req}, tight={tight}, cut={cut_req})"
+        );
+    }
+}
+
+#[test]
+fn allocation_budget_final_read_catches_late_allocations() {
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    // Many objections ensure `out.objections.sort_by` allocates after the
+    // interior `pass.budget.over_limit()` check, so setting `limit_requested`
+    // to `full - 1` relies on the final read in `check_with_budget_and_counts`.
+    let mut src = String::new();
+    for i in 0..48 {
+        src.push_str(&format!("total fn f{i:02}() -> Int {{ while false {{}}; {i} }}\n"));
+    }
+    let front = driver::load("late_alloc.ker", &src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let full_b = Budget::unbounded();
+    let full = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        full_b.clone(),
+    );
+    assert_eq!(full.objections.len(), 48);
+    let full_req = full_b.requested();
+
+    let cut = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::with_byte_limits(u64::MAX, full_req - 1, u64::MAX),
+    );
+    assert!(cut.objections.is_empty(), "{cut:?}");
+    assert_eq!(cut.unsupported, vec![Unsupported::new("too_large", 1)]);
 }
