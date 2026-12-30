@@ -1629,6 +1629,60 @@ fn kept_bytes_matches_alloc_meter_and_stays_under_budget() {
     assert_eq!(req_hits, 0, "warmed non-leaf lookup allocated {req_hits} bytes");
 }
 
+#[test]
+fn kept_bytes_matches_alloc_meter_with_retained_work_buffers() {
+    let sample = Ty::Con(TyCon::Adt(TypeId(7)), vec![Ty::int()]);
+    let count = Count::begin();
+    let table = IdTable::new();
+    let _ = table.intern_identity(&sample).unwrap();
+    let kept = table.kept_bytes();
+    let metered_live = count.live() as usize;
+    drop(table);
+    drop(count);
+    assert_eq!(kept, metered_live);
+}
+
+#[test]
+fn wide_row_bounds_kept_bytes_after_interning() {
+    let mut row = Ty::RowEmpty;
+    for i in (0..600u32).rev() {
+        row = Ty::RowExt(
+            format!(".f{i:04}"),
+            vec![Ty::Con(TyCon::Adt(TypeId(i)), vec![])],
+            Box::new(row),
+        );
+    }
+    let table = IdTable::new();
+    let _ = table.intern_identity(&row).unwrap();
+    let kept = table.kept_bytes();
+    assert!(kept < 80_000, "wide row retained {kept} bytes");
+}
+
+#[test]
+fn subst_zero_mask_non_normal_subterm_reuses_norm_memo() {
+    let (table, empty) = (IdTable::new(), HashMap::new());
+    let raw_in = (0..20).fold(Ty::Tuple(vec![]), |acc, _| Ty::array(acc));
+    let norm_in = (0..20).fold(Ty::unit(), |acc, _| Ty::array(acc));
+    let raw_sub = table.intern_identity(&Ty::RowExt("E".into(), vec![], Box::new(raw_in))).unwrap();
+    let decl = table.intern_list(&[raw_sub]).unwrap();
+    let mk = |tag| {
+        let ty = Ty::RowExt(
+            "E".into(),
+            vec![],
+            Box::new(Ty::Con(TyCon::Adt(TypeId(tag)), vec![Ty::Gen(0), Ty::Gen(1)])),
+        );
+        table.intern_list(&[table.intern_recorded(&ty, &empty, Some(decl)).unwrap()]).unwrap()
+    };
+    let (l1, l2) = (mk(1), mk(2));
+    let _ = intern_list_of(&table, &[Ty::Con(TyCon::Adt(TypeId(2)), vec![norm_in, Ty::int()])]);
+    let env = HashMap::from([(1u32, table.intern_identity(&Ty::int()).unwrap())]);
+    let mut sess = table.subst_session(&env);
+    let _ = sess.instantiate_list(l1).unwrap();
+    let count = Count::begin();
+    let _ = sess.instantiate_list(l2).unwrap();
+    assert!(count.requested() < 1_000, "allocated {} bytes", count.requested());
+}
+
 /// Prints elapsed milliseconds (lowest of three runs) and doubling ratios for
 /// small types (250k / 500k / 1M) and depth-1,000 types (250 / 500 / 1,000);
 /// run alone with `--ignored --nocapture`.
