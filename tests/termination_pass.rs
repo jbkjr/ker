@@ -12126,6 +12126,61 @@ fn allocation_budget_exact_boundary_and_type_nodes_scaling() {
 }
 
 #[test]
+fn typed_type_nodes_counts_written_where_clauses() {
+    use ker::termination::typed_type_nodes;
+
+    let load = |src: &str| {
+        let front = driver::load("where_nodes.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        checked
+    };
+
+    // A concrete `where` bound on a monomorphic function is discharged rather than
+    // stored in `Scheme::bounds`/`preds`, so only `t.written_where` records its nodes.
+    let without = "\
+trait Boxed[a] {
+  type Out
+  fn boxed(x: a) -> Int
+}
+impl Boxed[Int] {
+  type Out = (Int, Int, Int)
+  fn boxed(x) { 1 }
+}
+fn use_one() -> Int { 1 }
+";
+    let with_where = "\
+trait Boxed[a] {
+  type Out
+  fn boxed(x: a) -> Int
+}
+impl Boxed[Int] {
+  type Out = (Int, Int, Int)
+  fn boxed(x) { 1 }
+}
+fn use_one() -> Int where Boxed[Int, Out = (Int, Int, Int)] { 1 }
+";
+    let c_without = load(without);
+    let mut c_with = load(with_where);
+    let t_without = typed_type_nodes(&c_without.typed);
+    let t_with = typed_type_nodes(&c_with.typed);
+    // `Scheme` adds `Int` + `AssocEq(Int, (Int, Int, Int))` (6 nodes) and
+    // `t.written_where` adds `Int` + `(Int, Int, Int)` (5 nodes) = 11 nodes.
+    assert_eq!(
+        t_with - t_without,
+        11,
+        "expected scheme (6) + written_where (5) nodes: without={t_without}, with={t_with}"
+    );
+    assert!(!c_with.typed.written_where.is_empty());
+    c_with.typed.written_where.clear();
+    let t_cleared = typed_type_nodes(&c_with.typed);
+    assert!(
+        t_with > t_cleared,
+        "expected written_where to contribute nodes: with={t_with}, cleared={t_cleared}"
+    );
+}
+
+#[test]
 fn allocation_budget_charges_nodes_edges_and_queued_goals() {
     use std::collections::HashMap;
     use ker::span::Span;

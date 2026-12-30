@@ -269,6 +269,8 @@ impl<'a> TypeNodeCounter<'a> {
 ///   `op_schemes`, `builtin_schemes`, `impl_heads`, and `impl_assoc`.
 /// - Recorded instantiations: `insts` (both instantiated `ty` and `args`),
 ///   `extra_inst_args`, and `local_insts`.
+/// - Written `where` clauses: `written_where` (each bound's `ty` and each
+///   equation's `ty`).
 pub fn typed_type_nodes(t: &Typed) -> u64 {
     let mut counter = TypeNodeCounter {
         bindings: t.subst.bindings(),
@@ -326,6 +328,14 @@ pub fn typed_type_nodes(t: &Typed) -> u64 {
     for args in t.local_insts.values() {
         for a in args {
             total = total.saturating_add(counter.count_ty(a));
+        }
+    }
+    for bounds in t.written_where.values() {
+        for wb in bounds {
+            total = total.saturating_add(counter.count_ty(&wb.ty));
+            for eq in &wb.equations {
+                total = total.saturating_add(counter.count_ty(&eq.ty));
+            }
         }
     }
     total
