@@ -129,19 +129,31 @@ fn run() -> i32 {
     match check_target(path, target, true) {
         CheckOutcome::Checked(mut cs) => {
             if cs.ok() {
-                let (s, run) =
-                    termination::check_with_units(&cs.resolved, &cs.typed, &cs.sources, true);
-                if std::env::var_os("KER_TERM_UNITS").is_some() {
-                    eprintln!("S-UNITS nodes={} limit={} units={}", run.type_nodes, run.limit, run.used);
-                }
-                if !s.is_unsupported() && !s.objections.is_empty() {
-                    print_pass_result("S", &s, &cs.sources, show_files);
-                } else {
+                let skip_s = matches!(
+                    std::env::var("KER_TERM_SKIP").as_deref(),
+                    Ok(v) if !v.is_empty() && v != "0"
+                );
+                if skip_s {
                     driver::check_backend(&mut cs);
-                    if cs.ok() {
+                    println!("S skipped");
+                } else {
+                    let (s, run) =
+                        termination::check_with_units(&cs.resolved, &cs.typed, &cs.sources, true);
+                    if std::env::var_os("KER_TERM_UNITS").is_some() {
+                        eprintln!(
+                            "S-UNITS nodes={} limit={} units={}",
+                            run.type_nodes, run.limit, run.used
+                        );
+                    }
+                    if !s.is_unsupported() && !s.objections.is_empty() {
                         print_pass_result("S", &s, &cs.sources, show_files);
                     } else {
-                        println!("S refused {}", headings(&cs));
+                        driver::check_backend(&mut cs);
+                        if cs.ok() {
+                            print_pass_result("S", &s, &cs.sources, show_files);
+                        } else {
+                            println!("S refused {}", headings(&cs));
+                        }
                     }
                 }
             } else {
@@ -158,6 +170,15 @@ fn run() -> i32 {
     0
 }
 
+const STACK_BYTES: usize = 256 * 1024 * 1024;
+
 fn main() {
-    std::process::exit(run());
+    let code = std::thread::Builder::new()
+        .name("term_answers".into())
+        .stack_size(STACK_BYTES)
+        .spawn(run)
+        .expect("spawn the term_answers thread")
+        .join()
+        .unwrap_or(101);
+    std::process::exit(code);
 }
