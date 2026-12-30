@@ -1532,7 +1532,7 @@ impl<'a> PassCtx<'a> {
             if walker.g.over_limit() || !walker.unsupported.is_empty() {
                 return Ok(());
             }
-            walker.fit(&copy, &declared, EdgeWhy::WrittenMark(spec.name_span), spec.name_span);
+            walker.fit(&copy, &declared, EdgeWhy::Annotation(spec.name_span), spec.name_span);
             if written_total_only && !walker.g.over_limit() {
                 if let QTy::Fn(f) = &copy {
                     walker.g.edge(f.own(), prep.must_finish, EdgeWhy::ClosedOwner(spec.name_span));

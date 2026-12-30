@@ -1416,7 +1416,7 @@ fn link_dir(
     ctx: &QualCtx<'_>,
     g: &mut Graph,
 ) -> Result<(), Unsupported> {
-    sub(actual, expected, dir, &ctx.t.param_flow, EdgeWhy::WrittenMark(ctx.span), g)
+    sub(actual, expected, dir, &ctx.t.param_flow, EdgeWhy::Annotation(ctx.span), g)
         .map_err(|kind| Unsupported::new(kind, ctx.line))
 }
 
@@ -1554,7 +1554,7 @@ fn derived_parts(
                         }
                     }
                     let part = declared.instantiate(&copy, &UseArgs::default(), &[], ctx.line, g)?;
-                    sub(&declared, &part, dir, &ctx.t.param_flow, EdgeWhy::WrittenMark(ctx.span), g)
+                    sub(&declared, &part, dir, &ctx.t.param_flow, EdgeWhy::Annotation(ctx.span), g)
                         .map_err(|kind| Unsupported::new(kind, ctx.line))?;
                     out.push(part_goal(zonk_ty(ctx.t, &field_ty.instantiate(ty_args)), part));
                 }

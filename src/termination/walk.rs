@@ -711,7 +711,7 @@ impl<'a> BodyWalker<'a> {
             coercions,
             &|ty| ctx.recorded(ty),
             &self.t.param_flow,
-            EdgeWhy::Call(span),
+            EdgeWhy::Effect(span),
             self.g,
         ) {
             Ok(c) => c,
@@ -1511,7 +1511,7 @@ impl<'a> BodyWalker<'a> {
             };
             let ann_qty = self.qualify(&pat_ty, Some(&written), te.span());
             if self.unsupported.len() == prev_unsup {
-                self.fit(&val_qty, &ann_qty, EdgeWhy::WrittenMark(span), span);
+                self.fit(&val_qty, &ann_qty, EdgeWhy::Annotation(span), span);
             }
             ann_qty
         } else {
@@ -2696,7 +2696,7 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 };
                 let ann_qty = self.qualify(&res_ty, Some(&written), te.span());
-                self.fit(&xq, &ann_qty, EdgeWhy::WrittenMark(e.span), e.span);
+                self.fit(&xq, &ann_qty, EdgeWhy::Annotation(e.span), e.span);
                 ann_qty
             }
             // Explicit unsupported arms (no wildcard): every deferred construct
@@ -2971,7 +2971,7 @@ impl<'a> BodyWalker<'a> {
                     row,
                     Dir::Forward,
                     &self.t.param_flow,
-                    EdgeWhy::Call(span),
+                    EdgeWhy::Effect(span),
                     self.g,
                 ) {
                     self.note_unsupported(kind, span);
@@ -3161,7 +3161,7 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 }
             };
-            self.fit(&cur, &ann_qty, EdgeWhy::WrittenMark(ann.let_span), ann.let_span);
+            self.fit(&cur, &ann_qty, EdgeWhy::Annotation(ann.let_span), ann.let_span);
             cur = ann_qty;
         }
         cur

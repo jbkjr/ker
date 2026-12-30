@@ -102,7 +102,6 @@ pub enum EdgeWhy {
     ArrayElem(Span),
     DictKey(Span),
     DictVal(Span),
-    TuplePart(Span),
     FieldInit(Span),
     RecordUpdate(Span),
     StructUpdate(Span),
@@ -110,10 +109,12 @@ pub enum EdgeWhy {
     Assign(Span),
     Return(Span),
     WrittenMark(Span),
+    Annotation(Span),
     ClosedOwner(Span),
     Handle(Span),
     HandlerPart(HandlerPart, Span),
     Resume(Span),
+    Effect(Span),
     Summary(SummaryOrigin, Span),
 }
 
