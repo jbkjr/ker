@@ -33,11 +33,12 @@ pub fn sub_q(a: QId, b: QId, dir: Dir, why: EdgeWhy, g: &mut Graph) -> Result<()
 /// - `Con`: each argument in the direction its parameter is used.
 /// - `Record` and a record-row argument: label by label; the field sets and
 ///   the tails must be equal.
-/// - `Plain` fits anything only under `Forward` on the actual side and `Back`
-///   on the expected side; under `Both`, `Plain` against a non-plain type is
-///   `sub_shape_mismatch`.
-/// - Any mismatched shape/arity returns an explicit unsupported kind instead
-///   of silently dropping flow.
+/// - `Plain` carries no qualifier slots and no shape: two `Plain` values always
+///   fit; against a non-plain type, `Plain` fits only under `Forward` on the
+///   actual side and `Back` on the expected side, reporting `sub_into_plain` in
+///   the opposite direction and `sub_shape_mismatch` under `Both`.
+/// - Any mismatched shape/arity between two non-plain nodes returns an explicit
+///   unsupported kind instead of silently dropping flow.
 pub fn sub(
     actual: &QTy,
     expected: &QTy,
@@ -59,37 +60,33 @@ pub fn sub(
             Dir::Back => Ok(()),
             Dir::Both => Err("sub_shape_mismatch"),
         },
-        (QTy::Param(a, _), QTy::Param(b, _)) if a == b => Ok(()),
-        (
-            QTy::Fn { params: p1, ret: r1, own: q1, row: row1 },
-            QTy::Fn { params: p2, ret: r2, own: q2, row: row2 },
-        ) if p1.len() == p2.len() => {
+        (QTy::Param(a), QTy::Param(b)) if a.index() == b.index() => Ok(()),
+        (QTy::Fn(f1), QTy::Fn(f2)) if f1.params().len() == f2.params().len() => {
             let pdir = dir.flip();
-            for (a, b) in p1.iter().zip(p2.iter()) {
+            for (a, b) in f1.params().iter().zip(f2.params().iter()) {
                 sub(a, b, pdir, param_flow, why, g)?;
             }
-            sub(r1, r2, dir, param_flow, why, g)?;
-            sub_effect_row(row1, row2, dir, param_flow, why, g)?;
-            sub_q(*q1, *q2, dir, why, g)
+            sub(f1.ret(), f2.ret(), dir, param_flow, why, g)?;
+            sub_effect_row(f1.row(), f2.row(), dir, param_flow, why, g)?;
+            sub_q(f1.own(), f2.own(), dir, why, g)
         }
-        (QTy::Tuple(a, _), QTy::Tuple(b, _)) if a.len() == b.len() => {
-            for (x, y) in a.iter().zip(b.iter()) {
+        (QTy::Tuple(a), QTy::Tuple(b)) if a.items().len() == b.items().len() => {
+            for (x, y) in a.items().iter().zip(b.items().iter()) {
                 sub(x, y, dir, param_flow, why, g)?;
             }
             Ok(())
         }
-        (QTy::Array(a, _), QTy::Array(b, _)) => sub(a, b, dir, param_flow, why, g),
-        (
-            QTy::Con { con: c1, args: a1, .. },
-            QTy::Con { con: c2, args: a2, .. },
-        ) if c1 == c2 && a1.nodes.len() == a2.nodes.len() => {
-            for (i, (x, y)) in a1.nodes.iter().zip(a2.nodes.iter()).enumerate() {
-                let arg_dir = dir.combine(con_param_dir(*c1, i, param_flow));
+        (QTy::Array(a), QTy::Array(b)) => sub(a.elem(), b.elem(), dir, param_flow, why, g),
+        (QTy::Con(c1), QTy::Con(c2))
+            if c1.con() == c2.con() && c1.args().nodes.len() == c2.args().nodes.len() =>
+        {
+            for (i, (x, y)) in c1.args().nodes.iter().zip(c2.args().nodes.iter()).enumerate() {
+                let arg_dir = dir.combine(con_param_dir(c1.con(), i, param_flow));
                 sub_qarg(x, y, arg_dir, param_flow, why, g)?;
             }
             Ok(())
         }
-        (QTy::Record(rx, _), QTy::Record(ry, _)) => sub_row(rx, ry, dir, param_flow, why, g),
+        (QTy::Record(rx), QTy::Record(ry)) => sub_row(rx.row(), ry.row(), dir, param_flow, why, g),
         _ => Err("sub_shape_mismatch"),
     }
 }

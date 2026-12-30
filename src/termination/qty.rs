@@ -436,95 +436,170 @@ fn instantiate_tys(tys: &Rc<[Ty]>, use_args: &UseArgs) -> Rc<[Ty]> {
     }
 }
 
-mod seal {
-    /// Private zero-sized token ensuring charged [`super::QTy`] variants can
-    /// only be constructed through the constructors in [`super`].
-    #[derive(Debug, PartialEq, Eq)]
-    pub struct Token(pub(super) ());
+/// Type parameter node carrying its quantified index (`Gen(idx)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParamNode(u32);
+
+impl ParamNode {
+    pub fn index(self) -> u32 {
+        self.0
+    }
+}
+
+/// Qualified function type node `(params) -> ret ! own` with its effect row.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FnNode {
+    params: Vec<QTy>,
+    ret: QTy,
+    own: QId,
+    row: Rc<ERow>,
+}
+
+impl FnNode {
+    pub fn params(&self) -> &[QTy] {
+        &self.params
+    }
+
+    pub fn ret(&self) -> &QTy {
+        &self.ret
+    }
+
+    pub fn own(&self) -> QId {
+        self.own
+    }
+
+    pub fn row(&self) -> &Rc<ERow> {
+        &self.row
+    }
+}
+
+/// Qualified tuple node `(T0, T1, ...)`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TupleNode(Vec<QTy>);
+
+impl TupleNode {
+    pub fn items(&self) -> &[QTy] {
+        &self.0
+    }
+}
+
+/// Qualified array node `Array[T]`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ArrayNode(QTy);
+
+impl ArrayNode {
+    pub fn elem(&self) -> &QTy {
+        &self.0
+    }
+}
+
+/// Qualified named-constructor node (`Adt`, `Tensor`, `DynFin`, `Cont`, `Cap`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConNode {
+    con: TyCon,
+    args: QArgs,
+}
+
+impl ConNode {
+    pub fn con(&self) -> TyCon {
+        self.con
+    }
+
+    pub fn args(&self) -> &QArgs {
+        &self.args
+    }
+}
+
+/// Qualified structural record node `{ f: T, ... [| s] }`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RecordNode(QRow);
+
+impl RecordNode {
+    pub fn row(&self) -> &QRow {
+        &self.0
+    }
 }
 
 /// Qualified mirror of a zonked [`Ty`].
 ///
 /// Function type occurrences always carry their own [`QId`] allocated per
-/// source occurrence, never keyed by inference unification variables.
-/// Compound and parameter variants carry a private [`seal::Token`] so code
-/// outside this module must build them through [`QTy::param`], [`QTy::tuple`],
-/// [`QTy::array`], [`QTy::record`], and [`QTy::con`].
-#[derive(Debug, PartialEq, Eq)]
+/// source occurrence, never keyed by inference unification variables. Every
+/// non-`Plain` variant wraps an immutable node struct with private fields
+/// (shared behind [`Rc`] for compound nodes), so code outside this module can
+/// construct nodes only through [`QTy::param`], [`QTy::fn_ty`], [`QTy::tuple`],
+/// [`QTy::array`], [`QTy::record`], and [`QTy::con`], and cloning allocates
+/// nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QTy {
-    /// Primitive or non-function value with no embedded qualifiers.
+    /// A type with no qualifier slot: no function type, no type parameter, and
+    /// no named type anywhere inside it (a scalar, a compound of such parts, or
+    /// a value that never arrives). The pass keeps no shape for `Plain`.
     Plain,
     /// Quantified type parameter (`Gen(idx)`) inside a generic body or summary.
-    Param(u32, seal::Token),
+    Param(ParamNode),
     /// Function type `(params) -> ret ! own` with its effect row.
-    Fn {
-        params: Vec<QTy>,
-        ret: Box<QTy>,
-        own: QId,
-        row: Rc<ERow>,
-    },
+    Fn(Rc<FnNode>),
     /// Tuple `(T0, T1, ...)`.
-    Tuple(Vec<QTy>, seal::Token),
+    Tuple(Rc<TupleNode>),
     /// Immutable array `Array[T]`.
-    Array(Box<QTy>, seal::Token),
+    Array(Rc<ArrayNode>),
     /// User-defined type (`Adt(id)`), built-in parametric type (`Tensor`,
     /// `DynFin`), continuation (`Cont`, whose one argument is the type of
     /// `resume` as a function), or named handler of an effect (`Cap(id)`).
-    Con {
-        con: TyCon,
-        args: QArgs,
-        _sealed: seal::Token,
-    },
+    Con(Rc<ConNode>),
     /// Structural record `{ f: T, ... [| s] }`.
-    Record(Rc<QRow>, seal::Token),
-}
-
-impl Clone for QTy {
-    fn clone(&self) -> Self {
-        match self {
-            QTy::Plain => QTy::Plain,
-            QTy::Param(i, _) => QTy::Param(*i, seal::Token(())),
-            QTy::Fn { params, ret, own, row } => {
-                QTy::Fn { params: params.clone(), ret: ret.clone(), own: *own, row: Rc::clone(row) }
-            }
-            QTy::Tuple(items, _) => QTy::Tuple(items.clone(), seal::Token(())),
-            QTy::Array(elem, _) => QTy::Array(elem.clone(), seal::Token(())),
-            QTy::Con { con, args, .. } => {
-                QTy::Con { con: *con, args: args.clone(), _sealed: seal::Token(()) }
-            }
-            QTy::Record(row, _) => QTy::Record(Rc::clone(row), seal::Token(())),
-        }
-    }
+    Record(Rc<RecordNode>),
 }
 
 impl QTy {
+    /// Build a quantified type parameter node `Param(idx)`. Never collapses to
+    /// `Plain`; this is the one place a `Param` node is constructed.
     pub fn param(idx: u32, _g: &mut Graph) -> QTy {
-        QTy::Param(idx, seal::Token(()))
+        QTy::Param(ParamNode(idx))
     }
 
+    /// Build a shared function type node `(params) -> ret ! own` with effect
+    /// row `row`, taking the qualifier `own` already allocated for it. Never
+    /// collapses to `Plain`; this is the one place a `Fn` node is constructed.
+    pub fn fn_ty(params: Vec<QTy>, ret: QTy, own: QId, row: Rc<ERow>) -> QTy {
+        QTy::Fn(Rc::new(FnNode { params, ret, own, row }))
+    }
+
+    /// Build a shared tuple node from `items`, or return `QTy::Plain` when
+    /// every item is `QTy::Plain` (including an empty slice). This is the one
+    /// place a `Tuple` node is constructed.
     pub fn tuple(items: Vec<QTy>, _g: &mut Graph) -> QTy {
         if items.iter().all(|t| matches!(t, QTy::Plain)) {
             return QTy::Plain;
         }
-        QTy::Tuple(items, seal::Token(()))
+        QTy::Tuple(Rc::new(TupleNode(items)))
     }
 
+    /// Build a shared array node for element `elem`, or return `QTy::Plain`
+    /// when `elem` is `QTy::Plain`. This is the one place an `Array` node is
+    /// constructed.
     pub fn array(elem: QTy, _g: &mut Graph) -> QTy {
         if matches!(elem, QTy::Plain) {
             return QTy::Plain;
         }
-        QTy::Array(Box::new(elem), seal::Token(()))
+        QTy::Array(Rc::new(ArrayNode(elem)))
     }
 
+    /// Build a shared record node for `row`, or return `QTy::Plain` when `row`
+    /// is closed (`row.tail.is_none()`) and every field is `QTy::Plain`. This
+    /// is the one place a `Record` node is constructed.
     pub fn record(row: QRow, _g: &mut Graph) -> QTy {
         if row.tail.is_none() && row.fields.values().all(|t| matches!(t, QTy::Plain)) {
             return QTy::Plain;
         }
-        QTy::Record(Rc::new(row), seal::Token(()))
+        QTy::Record(Rc::new(RecordNode(row)))
     }
 
+    /// Build a shared named-constructor node for `con` and `args`. Named types
+    /// never collapse to `Plain`; this is the one place a `Con` node is
+    /// constructed.
     pub fn con(con: TyCon, args: QArgs, _g: &mut Graph) -> QTy {
-        QTy::Con { con, args, _sealed: seal::Token(()) }
+        QTy::Con(Rc::new(ConNode { con, args }))
     }
 
     fn build_tuple<E>(
@@ -544,39 +619,37 @@ impl QTy {
                 out = Some(v);
             }
         }
-        Ok(match out {
-            None => QTy::Plain,
-            Some(v) => QTy::tuple(v, g),
-        })
+        // `Vec::new()` allocates nothing and passes through `QTy::tuple`'s collapse check.
+        Ok(QTy::tuple(out.unwrap_or_default(), g))
     }
 
     /// Collect every [`QId`] occurring in `self` together with its flow
     /// direction, in a deterministic structural order.
     pub fn collect_slots(&self, dir: Dir, param_flow: &[Vec<ParamFlow>], out: &mut Vec<(QId, Dir)>) {
         match self {
-            QTy::Plain | QTy::Param(..) => {}
-            QTy::Fn { params, ret, own, row } => {
+            QTy::Plain | QTy::Param(_) => {}
+            QTy::Fn(f) => {
                 let pdir = dir.flip();
-                for p in params {
+                for p in f.params() {
                     p.collect_slots(pdir, param_flow, out);
                 }
-                ret.collect_slots(dir, param_flow, out);
-                row.collect_slots(param_flow, out);
-                out.push((*own, dir));
+                f.ret().collect_slots(dir, param_flow, out);
+                f.row().collect_slots(param_flow, out);
+                out.push((f.own(), dir));
             }
-            QTy::Tuple(items, _) => {
-                for it in items {
+            QTy::Tuple(t) => {
+                for it in t.items() {
                     it.collect_slots(dir, param_flow, out);
                 }
             }
-            QTy::Array(elem, _) => elem.collect_slots(dir, param_flow, out),
-            QTy::Con { con, args, .. } => {
-                for (i, arg) in args.nodes.iter().enumerate() {
-                    let arg_dir = dir.combine(con_param_dir(*con, i, param_flow));
+            QTy::Array(a) => a.elem().collect_slots(dir, param_flow, out),
+            QTy::Con(c) => {
+                for (i, arg) in c.args().nodes.iter().enumerate() {
+                    let arg_dir = dir.combine(con_param_dir(c.con(), i, param_flow));
                     arg.collect_slots(arg_dir, param_flow, out);
                 }
             }
-            QTy::Record(row, _) => row.collect_slots(dir, param_flow, out),
+            QTy::Record(r) => r.row().collect_slots(dir, param_flow, out),
         }
     }
 
@@ -595,41 +668,42 @@ impl QTy {
     ) -> Result<QTy, Unsupported> {
         Ok(match self {
             QTy::Plain => QTy::Plain,
-            QTy::Param(i, _) => {
-                if let Some(arg) = use_args.nodes.get(i) {
+            QTy::Param(p) => {
+                let i = p.index();
+                if let Some(arg) = use_args.nodes.get(&i) {
                     match arg {
                         QArg::Ty(qt) => qt.clone(),
                         _ => return Err(Unsupported::new("type_param_arg_mismatch", line)),
                     }
-                } else if owned_params.iter().any(|&(idx, k)| idx == *i && k == Kind::Type) {
+                } else if owned_params.iter().any(|&(idx, k)| idx == i && k == Kind::Type) {
                     return Err(Unsupported::new("missing_type_param_arg", line));
                 } else {
-                    QTy::param(*i, g)
+                    QTy::param(i, g)
                 }
             }
-            QTy::Fn { params, ret, own, row } => QTy::Fn {
-                params: params
+            QTy::Fn(f) => QTy::fn_ty(
+                f.params()
                     .iter()
                     .map(|p| p.instantiate(slot_map, use_args, owned_params, line, g))
                     .collect::<Result<Vec<_>, _>>()?,
-                ret: Box::new(ret.instantiate(slot_map, use_args, owned_params, line, g)?),
-                own: *slot_map.get(own).unwrap_or(own),
-                row: Rc::new(row.instantiate(slot_map, use_args, owned_params, line, g)?),
-            },
-            QTy::Tuple(items, _) => QTy::build_tuple(items.len(), g, |i, g| {
-                items[i].instantiate(slot_map, use_args, owned_params, line, g)
+                f.ret().instantiate(slot_map, use_args, owned_params, line, g)?,
+                *slot_map.get(&f.own()).unwrap_or(&f.own()),
+                Rc::new(f.row().instantiate(slot_map, use_args, owned_params, line, g)?),
+            ),
+            QTy::Tuple(t) => QTy::build_tuple(t.items().len(), g, |i, g| {
+                t.items()[i].instantiate(slot_map, use_args, owned_params, line, g)
             })?,
-            QTy::Array(elem, _) => {
-                let e = elem.instantiate(slot_map, use_args, owned_params, line, g)?;
+            QTy::Array(a) => {
+                let e = a.elem().instantiate(slot_map, use_args, owned_params, line, g)?;
                 QTy::array(e, g)
             }
-            QTy::Con { con, args, .. } => {
-                let a = args.instantiate(slot_map, use_args, owned_params, line, g)?;
-                QTy::con(*con, a, g)
+            QTy::Con(c) => {
+                let a = c.args().instantiate(slot_map, use_args, owned_params, line, g)?;
+                QTy::con(c.con(), a, g)
             }
-            QTy::Record(row, _) => {
-                let r = row.instantiate(slot_map, use_args, owned_params, line, g)?;
-                QTy::record(r, g)
+            QTy::Record(r) => {
+                let row = r.row().instantiate(slot_map, use_args, owned_params, line, g)?;
+                QTy::record(row, g)
             }
         })
     }
@@ -639,16 +713,16 @@ impl QTy {
     /// bring more.
     pub fn contains_fn(&self) -> bool {
         match self {
-            QTy::Plain | QTy::Param(..) => false,
-            QTy::Fn { .. } => true,
-            QTy::Tuple(items, _) => items.iter().any(QTy::contains_fn),
-            QTy::Array(elem, _) => elem.contains_fn(),
-            QTy::Con { args, .. } => args.nodes.iter().any(|a| match a {
+            QTy::Plain | QTy::Param(_) => false,
+            QTy::Fn(_) => true,
+            QTy::Tuple(t) => t.items().iter().any(QTy::contains_fn),
+            QTy::Array(a) => a.elem().contains_fn(),
+            QTy::Con(c) => c.args().nodes.iter().any(|a| match a {
                 QArg::Ty(t) => t.contains_fn(),
                 QArg::EffectRow(_, _) => true,
                 QArg::RecordRow(row) => row.contains_fn(),
             }),
-            QTy::Record(row, _) => row.contains_fn(),
+            QTy::Record(r) => r.row().contains_fn(),
         }
     }
 
@@ -656,15 +730,15 @@ impl QTy {
     pub fn is_plain(&self) -> bool {
         match self {
             QTy::Plain => true,
-            QTy::Param(..) | QTy::Fn { .. } => false,
-            QTy::Tuple(items, _) => items.iter().all(QTy::is_plain),
-            QTy::Array(elem, _) => elem.is_plain(),
-            QTy::Con { args, .. } => args.nodes.iter().all(|a| match a {
+            QTy::Param(_) | QTy::Fn(_) => false,
+            QTy::Tuple(t) => t.items().iter().all(QTy::is_plain),
+            QTy::Array(a) => a.elem().is_plain(),
+            QTy::Con(c) => c.args().nodes.iter().all(|a| match a {
                 QArg::Ty(t) => t.is_plain(),
                 QArg::EffectRow(_, _) => false,
                 QArg::RecordRow(row) => row.is_plain(),
             }),
-            QTy::Record(row, _) => row.is_plain(),
+            QTy::Record(r) => r.row().is_plain(),
         }
     }
 }
@@ -1519,7 +1593,7 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                 }
             };
             if g.over_limit() { return Err(Unsupported::new("too_large", 1)); }
-            Ok(QTy::Fn { params: qparams, ret: Box::new(qret), own, row: qrow })
+            Ok(QTy::fn_ty(qparams, qret, own, qrow))
         }
         Ty::Con(con, args) => match con {
             TyCon::Unit => {

@@ -938,9 +938,9 @@ pub fn read_impl_assoc(
 /// read back with `at`'s own arguments as `decl_args`.
 fn builtin_template(ty: &Ty, at: &QTy) -> Option<(Ty, QArgs)> {
     match (ty, at) {
-        (Ty::Con(TyCon::Array, ty_args), QTy::Array(elem, _)) if ty_args.len() == 1 => {
+        (Ty::Con(TyCon::Array, ty_args), QTy::Array(a)) if ty_args.len() == 1 => {
             let qargs = QArgs {
-                nodes: vec![QArg::Ty((**elem).clone())],
+                nodes: vec![QArg::Ty(a.elem().clone())],
                 tys: Rc::from([identity(&ty_args[0])]),
             };
             Some((Ty::Con(TyCon::Array, vec![Ty::Gen(0)]), qargs))
@@ -952,11 +952,11 @@ fn builtin_template(ty: &Ty, at: &QTy) -> Option<(Ty, QArgs)> {
             };
             Some((Ty::Con(TyCon::Array, vec![Ty::Gen(0)]), qargs))
         }
-        (Ty::Con(con, ty_args), QTy::Con { con: qcon, args, .. })
-            if con == qcon && ty_args.len() == args.nodes.len() =>
+        (Ty::Con(con, ty_args), QTy::Con(c))
+            if *con == c.con() && ty_args.len() == c.args().nodes.len() =>
         {
             let gens = (0..ty_args.len() as u32).map(Ty::Gen).collect();
-            Some((Ty::Con(*con, gens), args.clone()))
+            Some((Ty::Con(*con, gens), c.args().clone()))
         }
         _ => None,
     }
@@ -1113,9 +1113,10 @@ fn derived_parts(
         written_carries: false,
     };
     match (ty, at) {
-        (Ty::Con(TyCon::Adt(tid), ty_args), QTy::Con { con: TyCon::Adt(qtid), args: qargs, .. })
-            if tid == qtid && ty_args.len() == qargs.nodes.len() =>
+        (Ty::Con(TyCon::Adt(tid), ty_args), QTy::Con(c))
+            if c.con() == TyCon::Adt(*tid) && ty_args.len() == c.args().nodes.len() =>
         {
+            let qargs = c.args();
             if ctx.t.nested_types.contains_key(tid) {
                 return Err(Unsupported::new("derived_fn_instance", ctx.line));
             }
@@ -1165,8 +1166,8 @@ fn derived_parts(
             }
             Ok(out)
         }
-        (Ty::Tuple(items), QTy::Tuple(qitems, _)) if items.len() == qitems.len() => {
-            for (item_ty, item_q) in items.iter().zip(qitems) {
+        (Ty::Tuple(items), QTy::Tuple(t)) if items.len() == t.items().len() => {
+            for (item_ty, item_q) in items.iter().zip(t.items()) {
                 out.push(part_goal(zonk_ty(ctx.t, item_ty), item_q.clone()));
             }
             Ok(out)
@@ -1177,31 +1178,32 @@ fn derived_parts(
             }
             Ok(out)
         }
-        (Ty::Con(TyCon::Array, ty_args), QTy::Array(qelem, _)) if ty_args.len() == 1 => {
-            out.push(part_goal(zonk_ty(ctx.t, &ty_args[0]), (**qelem).clone()));
+        (Ty::Con(TyCon::Array, ty_args), QTy::Array(a)) if ty_args.len() == 1 => {
+            out.push(part_goal(zonk_ty(ctx.t, &ty_args[0]), a.elem().clone()));
             Ok(out)
         }
         (Ty::Con(TyCon::Array, ty_args), QTy::Plain) if ty_args.len() == 1 => {
             out.push(part_goal(zonk_ty(ctx.t, &ty_args[0]), QTy::Plain));
             Ok(out)
         }
-        (Ty::Con(TyCon::Tensor, ty_args), QTy::Con { con: TyCon::Tensor, args: qargs, .. })
-            if ty_args.len() == qargs.nodes.len() =>
+        (Ty::Con(TyCon::Tensor, ty_args), QTy::Con(c))
+            if c.con() == TyCon::Tensor && ty_args.len() == c.args().nodes.len() =>
         {
             if let Some(elem_ty) = ty_args.first() {
-                let Some(QArg::Ty(qelem)) = qargs.nodes.first() else {
+                let Some(QArg::Ty(qelem)) = c.args().nodes.first() else {
                     return Err(Unsupported::new("derived_goal_mismatch", ctx.line));
                 };
                 out.push(part_goal(zonk_ty(ctx.t, elem_ty), qelem.clone()));
             }
             Ok(out)
         }
-        (Ty::Con(TyCon::DynFin, ty_args), QTy::Con { con: TyCon::DynFin, args: qargs, .. })
-            if ty_args.len() == qargs.nodes.len() =>
+        (Ty::Con(TyCon::DynFin, ty_args), QTy::Con(c))
+            if c.con() == TyCon::DynFin && ty_args.len() == c.args().nodes.len() =>
         {
             Ok(out)
         }
-        (Ty::Record(_) | Ty::RowExt(..) | Ty::RowEmpty, QTy::Record(qrow, _)) => {
+        (Ty::Record(_) | Ty::RowExt(..) | Ty::RowEmpty, QTy::Record(rec)) => {
+            let qrow = rec.row();
             let row = match ty { Ty::Record(r) => &**r, r => r };
             let (labels, tail) = row.row_parts();
             if labels.len() != qrow.fields.len() {

@@ -592,7 +592,7 @@ fn read_fn_decl(
         (own, qrow)
     };
 
-    Ok(QTy::Fn { params: qparams, ret: Box::new(qret), own, row: qrow })
+    Ok(QTy::fn_ty(qparams, qret, own, qrow))
 }
 
 /// Build the solved summary of a bodyless callable (a library function, a
@@ -610,8 +610,9 @@ fn build_fn_decl_summary(
     let (params, decl_args) = init_decl_params(spec.param_kinds, None, &mut cg);
     if cg.over_limit() { return Err(Unsupported::new("too_large", 1)); }
     let interface = read_fn_decl(r, t, &spec, &decl_args, sink, line, &mut cg)?;
-    let QTy::Fn { own, .. } = interface else {
-        unreachable!("read_fn_decl always returns QTy::Fn");
+    let own = match &interface {
+        QTy::Fn(f) => f.own(),
+        _ => unreachable!("read_fn_decl always returns QTy::Fn"),
     };
     let clause = Clause {
         scheme: Some(spec.scheme),
@@ -1018,12 +1019,12 @@ pub fn build_ctor_summary(
         qfields.push(declared_field(ctor, fi, &decl_args, &ctx, &mut cg)?);
     }
 
-    let interface = QTy::Fn {
-        params: qfields,
-        ret: Box::new(QTy::con(TyCon::Adt(ci.type_id), decl_args, &mut cg)),
-        own: QId::FINISHES,
-        row: Rc::new(ERow::default()),
-    };
+    let interface = QTy::fn_ty(
+        qfields,
+        QTy::con(TyCon::Adt(ci.type_id), decl_args, &mut cg),
+        QId::FINISHES,
+        Rc::new(ERow::default()),
+    );
     finish_decl_summary(
         SummaryOrigin::Value(ValueRef::Ctor(ctor)),
         interface,
@@ -1092,12 +1093,7 @@ pub fn build_op_summary(
             tail: None,
         })
     };
-    let interface = QTy::Fn {
-        params: qparams,
-        ret: Box::new(qret),
-        own: QId::FINISHES,
-        row,
-    };
+    let interface = QTy::fn_ty(qparams, qret, QId::FINISHES, row);
     finish_decl_summary(
         SummaryOrigin::Value(ValueRef::Op(op)),
         interface,

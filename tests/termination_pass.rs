@@ -551,12 +551,7 @@ fn sub_reports_shape_mismatch_instead_of_dropping_flow() {
     use std::rc::Rc;
 
     let mut g = Graph::new();
-    let f = QTy::Fn {
-        params: vec![],
-        ret: Box::new(QTy::Plain),
-        own: g.fresh(),
-        row: Rc::new(ERow::default()),
-    };
+    let f = QTy::fn_ty(vec![], QTy::Plain, g.fresh(), Rc::new(ERow::default()));
     assert_eq!(
         sub(&f, &QTy::Plain, Dir::Forward, &[], EdgeWhy::Ret(Span::DUMMY), &mut g),
         Err("sub_into_plain")
@@ -4995,10 +4990,10 @@ fn capability_type_with_effect_parameters_keeps_args_and_instance() {
     let q = qualify_ty(&cap_ty, None, &mut ctx, &mut g)
         .expect("expected Cap with parametric effect to qualify");
     match q {
-        QTy::Con { con, args, .. } => {
-            assert_eq!(con, ker::types::TyCon::Cap(throw_eff));
-            assert_eq!(args.nodes.len(), 1);
-            assert_eq!(args.tys.as_ref(), &[Ty::int(), Ty::Rigid(0)]);
+        QTy::Con(c) => {
+            assert_eq!(c.con(), ker::types::TyCon::Cap(throw_eff));
+            assert_eq!(c.args().nodes.len(), 1);
+            assert_eq!(c.args().tys.as_ref(), &[Ty::int(), Ty::Rigid(0)]);
         }
         other => panic!("expected QTy::Con, got {other:?}"),
     }
@@ -5226,7 +5221,7 @@ fn adt_effect_row_arg_with_parametric_label_keeps_row_labels() {
     let q = qualify_ty(&job_ty, None, &mut ctx, &mut g)
         .expect("expected data type effect-row arg with parametric label to qualify");
     match q {
-        QTy::Con { args, .. } => match args.nodes.as_slice() {
+        QTy::Con(c) => match c.args().nodes.as_slice() {
             [QArg::EffectRow(_, erow)] => {
                 assert_eq!(erow.labels.len(), 1);
                 assert_eq!(erow.labels[0].effect, throw_id);
@@ -5297,12 +5292,7 @@ fn sub_effect_row_matches_by_identity_direction_and_ambiguity() {
     let eff = EffectId(10);
     let make_fn_label = |g: &mut Graph, tag: Ty| -> (QId, ELabel) {
         let q = g.fresh();
-        let f = QTy::Fn {
-            params: vec![],
-            ret: Box::new(QTy::Plain),
-            own: q,
-            row: Rc::new(ERow::default()),
-        };
+        let f = QTy::fn_ty(vec![], QTy::Plain, q, Rc::new(ERow::default()));
         let label = ELabel {
             effect: eff,
             args: QArgs {
@@ -5492,12 +5482,14 @@ fn qualify_effect_row_pairs_written_labels_and_reads_solved_tail_without_marks()
     };
     let erow = qualify_effect_row(&row_two, Some(&wr_open), &mut ctx, &mut g).unwrap();
     assert_eq!(erow.labels.len(), 2);
-    let QArg::Ty(QTy::Fn { own: prefix_q, .. }) = erow.labels[0].args.nodes[0] else {
+    let QArg::Ty(QTy::Fn(prefix_fn)) = &erow.labels[0].args.nodes[0] else {
         panic!("expected fn in prefix label");
     };
-    let QArg::Ty(QTy::Fn { own: tail_q, .. }) = erow.labels[1].args.nodes[0] else {
+    let prefix_q = prefix_fn.own();
+    let QArg::Ty(QTy::Fn(tail_fn)) = &erow.labels[1].args.nodes[0] else {
         panic!("expected fn in tail label");
     };
+    let tail_q = tail_fn.own();
     // Prefix label carries the `total` mark into `sink`; tail label has no mark.
     let seed = SeedInfo { kind: SeedKind::While, source, span: ker::span::Span::DUMMY };
     g.seed(tail_q, seed);
@@ -5521,12 +5513,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     let fn_id = Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty));
     let mk_label = |g: &mut Graph, tag: Ty| -> (QId, ELabel) {
         let q = g.fresh();
-        let f = QTy::Fn {
-            params: vec![],
-            ret: Box::new(QTy::Plain),
-            own: q,
-            row: Rc::new(ERow::default()),
-        };
+        let f = QTy::fn_ty(vec![], QTy::Plain, q, Rc::new(ERow::default()));
         let label = ELabel {
             effect: eff,
             args: QArgs {
@@ -5584,12 +5571,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     // 3. Entry with Converted(_): not linked directly, returns the thrown error for `to_error`.
     let mut g = Graph::new();
     let q_err = g.fresh();
-    let f_err = QTy::Fn {
-        params: vec![],
-        ret: Box::new(QTy::Plain),
-        own: q_err,
-        row: Rc::new(ERow::default()),
-    };
+    let f_err = QTy::fn_ty(vec![], QTy::Plain, q_err, Rc::new(ERow::default()));
     let lc0 = ELabel {
         effect: eff,
         args: QArgs { nodes: vec![QArg::Ty(f_err)], tys: Rc::from([fn_id.clone()]) },
@@ -5616,7 +5598,7 @@ fn link_effect_row_routes_each_coercion_case_regardless_of_ambient_order() {
     .expect("converted succeeds");
     assert_eq!(converted.len(), 1);
     assert_eq!(converted[0].0, fn_id);
-    assert!(matches!(converted[0].1, QTy::Fn { own, .. } if own == q_err));
+    assert!(matches!(&converted[0].1, QTy::Fn(f) if f.own() == q_err));
     g.seed(q_err, seed);
     assert!(LoopReach::of(&g).first_seed_to(a0).is_none());
 
@@ -5737,11 +5719,11 @@ fn instantiate_copy_replaces_owned_gen_and_splices_row_tail() {
 
     // Owned Gen(0) (Type) and Gen(1) (EffectRow); foreign Gen(5) belongs to an enclosing def.
     let eff = EffectId(1);
-    let f_qty = QTy::Fn {
-        params: vec![],
-        ret: Box::new(QTy::Plain),
-        own: own_old,
-        row: Rc::new(ERow {
+    let f_qty = QTy::fn_ty(
+        vec![],
+        QTy::Plain,
+        own_old,
+        Rc::new(ERow {
             labels: vec![ELabel {
                 effect: eff,
                 args: QArgs {
@@ -5754,7 +5736,7 @@ fn instantiate_copy_replaces_owned_gen_and_splices_row_tail() {
             }],
             tail: Some(1),
         }),
-    };
+    );
 
     let extra_row = Rc::new(ERow {
         labels: vec![
@@ -5777,7 +5759,8 @@ fn instantiate_copy_replaces_owned_gen_and_splices_row_tail() {
 
     let owned_params = vec![(0, Kind::Type), (1, Kind::EffectRow)];
     let copy = f_qty.instantiate(&slot_map, &use_args, &owned_params, 1, &mut g).unwrap();
-    let QTy::Fn { own, row, .. } = copy else { panic!("expected Fn") };
+    let QTy::Fn(copy_fn) = copy else { panic!("expected Fn") };
+    let (own, row) = (copy_fn.own(), copy_fn.row());
     assert_eq!(own, own_new);
     assert_eq!(row.tail, Some(9));
     assert_eq!(row.labels.len(), 3);
@@ -7161,9 +7144,10 @@ fn main() -> Int { 0 }
     let (checked, _) = check_labels_off(src);
     let (r, t) = (&checked.resolved, &checked.typed);
     let classify = |summary: &Summary| -> &'static str {
-        let QTy::Fn { own, .. } = summary.interface else {
+        let QTy::Fn(f) = &summary.interface else {
             return "non_fn";
         };
+        let own = f.own();
         if own == QId::FINISHES {
             return "finishes";
         }
@@ -7600,12 +7584,13 @@ fn library_functions_with_parametric_effect_labels_carry_row_labels() {
         .expect("mk definition exists")
         .id;
     let summary = build_lib_fn_summary(r, t, mk_def, 1).expect("declaration summary built");
-    let QTy::Fn { ret, .. } = &summary.interface else {
+    let QTy::Fn(iface_fn) = &summary.interface else {
         panic!("expected Fn interface, got {:?}", summary.interface);
     };
-    let QTy::Fn { row, .. } = ret.as_ref() else {
-        panic!("expected Fn return type, got {:?}", ret);
+    let QTy::Fn(ret_fn) = iface_fn.ret() else {
+        panic!("expected Fn return type, got {:?}", iface_fn.ret());
     };
+    let row = ret_fn.row();
     assert_eq!(row.labels.len(), 1, "expected Throw[a] label in result row, got {:?}", row);
     assert!(row.tail.is_some(), "expected open tail in result row, got {:?}", row);
 }
@@ -8265,9 +8250,10 @@ fn iterator_next_is_the_only_library_trait_method_that_may_loop() {
         for (i, m) in tr.methods.iter().enumerate() {
             let summary = build_method_summary(r, t, tr.id, i as u32, 1)
                 .unwrap_or_else(|u| panic!("no summary of {}.{}: {u:?}", tr.name, m.name));
-            let QTy::Fn { own, .. } = summary.interface else {
+            let QTy::Fn(f) = &summary.interface else {
                 panic!("expected a function, got {:?}", summary.interface);
             };
+            let own = f.own();
             // A seed of any kind that reaches the method's own qualifier.
             if summary.solved.from_may_loop.iter().any(|&(slot, _)| summary.slots[slot].q == own) {
                 may_loop.push(format!("{}.{}", tr.name, m.name));
@@ -12262,21 +12248,16 @@ fn plain_compounds_collapse_to_plain_while_named_types_and_params_stay_nodes() {
     let open_rec = QTy::record(QRow { fields: plain_fields, tail: Some(0) }, &mut g);
     assert!(matches!(open_rec, QTy::Record(..)), "{open_rec:?}");
     let param = QTy::param(0, &mut g);
-    assert!(matches!(param, QTy::Param(0, _)), "{param:?}");
+    assert!(matches!(param, QTy::Param(p) if p.index() == 0), "{param:?}");
     let con = QTy::con(
         TyCon::Cont,
         QArgs { nodes: vec![QArg::Ty(QTy::Plain)], tys: Rc::from([]) },
         &mut g,
     );
-    assert!(matches!(con, QTy::Con { .. }), "{con:?}");
+    assert!(matches!(con, QTy::Con(_)), "{con:?}");
 
     // Compounds holding a non-Plain part (`Fn`, `Param`, or `Con`) do not collapse.
-    let fn_qty = QTy::Fn {
-        params: Vec::new(),
-        ret: Box::new(QTy::Plain),
-        own: QId::FINISHES,
-        row: Rc::new(ERow::default()),
-    };
+    let fn_qty = QTy::fn_ty(Vec::new(), QTy::Plain, QId::FINISHES, Rc::new(ERow::default()));
     for part in [fn_qty, param, con] {
         assert!(matches!(QTy::tuple(vec![QTy::Plain, part.clone()], &mut g), QTy::Tuple(..)));
         assert!(matches!(QTy::array(part.clone(), &mut g), QTy::Array(..)));
