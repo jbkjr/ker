@@ -17154,3 +17154,24 @@ fn run_for(xs: C) -> Int where Iterator[It[total () -> Int], Item = Int] {
         Some(SeedKind::WrittenFn),
     );
 }
+
+#[test]
+fn builtin_instance_needs_link_both_ways() {
+    // A built-in instance queues its needed trait goals with a both-way tie, so marks from the selected element impl flow back to the caller.
+    assert_objection(
+        "\
+fn spin() -> Int { while false {}; 1 }
+total fn run_tot(k: total () -> Int) -> Int { k() }
+type Elem[t] = Elem(Int, t)
+impl Add[Elem[() -> Int]] { fn add(a, b) { Elem(0, spin) } }
+fn add_gen(x: t, y: t) -> t where Add[t] { x + y }
+fn call_add(a: Tensor[Elem[total () -> Int], Fin[1]], b: Tensor[Elem[total () -> Int], Fin[1]]) -> Int {
+  let c: Tensor[Elem[total () -> Int], Fin[1]] = add_gen(a, b)
+  let Elem(_, f) = c[0]
+  run_tot(f)
+}
+",
+        &["call_add"],
+        Some(SeedKind::WrittenFn),
+    );
+}
