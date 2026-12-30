@@ -5788,6 +5788,58 @@ fn instantiate_copy_replaces_owned_gen_and_splices_row_tail() {
     assert_eq!(labels[2].effect, EffectId(3));
 }
 
+#[test]
+fn erow_prepend_collects_outer_slots_and_detects_outer_substitution() {
+    use ker::ids::EffectId;
+    use ker::termination::qty::{ELabel, ERow, QArg, QArgs, QTy, SlotMap, UseArgs};
+    use std::rc::Rc;
+
+    let mut g = Graph::new();
+    let mark_before_outer = g.len();
+    let q_outer = g.fresh();
+    let fn_outer = QTy::fn_ty(vec![], QTy::Plain, q_outer, Rc::new(ERow::default()));
+    let outer = Rc::new(ERow::new(
+        vec![ELabel {
+            effect: EffectId(1),
+            args: QArgs {
+                nodes: Rc::from([QArg::Ty(fn_outer)]),
+                tys: Rc::from([Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty))]),
+            },
+        }],
+        None,
+    ));
+
+    let q_inner = g.fresh();
+    let fn_inner = QTy::fn_ty(vec![], QTy::Plain, q_inner, Rc::new(ERow::default()));
+    let inner_label = ELabel {
+        effect: EffectId(2),
+        args: QArgs {
+            nodes: Rc::from([QArg::Ty(fn_inner)]),
+            tys: Rc::from([Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty))]),
+        },
+    };
+    let watermark = g.len();
+    let row = ERow::prepend(inner_label, outer, watermark);
+
+    // `collect_slots_from` with a mark below the outer segment yields slots from both segments.
+    let mut slots = Vec::new();
+    row.collect_slots_from(mark_before_outer, &[], &mut slots);
+    let qids: Vec<QId> = slots.into_iter().map(|(q, _)| q).collect();
+    assert!(qids.contains(&q_inner), "missing inner slot: {qids:?}");
+    assert!(qids.contains(&q_outer), "missing outer slot: {qids:?}");
+
+    // `is_unchanged` is false when `SlotMap` substitutes a node from the outer segment,
+    // and true when every substituted key is at or above the row's watermark.
+    let mut map_outer = SlotMap::new();
+    map_outer.insert(q_outer, g.fresh());
+    assert!(!row.is_unchanged(&map_outer, &UseArgs::default(), &[]));
+
+    let q_later = g.fresh();
+    let mut map_later = SlotMap::new();
+    map_later.insert(q_later, g.fresh());
+    assert!(row.is_unchanged(&map_later, &UseArgs::default(), &[]));
+}
+
 
 #[test]
 fn parametric_label_flows_given_returned_and_with_captured_var() {
@@ -14361,6 +14413,29 @@ type Boxed[t] = Boxed(t)
 impl Base[Boxed[() -> Int ! {Eff[Int], Eff[() -> Int]}]] { type Out = Int
   fn id(x) { 1 } }
 impl Sub[Boxed[() -> Int ! {Eff[() -> Int], Eff[Int]}]] { fn get(x) { 1 } }
+";
+    let (_, s) = check_labels_off(src);
+    assert!(s.is_accepted(), "expected accepted, got {s:?}");
+}
+
+#[test]
+fn subtrait_impl_failing_effect_candidate_leaves_no_binding_behind() {
+    // A candidate label that binds a type variable at its first argument and
+    // fails at its second argument leaves no binding behind when matching the
+    // candidate that fits.
+    let src = "\
+effect Pair[a, b] { pair(x: a) -> b }
+trait Base[x] { type Out
+  total fn id(v: x) -> Int }
+trait Sub[x] : Base[x] { total fn get(v: x) -> Out }
+type Boxed[t] = Boxed(t)
+impl Base[Boxed[(() -> Int ! {Pair[t, Int], Pair[() -> Int, () -> Int]}, t)]] {
+  type Out = t
+  fn id(v) { 1 }
+}
+impl Sub[Boxed[(() -> Int ! {Pair[() -> Int, () -> Int], Pair[Int, Int]}, Int)]] {
+  fn get(v) { 1 }
+}
 ";
     let (_, s) = check_labels_off(src);
     assert!(s.is_accepted(), "expected accepted, got {s:?}");
