@@ -2338,7 +2338,7 @@ pub fn check_proof_nets(
     t: &Typed,
     sources: &SourceMap,
     state: &mut GoalState,
-) -> Vec<Unsupported> {
+) -> Result<Vec<Unsupported>, Unsupported> {
     let mut candidates: Vec<(usize, u32, ImplId, Ty, Reach)> = Vec::new();
     for (key, met) in &state.met_proofs {
         let Some(sp) = t.proofs.get(key) else { continue };
@@ -2362,6 +2362,7 @@ pub fn check_proof_nets(
             match state.may_run_marked(r, t, tr, &ty) {
                 Ok(true) => Some("derived_fn_instance"),
                 Ok(false) => None,
+                Err("too_large") => return Err(Unsupported::new("too_large", 1)),
                 Err(k) => Some(k),
             }
         } else {
@@ -2381,20 +2382,33 @@ pub fn check_proof_nets(
         if !proof_in_program(r, sp) || state.met_proofs.contains_key(key) {
             continue;
         }
-        let has_marked = sp.steps.iter().any(|st| match &st.by {
-            By::Impl(imp, ty) => {
-                ty_carries_fn(r, t, ty)
-                    || r.impls[imp.index()]
-                        .trait_id
-                        .is_some_and(|tr| state.may_run_marked(r, t, tr, ty) != Ok(false))
+        let mut has_marked = false;
+        for st in &sp.steps {
+            let By::Impl(imp, ty) = &st.by else { continue };
+            if ty_carries_fn(r, t, ty) {
+                has_marked = true;
+                break;
             }
-            By::Given(..) | By::Index(..) => false,
-        });
+            if let Some(tr) = r.impls[imp.index()].trait_id {
+                match state.may_run_marked(r, t, tr, ty) {
+                    Ok(true) => {
+                        has_marked = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err("too_large") => return Err(Unsupported::new("too_large", 1)),
+                    Err(_) => {
+                        has_marked = true;
+                        break;
+                    }
+                }
+            }
+        }
         if has_marked {
             unmet_lines.push(proof_line(r, sources, sp));
         }
     }
     unmet_lines.sort_unstable();
     out.extend(unmet_lines.into_iter().map(|line| Unsupported::new("goal_not_met", line)));
-    out
+    Ok(out)
 }

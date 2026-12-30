@@ -12816,6 +12816,44 @@ fn allocation_budget_charges_impl_where_clause_and_entry_goals() {
 }
 
 #[test]
+fn allocation_budget_too_large_in_check_proof_nets_propagates_as_stop() {
+    use ker::termination::goals::{check_proof_nets, GoalState};
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+
+    let src = "\
+trait Tag[a] { fn tag(x: a) -> Int }
+impl Tag[() -> Int] { fn tag(f) { 1 } }
+impl Tag[Int] { fn tag(x) { 1 } }
+fn use_tag() -> Int { tag(1) }
+";
+    let front = driver::load("proof_net_stop.ker", src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    // Direct call to `check_proof_nets` with a spent budget must return `Err(too_large 1)`
+    // rather than misreading `Err("too_large")` from `may_run_marked` as `goal_not_met`.
+    let mut state = GoalState::with_budget(&checked.resolved, &checked.typed, Budget::new(0));
+    let err = check_proof_nets(&checked.resolved, &checked.typed, &checked.sources, &mut state)
+        .unwrap_err();
+    assert_eq!(err, Unsupported::new("too_large", 1));
+
+    // Full pass run with a limit just below what the program needs also stops with only `too_large 1`.
+    let (full, run_b) =
+        termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+    assert!(full.is_accepted(), "{full:?}");
+    let under = termination::check_with_budget(
+        &checked.resolved,
+        &checked.typed,
+        &checked.sources,
+        true,
+        Budget::new(run_b.used - 1),
+    );
+    assert!(under.objections.is_empty());
+    assert_eq!(under.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
 fn allocation_budget_enforces_byte_requested_and_peak_limits() {
     use ker::termination::graph::Budget;
     use ker::termination::Unsupported;

@@ -675,7 +675,15 @@ fn check_with_budget_body(
         }
     }
     out.unsupported.extend(contracts_not_walked(r, sources, &visited_owners));
-    out.unsupported.extend(check_proof_nets(r, t, sources, &mut goals));
+    match check_proof_nets(r, t, sources, &mut goals) {
+        Ok(reports) => out.unsupported.extend(reports),
+        Err(u) => {
+            return (
+                CheckResult { objections: Vec::new(), unsupported: vec![u] },
+                derived_walks,
+            );
+        }
+    }
 
     out.objections.sort_by(|a, b| {
         (a.owner_source, a.owner_span.start, a.owner_span.end, a.owner_name()).cmp(&(
