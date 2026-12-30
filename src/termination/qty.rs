@@ -1243,6 +1243,7 @@ fn pair_written_row<'w>(
     wr: &'w WrittenRow,
     from_two_decls: bool,
     is_impl_own: bool,
+    budget: &super::graph::Budget,
 ) -> Option<Vec<Option<&'w [WrittenArg]>>> {
     if is_impl_own {
         if let Some(wtail) = &wr.tail {
@@ -1316,6 +1317,9 @@ fn pair_written_row<'w>(
                 let mut total_matches = 0usize;
                 let mut first_unpaired: Option<usize> = None;
                 for &i in candidates {
+                    if !budget.step() {
+                        return None;
+                    }
                     let (_, args) = &labels[i];
                     if args.len() != wargs.len() {
                         continue;
@@ -1438,8 +1442,17 @@ fn qualify_effect_row_inner(
     let paired = match written {
         None => None,
         Some(wr) => {
-            match pair_written_row(ctx, &labels, &tail, wr, ctx.from_two_decls, is_impl_own) {
+            match pair_written_row(
+                ctx,
+                &labels,
+                &tail,
+                wr,
+                ctx.from_two_decls,
+                is_impl_own,
+                g.budget(),
+            ) {
                 Some(p) => Some(p),
+                None if g.over_limit() => return Err(Unsupported::new("too_large", 1)),
                 None => return Err(Unsupported::new("written_shape_mismatch", ctx.line)),
             }
         }

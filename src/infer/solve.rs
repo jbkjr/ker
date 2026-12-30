@@ -126,11 +126,22 @@ pub(crate) fn with_supers(r: &Resolved, tr: TraitId) -> Vec<TraitId> {
 /// on.
 fn given(r: &Resolved, tr: TraitId, follow: impl Fn(Via) -> bool) -> Vec<TraitId> {
     let mut out = vec![tr];
+    let mut seen: Option<HashSet<TraitId>> = None;
     let mut k = 0;
     while k < out.len() {
         for (y, via) in gives(r, out[k]) {
-            if follow(via) && !out.contains(&y) {
+            if !follow(via) {
+                continue;
+            }
+            let already = match &mut seen {
+                Some(set) => !set.insert(y),
+                None => out.contains(&y),
+            };
+            if !already {
                 out.push(y);
+                if seen.is_none() && out.len() > 8 {
+                    seen = Some(out.iter().copied().collect());
+                }
             }
         }
         k += 1;

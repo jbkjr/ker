@@ -12283,7 +12283,7 @@ fn use_one() -> Int where Boxed[Int, Out = (Int, Int, Int)] { 1 }
 fn allocation_budget_charges_nodes_edges_and_queued_goals() {
     use std::collections::HashMap;
     use ker::span::Span;
-    use ker::termination::goals::{goal_proved_in_scope, meet_goals, Goal, GoalState};
+    use ker::termination::goals::{goal_proved_in_scope, meet_goals, Goal, GoalState, ScopeBounds};
     use ker::termination::graph::{Budget, EdgeWhy, Graph, QId};
     use ker::termination::qty::{QTy, QualCtx};
     use ker::termination::Unsupported;
@@ -12363,7 +12363,7 @@ fn main() -> Int { 0 }
     assert_eq!(err2, "too_large");
 
     let scope_b = Budget::new(0);
-    assert!(!goal_proved_in_scope(r, t, tag_tr, &Ty::int(), &[], &scope_b));
+    assert!(!goal_proved_in_scope(r, t, tag_tr, &Ty::int(), &ScopeBounds::default(), &scope_b));
     assert!(scope_b.over_limit());
 
     // End-to-end check that `goal_proved_in_scope` charges the pass budget on
@@ -16315,4 +16315,101 @@ fn allocation_budget_final_read_catches_late_allocations() {
     );
     assert!(cut.objections.is_empty(), "{cut:?}");
     assert_eq!(cut.unsupported, vec![Unsupported::new("too_large", 1)]);
+}
+
+#[test]
+fn supertraits_scope_bounds_handler_depth_and_nested_sinks_are_bounded() {
+    use ker::ids::TraitId;
+    use ker::termination::goals::ScopeBounds;
+    use ker::termination::solve::NestedSinks;
+    use ker::termination::walk::CallableId;
+    use ker::types::Ty;
+
+    // 1. `ScopeBounds` push, lookup, and truncate keep counts accurate.
+    let mut sb = ScopeBounds::default();
+    let k1 = (TraitId(1), Ty::int());
+    let k2 = (TraitId(2), Ty::bool());
+    sb.extend_slice(&[k1.clone(), k2.clone()]);
+    assert!(sb.contains(&k1) && sb.contains(&k2));
+    let mark = sb.len();
+    sb.extend_slice(&[k1.clone()]);
+    assert!(sb.contains(&k1));
+    sb.truncate(mark);
+    assert!(sb.contains(&k1) && sb.contains(&k2));
+    sb.truncate(0);
+    assert!(!sb.contains(&k1) && !sb.contains(&k2));
+
+    // 2. `NestedSinks::is_nested` binary search over many callables sharing one sink.
+    let mut g = Graph::new();
+    let shared_sink = g.fresh();
+    let other_sink = g.fresh();
+    let mut callables = vec![(None, shared_sink)];
+    for i in 1..=20 {
+        callables.push((Some(CallableId(i - 1)), shared_sink));
+    }
+    callables.push((Some(CallableId(10)), other_sink));
+    let sinks = NestedSinks::new(&callables, g.len() as usize);
+    assert!(sinks.is_nested(CallableId(0), shared_sink));
+    assert!(sinks.is_nested(CallableId(0), other_sink));
+    assert!(sinks.is_nested(CallableId(10), other_sink));
+    assert!(!sinks.is_nested(CallableId(11), other_sink));
+    assert!(sinks.is_nested(CallableId(20), shared_sink));
+
+    // 3. Supertrait expansion charges units proportionally to chain length.
+    let super_units = |depth: usize| {
+        let mut src = String::from("trait S0[a] { total fn f0(x: a) -> Int }\n");
+        for i in 1..depth {
+            src.push_str(&format!(
+                "trait S{i}[a] : S{}[a] {{ total fn f{i}(x: a) -> Int }}\n",
+                i - 1
+            ));
+        }
+        src.push_str(&format!(
+            "fn go(x: a) -> Int where S{}[a] {{ 0 }}\nfn main() -> Int {{ 0 }}\n",
+            depth - 1
+        ));
+        let front = driver::load("sup.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "{res:?}");
+        run.used
+    };
+    let u_small = super_units(10);
+    let u_large = super_units(60);
+    assert!(
+        u_large >= u_small + 100,
+        "expected supertrait expansion to charge units: small={u_small}, large={u_large}"
+    );
+
+    // 4. Loop-site enclosing handler indexing charges per enclosing handler.
+    let handle_units = |depth: usize| {
+        let mut src = String::new();
+        for i in 0..depth {
+            src.push_str(&format!("effect E{i} {{ op{i}() -> Int }}\n"));
+        }
+        src.push_str("fn go() -> Int {\n");
+        for _ in 0..depth {
+            src.push_str("  handle {\n");
+        }
+        src.push_str("    while false {}; while false {}; while false {}; 0\n");
+        for i in (0..depth).rev() {
+            src.push_str(&format!("  }} {{ op{i}() => resume(0) }}\n"));
+        }
+        src.push_str("}\nfn main() -> Int { go() }\n");
+        let front = driver::load("hdl.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "{res:?}");
+        run.used
+    };
+    let h_small = handle_units(2);
+    let h_large = handle_units(12);
+    assert!(
+        h_large > h_small + 30,
+        "expected enclosing handler walk per loop site to charge units: small={h_small}, large={h_large}"
+    );
 }

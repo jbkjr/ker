@@ -50,6 +50,11 @@ impl NestedSinks {
             next_nested.push(number + 1);
             numbers_of_sink[sink.index()].push(number);
         }
+        for nums in &mut numbers_of_sink {
+            if nums.len() > 1 {
+                nums.sort_unstable();
+            }
+        }
         Self { ranges, numbers_of_sink, input_owner: Vec::new() }
     }
 
@@ -73,7 +78,9 @@ impl NestedSinks {
     /// Whether `q` is the sink of `callable` or of a callable nested in it.
     pub fn is_nested(&self, callable: CallableId, q: QId) -> bool {
         let range = &self.ranges[callable.0];
-        self.numbers_of_sink[q.index()].iter().any(|n| range.contains(n))
+        let nums = &self.numbers_of_sink[q.index()];
+        let idx = nums.partition_point(|&n| n < range.start);
+        nums.get(idx).is_some_and(|&n| n < range.end)
     }
 
     /// Whether `q` is an input (`takes`) slot of a callable strictly enclosing `callable`.

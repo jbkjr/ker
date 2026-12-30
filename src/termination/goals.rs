@@ -27,7 +27,7 @@ use super::qty::{
 use super::sub::sub;
 use super::{
     impl_order_key, is_library_def, is_library_module, module_key, scheme_goal_order_key,
-    Unsupported,
+    DetHashMap, Unsupported,
 };
 
 /// A trait that must hold of a type at a use. `at` is the type as it stands
@@ -73,6 +73,9 @@ impl Goal {
         line: usize,
         g: &mut Graph,
     ) -> Result<Goal, Unsupported> {
+        if !g.budget().step() {
+            return Err(Unsupported::new("too_large", 1));
+        }
         let inst_ty = |ty: &Ty| {
             let instantiated =
                 if inst_args.is_empty() { ty.clone() } else { ty.instantiate(inst_args) };
@@ -114,6 +117,47 @@ pub struct Clause<'a> {
 pub struct SchemeGoals {
     pub scheme: Vec<Goal>,
     pub unproved: Vec<Goal>,
+}
+
+/// Indexed stack of trait bounds currently in scope, supporting O(1)
+/// membership lookup in [`goal_proved_in_scope`] and O(k) push/truncate on
+/// callable entry and exit without removing map entries.
+#[derive(Clone, Debug, Default)]
+pub struct ScopeBounds {
+    entries: Vec<(TraitId, Ty)>,
+    counts: DetHashMap<(TraitId, Ty), usize>,
+}
+
+impl ScopeBounds {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn extend_slice(&mut self, bounds: &[(TraitId, Ty)]) {
+        self.entries.reserve(bounds.len());
+        for entry in bounds {
+            self.entries.push(entry.clone());
+            *self.counts.entry(entry.clone()).or_insert(0) += 1;
+        }
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        while self.entries.len() > len {
+            if let Some(entry) = self.entries.pop() {
+                if let Some(c) = self.counts.get_mut(&entry) {
+                    *c = c.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    pub fn contains(&self, key: &(TraitId, Ty)) -> bool {
+        self.counts.get(key).copied().unwrap_or(0) > 0
+    }
 }
 
 /// One frame of enclosing `where`-clause goals in body-variable space, indexed
@@ -162,6 +206,40 @@ fn innermost_matching_frame<'a>(
         let matches = frame.matching(tr, ty);
         (!matches.is_empty()).then_some(matches)
     })
+}
+
+/// Same as [`innermost_matching_frame`], charging `budget` once per enclosing
+/// frame inspected past the first and once per bucket collision checked past
+/// the first.
+fn innermost_matching_frame_charged<'a>(
+    frames: &'a [BoundFrame],
+    tr: TraitId,
+    ty: &Ty,
+    budget: &Budget,
+) -> Result<Option<Vec<&'a Goal>>, Unsupported> {
+    let key = (tr, identity(ty));
+    for (frame_idx, frame) in frames.iter().rev().enumerate() {
+        if frame_idx > 0 && !budget.step() {
+            return Err(Unsupported::new("too_large", 1));
+        }
+        let Some(indices) = frame.index.get(&key) else {
+            continue;
+        };
+        let mut matches = Vec::new();
+        for (pos, &i) in indices.iter().enumerate() {
+            if pos > 0 && !budget.step() {
+                return Err(Unsupported::new("too_large", 1));
+            }
+            let goal = &frame.goals[i];
+            if ty_eq_norm(&goal.ty, ty) {
+                matches.push(goal);
+            }
+        }
+        if !matches.is_empty() {
+            return Ok(Some(matches));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether any frame in `frames` holds a bound matching `(tr, ty)` modulo row
@@ -587,6 +665,9 @@ fn link_duplicate_goals(
         for pos_a in 0..goal.assoc.len() {
             let (na, ta, qa) = &goal.assoc[pos_a];
             for (nb, tb, qb) in &goal.assoc[pos_a + 1..] {
+                if !g.budget().step() {
+                    return Err(Unsupported::new("too_large", 1));
+                }
                 if na == nb && ty_eq_norm(ta, tb) && (qa.contains_fn() || qb.contains_fn()) {
                     link_both(qa, qb, ctx, g)?;
                 }
@@ -608,6 +689,9 @@ fn link_duplicate_goals(
             let idx_a = indices[pos_a];
             let a = &goals[idx_a];
             for &idx_b in &indices[pos_a + 1..] {
+                if !g.budget().step() {
+                    return Err(Unsupported::new("too_large", 1));
+                }
                 if !ty_eq_norm(&written_tys[idx_a], &written_tys[idx_b]) {
                     continue;
                 }
@@ -617,6 +701,9 @@ fn link_duplicate_goals(
                 }
                 for (na, ta, qa) in &a.assoc {
                     for (nb, tb, qb) in &b.assoc {
+                        if !g.budget().step() {
+                            return Err(Unsupported::new("too_large", 1));
+                        }
                         if na == nb
                             && ty_eq_norm(ta, tb)
                             && (qa.contains_fn() || qb.contains_fn())
@@ -790,7 +877,7 @@ pub fn scheme_goals(
         };
         let start = target.len();
         for s in with_supers(ctx.r, wb.tr) {
-            if g.over_limit() {
+            if !g.budget().step() {
                 return Err(Unsupported::new("too_large", 1));
             }
             let pos = target.len();
@@ -823,7 +910,7 @@ pub fn scheme_goals(
             } else {
                 let mut owner_pos = None;
                 for s in with_supers(ctx.r, owner) {
-                    if g.over_limit() {
+                    if !g.budget().step() {
                         return Err(Unsupported::new("too_large", 1));
                     }
                     let pos = target.len();
@@ -875,11 +962,21 @@ pub fn scheme_goals(
         let find_scheme_goal = |buckets: &HashMap<(TraitId, Ty), Vec<usize>>,
                                 written_tys: &[Ty],
                                 tr: TraitId,
-                                written_ty: &Ty|
-         -> Option<usize> {
-            buckets.get(&clause_goal_key(tr, written_ty))?.iter().copied().find(|&pos| {
-                ty_eq_norm(&written_tys[pos], written_ty)
-            })
+                                written_ty: &Ty,
+                                budget: &Budget|
+         -> Result<Option<usize>, Unsupported> {
+            let Some(indices) = buckets.get(&clause_goal_key(tr, written_ty)) else {
+                return Ok(None);
+            };
+            for (k, &pos) in indices.iter().enumerate() {
+                if k > 0 && !budget.step() {
+                    return Err(Unsupported::new("too_large", 1));
+                }
+                if ty_eq_norm(&written_tys[pos], written_ty) {
+                    return Ok(Some(pos));
+                }
+            }
+            Ok(None)
         };
 
         for entry in scheme_goal_entries(ctx.r, ctx.t, sc) {
@@ -896,8 +993,14 @@ pub fn scheme_goals(
                     if ty_carries_fn(ctx.r, ctx.t, &bty_z) {
                         return Err(Unsupported::new("bound_fn_type", ctx.line));
                     }
-                    if find_scheme_goal(&scheme_buckets, &scheme_written, entry.tr, &bty_z)
-                        .is_some()
+                    if find_scheme_goal(
+                        &scheme_buckets,
+                        &scheme_written,
+                        entry.tr,
+                        &bty_z,
+                        g.budget(),
+                    )?
+                    .is_some()
                     {
                         continue;
                     }
@@ -905,10 +1008,18 @@ pub fn scheme_goals(
                     let bty_qual = to_qual_ty(&bty_z, ctx.t);
                     let at = qualify_goal_ty(&bty_qual, None, sc_kinds, ctx, g)?;
                     for s in with_supers(ctx.r, entry.tr) {
-                        if g.over_limit() {
+                        if !g.budget().step() {
                             return Err(Unsupported::new("too_large", 1));
                         }
-                        if find_scheme_goal(&scheme_buckets, &scheme_written, s, &bty_z).is_none() {
+                        if find_scheme_goal(
+                            &scheme_buckets,
+                            &scheme_written,
+                            s,
+                            &bty_z,
+                            g.budget(),
+                        )?
+                        .is_none()
+                        {
                             let pos = scheme_out.len();
                             scheme_out.push(Goal {
                                 tr: s,
@@ -942,9 +1053,13 @@ pub fn scheme_goals(
                     let val_q = qualify_goal_ty(&val_qual, None, sc_kinds, ctx, g)?;
                     let val_goal_ty = to_goal_ty(&val_z, ctx.t);
                     let triple = (name.to_string(), val_goal_ty, val_q);
-                    if let Some(pos) =
-                        find_scheme_goal(&scheme_buckets, &scheme_written, entry.tr, &bty_z)
-                    {
+                    if let Some(pos) = find_scheme_goal(
+                        &scheme_buckets,
+                        &scheme_written,
+                        entry.tr,
+                        &bty_z,
+                        g.budget(),
+                    )? {
                         scheme_out[pos].assoc.push(triple);
                         continue;
                     }
@@ -953,12 +1068,16 @@ pub fn scheme_goals(
                     let at = qualify_goal_ty(&bty_qual, None, sc_kinds, ctx, g)?;
                     let mut own_pos = 0;
                     for s in with_supers(ctx.r, entry.tr) {
-                        if g.over_limit() {
+                        if !g.budget().step() {
                             return Err(Unsupported::new("too_large", 1));
                         }
-                        let pos = if let Some(p) =
-                            find_scheme_goal(&scheme_buckets, &scheme_written, s, &bty_z)
-                        {
+                        let pos = if let Some(p) = find_scheme_goal(
+                            &scheme_buckets,
+                            &scheme_written,
+                            s,
+                            &bty_z,
+                            g.budget(),
+                        )? {
                             p
                         } else {
                             let p = scheme_out.len();
@@ -1430,11 +1549,17 @@ fn enqueue_given_goals(
         };
         let mut shared_assoc = Vec::new();
         for shared_name in shared_assoc_names(r, from_tr, *given_tr) {
+            if !g.budget().step() {
+                return Err(Unsupported::new("too_large", 1));
+            }
             if let Some((_, shared_q)) = read_assoc(&shared_name, g)? {
                 shared_assoc.push((shared_name, shared_q, Dir::Forward));
             }
         }
         for s in with_supers(r, *given_tr) {
+            if !g.budget().step() {
+                return Err(Unsupported::new("too_large", 1));
+            }
             let assoc = if s == *given_tr { shared_assoc.clone() } else { Vec::new() };
             work.push_back(WorkGoal {
                 tr: s,
@@ -1554,7 +1679,9 @@ pub fn meet_goals(
         let carries = goal.at.contains_fn() || goal.assoc.iter().any(|(_, q, _)| q.contains_fn());
         let gives_assoc = assoc_gives(ctx.r, goal.tr);
         // 1. A bound in reach, innermost frame first.
-        if let Some(frame_matches) = innermost_matching_frame(frames, goal.tr, &goal_ty) {
+        if let Some(frame_matches) =
+            innermost_matching_frame_charged(frames, goal.tr, &goal_ty, g.budget())?
+        {
             let mut fall_through_derived = false;
             let ans_kind = if is_derived_answer(ctx.r, ctx.t, goal.tr, &goal_ty) {
                 Some(AnswerKind::Derived)
@@ -1593,6 +1720,9 @@ pub fn meet_goals(
                             // Duplicate entries of one name in `fg.assoc` are
                             // tied both ways when the clause is read.
                             for (an, _, fg_q) in &fg.assoc {
+                                if !g.budget().step() {
+                                    return Err(Unsupported::new("too_large", 1));
+                                }
                                 if an == name {
                                     link_dir(fg_q, assoc_q, *dir, ctx, g)?;
                                     found = true;
@@ -1705,6 +1835,9 @@ pub fn meet_goals(
                     }
                     for s in with_supers(ctx.r, goal.tr) {
                         if s != goal.tr {
+                            if !g.budget().step() {
+                                return Err(Unsupported::new("too_large", 1));
+                            }
                             match state.may_run_marked(ctx.r, ctx.t, s, &goal_ty) {
                                 Ok(true) => {
                                     return Err(Unsupported::new("derived_fn_instance", ctx.line));
@@ -1732,6 +1865,9 @@ pub fn meet_goals(
                     }
                     for s in with_supers(ctx.r, goal.tr) {
                         if s != goal.tr {
+                            if !g.budget().step() {
+                                return Err(Unsupported::new("too_large", 1));
+                            }
                             match state.may_run_marked(ctx.r, ctx.t, s, &goal_ty) {
                                 Ok(true) => {
                                     return Err(Unsupported::new("derived_fn_instance", ctx.line));
@@ -1938,11 +2074,20 @@ fn head_var_rigids(kinds: &[Kind]) -> Vec<Ty> {
 /// Expand a scheme's bounds and trait/equation predicates at its body
 /// variables `gvs`, including supertraits, as the `(TraitId, Ty)` facts in
 /// scope while walking its body.
-pub fn scheme_scope_bounds(r: &Resolved, t: &Typed, sc: &Scheme, gvs: &[Ty]) -> Vec<(TraitId, Ty)> {
+pub fn scheme_scope_bounds(
+    r: &Resolved,
+    t: &Typed,
+    sc: &Scheme,
+    gvs: &[Ty],
+    budget: &Budget,
+) -> Vec<(TraitId, Ty)> {
     let mut out = Vec::new();
     for entry in scheme_goal_entries(r, t, sc) {
         let subj = zonk_ty(t, &zonk_ty(t, entry.subject).instantiate(gvs));
         for tr in with_supers(r, entry.tr) {
+            if !budget.step() {
+                return out;
+            }
             out.push((tr, subj.clone()));
         }
     }
@@ -1959,7 +2104,7 @@ pub fn goal_proved_in_scope(
     t: &Typed,
     tr: TraitId,
     ty: &Ty,
-    scope_bounds: &[(TraitId, Ty)],
+    scope_bounds: &ScopeBounds,
     budget: &Budget,
 ) -> bool {
     let mut work = VecDeque::from([(tr, zonk_ty(t, ty))]);
@@ -1976,7 +2121,7 @@ pub fn goal_proved_in_scope(
         if steps > MAX_GOAL_STEPS {
             return false;
         }
-        if scope_bounds.iter().any(|(bt, bty)| *bt == cur_tr && *bty == cur_ty) {
+        if scope_bounds.contains(&(cur_tr, cur_ty.clone())) {
             continue;
         }
         if !ty_has_var(&cur_ty) {
@@ -2199,6 +2344,9 @@ fn search_marked_impls(
         }
         for s in with_supers(r, tr) {
             if s != tr {
+                if !budget.step() {
+                    return Err("too_large");
+                }
                 work.push_back((s, ty.clone(), proved));
             }
         }

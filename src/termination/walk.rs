@@ -26,7 +26,7 @@ use crate::types::{field_label, label_base, Kind, Scheme, Ty, TyCon};
 
 use super::goals::{
     frame_assoc_ty, goal_proved_in_scope, has_matching_frame, meet_goals, scheme_goals,
-    scheme_scope_bounds, ty_has_var, BoundFrame, Clause, Goal, GoalState, SchemeGoals,
+    scheme_scope_bounds, ty_has_var, BoundFrame, Clause, Goal, GoalState, SchemeGoals, ScopeBounds,
 };
 use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
 use super::judge::{CheckKind, OwnerKind};
@@ -596,7 +596,7 @@ pub struct BodyWalker<'a> {
     pub active_local_fns: DetHashMap<CallableId, NodeId>,
     pub gen_map: Rc<HashMap<Ty, u32>>,
     pub next_param_idx: u32,
-    pub scope_bounds: Vec<(TraitId, Ty)>,
+    pub scope_bounds: ScopeBounds,
     pub bound_frames: Vec<BoundFrame>,
     pub ambient: QId,
     pub ambient_row: AmbientRow,
@@ -642,7 +642,7 @@ impl<'a> BodyWalker<'a> {
             active_local_fns: DetHashMap::default(),
             gen_map: Rc::new(HashMap::new()),
             next_param_idx: 0,
-            scope_bounds: Vec::new(),
+            scope_bounds: ScopeBounds::default(),
             bound_frames: Vec::new(),
             ambient: QId::FINISHES,
             ambient_row: AmbientRow::default(),
@@ -821,7 +821,7 @@ impl<'a> BodyWalker<'a> {
         let saved_gen_map = std::mem::replace(&mut self.gen_map, Rc::clone(&prep.gen_map));
         let saved_next_param = self.next_param_idx;
         let saved_bounds_len = self.scope_bounds.len();
-        self.scope_bounds.extend(spec.scope_bounds.iter().cloned());
+        self.scope_bounds.extend_slice(&spec.scope_bounds);
 
         self.current_callable = Some(cid);
         self.ambient = prep.own;
@@ -2322,7 +2322,7 @@ impl<'a> BodyWalker<'a> {
             .t
             .local_fn_schemes
             .get(&f.id)
-            .map(|sc| scheme_scope_bounds(self.r, self.t, sc, &local_gvs))
+            .map(|sc| scheme_scope_bounds(self.r, self.t, sc, &local_gvs, self.g.budget()))
             .unwrap_or_default();
 
         let is_total = self.r.must_finish(f).is_some();

@@ -25,7 +25,6 @@ pub(crate) type DetHashMap<K, V> = HashMap<K, V, BuildHasherDefault<DefaultHashe
 
 /// Hash set with a fixed, unseeded hasher for deterministic table growth
 /// across runs of the same binary on the same file.
-#[allow(dead_code)]
 pub(crate) type DetHashSet<T> = HashSet<T, BuildHasherDefault<DefaultHasher>>;
 
 use crate::ast::{Block, FnDecl, Invariant, ItemKind, LetDecl, NodeId, OpSig, PropDecl, TestDecl};
@@ -469,7 +468,7 @@ fn check_with_budget_body(
     let mut by_owner: HashMap<LoopOwner, Vec<&LoopSite>> = HashMap::new();
     let mut by_handle: HashMap<NodeId, Vec<(HandlerPart, &LoopSite)>> = HashMap::new();
     let mut user_seed_sites: Vec<(LoopOwner, usize)> = Vec::new();
-    let mut seen_handles: Vec<NodeId> = Vec::new();
+    let mut seen_handles: DetHashSet<NodeId> = DetHashSet::default();
     for site in &t.loop_sites {
         let is_seed = SeedKind::from_loop_kind(site.kind).is_some();
         let is_user = !lib_sources.contains(&site.source);
@@ -492,16 +491,21 @@ fn check_with_budget_body(
             seen_handles.clear();
         }
         while let Some(p) = place {
+            if !budget.step() {
+                return CheckResult {
+                    objections: Vec::new(),
+                    unsupported: vec![Unsupported::new("too_large", 1)],
+                };
+            }
             // Inference always records the enclosing handle, so a cycle cannot
             // occur; stop and report `handler_within_cycle` as a safety net.
-            if seen_handles.contains(&p.handle) {
+            if !seen_handles.insert(p.handle) {
                 if is_seed && is_user {
                     let line = sources.get(site.source).line(site.span.start);
                     out.unsupported.push(Unsupported::new("handler_within_cycle", line));
                 }
                 break;
             }
-            seen_handles.push(p.handle);
             by_handle.entry(p.handle).or_default().push((p.part, site));
             place = match t.handlers.get(&p.handle) {
                 Some(info) => info.within,
@@ -760,6 +764,7 @@ fn spec_of_def<'a>(
     t: &'a Typed,
     sources: &SourceMap,
     walked: WalkedDef<'a>,
+    budget: &Budget,
 ) -> Result<CallableSpec<'a>, Unsupported> {
     match walked {
         WalkedDef::Fn(d, f) | WalkedDef::ImplMethod { def: d, f, .. } => {
@@ -836,7 +841,7 @@ fn spec_of_def<'a>(
                 own_params,
                 next_param_idx: sc.kinds.len() as u32,
                 clause,
-                scope_bounds: scheme_scope_bounds(r, t, sc, &gvs),
+                scope_bounds: scheme_scope_bounds(r, t, sc, &gvs, budget),
                 capture_mark: 2,
                 returns: Returns::Own,
                 shares_sink: None,
@@ -1001,7 +1006,7 @@ fn spec_of_def<'a>(
                     body_vars: gvs.clone(),
                     source: Some(source),
                 },
-                scope_bounds: scheme_scope_bounds(r, t, ms, &gvs),
+                scope_bounds: scheme_scope_bounds(r, t, ms, &gvs, budget),
                 capture_mark: 2,
                 returns: Returns::Own,
                 shares_sink: None,
@@ -1179,7 +1184,10 @@ impl<'a> PassCtx<'a> {
         let mut entries = Vec::with_capacity(members.len());
 
         for &walked in members {
-            let spec = spec_of_def(self.r, self.t, self.sources, walked)?;
+            let spec = spec_of_def(self.r, self.t, self.sources, walked, &self.budget)?;
+            if self.budget.over_limit() {
+                return Err(Unsupported::new("too_large", 1));
+            }
             let prep = prepare_callable(
                 &spec,
                 &empty_gen,
@@ -2581,6 +2589,9 @@ impl<'a> ImplDeclCtx<'a> {
             zonk_ty(self.t, &head_ty.instantiate(head_gvs))
         };
         for goal in clause_goals.scheme.iter().chain(&clause_goals.unproved) {
+            if !g.budget().step() {
+                return Err(Unsupported::new("too_large", 1));
+            }
             if goal.tr == owner && ty_eq_norm(&goal.ty, &head_ty_gvs) {
                 if let Some((_, eq_ty, eq_q)) = goal.assoc.iter().find(|(n, _, _)| n == name) {
                     let gen_eq_ty = if head_gvs.is_empty() {

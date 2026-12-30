@@ -143,8 +143,11 @@ struct BudgetInner {
 ///      edge scanned from a reached node in [`RoundReach::catch_up`], and each
 ///      out-edge scanned from a settled node in [`LoopReach`],
 ///    - taking a goal from any of the three goal queues (`meet_goals`,
-///      `search_marked_impls`, `goal_proved_in_scope`) and visiting a node in
-///      `walk_derived_payload`.
+///      `search_marked_impls`, `goal_proved_in_scope`), visiting a node in
+///      `walk_derived_payload`, instantiating a goal, expanding supertraits
+///      (`with_supers`), scanning duplicate clause entries or enclosing bound
+///      frames, matching `_` effect-row patterns, and walking enclosing
+///      handlers per loop site.
 ///
 ///    Loops that read each edge of a graph once since the last read
 ///    ([`Graph::edges_since`] and the initial edge scan of
