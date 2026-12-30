@@ -110,12 +110,11 @@ impl<'r> Lowerer<'r> {
             }
         }
         let entry = r.entry_module();
-        if let Some(ValueRef::Def(m)) = r.scopes[entry].values.get("main").copied() {
-            if r.def(m).kind == DefKind::Fn && r.def(m).module == entry {
-                let args = self.default_args(m);
-                let fid = self.instance(m, args);
-                self.prog.entry = Some(fid);
-            }
+        let entry_main = r.entry_main();
+        if let Some(m) = entry_main {
+            let args = self.default_args(m);
+            let fid = self.instance(m, args);
+            self.prog.entry = Some(fid);
         }
         if self.shared_exports {
             for d in &r.defs {
@@ -123,7 +122,7 @@ impl<'r> Lowerer<'r> {
                     || d.kind != DefKind::Fn
                     || d.module != entry
                     || crate::resolve::is_synthetic_name(&d.name)
-                    || r.scopes[entry].values.get("main").copied() == Some(ValueRef::Def(d.id))
+                    || entry_main == Some(d.id)
                 {
                     continue;
                 }
@@ -881,7 +880,7 @@ impl<'r> Lowerer<'r> {
         // around `main` (below), never in `main`'s own body, so a caller of
         // `main` (`attempt(main)`, a `handle main() { throw(e) => ... }`)
         // still sees the errors `main` declares.
-        let shown: Vec<Ty> = if self.prog.entry == Some(p.fid) { self.uncaught_throw_types(fty.as_ref()) } else { Vec::new() };
+        let shown: Vec<Ty> = if self.prog.entry == Some(p.fid) { self.r.uncaught_throw_types(fty.as_ref()) } else { Vec::new() };
         // `Throw[t] -> Throw[Error]` conversions are applied per converting
         // call site (`evidence_last` via `throw_conversions`), never as an
         // unmasked whole-body handler that could hijack a caller's `Throw[t]`.
@@ -1014,29 +1013,6 @@ impl<'r> Lowerer<'r> {
         let body = IrExpr::Let { var: l, ty: ret.clone(), rhs, body: Box::new(IrExpr::Atom(Atom::Local(l))) };
         self.set_fn(fid, name, None, FnKind::Def, vec![], vec![], ret, body, &cx, span);
         self.prog.entry = Some(fid);
-    }
-
-    /// v1.0-rc2 (Sol task 03): the error types `main` (of type `fty`) may
-    /// let escape that are not already text: each `Throw[t]` of its row
-    /// with `t` other than `String`. An uncaught `Throw[String]` reaches the
-    /// top level as its text on both back ends; [`ThrowAs::Text`] boundaries
-    /// turn every other one into that.
-    fn uncaught_throw_types(&self, fty: Option<&Ty>) -> Vec<Ty> {
-        let Some(label) = self.throw_label() else {
-            return Vec::new();
-        };
-        let Some(Ty::Fn(_, _, row)) = fty else {
-            return Vec::new();
-        };
-        let mut out: Vec<Ty> = Vec::new();
-        for (l, args) in row.row_parts().0 {
-            if let (true, [t]) = (l == label, args.as_slice()) {
-                if !matches!(t, Ty::Con(TyCon::String, _) | Ty::Error) && !out.contains(t) {
-                    out.push(t.clone());
-                }
-            }
-        }
-        out
     }
 
     pub(super) fn global(&mut self, d: DefId) -> GlobalId {

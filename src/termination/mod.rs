@@ -35,11 +35,11 @@ use goals::{
 use graph::{EdgeWhy, Graph, LoopReach, QId, SeedInfo, SeedKind, SummaryOrigin};
 use judge::{judge_owner, Objection, OwnerKind};
 use qty::{
-    identity, qualify_args, qualify_ty, zonk_ty, zonk_tys, ArgsOf, ERow, QArg, QArgs, QRow, QTy,
-    QualCtx,
+    identity, is_ignored_effect_label, qualify_args, qualify_ty, zonk_ty, zonk_tys, ArgsOf, ERow,
+    QArg, QArgs, QRow, QTy, QualCtx,
 };
 use solve::{close_group, NestedSinks};
-use summary::{init_decl_params, read_method_decl, solve_summary, Summary};
+use summary::{init_decl_params, instantiate_summary, read_method_decl, solve_summary, Summary};
 use walk::{
     owner_is_closed, prepare_callable, BodyWalker, CallableId, CallableSpec, GroupState,
     PreparedCallable, Returns, SpecBody, SpecParam, SpecParamTypes, SpecRow,
@@ -676,6 +676,10 @@ impl<'a> PassCtx<'a> {
                 return Ok(());
             }
         }
+        self.check_entry_throws()?;
+        if !self.out.unsupported.is_empty() {
+            return Ok(());
+        }
         for imp in &self.r.impls {
             if is_library_module(&self.r.modules[imp.module]) {
                 continue;
@@ -771,6 +775,115 @@ impl<'a> PassCtx<'a> {
                 &g,
             );
             self.summaries.insert(ValueRef::Def(d), summary);
+        }
+        Ok(())
+    }
+
+    /// Meet `Display` for each non-`String` `Throw[t]` error type that the
+    /// program's entry `main` lets escape, matching the entry wrapper's error
+    /// formatting without adding that demand to `main`'s summary for ordinary
+    /// callers.
+    fn check_entry_throws(&mut self) -> Result<(), Unsupported> {
+        let Some(main_def) = self.r.entry_main() else {
+            return Ok(());
+        };
+        let di = self.r.def(main_def);
+        if is_library_module(&self.r.modules[di.module]) {
+            return Ok(());
+        }
+        let Some(f) = self.r.fn_decl(main_def) else {
+            return Ok(());
+        };
+        let line = self.line(di.source, f.name_span);
+        let sc = self
+            .t
+            .schemes
+            .get(&main_def)
+            .ok_or_else(|| Unsupported::new("missing_scheme", line))?;
+        let default_args: Vec<Ty> = sc
+            .kinds
+            .iter()
+            .map(|k| if k.is_row() { Ty::RowEmpty } else { Ty::unit() })
+            .collect();
+        let fty = zonk_ty(self.t, &sc.ty.instantiate(&default_args)).map_vars(&mut |x| match x {
+            Ty::Var(v) => Some(match self.t.subst.var_kind(*v) {
+                Kind::RecordRow | Kind::EffectRow => Ty::RowEmpty,
+                Kind::Type => Ty::unit(),
+            }),
+            _ => None,
+        });
+        let shown = self.r.uncaught_throw_types(Some(&fty));
+        if shown.is_empty() {
+            return Ok(());
+        }
+        let Some(throw_id) = self.r.std_throw_effect() else {
+            return Ok(());
+        };
+        let Some(summary) = self.summaries.get(&ValueRef::Def(main_def)).cloned() else {
+            return Err(Unsupported::new("missing_entry_summary", line));
+        };
+        let Ty::Fn(_, _, row) = &fty else {
+            return Err(Unsupported::new("non_fn_scheme", line));
+        };
+
+        let mut g = Graph::new();
+        let mut group = GroupState::new();
+        let sink = g.fresh();
+        let empty_gen = HashMap::new();
+        let mut ctx = QualCtx {
+            r: self.r,
+            t: self.t,
+            gen_map: &empty_gen,
+            must_finish: sink,
+            source: di.source,
+            span: f.name_span,
+            line,
+            decl_args: None,
+        };
+        let (main_copy, _) =
+            instantiate_summary(&summary, &default_args, f.name_span, &mut ctx, &mut g)?;
+        let QTy::Fn { row: main_erow, .. } = main_copy else {
+            return Err(Unsupported::new("non_fn_scheme", line));
+        };
+
+        let (mut row_labels, _) = row.row_parts();
+        row_labels.retain(|(l, args)| {
+            !is_ignored_effect_label(self.r, l) && !args.is_empty() && !label_base(l).1
+        });
+        if row_labels.len() != main_erow.labels.len() {
+            return Err(Unsupported::new("entry_row_mismatch", line));
+        }
+
+        for ((_, args), elabel) in row_labels.iter().zip(&main_erow.labels) {
+            if elabel.effect != throw_id {
+                continue;
+            }
+            let ([err_ty], [QArg::Ty(err_qty)]) = (args.as_slice(), elabel.args.nodes.as_slice())
+            else {
+                return Err(Unsupported::new("malformed_effect_label", line));
+            };
+            if !shown.contains(err_ty) {
+                continue;
+            }
+            self.walker(di.source, &mut group, &mut g, sink)
+                .meet_display(err_ty, err_qty.clone(), None, f.name_span);
+            if !self.out.unsupported.is_empty() {
+                return Ok(());
+            }
+        }
+
+        let loops = LoopReach::of(&g);
+        let owner = OwnerKind::Fn(f.name.clone());
+        if let Some(obj) = judge_owner(&loops, &[sink], &owner, di.source, f.name_span, self.sources)
+        {
+            let already = self.out.objections.iter().any(|o| {
+                o.owner == obj.owner
+                    && o.owner_source == obj.owner_source
+                    && o.owner_span == obj.owner_span
+            });
+            if !already {
+                self.out.objections.push(obj);
+            }
         }
         Ok(())
     }

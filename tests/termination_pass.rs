@@ -11355,3 +11355,145 @@ test \"trivial\" (x: Int) { x == x }
 ";
     assert!(check_labels_off(prop_only).1.is_accepted(), "expected accepted for property only");
 }
+
+#[test]
+fn entry_meets_display_for_uncaught_non_string_throws() {
+    // Entry `main` throwing `W(one)` meets `Display[W[total () -> Int]]` and
+    // objects on `main` when `one` may loop.
+    let display_bad = "\
+type W[a] = W(a)
+impl Display[W[total () -> Int]] {
+  fn display(x) { let W(f) = x; let _ = f(); \"bad\" }
+}
+pub fn one() -> Int { 1 }
+fn main() { throw(W(one)) }
+";
+    let (_, s) = check_labels_off(display_bad);
+    assert!(s.unsupported.is_empty(), "expected objection, got {s:?}");
+    assert_eq!(owner_names(&s), vec!["main"]);
+    assert_eq!(s.objections[0].seed.kind, SeedKind::PubFn);
+
+    // The same holds when `Display` falls back to a hand-written `Show` impl.
+    let show_bad = "\
+type W[a] = W(a)
+impl Show[W[total () -> Int]] {
+  fn show(x) { let W(f) = x; let _ = f(); \"bad\" }
+}
+pub fn one() -> Int { 1 }
+fn main() { throw(W(one)) }
+";
+    let (_, s) = check_labels_off(show_bad);
+    assert!(s.unsupported.is_empty(), "expected objection, got {s:?}");
+    assert_eq!(owner_names(&s), vec!["main"]);
+    assert_eq!(s.objections[0].seed.kind, SeedKind::PubFn);
+
+    // With `total fn one`, both `Display` and `Show` accept.
+    for trait_impl in [
+        "impl Display[W[total () -> Int]] { fn display(x) { let W(f) = x; let _ = f(); \"ok\" } }",
+        "impl Show[W[total () -> Int]] { fn show(x) { let W(f) = x; let _ = f(); \"ok\" } }",
+    ] {
+        let ok = format!(
+            "type W[a] = W(a)\n{trait_impl}\ntotal fn one() -> Int {{ 1 }}\nfn main() {{ throw(W(one)) }}\n"
+        );
+        let (_, s) = check_labels_off(&ok);
+        assert!(s.is_accepted(), "expected accepted for total `one`, got {s:?}");
+    }
+
+    // A thrown data type whose field carries a `Show` impl with a marked head
+    // reports `derived_fn_instance` on `main`.
+    let nested_show = "\
+type W[a] = W(a)
+type Outer = Outer(W[() -> Int])
+impl Show[W[total () -> Int]] {
+  fn show(x) { let W(f) = x; let _ = f(); \"bad\" }
+}
+pub fn one() -> Int { 1 }
+fn main() { throw(Outer(W(one))) }
+";
+    let (_, s) = check_labels_off(nested_show);
+    assert!(s.objections.is_empty(), "expected unsupported report, got {s:?}");
+    assert!(
+        s.unsupported.iter().any(|u| u.kind == "derived_fn_instance" && u.line == 7),
+        "expected derived_fn_instance at main line 7, got {s:?}"
+    );
+
+    // A thrown value carrying a function with no `Display` or `Show` impl at
+    // all (structural printing) reports rather than accepting.
+    let bare_fn = "\
+pub fn one() -> Int { 1 }
+fn main() { throw(one) }
+";
+    let (_, s) = check_labels_off(bare_fn);
+    assert!(!s.is_accepted(), "expected report for bare function throw, got {s:?}");
+    assert!(
+        s.unsupported.iter().any(|u| u.kind == "derived_fn_instance" && u.line == 2),
+        "expected derived_fn_instance at main line 2, got {s:?}"
+    );
+
+    let plain_box_fn = "\
+type Boxed[a] = Boxed(a)
+pub fn one() -> Int { 1 }
+fn main() { throw(Boxed(one)) }
+";
+    let (_, s) = check_labels_off(plain_box_fn);
+    assert!(!s.is_accepted(), "expected report for boxed function throw, got {s:?}");
+    assert!(
+        s.unsupported.iter().any(|u| u.kind == "derived_fn_instance" && u.line == 3),
+        "expected derived_fn_instance at main line 3, got {s:?}"
+    );
+
+    // Throwing `String` or a plain data type with no hand-written impl accepts.
+    let string_throw = "fn main() { throw(\"plain\") }\n";
+    let (_, s) = check_labels_off(string_throw);
+    assert!(s.is_accepted(), "expected String throw accepted, got {s:?}");
+
+    let plain_data_throw = "\
+type ErrCode = ErrCode(Int)
+fn main() { throw(ErrCode(1)) }
+";
+    let (_, s) = check_labels_off(plain_data_throw);
+    assert!(s.is_accepted(), "expected plain data throw accepted, got {s:?}");
+
+    // A function named `main` in a non-entry module gets no entry `Display`
+    // goal when the entry module handles its error.
+    let lib_src = "\
+pub type W[a] = W(a)
+impl Display[W[total () -> Int]] {
+  fn display(x) { let W(f) = x; let _ = f(); \"bad\" }
+}
+pub fn one() -> Int { 1 }
+pub fn main() { throw(W(one)) }
+";
+    let entry_src = "\
+use lib
+fn main() {
+  handle lib::main() { throw(_) => () }
+}
+";
+    let loader = driver::memory_loader(vec![("lib.ker".to_string(), lib_src.to_string())]);
+    let checked = driver::check_labels_off(driver::load("main.ker", entry_src, &loader));
+    assert!(checked.ok(), "expected labels-off inference to succeed:\n{}", checked.render());
+    let s = termination::check(&checked.resolved, &checked.typed, &checked.sources, true);
+    assert!(s.is_accepted(), "expected non-entry `main` accepted when handled, got {s:?}");
+
+    // Calling the entry `main` from another function under a handler does not
+    // carry the entry's `Display` demand into the caller.
+    let handled_entry_call = "\
+type W[a] = W(a)
+impl Display[W[total () -> Int]] {
+  fn display(x) { let W(f) = x; let _ = f(); \"ok\" }
+}
+total fn ok() -> Int { 1 }
+pub fn one() -> Int { 1 }
+fn main() { throw(W(ok)) }
+fn caller() {
+  handle {
+    if false { main() } else { throw(W(one)) }
+  } {
+    throw(_) => ()
+  }
+}
+";
+    let (_, s) = check_labels_off(handled_entry_call);
+    assert!(s.is_accepted(), "expected handled call to `main` accepted, got {s:?}");
+}

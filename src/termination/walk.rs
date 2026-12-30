@@ -2517,16 +2517,7 @@ impl<'a> BodyWalker<'a> {
                             let Some(x_ty) = self.expr_ty(x.id, x.span) else {
                                 continue;
                             };
-                            let part = [(xq, x.span)];
-                            self.call_std_method(
-                                "Display",
-                                "display",
-                                &[x_ty],
-                                &part,
-                                None,
-                                Some((x.id, UseAt::Interp)),
-                                x.span,
-                            );
+                            self.meet_display(&x_ty, xq, Some((x.id, UseAt::Interp)), x.span);
                         }
                     }
                 }
@@ -3390,6 +3381,28 @@ impl<'a> BodyWalker<'a> {
             return QTy::Plain;
         };
         self.call_method(tr, mi, args, operands, call_id, proof_key, span)
+    }
+
+    /// Format a value of type `ty` through `Display.display`, meeting its
+    /// `Display` goal against `self.must_finish`. Used both for a written
+    /// `"{x}"` interpolation and for each error type the entry formats.
+    pub(crate) fn meet_display(
+        &mut self,
+        ty: &Ty,
+        val: QTy,
+        proof_key: Option<(NodeId, UseAt)>,
+        span: Span,
+    ) {
+        let part = [(val, span)];
+        self.call_std_method(
+            "Display",
+            "display",
+            std::slice::from_ref(ty),
+            &part,
+            None,
+            proof_key,
+            span,
+        );
     }
 
     fn walk_unary(&mut self, e: &Expr, op: UnOp, inner: &Expr) -> QTy {

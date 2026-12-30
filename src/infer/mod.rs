@@ -3555,32 +3555,29 @@ impl<'r> Infer<'r> {
         }
         // `main` must only use host effects.
         let r = self.r;
-        let entry = r.entry_module();
-        if let Some(ValueRef::Def(d)) = r.scopes[entry].values.get("main").copied() {
-            if r.def(d).module == entry && r.def(d).kind == DefKind::Fn {
-                if let Some(Ty::Fn(params, _, row)) = self.out.schemes.get(&d).map(|s| s.ty.clone()) {
-                    self.source = r.def(d).source;
-                    let span = r.fn_decl(d).map(|f| f.name_span).unwrap_or_default();
-                    if !params.is_empty() {
-                        self.error("E_MAIN_SIGNATURE", span, "`main` must take no parameters.");
-                    }
-                    let (labels, _) = row.row_parts();
-                    let bad: Vec<String> = labels
-                        .into_iter()
-                        .map(|(l, _)| l)
-                        .filter(|l| {
-                            l != DIVERGE
-                                && l != FOREIGN_UNSYNC
-                                && !r.effect_by_label(l).is_some_and(|e| {
-                                    let ei = r.effect(e);
-                                    ei.host || (ei.name == "Throw" && r.modules[ei.module].is_std())
-                                })
-                        })
-                        .collect();
-                    if !bad.is_empty() {
-                        let msg = format!("`main` performs {} but nothing handles it. Only Console (Stdout, Stderr, Stdin), FS (ReadFS, WriteFS), Clock, Rand, RuntimeStats, Sync, Throw and Div are provided by the runtime.", bad.iter().map(|b| format!("`{}`", label_name(b))).collect::<Vec<_>>().join(", "));
-                        self.error("E_UNHANDLED_EFFECT", span, msg).hint = Some("Install a handler for these effects inside `main`.".into());
-                    }
+        if let Some(d) = r.entry_main() {
+            if let Some(Ty::Fn(params, _, row)) = self.out.schemes.get(&d).map(|s| s.ty.clone()) {
+                self.source = r.def(d).source;
+                let span = r.fn_decl(d).map(|f| f.name_span).unwrap_or_default();
+                if !params.is_empty() {
+                    self.error("E_MAIN_SIGNATURE", span, "`main` must take no parameters.");
+                }
+                let (labels, _) = row.row_parts();
+                let bad: Vec<String> = labels
+                    .into_iter()
+                    .map(|(l, _)| l)
+                    .filter(|l| {
+                        l != DIVERGE
+                            && l != FOREIGN_UNSYNC
+                            && !r.effect_by_label(l).is_some_and(|e| {
+                                let ei = r.effect(e);
+                                ei.host || (ei.name == "Throw" && r.modules[ei.module].is_std())
+                            })
+                    })
+                    .collect();
+                if !bad.is_empty() {
+                    let msg = format!("`main` performs {} but nothing handles it. Only Console (Stdout, Stderr, Stdin), FS (ReadFS, WriteFS), Clock, Rand, RuntimeStats, Sync, Throw and Div are provided by the runtime.", bad.iter().map(|b| format!("`{}`", label_name(b))).collect::<Vec<_>>().join(", "));
+                    self.error("E_UNHANDLED_EFFECT", span, msg).hint = Some("Install a handler for these effects inside `main`.".into());
                 }
             }
         }

@@ -1331,6 +1331,47 @@ impl Resolved {
     pub fn entry_module(&self) -> usize {
         self.modules.iter().position(|m| m.path.is_empty()).unwrap_or(0)
     }
+
+    /// The entry module's own `main` function, if one is defined there.
+    /// Inference, lowering, and the termination pass all find the entry here.
+    pub(crate) fn entry_main(&self) -> Option<DefId> {
+        let entry = self.entry_module();
+        let Some(ValueRef::Def(d)) = self.scopes[entry].values.get("main").copied() else {
+            return None;
+        };
+        (self.def(d).kind == DefKind::Fn && self.def(d).module == entry).then_some(d)
+    }
+
+    /// The standard library's `Throw[e]` effect, if loaded.
+    pub(crate) fn std_throw_effect(&self) -> Option<EffectId> {
+        self.effects
+            .iter()
+            .find(|e| e.name == "Throw" && self.modules[e.module].is_std())
+            .map(|e| e.id)
+    }
+
+    /// The error types an entry `main` (of type `fty`) lets escape that are
+    /// not already text: each distinct `Throw[t]` of its row with `t` other
+    /// than `String` (or `Error`). Lowering and the termination pass both read
+    /// this list here.
+    pub(crate) fn uncaught_throw_types(&self, fty: Option<&Ty>) -> Vec<Ty> {
+        let Some(throw_id) = self.std_throw_effect() else {
+            return Vec::new();
+        };
+        let label = &self.effect(throw_id).label;
+        let Some(Ty::Fn(_, _, row)) = fty else {
+            return Vec::new();
+        };
+        let mut out: Vec<Ty> = Vec::new();
+        for (l, args) in row.row_parts().0 {
+            if let (true, [t]) = (l == *label, args.as_slice()) {
+                if !matches!(t, Ty::Con(TyCon::String, _) | Ty::Error) && !out.contains(t) {
+                    out.push(t.clone());
+                }
+            }
+        }
+        out
+    }
 }
 
 enum Qual<'a> {
