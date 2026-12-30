@@ -14,8 +14,7 @@ use ker::ids::{EffectId, TypeId};
 use ker::span::{SourceId, Span};
 use ker::termination::graph::QId;
 use ker::termination::id_ty::{
-    split_row_ref, FieldList, FieldSym, IdList, IdNode, IdTable, IdTy, QualMemo, SubstSession,
-    TyView,
+    split_row_ref, FieldList, FieldSym, IdError, IdList, IdNode, IdTable, IdTy, TyView,
 };
 use ker::termination::qty::{identity, QArgs, QualCtx};
 use ker::types::{Ty, TyCon};
@@ -536,8 +535,8 @@ fn substitution_oracle_and_edge_cases() {
     let mut swap_env = HashMap::new();
     swap_env.insert(0u32, gen1_id);
     swap_env.insert(1u32, int_id);
-    let mut swap_sess = SubstSession::new(&swap_env);
-    let swapped = swap_sess.instantiate_list(&table, pair_list).unwrap();
+    let mut swap_sess = table.subst_session(&swap_env);
+    let swapped = swap_sess.instantiate_list(pair_list).unwrap();
     assert_eq!(
         table.decode_list(swapped),
         vec![Ty::Con(TyCon::Adt(TypeId(7)), vec![Ty::Gen(1), Ty::int()])]
@@ -554,8 +553,8 @@ fn substitution_oracle_and_edge_cases() {
     let mut env_63 = HashMap::new();
     env_63.insert(63u32, int_id);
     let before = table.stats();
-    let mut sess_63 = SubstSession::new(&env_63);
-    let res_64 = sess_63.instantiate_list(&table, only_64).unwrap();
+    let mut sess_63 = table.subst_session(&env_63);
+    let res_64 = sess_63.instantiate_list(only_64).unwrap();
     assert_eq!(res_64, only_64, "nothing replaced must return the same IdList");
     let after = table.stats();
     assert_eq!(after.nodes, before.nodes);
@@ -568,8 +567,8 @@ fn substitution_oracle_and_edge_cases() {
     env_all.insert(63, bool_id);
     env_all.insert(64, int_id);
     env_all.insert(105, str_id);
-    let mut sess_all = SubstSession::new(&env_all);
-    let res_all = sess_all.instantiate_list(&table, high_list).unwrap();
+    let mut sess_all = table.subst_session(&env_all);
+    let res_all = sess_all.instantiate_list(high_list).unwrap();
     assert_eq!(
         table.decode_list(res_all),
         vec![Ty::int(), Ty::string(), Ty::bool(), Ty::int(), Ty::string(), Ty::Gen(250)]
@@ -577,7 +576,7 @@ fn substitution_oracle_and_edge_cases() {
 
     // Absent parameter in a list returns exact same IdList.
     let absent_list = table.intern_identity_list(&[Ty::array(Ty::Gen(5))]).unwrap();
-    let res_absent = sess_all.instantiate_list(&table, absent_list).unwrap();
+    let res_absent = sess_all.instantiate_list(absent_list).unwrap();
     assert_eq!(res_absent, absent_list);
 
     // Same IdList under two different substitution environments.
@@ -586,8 +585,8 @@ fn substitution_oracle_and_edge_cases() {
     env_a.insert(0, int_id);
     let mut env_b = HashMap::new();
     env_b.insert(0, str_id);
-    let out_a = SubstSession::new(&env_a).instantiate_list(&table, one_gen).unwrap();
-    let out_b = SubstSession::new(&env_b).instantiate_list(&table, one_gen).unwrap();
+    let out_a = table.subst_session(&env_a).instantiate_list(one_gen).unwrap();
+    let out_b = table.subst_session(&env_b).instantiate_list(one_gen).unwrap();
     assert_ne!(out_a, out_b);
     assert_eq!(table.decode_list(out_a), vec![Ty::array(Ty::int())]);
     assert_eq!(table.decode_list(out_b), vec![Ty::array(Ty::string())]);
@@ -595,7 +594,7 @@ fn substitution_oracle_and_edge_cases() {
     // Raw tail substitution: RowExt(".x", [Int], Array[Gen(0)]) under {0 -> String}.
     let raw_tail_ty = Ty::RowExt(".x".into(), vec![Ty::int()], Box::new(Ty::array(Ty::Gen(0))));
     let raw_tail_list = table.intern_identity_list(&[raw_tail_ty]).unwrap();
-    let out_raw = SubstSession::new(&env_b).instantiate_list(&table, raw_tail_list).unwrap();
+    let out_raw = table.subst_session(&env_b).instantiate_list(raw_tail_list).unwrap();
     assert_eq!(
         table.decode_list(out_raw),
         vec![Ty::RowExt(".x".into(), vec![Ty::int()], Box::new(Ty::array(Ty::string())))]
@@ -604,15 +603,15 @@ fn substitution_oracle_and_edge_cases() {
     // Bare Gen(0) -> raw Tuple([]) becomes Unit; final tail -> raw Tuple([]) stays raw.
     let mut env_raw_tuple = HashMap::new();
     env_raw_tuple.insert(0u32, raw_tuple_id);
-    let mut sess_raw_tuple = SubstSession::new(&env_raw_tuple);
+    let mut sess_raw_tuple = table.subst_session(&env_raw_tuple);
     let bare = table.intern_identity_list(&[Ty::Gen(0)]).unwrap();
-    let bare_out = sess_raw_tuple.instantiate_list(&table, bare).unwrap();
+    let bare_out = sess_raw_tuple.instantiate_list(bare).unwrap();
     assert_eq!(table.decode_list(bare_out), vec![Ty::unit()]);
 
     let as_tail = table
         .intern_identity_list(&[Ty::RowExt(".x".into(), vec![Ty::int()], Box::new(Ty::Gen(0)))])
         .unwrap();
-    let tail_out = sess_raw_tuple.instantiate_list(&table, as_tail).unwrap();
+    let tail_out = sess_raw_tuple.instantiate_list(as_tail).unwrap();
     assert_eq!(
         table.decode_list(tail_out),
         vec![Ty::RowExt(".x".into(), vec![Ty::int()], Box::new(Ty::Tuple(vec![])))]
@@ -620,7 +619,7 @@ fn substitution_oracle_and_edge_cases() {
 
     // Composite node cached in normal mode must not be reused for a raw tail.
     let arr_norm = table.intern_identity_list(&[Ty::array(Ty::Gen(0))]).unwrap();
-    let arr_norm_out = sess_raw_tuple.instantiate_list(&table, arr_norm).unwrap();
+    let arr_norm_out = sess_raw_tuple.instantiate_list(arr_norm).unwrap();
     assert_eq!(table.decode_list(arr_norm_out), vec![Ty::array(Ty::unit())]);
     let arr_as_tail = table
         .intern_identity_list(&[Ty::RowExt(
@@ -629,7 +628,7 @@ fn substitution_oracle_and_edge_cases() {
             Box::new(Ty::array(Ty::Gen(0))),
         )])
         .unwrap();
-    let arr_tail_out = sess_raw_tuple.instantiate_list(&table, arr_as_tail).unwrap();
+    let arr_tail_out = sess_raw_tuple.instantiate_list(arr_as_tail).unwrap();
     assert_eq!(
         table.decode_list(arr_tail_out),
         vec![Ty::RowExt(".x".into(), vec![Ty::int()], Box::new(Ty::array(Ty::Tuple(vec![]))))]
@@ -646,7 +645,7 @@ fn substitution_oracle_and_edge_cases() {
     let mut env_rec = HashMap::new();
     env_rec.insert(0u32, tail_rec_id);
     let rec_list = table.intern_identity_list(&[prefix_rec]).unwrap();
-    let rec_out = SubstSession::new(&env_rec).instantiate_list(&table, rec_list).unwrap();
+    let rec_out = table.subst_session(&env_rec).instantiate_list(rec_list).unwrap();
     assert_eq!(
         table.decode_list(rec_out),
         vec![Ty::RowExt(
@@ -698,7 +697,7 @@ fn substitution_oracle_and_edge_cases() {
         (64, raw_tuple_id),
         (105, table.intern_identity(&Ty::array(Ty::bool())).unwrap()),
     ]);
-    let mut sess = SubstSession::new(&env_ids);
+    let mut sess = table.subst_session(&env_ids);
     for _ in 0..1_500 {
         let len = rng.gen_range(4);
         let raw_tys: Vec<Ty> = (0..len)
@@ -709,7 +708,7 @@ fn substitution_oracle_and_edge_cases() {
             .collect();
         let norm_tys: Vec<Ty> = raw_tys.iter().map(identity).collect();
         let list = table.intern_identity_list(&raw_tys).unwrap();
-        let out_list = sess.instantiate_list(&table, list).unwrap();
+        let out_list = sess.instantiate_list(list).unwrap();
         let (mapped_raw, exp_tys, exp_replaced) = oracle_instantiate_tys(&norm_tys, &env_tys);
         assert_eq!(table.decode_list(out_list), exp_tys, "subst mismatch on {norm_tys:?}");
         if exp_replaced {
@@ -730,7 +729,7 @@ fn substitution_oracle_and_edge_cases() {
 fn assert_replacement_matches_number(table: &IdTable, template: Ty, repl: IdTy, want: Ty) {
     let list = table.intern_identity_list(std::slice::from_ref(&template)).unwrap();
     let env = HashMap::from([(0u32, repl)]);
-    let got = SubstSession::new(&env).instantiate_list(table, list).unwrap();
+    let got = table.subst_session(&env).instantiate_list(list).unwrap();
     let want_id = table.intern_identity(&want).unwrap();
     let want_list = table.intern_list(&[want_id]).unwrap();
     assert_eq!(table.decode_list(got), table.decode_list(want_list));
@@ -839,11 +838,11 @@ fn memo_entry_for_normal_ty_not_reused_as_raw_tail() {
     let Ty::RowExt(_, _, tail) = &row_ty else {
         unreachable!();
     };
-    let mut memo = QualMemo::for_ty(&row_ty, &empty_map, None);
-    let tail_norm = table.intern_recorded_with_memo(tail, &mut memo).unwrap();
+    let mut memo = table.memo_for_ty(&row_ty, &empty_map, None);
+    let tail_norm = memo.intern_recorded(tail).unwrap();
     assert_eq!(table.decode(tail_norm), Ty::array(Ty::unit()));
 
-    let row_memo = table.intern_recorded_with_memo(&row_ty, &mut memo).unwrap();
+    let row_memo = memo.intern_recorded(&row_ty).unwrap();
     let row_plain = table.intern_recorded(&row_ty, &empty_map, None).unwrap();
     assert_eq!(row_memo, row_plain);
     assert_eq!(table.decode(row_memo), identity(&row_ty));
@@ -911,7 +910,7 @@ fn raw_fn_with_matching_gen_only_in_erased_effect_normalizes() {
 
     // Matching parameter inside the erased effect marks replaced and normalizes to plain Fn.
     let env_hit = HashMap::from([(0u32, str_id)]);
-    let got_hit = SubstSession::new(&env_hit).instantiate_list(&table, list).unwrap();
+    let got_hit = table.subst_session(&env_hit).instantiate_list(list).unwrap();
     let want = table
         .intern_identity_list(&[Ty::Fn(
             vec![Ty::int()],
@@ -923,7 +922,7 @@ fn raw_fn_with_matching_gen_only_in_erased_effect_normalizes() {
 
     // Non-matching parameter leaves the raw function untouched and reuses `list`.
     let env_miss = HashMap::from([(1u32, str_id)]);
-    let got_miss = SubstSession::new(&env_miss).instantiate_list(&table, list).unwrap();
+    let got_miss = table.subst_session(&env_miss).instantiate_list(list).unwrap();
     assert_eq!(got_miss, list);
 }
 
@@ -951,12 +950,12 @@ fn raw_row_with_matching_gen_only_under_dropped_label_normalizes() {
     let str_id = table.intern_identity(&Ty::string()).unwrap();
 
     let env_hit = HashMap::from([(0u32, str_id)]);
-    let got_hit = SubstSession::new(&env_hit).instantiate_list(&table, list).unwrap();
+    let got_hit = table.subst_session(&env_hit).instantiate_list(list).unwrap();
     let want = table.intern_identity_list(&[Ty::RowEmpty]).unwrap();
     assert_eq!(got_hit, want);
 
     let env_miss = HashMap::from([(1u32, str_id)]);
-    let got_miss = SubstSession::new(&env_miss).instantiate_list(&table, list).unwrap();
+    let got_miss = table.subst_session(&env_miss).instantiate_list(list).unwrap();
     assert_eq!(got_miss, list);
 }
 
@@ -984,13 +983,13 @@ fn memo_matches_unmemoized_and_isolates_contexts() {
     let decl_a_memo = table_memo.intern_identity_list(&[Ty::int(), Ty::string()]).unwrap();
 
     {
-        let mut memo = QualMemo::for_slice(&corpus, &gen_map_a, Some(decl_a_memo));
+        let mut memo = table_memo.memo_for_slice(&corpus, &gen_map_a, Some(decl_a_memo));
         for ty in &corpus {
             let a = table_plain.intern_recorded(ty, &gen_map_a, Some(decl_a_plain)).unwrap();
-            let b = table_memo.intern_recorded_with_memo(ty, &mut memo).unwrap();
+            let b = memo.intern_recorded(ty).unwrap();
             assert_eq!(a, b);
             // Second query on the exact same address hits the memo and returns the same handle.
-            let b2 = table_memo.intern_recorded_with_memo(ty, &mut memo).unwrap();
+            let b2 = memo.intern_recorded(ty).unwrap();
             assert_eq!(b, b2);
         }
         assert!(!memo.is_empty());
@@ -998,10 +997,10 @@ fn memo_matches_unmemoized_and_isolates_contexts() {
 
     // Two distinct contexts over the same `&Ty` must produce distinct results.
     let shared_ty = Ty::Con(TyCon::Adt(TypeId(5)), vec![Ty::Var(0), Ty::Rigid(1)]);
-    let mut memo_a = QualMemo::for_ty(&shared_ty, &gen_map_a, None);
-    let mut memo_b = QualMemo::for_ty(&shared_ty, &gen_map_b, None);
-    let id_a = table_memo.intern_recorded_with_memo(&shared_ty, &mut memo_a).unwrap();
-    let id_b = table_memo.intern_recorded_with_memo(&shared_ty, &mut memo_b).unwrap();
+    let mut memo_a = table_memo.memo_for_ty(&shared_ty, &gen_map_a, None);
+    let mut memo_b = table_memo.memo_for_ty(&shared_ty, &gen_map_b, None);
+    let id_a = memo_a.intern_recorded(&shared_ty).unwrap();
+    let id_b = memo_b.intern_recorded(&shared_ty).unwrap();
     assert_ne!(id_a, id_b);
     assert_eq!(
         table_memo.decode(id_a),
@@ -1014,18 +1013,59 @@ fn memo_matches_unmemoized_and_isolates_contexts() {
 }
 
 #[test]
-#[should_panic(expected = "QualMemo used with a different parameter map or declaration arguments")]
-fn memo_rejects_mismatched_context() {
-    let table = IdTable::new();
-    let mut gen_map_a = HashMap::new();
-    gen_map_a.insert(Ty::Var(0), 0);
-    let mut gen_map_b = HashMap::new();
-    gen_map_b.insert(Ty::Var(0), 1);
+fn memos_on_separate_tables_stay_independent() {
+    let table_a = IdTable::new();
+    let table_b = IdTable::new();
+    // Seed table_a with an extra entry so identical types receive different handles.
+    let _ = table_a.intern_identity(&Ty::bool()).unwrap();
 
-    let shared_ty = Ty::array(Ty::Var(0));
-    let mut memo_a = QualMemo::for_ty(&shared_ty, &gen_map_a, None);
-    let _ = table.intern_recorded_opt(&shared_ty, &gen_map_a, None, Some(&mut memo_a)).unwrap();
-    let _ = table.intern_recorded_opt(&shared_ty, &gen_map_b, None, Some(&mut memo_a));
+    let empty = HashMap::new();
+    let ty = Ty::array(Ty::int());
+    let mut memo_a = table_a.memo_for_ty(&ty, &empty, None);
+    let mut memo_b = table_b.memo_for_ty(&ty, &empty, None);
+    let id_a = memo_a.intern_recorded(&ty).unwrap();
+    let id_b = memo_b.intern_recorded(&ty).unwrap();
+    assert_eq!(table_a.decode(id_a), ty);
+    assert_eq!(table_b.decode(id_b), ty);
+    assert_ne!(id_a.raw_index(), id_b.raw_index());
+}
+
+#[test]
+fn list_subslice_out_of_bounds_returns_error() {
+    let table = IdTable::new();
+    let g0 = table.intern_gen(0).unwrap();
+    let g1 = table.intern_gen(1).unwrap();
+    let list = table.intern_list(&[g0, g1]).unwrap();
+
+    let err_rev = table.list_subslice(list, 2, 1).unwrap_err();
+    assert_eq!(err_rev, IdError::OutOfBounds);
+    assert_ne!(err_rev, IdError::TooLarge);
+
+    let err_end = table.list_subslice(list, 0, 3).unwrap_err();
+    assert_eq!(err_end, IdError::OutOfBounds);
+
+    let err_empty = table.list_subslice(IdList::EMPTY, 0, 1).unwrap_err();
+    assert_eq!(err_empty, IdError::OutOfBounds);
+    assert_eq!(table.list_subslice(IdList::EMPTY, 0, 0).unwrap(), IdList::EMPTY);
+}
+
+#[test]
+fn list_concat_prefix_and_tail_out_of_bounds_returns_error() {
+    let table = IdTable::new();
+    let g0 = table.intern_gen(0).unwrap();
+    let g1 = table.intern_gen(1).unwrap();
+    let list = table.intern_list(&[g0, g1]).unwrap();
+
+    let err_past = table.list_concat_prefix_and_tail(&[g0], list, 3).unwrap_err();
+    assert_eq!(err_past, IdError::OutOfBounds);
+    assert_ne!(err_past, IdError::TooLarge);
+
+    let err_empty = table.list_concat_prefix_and_tail(&[], IdList::EMPTY, 1).unwrap_err();
+    assert_eq!(err_empty, IdError::OutOfBounds);
+
+    // Exact end offset `tail_start == len` is valid and returns just the prefix.
+    let exact_end = table.list_concat_prefix_and_tail(&[g0], list, 2).unwrap();
+    assert_eq!(table.decode_list(exact_end), vec![Ty::Gen(0)]);
 }
 
 #[test]
@@ -1124,10 +1164,10 @@ fn depth_100k_every_position() {
             deep = Ty::array(deep);
         }
         let id = table.intern_identity(&deep).unwrap();
-        let mut memo = QualMemo::for_ty(&deep, &empty_map, None);
-        assert_eq!(id, table.intern_recorded_with_memo(&deep, &mut memo).unwrap());
+        let mut memo = table.memo_for_ty(&deep, &empty_map, None);
+        assert_eq!(id, memo.intern_recorded(&deep).unwrap());
         let list = table.intern_list(&[id]).unwrap();
-        let inst = SubstSession::new(&env).instantiate_list(&table, list).unwrap();
+        let inst = table.subst_session(&env).instantiate_list(list).unwrap();
         let decoded = table.decode(table.list_get(inst, 0).unwrap());
         let mut cur = &decoded;
         let mut count = 0usize;
@@ -1150,7 +1190,7 @@ fn depth_100k_every_position() {
         }
         let id = table.intern_identity(&deep).unwrap();
         let list = table.intern_list(&[id]).unwrap();
-        let inst = SubstSession::new(&env).instantiate_list(&table, list).unwrap();
+        let inst = table.subst_session(&env).instantiate_list(list).unwrap();
         let decoded = table.decode(table.list_get(inst, 0).unwrap());
         let mut cur = &decoded;
         let mut count = 0usize;
@@ -1172,7 +1212,7 @@ fn depth_100k_every_position() {
         }
         let id = table.intern_identity(&deep).unwrap();
         let list = table.intern_list(&[id]).unwrap();
-        let inst = SubstSession::new(&env).instantiate_list(&table, list).unwrap();
+        let inst = table.subst_session(&env).instantiate_list(list).unwrap();
         let decoded = table.decode(table.list_get(inst, 0).unwrap());
         let mut cur = &decoded;
         let mut count = 0usize;
@@ -1194,7 +1234,7 @@ fn depth_100k_every_position() {
         }
         let id = table.intern_identity(&deep).unwrap();
         let list = table.intern_list(&[id]).unwrap();
-        let inst = SubstSession::new(&env).instantiate_list(&table, list).unwrap();
+        let inst = table.subst_session(&env).instantiate_list(list).unwrap();
         let decoded = table.decode(table.list_get(inst, 0).unwrap());
         let mut cur = &decoded;
         let mut count = 0usize;
@@ -1220,7 +1260,7 @@ fn depth_100k_every_position() {
         }
         let id = table.intern_identity(&deep).unwrap();
         let list = table.intern_list(&[id]).unwrap();
-        let inst = SubstSession::new(&env).instantiate_list(&table, list).unwrap();
+        let inst = table.subst_session(&env).instantiate_list(list).unwrap();
         let decoded = table.decode(table.list_get(inst, 0).unwrap());
         let mut cur = &decoded;
         let mut count = 0usize;
@@ -1245,7 +1285,7 @@ fn depth_100k_every_position() {
         }
         let id = table.intern_identity(&deep).unwrap();
         let list = table.intern_list(&[id]).unwrap();
-        let inst = SubstSession::new(&env).instantiate_list(&table, list).unwrap();
+        let inst = table.subst_session(&env).instantiate_list(list).unwrap();
         let decoded = table.decode(table.list_get(inst, 0).unwrap());
         let mut cur = &decoded;
         let mut count = 0usize;
@@ -1293,7 +1333,7 @@ fn cap_exhaustion_returns_too_large_cleanly() {
         t_nodes.intern_gen(i).unwrap();
     }
     let err = t_nodes.intern_gen(4).unwrap_err();
-    assert_eq!(err.kind, "too_large");
+    assert_eq!(err, IdError::TooLarge);
     // Prior entries remain intact and lookup hits still succeed.
     assert_eq!(t_nodes.decode(t_nodes.intern_gen(2).unwrap()), Ty::Gen(2));
 
@@ -1305,7 +1345,7 @@ fn cap_exhaustion_returns_too_large_cleanly() {
     let l1 = t_lists.intern_list(&[g0]).unwrap();
     let _l2 = t_lists.intern_list(&[g1]).unwrap();
     let err = t_lists.intern_list(&[g2]).unwrap_err();
-    assert_eq!(err.kind, "too_large");
+    assert_eq!(err, IdError::TooLarge);
     assert_eq!(t_lists.intern_list(&[g0]).unwrap(), l1);
     assert_eq!(t_lists.intern_list(&[]).unwrap(), IdList::EMPTY);
 
@@ -1314,7 +1354,7 @@ fn cap_exhaustion_returns_too_large_cleanly() {
     let a = t_pool.intern_gen(0).unwrap();
     t_pool.intern_list(&[a, a, a]).unwrap();
     let err = t_pool.intern_list(&[a, a]).unwrap_err();
-    assert_eq!(err.kind, "too_large");
+    assert_eq!(err, IdError::TooLarge);
 
     // Field name cap
     let t_fields = IdTable::with_cap(2);
@@ -1328,7 +1368,7 @@ fn cap_exhaustion_returns_too_large_cleanly() {
         )),
     );
     let err = t_fields.intern_identity(&r).unwrap_err();
-    assert_eq!(err.kind, "too_large");
+    assert_eq!(err, IdError::TooLarge);
 
     // Field pool cap (single field name `.a`, 5 entries exceed cap 4)
     let t_fpool = IdTable::with_cap(4);
@@ -1337,7 +1377,7 @@ fn cap_exhaustion_returns_too_large_cleanly() {
         r_pool = Ty::RowExt(".a".into(), vec![], Box::new(r_pool));
     }
     let err = t_fpool.intern_identity(&r_pool).unwrap_err();
-    assert_eq!(err.kind, "too_large");
+    assert_eq!(err, IdError::TooLarge);
 
     // Field list cap: fill all 4 field-list slots using 4 field names (empty args),
     // then build a 5th distinct field list reusing existing names to hit `field_spans` cap.
@@ -1351,7 +1391,7 @@ fn cap_exhaustion_returns_too_large_cleanly() {
     let err_node = t_flists
         .intern_identity(&Ty::RowExt(".d".into(), vec![], Box::new(Ty::RowEmpty)))
         .unwrap_err();
-    assert_eq!(err_node.kind, "too_large");
+    assert_eq!(err_node, IdError::TooLarge);
     assert_eq!(t_flists.stats().field_lists, 4);
     // 5th distinct field list reuses `.a` and `.b` and hits the field-list cap directly.
     let err_fl = t_flists
@@ -1361,7 +1401,7 @@ fn cap_exhaustion_returns_too_large_cleanly() {
             Box::new(Ty::RowExt(".b".into(), vec![], Box::new(Ty::RowEmpty))),
         ))
         .unwrap_err();
-    assert_eq!(err_fl.kind, "too_large");
+    assert_eq!(err_fl, IdError::TooLarge);
     assert_eq!(t_flists.stats().field_lists, 4);
 }
 
@@ -1499,7 +1539,7 @@ fn searching_shared_erased_effect_dag_visits_each_node_once() {
 
     let int_id = table.intern_identity(&Ty::int()).unwrap();
     let env = HashMap::from([(63u32, int_id)]);
-    let out = SubstSession::new(&env).instantiate_list(&table, list).unwrap();
+    let out = table.subst_session(&env).instantiate_list(list).unwrap();
     assert_eq!(out, list);
 }
 
@@ -1662,8 +1702,8 @@ fn measure_kept_and_peak_bytes_report() {
         for arg in &arg_tys {
             let arg_id = table.intern_identity(arg).unwrap();
             let env = HashMap::from([(0u32, arg_id)]);
-            let mut sess = SubstSession::new(&env);
-            let _ = sess.instantiate_list(&table, base_list).unwrap();
+            let mut sess = table.subst_session(&env);
+            let _ = sess.instantiate_list(base_list).unwrap();
         }
         let st = table.stats();
         let ml = count.live();
@@ -1695,8 +1735,8 @@ fn measure_kept_and_peak_bytes_report() {
         for &a in &arg_ids {
             for &b in &arg_ids {
                 let env = HashMap::from([(0u32, a), (1u32, b)]);
-                let mut sess = SubstSession::new(&env);
-                let _ = sess.instantiate_list(&table, base_list).unwrap();
+                let mut sess = table.subst_session(&env);
+                let _ = sess.instantiate_list(base_list).unwrap();
             }
         }
         let st = table.stats();

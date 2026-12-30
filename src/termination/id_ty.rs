@@ -19,6 +19,26 @@ use crate::types::{Ty, TyCon, FIELD_PREFIX};
 
 use super::Unsupported;
 
+/// Error returned by [`IdTable`] operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdError {
+    /// A table namespace or backing pool reached its entry cap.
+    TooLarge,
+    /// A requested list slice or tail offset lies outside the list bounds.
+    OutOfBounds,
+}
+
+impl IdError {
+    /// Convert into the termination pass's [`Unsupported`] record at line 1.
+    #[inline]
+    pub fn into_unsupported(self) -> Unsupported {
+        match self {
+            IdError::TooLarge => Unsupported::new("too_large", 1),
+            IdError::OutOfBounds => Unsupported::new("id_list_range", 1),
+        }
+    }
+}
+
 /// Sentinel stored in empty slots of open-addressed hash tables.
 const EMPTY_SLOT: u32 = u32::MAX;
 
@@ -288,16 +308,16 @@ impl OpenIndex {
         &mut self,
         next_len: usize,
         mut hash_existing: impl FnMut(u32) -> u64,
-    ) -> Result<(), Unsupported> {
+    ) -> Result<(), IdError> {
         let cur_cap = self.slots.len();
         let target_cap = if cur_cap == 0 {
             INITIAL_INDEX_CAP
         } else if next_len.saturating_mul(100) > cur_cap.saturating_mul(65) {
             let Some(doubled) = cur_cap.checked_mul(2) else {
-                return Err(Unsupported::new("too_large", 1));
+                return Err(IdError::TooLarge);
             };
             if doubled > u32::MAX as usize {
-                return Err(Unsupported::new("too_large", 1));
+                return Err(IdError::TooLarge);
             }
             doubled
         } else {
@@ -439,11 +459,11 @@ impl IdTableInner {
     }
 
     #[inline]
-    fn check_cap(&self, cur: usize, add: usize) -> Result<(), Unsupported> {
+    fn check_cap(&self, cur: usize, add: usize) -> Result<(), IdError> {
         let limit = self.cap as usize;
         match cur.checked_add(add) {
             Some(next) if next <= limit && next <= EMPTY_SLOT as usize => Ok(()),
-            _ => Err(Unsupported::new("too_large", 1)),
+            _ => Err(IdError::TooLarge),
         }
     }
 
@@ -684,7 +704,7 @@ impl IdTableInner {
         }
     }
 
-    fn intern_node(&mut self, node: IdNode) -> Result<IdTy, Unsupported> {
+    fn intern_node(&mut self, node: IdNode) -> Result<IdTy, IdError> {
         let hash = self.hash_node(&node);
         if let Some(idx) = self.node_index.lookup(hash, |i| *self.nodes.get(i as usize) == node) {
             return Ok(self.make_id(idx));
@@ -701,11 +721,11 @@ impl IdTableInner {
         Ok(self.make_id(id))
     }
 
-    fn intern_unit(&mut self) -> Result<IdTy, Unsupported> {
+    fn intern_unit(&mut self) -> Result<IdTy, IdError> {
         self.intern_node(IdNode::Con(TyCon::Unit, IdList::EMPTY))
     }
 
-    fn intern_list(&mut self, items: &[IdTy]) -> Result<IdList, Unsupported> {
+    fn intern_list(&mut self, items: &[IdTy]) -> Result<IdList, IdError> {
         if items.is_empty() {
             return Ok(IdList::EMPTY);
         }
@@ -751,7 +771,7 @@ impl IdTableInner {
         Ok(self.make_list(slot_idx))
     }
 
-    fn intern_field_name(&mut self, name: &str) -> Result<FieldSym, Unsupported> {
+    fn intern_field_name(&mut self, name: &str) -> Result<FieldSym, IdError> {
         let hash = self.hash_str(name);
         if let Some(idx) =
             self.field_name_index.lookup(hash, |i| self.field_names.get(i as usize).as_ref() == name)
@@ -770,7 +790,7 @@ impl IdTableInner {
         Ok(FieldSym(id))
     }
 
-    fn intern_field_list(&mut self, items: &[(FieldSym, IdList)]) -> Result<FieldList, Unsupported> {
+    fn intern_field_list(&mut self, items: &[(FieldSym, IdList)]) -> Result<FieldList, IdError> {
         debug_assert!(!items.is_empty());
         let hash = self.hash_field_slice(items);
         if let Some(idx) = self.field_list_index.lookup(hash, |i| self.field_list_eq_slice(i, items))
@@ -805,17 +825,17 @@ impl IdTableInner {
         &mut self,
         root: &'b Ty,
         rec_env: Option<(&'c HashMap<Ty, u32>, Option<IdList>)>,
-        mut memo: Option<&mut QualMemo<'b, 'c>>,
-    ) -> Result<IdTy, Unsupported> {
+        mut memo: Option<&mut HashMap<*const Ty, IdTy>>,
+    ) -> Result<IdTy, IdError> {
         // Fast path for flat leaves and nullary constructors without allocating stacks.
         if let Some(m) = memo.as_deref() {
-            if let Some(id) = m.get(root) {
+            if let Some(&id) = m.get(&(root as *const Ty)) {
                 return Ok(id);
             }
         }
         if let Some(id) = self.try_intern_shallow_norm(root, rec_env)? {
             if let Some(m) = memo.as_deref_mut() {
-                m.insert(root, id);
+                m.insert(root as *const Ty, id);
             }
             return Ok(id);
         }
@@ -862,7 +882,7 @@ impl IdTableInner {
                 Frame::Enter(ty, mode) => {
                     if mode == Mode::Norm {
                         if let Some(m) = memo.as_deref() {
-                            if let Some(id) = m.get(ty) {
+                            if let Some(&id) = m.get(&(ty as *const Ty)) {
                                 vals.push(id);
                                 continue;
                             }
@@ -881,7 +901,7 @@ impl IdTableInner {
                                     let id = self.intern_node(IdNode::Gen(i))?;
                                     if mode == Mode::Norm {
                                         if let Some(m) = memo.as_deref_mut() {
-                                            m.insert(ty, id);
+                                            m.insert(ty as *const Ty, id);
                                         }
                                     }
                                     vals.push(id);
@@ -914,7 +934,7 @@ impl IdTableInner {
                             let id = self.intern_node(IdNode::Var(*v))?;
                             if mode == Mode::Norm {
                                 if let Some(m) = memo.as_deref_mut() {
-                                    m.insert(ty, id);
+                                    m.insert(ty as *const Ty, id);
                                 }
                             }
                             vals.push(id);
@@ -923,7 +943,7 @@ impl IdTableInner {
                             let id = self.intern_node(IdNode::Rigid(*r))?;
                             if mode == Mode::Norm {
                                 if let Some(m) = memo.as_deref_mut() {
-                                    m.insert(ty, id);
+                                    m.insert(ty as *const Ty, id);
                                 }
                             }
                             vals.push(id);
@@ -932,7 +952,7 @@ impl IdTableInner {
                             let id = self.intern_node(IdNode::Gen(*g))?;
                             if mode == Mode::Norm {
                                 if let Some(m) = memo.as_deref_mut() {
-                                    m.insert(ty, id);
+                                    m.insert(ty as *const Ty, id);
                                 }
                             }
                             vals.push(id);
@@ -941,7 +961,7 @@ impl IdTableInner {
                             let id = self.intern_node(IdNode::RowEmpty)?;
                             if mode == Mode::Norm {
                                 if let Some(m) = memo.as_deref_mut() {
-                                    m.insert(ty, id);
+                                    m.insert(ty as *const Ty, id);
                                 }
                             }
                             vals.push(id);
@@ -950,7 +970,7 @@ impl IdTableInner {
                             let id = self.intern_node(IdNode::Error)?;
                             if mode == Mode::Norm {
                                 if let Some(m) = memo.as_deref_mut() {
-                                    m.insert(ty, id);
+                                    m.insert(ty as *const Ty, id);
                                 }
                             }
                             vals.push(id);
@@ -958,7 +978,7 @@ impl IdTableInner {
                         Ty::Tuple(ts) if ts.is_empty() && mode == Mode::Norm => {
                             let id = self.intern_unit()?;
                             if let Some(m) = memo.as_deref_mut() {
-                                m.insert(ty, id);
+                                m.insert(ty as *const Ty, id);
                             }
                             vals.push(id);
                         }
@@ -1059,7 +1079,7 @@ impl IdTableInner {
                     let id = self.intern_node(IdNode::Con(con, list))?;
                     if mode == Mode::Norm {
                         if let Some(m) = memo.as_deref_mut() {
-                            m.insert(src, id);
+                            m.insert(src as *const Ty, id);
                         }
                     }
                     vals.push(id);
@@ -1071,7 +1091,7 @@ impl IdTableInner {
                     let id = self.intern_node(IdNode::Tuple(list))?;
                     if mode == Mode::Norm {
                         if let Some(m) = memo.as_deref_mut() {
-                            m.insert(src, id);
+                            m.insert(src as *const Ty, id);
                         }
                     }
                     vals.push(id);
@@ -1091,7 +1111,7 @@ impl IdTableInner {
                     let id = self.intern_node(node)?;
                     if mode == Mode::Norm {
                         if let Some(m) = memo.as_deref_mut() {
-                            m.insert(src, id);
+                            m.insert(src as *const Ty, id);
                         }
                     }
                     vals.push(id);
@@ -1101,7 +1121,7 @@ impl IdTableInner {
                     let id = self.intern_node(IdNode::Record(row))?;
                     if mode == Mode::Norm {
                         if let Some(m) = memo.as_deref_mut() {
-                            m.insert(src, id);
+                            m.insert(src as *const Ty, id);
                         }
                     }
                     vals.push(id);
@@ -1148,7 +1168,7 @@ impl IdTableInner {
                         self.intern_node(IdNode::RecordRow { fields: fl, tail: effective_tail })?
                     };
                     if let Some(m) = memo.as_deref_mut() {
-                        m.insert(src, id);
+                        m.insert(src as *const Ty, id);
                     }
                     vals.push(id);
                 }
@@ -1193,7 +1213,7 @@ impl IdTableInner {
         &mut self,
         ty: &Ty,
         rec_env: Option<(&HashMap<Ty, u32>, Option<IdList>)>,
-    ) -> Result<Option<IdTy>, Unsupported> {
+    ) -> Result<Option<IdTy>, IdError> {
         if let Some((gen_map, decl_args)) = rec_env {
             let param_idx = match ty {
                 Ty::Gen(i) => Some(*i),
@@ -1239,7 +1259,7 @@ impl IdTableInner {
 
     /// Normalize an existing [`IdTy`] iteratively to its canonical identity form,
     /// visiting each shared identity at most once.
-    fn normalize_id_iter(&mut self, root: IdTy) -> Result<IdTy, Unsupported> {
+    fn normalize_id_iter(&mut self, root: IdTy) -> Result<IdTy, IdError> {
         if !self.node_non_normal(root) {
             return Ok(root);
         }
@@ -1251,7 +1271,7 @@ impl IdTableInner {
         &mut self,
         root: IdTy,
         memo: &mut HashMap<IdTy, IdTy>,
-    ) -> Result<IdTy, Unsupported> {
+    ) -> Result<IdTy, IdError> {
         if !self.node_non_normal(root) {
             return Ok(root);
         }
@@ -1409,7 +1429,7 @@ impl IdTableInner {
         Ok(vals.pop().unwrap())
     }
 
-    fn normalize_list_iter(&mut self, list: IdList) -> Result<IdList, Unsupported> {
+    fn normalize_list_iter(&mut self, list: IdList) -> Result<IdList, IdError> {
         if !self.list_non_normal(list) {
             return Ok(list);
         }
@@ -1566,13 +1586,13 @@ impl IdTable {
 
     /// Intern the canonical identity of `ty` (effects erased from function
     /// types, `()` as `Unit`, record fields kept and stably sorted by label).
-    pub fn intern_identity(&self, ty: &Ty) -> Result<IdTy, Unsupported> {
+    pub fn intern_identity(&self, ty: &Ty) -> Result<IdTy, IdError> {
         self.0.borrow_mut().intern_ty_iter(ty, None, None)
     }
 
     /// Intern each element of `tys` with [`Self::intern_identity`] and return
     /// their [`IdList`].
-    pub fn intern_identity_list(&self, tys: &[Ty]) -> Result<IdList, Unsupported> {
+    pub fn intern_identity_list(&self, tys: &[Ty]) -> Result<IdList, IdError> {
         let mut inner = self.0.borrow_mut();
         if tys.is_empty() {
             return Ok(IdList::EMPTY);
@@ -1591,56 +1611,67 @@ impl IdTable {
         ty: &Ty,
         gen_map: &HashMap<Ty, u32>,
         decl_args: Option<IdList>,
-    ) -> Result<IdTy, Unsupported> {
+    ) -> Result<IdTy, IdError> {
         self.0.borrow_mut().intern_ty_iter(ty, Some((gen_map, decl_args)), None)
     }
 
-    /// Intern the recorded identity of `ty` using a scoped [`QualMemo`] bound
-    /// to both `ty`'s borrow lifetime `'b` and one fixed context `'c`.
-    pub fn intern_recorded_with_memo<'b, 'c>(
-        &self,
-        ty: &'b Ty,
-        memo: &mut QualMemo<'b, 'c>,
-    ) -> Result<IdTy, Unsupported> {
-        let env = (memo.gen_map, memo.decl_args);
-        self.0.borrow_mut().intern_ty_iter(ty, Some(env), Some(memo))
-    }
-
-    /// Intern the recorded identity of `ty` with an optional scoped [`QualMemo`],
-    /// verifying that any supplied memo belongs to the exact same context.
-    pub fn intern_recorded_opt<'b, 'c>(
-        &self,
-        ty: &'b Ty,
+    /// Open a scoped address memo tied to this table, the lifetime of `root`,
+    /// and one fixed `(gen_map, decl_args)` context.
+    pub fn memo_for_ty<'t, 'b, 'c>(
+        &'t self,
+        _root: &'b Ty,
         gen_map: &'c HashMap<Ty, u32>,
         decl_args: Option<IdList>,
-        memo: Option<&mut QualMemo<'b, 'c>>,
-    ) -> Result<IdTy, Unsupported> {
-        if let Some(m) = memo.as_deref() {
-            assert!(
-                m.matches_context(gen_map, decl_args),
-                "QualMemo used with a different parameter map or declaration arguments"
-            );
+    ) -> QualMemo<'t, 'b, 'c> {
+        QualMemo { table: self, gen_map, decl_args, map: HashMap::new(), _pin: PhantomData }
+    }
+
+    /// Open a scoped address memo tied to this table, the lifetime of `roots`,
+    /// and one fixed `(gen_map, decl_args)` context.
+    pub fn memo_for_slice<'t, 'b, 'c>(
+        &'t self,
+        _roots: &'b [Ty],
+        gen_map: &'c HashMap<Ty, u32>,
+        decl_args: Option<IdList>,
+    ) -> QualMemo<'t, 'b, 'c> {
+        QualMemo { table: self, gen_map, decl_args, map: HashMap::new(), _pin: PhantomData }
+    }
+
+    /// Open a per-copy simultaneous substitution session tied to this table and
+    /// parameter map `env`.
+    pub fn subst_session<'t, 'e>(&'t self, env: &'e HashMap<u32, IdTy>) -> SubstSession<'t, 'e> {
+        let mut env_mask = 0u64;
+        for &idx in env.keys() {
+            env_mask |= 1u64 << idx.min(63);
         }
-        self.0.borrow_mut().intern_ty_iter(ty, Some((gen_map, decl_args)), memo)
+        SubstSession {
+            table: self,
+            env,
+            env_mask,
+            norm_memo: HashMap::new(),
+            raw_memo: HashMap::new(),
+            list_memo: HashMap::new(),
+            scratch: Vec::new(),
+        }
     }
 
     /// Intern a slice of already-interned [`IdTy`] handles.
-    pub fn intern_list(&self, items: &[IdTy]) -> Result<IdList, Unsupported> {
+    pub fn intern_list(&self, items: &[IdTy]) -> Result<IdList, IdError> {
         self.0.borrow_mut().intern_list(items)
     }
 
     /// Intern `Ty::Gen(idx)`.
-    pub fn intern_gen(&self, idx: u32) -> Result<IdTy, Unsupported> {
+    pub fn intern_gen(&self, idx: u32) -> Result<IdTy, IdError> {
         self.0.borrow_mut().intern_node(IdNode::Gen(idx))
     }
 
     /// Intern `Ty::unit()` (`TyCon::Unit` with empty argument list).
-    pub fn intern_unit(&self) -> Result<IdTy, Unsupported> {
+    pub fn intern_unit(&self) -> Result<IdTy, IdError> {
         self.0.borrow_mut().intern_unit()
     }
 
     /// Intern the list `[Gen(0), ..., Gen(count - 1)]`.
-    pub fn intern_gen_range(&self, count: u32) -> Result<IdList, Unsupported> {
+    pub fn intern_gen_range(&self, count: u32) -> Result<IdList, IdError> {
         let mut inner = self.0.borrow_mut();
         if count == 0 {
             return Ok(IdList::EMPTY);
@@ -1652,16 +1683,19 @@ impl IdTable {
         inner.intern_list(&ids)
     }
 
-    /// Intern a sub-range `start..end` of `list`.
+    /// Intern a sub-range `start..end` of `list`, returning [`IdError::OutOfBounds`]
+    /// if `start > end` or `end > list_len(list)`.
     pub fn list_subslice(
         &self,
         list: IdList,
         start: usize,
         end: usize,
-    ) -> Result<IdList, Unsupported> {
+    ) -> Result<IdList, IdError> {
         let mut inner = self.0.borrow_mut();
         let len = inner.list_len(list);
-        assert!(start <= end && end <= len, "list_subslice range out of bounds");
+        if start > end || end > len {
+            return Err(IdError::OutOfBounds);
+        }
         if start == 0 && end == len {
             return Ok(list);
         }
@@ -1676,7 +1710,7 @@ impl IdTable {
     }
 
     /// Intern `prefix` followed by `suffix`.
-    pub fn list_concat(&self, prefix: IdList, suffix: &[IdTy]) -> Result<IdList, Unsupported> {
+    pub fn list_concat(&self, prefix: IdList, suffix: &[IdTy]) -> Result<IdList, IdError> {
         if suffix.is_empty() {
             return Ok(prefix);
         }
@@ -1690,20 +1724,23 @@ impl IdTable {
         inner.intern_list(&buf)
     }
 
-    /// Intern `prefix` followed by `tail[tail_start..]`.
+    /// Intern `prefix` followed by `tail[tail_start..]`, returning
+    /// [`IdError::OutOfBounds`] if `tail_start > list_len(tail)`.
     pub fn list_concat_prefix_and_tail(
         &self,
         prefix: &[IdTy],
         tail: IdList,
         tail_start: usize,
-    ) -> Result<IdList, Unsupported> {
+    ) -> Result<IdList, IdError> {
         let mut inner = self.0.borrow_mut();
         let tlen = inner.list_len(tail);
-        let rem = tlen.saturating_sub(tail_start);
+        if tail_start > tlen {
+            return Err(IdError::OutOfBounds);
+        }
         if prefix.is_empty() && tail_start == 0 {
             return Ok(tail);
         }
-        let mut buf = Vec::with_capacity(prefix.len() + rem);
+        let mut buf = Vec::with_capacity(prefix.len() + (tlen - tail_start));
         buf.extend_from_slice(prefix);
         for i in tail_start..tlen {
             buf.push(inner.list_get(tail, i).unwrap());
@@ -1989,51 +2026,30 @@ impl IdTable {
     }
 }
 
-/// Scoped address memo for [`IdTable::intern_recorded_with_memo`].
-///
-/// Ties cached `&'b Ty` node addresses to a single immutable borrow `'b` and a
-/// single fixed `(gen_map, decl_args)` context `'c`. Entries can only be
-/// inserted via `&'b Ty` references and cannot outlive `'b` or cross contexts.
-pub struct QualMemo<'b, 'c> {
+/// Scoped address memo tied to one [`IdTable`], one immutable type borrow `'b`,
+/// and one fixed `(gen_map, decl_args)` context `'c`.
+pub struct QualMemo<'t, 'b, 'c> {
+    table: &'t IdTable,
     gen_map: &'c HashMap<Ty, u32>,
     decl_args: Option<IdList>,
     map: HashMap<*const Ty, IdTy>,
     _pin: PhantomData<&'b Ty>,
 }
 
-impl<'b, 'c> QualMemo<'b, 'c> {
-    /// Open a scoped memo bound to the lifetime of `root` and one fixed context.
-    pub fn for_ty(
-        _root: &'b Ty,
-        gen_map: &'c HashMap<Ty, u32>,
-        decl_args: Option<IdList>,
-    ) -> Self {
-        Self { gen_map, decl_args, map: HashMap::new(), _pin: PhantomData }
-    }
-
-    /// Open a scoped memo bound to the lifetime of `roots` and one fixed context.
-    pub fn for_slice(
-        _roots: &'b [Ty],
-        gen_map: &'c HashMap<Ty, u32>,
-        decl_args: Option<IdList>,
-    ) -> Self {
-        Self { gen_map, decl_args, map: HashMap::new(), _pin: PhantomData }
+impl<'t, 'b, 'c> QualMemo<'t, 'b, 'c> {
+    /// Intern the recorded identity of `ty` in this memo's owning table and
+    /// fixed context, reusing cached entries for addresses within `'b`.
+    pub fn intern_recorded(&mut self, ty: &'b Ty) -> Result<IdTy, IdError> {
+        self.table
+            .0
+            .borrow_mut()
+            .intern_ty_iter(ty, Some((self.gen_map, self.decl_args)), Some(&mut self.map))
     }
 
     /// Look up a cached identity for `ty` inside this memo's borrow scope.
     #[inline]
     pub fn get(&self, ty: &'b Ty) -> Option<IdTy> {
         self.map.get(&(ty as *const Ty)).copied()
-    }
-
-    #[inline]
-    fn insert(&mut self, ty: &'b Ty, id: IdTy) {
-        self.map.insert(ty as *const Ty, id);
-    }
-
-    #[inline]
-    fn matches_context(&self, gen_map: &HashMap<Ty, u32>, decl_args: Option<IdList>) -> bool {
-        std::ptr::eq(self.gen_map, gen_map) && self.decl_args == decl_args
     }
 
     /// Parameter map bound to this memo.
@@ -2061,13 +2077,15 @@ impl<'b, 'c> QualMemo<'b, 'c> {
     }
 }
 
-/// Per-copy simultaneous substitution session over one parameter map `env`.
+/// Per-copy simultaneous substitution session tied to one [`IdTable`] and one
+/// parameter map `env`.
 ///
 /// Caches substituted nodes and lists for the duration of one logical copy and
 /// drops them once the copy ends. Uses a 64-bit conservative parameter skip
 /// mask where bits `0..62` track `Gen(0)..Gen(62)` and bit `63` tracks any
 /// `Gen(i)` with `i >= 63` (always scanned when both subtree and `env` set it).
-pub struct SubstSession<'e> {
+pub struct SubstSession<'t, 'e> {
+    table: &'t IdTable,
     env: &'e HashMap<u32, IdTy>,
     env_mask: u64,
     norm_memo: HashMap<IdTy, (IdTy, bool)>,
@@ -2076,23 +2094,7 @@ pub struct SubstSession<'e> {
     scratch: Vec<IdTy>,
 }
 
-impl<'e> SubstSession<'e> {
-    /// Start a fresh substitution session for `env`.
-    pub fn new(env: &'e HashMap<u32, IdTy>) -> Self {
-        let mut env_mask = 0u64;
-        for &idx in env.keys() {
-            env_mask |= 1u64 << idx.min(63);
-        }
-        Self {
-            env,
-            env_mask,
-            norm_memo: HashMap::new(),
-            raw_memo: HashMap::new(),
-            list_memo: HashMap::new(),
-            scratch: Vec::new(),
-        }
-    }
-
+impl<'t, 'e> SubstSession<'t, 'e> {
     /// Precomputed 64-bit parameter mask for `env`.
     #[inline]
     pub fn env_mask(&self) -> u64 {
@@ -2107,15 +2109,11 @@ impl<'e> SubstSession<'e> {
 
     /// Simultaneously substitute `env` into `list`. Returns `list` unchanged
     /// when no `Gen(i)` in `list` is present in `env`.
-    pub fn instantiate_list(
-        &mut self,
-        table: &IdTable,
-        list: IdList,
-    ) -> Result<IdList, Unsupported> {
+    pub fn instantiate_list(&mut self, list: IdList) -> Result<IdList, IdError> {
         if self.env.is_empty() || list.is_empty() {
             return Ok(list);
         }
-        let mut inner = table.0.borrow_mut();
+        let mut inner = self.table.0.borrow_mut();
         if (inner.list_gen_mask(list) & self.env_mask) == 0 {
             return Ok(list);
         }
@@ -2142,11 +2140,11 @@ impl<'e> SubstSession<'e> {
 
     /// Simultaneously substitute `env` into a single [`IdTy`]. Returns `id`
     /// unchanged when no `Gen(i)` in `id` is present in `env`.
-    pub fn instantiate_ty(&mut self, table: &IdTable, id: IdTy) -> Result<IdTy, Unsupported> {
+    pub fn instantiate_ty(&mut self, id: IdTy) -> Result<IdTy, IdError> {
         if self.env.is_empty() {
             return Ok(id);
         }
-        let mut inner = table.0.borrow_mut();
+        let mut inner = self.table.0.borrow_mut();
         if (inner.node_gen_mask(id) & self.env_mask) == 0 {
             return Ok(id);
         }
@@ -2283,7 +2281,7 @@ impl<'e> SubstSession<'e> {
         inner: &mut IdTableInner,
         root: IdTy,
         root_mode: Mode,
-    ) -> Result<(IdTy, bool), Unsupported> {
+    ) -> Result<(IdTy, bool), IdError> {
         enum Frame {
             Enter(IdTy, Mode),
             BuildCon {
