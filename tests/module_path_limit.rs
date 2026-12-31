@@ -568,3 +568,97 @@ fn kiface_template_module_path_limit_counts_utf8_bytes() {
     ok.templates[0].module = at_utf8;
     assert!(Kiface::decode(&ok.encode()).is_ok());
 }
+
+#[test]
+fn use_missing_item_under_module_with_pkg_private_reexport_prefix() {
+    let ws = TempDir::new("pkg-priv-prefix");
+    let dep_dir = ws.path().join("dep");
+    write_file(&dep_dir, "ker.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n");
+    write_file(&dep_dir, "src/lib.ker", "pub(pkg) use dep::a\n");
+    write_file(&dep_dir, "src/a.ker", "pub fn other() -> Int { 1 }\n");
+
+    let app_manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n";
+
+    // At 256 bytes: dep::a::(248 x's) -> E_UNKNOWN_MODULE with the byte-length message.
+    let x248 = "x".repeat(248);
+    let path_256 = format!("dep::a::{x248}");
+    assert_eq!(path_256.len(), LIMIT + 1);
+    let app_256 = ws.path().join("app256");
+    write_file(&app_256, "ker.toml", app_manifest);
+    write_file(&app_256, "src/lib.ker", &format!("use dep\nuse {path_256}\n"));
+    let mut coord = BuildCoordinator::new(&ws.path().join("target_256"));
+    let (_, c256, _) = coord.check_root(&app_256).unwrap();
+    assert_eq!(c256.diagnostics.len(), 1, "{}", c256.render());
+    let d = &c256.diagnostics[0];
+    assert_eq!(d.code, "E_UNKNOWN_MODULE");
+    assert_eq!(d.message, OVER_MSG_256);
+    assert_eq!(d.span, Span::new(8, 8 + 4 + path_256.len()));
+
+    // At 255 bytes: dep::a::(247 x's) -> E_UNKNOWN_IMPORT naming the missing item.
+    let x247 = "x".repeat(247);
+    let path_255 = format!("dep::a::{x247}");
+    assert_eq!(path_255.len(), LIMIT);
+    let app_255 = ws.path().join("app255");
+    write_file(&app_255, "ker.toml", app_manifest);
+    write_file(&app_255, "src/lib.ker", &format!("use dep\nuse {path_255}\n"));
+    let mut coord = BuildCoordinator::new(&ws.path().join("target_255"));
+    let (_, c255, _) = coord.check_root(&app_255).unwrap();
+    assert_eq!(c255.diagnostics.len(), 1, "{}", c255.render());
+    let d = &c255.diagnostics[0];
+    assert_eq!(d.code, "E_UNKNOWN_IMPORT");
+    assert!(d.message.contains("has no public item named"), "{}", d.message);
+    assert_eq!(d.span, Span::new(8, 8 + 4 + path_255.len()));
+}
+
+#[test]
+fn use_over_limit_braced_and_deeper_through_pkg_private_step() {
+    let ws = TempDir::new("pkg-priv-step");
+    let dep_dir = ws.path().join("dep");
+    write_file(&dep_dir, "ker.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n");
+    write_file(&dep_dir, "src/lib.ker", "pub(pkg) use dep::a\n");
+    write_file(&dep_dir, "src/a.ker", "pub fn other() -> Int { 1 }\n");
+
+    let app_manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n";
+    let x248 = "x".repeat(248);
+
+    // Braced form: use dep::a::X::{y} -> E_UNKNOWN_MODULE with pkg_private message for `a` in `dep`.
+    let app_braced = ws.path().join("app_braced");
+    write_file(&app_braced, "ker.toml", app_manifest);
+    write_file(&app_braced, "src/lib.ker", &format!("use dep\nuse dep::a::{x248}::{{y}}\n"));
+    let mut coord = BuildCoordinator::new(&ws.path().join("target_braced"));
+    let (_, c_braced, _) = coord.check_root(&app_braced).unwrap();
+    assert_eq!(c_braced.diagnostics.len(), 1, "{}", c_braced.render());
+    let d = &c_braced.diagnostics[0];
+    assert_eq!(d.code, "E_UNKNOWN_MODULE");
+    assert!(d.message.contains("`a` in `dep` is `pub(pkg)`"), "{}", d.message);
+    assert!(!d.message.contains("bytes long"), "{}", d.message);
+
+    // Deeper form: use dep::a::X::y -> E_UNKNOWN_MODULE with pkg_private message for `a` in `dep`.
+    let app_deeper = ws.path().join("app_deeper");
+    write_file(&app_deeper, "ker.toml", app_manifest);
+    write_file(&app_deeper, "src/lib.ker", &format!("use dep\nuse dep::a::{x248}::y\n"));
+    let mut coord = BuildCoordinator::new(&ws.path().join("target_deeper"));
+    let (_, c_deeper, _) = coord.check_root(&app_deeper).unwrap();
+    assert_eq!(c_deeper.diagnostics.len(), 1, "{}", c_deeper.render());
+    let d = &c_deeper.diagnostics[0];
+    assert_eq!(d.code, "E_UNKNOWN_MODULE");
+    assert!(d.message.contains("`a` in `dep` is `pub(pkg)`"), "{}", d.message);
+    assert!(!d.message.contains("bytes long"), "{}", d.message);
+}
+
+#[test]
+fn use_braced_missing_item_under_within_limit_module() {
+    let mod_path = make_path(&[], LIMIT - 5); // 250 bytes
+    let joined = mod_path.join("::");
+    assert!(joined.len() + 2 + "missing".len() > LIMIT);
+    let prefix = format!("use {joined}::{{ok, ");
+    let start = prefix.len();
+    let entry = format!("{prefix}missing}}\n");
+    let loader = driver::memory_loader(vec![(format!("{}.ker", mod_path.join("/")), "pub fn ok() -> Int { 1 }\n".into())]);
+    let c = driver::check(driver::load("entry.ker", &entry, &loader));
+    assert_eq!(c.diagnostics.len(), 1, "{}", c.render());
+    let d = &c.diagnostics[0];
+    assert_eq!(d.code, "E_UNKNOWN_IMPORT");
+    assert!(d.message.contains("has no public item named `missing`"), "{}", d.message);
+    assert_eq!(d.span, Span::new(start, start + "missing".len()));
+}
