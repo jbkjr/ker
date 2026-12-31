@@ -413,3 +413,110 @@ fn kiface_decode_template_module_path_limit() {
     let decoded = Kiface::decode(&sym.encode()).expect("SymbolId.module over 255 bytes must decode");
     assert_eq!(decoded.exports[0].id.module, long_sym_mod);
 }
+
+#[test]
+fn use_missing_item_under_existing_parent_over_limit() {
+    let a = "a".repeat(124);
+    let b = "b".repeat(124);
+    let parent_file = format!("{a}/{b}.ker");
+    let child_file = format!("{a}/{b}/item.ker");
+    let over_path = vec![a.clone(), b.clone(), "item".into()];
+    assert_eq!(over_path.join("::").len(), LIMIT + 1);
+    let over_entry = format!("use {}\n", over_path.join("::"));
+    let over_span = Span::new(0, 4 + LIMIT + 1);
+
+    // Without A/B/item.ker: one E_UNKNOWN_MODULE with the limit message; loader never asked for 256-byte path.
+    let asked_without: RefCell<Vec<Vec<String>>> = RefCell::new(Vec::new());
+    let inner_without = driver::memory_loader(vec![(parent_file.clone(), "pub fn other() -> Int { 1 }\n".into())]);
+    let loader_without = |p: &[String]| {
+        asked_without.borrow_mut().push(p.to_vec());
+        inner_without(p)
+    };
+    let c_without = driver::check(driver::load("entry.ker", &over_entry, &loader_without));
+    assert!(!asked_without.borrow().iter().any(|p| p == &over_path));
+    assert_eq!(c_without.diagnostics.len(), 1, "{}", c_without.render());
+    let d = &c_without.diagnostics[0];
+    assert_eq!(d.code, "E_UNKNOWN_MODULE");
+    assert_eq!(d.message, OVER_MSG_256);
+    assert_eq!(d.span, over_span);
+
+    // With A/B/item.ker present: same single E_UNKNOWN_MODULE; loader never asked for 256-byte path.
+    let asked_with: RefCell<Vec<Vec<String>>> = RefCell::new(Vec::new());
+    let inner_with = driver::memory_loader(vec![
+        (parent_file.clone(), "pub fn other() -> Int { 1 }\n".into()),
+        (child_file, "pub fn v() -> Int { 2 }\n".into()),
+    ]);
+    let loader_with = |p: &[String]| {
+        asked_with.borrow_mut().push(p.to_vec());
+        inner_with(p)
+    };
+    let c_with = driver::check(driver::load("entry.ker", &over_entry, &loader_with));
+    assert!(!asked_with.borrow().iter().any(|p| p == &over_path));
+    assert_eq!(c_with.diagnostics.len(), 1, "{}", c_with.render());
+    let d = &c_with.diagnostics[0];
+    assert_eq!(d.code, "E_UNKNOWN_MODULE");
+    assert_eq!(d.message, OVER_MSG_256);
+    assert_eq!(d.span, over_span);
+
+    // At 255 bytes (A::B::ite, missing item, no module): E_UNKNOWN_IMPORT naming `ite`.
+    let at_limit_path = [a.as_str(), b.as_str(), "ite"];
+    assert_eq!(at_limit_path.join("::").len(), LIMIT);
+    let at_limit_entry = format!("use {}\n", at_limit_path.join("::"));
+    let loader_ok = driver::memory_loader(vec![(parent_file, "pub fn other() -> Int { 1 }\n".into())]);
+    let c_ok = driver::check(driver::load("entry.ker", &at_limit_entry, &loader_ok));
+    assert_eq!(c_ok.diagnostics.len(), 1, "{}", c_ok.render());
+    let d = &c_ok.diagnostics[0];
+    assert_eq!(d.code, "E_UNKNOWN_IMPORT");
+    assert!(d.message.contains("has no public item named `ite`"), "{}", d.message);
+    assert_eq!(d.span, Span::new(0, 4 + LIMIT));
+}
+
+#[test]
+fn use_pkg_private_and_missing_item_over_limit() {
+    let ws = TempDir::new("pkg-priv-over");
+    let dep_dir = ws.path().join("dep");
+    let dep_mod = make_path(&["dep"], LIMIT - 3); // 252 bytes
+    let dep_sub = format!("src/{}.ker", dep_mod[1..].join("/"));
+    let dep_joined = dep_mod.join("::");
+    write_file(&dep_dir, "ker.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n");
+    write_file(&dep_dir, &dep_sub, "pub(pkg) fn secret() -> Int { 1 }\npub fn ok() -> Int { 2 }\n");
+
+    let app_manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n";
+
+    // Public item at 256-byte use path resolves.
+    let app_ok = ws.path().join("app_ok");
+    write_file(&app_ok, "ker.toml", app_manifest);
+    write_file(&app_ok, "src/lib.ker", &format!("use {dep_joined}::ok\npub fn f() -> Int {{ ok() }}\n"));
+    let mut coord = BuildCoordinator::new(&ws.path().join("target_ok"));
+    let (_, c_ok, _) = coord.check_root(&app_ok).unwrap();
+    assert!(c_ok.ok(), "{}", c_ok.render());
+
+    // pub(pkg) item at 260-byte use path keeps E_UNKNOWN_IMPORT with pkg_private text.
+    let app_priv = ws.path().join("app_priv");
+    let priv_use = format!("{dep_joined}::secret");
+    assert_eq!(priv_use.len(), 260);
+    write_file(&app_priv, "ker.toml", app_manifest);
+    write_file(&app_priv, "src/lib.ker", &format!("use {priv_use}\n"));
+    let mut coord = BuildCoordinator::new(&ws.path().join("target_priv"));
+    let (_, c_priv, _) = coord.check_root(&app_priv).unwrap();
+    assert_eq!(c_priv.diagnostics.len(), 1, "{}", c_priv.render());
+    let d = &c_priv.diagnostics[0];
+    assert_eq!(d.code, "E_UNKNOWN_IMPORT");
+    assert!(d.message.contains("pub(pkg)"), "{}", d.message);
+    assert!(d.message.contains("secret"), "{}", d.message);
+    assert_eq!(d.span, Span::new(0, 4 + priv_use.len()));
+
+    // Missing item at 261-byte use path reports E_UNKNOWN_MODULE with the byte-length message.
+    let app_miss = ws.path().join("app_miss");
+    let miss_use = format!("{dep_joined}::missing");
+    assert_eq!(miss_use.len(), 261);
+    write_file(&app_miss, "ker.toml", app_manifest);
+    write_file(&app_miss, "src/lib.ker", &format!("use {miss_use}\n"));
+    let mut coord = BuildCoordinator::new(&ws.path().join("target_miss"));
+    let (_, c_miss, _) = coord.check_root(&app_miss).unwrap();
+    assert_eq!(c_miss.diagnostics.len(), 1, "{}", c_miss.render());
+    let d = &c_miss.diagnostics[0];
+    assert_eq!(d.code, "E_UNKNOWN_MODULE");
+    assert_eq!(d.message, "This module path is 261 bytes long. A module's path can be at most 255 bytes.");
+    assert_eq!(d.span, Span::new(0, 4 + miss_use.len()));
+}
