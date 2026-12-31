@@ -724,15 +724,26 @@ fn apply_use(r: &Resolved, importer: usize, u: &UseDecl, out: &mut Vec<Import>, 
         }
         !found.is_empty()
     };
+    let is_pkg_private = |mod_idx: Option<usize>, name: &str| {
+        mod_idx.is_some_and(|mi| !r.same_package(importer, mi) && !r.pkg_exports[mi].named(name).is_empty())
+    };
     let no_item = |mod_idx: Option<usize>, mod_name: &str, name: &str| {
-        if mod_idx.is_some_and(|mi| !r.same_package(importer, mi) && !r.pkg_exports[mi].named(name).is_empty()) {
+        if is_pkg_private(mod_idx, name) {
             pkg_private(name, mod_name)
         } else {
             format!("`{}` has no public item named `{}`.", mod_name, name)
         }
     };
+    let path_too_long = |p: &[String]| {
+        format!(
+            "This module path is {} bytes long. A module's path can be at most {} bytes.",
+            crate::driver::module_path_bytes(p),
+            crate::driver::MAX_MODULE_PATH_BYTES
+        )
+    };
     let no_module = |p: &[String]| match resolve_mod_path(p) {
         Some(Err(msg)) => msg,
+        _ if !crate::driver::module_path_within_limit(p) => path_too_long(p),
         _ => format!("I can't find the module `{}` (looked for `{}.ker`).", p.join("::"), p.join("/")),
     };
     // v0.6: an embedded standard-library module (`std::json`) is imported
@@ -831,8 +842,13 @@ fn apply_use(r: &Resolved, importer: usize, u: &UseDecl, out: &mut Vec<Import>, 
         if let Some(Ok((mr, ext_pub))) = resolve_mod_path(&path[..path.len() - 1]) {
             let (exports, external, mod_idx) = scopes_of(mr, ext_pub);
             let name = path.last().unwrap();
-            if !import_from(exports, external, name, u.span, out) {
+            if import_from(exports, external, name, u.span, out) {
+                return;
+            }
+            if is_pkg_private(mod_idx, name) || crate::driver::module_path_within_limit(path) {
                 diags.push(Diagnostic::error("E_UNKNOWN_IMPORT", source, u.span, no_item(mod_idx, &path[..path.len() - 1].join("::"), name)));
+            } else {
+                diags.push(Diagnostic::error("E_UNKNOWN_MODULE", source, u.span, path_too_long(path)));
             }
             return;
         }
