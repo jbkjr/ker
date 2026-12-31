@@ -19283,7 +19283,7 @@ fn explainer_charges_step_key_definition_walk() {
 }
 
 #[test]
-fn explainer_charges_defs_indexing() {
+fn def_index_build_matches_formula_and_is_order_independent() {
     use ker::span::Span;
     use ker::termination::explain::{Explainer, PendingWay};
     use ker::termination::graph::{Budget, EdgeWhy, Graph, SeedInfo, SeedKind};
@@ -19291,45 +19291,542 @@ fn explainer_charges_defs_indexing() {
     use std::collections::HashMap;
     use std::rc::Rc;
 
-    let extra = 50usize;
-    let small_src = String::from("  \ntotal fn go() -> Int { 1 }\n");
-    let mut big_src = String::from("  \ntotal fn go() -> Int { 1 }\n");
-    for i in 0..extra {
-        big_src.push_str(&format!("fn d_{i}() -> Int {{ 1 }}\n"));
-    }
+    let build_formula = |d: u64| -> u64 {
+        if d == 0 {
+            0
+        } else {
+            let levels = if d <= 1 { 0 } else { (d - 1).ilog2() as u64 + 1 };
+            d * (2 + levels)
+        }
+    };
 
-    let run = |src: &str| -> u64 {
+    let measure_build = |src: &str| -> (u64, u64) {
         let (c, _) = check_labels_off(src);
+        let d = c.resolved.defs.len() as u64;
         let entry = c.resolved.modules[c.resolved.entry_module()].source;
         let budget = Budget::with_byte_limits_and_ways(u64::MAX, u64::MAX, u64::MAX, true);
+        let make_solved = |id: u32, seed: SeedInfo| -> (Rc<Solved>, ker::termination::graph::QId) {
+            let mut g = Graph::with_budget(budget.clone());
+            g.set_source(entry);
+            let a = g.fresh();
+            let b = g.fresh();
+            g.seed(a, seed);
+            g.edge(a, b, EdgeWhy::Call(Span::new(0, 1)));
+            g.edge(a, b, EdgeWhy::Arg(Span::new(0, 1)));
+            let solved = Rc::new(Solved {
+                id,
+                sinks: NestedSinks::new(&[(None, b)], g.len() as usize),
+                slots: vec![vec![]],
+                graph: g,
+            });
+            (solved, b)
+        };
+        let seed1 = SeedInfo { kind: SeedKind::While, source: entry, span: Span::new(0, 1) };
+        let seed2 = SeedInfo { kind: SeedKind::While, source: entry, span: Span::new(1, 2) };
+        let (s1, b1) = make_solved(0, seed1);
+        let (s2, b2) = make_solved(1, seed2);
+        let summaries = HashMap::new();
+        let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
+
+        let t0 = budget.used();
+        let w1 = ex.explain(&PendingWay { obj_index: 0, target: b1, seed: seed1, solved: s1 }).expect("way 1");
+        assert_eq!(w1.len(), 2);
+        let first_units = budget.used() - t0;
+
+        let t1 = budget.used();
+        let w2 = ex.explain(&PendingWay { obj_index: 1, target: b2, seed: seed2, solved: s2 }).expect("way 2");
+        assert_eq!(w2.len(), 2);
+        let second_units = budget.used() - t1;
+
+        (d, first_units - second_units)
+    };
+
+    let make_src = |extra: usize, reverse: bool| -> String {
+        let mut src = String::from("  \ntotal fn go() -> Int { 1 }\n");
+        if reverse {
+            for i in (0..extra).rev() {
+                src.push_str(&format!("fn d_{i}() -> Int {{ 1 }}\n"));
+            }
+        } else {
+            for i in 0..extra {
+                src.push_str(&format!("fn d_{i}() -> Int {{ 1 }}\n"));
+            }
+        }
+        src
+    };
+
+    let mut sizes = Vec::new();
+    for extra in [0usize, 260, 700] {
+        let (d_fwd, units_fwd) = measure_build(&make_src(extra, false));
+        assert_eq!(
+            units_fwd,
+            build_formula(d_fwd),
+            "DefIndex::build units for D={d_fwd} must equal D * (2 + ceil(log2(D)))"
+        );
+        let (d_rev, units_rev) = measure_build(&make_src(extra, true));
+        assert_eq!(d_fwd, d_rev);
+        assert_eq!(
+            units_fwd, units_rev,
+            "DefIndex::build units for D={d_fwd} must not depend on definition order"
+        );
+        sizes.push(d_fwd);
+    }
+    assert!(sizes[0] < sizes[1] && sizes[1] < sizes[2]);
+    assert!(
+        (sizes[0] - 1).ilog2() < (sizes[2] - 1).ilog2(),
+        "test sizes must cross a power-of-two boundary: {sizes:?}"
+    );
+}
+
+#[test]
+fn def_index_lookup_matches_formula_at_two_sizes() {
+    use ker::span::Span;
+    use ker::termination::explain::{Explainer, PendingWay};
+    use ker::termination::graph::{Budget, EdgeWhy, Graph, SeedInfo, SeedKind};
+    use ker::termination::solve::{NestedSinks, Solved};
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    let measure_warm_compare = |extra: usize| -> (u64, u64) {
+        let mut src = String::from("  \ntotal fn go() -> Int { 1 }\n");
+        for i in 0..extra {
+            src.push_str(&format!("fn d_{i}() -> Int {{ 1 }}\n"));
+        }
+        let (c, _) = check_labels_off(&src);
+        let d = c.resolved.defs.len() as u64;
+        let entry = c.resolved.modules[c.resolved.entry_module()].source;
+        let budget = Budget::with_byte_limits_and_ways(u64::MAX, u64::MAX, u64::MAX, true);
+        let make_solved = |id: u32, seed: SeedInfo| -> (Rc<Solved>, ker::termination::graph::QId) {
+            let mut g = Graph::with_budget(budget.clone());
+            g.set_source(entry);
+            let a = g.fresh();
+            let b = g.fresh();
+            g.seed(a, seed);
+            g.edge(a, b, EdgeWhy::Call(Span::new(0, 1)));
+            g.edge(a, b, EdgeWhy::Arg(Span::new(0, 1)));
+            let solved = Rc::new(Solved {
+                id,
+                sinks: NestedSinks::new(&[(None, b)], g.len() as usize),
+                slots: vec![vec![]],
+                graph: g,
+            });
+            (solved, b)
+        };
+        let seed1 = SeedInfo { kind: SeedKind::While, source: entry, span: Span::new(0, 1) };
+        let seed2 = SeedInfo { kind: SeedKind::While, source: entry, span: Span::new(1, 2) };
+        let (s1, b1) = make_solved(0, seed1);
+        let (s2, b2) = make_solved(1, seed2);
+        let summaries = HashMap::new();
+        let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
+
+        // Warm DefIndex once.
+        let _ = ex.explain(&PendingWay { obj_index: 0, target: b1, seed: seed1, solved: s1 }).expect("warm");
+
+        // Second explain uses cached DefIndex and compares one tie at Span(0, 1)
+        // (before every entry-file definition, after prelude sources, so w = 1
+        // boundary check sees `s != source` and stops):
+        // 3 intern_graph + 1 pop(MAY_LOOP) + 1 settle(MAY_LOOP) + 1 pop(a) + 2 settle(a)
+        // + 2 pop(b) + 1 cmp_ways outer + 2 * ((floor(log2(D)) + 1) + 1) + 2 materialize.
+        let t1 = budget.used();
+        let w2 = ex.explain(&PendingWay { obj_index: 1, target: b2, seed: seed2, solved: s2 }).expect("way 2");
+        assert_eq!(w2.len(), 2);
+        (d, budget.used() - t1)
+    };
+
+    let (d1, u1) = measure_warm_compare(0);
+    let (d2, u2) = measure_warm_compare(700);
+    let p1 = d1.ilog2() as u64 + 1;
+    let p2 = d2.ilog2() as u64 + 1;
+    assert!(p2 > p1, "expected different probe counts: d1={d1} (p1={p1}), d2={d2} (p2={p2})");
+    assert_eq!(u1, 13 + 2 * (p1 + 1), "lookup formula mismatch at D={d1}");
+    assert_eq!(u2, 13 + 2 * (p2 + 1), "lookup formula mismatch at D={d2}");
+}
+
+#[test]
+fn explainer_charges_cmp_ways_common_frame_scan() {
+    use ker::span::Span;
+    use ker::termination::explain::{Explainer, PendingWay};
+    use ker::termination::graph::{Budget, EdgeWhy, Graph, SeedInfo, SeedKind};
+    use ker::termination::solve::{NestedSinks, Solved};
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    let (c, _) = check_labels_off("  \ntotal fn go() -> Int { 1 }\n");
+    let d = c.resolved.defs.len() as u64;
+    let entry = c.resolved.modules[c.resolved.entry_module()].source;
+    let probes = d.ilog2() as u64 + 1;
+
+    let budget = Budget::with_byte_limits_and_ways(u64::MAX, u64::MAX, u64::MAX, true);
+    let make_tie = |id: u32, seed: SeedInfo| -> (Rc<Solved>, ker::termination::graph::QId) {
         let mut g = Graph::with_budget(budget.clone());
         g.set_source(entry);
         let a = g.fresh();
-        let b = g.fresh();
-        let seed = SeedInfo { kind: SeedKind::While, source: entry, span: Span::new(0, 1) };
+        let b1 = g.fresh();
+        let b2 = g.fresh();
+        let target = g.fresh();
         g.seed(a, seed);
-        // Span at 0..1 lies before every definition, so `step_key` does 0 walk iterations.
-        g.edge(a, b, EdgeWhy::Call(Span::new(0, 1)));
-        g.edge(a, b, EdgeWhy::Arg(Span::new(0, 1)));
+        g.edge(a, b1, EdgeWhy::Call(Span::new(0, 1)));
+        g.edge(a, b2, EdgeWhy::Arg(Span::new(0, 1)));
+        // Identical last-step key so cmp_ways finishes step 1 equal and scans the
+        // common-frame loop over [Walk(s, b1)] vs [Walk(s, b2)] before step 2.
+        g.edge(b1, target, EdgeWhy::Call(Span::new(0, 1)));
+        g.edge(b2, target, EdgeWhy::Call(Span::new(0, 1)));
         let solved = Rc::new(Solved {
-            id: 0,
-            sinks: NestedSinks::new(&[(None, b)], g.len() as usize),
+            id,
+            sinks: NestedSinks::new(&[(None, target)], g.len() as usize),
             slots: vec![vec![]],
             graph: g,
         });
-        let before = budget.used();
-        let summaries = HashMap::new();
-        let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
-        let way = ex.explain(&PendingWay { obj_index: 0, target: b, seed, solved }).expect("way");
-        assert_eq!(way.len(), 2);
-        budget.used() - before
+        (solved, target)
+    };
+    let seed1 = SeedInfo { kind: SeedKind::While, source: entry, span: Span::new(0, 1) };
+    let seed2 = SeedInfo { kind: SeedKind::While, source: entry, span: Span::new(1, 2) };
+    let (s1, t1) = make_tie(0, seed1);
+    let (s2, t2) = make_tie(1, seed2);
+    let summaries = HashMap::new();
+    let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
+
+    // Warm DefIndex once.
+    let _ = ex.explain(&PendingWay { obj_index: 0, target: t1, seed: seed1, solved: s1 }).expect("warm");
+
+    // Warm run on the 5-edge diamond (with w = 1 boundary check per key):
+    // 5 intern + 1 pop(MAY_LOOP) + 1 settle(MAY_LOOP) + 1 pop(a) + 2 settle(a)
+    // + 1 pop(b1) + 1 settle(b1) + 1 pop(b2) + 1 settle(b2)
+    // + 2 pop(target) ties + 2 cmp_ways outer turns + 4 * (probes + 1)
+    // + 1 common-frame scan turn + 3 materialize = 22 + 4 * (probes + 1).
+    let before = budget.used();
+    let way = ex.explain(&PendingWay { obj_index: 1, target: t2, seed: seed2, solved: s2 }).expect("way");
+    assert_eq!(way.len(), 3);
+    assert_eq!(
+        budget.used() - before,
+        22 + 4 * (probes + 1),
+        "cmp_ways common-frame scan must charge 1 unit per frame compared"
+    );
+}
+
+#[test]
+fn explainer_stops_at_every_unit_limit_without_extra_charges() {
+    use ker::resolve::ValueRef;
+    use ker::span::Span;
+    use ker::termination::explain::{Explainer, PendingWay};
+    use ker::termination::graph::{
+        Budget, Callee, EdgeWhy, End, Graph, SeedInfo, SeedKind, UseSite,
+    };
+    use ker::termination::solve::{NestedSinks, Solved};
+    use ker::termination::walk::CallableId;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    let src = "\
+fn helper() -> Int { 1 }
+total fn go() -> Int { helper() }
+";
+    let (c, _) = check_labels_off(src);
+    let entry = c.resolved.modules[c.resolved.entry_module()].source;
+    let helper_def = c.resolved.defs.iter().find(|d| d.name == "helper").expect("helper def").id;
+    let go_off = src.find("helper()").unwrap();
+
+    // Build a small two-graph scenario exercising every paying path and `?`:
+    // - main graph interning and an earlier callee graph interned inside settle
+    // - waiting_node woken on node settlement
+    // - waiting_sink woken when a sink settles later
+    // - settled_sinks checked via watch_sink when a sink settled earlier
+    // - equal-length tie at target (DefIndex build, probes, enclosing walk, cmp_ways, common-frame scan)
+    // - materialize
+    let build_scenario = |limit: u64| {
+        let setup_budget = Budget::with_byte_limits_and_ways(u64::MAX, u64::MAX, u64::MAX, true);
+        // Earlier callee graph: slot0 -> sink_e.
+        let mut ge = Graph::with_budget(setup_budget.clone());
+        ge.set_source(entry);
+        let e_slot0 = ge.fresh();
+        let e_sink = ge.fresh();
+        ge.edge(e_slot0, e_sink, EdgeWhy::Call(Span::new(go_off, go_off + 2)));
+        let earlier = Rc::new(Solved {
+            id: 1,
+            sinks: NestedSinks::new(&[(None, e_sink)], ge.len() as usize),
+            slots: vec![vec![e_slot0]],
+            graph: ge,
+        });
+
+        let mut g = Graph::with_budget(setup_budget);
+        g.set_source(entry);
+        let a = g.fresh();
+        let b1 = g.fresh();
+        let b2 = g.fresh();
+        let target = g.fresh();
+        let inner_s0 = g.fresh();
+        let inner_mid = g.fresh();
+        let inner_sink = g.fresh();
+        let via_earlier = g.fresh();
+        let via_waiting_sink = g.fresh();
+        let via_settled_sink = g.fresh();
+        let via_node_wait = g.fresh();
+
+        let seed = SeedInfo { kind: SeedKind::While, source: entry, span: Span::new(go_off, go_off + 2) };
+        g.seed(a, seed);
+        // Two equal-length ways to target sharing the same last-step key so cmp_ways
+        // exercises both step_key calls and the common-frame scan.
+        g.edge(a, b1, EdgeWhy::Call(Span::new(go_off, go_off + 2)));
+        g.edge(a, b2, EdgeWhy::Arg(Span::new(go_off, go_off + 2)));
+        g.edge(b1, target, EdgeWhy::Call(Span::new(go_off, go_off + 2)));
+        g.edge(b2, target, EdgeWhy::Call(Span::new(go_off, go_off + 2)));
+
+        // Inner callable 0: inner_s0 -> inner_mid -> inner_sink.
+        g.edge(inner_s0, inner_mid, EdgeWhy::Call(Span::new(go_off, go_off + 2)));
+        g.edge(inner_mid, inner_sink, EdgeWhy::Call(Span::new(go_off, go_off + 2)));
+
+        // From a (cost 1):
+        // 1) Through Callee::Earlier -> interns `earlier` inside settle.
+        let site_earlier = g.add_use(UseSite {
+            callee: Callee::Earlier(ValueRef::Def(helper_def)),
+            source: entry,
+            span: Span::new(go_off, go_off + 2),
+        });
+        g.edge_through(
+            a,
+            via_earlier,
+            EdgeWhy::Call(Span::new(go_off, go_off + 2)),
+            Some((entry, EdgeWhy::Through { site: site_earlier, from: End::Slot(0), to: End::MustFinish })),
+        );
+        // 2) Through Here(0) MustFinish -> registers on waiting_sink before inner_sink settles.
+        let site_wait_sink = g.add_use(UseSite {
+            callee: Callee::Here(CallableId(0)),
+            source: entry,
+            span: Span::new(go_off, go_off + 2),
+        });
+        g.edge_through(
+            a,
+            via_waiting_sink,
+            EdgeWhy::Call(Span::new(go_off, go_off + 2)),
+            Some((entry, EdgeWhy::Through { site: site_wait_sink, from: End::Slot(0), to: End::MustFinish })),
+        );
+        // 3) Through Here(0) to inner_mid -> registers on waiting_node before inner_mid settles.
+        let site_wait_node = g.add_use(UseSite {
+            callee: Callee::Here(CallableId(0)),
+            source: entry,
+            span: Span::new(go_off, go_off + 2),
+        });
+        g.edge_through(
+            a,
+            via_node_wait,
+            EdgeWhy::Call(Span::new(go_off, go_off + 2)),
+            Some((entry, EdgeWhy::Through { site: site_wait_node, from: End::Slot(0), to: End::Around(inner_mid) })),
+        );
+        // 4) From target (cost 3, after inner_sink settled at cost 2): Through Here(0) MustFinish
+        //    -> scans already-settled inner_sink inside watch_sink.
+        let site_settled_sink = g.add_use(UseSite {
+            callee: Callee::Here(CallableId(0)),
+            source: entry,
+            span: Span::new(go_off, go_off + 2),
+        });
+        g.edge_through(
+            target,
+            via_settled_sink,
+            EdgeWhy::Call(Span::new(go_off, go_off + 2)),
+            Some((entry, EdgeWhy::Through { site: site_settled_sink, from: End::Slot(0), to: End::MustFinish })),
+        );
+
+        let main_edges = g.all_edge_count() as u64;
+        let solved = Rc::new(Solved {
+            id: 0,
+            sinks: NestedSinks::new(&[(None, inner_sink)], g.len() as usize),
+            slots: vec![vec![inner_s0]],
+            graph: g,
+        });
+        let mut summaries = HashMap::new();
+        summaries.insert(ValueRef::Def(helper_def), (earlier, CallableId(0)));
+        let run_budget = Budget::with_byte_limits_and_ways(limit, u64::MAX, u64::MAX, true);
+        (run_budget, summaries, PendingWay { obj_index: 0, target, seed, solved }, main_edges)
     };
 
-    let used_small = run(&small_src);
-    let used_big = run(&big_src);
+    let (unlim_budget, unlim_summaries, unlim_pw, main_edges) = build_scenario(u64::MAX);
+    let mut unlim_ex = Explainer::new(&c.resolved, &c.sources, &unlim_summaries, &unlim_budget);
+    let expected_way = unlim_ex.explain(&unlim_pw).expect("unlimited run must succeed");
+    assert_eq!(expected_way.len(), 3);
+    let full_cost = unlim_budget.used();
+    assert_eq!(unlim_ex.charges(), full_cost);
+
+    // Every limit k < full_cost must fail with Err(Spent), attempt no charge after
+    // the failing one (`charges == k + 1` and `used == k + 1`), and never store a
+    // partially indexed graph.
+    for k in 0..full_cost {
+        let (budget, summaries, pw, _) = build_scenario(k);
+        let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
+        let res = ex.explain(&pw);
+        assert!(res.is_err(), "expected Spent at k={k} < full_cost={full_cost}, got {res:?}");
+        assert_eq!(budget.used(), k + 1, "unexpected budget.used() at k={k}");
+        assert_eq!(ex.charges(), k + 1, "extra pay() attempted after failure at k={k}");
+        if k < main_edges {
+            assert!(
+                ex.graph_index(&pw.solved).is_none(),
+                "intern_graph must not store a partially indexed graph at k={k}"
+            );
+        }
+    }
+
+    // At k == full_cost the search returns the exact way of the unlimited run.
+    let (exact_budget, exact_summaries, exact_pw, _) = build_scenario(full_cost);
+    let mut exact_ex = Explainer::new(&c.resolved, &c.sources, &exact_summaries, &exact_budget);
+    let exact_way = exact_ex.explain(&exact_pw).expect("exact limit must succeed");
+    assert_eq!(exact_way, expected_way);
+    assert_eq!(exact_budget.used(), full_cost);
+    assert_eq!(exact_ex.charges(), full_cost);
+}
+
+#[test]
+fn explainer_dump_graphs_charges_every_record_and_stops_on_spent() {
+    use ker::resolve::ValueRef;
+    use ker::span::Span;
+    use ker::termination::explain::{Explainer, PendingWay};
+    use ker::termination::graph::{
+        Budget, Callee, EdgeWhy, End, Graph, SeedInfo, SeedKind, UseSite,
+    };
+    use ker::termination::solve::{NestedSinks, Solved};
+    use ker::termination::walk::CallableId;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    let src = "\
+fn helper() -> Int { 1 }
+total fn go() -> Int { helper() }
+";
+    let (c, _) = check_labels_off(src);
+    let entry = c.resolved.modules[c.resolved.entry_module()].source;
+    let helper_def = c.resolved.defs.iter().find(|d| d.name == "helper").expect("helper def").id;
+
+    let setup = |limit: u64| {
+        let setup_budget = Budget::with_byte_limits_and_ways(u64::MAX, u64::MAX, u64::MAX, true);
+        let mut ge = Graph::with_budget(setup_budget.clone());
+        ge.set_source(entry);
+        let e_s0 = ge.fresh();
+        let e_sink = ge.fresh();
+        ge.edge(e_s0, e_sink, EdgeWhy::Call(Span::new(0, 1)));
+        let earlier = Rc::new(Solved {
+            id: 1,
+            sinks: NestedSinks::new(&[(None, e_sink)], ge.len() as usize),
+            slots: vec![vec![e_s0]],
+            graph: ge,
+        });
+
+        let mut g = Graph::with_budget(setup_budget);
+        g.set_source(entry);
+        let a = g.fresh();
+        let b = g.fresh();
+        let sink = g.fresh();
+        let seed = SeedInfo { kind: SeedKind::While, source: entry, span: Span::new(0, 1) };
+        g.seed(a, seed);
+        let site = g.add_use(UseSite {
+            callee: Callee::Earlier(ValueRef::Def(helper_def)),
+            source: entry,
+            span: Span::new(0, 1),
+        });
+        g.edge_through(
+            a,
+            b,
+            EdgeWhy::Call(Span::new(0, 1)),
+            Some((entry, EdgeWhy::Through { site, from: End::Slot(0), to: End::MustFinish })),
+        );
+        g.edge(b, sink, EdgeWhy::Call(Span::new(0, 1)));
+
+        let g_nodes = g.len() as u64;
+        let g_edges = g.all_edge_count() as u64;
+        let e_nodes = earlier.graph.len() as u64;
+        let e_edges = earlier.graph.all_edge_count() as u64;
+        // Graph 0: 1 graph + 1 callable + 2 slots + g_nodes + g_edges
+        // Graph 1: 1 graph + 1 callable + 1 slot + e_nodes + e_edges
+        let expected_dump_units = (1 + 1 + 2 + g_nodes + g_edges) + (1 + 1 + 1 + e_nodes + e_edges);
+
+        let solved = Rc::new(Solved {
+            id: 0,
+            sinks: NestedSinks::new(&[(None, sink)], g.len() as usize),
+            slots: vec![vec![a, b]],
+            graph: g,
+        });
+        let mut summaries = HashMap::new();
+        summaries.insert(ValueRef::Def(helper_def), (earlier, CallableId(0)));
+        let run_budget = Budget::with_byte_limits_and_ways(limit, u64::MAX, u64::MAX, true);
+        (run_budget, summaries, PendingWay { obj_index: 0, target: sink, seed, solved }, expected_dump_units)
+    };
+
+    let (budget, summaries, pw, expected_dump_units) = setup(u64::MAX);
+    let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
+    let way = ex.explain(&pw).expect("explain");
+    assert_eq!(way.len(), 5);
+    let explain_cost = budget.used();
+
+    let mut dump = Vec::new();
+    ex.dump_graphs(&mut dump).expect("unlimited dump");
+    let dump_cost = budget.used() - explain_cost;
+    assert_eq!(dump_cost, expected_dump_units, "dump_graphs must charge every graph, callable, slot, node, and edge");
+    assert!(dump.iter().any(|l| l.starts_with("SLOT ")));
+    assert!(dump.iter().any(|l| l.starts_with("SINK ")));
+    assert!(dump.iter().any(|l| l.starts_with("SEED ")));
+    assert!(dump.iter().any(|l| l.starts_with("THROUGH ")));
+    assert!(dump.iter().any(|l| l.starts_with("EDGE ")));
+
+    for k in 0..expected_dump_units {
+        let (b, s, p, _) = setup(explain_cost + k);
+        let mut ex_k = Explainer::new(&c.resolved, &c.sources, &s, &b);
+        assert!(ex_k.explain(&p).is_ok());
+        let mut out_k = Vec::new();
+        let res = ex_k.dump_graphs(&mut out_k);
+        assert!(res.is_err(), "expected dump_graphs to return Spent at k={k}");
+        assert_eq!(b.used(), explain_cost + k + 1, "unexpected budget.used() in dump at k={k}");
+        assert_eq!(ex_k.charges(), explain_cost + k + 1, "extra pay() after dump failure at k={k}");
+    }
+
+    let (b_ok, s_ok, p_ok, _) = setup(explain_cost + expected_dump_units);
+    let mut ex_ok = Explainer::new(&c.resolved, &c.sources, &s_ok, &b_ok);
+    assert!(ex_ok.explain(&p_ok).is_ok());
+    let mut out_ok = Vec::new();
+    assert!(ex_ok.dump_graphs(&mut out_ok).is_ok());
+    assert_eq!(out_ok, dump);
+    assert_eq!(b_ok.used(), explain_cost + expected_dump_units);
+    assert_eq!(ex_ok.charges(), explain_cost + expected_dump_units);
+}
+
+#[test]
+fn pass_stops_explaining_when_budget_is_spent() {
+    let mut src = String::from("fn spin() -> Int { while false {}; 1 }\n");
+    for i in 0..20 {
+        src.push_str(&format!("total fn f_{i}() -> Int {{ spin() }}\n"));
+    }
+    let (c, _) = check_labels_off(&src);
+
+    let (res_off, u_off) = termination::check_with_units(&c.resolved, &c.typed, &c.sources, false);
+    assert_eq!(res_off.objections.len(), 20);
+
+    let (res_on, u_on) =
+        termination::check_with_units_and_ways(&c.resolved, &c.typed, &c.sources, false);
+    assert_eq!(res_on.objections.len(), 20);
+    assert_eq!(res_on.ways.len(), 20);
+    assert!(u_on.used > u_off.used);
+
+    // Budget running out on the first objection stops immediately without
+    // explaining the remaining objections or assembling sorted ways.
+    let b_explain = termination::graph::Budget::with_byte_limits_and_ways(
+        u_off.used + 1,
+        u64::MAX,
+        u64::MAX,
+        true,
+    );
+    let r_explain = termination::check_with_budget(
+        &c.resolved,
+        &c.typed,
+        &c.sources,
+        false,
+        b_explain.clone(),
+    );
+    assert!(r_explain.objections.is_empty());
+    assert!(r_explain.ways.is_empty());
+    assert_eq!(r_explain.unsupported.len(), 1);
+    assert_eq!(r_explain.unsupported[0].kind, "too_large");
+    assert_eq!(r_explain.unsupported[0].line, 1);
     assert!(
-        used_big >= used_small + extra as u64,
-        "expected defs indexing to charge at least {extra} extra units: small={used_small}, big={used_big}"
+        b_explain.requested() < u_on.requested,
+        "stopping at the first Spent must allocate fewer bytes than explaining all objections: stopped={}, full={}",
+        b_explain.requested(),
+        u_on.requested
     );
 }
 
