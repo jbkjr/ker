@@ -11,6 +11,29 @@
 use crate::diag::Diagnostic;
 use crate::span::{SourceId, Span};
 
+/// Maximum byte length of an identifier.
+pub const MAX_IDENT_BYTES: usize = 255;
+
+/// Whether `s` fits within [`MAX_IDENT_BYTES`].
+#[inline]
+pub fn ident_within_limit(s: &str) -> bool {
+    s.len() <= MAX_IDENT_BYTES
+}
+
+/// Whether `s` is a lowercase identifier within [`MAX_IDENT_BYTES`].
+pub fn is_lower_ident(s: &str) -> bool {
+    let mut cs = s.chars();
+    ident_within_limit(s)
+        && matches!(cs.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
+        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[cold]
+#[inline(never)]
+fn name_too_long_message(len: usize) -> String {
+    format!("This name is {} bytes long. A name can be at most {} bytes.", len, MAX_IDENT_BYTES)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kw {
     Fn,
@@ -402,7 +425,15 @@ pub fn lex_range(src: &str, lo: usize, hi: usize, source: SourceId) -> Lexed {
                 i += 1;
             }
             let word = &src[start..i];
-            let tok = if c.is_ascii_uppercase() {
+            let tok = if !ident_within_limit(word) {
+                err(&mut out, Span::new(start, i), name_too_long_message(word.len()));
+                let short = &word[..MAX_IDENT_BYTES];
+                if c.is_ascii_uppercase() {
+                    Tok::Upper(short.to_string())
+                } else {
+                    Tok::Lower(short.to_string())
+                }
+            } else if c.is_ascii_uppercase() {
                 Tok::Upper(word.to_string())
             } else if word == "true" {
                 Tok::Bool(true)
@@ -602,7 +633,14 @@ pub fn lex_range(src: &str, lo: usize, hi: usize, source: SourceId) -> Lexed {
                 err(&mut out, Span::new(start, i), "A typed hole needs a name, like `?todo`.".into());
                 out.tokens.push(Token { tok: Tok::Hole("hole".into()), span: Span::new(start, i) });
             } else {
-                out.tokens.push(Token { tok: Tok::Hole(src[ns..i].to_string()), span: Span::new(start, i) });
+                let name = &src[ns..i];
+                let hole = if !ident_within_limit(name) {
+                    err(&mut out, Span::new(start, i), name_too_long_message(name.len()));
+                    name[..MAX_IDENT_BYTES].to_string()
+                } else {
+                    name.to_string()
+                };
+                out.tokens.push(Token { tok: Tok::Hole(hole), span: Span::new(start, i) });
             }
             continue;
         }
@@ -875,5 +913,88 @@ mod tests {
         assert!(l.comments[0].doc);
         assert!(l.tokens.iter().any(|t| t.tok == Tok::Float(1500.0)));
         assert!(l.tokens.iter().any(|t| t.tok == Tok::Hole("h".into())));
+    }
+
+    fn assert_no_overlong_ident_token(l: &Lexed) {
+        for t in &l.tokens {
+            match &t.tok {
+                Tok::Lower(s) | Tok::Upper(s) | Tok::Hole(s) => {
+                    assert!(s.len() <= 255, "token exceeded 255 bytes: {}", s.len());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn name_length_limit_enforced_for_identifiers() {
+        assert_eq!(MAX_IDENT_BYTES, 255);
+        let ok_cases = [
+            ("a".repeat(255), false),
+            (format!("A{}", "a".repeat(254)), true),
+            (format!("_{}", "a".repeat(254)), false),
+            (format!("return{}", "a".repeat(249)), false),
+        ];
+        for (word, upper) in &ok_cases {
+            let l = lex(word, SourceId(0));
+            assert!(l.diagnostics.is_empty(), "{:?}", l.diagnostics);
+            assert_no_overlong_ident_token(&l);
+            let expected = if *upper { Tok::Upper(word.clone()) } else { Tok::Lower(word.clone()) };
+            assert_eq!(l.tokens[0].tok, expected);
+            assert_eq!(l.tokens[0].span, Span::new(0, 255));
+        }
+
+        let bad_cases = [
+            ("a".repeat(256), false),
+            (format!("A{}", "a".repeat(255)), true),
+            (format!("_{}", "a".repeat(255)), false),
+            (format!("return{}", "a".repeat(250)), false),
+        ];
+        for (word, upper) in &bad_cases {
+            let l = lex(word, SourceId(0));
+            assert_eq!(l.diagnostics.len(), 1, "{:?}", l.diagnostics);
+            assert_eq!(l.diagnostics[0].code, "E_LEX");
+            assert_eq!(l.diagnostics[0].span, Span::new(0, 256));
+            assert_eq!(l.diagnostics[0].message, "This name is 256 bytes long. A name can be at most 255 bytes.");
+            assert_no_overlong_ident_token(&l);
+            let expected = if *upper { Tok::Upper(word[..255].to_string()) } else { Tok::Lower(word[..255].to_string()) };
+            assert_eq!(l.tokens[0].tok, expected);
+            assert_eq!(l.tokens[0].span, Span::new(0, 256));
+        }
+
+        // Strings, raw strings, line comments and doc comments are not names.
+        let long = "a".repeat(300);
+        let ignored = format!("\"{long}\"\nr\"{long}\"\nr#\"{long}\"#\n// {long}\n/// {long}\n");
+        let l = lex(&ignored, SourceId(0));
+        assert!(l.diagnostics.is_empty(), "{:?}", l.diagnostics);
+        assert_no_overlong_ident_token(&l);
+
+        // `lex_range` enforces the same limit inside string interpolations.
+        let interp = format!("\"{{{}}}\"", "a".repeat(256));
+        let outer = lex(&interp, SourceId(0));
+        assert!(outer.diagnostics.is_empty());
+        let Tok::Interp(parts) = &outer.tokens[0].tok else { panic!("expected interp") };
+        let InterpTok::Expr(sp) = parts[0] else { panic!("expected interp expr") };
+        let inner = lex_range(&interp, sp.start, sp.end, SourceId(0));
+        assert_eq!(inner.diagnostics.len(), 1);
+        assert_eq!(inner.diagnostics[0].span, sp);
+        assert_eq!(inner.diagnostics[0].message, "This name is 256 bytes long. A name can be at most 255 bytes.");
+        assert_no_overlong_ident_token(&inner);
+    }
+
+    #[test]
+    fn hole_name_length_limit() {
+        let ok = format!("?{}", "a".repeat(255));
+        let l = lex(&ok, SourceId(0));
+        assert!(l.diagnostics.is_empty(), "{:?}", l.diagnostics);
+        assert_eq!(l.tokens[0].tok, Tok::Hole("a".repeat(255)));
+
+        let bad = format!("?{}", "a".repeat(256));
+        let l = lex(&bad, SourceId(0));
+        assert_eq!(l.diagnostics.len(), 1);
+        assert_eq!(l.diagnostics[0].code, "E_LEX");
+        assert_eq!(l.diagnostics[0].span, Span::new(0, 257));
+        assert_eq!(l.diagnostics[0].message, "This name is 256 bytes long. A name can be at most 255 bytes.");
+        assert_no_overlong_ident_token(&l);
     }
 }

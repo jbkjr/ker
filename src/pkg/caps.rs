@@ -822,14 +822,9 @@ pub struct TrustFile {
 
 const TRUST_FIELDS: [&str; 5] = ["symbol", "foreign_lib_digest", "source_digest", "reviewer", "note"];
 
-fn is_ident(s: &str) -> bool {
-    let mut cs = s.chars();
-    matches!(cs.next(), Some(c) if c.is_ascii_lowercase() || c == '_') && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 /// A wrapper name: `name`, or v1.2 qualified `pkg::module::name`.
 fn is_wrapper_name(s: &str) -> bool {
-    !s.is_empty() && s.split("::").all(is_ident)
+    !s.is_empty() && s.split("::").all(crate::lexer::is_lower_ident)
 }
 
 /// Parse `trust.ker`.

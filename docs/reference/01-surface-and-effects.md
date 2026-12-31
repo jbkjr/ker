@@ -91,7 +91,9 @@ compare the output of a pipe. Ker reads `a < b < c` as `(a < b) < c`.
 For a range check, write `a < b and b < c`. Bind a computed middle value
 to a local first so it runs once. Separate `<` and `-` in `n < -1`,
 since `<-` is the binding arrow in `with`. Two slashes always start a
-comment. Use `floor_div(a, b)` for integer floor division.
+comment. Use `floor_div(a, b)` for integer floor division. An
+identifier, such as the name of a function, a field or a hole, can be at
+most 255 bytes, and a longer one is a lexical error (`E_LEX`).
 
 In a block or an expression-bodied function, a newline after a complete
 expression ends it unless the next line starts with `.`, `|>`, `++`, `and`

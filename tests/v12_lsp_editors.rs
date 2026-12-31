@@ -682,6 +682,51 @@ fn hole_fills_preserve_caller_types_tco_and_dependents() {
     }
 }
 
+/// The titles of the fills offered for `?h` in `text`.
+fn fills_of_h(id: i64, uri: &str, text: &str) -> Vec<String> {
+    let mut srv = server(None);
+    srv.handle(open(uri, 1, text));
+    actions(&mut srv, id, uri, text).into_iter().map(|a| s(&a, "title").to_string()).filter(|t| t.starts_with("Fill ?h")).collect()
+}
+
+/// The two fills a search of `fn f(x: Int) -> Int { ?h }` finds before any
+/// call. The search stops at a wall-clock deadline, so only these are
+/// asserted.
+fn assert_first_fills(titles: &[String]) {
+    for want in ["Fill ?h with `x` : Int", "Fill ?h with `0` : Int"] {
+        assert!(titles.iter().any(|t| t == want), "`{want}` is not among {titles:?}");
+    }
+}
+
+#[test]
+fn hole_fill_offers_candidate_with_long_stem_in_comment() {
+    let with_comment = format!("// kerd_fill{}\nfn f(x: Int) -> Int {{ ?h }}\n", "_".repeat(242));
+    assert_first_fills(&fills_of_h(70, "file:///v12/fill_base.ker", "fn f(x: Int) -> Int { ?h }\n"));
+    assert_first_fills(&fills_of_h(70, "file:///v12/fill_comment.ker", &with_comment));
+}
+
+#[test]
+fn hole_fill_offers_candidate_with_long_stem_in_string() {
+    let with_string = format!("let s = \"kerd_fill{}\"\nfn f(x: Int) -> Int {{ ?h }}\n", "_".repeat(242));
+    assert_first_fills(&fills_of_h(71, "file:///v12/fill_str_base.ker", "let s = \"ok\"\nfn f(x: Int) -> Int { ?h }\n"));
+    assert_first_fills(&fills_of_h(71, "file:///v12/fill_str.ker", &with_string));
+}
+
+#[test]
+fn hole_fill_offers_candidates_when_copy_name_exists() {
+    let with_taken = "fn kerd_fill_0_0_0() -> Int { 1 }\nfn f(x: Int) -> Int { ?h }\n";
+    assert_first_fills(&fills_of_h(72, "file:///v12/fill_taken.ker", with_taken));
+}
+
+#[test]
+fn hole_fill_offers_candidates_when_names_start_with_the_copy_stem() {
+    // `kerd_fill_0` in the text makes the stem `kerd_fill_1`; the name
+    // `kerd_fill_10_0` starts with that stem but not with `kerd_fill_1_`.
+    let with_taken =
+        "fn kerd_fill_0() -> Int { 0 }\nfn kerd_fill_10_0() -> Int { 1 }\nfn f(x: Int) -> Int { ?h }\n";
+    assert_first_fills(&fills_of_h(73, "file:///v12/fill_stem_taken.ker", with_taken));
+}
+
 #[test]
 fn normalized_file_uris_update_workspace_folders_and_package_mode() {
     let t = Temp::new("uri-norm");

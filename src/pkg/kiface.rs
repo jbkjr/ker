@@ -495,6 +495,20 @@ impl<'a> R<'a> {
         let s = self.take(n)?;
         String::from_utf8(s.to_vec()).map_err(|_| corrupt("invalid UTF-8 in .kiface"))
     }
+    fn name(&mut self) -> PkgResult<String> {
+        let s = self.str()?;
+        if !crate::lexer::ident_within_limit(&s) {
+            return Err(corrupt(format!("name in .kiface exceeds {} bytes", crate::lexer::MAX_IDENT_BYTES)));
+        }
+        Ok(s)
+    }
+    fn path_name(&mut self) -> PkgResult<String> {
+        let s = self.str()?;
+        if !s.split("::").all(crate::lexer::ident_within_limit) {
+            return Err(corrupt(format!("name segment in .kiface exceeds {} bytes", crate::lexer::MAX_IDENT_BYTES)));
+        }
+        Ok(s)
+    }
     fn strs(&mut self) -> PkgResult<Vec<String>> {
         let n = self.count(MIN_STR)?;
         let mut v = Self::vec(n)?;
@@ -722,7 +736,7 @@ impl Kiface {
             return Err(corrupt(".kiface checksum mismatch (damaged or tampered)"));
         }
         let mut r = R { b: body, i: 8 };
-        let pkg_id = r.str()?;
+        let pkg_id = r.name()?;
         let edition = r.str()?;
         let compiler_build_id = r.str()?;
         let abi_iface_hash = r.str()?;
@@ -816,7 +830,7 @@ impl Kiface {
         let n = r.count(MIN_TEMPLATE)?;
         let mut templates = R::vec(n)?;
         for _ in 0..n {
-            templates.push(Template { module: r.str()?, outside_impls: r.bool()?, source: r.str()?, digest: r.str()? });
+            templates.push(Template { module: r.path_name()?, outside_impls: r.bool()?, source: r.str()?, digest: r.str()? });
         }
         let capabilities = r.strs()?;
         let native = if r.bool()? {
@@ -872,7 +886,7 @@ impl Kiface {
         let mut trusted = Vec::new();
         for _ in 0..r.u32()? {
             trusted.push(super::caps::TrustRecord {
-                wrapper: r.str()?,
+                wrapper: r.path_name()?,
                 symbol: r.str()?,
                 foreign_lib_digest: r.str()?,
                 source_digest: r.str()?,
