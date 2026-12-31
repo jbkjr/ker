@@ -683,6 +683,71 @@ fn hole_fills_preserve_caller_types_tco_and_dependents() {
 }
 
 #[test]
+fn hole_fill_offers_candidate_with_long_stem_in_comment() {
+    let base = "fn f(x: Int) -> Int { ?h }\n";
+    let with_comment = format!("// kerd_fill{}\nfn f(x: Int) -> Int {{ ?h }}\n", "_".repeat(242));
+    let with_collision = "fn kerd_fill_0_0_0() -> Int { 1 }\nfn f(x: Int) -> Int { ?h }\n";
+    let fill_titles = |uri: &str, text: &str| -> Vec<String> {
+        let mut srv = server(None);
+        srv.handle(open(uri, 1, text));
+        actions(&mut srv, 70, uri, text)
+            .into_iter()
+            .map(|a| s(&a, "title").to_string())
+            .filter(|t| t.starts_with("Fill ?h"))
+            .collect()
+    };
+    let expected = fill_titles("file:///v12/fill_base.ker", base);
+    assert!(expected.iter().any(|t| t == "Fill ?h with `x` : Int"), "{expected:?}");
+    let got_comment = fill_titles("file:///v12/fill_comment.ker", &with_comment);
+    assert_eq!(got_comment, expected);
+    let got_collision = fill_titles("file:///v12/fill_collision.ker", with_collision);
+    assert!(got_collision.iter().any(|t| t == "Fill ?h with `x` : Int"), "{got_collision:?}");
+}
+
+#[test]
+fn hole_fill_offers_candidate_with_long_stem_in_string() {
+    let base = "let s = \"ok\"\nfn f(x: Int) -> Int { ?h }\n";
+    let with_string = format!("let s = \"kerd_fill{}\"\nfn f(x: Int) -> Int {{ ?h }}\n", "_".repeat(242));
+    let fill_titles = |uri: &str, text: &str| -> Vec<String> {
+        let mut srv = server(None);
+        srv.handle(open(uri, 1, text));
+        actions(&mut srv, 71, uri, text)
+            .into_iter()
+            .map(|a| s(&a, "title").to_string())
+            .filter(|t| t.starts_with("Fill ?h"))
+            .collect()
+    };
+    let expected = fill_titles("file:///v12/fill_str_base.ker", base);
+    assert!(expected.iter().any(|t| t == "Fill ?h with `x` : Int"), "{expected:?}");
+    let got_string = fill_titles("file:///v12/fill_str.ker", &with_string);
+    assert_eq!(got_string, expected);
+}
+
+#[test]
+fn hole_fill_offers_same_candidates_when_copy_name_exists() {
+    let with_taken = "fn kerd_fill_0_0_0() -> Int { 1 }\nfn f(x: Int) -> Int { ?h }\n";
+    let with_other = "fn other() -> Int { 1 }\nfn f(x: Int) -> Int { ?h }\n";
+    let fill_titles = |uri: &str, text: &str| -> Vec<String> {
+        let mut srv = server(None);
+        srv.handle(open(uri, 1, text));
+        actions(&mut srv, 72, uri, text)
+            .into_iter()
+            .map(|a| s(&a, "title").to_string())
+            .filter(|t| t.starts_with("Fill ?h"))
+            .collect()
+    };
+    let mut got: Vec<String> = fill_titles("file:///v12/fill_taken.ker", with_taken)
+        .into_iter()
+        .map(|t| t.replace("kerd_fill_0_0_0", "other"))
+        .collect();
+    let mut want = fill_titles("file:///v12/fill_other.ker", with_other);
+    assert!(want.iter().any(|t| t == "Fill ?h with `x` : Int"), "{want:?}");
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+}
+
+#[test]
 fn normalized_file_uris_update_workspace_folders_and_package_mode() {
     let t = Temp::new("uri-norm");
     // Part A: package-mode file opened through a `..` URI segment.

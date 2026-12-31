@@ -986,6 +986,27 @@ fn validate_all(c: &Checked, jobs: &[(&HoleGoal, Vec<String>)]) -> Vec<Vec<bool>
     quietly(|| validate_jobs(c, jobs))
 }
 
+/// Choose a `kerd_fill_<n>` stem in one pass over `text` so `text` holds
+/// `{stem}_` nowhere and every `{stem}_{k}_{i}` copy name is at most 52
+/// bytes (within [`crate::lexer::MAX_IDENT_BYTES`]).
+fn copy_stem(text: &str) -> String {
+    let mut used = std::collections::HashSet::new();
+    for (idx, _) in text.match_indices("kerd_fill_") {
+        let rest = &text[idx + "kerd_fill_".len()..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            if let Ok(n) = rest[..digits].parse::<usize>() {
+                used.insert(n);
+            }
+        }
+    }
+    let mut n = 0usize;
+    while used.contains(&n) {
+        n += 1;
+    }
+    format!("kerd_fill_{n}")
+}
+
 fn validate_jobs(c: &Checked, jobs: &[(&HoleGoal, Vec<String>)]) -> Vec<Vec<bool>> {
     let mut out: Vec<Vec<bool>> = jobs.iter().map(|(_, cs)| vec![false; cs.len()]).collect();
     let mut batched: Vec<(usize, &HoleGoal, &crate::ast::FnDecl, Span)> = Vec::new();
@@ -1004,11 +1025,8 @@ fn validate_jobs(c: &Checked, jobs: &[(&HoleGoal, Vec<String>)]) -> Vec<Vec<bool
     }
     let file = c.sources.get(c.entry);
     let mut text = file.text.clone();
-    // A copy name no existing identifier of the file uses.
-    let mut stem = "kerd_fill".to_string();
-    while file.text.contains(&stem) {
-        stem.push('_');
-    }
+    // A copy name whose `{stem}_` appears nowhere in the file's text.
+    let stem = copy_stem(&file.text);
     // (job, candidate, copy start, copy end, copy name, original name)
     let mut copies: Vec<(usize, usize, usize, usize, String, String)> = Vec::new();
     for &(k, h, f, span) in &batched {
@@ -1016,6 +1034,7 @@ fn validate_jobs(c: &Checked, jobs: &[(&HoleGoal, Vec<String>)]) -> Vec<Vec<bool
         let rel = |o: usize| o - span.start;
         for (i, cand) in jobs[k].1.iter().enumerate() {
             let name = format!("{stem}_{k}_{i}");
+            debug_assert!(crate::lexer::ident_within_limit(&name));
             let filled = format!("{}{}{}", &item[..rel(h.span.start)], cand, &item[rel(h.span.end)..]);
             let copy = rename_self(&filled, &f.name, &name);
             text.push_str("\n\n");
@@ -1094,4 +1113,36 @@ pub(crate) fn synthesize(c: &Checked, nodes: &Nodes, h: &HoleGoal) -> HoleCandid
 pub(crate) fn synthesize_all(c: &Checked, nodes: &Nodes) -> Vec<HoleCandidates> {
     let holes: Vec<&HoleGoal> = c.holes().iter().filter(|h| h.source == c.entry).collect();
     synthesize_these(c, nodes, &holes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_stem;
+
+    #[test]
+    fn copy_stem_avoids_every_occurrence_in_text() {
+        let many: String = (0..300).map(|n| format!("kerd_fill_{n}_0_0 ")).collect();
+        let thirty_digits = format!("kerd_fill_{}_0", "9".repeat(30));
+        let long_underscores = format!("kerd_fill{}", "_".repeat(242));
+        let cases: [(&str, &str); 12] = [
+            ("", "kerd_fill_0"),
+            ("kerd_fill_0_0_0", "kerd_fill_1"),
+            ("0kerd_fill_0_0_0", "kerd_fill_1"),
+            ("xkerd_fill_0_1_2", "kerd_fill_1"),
+            ("// xkerd_fill_0_1_2\n", "kerd_fill_1"),
+            ("\"xkerd_fill_0_1_2\"", "kerd_fill_1"),
+            ("kerd_fill_000_1", "kerd_fill_1"),
+            (&many, "kerd_fill_300"),
+            (&thirty_digits, "kerd_fill_0"),
+            (&long_underscores, "kerd_fill_0"),
+            ("let a = kerd_fill_", "kerd_fill_0"),
+            ("kerd_fill_1_", "kerd_fill_0"),
+        ];
+        for (text, want) in cases {
+            let stem = copy_stem(text);
+            assert_eq!(stem, want, "text={text:?}");
+            assert!(!text.contains(&format!("{stem}_")), "stem `{stem}_` found in {text:?}");
+            assert!(crate::lexer::ident_within_limit(&format!("{stem}_0_0")));
+        }
+    }
 }
