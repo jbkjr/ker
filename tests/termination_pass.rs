@@ -18145,3 +18145,245 @@ fn any_diverge_label_in_typed_byte_counts_are_independent_of_map_order() {
         );
     }
 }
+
+#[test]
+fn check_proof_nets_unmet_entries_order_by_owner_across_definition_orders() {
+    use ker::alloc_meter::Count;
+    use ker::ast::Stmt;
+    use ker::infer::{By, ProofStep, Reach, Role, SiteProof};
+    use ker::resolve::UseAt;
+    use ker::termination::goals::{check_proof_nets, GoalState};
+    use ker::types::{Ty, TyCon};
+
+    // Placing `a_fn` before or after `z_fn` flips their parser `NodeId` order
+    // while keeping `proof_owner_order_key` order (`a_fn` before `z_fn`).
+    // Sorting unmet proofs by owner first runs `a_fn`'s heavy transient search
+    // before `z_fn`'s large retained cache entries in both definition orders,
+    // keeping peak live bytes equal.
+    let mut hdr = String::from(
+        "trait Mark[a] { total fn mark(x: a) -> Int }\n\
+         impl Mark[() -> Int] { fn mark(f) { 1 } }\n\
+         trait S0[a] { total fn s0(x: a) -> Int }\n",
+    );
+    for i in 1..=90 {
+        hdr.push_str(&format!(
+            "trait S{i}[a] : S{}[a] {{ total fn s{i}(x: a) -> Int }}\n",
+            i - 1
+        ));
+    }
+    hdr.push_str(
+        "trait Hold[a] { total fn hold_v(x: a) -> Int }\n\
+         type Big[a] = Big(a)\n\
+         impl Hold[Big[a]] { fn hold_v(x) { 1 } }\n\
+         type Seed = Seed(Int)\n\
+         impl Hold[Seed] where S90[Seed] { fn hold_v(x) { 1 } }\n",
+    );
+    let fn_a = "fn a_fn() -> Int {\n  let a0 = 0\n  a0\n}\n";
+    let mut fn_z = String::from("fn z_fn() -> Int {\n");
+    for k in 0..40 {
+        fn_z.push_str(&format!("  let z{k} = {k}\n"));
+    }
+    fn_z.push_str("  z0\n}\n");
+
+    let run_order = |src: &str| -> (u32, u32, u64) {
+        let front = driver::load("unmet_owner_order.ker", src, &driver::no_loader);
+        let mut checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+
+        let a_def = checked.resolved.defs.iter().find(|d| d.name == "a_fn").unwrap().id;
+        let z_def = checked.resolved.defs.iter().find(|d| d.name == "z_fn").unwrap().id;
+        let let_ids = |def_id| -> Vec<ker::ast::NodeId> {
+            checked
+                .resolved
+                .fn_decl(def_id)
+                .unwrap()
+                .body
+                .stmts
+                .iter()
+                .filter_map(|s| match s {
+                    Stmt::Let { pat, .. } => Some(pat.id),
+                    _ => None,
+                })
+                .collect()
+        };
+        let a_id = let_ids(a_def)[0];
+        let z_ids = let_ids(z_def);
+        assert_eq!(z_ids.len(), 40);
+
+        let hold_tr = checked.resolved.traits.iter().find(|t| t.name == "Hold").unwrap().id;
+        let seed_tid = checked.resolved.types.iter().find(|ti| ti.name == "Seed").unwrap().id;
+        let big_tid = checked.resolved.types.iter().find(|ti| ti.name == "Big").unwrap().id;
+        let find_imp = |tid| {
+            checked
+                .resolved
+                .impls
+                .iter()
+                .find(|imp| {
+                    imp.trait_id == Some(hold_tr)
+                        && matches!(
+                            checked.typed.impl_heads.get(&imp.id).map(|sc| &sc.ty),
+                            Some(Ty::Con(TyCon::Adt(t), _)) if *t == tid
+                        )
+                })
+                .unwrap()
+                .id
+        };
+        let seed_imp = find_imp(seed_tid);
+        let big_imp = find_imp(big_tid);
+
+        checked.typed.proofs.clear();
+        checked.typed.proofs.insert(
+            (a_id, UseAt::Expr),
+            SiteProof {
+                def: Some(a_def),
+                default: None,
+                steps: vec![ProofStep {
+                    tr: hold_tr,
+                    by: By::Impl(seed_imp, Ty::Con(TyCon::Adt(seed_tid), vec![])),
+                    role: Role::Dict,
+                    reach: Reach::Root,
+                }],
+            },
+        );
+        for (k, &zid) in z_ids.iter().enumerate() {
+            let mut inner = Ty::Tuple(vec![Ty::int(); 12]);
+            for _ in 0..3 {
+                inner = Ty::Tuple(vec![inner.clone(), inner]);
+            }
+            let big_ty = Ty::Con(
+                TyCon::Adt(big_tid),
+                vec![Ty::Tuple(vec![inner, Ty::Tuple(vec![Ty::int(); k + 1])])],
+            );
+            checked.typed.proofs.insert(
+                (zid, UseAt::Expr),
+                SiteProof {
+                    def: Some(z_def),
+                    default: None,
+                    steps: vec![ProofStep {
+                        tr: hold_tr,
+                        by: By::Impl(big_imp, big_ty),
+                        role: Role::Dict,
+                        reach: Reach::Root,
+                    }],
+                },
+            );
+        }
+
+        let mut state = GoalState::new(&checked.resolved, &checked.typed);
+        let meter = Count::begin();
+        let res = check_proof_nets(&checked.resolved, &checked.typed, &checked.sources, &mut state);
+        let peak = meter.peak();
+        drop(meter);
+        assert_eq!(res, Ok(Vec::new()));
+        (a_id.0, z_ids[0].0, peak)
+    };
+
+    let (a_first_a, a_first_z, peak_az) = run_order(&format!("{hdr}{fn_a}{fn_z}"));
+    let (z_first_a, z_first_z, peak_za) = run_order(&format!("{hdr}{fn_z}{fn_a}"));
+    assert!(a_first_a < a_first_z && z_first_z < z_first_a);
+    assert_eq!(
+        peak_az, peak_za,
+        "expected equal peak bytes across definition orders: az={peak_az}, za={peak_za}"
+    );
+}
+
+#[test]
+fn check_proof_nets_met_entry_stops_after_first_report() {
+    use std::collections::HashSet;
+    use ker::ast::NodeId;
+    use ker::infer::{By, ProofStep, Reach, Role, SiteProof};
+    use ker::resolve::UseAt;
+    use ker::termination::goals::{check_proof_nets, GoalState, MetProof};
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+    use ker::types::{Ty, TyCon};
+
+    // Once one recorded impl proof for a met entry produces a report,
+    // `check_proof_nets` stops checking later proofs on that entry and spends
+    // zero budget units on a trailing non-root reachability query.
+    let mut src = String::from(
+        "trait Mark[a] { total fn mark(x: a) -> Int }\n\
+         impl Mark[() -> Int] { fn mark(f) { 1 } }\n\
+         trait C0[a] { total fn c0(x: a) -> Int }\n",
+    );
+    for i in 1..=12 {
+        src.push_str(&format!(
+            "trait C{i}[a] : C{}[a] {{ total fn c{i}(x: a) -> Int }}\n",
+            i - 1
+        ));
+    }
+    src.push_str(
+        "trait Pass[a] { total fn pass(x: a) -> a }\n\
+         type D[a] = D(a)\n\
+         impl Pass[D[a]] where C12[D[a]] { fn pass(x) { x } }\n\
+         fn go() -> Int { 0 }\n",
+    );
+
+    let front = driver::load("met_entry_break.ker", &src, &driver::no_loader);
+    let mut checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let go_def_info = checked.resolved.defs.iter().find(|d| d.name == "go").unwrap();
+    let go_def = go_def_info.id;
+    let go_source = go_def_info.source;
+    let go_span = go_def_info.span;
+    let go_line = checked.sources.get(go_source).line(go_span.start);
+
+    let pass_tr = checked.resolved.traits.iter().find(|t| t.name == "Pass").unwrap().id;
+    let d_tid = checked.resolved.types.iter().find(|ti| ti.name == "D").unwrap().id;
+    let d_imp = checked
+        .resolved
+        .impls
+        .iter()
+        .find(|imp| {
+            imp.trait_id == Some(pass_tr)
+                && matches!(
+                    checked.typed.impl_heads.get(&imp.id).map(|sc| &sc.ty),
+                    Some(Ty::Con(TyCon::Adt(t), _)) if *t == d_tid
+                )
+        })
+        .unwrap()
+        .id;
+    let fn_ty = Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty));
+    let carrying_d = Ty::Con(TyCon::Adt(d_tid), vec![fn_ty]);
+    let site_key = (NodeId(900_000), UseAt::Expr);
+
+    checked.typed.proofs.clear();
+    checked.typed.proofs.insert(
+        site_key,
+        SiteProof {
+            def: Some(go_def),
+            default: None,
+            steps: vec![
+                ProofStep {
+                    tr: pass_tr,
+                    by: By::Impl(d_imp, carrying_d.clone()),
+                    role: Role::Dict,
+                    reach: Reach::Root,
+                },
+                ProofStep {
+                    tr: pass_tr,
+                    by: By::Impl(d_imp, carrying_d),
+                    role: Role::Dict,
+                    reach: Reach::Bound,
+                },
+            ],
+        },
+    );
+
+    let budget = Budget::new(1000);
+    let mut state = GoalState::with_budget(&checked.resolved, &checked.typed, budget.clone());
+    state.met_proofs.insert(
+        site_key,
+        MetProof { linked: HashSet::new(), source: go_source, span: go_span },
+    );
+
+    let res = check_proof_nets(&checked.resolved, &checked.typed, &checked.sources, &mut state);
+    assert_eq!(res, Ok(vec![Unsupported::new("derived_fn_instance", go_line)]));
+    assert_eq!(
+        budget.used(),
+        0,
+        "expected no reachability units spent after the first report, got {}",
+        budget.used()
+    );
+}
