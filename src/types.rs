@@ -2408,4 +2408,33 @@ mod tests {
         assert_eq!(exact, Ok(expected));
         assert_eq!(left, 0);
     }
+
+    #[test]
+    fn zonk_resolves_row_tail_at_same_depth() {
+        let len = MAX_TYPE_DEPTH + 8;
+        let mut closed = Ty::RowEmpty;
+        for i in (0..len).rev() {
+            closed = Ty::RowExt(format!("L{i}"), vec![Ty::int()], Box::new(closed));
+        }
+
+        let mut s = Subst::new();
+        let z_closed = s.zonk(&closed);
+        assert_eq!(z_closed, closed);
+        assert!(!s.take_too_large());
+
+        let tail_var = s.fresh_erow();
+        let tail_id = match tail_var {
+            Ty::Var(v) => v,
+            _ => unreachable!(),
+        };
+        let mut open = tail_var;
+        for i in (0..len).rev() {
+            open = Ty::RowExt(format!("L{i}"), vec![Ty::int()], Box::new(open));
+        }
+        s.bind_var(tail_id, Ty::RowEmpty);
+
+        let z_open = s.zonk(&open);
+        assert_eq!(z_open, closed);
+        assert!(!s.take_too_large());
+    }
 }
