@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ker::cli;
 use ker::driver;
 use ker::fmt;
-use ker::pkg::caps::parse_trust;
+use ker::pkg::caps::{parse_trust, TrustRecord};
 use ker::pkg::kiface::{extract_kiface_from_source, Kiface};
 use ker::span::Span;
 
@@ -121,4 +121,65 @@ fn trust_file_rejects_wrapper_name_over_255_bytes() {
     assert_eq!(err.code, "E_TRUST_SYNTAX");
     let err = parse_trust(&trust_doc(&format!("pkg::{bad_name}"))).expect_err("256-byte qualified wrapper segment must fail");
     assert_eq!(err.code, "E_TRUST_SYNTAX");
+}
+
+#[test]
+fn kiface_decode_limits_only_loaded_names() {
+    let base = extract_kiface_from_source("lib", "lib", "pub fn f(x: a) -> a { x }\n").unwrap();
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let mk_trust = |wrapper: String| TrustRecord {
+        wrapper,
+        symbol: "c_f".into(),
+        foreign_lib_digest: digest.clone(),
+        source_digest: digest.clone(),
+        reviewer: "alice".into(),
+        note: "pure".into(),
+        thread_safe: false,
+        line: 0,
+    };
+
+    // 1. pkg_id: 255 accepted, 256 refused.
+    let mut k = base.clone();
+    k.pkg_id = "a".repeat(LIMIT);
+    k.abi_iface_hash = k.compute_abi_hash();
+    assert!(Kiface::decode(&k.encode()).is_ok());
+
+    let mut k = base.clone();
+    k.pkg_id = "a".repeat(LIMIT + 1);
+    k.abi_iface_hash = k.compute_abi_hash();
+    let err = Kiface::decode(&k.encode()).expect_err("256-byte pkg_id must fail");
+    assert_eq!(err.code, "E_KIFACE_CORRUPT");
+
+    // 2. templates[].module segment: 255 accepted, 256 refused.
+    let mut k = base.clone();
+    k.templates[0].module = format!("lib::{}", "a".repeat(LIMIT));
+    assert!(Kiface::decode(&k.encode()).is_ok());
+
+    let mut k = base.clone();
+    k.templates[0].module = format!("lib::{}", "a".repeat(LIMIT + 1));
+    let err = Kiface::decode(&k.encode()).expect_err("256-byte template module segment must fail");
+    assert_eq!(err.code, "E_KIFACE_CORRUPT");
+
+    // 3. trusted[].wrapper segment: 255 accepted, 256 refused.
+    let mut k = base.clone();
+    k.trusted.push(mk_trust(format!("lib::{}", "a".repeat(LIMIT))));
+    assert!(Kiface::decode(&k.encode()).is_ok());
+
+    let mut k = base.clone();
+    k.trusted.push(mk_trust(format!("lib::{}", "a".repeat(LIMIT + 1))));
+    let err = Kiface::decode(&k.encode()).expect_err("256-byte trusted wrapper segment must fail");
+    assert_eq!(err.code, "E_KIFACE_CORRUPT");
+
+    // Descriptive fields decode even above 255 bytes.
+    let mut k = base.clone();
+    k.exports[0].type_params = vec!["a".repeat(300)];
+    k.abi_iface_hash = k.compute_abi_hash();
+    let decoded = Kiface::decode(&k.encode()).expect("300-byte export type parameter must decode");
+    assert_eq!(decoded.exports[0].type_params[0].len(), 300);
+
+    let mut k = base.clone();
+    k.exports[0].id.module = format!("lib::{}", "a".repeat(300));
+    k.abi_iface_hash = k.compute_abi_hash();
+    let decoded = Kiface::decode(&k.encode()).expect("300-byte SymbolId module segment must decode");
+    assert_eq!(decoded.exports[0].id.module, format!("lib::{}", "a".repeat(300)));
 }

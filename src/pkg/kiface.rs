@@ -509,14 +509,6 @@ impl<'a> R<'a> {
         }
         Ok(s)
     }
-    fn names(&mut self) -> PkgResult<Vec<String>> {
-        let n = self.count(MIN_STR)?;
-        let mut v = Self::vec(n)?;
-        for _ in 0..n {
-            v.push(self.name()?);
-        }
-        Ok(v)
-    }
     fn strs(&mut self) -> PkgResult<Vec<String>> {
         let n = self.count(MIN_STR)?;
         let mut v = Self::vec(n)?;
@@ -526,7 +518,7 @@ impl<'a> R<'a> {
         Ok(v)
     }
     fn id(&mut self) -> PkgResult<SymbolId> {
-        Ok(SymbolId { pkg: self.name()?, module: self.path_name()?, def_path: self.str()? })
+        Ok(SymbolId { pkg: self.str()?, module: self.str()?, def_path: self.str()? })
     }
 }
 
@@ -757,7 +749,7 @@ impl Kiface {
             let key = r.str()?;
             let signature = r.str()?;
             let scheme = r.str()?;
-            let type_params = r.names()?;
+            let type_params = r.strs()?;
             let effect_row = r.strs()?;
             let effect_tail = if r.bool()? { Some(r.str()?) } else { None };
             let is_total = r.bool()?;
@@ -799,18 +791,18 @@ impl Kiface {
         let mut adts = R::vec(n)?;
         for _ in 0..n {
             let id = r.id()?;
-            let params = r.names()?;
+            let params = r.strs()?;
             let opaque = r.bool()?;
             let is_struct = r.bool()?;
             let nc = r.count(MIN_CTOR)?;
             let mut ctors = R::vec(nc)?;
             for _ in 0..nc {
                 let tag = r.u32()?;
-                let name = r.path_name()?;
+                let name = r.str()?;
                 let nf = r.count(MIN_FIELD)?;
                 let mut fields = R::vec(nf)?;
                 for _ in 0..nf {
-                    fields.push((r.name()?, r.str()?));
+                    fields.push((r.str()?, r.str()?));
                 }
                 ctors.push(CtorIface { tag, name, fields });
             }
@@ -819,15 +811,15 @@ impl Kiface {
         let n = r.count(MIN_EFFECT)?;
         let mut effects = R::vec(n)?;
         for _ in 0..n {
-            effects.push(EffectIface { id: r.id()?, is_cap: r.bool()?, params: r.names()?, ops: r.strs()? });
+            effects.push(EffectIface { id: r.id()?, is_cap: r.bool()?, params: r.strs()?, ops: r.strs()? });
         }
         let n = r.count(MIN_TRAIT)?;
         let mut traits = R::vec(n)?;
         for _ in 0..n {
             let id = r.id()?;
-            let param = r.name()?;
-            let supertraits = r.names()?;
-            let assoc_types = r.names()?;
+            let param = r.str()?;
+            let supertraits = r.strs()?;
+            let assoc_types = r.strs()?;
             let nm = r.count(MIN_METHOD)?;
             let mut methods = R::vec(nm)?;
             for _ in 0..nm {
