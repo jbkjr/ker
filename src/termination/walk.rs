@@ -29,7 +29,9 @@ use super::goals::{
     frame_assoc_ty, goal_proved_in_scope, has_matching_frame, meet_goals, scheme_goals,
     scheme_scope_bounds, ty_has_var, BoundFrame, Clause, Goal, GoalState, SchemeGoals, ScopeBounds,
 };
-use super::graph::{EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin};
+use super::graph::{
+    Callee, EdgeWhy, Graph, QId, SeedInfo, SeedKind, SummaryOrigin, UseId, UseSite,
+};
 use super::judge::{CheckKind, OwnerKind};
 use super::qty::{
     classify_written_mark, declared_field, declared_op_type, head_ty, identity,
@@ -39,11 +41,11 @@ use super::qty::{
 };
 use super::sub::{link_effect_row, sub, sub_effect_row, AmbientRow};
 use super::summary::{
-    allocate_copy, build_builtin_summary_with_budget, build_ctor_summary,
-    build_lib_fn_summary_with_budget, build_method_summary_with_budget, build_op_summary,
+    allocate_copy, build_builtin_summary_solved, build_ctor_summary_solved,
+    build_lib_fn_summary_solved, build_method_summary_solved, build_op_summary_solved,
     callback_builtin, collect_interface_slots, instantiate_summary, CallbackBuiltin, Slot, Summary,
 };
-use super::{is_library_def, DetHashMap, LoopSites, Unsupported};
+use super::{is_library_def, DetHashMap, LoopSites, Unsupported, WayState};
 
 /// Index of a callable record inside one SCC's [`GroupState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -93,6 +95,9 @@ pub struct RecordedUse {
 pub struct GroupState {
     pub callables: Vec<CallableRecord>,
     pub uses: Vec<RecordedUse>,
+    /// Parallel [`UseId`] per entry in `uses`, populated only when way
+    /// recording is enabled.
+    pub use_sites: Vec<UseId>,
     /// Top-level members of the current SCC -> their [`CallableId`].
     pub scc_defs: HashMap<DefId, CallableId>,
     /// Local `fn` binders in the current SCC -> their [`CallableId`].
@@ -325,6 +330,7 @@ pub fn prepare_callable(
     if let Some(owner) = spec.loop_owner {
         visited_owners.insert(owner);
     }
+    g.set_source(spec.source);
     let line_of = |span: Span| sources.get(spec.source).line(span.start);
     let impl_method = match spec.origin {
         SummaryOrigin::Def(d) if r.def(d).kind == DefKind::ImplMethod => Some(d),
@@ -588,6 +594,7 @@ pub struct BodyWalker<'a> {
     pub sources: &'a SourceMap,
     pub source: SourceId,
     pub summaries: &'a mut HashMap<ValueRef, Summary>,
+    pub(crate) ways: Option<&'a mut WayState>,
     pub group: &'a mut GroupState,
     pub loop_sites: &'a LoopSites<'a>,
     pub visited_owners: &'a mut HashSet<LoopOwner>,
@@ -620,6 +627,7 @@ impl<'a> BodyWalker<'a> {
         sources: &'a SourceMap,
         source: SourceId,
         summaries: &'a mut HashMap<ValueRef, Summary>,
+        ways: Option<&'a mut WayState>,
         group: &'a mut GroupState,
         loop_sites: &'a LoopSites<'a>,
         visited_owners: &'a mut HashSet<LoopOwner>,
@@ -628,12 +636,14 @@ impl<'a> BodyWalker<'a> {
         must_finish: QId,
         unsupported: &'a mut Vec<Unsupported>,
     ) -> Self {
+        g.set_source(source);
         Self {
             r,
             t,
             sources,
             source,
             summaries,
+            ways,
             group,
             loop_sites,
             visited_owners,
@@ -711,7 +721,7 @@ impl<'a> BodyWalker<'a> {
             coercions,
             &|ty| ctx.recorded(ty),
             &self.t.param_flow,
-            EdgeWhy::Call(span),
+            EdgeWhy::Effect(span),
             self.g,
         ) {
             Ok(c) => c,
@@ -1315,6 +1325,14 @@ impl<'a> BodyWalker<'a> {
             Ok((qty, fresh_slots, copy_goals)) => {
                 self.group.callables[callee.0].has_use = true;
                 self.group.uses.push(RecordedUse { callee, fresh_slots, sink: use_sink, span });
+                if self.g.recording_ways() {
+                    let site = self.g.add_use(UseSite {
+                        callee: Callee::Here(callee),
+                        source: self.source,
+                        span,
+                    });
+                    self.group.use_sites.push(site);
+                }
                 if !copy_goals.is_empty() || proof_key.is_some() {
                     self.meet_goals(copy_goals, use_sink, proof_key, span);
                 }
@@ -1511,7 +1529,7 @@ impl<'a> BodyWalker<'a> {
             };
             let ann_qty = self.qualify(&pat_ty, Some(&written), te.span());
             if self.unsupported.len() == prev_unsup {
-                self.fit(&val_qty, &ann_qty, EdgeWhy::WrittenMark(span), span);
+                self.fit(&val_qty, &ann_qty, EdgeWhy::Annotation(span), span);
             }
             ann_qty
         } else {
@@ -1702,19 +1720,22 @@ impl<'a> BodyWalker<'a> {
         let budget = self.g.budget().clone();
         let built = match v {
             ValueRef::Def(d) if is_library_def(self.r, d) && self.r.def(d).kind == DefKind::Fn => {
-                build_lib_fn_summary_with_budget(self.r, self.t, d, line, budget)
+                build_lib_fn_summary_solved(self.r, self.t, d, line, budget)
             }
             ValueRef::Def(_) => return false,
-            ValueRef::Ctor(c) => build_ctor_summary(self.r, self.t, c, line, budget),
-            ValueRef::Builtin(b) => build_builtin_summary_with_budget(self.r, self.t, b, line, budget),
-            ValueRef::Op(o) => build_op_summary(self.r, self.t, o, line, budget),
+            ValueRef::Ctor(c) => build_ctor_summary_solved(self.r, self.t, c, line, budget),
+            ValueRef::Builtin(b) => build_builtin_summary_solved(self.r, self.t, b, line, budget),
+            ValueRef::Op(o) => build_op_summary_solved(self.r, self.t, o, line, budget),
             ValueRef::Method(tr, mi) => {
-                build_method_summary_with_budget(self.r, self.t, tr, mi, line, budget)
+                build_method_summary_solved(self.r, self.t, tr, mi, line, budget)
             }
         };
         match built {
-            Ok(summary) => {
+            Ok((summary, solved)) => {
                 self.summaries.insert(v, summary);
+                if let (Some(ways), Some(solved)) = (&mut self.ways, solved) {
+                    ways.record_summary(v, solved, CallableId(0));
+                }
                 true
             }
             Err(u) => {
@@ -2696,7 +2717,7 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 };
                 let ann_qty = self.qualify(&res_ty, Some(&written), te.span());
-                self.fit(&xq, &ann_qty, EdgeWhy::WrittenMark(e.span), e.span);
+                self.fit(&xq, &ann_qty, EdgeWhy::Annotation(e.span), e.span);
                 ann_qty
             }
             // Explicit unsupported arms (no wildcard): every deferred construct
@@ -2971,7 +2992,7 @@ impl<'a> BodyWalker<'a> {
                     row,
                     Dir::Forward,
                     &self.t.param_flow,
-                    EdgeWhy::Call(span),
+                    EdgeWhy::Effect(span),
                     self.g,
                 ) {
                     self.note_unsupported(kind, span);
@@ -3161,7 +3182,7 @@ impl<'a> BodyWalker<'a> {
                     return QTy::Plain;
                 }
             };
-            self.fit(&cur, &ann_qty, EdgeWhy::WrittenMark(ann.let_span), ann.let_span);
+            self.fit(&cur, &ann_qty, EdgeWhy::Annotation(ann.let_span), ann.let_span);
             cur = ann_qty;
         }
         cur

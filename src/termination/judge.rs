@@ -105,6 +105,16 @@ impl OwnerKind {
     }
 }
 
+/// One step along the shortest way from a loop seed to a must-finish target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub word: &'static str,
+    pub source: SourceId,
+    pub span: Span,
+    pub from: (usize, QId),
+    pub to: (usize, QId),
+}
+
 /// An objection found by the termination pass: a must-finish owner reached by
 /// a `MayLoop` seed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,18 +148,34 @@ pub fn judge_owner(
     owner_span: Span,
     sources: &SourceMap,
 ) -> Option<Objection> {
+    judge_owner_with_target(loops, targets, owner, owner_source, owner_span, sources)
+        .map(|(obj, _)| obj)
+}
+
+/// Judge one owner and return both its [`Objection`] and the target node hit.
+pub(crate) fn judge_owner_with_target(
+    loops: &LoopReach,
+    targets: &[QId],
+    owner: &OwnerKind,
+    owner_source: SourceId,
+    owner_span: Span,
+    sources: &SourceMap,
+) -> Option<(Objection, QId)> {
     for &target in targets {
         if let Some(seed) = loops.first_seed_to(target) {
             let owner_line = sources.get(owner_source).line(owner_span.start);
             let seed_line = sources.get(seed.source).line(seed.span.start);
-            return Some(Objection {
-                owner: owner.clone(),
-                owner_source,
-                owner_span,
-                owner_line,
-                seed,
-                seed_line,
-            });
+            return Some((
+                Objection {
+                    owner: owner.clone(),
+                    owner_source,
+                    owner_span,
+                    owner_line,
+                    seed,
+                    seed_line,
+                },
+                target,
+            ));
         }
     }
     None

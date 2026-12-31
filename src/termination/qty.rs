@@ -1825,7 +1825,7 @@ pub fn qualify_ty(ty: &Ty, written: Option<&WrittenTy>, ctx: &mut QualCtx<'_>, g
                             g.seed(q, SeedInfo { kind, source: ctx.source, span: ctx.span });
                         }
                         if mark.must_finish {
-                            g.edge(q, ctx.must_finish, EdgeWhy::WrittenMark(ctx.span));
+                            g.edge_in(ctx.source, q, ctx.must_finish, EdgeWhy::WrittenMark(ctx.span));
                         }
                         q
                     }

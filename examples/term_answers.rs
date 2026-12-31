@@ -25,7 +25,19 @@ fn headings(c: &Checked) -> String {
     c.errors().map(|d| code_heading(&d.code)).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join("|")
 }
 
-fn print_pass_result(tag: &str, res: &CheckResult, sources: &SourceMap, show_files: bool) {
+fn usage() -> ! {
+    eprintln!("usage: term_answers <file.ker|package_dir> [--steps]");
+    std::process::exit(2);
+}
+
+fn print_pass_result(
+    tag: &str,
+    res: &CheckResult,
+    sources: &SourceMap,
+    entry_source: SourceId,
+    show_files: bool,
+    show_steps: bool,
+) {
     if res.is_unsupported() {
         println!("{tag} unsupported");
         for u in &res.unsupported {
@@ -36,7 +48,7 @@ fn print_pass_result(tag: &str, res: &CheckResult, sources: &SourceMap, show_fil
         let loc = |src: SourceId, line: usize| {
             if show_files { format!("{}:{line}", sources.get(src).name) } else { line.to_string() }
         };
-        for o in &res.objections {
+        for (idx, o) in res.objections.iter().enumerate() {
             println!(
                 "{tag}-OBJECTION {} {} {} {}",
                 o.owner_name(),
@@ -44,6 +56,37 @@ fn print_pass_result(tag: &str, res: &CheckResult, sources: &SourceMap, show_fil
                 o.seed.kind.as_str(),
                 loc(o.seed.source, o.seed_line)
             );
+            if show_steps {
+                let way = res.ways.get(idx).map(Vec::as_slice).unwrap_or(&[]);
+                if way.is_empty() {
+                    println!("{tag}-STEPS none");
+                } else {
+                    for step in way {
+                        let sf = sources.get(step.source);
+                        let lc = sf.line_col(step.span.start);
+                        let word = step.word.replace(' ', "_");
+                        let text: String = sf
+                            .slice(step.span)
+                            .chars()
+                            .take(60)
+                            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                            .collect();
+                        let (fg, fq) = step.from;
+                        let (tg, tq) = step.to;
+                        if step.source == entry_source {
+                            println!(
+                                "{tag}-STEP {}:{} {} {} [{}.{} {}.{}] | {text}",
+                                lc.line, lc.col, step.span.len(), word, fg, fq.0, tg, tq.0
+                            );
+                        } else {
+                            println!(
+                                "{tag}-STEP {}:{} {} {} [{}.{} {}.{}] @{} | {text}",
+                                lc.line, lc.col, step.span.len(), word, fg, fq.0, tg, tq.0, sf.name
+                            );
+                        }
+                    }
+                }
+            }
         }
     } else {
         println!("{tag} accepted");
@@ -86,9 +129,14 @@ fn check_target(path: &Path, target: Option<&Path>, labels_off: bool) -> CheckOu
 }
 
 fn run() -> i32 {
-    let Some(path_str) = std::env::args().nth(1) else {
-        eprintln!("usage: term_answers <file.ker|package_dir>");
-        return 2;
+    let mut args = std::env::args().skip(1);
+    let Some(path_str) = args.next() else {
+        usage();
+    };
+    let show_steps = match (args.next().as_deref(), args.next()) {
+        (None, None) => false,
+        (Some("--steps"), None) => true,
+        _ => usage(),
     };
     let path = Path::new(&path_str);
     let tmp = if path.is_dir() {
@@ -111,8 +159,13 @@ fn run() -> i32 {
             driver::check_backend(&mut cm);
             if cm.ok() {
                 println!("M ok");
-                let j = termination::check(&cm.resolved, &cm.typed, &cm.sources, false);
-                print_pass_result("J", &j, &cm.sources, show_files);
+                let entry_m = cm.resolved.modules[cm.resolved.entry_module()].source;
+                let j = if show_steps {
+                    termination::check_with_ways(&cm.resolved, &cm.typed, &cm.sources, false)
+                } else {
+                    termination::check(&cm.resolved, &cm.typed, &cm.sources, false)
+                };
+                print_pass_result("J", &j, &cm.sources, entry_m, show_files, show_steps);
             } else {
                 println!("M refused {}", headings(&cm));
                 println!("J skipped");
@@ -140,8 +193,26 @@ fn run() -> i32 {
                     driver::check_backend(&mut cs);
                     println!("S skipped");
                 } else {
-                    let (s, run) =
-                        termination::check_with_units(&cs.resolved, &cs.typed, &cs.sources, true);
+                    let dump_edges = show_steps && std::env::var_os("KER_TERM_EDGES").is_some();
+                    let mut dumped_edges = Vec::new();
+                    let (s, run) = if dump_edges {
+                        termination::check_with_units_and_ways_edges(
+                            &cs.resolved,
+                            &cs.typed,
+                            &cs.sources,
+                            true,
+                            Some(&mut dumped_edges),
+                        )
+                    } else if show_steps {
+                        termination::check_with_units_and_ways(
+                            &cs.resolved,
+                            &cs.typed,
+                            &cs.sources,
+                            true,
+                        )
+                    } else {
+                        termination::check_with_units(&cs.resolved, &cs.typed, &cs.sources, true)
+                    };
                     if std::env::var_os("KER_TERM_UNITS").is_some() {
                         eprintln!(
                             "S-UNITS nodes={} limit={} units={}",
@@ -152,12 +223,32 @@ fn run() -> i32 {
                             run.requested, run.peak, run.limit_requested, run.limit_peak
                         );
                     }
+                    if dump_edges {
+                        for line in &dumped_edges {
+                            eprintln!("S-EDGE {line}");
+                        }
+                    }
+                    let entry_s = cs.resolved.modules[cs.resolved.entry_module()].source;
                     if !s.is_unsupported() && !s.objections.is_empty() {
-                        print_pass_result("S", &s, &cs.sources, show_files);
+                        print_pass_result(
+                            "S",
+                            &s,
+                            &cs.sources,
+                            entry_s,
+                            show_files,
+                            show_steps,
+                        );
                     } else {
                         driver::check_backend(&mut cs);
                         if cs.ok() {
-                            print_pass_result("S", &s, &cs.sources, show_files);
+                            print_pass_result(
+                                "S",
+                                &s,
+                                &cs.sources,
+                                entry_s,
+                                show_files,
+                                show_steps,
+                            );
                         } else {
                             println!("S refused {}", headings(&cs));
                         }

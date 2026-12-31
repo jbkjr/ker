@@ -3,12 +3,13 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::graph::{Budget, Graph, LoopReach, QId, RoundReach};
+use super::graph::{Budget, Graph, LoopReach, QId, RoundReach, UseId};
 use super::summary::{apply_round_summary, solve_round_edges, SearchKind, SlotSearches};
 use super::walk::{CallableId, CallableRecord, GroupState};
 
 /// Says of a node whether it is the sink of a callable or of one nested in it,
 /// and whether it is an input slot of a callable strictly enclosing another.
+#[derive(Debug)]
 pub struct NestedSinks {
     /// The callables are numbered so that those nested in one follow it
     /// directly. This is the range of numbers of each callable and those
@@ -90,6 +91,26 @@ impl NestedSinks {
         };
         owner != callable && self.ranges[owner.0].contains(&self.ranges[callable.0].start)
     }
+
+    /// Whether `q` is the sink of any callable in this group.
+    pub fn is_any_sink(&self, q: QId) -> bool {
+        !self.numbers_of_sink[q.index()].is_empty()
+    }
+
+    /// Release the `input_owner` table once summary extraction has finished.
+    pub fn release_solver_tables(&mut self) {
+        self.input_owner = Vec::new();
+    }
+}
+
+/// A finished graph with what is needed to look inside its callables.
+#[derive(Debug)]
+pub struct Solved {
+    pub id: u32,
+    pub graph: Graph,
+    pub sinks: NestedSinks,
+    /// Interface slot nodes indexed by [`CallableId`].
+    pub slots: Vec<Vec<QId>>,
 }
 
 /// Recompute the summaries of the group's callables and apply them to the
@@ -119,6 +140,13 @@ pub fn close_group(group: &GroupState, sinks: &NestedSinks, g: &mut Graph) -> Lo
     let mut uses_of = vec![Vec::new(); group.callables.len()];
     for u in &group.uses {
         uses_of[u.callee.0].push(u);
+    }
+    let mut sites_of: Vec<Vec<UseId>> = Vec::new();
+    if g.recording_ways() {
+        sites_of = vec![Vec::new(); group.callables.len()];
+        for (u, &site) in group.uses.iter().zip(&group.use_sites) {
+            sites_of[u.callee.0].push(site);
+        }
     }
     // The searches of the callables that are used, slot after slot, and the
     // first slot of each callable.
@@ -199,13 +227,15 @@ pub fn close_group(group: &GroupState, sinks: &NestedSinks, g: &mut Graph) -> Lo
                 return LoopReach::default();
             }
             let known = g.edge_count();
-            for u in &uses_of[c] {
+            for (ui, u) in uses_of[c].iter().enumerate() {
+                let site = sites_of.get(c).map(|s| s[ui]);
                 apply_round_summary(
                     &solved,
                     &rec.slots,
                     &u.fresh_slots,
                     u.sink,
                     u.span,
+                    site,
                     g,
                     &mut summary_seeds,
                 );

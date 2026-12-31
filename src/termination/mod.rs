@@ -3,6 +3,7 @@
 //! Reads `Resolved` and `Typed` (including recorded written types and loop
 //! sites) without mutating either.
 
+pub mod explain;
 pub mod goals;
 pub mod graph;
 pub mod id_ty;
@@ -48,19 +49,20 @@ use crate::resolve::{
 use crate::span::{SourceId, SourceMap, Span};
 use crate::types::{label_base, Kind, Pred, Scheme, Subst, Ty, TyCon, DIVERGE};
 
+use explain::{Explainer, PendingWay};
 use goals::{
     check_proof_nets, impl_clause, meet_goals, read_builtin_assoc, read_impl_assoc, read_impl_head,
     scheme_goals, scheme_scope_bounds, BoundFrame, Clause, Goal, GoalState, SchemeGoals,
 };
 use graph::{Budget, EdgeWhy, Graph, LoopReach, QId, SeedInfo, SeedKind, SummaryOrigin};
-use judge::{judge_owner, Objection, OwnerKind};
+use judge::{judge_owner, judge_owner_with_target, Objection, OwnerKind, Step};
 use qty::{
     identity, is_ignored_effect_label, qualify_args, zonk_ty, zonk_tys, ArgsOf, ELabel, ERow, QArg,
     QArgs, QRow, QTy, QualCtx,
 };
-use solve::{close_group, NestedSinks};
+use solve::{close_group, NestedSinks, Solved};
 use summary::{
-    build_extern_fn_summary, init_decl_params, instantiate_summary, read_method_decl,
+    build_extern_fn_summary_solved, init_decl_params, instantiate_summary, read_method_decl,
     solve_summary, Summary,
 };
 use walk::{
@@ -86,6 +88,9 @@ impl Unsupported {
 pub struct CheckResult {
     pub objections: Vec<Objection>,
     pub unsupported: Vec<Unsupported>,
+    /// Shortest expanded way for each objection in [`Self::objections`], in
+    /// the same order; populated only when explanation is requested.
+    pub ways: Vec<Vec<Step>>,
 }
 
 impl CheckResult {
@@ -404,6 +409,17 @@ pub fn check(r: &Resolved, t: &Typed, sources: &SourceMap, labels_off: bool) -> 
     check_with_units(r, t, sources, labels_off).0
 }
 
+/// Run the termination pass and explain each objection by the shortest
+/// expanded way from the loop the pass named for it.
+pub fn check_with_ways(
+    r: &Resolved,
+    t: &Typed,
+    sources: &SourceMap,
+    labels_off: bool,
+) -> CheckResult {
+    check_with_units_and_ways(r, t, sources, labels_off).0
+}
+
 /// Run the termination pass and return both the verdict and the budget counts
 /// (type nodes, unit and byte limits, and amounts spent).
 pub fn check_with_units(
@@ -412,13 +428,49 @@ pub fn check_with_units(
     sources: &SourceMap,
     labels_off: bool,
 ) -> (CheckResult, RunBudget) {
+    check_with_units_inner(r, t, sources, labels_off, false, None)
+}
+
+/// Run the termination pass with objection way explanation enabled and return
+/// both the verdict (with `ways`) and the budget counts.
+pub fn check_with_units_and_ways(
+    r: &Resolved,
+    t: &Typed,
+    sources: &SourceMap,
+    labels_off: bool,
+) -> (CheckResult, RunBudget) {
+    check_with_units_inner(r, t, sources, labels_off, true, None)
+}
+
+/// Run the termination pass with way explanation enabled and optionally collect
+/// the opened graphs' edges for external breadth-first verification.
+#[doc(hidden)]
+pub fn check_with_units_and_ways_edges(
+    r: &Resolved,
+    t: &Typed,
+    sources: &SourceMap,
+    labels_off: bool,
+    dump_edges: Option<&mut Vec<String>>,
+) -> (CheckResult, RunBudget) {
+    check_with_units_inner(r, t, sources, labels_off, true, dump_edges)
+}
+
+fn check_with_units_inner(
+    r: &Resolved,
+    t: &Typed,
+    sources: &SourceMap,
+    labels_off: bool,
+    record_ways: bool,
+    dump_edges: Option<&mut Vec<String>>,
+) -> (CheckResult, RunBudget) {
     let type_nodes = typed_type_nodes(t);
-    let budget = Budget::with_byte_limits(
+    let budget = Budget::with_byte_limits_and_ways(
         unit_limit(type_nodes),
         bytes_requested_limit(type_nodes),
         bytes_live_limit(type_nodes),
+        record_ways,
     );
-    let res = check_with_budget(r, t, sources, labels_off, budget.clone());
+    let res = check_with_budget_inner(r, t, sources, labels_off, budget.clone(), dump_edges);
     (
         res,
         RunBudget {
@@ -433,6 +485,25 @@ pub fn check_with_units(
     )
 }
 
+/// Run the termination pass with a flag-off budget and report whether the
+/// pass retained way-explanation state when it finished.
+#[doc(hidden)]
+pub fn check_has_way_state(
+    r: &Resolved,
+    t: &Typed,
+    sources: &SourceMap,
+    labels_off: bool,
+) -> bool {
+    let type_nodes = typed_type_nodes(t);
+    let budget = Budget::with_byte_limits(
+        unit_limit(type_nodes),
+        bytes_requested_limit(type_nodes),
+        bytes_live_limit(type_nodes),
+    );
+    let _count_guard = budget.begin_count();
+    check_with_budget_body(r, t, sources, labels_off, &budget, None).1
+}
+
 /// Run the termination pass with a caller-supplied [`Budget`].
 pub fn check_with_budget(
     r: &Resolved,
@@ -441,12 +512,29 @@ pub fn check_with_budget(
     labels_off: bool,
     budget: Budget,
 ) -> CheckResult {
+    check_with_budget_inner(r, t, sources, labels_off, budget, None)
+}
+
+fn check_with_budget_inner(
+    r: &Resolved,
+    t: &Typed,
+    sources: &SourceMap,
+    labels_off: bool,
+    budget: Budget,
+    mut dump_edges: Option<&mut Vec<String>>,
+) -> CheckResult {
+    let dump_start = dump_edges.as_ref().map_or(0, |b| b.len());
     let _count_guard = budget.begin_count();
-    let res = check_with_budget_body(r, t, sources, labels_off, &budget);
+    let (res, _) =
+        check_with_budget_body(r, t, sources, labels_off, &budget, dump_edges.as_deref_mut());
     if budget.over_limit() {
+        if let Some(buf) = dump_edges {
+            buf.truncate(dump_start);
+        }
         return CheckResult {
             objections: Vec::new(),
             unsupported: vec![Unsupported::new("too_large", 1)],
+            ways: Vec::new(),
         };
     }
     res
@@ -458,12 +546,13 @@ fn check_with_budget_body(
     sources: &SourceMap,
     labels_off: bool,
     budget: &Budget,
-) -> CheckResult {
+    dump_edges: Option<&mut Vec<String>>,
+) -> (CheckResult, bool) {
     let mut out = CheckResult::default();
 
     if labels_off && any_diverge_label_in_typed(t) {
         out.unsupported.push(Unsupported::new("leftover_diverge", 0));
-        return out;
+        return (out, false);
     }
 
     // Index recorded loop sites by innermost enclosing callable, rejecting any
@@ -510,10 +599,14 @@ fn check_with_budget_body(
         }
         while let Some(p) = place {
             if !budget.step() {
-                return CheckResult {
-                    objections: Vec::new(),
-                    unsupported: vec![Unsupported::new("too_large", 1)],
-                };
+                return (
+                    CheckResult {
+                        objections: Vec::new(),
+                        unsupported: vec![Unsupported::new("too_large", 1)],
+                        ways: Vec::new(),
+                    },
+                    false,
+                );
             }
             // Inference always records the enclosing handle, so a cycle cannot
             // occur; stop and report `handler_within_cycle` as a safety net.
@@ -629,7 +722,7 @@ fn check_with_budget_body(
     }
 
     if !out.unsupported.is_empty() {
-        return out;
+        return (out, false);
     }
 
     let mut goals = GoalState::with_budget(r, t, budget.clone());
@@ -652,10 +745,14 @@ fn check_with_budget_body(
                 }
                 Ok(false) => {}
                 Err("too_large") => {
-                    return CheckResult {
-                        objections: Vec::new(),
-                        unsupported: vec![Unsupported::new("too_large", 1)],
-                    };
+                    return (
+                        CheckResult {
+                            objections: Vec::new(),
+                            unsupported: vec![Unsupported::new("too_large", 1)],
+                            ways: Vec::new(),
+                        },
+                        false,
+                    );
                 }
                 Err(kind) => {
                     law_report = Some(kind);
@@ -673,7 +770,7 @@ fn check_with_budget_body(
                 }
             }
             if !out.unsupported.is_empty() {
-                return out;
+                return (out, false);
             }
         }
     }
@@ -688,26 +785,32 @@ fn check_with_budget_body(
         loop_sites: &loop_sites,
         visited_owners: HashSet::new(),
         summaries: HashMap::new(),
+        ways: budget.record_ways().then(|| Box::new(WayState::new())),
         goals,
         budget: budget.clone(),
         out,
     };
     let run_res = pass.run(&extern_defs, &walked_defs, &type_inv_defs, &impl_method_decls);
+    let had_way_state = pass.ways.is_some();
     if pass.budget.over_limit() {
-        return CheckResult {
-            objections: Vec::new(),
-            unsupported: vec![Unsupported::new("too_large", 1)],
-        };
+        return (
+            CheckResult {
+                objections: Vec::new(),
+                unsupported: vec![Unsupported::new("too_large", 1)],
+                ways: Vec::new(),
+            },
+            had_way_state,
+        );
     }
     if let Err(u) = run_res {
         pass.out.unsupported.push(u);
-        return pass.out;
+        return (pass.out, had_way_state);
     }
     if !pass.out.unsupported.is_empty() {
-        return pass.out;
+        return (pass.out, had_way_state);
     }
 
-    let PassCtx { visited_owners, mut goals, mut out, .. } = pass;
+    let PassCtx { visited_owners, ways, mut goals, mut out, .. } = pass;
     for (owner, line) in user_seed_sites {
         if !visited_owners.contains(&owner) {
             out.unsupported.push(Unsupported::new("loop_site_unvisited_owner", line));
@@ -717,20 +820,85 @@ fn check_with_budget_body(
     match check_proof_nets(r, t, sources, &mut goals) {
         Ok(reports) => out.unsupported.extend(reports),
         Err(u) => {
-            return CheckResult { objections: Vec::new(), unsupported: vec![u] };
+            return (
+                CheckResult { objections: Vec::new(), unsupported: vec![u], ways: Vec::new() },
+                had_way_state,
+            );
         }
     }
 
-    out.objections.sort_by(|a, b| {
-        (a.owner_source, a.owner_span.start, a.owner_span.end, a.owner_name()).cmp(&(
-            b.owner_source,
-            b.owner_span.start,
-            b.owner_span.end,
-            b.owner_name(),
-        ))
-    });
+    if !budget.record_ways() {
+        out.objections.sort_by(|a, b| objection_sort_key(a).cmp(&objection_sort_key(b)));
+        return (out, had_way_state);
+    }
 
-    out
+    if out.unsupported.is_empty() && !out.objections.is_empty() {
+        let ways_state = ways.expect("way state must exist when way recording is enabled");
+        let mut explainer = Explainer::new(r, sources, &ways_state.solved_summaries, budget);
+        let mut ways_by_idx: Vec<Vec<Step>> = vec![Vec::new(); out.objections.len()];
+        for pw in &ways_state.pending_ways {
+            match explainer.explain(pw) {
+                Ok(way) => ways_by_idx[pw.obj_index] = way,
+                Err(_) => {
+                    return (
+                        CheckResult {
+                            objections: Vec::new(),
+                            unsupported: vec![Unsupported::new("too_large", 1)],
+                            ways: Vec::new(),
+                        },
+                        had_way_state,
+                    );
+                }
+            }
+        }
+        let mut order: Vec<usize> = (0..out.objections.len()).collect();
+        order.sort_by(|&ia, &ib| {
+            objection_sort_key(&out.objections[ia]).cmp(&objection_sort_key(&out.objections[ib]))
+        });
+        if let Some(buf) = dump_edges {
+            let mut pw_by_idx: Vec<Option<usize>> = vec![None; out.objections.len()];
+            for (pi, pw) in ways_state.pending_ways.iter().enumerate() {
+                pw_by_idx[pw.obj_index] = Some(pi);
+            }
+            if explainer.dump_graphs(buf).is_err() {
+                return (
+                    CheckResult {
+                        objections: Vec::new(),
+                        unsupported: vec![Unsupported::new("too_large", 1)],
+                        ways: Vec::new(),
+                    },
+                    had_way_state,
+                );
+            }
+            for (sorted_idx, &orig_idx) in order.iter().enumerate() {
+                if let Some(pi) = pw_by_idx[orig_idx] {
+                    let pw = &ways_state.pending_ways[pi];
+                    if let Some(gid) = explainer.graph_index(&pw.solved) {
+                        buf.push(format!(
+                            "TARGET {sorted_idx} {gid} {} {} {} {} {}",
+                            pw.target.0,
+                            pw.seed.kind.as_str(),
+                            pw.seed.source.0,
+                            pw.seed.span.start,
+                            pw.seed.span.end
+                        ));
+                    }
+                }
+            }
+        }
+        let mut old_objs: Vec<Option<Objection>> = out.objections.into_iter().map(Some).collect();
+        let mut old_ways: Vec<Option<Vec<Step>>> = ways_by_idx.into_iter().map(Some).collect();
+        out.objections = order.iter().map(|&i| old_objs[i].take().unwrap()).collect();
+        out.ways = order.iter().map(|&i| old_ways[i].take().unwrap()).collect();
+    }
+
+    (out, had_way_state)
+}
+
+/// Sort key for ordering [`Objection`] entries consistently across flag-off
+/// and flag-on runs.
+fn objection_sort_key(o: &Objection) -> (SourceId, usize, usize, &str) {
+    (o.owner_source, o.owner_span.start, o.owner_span.end, o.owner_name())
 }
 
 /// The contract clauses of the walked functions and the invariants of the
@@ -1069,6 +1237,55 @@ struct WalkedGroup<'a> {
     entries: Vec<(CallableId, CallableSpec<'a>, PreparedCallable)>,
 }
 
+/// Pass-level state kept only when way explanation is enabled: finished
+/// summary graphs and judged objections waiting for their shortest way.
+pub(crate) struct WayState {
+    solved_summaries: HashMap<ValueRef, (Rc<Solved>, CallableId)>,
+    pending_ways: Vec<PendingWay>,
+}
+
+impl WayState {
+    fn new() -> Self {
+        Self { solved_summaries: HashMap::new(), pending_ways: Vec::new() }
+    }
+
+    /// Retain the finished graph of a summarized callable.
+    pub(crate) fn record_summary(&mut self, v: ValueRef, solved: Rc<Solved>, cid: CallableId) {
+        self.solved_summaries.insert(v, (solved, cid));
+    }
+
+    /// Queue pending ways for every objection judged in one finished group.
+    fn record_group_pending_ways(
+        &mut self,
+        solved: &Rc<Solved>,
+        hits: Vec<(usize, QId, SeedInfo)>,
+    ) {
+        for (obj_index, target, seed) in hits {
+            self.pending_ways.push(PendingWay {
+                obj_index,
+                target,
+                seed,
+                solved: Rc::clone(solved),
+            });
+        }
+    }
+
+    /// Retain a single-sink graph for one judged objection.
+    fn record_single_sink_pending_way(
+        &mut self,
+        obj_index: usize,
+        mut g: Graph,
+        sink: QId,
+        seed: SeedInfo,
+    ) {
+        let sinks = NestedSinks::new(&[(None, sink)], g.len() as usize);
+        let id = g.budget().next_solved_id();
+        g.release_solver_tables();
+        let solved = Rc::new(Solved { id, graph: g, sinks, slots: Vec::new() });
+        self.pending_ways.push(PendingWay { obj_index, target: sink, seed, solved });
+    }
+}
+
 /// Shared state across the top-level groups, impl methods, and trait default
 /// bodies of one termination pass run.
 struct PassCtx<'a> {
@@ -1078,6 +1295,8 @@ struct PassCtx<'a> {
     loop_sites: &'a LoopSites<'a>,
     visited_owners: HashSet<LoopOwner>,
     summaries: HashMap<ValueRef, Summary>,
+    /// Optional pass-level way state, allocated only when way recording is on.
+    ways: Option<Box<WayState>>,
     goals: GoalState,
     budget: Budget,
     out: CheckResult,
@@ -1101,6 +1320,7 @@ impl<'a> PassCtx<'a> {
             self.sources,
             source,
             &mut self.summaries,
+            self.ways.as_deref_mut(),
             group,
             self.loop_sites,
             &mut self.visited_owners,
@@ -1112,23 +1332,70 @@ impl<'a> PassCtx<'a> {
     }
 
     /// Close `group` to a fixpoint and judge every owner in it once on the
-    /// finished graph.
-    fn close_and_judge(&mut self, group: &GroupState, g: &mut Graph) -> (NestedSinks, LoopReach) {
+    /// finished graph. Returns `(obj_index, target, seed)` triples only when
+    /// way state is present.
+    fn close_and_judge(
+        &mut self,
+        group: &GroupState,
+        g: &mut Graph,
+    ) -> (NestedSinks, LoopReach, Vec<(usize, QId, SeedInfo)>) {
         let sinks = NestedSinks::of_group(&group.callables, g);
         let loops = close_group(group, &sinks, g);
-        if g.over_limit() { return (sinks, loops); }
+        let mut hits = Vec::new();
+        if g.over_limit() {
+            return (sinks, loops, hits);
+        }
+        let has_ways = self.ways.is_some();
         for rec in &group.callables {
             if !rec.judge {
                 continue;
             }
             let targets: &[QId] = if rec.is_total { &[rec.own, rec.sink] } else { &[rec.sink] };
-            if let Some(obj) =
-                judge_owner(&loops, targets, &rec.owner, rec.source, rec.name_span, self.sources)
-            {
+            if let Some((obj, target)) = judge_owner_with_target(
+                &loops,
+                targets,
+                &rec.owner,
+                rec.source,
+                rec.name_span,
+                self.sources,
+            ) {
+                let obj_index = self.out.objections.len();
+                let seed = obj.seed;
                 self.out.objections.push(obj);
+                if has_ways {
+                    hits.push((obj_index, target, seed));
+                }
             }
         }
-        (sinks, loops)
+        (sinks, loops, hits)
+    }
+
+    fn record_summary(&mut self, v: ValueRef, solved: Option<Rc<Solved>>, cid: CallableId) {
+        if let (Some(ways), Some(solved)) = (&mut self.ways, solved) {
+            ways.record_summary(v, solved, cid);
+        }
+    }
+
+    fn record_group_pending_ways(
+        &mut self,
+        solved: &Rc<Solved>,
+        hits: Vec<(usize, QId, SeedInfo)>,
+    ) {
+        if let Some(ways) = &mut self.ways {
+            ways.record_group_pending_ways(solved, hits);
+        }
+    }
+
+    fn record_single_sink_pending_way(
+        &mut self,
+        obj_index: usize,
+        g: Graph,
+        sink: QId,
+        seed: SeedInfo,
+    ) {
+        if let Some(ways) = &mut self.ways {
+            ways.record_single_sink_pending_way(obj_index, g, sink, seed);
+        }
     }
 
     /// Walk every non-library extern, SCC (in canonical topological order),
@@ -1155,9 +1422,10 @@ impl<'a> PassCtx<'a> {
             // C ABI rules (`infer::ffi`) reject function types and generics on
             // `extern "C"`, so one extern cannot be wide in functions; the shared
             // budget still bounds the loop over all extern declarations.
-            let summary = build_extern_fn_summary(self.r, self.t, d, self.line(di.source, span), self.budget.clone())?;
+            let (summary, solved) = build_extern_fn_summary_solved(self.r, self.t, d, self.line(di.source, span), self.budget.clone())?;
             if self.budget.over_limit() { return Ok(()); }
             self.summaries.insert(ValueRef::Def(d), summary);
+            self.record_summary(ValueRef::Def(d), solved, CallableId(0));
         }
         let dep = self.r.graph_with_dispatch();
         let n = dep.sccs.len();
@@ -1279,10 +1547,11 @@ impl<'a> PassCtx<'a> {
                 return Ok(());
             }
         }
-        let (sinks, loops) = self.close_and_judge(&group, &mut g);
+        let (mut sinks, loops, hits) = self.close_and_judge(&group, &mut g);
         if self.budget.over_limit() {
             return Ok(());
         }
+        let mut def_entries = Vec::new();
         for &(cid, ref spec, _) in &entries {
             let SummaryOrigin::Def(d) = spec.origin else { continue };
             let rec = &group.callables[cid.0];
@@ -1304,6 +1573,21 @@ impl<'a> PassCtx<'a> {
                 return Ok(());
             }
             self.summaries.insert(ValueRef::Def(d), summary);
+            if self.ways.is_some() {
+                def_entries.push((d, rec.id));
+            }
+        }
+        if !def_entries.is_empty() || !hits.is_empty() {
+            let slots =
+                group.callables.iter().map(|rec| rec.slots.iter().map(|s| s.q).collect()).collect();
+            let id = g.budget().next_solved_id();
+            g.release_solver_tables();
+            sinks.release_solver_tables();
+            let inside = Rc::new(Solved { id, graph: g, sinks, slots });
+            for (d, cid) in def_entries {
+                self.record_summary(ValueRef::Def(d), Some(Rc::clone(&inside)), cid);
+            }
+            self.record_group_pending_ways(&inside, hits);
         }
         Ok(())
     }
@@ -1340,6 +1624,7 @@ impl<'a> PassCtx<'a> {
             .map(|k| if k.is_row() { Ty::RowEmpty } else { Ty::unit() })
             .collect();
         let mut g = Graph::with_budget(self.budget.clone());
+        g.set_source(di.source);
         let sink = g.fresh();
         if g.over_limit() {
             return Err(Unsupported::new("too_large", 1));
@@ -1372,7 +1657,10 @@ impl<'a> PassCtx<'a> {
                     && o.owner_span == obj.owner_span
             });
             if !already {
+                let obj_index = self.out.objections.len();
+                let seed = obj.seed;
                 self.out.objections.push(obj);
+                self.record_single_sink_pending_way(obj_index, g, sink, seed);
             }
         }
         Ok(())
@@ -1426,6 +1714,7 @@ impl<'a> PassCtx<'a> {
         };
 
         let mut g = Graph::with_budget(self.budget.clone());
+        g.set_source(di.source);
         let mut group = GroupState::new();
         let sink = g.fresh();
         if g.over_limit() {
@@ -1489,7 +1778,10 @@ impl<'a> PassCtx<'a> {
                     && o.owner_span == obj.owner_span
             });
             if !already {
+                let obj_index = self.out.objections.len();
+                let seed = obj.seed;
                 self.out.objections.push(obj);
+                self.record_single_sink_pending_way(obj_index, g, sink, seed);
             }
         }
         Ok(())
@@ -1532,7 +1824,7 @@ impl<'a> PassCtx<'a> {
             if walker.g.over_limit() || !walker.unsupported.is_empty() {
                 return Ok(());
             }
-            walker.fit(&copy, &declared, EdgeWhy::WrittenMark(spec.name_span), spec.name_span);
+            walker.fit(&copy, &declared, EdgeWhy::Annotation(spec.name_span), spec.name_span);
             if written_total_only && !walker.g.over_limit() {
                 if let QTy::Fn(f) = &copy {
                     walker.g.edge(f.own(), prep.must_finish, EdgeWhy::ClosedOwner(spec.name_span));
@@ -1542,7 +1834,16 @@ impl<'a> PassCtx<'a> {
         if self.budget.over_limit() || !self.out.unsupported.is_empty() {
             return Ok(());
         }
-        let _ = self.close_and_judge(&group, &mut g);
+        let (mut sinks, _, hits) = self.close_and_judge(&group, &mut g);
+        if !self.budget.over_limit() && !hits.is_empty() {
+            let slots =
+                group.callables.iter().map(|rec| rec.slots.iter().map(|s| s.q).collect()).collect();
+            let id = g.budget().next_solved_id();
+            g.release_solver_tables();
+            sinks.release_solver_tables();
+            let solved = Rc::new(Solved { id, graph: g, sinks, slots });
+            self.record_group_pending_ways(&solved, hits);
+        }
         Ok(())
     }
 
@@ -1571,6 +1872,7 @@ impl<'a> PassCtx<'a> {
         // clause checks hold whether or not the impl writes any method.
         {
             let mut g = Graph::with_budget(self.budget.clone());
+            g.set_source(imp_source);
             let sink = g.fresh();
             if g.over_limit() {
                 return Err(Unsupported::new("too_large", 1));
@@ -1604,7 +1906,10 @@ impl<'a> PassCtx<'a> {
             if let Some(obj) =
                 judge_owner(&loops, &[sink], &owner, imp_source, imp_def.span, self.sources)
             {
+                let obj_index = self.out.objections.len();
+                let seed = obj.seed;
                 self.out.objections.push(obj);
+                self.record_single_sink_pending_way(obj_index, g, sink, seed);
             }
         }
         let impl_ctx = ImplDeclCtx {
