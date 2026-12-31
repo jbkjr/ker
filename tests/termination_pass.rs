@@ -20545,7 +20545,7 @@ fn written_record_mismatch_does_not_copy_wide_fields() {
     }
 
     let measure = |width: usize| -> (u64, u64) {
-        let src = gen(48, width);
+        let src = gen(64, width);
         let front = driver::load("rec_wide_field.ker", &src, &driver::no_loader);
         let checked = driver::check_labels_off(front);
         assert!(checked.ok(), "w={width}: {}", checked.render());
@@ -20561,7 +20561,7 @@ fn written_record_mismatch_does_not_copy_wide_fields() {
     let delta_nodes = nodes_wide.saturating_sub(nodes_narrow);
     assert!(delta_nodes > 0, "expected typed size to grow with width");
     assert!(
-        delta_req <= 2_500 * delta_nodes,
+        delta_req <= 800 * delta_nodes,
         "requested bytes rose faster than typed size: narrow=({req_narrow} B, {nodes_narrow} nodes), wide=({req_wide} B, {nodes_wide} nodes), delta_req={delta_req}, delta_nodes={delta_nodes}"
     );
 }
