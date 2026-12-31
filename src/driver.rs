@@ -19,6 +19,23 @@ use crate::totality::{self, DivKey, DivReason};
 pub const PRELUDE_SRC: &str = include_str!("prelude.ker");
 pub const PRELUDE_NAME: &str = "<std>/prelude.ker";
 
+/// Maximum UTF-8 byte length of a module's path (`a::b::c` is 7 bytes).
+pub const MAX_MODULE_PATH_BYTES: usize = 255;
+
+/// UTF-8 byte length of a module path as written with `::` separators.
+pub fn module_path_bytes(path: &[String]) -> usize {
+    if path.is_empty() {
+        return 0;
+    }
+    let parts = path.iter().fold(0usize, |acc, s| acc.saturating_add(s.len()));
+    parts.saturating_add(path.len().saturating_sub(1).saturating_mul(2))
+}
+
+/// Whether `path` is within [`MAX_MODULE_PATH_BYTES`] when written with `::`.
+pub fn module_path_within_limit(path: &[String]) -> bool {
+    module_path_bytes(path) <= MAX_MODULE_PATH_BYTES
+}
+
 /// A module's text as a loader finds it, and where it comes from.
 #[derive(Clone, Debug, Default)]
 pub struct ModuleSource {
@@ -127,6 +144,9 @@ impl Loading<'_, '_> {
 
     /// The module at exactly `path`, loaded once.
     fn load(&mut self, path: &[String]) -> Option<usize> {
+        if !module_path_within_limit(path) {
+            return None;
+        }
         if let Some(i) = self.modules.iter().position(|m| m.path == path) {
             return Some(i);
         }
