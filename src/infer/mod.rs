@@ -588,10 +588,26 @@ pub(crate) fn ty_eq_norm(a: &Ty, b: &Ty) -> bool {
 }
 
 /// Structural type equality modulo record-row and effect-row label order,
-/// returning `(equal, work)` where `work` counts entered type-node pairs plus,
-/// for each row pair of longer length `L`, `L` for reading,
+/// returning `(equal, work)`.
+///
+/// `work` counts entered type-node pairs plus row work. For a pair of rows it
+/// adds the longer length `L` first while reading both rows, then returns at
+/// once without the sort formula when the two lengths differ or the tails are
+/// unequal. Once both tests pass on non-empty rows, it adds
 /// `2 * L * ceil(log2(max(L, 2)))` for sorting both label lists, one per label
 /// of the sorted walk, and one per probe inside an equal-name run.
+///
+/// Each label comparison compares strings and counts as one unit regardless of
+/// length because every row label inside a type is bounded where it enters the
+/// compiler: a record field's label is `.` and the field's name
+/// (`crate::types::field_label`), with a name at most `lexer::MAX_IDENT_BYTES`;
+/// an effect's label (`src/resolve/build.rs`) is an optional module path (at
+/// most `driver::MAX_MODULE_PATH_BYTES`) with `::`, its name (at most
+/// `lexer::MAX_IDENT_BYTES`), and at most twelve compiler-added bytes (`#` and
+/// a 32-bit decimal number when two effects share a name, and `@` from
+/// `crate::types::instanced_label` for a named instance); every other label is
+/// a constant word of the compiler (`Diverge`, `Foreign`, `Foreign~unsync`,
+/// `LocalState#var`, with `@` when instanced).
 pub(crate) fn ty_eq_norm_counted(a: &Ty, b: &Ty) -> (bool, u64) {
     let mut work = 0u64;
     let eq = ty_eq_norm_in(a, b, &mut work);
@@ -629,6 +645,17 @@ fn ty_eq_norm_in(a: &Ty, b: &Ty, work: &mut u64) -> bool {
 /// never pairs labels of different names. Sorting both label lists stably by
 /// name keeps the written order inside each equal-name run, so duplicate
 /// labels, `Ty::Error` arguments, and variables behave identically.
+///
+/// `work` adds the longer row length `L` first when reading both rows; if the
+/// lengths differ or the tails are unequal, it returns immediately without
+/// adding the sort formula. On equal non-empty lengths with equal tails, it
+/// adds `2 * L * ceil(log2(max(L, 2)))`, then one per label in the sorted walk
+/// and one per probe inside an equal-name run. Each string comparison on labels
+/// is bounded work: record-field labels are `.` plus a name within
+/// `lexer::MAX_IDENT_BYTES`, effect labels are an optional module path (within
+/// `driver::MAX_MODULE_PATH_BYTES`) with `::`, name (within
+/// `lexer::MAX_IDENT_BYTES`), and at most twelve bytes for `#<u32>` and `@`,
+/// and internal labels are constant compiler words.
 fn row_eq_norm_in(r1: &Ty, r2: &Ty, work: &mut u64) -> bool {
     let (mut l1, t1) = r1.row_parts_ref();
     let (mut l2, t2) = r2.row_parts_ref();

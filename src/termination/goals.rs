@@ -281,17 +281,26 @@ impl ScopeBounds {
 }
 
 /// Structural type equality modulo record-row and effect-row label order,
-/// charging the comparison's reported work (type-node pairs visited, row
-/// reading, sort formula, sorted walk, and probes inside equal-name runs) to
-/// `budget` in units.
+/// charging the comparison's reported work (entered type-node pairs, row
+/// reading of the longer length `L`, and—once equal non-empty lengths and equal
+/// tails pass—the sort formula `2 * L * ceil(log2(max(L, 2)))`, sorted walk,
+/// and probes inside equal-name runs) to `budget` in units.
+///
+/// One label string comparison counts as one unit because row labels are
+/// bounded on entry: record fields are `.` plus a name within
+/// `lexer::MAX_IDENT_BYTES`, effects are an optional module path (within
+/// `driver::MAX_MODULE_PATH_BYTES`) with `::`, name (within
+/// `lexer::MAX_IDENT_BYTES`), and at most twelve compiler-added bytes (`#<u32>`
+/// for colliding names and `@` for named instances), and every other label is a
+/// constant compiler word.
 ///
 /// The comparison runs before charging so `crate::infer` stays free of the
 /// pass's budget. Each zonked type built by the checker has at most
 /// `MAX_TYPE_NODES` (`32_768`) nodes: for a row of `L` labels, reading, the
-/// two sorts, and the walk cost `2 * L * (1 + ceil(log2(max(L, 2))))` (near
-/// `L` per row), a run of `g` same-name labels probes at most `g * g` times
-/// (`g * (g + 1) / 2` when all labels match), and recursive node pairs are
-/// bounded by the two types' sizes, giving at most
+/// two sorts, and the walk cost `2 * L * (1 + ceil(log2(max(L, 2))))` (on the
+/// order of `L * log L` per row), a run of `g` same-name labels probes at most
+/// `g * g` times (`g * (g + 1) / 2` when all labels match), and recursive node
+/// pairs are bounded by the two types' sizes, giving at most
 /// `33 * MAX_TYPE_NODES * MAX_TYPE_NODES` units for one comparison.
 pub(crate) fn eq_ty(a: &Ty, b: &Ty, budget: &Budget) -> Result<bool, Unsupported> {
     let (eq, work) = crate::infer::ty_eq_norm_counted(a, b);
