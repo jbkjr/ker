@@ -20689,3 +20689,72 @@ fn go(g: () -> Int ! { BoxRec[{ a: Int | r }] }) -> Int {
         "unexpected unit delta for written record with rest: base={base_units}, infer={infer_units}"
     );
 }
+
+#[test]
+fn written_bound_equation_lookup_charges_subject_and_value_comparisons() {
+    fn gen(len: usize) -> String {
+        let mut src = String::from(
+            "type Wrap[a] = Wrap(a)\n\
+             trait Base[x] {\n\
+               type Item\n\
+               total fn base_touch(v: x) -> Int\n\
+             }\n\
+             trait Sub[x]: Base[x] {\n\
+               total fn sub_touch(v: x) -> Int\n\
+             }\n\
+             impl Base[Wrap[(Int, b)]] {\n\
+               type Item = (Int, b)\n\
+               total fn base_touch(v: Wrap[(Int, b)]) -> Int { 0 }\n\
+             }\n\
+             impl Base[Wrap[(String, b)]] {\n\
+               type Item = (String, b)\n\
+               total fn base_touch(v: Wrap[(String, b)]) -> Int { 0 }\n\
+             }\n\
+             impl Sub[Wrap[a]] where Base[Wrap[a]] {\n\
+               total fn sub_touch(v: Wrap[a]) -> Int { 0 }\n\
+             }\n",
+        );
+        for i in 0..len {
+            src.push_str(&format!("effect E{i:02} {{ ope{i:02}() -> Int }}\n"));
+        }
+        let row: String = (0..len).map(|i| format!("E{i:02}")).collect::<Vec<_>>().join(", ");
+        // Missing return type keeps `run` in inferred-scheme mode: `Sub[Wrap[...]]`
+        // reduces via the impl to `Base[Wrap[...]]` in `sc.bounds`, so `Sub` is
+        // absent from `sc_bound_buckets` while its `Base::Item = ...` equation
+        // remains in `sc_eq_buckets`.
+        src.push_str(&format!(
+            "fn run(x: a)\n\
+             where Sub[Wrap[(a, () -> Int ! {{{row}}})], Item = (a, () -> Int ! {{{row}}})]\n\
+             {{ 0 }}\n"
+        ));
+        src
+    }
+
+    let measure = |len: usize| -> u64 {
+        let src = gen(len);
+        let front = driver::load("bound_eq_lookup.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "len={len}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "len={len}: {res:?}");
+        run.used
+    };
+
+    let row_work = |len: u64| -> u64 {
+        let log = u64::from(u64::BITS - (len.max(2) - 1).leading_zeros());
+        3 * len + 2 * len * log + 1
+    };
+
+    let u_small = measure(16);
+    let u_large = measure(80);
+    let per_cmp_delta = row_work(80) - row_work(16);
+    let delta = u_large.saturating_sub(u_small);
+    // Five row comparisons of length `len`: subject and value in `sc_eq_buckets`,
+    // subject in `covered_bounds`, and subject and value in `covered_eqs`.
+    assert!(
+        delta >= 5 * per_cmp_delta,
+        "expected units to rise with all five equation-lookup comparisons: small={u_small}, large={u_large}, delta={delta}, min={}",
+        5 * per_cmp_delta
+    );
+}
