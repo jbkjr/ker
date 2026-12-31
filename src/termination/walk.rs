@@ -11,6 +11,7 @@
 //! with no wildcard arm so every unhandled construct reports an explicit
 //! `Unsupported`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -22,7 +23,7 @@ use crate::infer::{
 };
 use crate::resolve::{DefKind, LocalId, Res, Resolved, UseAt, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
-use crate::types::{field_label, label_base, Kind, Scheme, Ty, TyCon};
+use crate::types::{field_label, label_base, Kind, Scheme, Ty, TyCon, FIELD_PREFIX};
 
 use super::goals::{
     frame_assoc_ty, goal_proved_in_scope, has_matching_frame, meet_goals, scheme_goals,
@@ -1575,17 +1576,18 @@ impl<'a> BodyWalker<'a> {
             self.note_unsupported("unknown_local", target.name_span);
             return;
         };
-        let Some(mut slot_ty) = self.t.binder_types.get(&root_binder).cloned() else {
+        let Some(root_ty) = self.t.binder_types.get(&root_binder) else {
             self.note_unsupported("missing_binder_type", target.name_span);
             return;
         };
+        let mut slot_ty: Cow<'a, Ty> = Cow::Borrowed(root_ty);
         let mut write_backs: Vec<WriteBack> = Vec::new();
         for (i, seg) in target.segs.iter().enumerate() {
             let is_last = i + 1 == target.segs.len();
             let (part_ty, unknown, at) = match seg {
                 PlaceSeg::Field(name, at) => {
                     slot = self.step_field(&slot_ty, &slot, name, *at);
-                    (self.field_ty(&slot_ty, name), "place_field_unknown", *at)
+                    (self.place_field_ty(slot_ty, name), "place_field_unknown", *at)
                 }
                 PlaceSeg::Index(k) => {
                     let key = (self.walk_expr(k), k.span);
@@ -1609,7 +1611,7 @@ impl<'a> BodyWalker<'a> {
                         (&val_ty, self.expr_ty(k.id, k.span))
                     {
                         let step_span = Span::new(target.name_span.start, k.span.end);
-                        let args = [slot_ty, key_ty, val_ty.clone()];
+                        let args = [slot_ty.into_owned(), key_ty, val_ty.clone()];
                         let container = (slot, step_span);
                         let proof_key = Some((k.id, UseAt::Place));
                         slot = if op.is_some() || !is_last {
@@ -1634,7 +1636,7 @@ impl<'a> BodyWalker<'a> {
                             slot: slot.clone(),
                         });
                     }
-                    (val_ty, "place_index_val_unknown", k.span)
+                    (val_ty.map(Cow::Owned), "place_index_val_unknown", k.span)
                 }
             };
             if self.unsupported.len() > prev_unsup {
@@ -1903,24 +1905,20 @@ impl<'a> BodyWalker<'a> {
                     QTy::Plain
                 }
             },
-            // `Plain` arm: reads `zonk_ty(base_ty)` as `Ty::Tuple` or `Ty::Record`,
+            // `Plain` arm: reads `head_ty(base_ty)` as `Ty::Tuple` or `Ty::Record`,
             // reporting `tuple_field_mismatch`, `record_field_missing`, or `field_access_mismatch`.
-            QTy::Plain => match zonk_ty(self.t, base_ty) {
-                Ty::Tuple(elems) => match name.parse::<usize>() {
-                    Ok(idx) if idx < elems.len() => QTy::Plain,
-                    _ => {
+            QTy::Plain => match head_ty(self.t, base_ty) {
+                Ty::Tuple(_) => {
+                    if ref_field_ty(self.t, base_ty, name).is_none() {
                         self.note_unsupported("tuple_field_mismatch", span);
-                        QTy::Plain
                     }
-                },
-                Ty::Record(row) => {
-                    let label = field_label(name);
-                    if row.row_parts().0.iter().any(|(l, _)| *l == label) {
-                        QTy::Plain
-                    } else {
+                    QTy::Plain
+                }
+                Ty::Record(_) => {
+                    if ref_field_ty(self.t, base_ty, name).is_none() {
                         self.note_unsupported("record_field_missing", span);
-                        QTy::Plain
                     }
+                    QTy::Plain
                 }
                 _ => {
                     if self.unsupported.is_empty() {
@@ -2015,24 +2013,33 @@ impl<'a> BodyWalker<'a> {
         self.t.assoc_type(self.r, self.r.trait_named("Index")?, "Val", ty)
     }
 
-    /// The type of the field `name` of a `base`. [`Self::step_field`] gives the
+    /// Instantiate the declared type of struct field `name` when `base` is an
+    /// ADT constructor type.
+    fn struct_field_ty(&mut self, base: &Ty, name: &str) -> Option<Ty> {
+        let Ty::Con(TyCon::Adt(tid), args) = head_ty(self.t, base) else {
+            return None;
+        };
+        let &ctor = self.r.ty(*tid).ctors.first()?;
+        let field = self.struct_field_index(ctor, name)?;
+        let Ty::Fn(fields, _, _) = &self.t.ctor_schemes.get(ctor.index())?.ty else {
+            return None;
+        };
+        Some(fields.get(field)?.instantiate(args))
+    }
+
+    /// The type of the field `name` of `base`, borrowing tuple elements and
+    /// record fields from `base` when `base` is borrowed and instantiating
+    /// struct fields into an owned `Ty`. [`Self::step_field`] gives the
     /// qualified one and reports a field that is not there.
-    fn field_ty(&mut self, base: &Ty, name: &str) -> Option<Ty> {
+    fn place_field_ty(&mut self, base: Cow<'a, Ty>, name: &str) -> Option<Cow<'a, Ty>> {
         match base {
-            Ty::Tuple(items) => items.get(name.parse::<usize>().ok()?).cloned(),
-            Ty::Record(row) => {
-                let label = field_label(name);
-                row.row_parts().0.into_iter().find(|(l, _)| *l == label)?.1.pop()
-            }
-            Ty::Con(TyCon::Adt(tid), args) => {
-                let &ctor = self.r.ty(*tid).ctors.first()?;
-                let field = self.struct_field_index(ctor, name)?;
-                let Ty::Fn(fields, _, _) = &self.t.ctor_schemes.get(ctor.index())?.ty else {
-                    return None;
-                };
-                Some(fields.get(field)?.instantiate(args))
-            }
-            _ => None,
+            Cow::Borrowed(ty) => ref_field_ty(self.t, ty, name)
+                .map(Cow::Borrowed)
+                .or_else(|| self.struct_field_ty(ty, name).map(Cow::Owned)),
+            Cow::Owned(ty) => ref_field_ty(self.t, &ty, name)
+                .cloned()
+                .or_else(|| self.struct_field_ty(&ty, name))
+                .map(Cow::Owned),
         }
     }
 
@@ -3763,20 +3770,17 @@ impl<'a> BodyWalker<'a> {
             map.insert(part, node);
         }
         if let Some(entries) = self.loop_sites.by_handle.get(&handle_id) {
-            for &(part, site) in entries {
-                let Some(kind) = SeedKind::from_loop_kind(site.kind) else {
-                    continue;
-                };
+            for &(part, seed) in entries {
                 let target = match part {
                     HandlerPart::Whole => Some(handler),
                     other => map.get(&other).copied(),
                 };
                 match target {
                     Some(node) => {
-                        self.g.seed(node, SeedInfo { kind, source: site.source, span: site.span });
+                        self.g.seed(node, seed);
                         if self.g.over_limit() { return HashMap::new(); }
                     }
-                    None => self.note_unsupported("handle_part_not_found", site.span),
+                    None => self.note_unsupported("handle_part_not_found", seed.span),
                 }
             }
         }
@@ -4459,4 +4463,23 @@ fn is_prelude_finite_collection(r: &Resolved, tid: TypeId) -> bool {
     let ti = r.ty(tid);
     r.modules[ti.module].is_std()
         && matches!(ti.name.as_str(), "Range" | "List" | "Dict" | "SortedDict" | "Set")
+}
+
+/// Select the type of tuple element or record field `name` from `base` by
+/// reference, following bound type variables at the head and along record rows.
+fn ref_field_ty<'t>(t: &'t Typed, base: &'t Ty, name: &str) -> Option<&'t Ty> {
+    match head_ty(t, base) {
+        Ty::Tuple(items) => items.get(name.parse::<usize>().ok()?),
+        Ty::Record(row) => {
+            let mut cur = head_ty(t, row);
+            while let Ty::RowExt(label, args, rest) = cur {
+                if label.strip_prefix(FIELD_PREFIX) == Some(name) {
+                    return args.last();
+                }
+                cur = head_ty(t, rest);
+            }
+            None
+        }
+        _ => None,
+    }
 }
