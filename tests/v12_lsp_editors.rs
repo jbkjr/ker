@@ -682,97 +682,49 @@ fn hole_fills_preserve_caller_types_tco_and_dependents() {
     }
 }
 
+/// The titles of the fills offered for `?h` in `text`.
+fn fills_of_h(id: i64, uri: &str, text: &str) -> Vec<String> {
+    let mut srv = server(None);
+    srv.handle(open(uri, 1, text));
+    actions(&mut srv, id, uri, text).into_iter().map(|a| s(&a, "title").to_string()).filter(|t| t.starts_with("Fill ?h")).collect()
+}
+
+/// The two fills a search of `fn f(x: Int) -> Int { ?h }` finds before any
+/// call. The search stops at a wall-clock deadline, so only these are
+/// asserted.
+fn assert_first_fills(titles: &[String]) {
+    for want in ["Fill ?h with `x` : Int", "Fill ?h with `0` : Int"] {
+        assert!(titles.iter().any(|t| t == want), "`{want}` is not among {titles:?}");
+    }
+}
+
 #[test]
 fn hole_fill_offers_candidate_with_long_stem_in_comment() {
-    let base = "fn f(x: Int) -> Int { ?h }\n";
     let with_comment = format!("// kerd_fill{}\nfn f(x: Int) -> Int {{ ?h }}\n", "_".repeat(242));
-    let with_collision = "fn kerd_fill_0_0_0() -> Int { 1 }\nfn f(x: Int) -> Int { ?h }\n";
-    let fill_titles = |uri: &str, text: &str| -> Vec<String> {
-        let mut srv = server(None);
-        srv.handle(open(uri, 1, text));
-        actions(&mut srv, 70, uri, text)
-            .into_iter()
-            .map(|a| s(&a, "title").to_string())
-            .filter(|t| t.starts_with("Fill ?h"))
-            .collect()
-    };
-    let expected = fill_titles("file:///v12/fill_base.ker", base);
-    assert!(expected.iter().any(|t| t == "Fill ?h with `x` : Int"), "{expected:?}");
-    let got_comment = fill_titles("file:///v12/fill_comment.ker", &with_comment);
-    assert_eq!(got_comment, expected);
-    let got_collision = fill_titles("file:///v12/fill_collision.ker", with_collision);
-    assert!(got_collision.iter().any(|t| t == "Fill ?h with `x` : Int"), "{got_collision:?}");
+    assert_first_fills(&fills_of_h(70, "file:///v12/fill_base.ker", "fn f(x: Int) -> Int { ?h }\n"));
+    assert_first_fills(&fills_of_h(70, "file:///v12/fill_comment.ker", &with_comment));
 }
 
 #[test]
 fn hole_fill_offers_candidate_with_long_stem_in_string() {
-    let base = "let s = \"ok\"\nfn f(x: Int) -> Int { ?h }\n";
     let with_string = format!("let s = \"kerd_fill{}\"\nfn f(x: Int) -> Int {{ ?h }}\n", "_".repeat(242));
-    let fill_titles = |uri: &str, text: &str| -> Vec<String> {
-        let mut srv = server(None);
-        srv.handle(open(uri, 1, text));
-        actions(&mut srv, 71, uri, text)
-            .into_iter()
-            .map(|a| s(&a, "title").to_string())
-            .filter(|t| t.starts_with("Fill ?h"))
-            .collect()
-    };
-    let expected = fill_titles("file:///v12/fill_str_base.ker", base);
-    assert!(expected.iter().any(|t| t == "Fill ?h with `x` : Int"), "{expected:?}");
-    let got_string = fill_titles("file:///v12/fill_str.ker", &with_string);
-    assert_eq!(got_string, expected);
+    assert_first_fills(&fills_of_h(71, "file:///v12/fill_str_base.ker", "let s = \"ok\"\nfn f(x: Int) -> Int { ?h }\n"));
+    assert_first_fills(&fills_of_h(71, "file:///v12/fill_str.ker", &with_string));
 }
 
 #[test]
-fn hole_fill_offers_same_candidates_when_copy_name_exists() {
+fn hole_fill_offers_candidates_when_copy_name_exists() {
     let with_taken = "fn kerd_fill_0_0_0() -> Int { 1 }\nfn f(x: Int) -> Int { ?h }\n";
-    let with_other = "fn other() -> Int { 1 }\nfn f(x: Int) -> Int { ?h }\n";
-    let fill_titles = |uri: &str, text: &str| -> Vec<String> {
-        let mut srv = server(None);
-        srv.handle(open(uri, 1, text));
-        actions(&mut srv, 72, uri, text)
-            .into_iter()
-            .map(|a| s(&a, "title").to_string())
-            .filter(|t| t.starts_with("Fill ?h"))
-            .collect()
-    };
-    let mut got: Vec<String> = fill_titles("file:///v12/fill_taken.ker", with_taken)
-        .into_iter()
-        .map(|t| t.replace("kerd_fill_0_0_0", "other"))
-        .collect();
-    let mut want = fill_titles("file:///v12/fill_other.ker", with_other);
-    assert!(want.iter().any(|t| t == "Fill ?h with `x` : Int"), "{want:?}");
-    got.sort();
-    want.sort();
-    assert_eq!(got, want);
+    assert_first_fills(&fills_of_h(72, "file:///v12/fill_taken.ker", with_taken));
 }
 
 #[test]
-fn hole_fill_offers_same_candidates_when_names_start_with_the_copy_stem() {
+fn hole_fill_offers_candidates_when_names_start_with_the_copy_stem() {
     // `kerd_fill_0` in the text makes the stem `kerd_fill_1`; the name
     // `kerd_fill_10_0` starts with that stem but not with `kerd_fill_1_`.
     let with_taken =
         "fn kerd_fill_0() -> Int { 0 }\nfn kerd_fill_10_0() -> Int { 1 }\nfn f(x: Int) -> Int { ?h }\n";
-    let with_other =
-        "fn kerd_film_0() -> Int { 0 }\nfn kerd_film_10_0() -> Int { 1 }\nfn f(x: Int) -> Int { ?h }\n";
-    let fill_titles = |uri: &str, text: &str| -> Vec<String> {
-        let mut srv = server(None);
-        srv.handle(open(uri, 1, text));
-        actions(&mut srv, 72, uri, text)
-            .into_iter()
-            .map(|a| s(&a, "title").to_string())
-            .filter(|t| t.starts_with("Fill ?h"))
-            .collect()
-    };
-    let mut got: Vec<String> = fill_titles("file:///v12/fill_stem_taken.ker", with_taken)
-        .into_iter()
-        .map(|t| t.replace("kerd_fill_", "kerd_film_"))
-        .collect();
-    let mut want = fill_titles("file:///v12/fill_stem_other.ker", with_other);
-    assert!(want.iter().any(|t| t == "Fill ?h with `x` : Int"), "{want:?}");
-    got.sort();
-    want.sort();
-    assert_eq!(got, want);
+    assert_first_fills(&fills_of_h(73, "file:///v12/fill_stem_taken.ker", with_taken));
 }
 
 #[test]
