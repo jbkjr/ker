@@ -12,8 +12,8 @@ use crate::ids::{ImplId, TraitId, TypeId};
 use crate::infer::payload::{hides_contents, Payload, Step};
 use crate::infer::{
     answer, assoc_gives, builtin_assoc, builtin_instance, is_derived_answer, on_parts, shows_with,
-    ty_eq_norm, with_supers, Answer, By, ParamFlow, Reach, SiteProof, Typed, WhereKey,
-    WrittenBound, WrittenTy, MAX_GOAL_STEPS,
+    with_supers, Answer, By, ParamFlow, Reach, SiteProof, Typed, WhereKey, WrittenBound,
+    WrittenTy, MAX_GOAL_STEPS,
 };
 use crate::resolve::{Resolved, UseAt};
 use crate::span::{SourceId, SourceMap, Span};
@@ -280,6 +280,27 @@ impl ScopeBounds {
     }
 }
 
+/// Structural type equality modulo record-row and effect-row label order,
+/// charging the comparison's reported work (type-node pairs visited, row
+/// reading, sort formula, sorted walk, and probes inside equal-name runs) to
+/// `budget` in units.
+///
+/// The comparison runs before charging so `crate::infer` stays free of the
+/// pass's budget. Each zonked type built by the checker has at most
+/// `MAX_TYPE_NODES` (`32_768`) nodes: for a row of `L` labels, reading, the
+/// two sorts, and the walk cost `2 * L * (1 + ceil(log2(max(L, 2))))` (near
+/// `L` per row), a run of `g` same-name labels probes at most `g * g` times
+/// (`g * (g + 1) / 2` when all labels match), and recursive node pairs are
+/// bounded by the two types' sizes, giving at most
+/// `33 * MAX_TYPE_NODES * MAX_TYPE_NODES` units for one comparison.
+pub(crate) fn eq_ty(a: &Ty, b: &Ty, budget: &Budget) -> Result<bool, Unsupported> {
+    let (eq, work) = crate::infer::ty_eq_norm_counted(a, b);
+    if !budget.steps(work) {
+        return Err(Unsupported::new("too_large", 1));
+    }
+    Ok(eq)
+}
+
 /// One frame of enclosing `where`-clause goals in body-variable space, indexed
 /// by `(trait, identity(subject))` so lookup is constant-time per frame.
 #[derive(Clone, Debug, Default)]
@@ -298,63 +319,56 @@ impl BoundFrame {
     }
 
     /// Goals in this frame matching `(tr, ty)` modulo row label order
-    /// (`ty_eq_norm`).
-    pub fn matching<'a>(&'a self, tr: TraitId, ty: &Ty) -> Vec<&'a Goal> {
+    /// ([`eq_ty`]).
+    pub fn matching<'a>(
+        &'a self,
+        tr: TraitId,
+        ty: &Ty,
+        budget: &Budget,
+    ) -> Result<Vec<&'a Goal>, Unsupported> {
         let Some(indices) = self.index.get(&(tr, identity(ty))) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        indices
-            .iter()
-            .map(|&i| &self.goals[i])
-            .filter(|g| ty_eq_norm(&g.ty, ty))
-            .collect()
+        let mut out = Vec::new();
+        for &i in indices {
+            let g = &self.goals[i];
+            if eq_ty(&g.ty, ty, budget)? {
+                out.push(g);
+            }
+        }
+        Ok(out)
     }
 }
 
 /// Return the goals in the innermost frame of `frames` that matches `(tr, ty)`
-/// modulo row label order (`ty_eq_norm`), or `None` if no frame matches.
+/// modulo row label order ([`eq_ty`]), or `None` if no frame matches.
 ///
 /// Frames are searched innermost-first; two frames in reach cannot match the
 /// same goal because a bound stays in a local function's scheme only when it
 /// names that function's own variables, which no enclosing frame can mention.
+/// Charges `budget` once per enclosing frame inspected past the first and for
+/// each type comparison performed on a bucket entry.
 fn innermost_matching_frame<'a>(
     frames: &'a [BoundFrame],
     tr: TraitId,
     ty: &Ty,
-) -> Option<Vec<&'a Goal>> {
-    if frames.is_empty() {
-        return None;
-    }
-    match innermost_matching_frame_charged(frames, tr, ty, None) {
-        Ok(found) => found,
-        Err(_) => unreachable!("unbounded frame lookup cannot fail"),
-    }
-}
-
-/// Same as [`innermost_matching_frame`], charging `budget` (when `Some`) once
-/// per enclosing frame inspected past the first and once per bucket collision
-/// checked past the first.
-fn innermost_matching_frame_charged<'a>(
-    frames: &'a [BoundFrame],
-    tr: TraitId,
-    ty: &Ty,
-    budget: Option<&Budget>,
+    budget: &Budget,
 ) -> Result<Option<Vec<&'a Goal>>, Unsupported> {
+    if frames.is_empty() {
+        return Ok(None);
+    }
     let key = (tr, identity(ty));
     for (frame_idx, frame) in frames.iter().rev().enumerate() {
-        if frame_idx > 0 && budget.is_some_and(|b| !b.step()) {
+        if frame_idx > 0 && !budget.step() {
             return Err(Unsupported::new("too_large", 1));
         }
         let Some(indices) = frame.index.get(&key) else {
             continue;
         };
         let mut matches = Vec::new();
-        for (pos, &i) in indices.iter().enumerate() {
-            if pos > 0 && budget.is_some_and(|b| !b.step()) {
-                return Err(Unsupported::new("too_large", 1));
-            }
+        for &i in indices {
             let goal = &frame.goals[i];
-            if ty_eq_norm(&goal.ty, ty) {
+            if eq_ty(&goal.ty, ty, budget)? {
                 matches.push(goal);
             }
         }
@@ -366,23 +380,36 @@ fn innermost_matching_frame_charged<'a>(
 }
 
 /// Whether any frame in `frames` holds a bound matching `(tr, ty)` modulo row
-/// label order (`ty_eq_norm`).
-pub fn has_matching_frame(frames: &[BoundFrame], tr: TraitId, ty: &Ty) -> bool {
-    innermost_matching_frame(frames, tr, ty).is_some()
+/// label order ([`eq_ty`]).
+pub fn has_matching_frame(
+    frames: &[BoundFrame],
+    tr: TraitId,
+    ty: &Ty,
+    budget: &Budget,
+) -> Result<bool, Unsupported> {
+    Ok(innermost_matching_frame(frames, tr, ty, budget)?.is_some())
 }
 
 /// Look up the recorded type of associated type `name` on `(tr, ty)` from the
 /// innermost matching frame in `frames`. Duplicate entries of one associated
 /// type name in a bound are tied both ways when the clause is read, so the
 /// first matching entry carries the same type and marks as any other.
-pub fn frame_assoc_ty(frames: &[BoundFrame], tr: TraitId, ty: &Ty, name: &str) -> Option<Ty> {
-    let matches = innermost_matching_frame(frames, tr, ty)?;
+pub fn frame_assoc_ty(
+    frames: &[BoundFrame],
+    tr: TraitId,
+    ty: &Ty,
+    name: &str,
+    budget: &Budget,
+) -> Result<Option<Ty>, Unsupported> {
+    let Some(matches) = innermost_matching_frame(frames, tr, ty, budget)? else {
+        return Ok(None);
+    };
     for fg in matches {
         if let Some((_, aty, _)) = fg.assoc.iter().find(|(n, _, _)| n == name) {
-            return Some(aty.clone());
+            return Ok(Some(aty.clone()));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Proof-site tracking entry recorded during goal meeting for the proof nets.
@@ -787,7 +814,7 @@ fn clause_goal_key(tr: TraitId, written_ty: &Ty) -> (TraitId, Ty) {
 /// Tie duplicate entries within a clause both ways so conflicting duplicate
 /// written bounds or equations are caught even when unused:
 /// - two entries of the same associated type name inside one bound, and
-/// - two bounds that share `(tr, written_ty)` modulo `ty_eq_norm`, on their
+/// - two bounds that share `(tr, written_ty)` modulo [`eq_ty`], on their
 ///   subjects and on every associated type name both carry.
 fn link_duplicate_goals(
     goals: &[Goal],
@@ -804,7 +831,7 @@ fn link_duplicate_goals(
                 if !g.budget().step() {
                     return Err(Unsupported::new("too_large", 1));
                 }
-                if na == nb && ty_eq_norm(ta, tb) && (qa.contains_fn() || qb.contains_fn()) {
+                if na == nb && eq_ty(ta, tb, g.budget())? && (qa.contains_fn() || qb.contains_fn()) {
                     link_both(qa, qb, ctx, g)?;
                 }
             }
@@ -825,10 +852,7 @@ fn link_duplicate_goals(
             let idx_a = indices[pos_a];
             let a = &goals[idx_a];
             for &idx_b in &indices[pos_a + 1..] {
-                if !g.budget().step() {
-                    return Err(Unsupported::new("too_large", 1));
-                }
-                if !ty_eq_norm(&written_tys[idx_a], &written_tys[idx_b]) {
+                if !eq_ty(&written_tys[idx_a], &written_tys[idx_b], g.budget())? {
                     continue;
                 }
                 let b = &goals[idx_b];
@@ -841,7 +865,7 @@ fn link_duplicate_goals(
                             return Err(Unsupported::new("too_large", 1));
                         }
                         if na == nb
-                            && ty_eq_norm(ta, tb)
+                            && eq_ty(ta, tb, g.budget())?
                             && (qa.contains_fn() || qb.contains_fn())
                         {
                             link_both(qa, qb, ctx, g)?;
@@ -949,23 +973,38 @@ pub fn scheme_goals(
         let wb_gen_ty = written_to_gen(&wb.ty, ctx.t);
         let wb_qual_ty = written_to_qual(&wb.ty, ctx.t);
         let wb_key = (wb.tr, identity(&wb_gen_ty));
-        let in_scheme = if clause.scheme.is_some() {
-            sc_bound_buckets
-                .get(&wb_key)
-                .is_some_and(|tys| tys.iter().any(|bty| ty_eq_norm(bty, &wb_gen_ty)))
-                || wb.equations.iter().any(|eq| {
+        let mut in_scheme = false;
+        if clause.scheme.is_some() {
+            if let Some(tys) = sc_bound_buckets.get(&wb_key) {
+                for bty in tys {
+                    if eq_ty(bty, &wb_gen_ty, g.budget())? {
+                        in_scheme = true;
+                        break;
+                    }
+                }
+            }
+            if !in_scheme {
+                'eq_check: for eq in &wb.equations {
                     let eq_gen_ty = written_to_gen(&eq.ty, ctx.t);
-                    sc_eq_buckets.get(&(eq.owner, identity(&wb_gen_ty))).is_some_and(|eqs| {
-                        eqs.iter().any(|(n, s, v)| {
-                            *n == eq.name
-                                && ty_eq_norm(s, &wb_gen_ty)
-                                && ty_eq_norm(v, &eq_gen_ty)
-                        })
-                    })
-                })
-        } else {
-            false
-        };
+                    if let Some(eqs) = sc_eq_buckets.get(&(eq.owner, identity(&wb_gen_ty))) {
+                        for (n, s, v) in eqs {
+                            if *n != eq.name {
+                                if !g.budget().step() {
+                                    return Err(Unsupported::new("too_large", 1));
+                                }
+                                continue;
+                            }
+                            if eq_ty(s, &wb_gen_ty, g.budget())?
+                                && eq_ty(v, &eq_gen_ty, g.budget())?
+                            {
+                                in_scheme = true;
+                                break 'eq_check;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let wb_goal_ty = written_to_goal(&wb.ty, &wb_gen_ty, &wb_qual_ty, in_scheme, ctx.t);
         let mut wb_ctx = QualCtx {
@@ -1104,11 +1143,8 @@ pub fn scheme_goals(
             let Some(indices) = buckets.get(&clause_goal_key(tr, written_ty)) else {
                 return Ok(None);
             };
-            for (k, &pos) in indices.iter().enumerate() {
-                if k > 0 && !budget.step() {
-                    return Err(Unsupported::new("too_large", 1));
-                }
-                if ty_eq_norm(&written_tys[pos], written_ty) {
+            for &pos in indices {
+                if eq_ty(&written_tys[pos], written_ty, budget)? {
                     return Ok(Some(pos));
                 }
             }
@@ -1120,10 +1156,16 @@ pub fn scheme_goals(
             let bty_key = clause_goal_key(entry.tr, &bty_z);
             match entry.assoc {
                 None => {
-                    if covered_bounds
-                        .get(&bty_key)
-                        .is_some_and(|tys| tys.iter().any(|k| ty_eq_norm(k, &bty_z)))
-                    {
+                    let mut is_covered = false;
+                    if let Some(tys) = covered_bounds.get(&bty_key) {
+                        for k in tys {
+                            if eq_ty(k, &bty_z, g.budget())? {
+                                is_covered = true;
+                                break;
+                            }
+                        }
+                    }
+                    if is_covered {
                         continue;
                     }
                     if ty_carries_fn(ctx.r, ctx.t, &bty_z) {
@@ -1174,11 +1216,22 @@ pub fn scheme_goals(
                 }
                 Some((name, val)) => {
                     let val_z = zonk_ty(ctx.t, val);
-                    if covered_eqs.get(&bty_key).is_some_and(|eqs| {
-                        eqs.iter().any(|(n, s, v)| {
-                            n == name && ty_eq_norm(s, &bty_z) && ty_eq_norm(v, &val_z)
-                        })
-                    }) {
+                    let mut is_covered = false;
+                    if let Some(eqs) = covered_eqs.get(&bty_key) {
+                        for (n, s, v) in eqs {
+                            if n != name {
+                                if !g.budget().step() {
+                                    return Err(Unsupported::new("too_large", 1));
+                                }
+                                continue;
+                            }
+                            if eq_ty(s, &bty_z, g.budget())? && eq_ty(v, &val_z, g.budget())? {
+                                is_covered = true;
+                                break;
+                            }
+                        }
+                    }
+                    if is_covered {
                         continue;
                     }
                     if ty_carries_fn(ctx.r, ctx.t, &bty_z) || ty_carries_fn(ctx.r, ctx.t, &val_z)
@@ -1832,7 +1885,7 @@ pub fn meet_goals(
         let gives_assoc = assoc_gives(ctx.r, goal.tr);
         // 1. A bound in reach, innermost frame first.
         if let Some(frame_matches) =
-            innermost_matching_frame_charged(frames, goal.tr, &goal_ty, Some(g.budget()))?
+            innermost_matching_frame(frames, goal.tr, &goal_ty, g.budget())?
         {
             let mut fall_through_derived = false;
             let ans_kind = if is_derived_answer(ctx.r, ctx.t, goal.tr, &goal_ty) {

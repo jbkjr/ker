@@ -584,38 +584,467 @@ pub struct DispatchEdges {
 
 /// Structural type equality modulo record-row and effect-row label order.
 pub(crate) fn ty_eq_norm(a: &Ty, b: &Ty) -> bool {
+    ty_eq_norm_counted(a, b).0
+}
+
+/// Structural type equality modulo record-row and effect-row label order,
+/// returning `(equal, work)` where `work` counts entered type-node pairs plus,
+/// for each row pair of longer length `L`, `L` for reading,
+/// `2 * L * ceil(log2(max(L, 2)))` for sorting both label lists, one per label
+/// of the sorted walk, and one per probe inside an equal-name run.
+pub(crate) fn ty_eq_norm_counted(a: &Ty, b: &Ty) -> (bool, u64) {
+    let mut work = 0u64;
+    let eq = ty_eq_norm_in(a, b, &mut work);
+    (eq, work)
+}
+
+fn ty_eq_norm_in(a: &Ty, b: &Ty, work: &mut u64) -> bool {
+    *work = work.saturating_add(1);
     match (a, b) {
         (Ty::RowEmpty, Ty::RowEmpty) => true,
-        (Ty::Con(c1, a1), Ty::Con(c2, a2)) => c1 == c2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| ty_eq_norm(x, y)),
-        (Ty::Tuple(a1), Ty::Tuple(a2)) => a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| ty_eq_norm(x, y)),
-        (Ty::Fn(p1, r1, e1), Ty::Fn(p2, r2, e2)) => {
-            p1.len() == p2.len() && p1.iter().zip(p2).all(|(x, y)| ty_eq_norm(x, y)) && ty_eq_norm(r1, r2) && row_eq_norm(e1, e2)
+        (Ty::Con(c1, a1), Ty::Con(c2, a2)) => {
+            c1 == c2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| ty_eq_norm_in(x, y, work))
         }
-        (Ty::Record(r1), Ty::Record(r2)) => row_eq_norm(r1, r2),
-        (Ty::RowExt(..), Ty::RowEmpty | Ty::RowExt(..)) | (Ty::RowEmpty, Ty::RowExt(..)) => row_eq_norm(a, b),
+        (Ty::Tuple(a1), Ty::Tuple(a2)) => {
+            a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| ty_eq_norm_in(x, y, work))
+        }
+        (Ty::Fn(p1, r1, e1), Ty::Fn(p2, r2, e2)) => {
+            p1.len() == p2.len()
+                && p1.iter().zip(p2).all(|(x, y)| ty_eq_norm_in(x, y, work))
+                && ty_eq_norm_in(r1, r2, work)
+                && row_eq_norm_in(e1, e2, work)
+        }
+        (Ty::Record(r1), Ty::Record(r2)) => row_eq_norm_in(r1, r2, work),
+        (Ty::RowExt(..), Ty::RowEmpty | Ty::RowExt(..)) | (Ty::RowEmpty, Ty::RowExt(..)) => row_eq_norm_in(a, b, work),
         (Ty::Error, _) | (_, Ty::Error) => true,
         _ => a == b,
     }
 }
 
-/// Multiset equality on rows (label order ignored; duplicate labels counted
-/// with multiplicity and arguments compared modulo row order).
-fn row_eq_norm(r1: &Ty, r2: &Ty) -> bool {
-    let (l1, t1) = r1.row_parts();
-    let (l2, t2) = r2.row_parts();
-    if l1.len() != l2.len() || !ty_eq_norm(&t1, &t2) {
+/// Multiset equality on rows (label order ignored across distinct names;
+/// duplicate labels counted with multiplicity and arguments compared modulo
+/// row order).
+///
+/// The result matches an unsorted greedy scan on every input because matching
+/// never pairs labels of different names. Sorting both label lists stably by
+/// name keeps the written order inside each equal-name run, so duplicate
+/// labels, `Ty::Error` arguments, and variables behave identically.
+fn row_eq_norm_in(r1: &Ty, r2: &Ty, work: &mut u64) -> bool {
+    let (mut l1, t1) = r1.row_parts_ref();
+    let (mut l2, t2) = r2.row_parts_ref();
+    let max_len = l1.len().max(l2.len()) as u64;
+    *work = work.saturating_add(max_len);
+    if l1.len() != l2.len() || !ty_eq_norm_in(t1, t2, work) {
         return false;
     }
-    let mut used = vec![false; l2.len()];
-    for (n1, a1) in &l1 {
-        let Some(pos) = l2.iter().enumerate().position(|(j, (n2, a2))| {
-            !used[j] && n1 == n2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| ty_eq_norm(x, y))
-        }) else {
+    if l1.is_empty() {
+        return true;
+    }
+    let len = l1.len() as u64;
+    let ceil_log2 = u64::from(u64::BITS - (len.max(2) - 1).leading_zeros());
+    *work = work.saturating_add(2u64.saturating_mul(len).saturating_mul(ceil_log2));
+    if l1.windows(2).any(|w| w[0].0 > w[1].0) {
+        l1.sort_by(|a, b| a.0.cmp(b.0));
+    }
+    if l2.windows(2).any(|w| w[0].0 > w[1].0) {
+        l2.sort_by(|a, b| a.0.cmp(b.0));
+    }
+    let mut i = 0;
+    while i < l1.len() {
+        let name = l1[i].0;
+        let mut end = i + 1;
+        while end < l1.len() && l1[end].0 == name {
+            end += 1;
+        }
+        let run_len = end - i;
+        *work = work.saturating_add(run_len as u64);
+        if l2[i..end].iter().any(|(n2, _)| *n2 != name)
+            || (end < l2.len() && l2[end].0 == name)
+        {
             return false;
-        };
-        used[pos] = true;
+        }
+        if run_len == 1 {
+            *work = work.saturating_add(1);
+            let a1 = l1[i].1;
+            let a2 = l2[i].1;
+            if a1.len() != a2.len() || !a1.iter().zip(a2).all(|(x, y)| ty_eq_norm_in(x, y, work)) {
+                return false;
+            }
+        } else {
+            let mut used = vec![false; run_len];
+            for (_, a1) in &l1[i..end] {
+                let Some(pos) = l2[i..end].iter().enumerate().position(|(j, (_, a2))| {
+                    *work = work.saturating_add(1);
+                    !used[j]
+                        && a1.len() == a2.len()
+                        && a1.iter().zip(*a2).all(|(x, y)| ty_eq_norm_in(x, y, work))
+                }) else {
+                    return false;
+                };
+                used[pos] = true;
+            }
+        }
+        i = end;
     }
     true
+}
+
+#[cfg(test)]
+mod ty_eq_norm_tests {
+    use super::{ty_eq_norm, ty_eq_norm_counted};
+    use crate::types::{Ty, TyCon};
+    use std::collections::{BTreeMap, VecDeque};
+
+    fn row_eq_norm_plain(r1: &Ty, r2: &Ty) -> bool {
+        let (l1, t1) = r1.row_parts();
+        let (l2, t2) = r2.row_parts();
+        if l1.len() != l2.len() || !ty_eq_norm_plain(&t1, &t2) {
+            return false;
+        }
+        let mut used = vec![false; l2.len()];
+        for (n1, a1) in &l1 {
+            let Some(pos) = l2.iter().enumerate().position(|(j, (n2, a2))| {
+                !used[j]
+                    && n1 == n2
+                    && a1.len() == a2.len()
+                    && a1.iter().zip(a2).all(|(x, y)| ty_eq_norm_plain(x, y))
+            }) else {
+                return false;
+            };
+            used[pos] = true;
+        }
+        true
+    }
+
+    fn ty_eq_norm_plain(a: &Ty, b: &Ty) -> bool {
+        match (a, b) {
+            (Ty::RowEmpty, Ty::RowEmpty) => true,
+            (Ty::Con(c1, a1), Ty::Con(c2, a2)) => {
+                c1 == c2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| ty_eq_norm_plain(x, y))
+            }
+            (Ty::Tuple(a1), Ty::Tuple(a2)) => {
+                a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| ty_eq_norm_plain(x, y))
+            }
+            (Ty::Fn(p1, r1, e1), Ty::Fn(p2, r2, e2)) => {
+                p1.len() == p2.len()
+                    && p1.iter().zip(p2).all(|(x, y)| ty_eq_norm_plain(x, y))
+                    && ty_eq_norm_plain(r1, r2)
+                    && row_eq_norm_plain(e1, e2)
+            }
+            (Ty::Record(r1), Ty::Record(r2)) => row_eq_norm_plain(r1, r2),
+            (Ty::RowExt(..), Ty::RowEmpty | Ty::RowExt(..)) | (Ty::RowEmpty, Ty::RowExt(..)) => {
+                row_eq_norm_plain(a, b)
+            }
+            (Ty::Error, _) | (_, Ty::Error) => true,
+            _ => a == b,
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0
+        }
+
+        fn usize(&mut self, bound: usize) -> usize {
+            (self.next() >> 33) as usize % bound
+        }
+    }
+
+    fn gen_arg(rng: &mut Rng, depth: usize) -> Ty {
+        let choice = if depth == 0 { rng.usize(4) } else { rng.usize(6) };
+        match choice {
+            0 => Ty::Con(TyCon::Int, vec![]),
+            1 => Ty::Con(TyCon::Bool, vec![]),
+            2 => Ty::Var(rng.usize(2) as u32),
+            3 => Ty::Error,
+            4 => {
+                let n = 1 + rng.usize(2);
+                let elems = (0..n).map(|_| gen_arg(rng, depth - 1)).collect();
+                Ty::Tuple(elems)
+            }
+            _ => {
+                let p = gen_arg(rng, depth - 1);
+                let r = gen_arg(rng, depth - 1);
+                let e = gen_row(rng, depth - 1, 3);
+                Ty::Fn(vec![p], Box::new(r), Box::new(e))
+            }
+        }
+    }
+
+    fn gen_row(rng: &mut Rng, depth: usize, max_labels: usize) -> Ty {
+        const NAMES: [&str; 3] = ["A", "B", "C"];
+        let len = rng.usize(max_labels + 1);
+        let mut labels = Vec::with_capacity(len);
+        for _ in 0..len {
+            let name = NAMES[rng.usize(NAMES.len())].to_string();
+            let arity = rng.usize(3);
+            let args = (0..arity).map(|_| gen_arg(rng, depth)).collect();
+            labels.push((name, args));
+        }
+        let tail = match rng.usize(4) {
+            0 => Ty::RowEmpty,
+            1 => Ty::Var(0),
+            2 => Ty::Var(1),
+            _ => Ty::Error,
+        };
+        Ty::row(labels, tail)
+    }
+
+    fn shuffle_distinct_names(ty: &Ty, rng: &mut Rng) -> Ty {
+        match ty {
+            Ty::Con(c, args) => Ty::Con(*c, args.iter().map(|a| shuffle_distinct_names(a, rng)).collect()),
+            Ty::Tuple(args) => Ty::Tuple(args.iter().map(|a| shuffle_distinct_names(a, rng)).collect()),
+            Ty::Fn(ps, r, e) => Ty::Fn(
+                ps.iter().map(|p| shuffle_distinct_names(p, rng)).collect(),
+                Box::new(shuffle_distinct_names(r, rng)),
+                Box::new(shuffle_distinct_names(e, rng)),
+            ),
+            Ty::Record(r) => Ty::Record(Box::new(shuffle_distinct_names(r, rng))),
+            Ty::RowExt(..) => {
+                let (labels, tail) = ty.row_parts();
+                let mut by_name: BTreeMap<String, VecDeque<Vec<Ty>>> = BTreeMap::new();
+                let mut name_slots: Vec<String> = Vec::with_capacity(labels.len());
+                for (name, args) in labels {
+                    let sargs = args.iter().map(|a| shuffle_distinct_names(a, rng)).collect();
+                    by_name.entry(name.clone()).or_default().push_back(sargs);
+                    name_slots.push(name);
+                }
+                for i in (1..name_slots.len()).rev() {
+                    let j = rng.usize(i + 1);
+                    name_slots.swap(i, j);
+                }
+                let shuffled = name_slots
+                    .into_iter()
+                    .map(|name| {
+                        let args = by_name.get_mut(&name).unwrap().pop_front().unwrap();
+                        (name, args)
+                    })
+                    .collect();
+                Ty::row(shuffled, shuffle_distinct_names(&tail, rng))
+            }
+            other => other.clone(),
+        }
+    }
+
+    fn expected_sort_work(len: u64) -> u64 {
+        if len == 0 {
+            0
+        } else {
+            let log = u64::from(u64::BITS - (len.max(2) - 1).leading_zeros());
+            2 * len * log
+        }
+    }
+
+    #[test]
+    fn ty_eq_norm_counted_matches_ty_eq_norm_on_small_type_pairs() {
+        let row = |labels: &[(&str, Vec<Ty>)], tail: Ty| -> Ty {
+            Ty::row(
+                labels.iter().map(|(l, a)| ((*l).to_string(), a.clone())).collect(),
+                tail,
+            )
+        };
+        let int = Ty::Con(TyCon::Int, vec![]);
+        let bool_ty = Ty::Con(TyCon::Bool, vec![]);
+        let r0 = Ty::Var(0);
+        let r1 = Ty::Var(1);
+
+        let cases: Vec<(&str, Ty, Ty, bool)> = vec![
+            ("equal_con", int.clone(), int.clone(), true),
+            ("unequal_con", int.clone(), bool_ty.clone(), false),
+            (
+                "equal_tuple",
+                Ty::Tuple(vec![int.clone(), bool_ty.clone()]),
+                Ty::Tuple(vec![int.clone(), bool_ty.clone()]),
+                true,
+            ),
+            (
+                "unequal_tuple_order",
+                Ty::Tuple(vec![int.clone(), bool_ty.clone()]),
+                Ty::Tuple(vec![bool_ty.clone(), int.clone()]),
+                false,
+            ),
+            (
+                "rows_two_orders",
+                row(&[("A", vec![]), ("B", vec![]), ("C", vec![])], Ty::RowEmpty),
+                row(&[("C", vec![]), ("A", vec![]), ("B", vec![])], Ty::RowEmpty),
+                true,
+            ),
+            (
+                "fn_rows_two_orders",
+                Ty::Fn(
+                    vec![int.clone()],
+                    Box::new(bool_ty.clone()),
+                    Box::new(row(&[("A", vec![]), ("B", vec![])], Ty::RowEmpty)),
+                ),
+                Ty::Fn(
+                    vec![int.clone()],
+                    Box::new(bool_ty.clone()),
+                    Box::new(row(&[("B", vec![]), ("A", vec![])], Ty::RowEmpty)),
+                ),
+                true,
+            ),
+            (
+                "unequal_row_labels",
+                row(&[("A", vec![]), ("B", vec![])], Ty::RowEmpty),
+                row(&[("A", vec![]), ("C", vec![])], Ty::RowEmpty),
+                false,
+            ),
+            (
+                "unequal_row_lengths",
+                row(&[("A", vec![]), ("B", vec![])], Ty::RowEmpty),
+                row(&[("A", vec![])], Ty::RowEmpty),
+                false,
+            ),
+            (
+                "duplicate_labels_equal",
+                row(&[("E", vec![int.clone()]), ("E", vec![bool_ty.clone()])], Ty::RowEmpty),
+                row(&[("E", vec![bool_ty.clone()]), ("E", vec![int.clone()])], Ty::RowEmpty),
+                true,
+            ),
+            (
+                "duplicate_labels_same_arg",
+                row(&[("E", vec![int.clone()]), ("E", vec![int.clone()])], Ty::RowEmpty),
+                row(&[("E", vec![int.clone()]), ("E", vec![int.clone()])], Ty::RowEmpty),
+                true,
+            ),
+            (
+                "duplicate_labels_multiplicity_mismatch",
+                row(&[("E", vec![int.clone()]), ("E", vec![int.clone()])], Ty::RowEmpty),
+                row(&[("E", vec![int.clone()]), ("E", vec![bool_ty.clone()])], Ty::RowEmpty),
+                false,
+            ),
+            (
+                "duplicate_labels_error_order_preserved",
+                row(&[("E", vec![Ty::Error]), ("E", vec![int.clone()])], Ty::RowEmpty),
+                row(&[("E", vec![int.clone()]), ("E", vec![bool_ty.clone()])], Ty::RowEmpty),
+                false,
+            ),
+            (
+                "record_two_orders",
+                Ty::Record(Box::new(row(
+                    &[("f_a", vec![int.clone()]), ("f_b", vec![bool_ty.clone()])],
+                    Ty::RowEmpty,
+                ))),
+                Ty::Record(Box::new(row(
+                    &[("f_b", vec![bool_ty.clone()]), ("f_a", vec![int.clone()])],
+                    Ty::RowEmpty,
+                ))),
+                true,
+            ),
+            (
+                "record_field_mismatch",
+                Ty::Record(Box::new(row(
+                    &[("f_a", vec![int.clone()]), ("f_b", vec![bool_ty.clone()])],
+                    Ty::RowEmpty,
+                ))),
+                Ty::Record(Box::new(row(
+                    &[("f_b", vec![int.clone()]), ("f_a", vec![int.clone()])],
+                    Ty::RowEmpty,
+                ))),
+                false,
+            ),
+            (
+                "row_var_equal",
+                row(&[("A", vec![]), ("B", vec![])], r0.clone()),
+                row(&[("B", vec![]), ("A", vec![])], r0.clone()),
+                true,
+            ),
+            (
+                "row_var_unequal",
+                row(&[("A", vec![])], r0.clone()),
+                row(&[("A", vec![])], r1.clone()),
+                false,
+            ),
+            ("error_left", Ty::Error, int.clone(), true),
+            ("error_right", int.clone(), Ty::Error, true),
+            ("error_both", Ty::Error, Ty::Error, true),
+            (
+                "error_row_tail",
+                row(&[("A", vec![])], Ty::Error),
+                row(&[("A", vec![])], Ty::RowEmpty),
+                true,
+            ),
+        ];
+
+        for (name, a, b, expected) in &cases {
+            let plain = ty_eq_norm(a, b);
+            let (counted, work) = ty_eq_norm_counted(a, b);
+            assert_eq!(plain, *expected, "{name}: ty_eq_norm mismatch");
+            assert_eq!(counted, plain, "{name}: ty_eq_norm_counted disagreed with ty_eq_norm");
+            assert!(work >= 1, "{name}: expected positive work, got {work}");
+        }
+
+        // Exact work on distinct-name rows: 1 (outer row) + 1 (tail) + L (read)
+        // + 2*L*ceil(log2(max(L, 2))) (sorts) + L (walk) + L (probes).
+        let make_row = |len: usize, rev: bool| -> Ty {
+            let mut labels: Vec<(String, Vec<Ty>)> =
+                (0..len).map(|i| (format!("E{i:02}"), vec![])).collect();
+            if rev {
+                labels.reverse();
+            }
+            Ty::row(labels, Ty::RowEmpty)
+        };
+        let (eq_fwd, work_fwd) = ty_eq_norm_counted(&make_row(12, false), &make_row(12, false));
+        let (eq_rev, work_rev) = ty_eq_norm_counted(&make_row(12, false), &make_row(12, true));
+        assert!(eq_fwd && eq_rev);
+        let expected_12 = 1 + 1 + 12 + expected_sort_work(12) + 12 + 12;
+        assert_eq!(work_fwd, expected_12, "distinct 12-label row work mismatch");
+        assert_eq!(work_rev, expected_12, "reversed 12-label row work mismatch");
+
+        // Probes inside an equal-name run are counted: a 4-label same-name run
+        // matched in reverse order probes 4 + 3 + 2 + 1 = 10 pairs.
+        let mk_dup = |args: &[Ty]| -> Ty {
+            Ty::row(
+                args.iter().map(|t| ("E".to_string(), vec![t.clone()])).collect(),
+                Ty::RowEmpty,
+            )
+        };
+        let a_dup = mk_dup(&[Ty::Var(0), Ty::Var(1), Ty::Var(2), Ty::Var(3)]);
+        let b_dup = mk_dup(&[Ty::Var(3), Ty::Var(2), Ty::Var(1), Ty::Var(0)]);
+        let (eq_dup, work_dup) = ty_eq_norm_counted(&a_dup, &b_dup);
+        assert!(eq_dup);
+        // 1 (outer) + 1 (tail) + 4 (read) + 2*4*2 (sorts) + 4 (walk)
+        // + 10 (probes) + 10 (arg comparisons: 4+3+2+1).
+        let expected_dup = 1 + 1 + 4 + expected_sort_work(4) + 4 + 10 + 10;
+        assert_eq!(work_dup, expected_dup, "same-name run probe work mismatch");
+    }
+
+    #[test]
+    fn ty_eq_norm_matches_unsorted_scan_on_generated_pairs() {
+        let mut rng = Rng(0x5EED_CAFE_1234_5678);
+        for idx in 0..12_000 {
+            let a = gen_row(&mut rng, 1, 6);
+            let b = gen_row(&mut rng, 1, 6);
+            for (lhs, rhs) in [(&a, &b), (&b, &a)] {
+                let (got, work) = ty_eq_norm_counted(lhs, rhs);
+                let expected = ty_eq_norm_plain(lhs, rhs);
+                assert_eq!(got, expected, "pair {idx}: mismatch on {lhs:?} vs {rhs:?}");
+                assert_eq!(ty_eq_norm(lhs, rhs), got, "pair {idx}: ty_eq_norm disagreed");
+                assert!(work >= 1, "pair {idx}: expected positive work");
+            }
+        }
+    }
+
+    #[test]
+    fn ty_eq_norm_work_is_independent_of_distinct_label_order() {
+        let mut rng = Rng(0xA1B2_C3D4_E5F6_0718);
+        for idx in 0..2_500 {
+            let a = gen_row(&mut rng, 1, 6);
+            let b = gen_row(&mut rng, 1, 6);
+            let sa = shuffle_distinct_names(&a, &mut rng);
+            let sb = shuffle_distinct_names(&b, &mut rng);
+            let (eq_orig, work_orig) = ty_eq_norm_counted(&a, &b);
+            let (eq_shuf, work_shuf) = ty_eq_norm_counted(&sa, &sb);
+            assert_eq!(eq_orig, eq_shuf, "pair {idx}: result changed after distinct-name shuffle");
+            assert_eq!(
+                work_orig, work_shuf,
+                "pair {idx}: work changed after distinct-name shuffle: orig={work_orig}, shuf={work_shuf}"
+            );
+        }
+    }
 }
 
 /// A head that matched a type ([`match_head`]).

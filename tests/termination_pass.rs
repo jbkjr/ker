@@ -20159,3 +20159,193 @@ fn explainer_charges_waiting_node_entries() {
         "expected waking {k} waiters on a node to charge at least {k} extra units: without={without_waiters}, with={with_waiters}"
     );
 }
+
+#[test]
+fn bound_type_comparisons_pay_row_work_and_stop_when_budget_is_spent() {
+    use ker::termination::Unsupported;
+
+    fn gen(k: usize, len: usize) -> String {
+        let mut src = String::from("trait Boxed[x] { total fn touch(v: x) -> Int }\n");
+        for i in 0..len - 1 {
+            src.push_str(&format!("effect E{i:03} {{ ope{i:03}() -> Int }}\n"));
+        }
+        for i in 0..k {
+            src.push_str(&format!("effect Z{i:02} {{ opz{i:02}() -> Int }}\n"));
+        }
+        let shared_fwd: Vec<String> = (0..len - 1).map(|i| format!("E{i:03}")).collect();
+        let mut shared_rev = shared_fwd.clone();
+        shared_rev.reverse();
+        let mut rows = Vec::with_capacity(k);
+        for i in 0..k {
+            let mut r = if i % 2 == 0 {
+                shared_fwd.clone()
+            } else {
+                shared_rev.clone()
+            };
+            r.push(format!("Z{i:02}"));
+            rows.push(r.join(", "));
+        }
+        let bounds: Vec<String> = rows
+            .iter()
+            .map(|r| format!("Boxed[(a, () -> Int ! {{{r}}})]"))
+            .collect();
+        let last = rows.last().unwrap();
+        src.push_str(&format!(
+            "fn run(x: a, f: () -> Int ! {{{last}}}) -> Int\n\
+             where {}\n\
+             {{\n  touch((x, f))\n}}\n",
+            bounds.join(", ")
+        ));
+        src
+    }
+
+    let measure = |k: usize, len: usize| -> (CheckResult, u64) {
+        let src = gen(k, len);
+        let front = driver::load("bound_row_work.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "k={k} len={len}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        (res, run.used)
+    };
+
+    let row_work = |len: u64| -> u64 {
+        let log = u64::from(u64::BITS - (len.max(2) - 1).leading_zeros());
+        len + 2 * len * log + len + (len - 1)
+    };
+
+    let (res_small, units_small) = measure(2, 20);
+    assert!(res_small.is_accepted(), "len=20: {res_small:?}");
+    let (res_mid, units_mid) = measure(2, 80);
+    assert!(res_mid.is_accepted(), "len=80: {res_mid:?}");
+    let per_cmp_delta = row_work(80) - row_work(20);
+    // Two colliding bounds plus one matching call perform nine comparisons of
+    // length-`len` rows across `scheme_goals`, `link_duplicate_goals`, and
+    // `innermost_matching_frame`.
+    assert!(
+        units_mid.saturating_sub(units_small) >= 9 * per_cmp_delta,
+        "expected units to rise with all nine row comparisons: small={units_small}, mid={units_mid}, per_cmp_delta={per_cmp_delta}"
+    );
+
+    // A generated program with large types exceeds the unit limit during its
+    // row comparisons.
+    let (res_large, _) = measure(24, 128);
+    assert_eq!(
+        res_large.unsupported,
+        vec![Unsupported::new("too_large", 1)],
+        "expected too_large at k=24 len=128, got {res_large:?}"
+    );
+}
+
+#[test]
+fn bound_type_unequal_rows_pay_equal_units_across_label_orders() {
+    fn gen(order: usize) -> String {
+        let n = 31usize;
+        let mut src = String::from("trait Boxed[x] { total fn touch(v: x) -> Int }\n");
+        for i in 0..n {
+            src.push_str(&format!("effect E{i:02} {{ ope{i:02}() -> Int }}\n"));
+        }
+        src.push_str("effect Z0 { opz0() -> Int }\neffect Z1 { opz1() -> Int }\n");
+        let mut r0: Vec<String> = (0..n).map(|i| format!("E{i:02}")).collect();
+        r0.push("Z0".to_string());
+        let r1: Vec<String> = match order {
+            0 => {
+                let mut v: Vec<String> = (0..n).map(|i| format!("E{i:02}")).collect();
+                v.push("Z1".to_string());
+                v
+            }
+            1 => {
+                let mut v = vec!["Z1".to_string()];
+                for i in (0..n).rev() {
+                    v.push(format!("E{i:02}"));
+                }
+                v
+            }
+            _ => {
+                let mut v: Vec<String> = (0..n).step_by(2).map(|i| format!("E{i:02}")).collect();
+                v.push("Z1".to_string());
+                v.extend((1..n).step_by(2).map(|i| format!("E{i:02}")));
+                v
+            }
+        };
+        let s0 = r0.join(", ");
+        let s1 = r1.join(", ");
+        src.push_str(&format!(
+            "fn run(x: a, f: () -> Int ! {{{s1}}}) -> Int\n\
+             where Boxed[(a, () -> Int ! {{{s0}}})], Boxed[(a, () -> Int ! {{{s1}}})]\n\
+             {{\n  touch((x, f))\n}}\n"
+        ));
+        src
+    }
+
+    let mut units = Vec::new();
+    for order in 0..3 {
+        let src = gen(order);
+        let front = driver::load("unequal_row_order.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "order={order}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "order={order}: {res:?}");
+        units.push(run.used);
+    }
+    assert_eq!(
+        units[0], units[1],
+        "expected equal units for sorted vs reversed unequal rows: {units:?}"
+    );
+    assert_eq!(
+        units[1], units[2],
+        "expected equal units for reversed vs interleaved unequal rows: {units:?}"
+    );
+    let len = 32u64;
+    let sort_work = 2 * len * 5;
+    let min_work = 9 * (len + sort_work + len);
+    assert!(
+        units[0] >= min_work,
+        "expected row comparison work to be charged: got {}, min {min_work}",
+        units[0]
+    );
+}
+
+#[test]
+fn bound_type_comparisons_do_not_copy_wide_row_arguments() {
+    fn gen(k: usize, width: usize) -> String {
+        let mut src = String::from(
+            "trait Boxed[x] { total fn touch(v: x) -> Int }\n\
+             effect Tag[x] { tag_op(v: x) -> Int }\n",
+        );
+        for i in 0..k {
+            src.push_str(&format!("type D{i} = D{i}\n"));
+        }
+        let tail = vec!["Int"; width - 1].join(", ");
+        let bounds: Vec<String> = (0..k)
+            .map(|i| format!("Boxed[(a, () -> Int ! {{Tag[(D{i}, {tail})]}})]"))
+            .collect();
+        src.push_str(&format!(
+            "fn run(x: a) -> Int\nwhere {}\n{{ 0 }}\n",
+            bounds.join(", ")
+        ));
+        src
+    }
+
+    let measure = |width: usize| -> (u64, u64) {
+        let src = gen(48, width);
+        let front = driver::load("wide_row_arg.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "w={width}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "w={width}: {res:?}");
+        (run.requested, run.type_nodes)
+    };
+
+    let (req_narrow, nodes_narrow) = measure(16);
+    let (req_wide, nodes_wide) = measure(144);
+    let delta_req = req_wide.saturating_sub(req_narrow);
+    let delta_nodes = nodes_wide.saturating_sub(nodes_narrow);
+    assert!(delta_nodes > 0, "expected typed size to grow with width");
+    assert!(
+        delta_req <= 2_000 * delta_nodes,
+        "requested bytes rose faster than typed size: narrow=({req_narrow} B, {nodes_narrow} nodes), wide=({req_wide} B, {nodes_wide} nodes), delta_req={delta_req}, delta_nodes={delta_nodes}"
+    );
+}

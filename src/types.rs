@@ -511,18 +511,28 @@ impl Ty {
         }
     }
 
-    pub fn row_parts(&self) -> (Vec<(String, Vec<Ty>)>, Ty) {
+    /// Labels and tail of a (zonked) row, borrowed without copying arguments or
+    /// the tail.
+    pub fn row_parts_ref(&self) -> (Vec<(&str, &[Ty])>, &Ty) {
         let mut labels = Vec::new();
         let mut cur = self;
         loop {
             match cur {
                 Ty::RowExt(l, a, r) => {
-                    labels.push((l.clone(), a.clone()));
+                    labels.push((l.as_str(), a.as_slice()));
                     cur = r;
                 }
-                other => return (labels, other.clone()),
+                other => return (labels, other),
             }
         }
+    }
+
+    pub fn row_parts(&self) -> (Vec<(String, Vec<Ty>)>, Ty) {
+        let (labels, tail) = self.row_parts_ref();
+        (
+            labels.into_iter().map(|(l, a)| (l.to_string(), a.to_vec())).collect(),
+            tail.clone(),
+        )
     }
 }
 

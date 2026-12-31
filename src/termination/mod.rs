@@ -39,8 +39,8 @@ pub(crate) type DetHashSet<T> = HashSet<T, BuildHasherDefault<DefaultHasher>>;
 use crate::ast::{Block, FnDecl, Invariant, ItemKind, LetDecl, NodeId, OpSig, PropDecl, TestDecl};
 use crate::ids::{DefId, TraitId, TypeId};
 use crate::infer::{
-    answer, effect_law_eq_impls, ty_eq_norm, Answer, By, HandlerPart, LoopOwner, LoopSite, Typed,
-    WhereKey, WrittenArg, WrittenKey, WrittenRow, WrittenTy,
+    answer, effect_law_eq_impls, Answer, By, HandlerPart, LoopOwner, LoopSite, Typed, WhereKey,
+    WrittenArg, WrittenKey, WrittenRow, WrittenTy,
 };
 use crate::resolve::{
     law_of, type_invariants, DefKind, ImplInfo, LoadedModule, MustFinish, Resolved, TraitInfo,
@@ -51,8 +51,9 @@ use crate::types::{label_base, Kind, Pred, Scheme, Subst, Ty, TyCon, DIVERGE};
 
 use explain::{Explainer, PendingWay};
 use goals::{
-    check_proof_nets, impl_clause, meet_goals, read_builtin_assoc, read_impl_assoc, read_impl_head,
-    scheme_goals, scheme_scope_bounds, BoundFrame, Clause, Goal, GoalState, SchemeGoals,
+    check_proof_nets, eq_ty, impl_clause, meet_goals, read_builtin_assoc, read_impl_assoc,
+    read_impl_head, scheme_goals, scheme_scope_bounds, BoundFrame, Clause, Goal, GoalState,
+    SchemeGoals,
 };
 use graph::{Budget, EdgeWhy, Graph, LoopReach, QId, SeedInfo, SeedKind, SummaryOrigin};
 use judge::{judge_owner, judge_owner_with_target, Objection, OwnerKind, Step};
@@ -2944,7 +2945,7 @@ impl<'a> ImplDeclCtx<'a> {
             if !g.budget().step() {
                 return Err(Unsupported::new("too_large", 1));
             }
-            if goal.tr == owner && ty_eq_norm(&goal.ty, &head_ty_gvs) {
+            if goal.tr == owner && eq_ty(&goal.ty, &head_ty_gvs, g.budget())? {
                 if let Some((_, eq_ty, eq_q)) = goal.assoc.iter().find(|(n, _, _)| n == name) {
                     let gen_eq_ty = if head_gvs.is_empty() {
                         eq_ty.clone()
