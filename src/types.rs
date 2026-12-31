@@ -513,7 +513,7 @@ impl Ty {
 
     /// Labels and tail of a (zonked) row, borrowed without copying arguments or
     /// the tail.
-    pub fn row_parts_ref(&self) -> (Vec<(&str, &[Ty])>, &Ty) {
+    pub(crate) fn row_parts_ref(&self) -> (Vec<(&str, &[Ty])>, &Ty) {
         let mut labels = Vec::new();
         let mut cur = self;
         loop {
