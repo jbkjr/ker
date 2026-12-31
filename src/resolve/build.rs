@@ -733,6 +733,11 @@ fn apply_use(r: &Resolved, importer: usize, u: &UseDecl, out: &mut Vec<Import>, 
     };
     let no_module = |p: &[String]| match resolve_mod_path(p) {
         Some(Err(msg)) => msg,
+        _ if !crate::driver::module_path_within_limit(p) => format!(
+            "This module path is {} bytes long. A module's path can be at most {} bytes.",
+            crate::driver::module_path_bytes(p),
+            crate::driver::MAX_MODULE_PATH_BYTES
+        ),
         _ => format!("I can't find the module `{}` (looked for `{}.ker`).", p.join("::"), p.join("/")),
     };
     // v0.6: an embedded standard-library module (`std::json`) is imported

@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ker::driver::{self, ModuleSource};
 use ker::pkg::kiface::{check_package_mode, extract_kiface_from_source, package_loader, BuildCoordinator, CheckMode, Kiface};
 use ker::pkg::lock::{resolve_workspace, ResolveOptions};
+use ker::span::Span;
 
 const LIMIT: usize = 255;
+const OVER_MSG_256: &str = "This module path is 256 bytes long. A module's path can be at most 255 bytes.";
 const PKG_MANIFEST: &str = "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -93,7 +95,9 @@ fn memory_loader_use_module_path_limit() {
     assert!(!bad_front.modules.iter().any(|m| m.path == bad_path));
     let bad = driver::check(bad_front);
     assert!(!bad.ok());
-    assert!(bad.errors().any(|d| d.code == "E_UNKNOWN_MODULE"), "{}", bad.render());
+    let d = bad.errors().find(|d| d.code == "E_UNKNOWN_MODULE").expect("expected E_UNKNOWN_MODULE");
+    assert_eq!(d.message, OVER_MSG_256);
+    assert_eq!(d.span, Span::new(0, 4 + LIMIT + 1));
 }
 
 #[test]
@@ -121,7 +125,9 @@ fn memory_loader_use_items_module_path_limit() {
     assert!(!bad_front.modules.iter().any(|m| m.path == bad_path));
     let bad = driver::check(bad_front);
     assert!(!bad.ok());
-    assert!(bad.errors().any(|d| d.code == "E_UNKNOWN_MODULE"), "{}", bad.render());
+    let d = bad.errors().find(|d| d.code == "E_UNKNOWN_MODULE").expect("expected E_UNKNOWN_MODULE");
+    assert_eq!(d.message, OVER_MSG_256);
+    assert_eq!(d.span, Span::new(0, 4 + LIMIT + 1 + 5));
 }
 
 #[test]
@@ -151,7 +157,9 @@ fn memory_loader_nested_module_use_path_limit() {
     assert!(!bad_front.modules.iter().any(|m| m.path == bad_path));
     let bad = driver::check(bad_front);
     assert!(!bad.ok());
-    assert!(bad.errors().any(|d| d.code == "E_UNKNOWN_MODULE"), "{}", bad.render());
+    let d = bad.errors().find(|d| d.code == "E_UNKNOWN_MODULE").expect("expected E_UNKNOWN_MODULE");
+    assert_eq!(d.message, OVER_MSG_256);
+    assert_eq!(d.span, Span::new(0, 4 + LIMIT + 1));
 }
 
 #[test]
@@ -260,7 +268,9 @@ fn load_path_tree_module_path_limit() {
     assert!(!bad_front.modules.iter().any(|m| m.path == bad_path));
     let bad = driver::check(bad_front);
     assert!(!bad.ok());
-    assert!(bad.errors().any(|d| d.code == "E_UNKNOWN_MODULE"), "{}", bad.render());
+    let d = bad.errors().find(|d| d.code == "E_UNKNOWN_MODULE").expect("expected E_UNKNOWN_MODULE");
+    assert_eq!(d.message, OVER_MSG_256);
+    assert_eq!(d.span, Span::new(0, 4 + LIMIT + 1));
 }
 
 #[test]
@@ -324,7 +334,9 @@ fn package_src_module_path_limit() {
     let mut coord = BuildCoordinator::new(&use_bad.path().join("target"));
     let (_, use_c, _) = coord.check_root(use_bad.path()).unwrap();
     assert!(!use_c.ok());
-    assert!(use_c.errors().any(|d| d.code == "E_UNKNOWN_MODULE"), "{}", use_c.render());
+    let d = use_c.errors().find(|d| d.code == "E_UNKNOWN_MODULE").expect("expected E_UNKNOWN_MODULE");
+    assert_eq!(d.message, OVER_MSG_256);
+    assert_eq!(d.span, Span::new(0, 4 + LIMIT + 1));
 }
 
 #[test]
