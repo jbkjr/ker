@@ -20349,3 +20349,139 @@ fn bound_type_comparisons_do_not_copy_wide_row_arguments() {
         "requested bytes rose faster than typed size: narrow=({req_narrow} B, {nodes_narrow} nodes), wide=({req_wide} B, {nodes_wide} nodes), delta_req={delta_req}, delta_nodes={delta_nodes}"
     );
 }
+
+#[test]
+fn written_row_infer_matching_pays_per_type_node_and_skips_paired_candidates() {
+    use ker::termination::Unsupported;
+
+    fn gen(k: usize, width: usize, uses: usize, reverse_written: bool) -> String {
+        let mut src = String::from("effect Tag[x] { tag_op(v: x) -> Int }\n");
+        for i in 0..k {
+            src.push_str(&format!("type K{i} = K{i}\n"));
+        }
+        let prefix = vec!["Int"; width - 2].join(", ");
+        let settled: Vec<String> = (0..k).map(|i| format!("Tag[({prefix}, K{i}, Int)]")).collect();
+        let mut written: Vec<String> =
+            (0..k).map(|i| format!("Tag[({prefix}, K{i}, _)]")).collect();
+        if reverse_written {
+            written.reverse();
+        }
+        src.push_str(&format!("fn producer() -> Int ! {{{}}} {{ 0 }}\n", settled.join(", ")));
+        src.push_str(&format!(
+            "fn consumer() -> Int {{\n  let g: () -> Int ! {{{}}} = producer\n",
+            written.join(", ")
+        ));
+        for _ in 0..uses {
+            src.push_str("  let _ = g\n");
+        }
+        src.push_str("  0\n}\n");
+        src
+    }
+
+    let measure = |k: usize, width: usize, uses: usize, rev: bool| -> (CheckResult, u64) {
+        let src = gen(k, width, uses, rev);
+        let front = driver::load("written_row_work.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "k={k} w={width}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        (res, run.used)
+    };
+
+    let k = 16usize;
+    let uses = 16usize;
+    let (res_narrow, u_narrow) = measure(k, 6, uses, false);
+    assert!(res_narrow.is_accepted(), "w=6: {res_narrow:?}");
+    let (res_wide, u_wide) = measure(k, 30, uses, false);
+    assert!(res_wide.is_accepted(), "w=30: {res_wide:?}");
+    let delta = u_wide.saturating_sub(u_narrow);
+    let linear_delta = (uses * k * (30 - 6)) as u64;
+    // Units rise with K times the argument width per pairing.
+    assert!(
+        delta >= linear_delta,
+        "expected units to rise with K * width: narrow={u_narrow}, wide={u_wide}, delta={delta}, min={linear_delta}"
+    );
+    // Skipping already-paired candidates avoids re-walking them on each match.
+    assert!(
+        delta <= 2 * linear_delta,
+        "expected paired candidates to be skipped before walking types: narrow={u_narrow}, wide={u_wide}, delta={delta}"
+    );
+
+    // A generated program with large types stops with `too_large` once the
+    // type-node walk in `written_ty_matches_ty` spends the unit budget.
+    let mut big = String::from("effect Tag[x] { tag_op(v: x) -> Int }\n");
+    let big_k = 100usize;
+    let big_w = 32usize;
+    for i in 0..big_k {
+        big.push_str(&format!("type K{i} = K{i}\n"));
+    }
+    let big_prefix = vec!["Int"; big_w - 2].join(", ");
+    let big_settled: Vec<String> =
+        (0..big_k).map(|i| format!("Tag[({big_prefix}, K{i}, Int)]")).collect();
+    let big_written: Vec<String> =
+        (0..big_k).map(|i| format!("Tag[({big_prefix}, K{i}, _)]")).collect();
+    big.push_str(&format!(
+        "trait Runner[x] {{\n  fn run(v: x, f: () -> Int ! {{{}}}) -> Int\n}}\n\
+         impl Runner[Int] {{\n  fn run(v: Int, f: () -> Int ! {{{}}}) -> Int {{ 0 }}\n}}\n",
+        big_settled.join(", "),
+        big_written.join(", "),
+    ));
+    let front_big = driver::load("written_row_big.ker", &big, &driver::no_loader);
+    let checked_big = driver::check_labels_off(front_big);
+    assert!(checked_big.ok(), "big: {}", checked_big.render());
+    let (res_big, _) = termination::check_with_units(
+        &checked_big.resolved,
+        &checked_big.typed,
+        &checked_big.sources,
+        true,
+    );
+    assert_eq!(
+        res_big.unsupported,
+        vec![Unsupported::new("too_large", 1)],
+        "expected too_large for large written row pairing, got {res_big:?}"
+    );
+
+    // Label 0 is paired exactly (no `_`), leaving candidates 1 and 2 for the
+    // two `_` labels of the same effect `Tag`. Marks on the `_` labels must
+    // still land on candidates 1 and 2 in row order.
+    let accepted = "\
+effect Tag[x] { tag_op(v: x) -> Int }
+type A = A
+type B = B
+type C = C
+fn spin() -> Int { while false {}; 1 }
+fn ok_fn() -> Int { 1 }
+fn emit() {
+    let _ = tag_op((A, ok_fn))
+    let _ = tag_op((B, ok_fn))
+    tag_op((C, spin))
+}
+total fn run() -> Int ! { Tag[(A, () -> Int)], Tag[(B, total () -> Int)], Tag[(C, () -> Int)] } {
+    let g: () -> Int ! { Tag[(A, () -> Int)], Tag[(_, total () -> Int)], Tag[(_, () -> Int)] } = emit
+    g()
+}
+";
+    let (_, res_ok) = check_labels_off(accepted);
+    assert!(res_ok.is_accepted(), "expected accepted pairing, got {res_ok:?}");
+
+    let objected = "\
+effect Tag[x] { tag_op(v: x) -> Int }
+type A = A
+type B = B
+type C = C
+fn spin() -> Int { while false {}; 1 }
+fn ok_fn() -> Int { 1 }
+fn emit() {
+    let _ = tag_op((A, ok_fn))
+    let _ = tag_op((B, spin))
+    tag_op((C, ok_fn))
+}
+total fn run() -> Int ! { Tag[(A, () -> Int)], Tag[(B, total () -> Int)], Tag[(C, () -> Int)] } {
+    let g: () -> Int ! { Tag[(A, () -> Int)], Tag[(_, total () -> Int)], Tag[(_, () -> Int)] } = emit
+    g()
+}
+";
+    let (_, res_obj) = check_labels_off(objected);
+    assert!(res_obj.unsupported.is_empty(), "unexpected unsupported: {:?}", res_obj.unsupported);
+    assert_eq!(owner_names(&res_obj), vec!["run".to_string()]);
+}

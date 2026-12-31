@@ -226,7 +226,8 @@ struct BudgetInner {
 ///      `walk_derived_payload`, instantiating a goal, expanding supertraits
 ///      (`with_supers`), comparing types modulo row order (`eq_ty`), scanning
 ///      duplicate clause entries or enclosing bound frames, matching `_`
-///      effect-row patterns, and walking enclosing handlers per loop site,
+///      effect-row patterns and each type node they visit, and walking
+///      enclosing handlers per loop site,
 ///    - with ways on, the search in [`super::explain::Explainer`] pays one unit
 ///      before each read of a record from a collection whose size the program
 ///      sets. A read is the search's own code looking at a record: a turn of a
