@@ -1,12 +1,16 @@
 //! Module path byte-length limit across loading, packages, `.kiface` decoding and resolution.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ker::driver::{self, ModuleSource};
+use ker::pkg::kiface::{check_package_mode, extract_kiface_from_source, package_loader, BuildCoordinator, CheckMode, Kiface};
+use ker::pkg::lock::{resolve_workspace, ResolveOptions};
 
 const LIMIT: usize = 255;
+const PKG_MANIFEST: &str = "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -257,4 +261,143 @@ fn load_path_tree_module_path_limit() {
     let bad = driver::check(bad_front);
     assert!(!bad.ok());
     assert!(bad.errors().any(|d| d.code == "E_UNKNOWN_MODULE"), "{}", bad.render());
+}
+
+#[test]
+fn package_src_module_path_limit() {
+    // 255-byte module under src/ is included in the package, loaded, and usable.
+    let ok_dir = TempDir::new("pkg-src-ok");
+    let ok_path = make_path(&["pkg"], LIMIT);
+    let ok_sub = format!("src/{}.ker", ok_path[1..].join("/"));
+    let ok_last = ok_path.last().unwrap();
+    write_file(ok_dir.path(), "ker.toml", PKG_MANIFEST);
+    write_file(ok_dir.path(), "src/lib.ker", &format!("use {}\npub fn g() -> Int {{ {ok_last}::v() }}\n", ok_path.join("::")));
+    write_file(ok_dir.path(), &ok_sub, "pub fn v() -> Int { 1 }\n");
+    let mut coord = BuildCoordinator::new(&ok_dir.path().join("target"));
+    let (_, ok_c, ok_scope) = coord.check_root(ok_dir.path()).unwrap();
+    assert!(ok_c.ok(), "{}", ok_c.render());
+    assert!(ok_scope.modules.iter().any(|&mi| ok_c.resolved.modules[mi].path == ok_path));
+    let ok_graph = resolve_workspace(ok_dir.path(), &ResolveOptions::default()).unwrap();
+    let ok_loader = package_loader(&ok_graph.packages["pkg"], &BTreeMap::new()).unwrap();
+    assert!(ok_loader(&ok_path).is_some());
+
+    // 256-byte module under src/ is skipped by package_modules; package checks without it.
+    let bad_dir = TempDir::new("pkg-src-bad");
+    let bad_path = make_path(&["pkg"], LIMIT + 1);
+    let bad_sub = format!("src/{}.ker", bad_path[1..].join("/"));
+    write_file(bad_dir.path(), "ker.toml", PKG_MANIFEST);
+    write_file(bad_dir.path(), "src/lib.ker", "pub fn ok() -> Int { 1 }\n");
+    write_file(bad_dir.path(), &bad_sub, "pub fn bad() -> Int { \"not_an_int\" }\n");
+    let mut coord = BuildCoordinator::new(&bad_dir.path().join("target"));
+    let (_, bad_c, bad_scope) = coord.check_root(bad_dir.path()).unwrap();
+    assert!(bad_c.ok(), "{}", bad_c.render());
+    assert!(!bad_c.resolved.modules.iter().any(|m| m.path == bad_path));
+    assert!(!bad_scope.modules.iter().any(|&mi| bad_c.resolved.modules[mi].path == bad_path));
+    let bad_graph = resolve_workspace(bad_dir.path(), &ResolveOptions::default()).unwrap();
+    let bad_loader = package_loader(&bad_graph.packages["pkg"], &BTreeMap::new()).unwrap();
+    assert!(bad_loader(&bad_path).is_none());
+
+    // A package whose only src/ file is 256 bytes has no package modules (E_BUILD_NO_SOURCES);
+    // at 255 bytes it checks cleanly.
+    let only_ok = TempDir::new("pkg-only-ok");
+    write_file(only_ok.path(), "ker.toml", PKG_MANIFEST);
+    write_file(only_ok.path(), &ok_sub, "pub fn v() -> Int { 1 }\n");
+    let g_ok = resolve_workspace(only_ok.path(), &ResolveOptions::default()).unwrap();
+    let (c_only_ok, _) = check_package_mode(&g_ok.packages["pkg"], &BTreeMap::new(), false, CheckMode::default()).unwrap();
+    assert!(c_only_ok.ok(), "{}", c_only_ok.render());
+
+    let only_bad = TempDir::new("pkg-only-bad");
+    write_file(only_bad.path(), "ker.toml", PKG_MANIFEST);
+    write_file(only_bad.path(), &bad_sub, "pub fn v() -> Int { 1 }\n");
+    let g_bad = resolve_workspace(only_bad.path(), &ResolveOptions::default()).unwrap();
+    let err = check_package_mode(&g_bad.packages["pkg"], &BTreeMap::new(), false, CheckMode::default())
+        .err()
+        .expect("package with only a 256-byte src module must fail with E_BUILD_NO_SOURCES");
+    assert_eq!(err.code, "E_BUILD_NO_SOURCES");
+
+    // A use of the 256-byte module in src/lib.ker gets E_UNKNOWN_MODULE.
+    let use_bad = TempDir::new("pkg-src-use-bad");
+    let bad_last = bad_path.last().unwrap();
+    write_file(use_bad.path(), "ker.toml", PKG_MANIFEST);
+    write_file(use_bad.path(), "src/lib.ker", &format!("use {}\npub fn g() -> Int {{ {bad_last}::v() }}\n", bad_path.join("::")));
+    write_file(use_bad.path(), &bad_sub, "pub fn v() -> Int { 1 }\n");
+    let mut coord = BuildCoordinator::new(&use_bad.path().join("target"));
+    let (_, use_c, _) = coord.check_root(use_bad.path()).unwrap();
+    assert!(!use_c.ok());
+    assert!(use_c.errors().any(|d| d.code == "E_UNKNOWN_MODULE"), "{}", use_c.render());
+}
+
+#[test]
+fn package_tests_module_path_limit() {
+    let mode = CheckMode { include_tests: true, ..Default::default() };
+
+    // 255-byte test file under tests/ is loaded when include_tests is true.
+    let ok_dir = TempDir::new("pkg-tests-ok");
+    let ok_path = make_path(&["pkg", "tests"], LIMIT);
+    let ok_rel = format!("tests/{}.ker", ok_path[2..].join("/"));
+    write_file(ok_dir.path(), "ker.toml", PKG_MANIFEST);
+    write_file(ok_dir.path(), "src/lib.ker", "pub fn ok() -> Int { 1 }\n");
+    write_file(ok_dir.path(), &ok_rel, "test \"t\" { assert(1 == 1) }\n");
+    let g_ok = resolve_workspace(ok_dir.path(), &ResolveOptions::default()).unwrap();
+    let (ok_c, _) = check_package_mode(&g_ok.packages["pkg"], &BTreeMap::new(), false, mode).unwrap();
+    assert!(ok_c.ok(), "{}", ok_c.render());
+    assert!(ok_c.resolved.modules.iter().any(|m| m.path == ok_path));
+
+    // 256-byte test file under tests/ is skipped when include_tests is true.
+    let bad_dir = TempDir::new("pkg-tests-bad");
+    let bad_path = make_path(&["pkg", "tests"], LIMIT + 1);
+    let bad_rel = format!("tests/{}.ker", bad_path[2..].join("/"));
+    write_file(bad_dir.path(), "ker.toml", PKG_MANIFEST);
+    write_file(bad_dir.path(), "src/lib.ker", "pub fn ok() -> Int { 1 }\n");
+    write_file(bad_dir.path(), &bad_rel, "pub fn bad() -> Int { \"not_an_int\" }\n");
+    let g_bad = resolve_workspace(bad_dir.path(), &ResolveOptions::default()).unwrap();
+    let (bad_c, _) = check_package_mode(&g_bad.packages["pkg"], &BTreeMap::new(), false, mode).unwrap();
+    assert!(bad_c.ok(), "{}", bad_c.render());
+    assert!(!bad_c.resolved.modules.iter().any(|m| m.path == bad_path));
+
+    // Conflicting src/tests/... and tests/... at 255 bytes report E_BUILD_MODULE_CONFLICT;
+    // at 256 bytes both are skipped and no conflict is reported.
+    let conflict_ok = TempDir::new("pkg-conflict-ok");
+    write_file(conflict_ok.path(), "ker.toml", PKG_MANIFEST);
+    write_file(conflict_ok.path(), "src/lib.ker", "pub fn ok() -> Int { 1 }\n");
+    write_file(conflict_ok.path(), &format!("src/{ok_rel}"), "pub fn a() -> Int { 1 }\n");
+    write_file(conflict_ok.path(), &ok_rel, "pub fn b() -> Int { 2 }\n");
+    let g_cok = resolve_workspace(conflict_ok.path(), &ResolveOptions::default()).unwrap();
+    let err = check_package_mode(&g_cok.packages["pkg"], &BTreeMap::new(), false, mode)
+        .err()
+        .expect("conflicting 255-byte modules must fail with E_BUILD_MODULE_CONFLICT");
+    assert_eq!(err.code, "E_BUILD_MODULE_CONFLICT");
+
+    let conflict_bad = TempDir::new("pkg-conflict-bad");
+    write_file(conflict_bad.path(), "ker.toml", PKG_MANIFEST);
+    write_file(conflict_bad.path(), "src/lib.ker", "pub fn ok() -> Int { 1 }\n");
+    write_file(conflict_bad.path(), &format!("src/{bad_rel}"), "pub fn a() -> Int { 1 }\n");
+    write_file(conflict_bad.path(), &bad_rel, "pub fn b() -> Int { 2 }\n");
+    let g_cbad = resolve_workspace(conflict_bad.path(), &ResolveOptions::default()).unwrap();
+    let (c_cbad, _) = check_package_mode(&g_cbad.packages["pkg"], &BTreeMap::new(), false, mode).unwrap();
+    assert!(c_cbad.ok(), "{}", c_cbad.render());
+}
+
+#[test]
+fn kiface_decode_template_module_path_limit() {
+    let base = extract_kiface_from_source("lib", "lib", "pub fn f() -> Int { 1 }\n").unwrap();
+
+    // Template module of exactly 255 bytes (all segments <= 64 bytes) decodes.
+    let mut ok = base.clone();
+    ok.templates[0].module = make_path(&["lib"], LIMIT).join("::");
+    assert!(Kiface::decode(&ok.encode()).is_ok());
+
+    // Template module of 256 bytes (all segments <= 64 bytes) is E_KIFACE_CORRUPT.
+    let mut bad = base.clone();
+    bad.templates[0].module = make_path(&["lib"], LIMIT + 1).join("::");
+    let err = Kiface::decode(&bad.encode()).expect_err("256-byte template module path must fail");
+    assert_eq!(err.code, "E_KIFACE_CORRUPT");
+
+    // SymbolId.module longer than 255 bytes still decodes.
+    let mut sym = base.clone();
+    let long_sym_mod = make_path(&["lib"], LIMIT + 5).join("::");
+    sym.exports[0].id.module = long_sym_mod.clone();
+    sym.abi_iface_hash = sym.compute_abi_hash();
+    let decoded = Kiface::decode(&sym.encode()).expect("SymbolId.module over 255 bytes must decode");
+    assert_eq!(decoded.exports[0].id.module, long_sym_mod);
 }

@@ -88,7 +88,7 @@ fn kiface_decode_rejects_name_over_255_bytes() {
     let base = extract_kiface_from_source("lib", "lib", "pub fn f() -> Int { 1 }\n").unwrap();
 
     let mut ok_mod = base.clone();
-    ok_mod.templates[0].module = format!("lib::{}", "a".repeat(LIMIT));
+    ok_mod.templates[0].module = "a".repeat(LIMIT);
     assert!(Kiface::decode(&ok_mod.encode()).is_ok());
 
     let mut bad_mod = base.clone();
@@ -152,7 +152,7 @@ fn kiface_decode_limits_only_loaded_names() {
 
     // 2. templates[].module segment: 255 accepted, 256 refused.
     let mut k = base.clone();
-    k.templates[0].module = format!("lib::{}", "a".repeat(LIMIT));
+    k.templates[0].module = "a".repeat(LIMIT);
     assert!(Kiface::decode(&k.encode()).is_ok());
 
     let mut k = base.clone();

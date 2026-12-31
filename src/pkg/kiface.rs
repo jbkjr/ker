@@ -509,6 +509,14 @@ impl<'a> R<'a> {
         }
         Ok(s)
     }
+    fn template_module(&mut self) -> PkgResult<String> {
+        let s = self.path_name()?;
+        let parts: Vec<String> = s.split("::").map(str::to_string).collect();
+        if !driver::module_path_within_limit(&parts) {
+            return Err(corrupt(format!("module path in .kiface exceeds {} bytes", driver::MAX_MODULE_PATH_BYTES)));
+        }
+        Ok(s)
+    }
     fn strs(&mut self) -> PkgResult<Vec<String>> {
         let n = self.count(MIN_STR)?;
         let mut v = Self::vec(n)?;
@@ -830,7 +838,7 @@ impl Kiface {
         let n = r.count(MIN_TEMPLATE)?;
         let mut templates = R::vec(n)?;
         for _ in 0..n {
-            templates.push(Template { module: r.path_name()?, outside_impls: r.bool()?, source: r.str()?, digest: r.str()? });
+            templates.push(Template { module: r.template_module()?, outside_impls: r.bool()?, source: r.str()?, digest: r.str()? });
         }
         let capabilities = r.strs()?;
         let native = if r.bool()? {
@@ -1681,7 +1689,8 @@ pub struct CheckMode {
 /// `src/lib.ker` is the package module itself; `src/main.ker` is the
 /// binary entry (path `[]`); `src/a/b.ker` is `<pkg>::a::b`; with
 /// `include_tests`, `tests/a.ker` is `<pkg>::tests::a`. A file whose name is
-/// not a module path (`src/My-Notes.ker`) cannot be imported and is skipped.
+/// not a module path (`src/My-Notes.ker`) or whose module path exceeds
+/// [`driver::MAX_MODULE_PATH_BYTES`] cannot be imported and is skipped.
 fn package_modules(pkg: &ResolvedPackage, include_tests: bool) -> PkgResult<Vec<(Vec<String>, String)>> {
     let mut out: Vec<(Vec<String>, String)> = Vec::new();
     for rel in super::lock::tree_files(&pkg.dir)? {
@@ -1697,7 +1706,7 @@ fn package_modules(pkg: &ResolvedPackage, include_tests: bool) -> PkgResult<Vec<
             (false, s) => std::iter::once(pkg.name.clone()).chain(s.split('/').map(str::to_string)).collect(),
             (true, s) => [pkg.name.clone(), "tests".to_string()].into_iter().chain(s.split('/').map(str::to_string)).collect(),
         };
-        if !path.iter().all(|s| super::manifest::valid_module_segment(s)) {
+        if !path.iter().all(|s| super::manifest::valid_module_segment(s)) || !driver::module_path_within_limit(&path) {
             continue;
         }
         if let Some((_, other)) = out.iter().find(|(p, _)| *p == path) {
