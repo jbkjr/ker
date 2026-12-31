@@ -227,14 +227,14 @@ struct BudgetInner {
 ///      (`with_supers`), scanning duplicate clause entries or enclosing bound
 ///      frames, matching `_` effect-row patterns, and walking enclosing
 ///      handlers per loop site,
-///    - when way explanation is enabled, each unit of work in
-///      [`super::explain::Explainer`]: indexing each recorded edge in
-///      `intern_graph`, indexing each resolved definition in `defs`, popping
-///      each candidate from the search heap in `pop_heap`, inspecting each
-///      waiter in `waiting_node` and `waiting_sink`, inspecting each outgoing
-///      edge and each settled sink at a `MustFinish` end in `settle`,
-///      comparing each step pair in `cmp_ways`, inspecting each enclosing
-///      definition in `step_key`, and emitting each step in `materialize`.
+///    - with ways on, the search in [`super::explain::Explainer`] pays one unit
+///      before each read of a record from a collection whose size the program
+///      sets. A read is the search's own code looking at a record: a turn of a
+///      loop, an item of an iterator chain, or a call of a closure it hands to
+///      a library routine. What a map, a heap, or a vector does inside itself
+///      (hashing a key, sifting by the derived order of its entries, growing,
+///      moving, or reversing memory) is not a read: the entry is paid where the
+///      search takes it out or puts it in.
 ///
 ///    Loops that read each edge of a graph once since the last read
 ///    ([`Graph::edges_since`] and the initial edge scan of

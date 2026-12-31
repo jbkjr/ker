@@ -10,7 +10,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 use std::rc::Rc;
 
-use crate::resolve::{Resolved, ValueRef};
+use crate::resolve::{DefInfo, Resolved, ValueRef};
 use crate::span::{SourceId, SourceMap, Span};
 
 use super::graph::{Budget, Callee, EdgeWhy, End, QId, SeedInfo};
@@ -62,9 +62,134 @@ pub struct PendingWay {
 type Via = (usize, Option<(usize, QId)>);
 /// `(outer_search, outer_from, outer_edge, outer_to, extra_steps)`.
 type Waiter = (usize, QId, usize, QId, u32);
-type QueueItem = Reverse<(u32, usize, QId, Option<Via>)>;
+type HeapEntry = (u32, usize, QId, Option<Via>);
+type QueueItem = Reverse<HeapEntry>;
 /// `(source, start, end, prefix_max_end, qualified)` for one resolved definition.
 type DefSpan<'a> = (SourceId, usize, usize, usize, &'a str);
+
+/// Ordering key of one definition record in [`DefIndex`]: source file, start
+/// offset, larger end offset first (outer enclosing definitions before inner),
+/// then qualified name.
+fn def_order_key<'a>(d: &DefSpan<'a>) -> (SourceId, usize, Reverse<usize>, &'a str) {
+    (d.0, d.1, Reverse(d.2), d.4)
+}
+
+/// Ordered index of resolved definitions for innermost-enclosing look-ups.
+///
+/// Unit formulas on `D` resolved definitions:
+/// - [`DefIndex::build`]: `0` when `D == 0`, else `D * (2 + ceil(log2(D)))`
+///   units (`D` to collect, `D * ceil(log2(D))` across the `ceil(log2(D))`
+///   levels of bottom-up merge ordering, and `D` for the per-file running
+///   maximum `end`). Depends on `D` alone, so any permutation of the same
+///   definitions costs the same units.
+/// - [`DefIndex::enclosing`]: `0` when `D == 0`, else
+///   `(floor(log2(D)) + 1) + w` units (`floor(log2(D)) + 1` fixed-stride
+///   binary probes depending on `D` alone, plus `w` candidate definitions
+///   walked back over).
+struct DefIndex<'a> {
+    defs: Vec<DefSpan<'a>>,
+}
+
+impl<'a> DefIndex<'a> {
+    /// Collect, order by `(source, start, Reverse(end), qualified)` with a
+    /// bottom-up merge, and compute per-file running maximum `end`, paying one
+    /// unit before every record read.
+    fn build(
+        defs_in: &'a [DefInfo],
+        pay: impl Fn() -> Result<(), Spent>,
+    ) -> Result<Self, Spent> {
+        let n = defs_in.len();
+        let mut a = Vec::with_capacity(n);
+        for d in defs_in {
+            pay()?;
+            a.push((d.source, d.span.start, d.span.end, 0usize, d.qualified.as_str()));
+        }
+        let mut b = Vec::with_capacity(n);
+        let mut width = 1usize;
+        while width < n {
+            b.clear();
+            let mut start = 0usize;
+            while start < n {
+                let mid = start.saturating_add(width).min(n);
+                let end = mid.saturating_add(width).min(n);
+                let mut i = start;
+                let mut j = mid;
+                while i < mid || j < end {
+                    pay()?;
+                    let take_left = if j >= end {
+                        true
+                    } else if i >= mid {
+                        false
+                    } else {
+                        def_order_key(&a[i]) <= def_order_key(&a[j])
+                    };
+                    if take_left {
+                        b.push(a[i]);
+                        i += 1;
+                    } else {
+                        b.push(a[j]);
+                        j += 1;
+                    }
+                }
+                start = end;
+            }
+            std::mem::swap(&mut a, &mut b);
+            width = width.saturating_mul(2);
+        }
+        let mut cur_source: Option<SourceId> = None;
+        let mut max_end = 0usize;
+        for entry in &mut a {
+            pay()?;
+            max_end = if cur_source == Some(entry.0) { max_end.max(entry.2) } else { entry.2 };
+            cur_source = Some(entry.0);
+            entry.3 = max_end;
+        }
+        Ok(Self { defs: a })
+    }
+
+    /// Return `(qualified_name, offset_from_start)` for the innermost
+    /// definition enclosing `(source, pos)`, or `("", pos)` if none does.
+    /// Runs `floor(log2(D)) + 1` fixed-stride binary probes (0 when `D == 0`),
+    /// then walks back over candidate enclosing definitions, paying one unit
+    /// before each record read.
+    fn enclosing(
+        &self,
+        source: SourceId,
+        pos: usize,
+        pay: impl Fn() -> Result<(), Spent>,
+    ) -> Result<(&'a str, usize), Spent> {
+        let n = self.defs.len();
+        if n == 0 {
+            return Ok(("", pos));
+        }
+        let mut lo = 0usize;
+        let mut step = 1usize << n.ilog2();
+        while step > 0 {
+            pay()?;
+            let probe = (lo + step - 1).min(n - 1);
+            let (s, start, _, _, _) = self.defs[probe];
+            if (s, start) <= (source, pos) {
+                lo = probe + 1;
+            }
+            step >>= 1;
+        }
+        let mut k = lo;
+        let mut found = ("", pos);
+        while let Some(j) = k.checked_sub(1) {
+            pay()?;
+            let (s, start, end, max_end, name) = self.defs[j];
+            if s != source || max_end <= pos {
+                break;
+            }
+            if pos < end {
+                found = (name, pos - start);
+                break;
+            }
+            k = j;
+        }
+        Ok(found)
+    }
+}
 
 struct OpenedGraph {
     solved: Rc<Solved>,
@@ -180,10 +305,9 @@ pub struct Explainer<'a> {
     budget: &'a Budget,
     /// Number of unit charges attempted through [`Self::pay`] on this explainer.
     charges: Cell<u64>,
-    /// Definitions sorted by `(source, start, Reverse(end), qualified)` with
-    /// each entry carrying `(source, start, end, prefix_max_end, qualified)`,
-    /// built lazily on the first equal-length tie comparison.
-    defs: OnceCell<Vec<DefSpan<'a>>>,
+    /// Ordered definitions index built lazily on the first equal-length tie
+    /// comparison; remains empty if the budget is spent while building it.
+    defs: OnceCell<DefIndex<'a>>,
     graphs: Vec<OpenedGraph>,
     graph_ids: DetHashMap<u32, usize>,
     /// The seed that current `starts` and `heap` filter `MAY_LOOP` edges to.
@@ -231,30 +355,15 @@ impl<'a> Explainer<'a> {
         self.charges.get()
     }
 
-    /// Sort resolved definitions once by `(source, start, Reverse(end), qualified)`
-    /// with a per-file running maximum `end` so step keys find the innermost
-    /// enclosing definition. Stores nothing if the budget is spent.
-    fn defs(&self) -> Result<&[DefSpan<'a>], Spent> {
-        if let Some(defs) = self.defs.get() {
-            return Ok(defs.as_slice());
+    /// Build or reuse the ordered definitions index for tie breaking. Stores
+    /// nothing if the budget is spent.
+    fn defs(&self) -> Result<&DefIndex<'a>, Spent> {
+        if let Some(index) = self.defs.get() {
+            return Ok(index);
         }
-        let mut defs = Vec::with_capacity(self.r.defs.len());
-        for d in &self.r.defs {
-            self.pay()?;
-            defs.push((d.source, d.span.start, d.span.end, 0usize, d.qualified.as_str()));
-        }
-        defs.sort_unstable_by(|a, b| {
-            (a.0, a.1, Reverse(a.2), a.4).cmp(&(b.0, b.1, Reverse(b.2), b.4))
-        });
-        let mut cur_source: Option<SourceId> = None;
-        let mut max_end = 0usize;
-        for entry in &mut defs {
-            max_end = if cur_source == Some(entry.0) { max_end.max(entry.2) } else { entry.2 };
-            cur_source = Some(entry.0);
-            entry.3 = max_end;
-        }
-        let _ = self.defs.set(defs);
-        Ok(self.defs.get().expect("defs just initialized").as_slice())
+        let index = DefIndex::build(&self.r.defs, || self.pay())?;
+        let _ = self.defs.set(index);
+        Ok(self.defs.get().expect("defs just initialized"))
     }
 
     /// Assign `solved` a stable graph index and index all outgoing edges once,
@@ -304,22 +413,8 @@ impl<'a> Explainer<'a> {
         span: Span,
         word: &'static str,
     ) -> Result<(&'a str, usize, usize, &'static str, &'a str, usize), Spent> {
-        let defs = self.defs()?;
-        let mut k =
-            defs.partition_point(|&(s, start, _, _, _)| (s, start) <= (source, span.start));
-        let mut found = ("", span.start);
-        while let Some(j) = k.checked_sub(1) {
-            self.pay()?;
-            let (s, start, end, max_end, name) = defs[j];
-            if s != source || max_end <= span.start {
-                break;
-            }
-            if span.start < end {
-                found = (name, span.start - start);
-                break;
-            }
-            k = j;
-        }
+        let index = self.defs()?;
+        let found = index.enclosing(source, span.start, || self.pay())?;
         Ok((found.0, found.1, span.len(), word, self.sources.get(source).name.as_str(), span.start))
     }
 
@@ -346,10 +441,11 @@ impl<'a> Explainer<'a> {
                         return Ok(ord);
                     }
                     common = common.min(low_a).min(low_b);
-                    while common < ca.stack.len()
-                        && common < cb.stack.len()
-                        && ca.stack[common] == cb.stack[common]
-                    {
+                    while common < ca.stack.len() && common < cb.stack.len() {
+                        self.pay()?;
+                        if ca.stack[common] != cb.stack[common] {
+                            break;
+                        }
                         common += 1;
                     }
                 }
@@ -419,9 +515,9 @@ impl<'a> Explainer<'a> {
         self.starts[s].done.insert(q, (cost, via));
         let g = self.starts[s].graph;
         if let Some(waiters) = self.starts[s].waiting_node.remove(&q) {
-            for pos in 0..waiters.len() {
+            for w in waiters {
                 self.pay()?;
-                self.push_waiter(waiters[pos], s, q, cost);
+                self.push_waiter(w, s, q, cost);
             }
         }
         if self.graphs[g].solved.sinks.is_any_sink(q) {
@@ -515,7 +611,7 @@ impl<'a> Explainer<'a> {
     /// Pop one entry from the search heap, charging one budget unit before
     /// popping. Returns `Ok(None)` when the heap is empty and `Err(Spent)` when
     /// the budget runs out.
-    fn pop_heap(&mut self) -> Result<Option<(u32, usize, QId, Option<Via>)>, Spent> {
+    fn pop_heap(&mut self) -> Result<Option<HeapEntry>, Spent> {
         if self.heap.is_empty() {
             return Ok(None);
         }
@@ -585,22 +681,29 @@ impl<'a> Explainer<'a> {
     }
 
     /// Format all edges, slots, and nested sinks of every opened graph for
-    /// external breadth-first verification.
+    /// external breadth-first verification, paying one unit before reading each
+    /// graph, callable, slot, node, and edge.
     pub fn dump_graphs(&self, out: &mut Vec<String>) -> Result<(), Spent> {
-        for (gid, og) in self.graphs.iter().enumerate() {
-            for (cid, slot_qs) in og.solved.slots.iter().enumerate() {
-                for (si, &q) in slot_qs.iter().enumerate() {
+        for gid in 0..self.graphs.len() {
+            self.pay()?;
+            let og = &self.graphs[gid];
+            for cid in 0..og.solved.slots.len() {
+                self.pay()?;
+                let slot_qs = &og.solved.slots[cid];
+                for (si, q) in slot_qs.iter().enumerate() {
+                    self.pay()?;
                     out.push(format!("SLOT {gid} {cid} {si} {}", q.0));
                 }
-            }
-            for cid in 0..og.solved.slots.len() {
                 for q in 0..og.solved.graph.len() {
+                    self.pay()?;
                     if og.solved.sinks.is_nested(CallableId(cid), QId(q)) {
                         out.push(format!("SINK {gid} {cid} {q}"));
                     }
                 }
             }
-            for (_, e) in og.solved.graph.all_edges() {
+            for idx in 0..og.solved.graph.all_edge_count() {
+                self.pay()?;
+                let e = og.solved.graph.edge_at(idx);
                 match e.why {
                     EdgeWhy::Seed(info) => {
                         out.push(format!(
