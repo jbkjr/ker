@@ -225,8 +225,15 @@ struct BudgetInner {
 ///      `search_marked_impls`, `goal_proved_in_scope`), visiting a node in
 ///      `walk_derived_payload`, instantiating a goal, expanding supertraits
 ///      (`with_supers`), scanning duplicate clause entries or enclosing bound
-///      frames, matching `_` effect-row patterns, and walking enclosing
-///      handlers per loop site,
+///      frames, matching `_` effect-row patterns and each type node they visit,
+///      and walking enclosing handlers per loop site,
+///    - comparing types modulo row order (`eq_ty`), which pays the comparison's
+///      reported work count from `ty_eq_norm_counted` rather than a single unit
+///      (one per entered type-node pair, plus per row pair the longer length
+///      for reading and, once equal non-empty lengths and equal tails pass, the
+///      sort formula, sorted walk, and equal-name probes; row labels are
+///      bounded by `lexer::MAX_IDENT_BYTES` and
+///      `driver::MAX_MODULE_PATH_BYTES`),
 ///    - with ways on, the search in [`super::explain::Explainer`] pays one unit
 ///      before each read of a record from a collection whose size the program
 ///      sets. A read is the search's own code looking at a record: a turn of a
@@ -408,17 +415,24 @@ impl Budget {
 
     #[inline]
     pub(crate) fn step(&self) -> bool {
+        self.steps(1)
+    }
+
+    #[inline]
+    pub(crate) fn steps(&self, n: u64) -> bool {
         if self.bytes_over_limit() {
             return false;
         }
         let used = self.0.used.get();
-        if used < self.0.limit {
-            self.0.used.set(used + 1);
+        if used > self.0.limit {
+            return false;
+        }
+        let next = used.saturating_add(n);
+        if next <= self.0.limit {
+            self.0.used.set(next);
             true
         } else {
-            if used == self.0.limit {
-                self.0.used.set(used.saturating_add(1));
-            }
+            self.0.used.set(self.0.limit.saturating_add(1));
             false
         }
     }

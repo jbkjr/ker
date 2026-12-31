@@ -4250,8 +4250,27 @@ impl<'a> BodyWalker<'a> {
         // directly and let whoever meets that bound meet the `Iterator` instance
         // at its concrete `Iter`.
         let iter_ty_z = zonk_ty(self.t, iter_ty);
-        let iterator_ty = if has_matching_frame(&self.bound_frames, iterable_tr, &iter_ty_z) {
-            frame_assoc_ty(&self.bound_frames, iterable_tr, &iter_ty_z, "Iter")
+        let has_frame = match has_matching_frame(
+            &self.bound_frames,
+            iterable_tr,
+            &iter_ty_z,
+            self.g.budget(),
+        ) {
+            Ok(b) => b,
+            Err(u) => {
+                self.unsupported.push(u);
+                return None;
+            }
+        };
+        let iterator_ty = if has_frame {
+            match frame_assoc_ty(&self.bound_frames, iterable_tr, &iter_ty_z, "Iter", self.g.budget())
+            {
+                Ok(it) => it,
+                Err(u) => {
+                    self.unsupported.push(u);
+                    return None;
+                }
+            }
         } else {
             self.t
                 .assoc_type(self.r, iterable_tr, "Iter", &iter_ty_z)

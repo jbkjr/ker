@@ -20159,3 +20159,602 @@ fn explainer_charges_waiting_node_entries() {
         "expected waking {k} waiters on a node to charge at least {k} extra units: without={without_waiters}, with={with_waiters}"
     );
 }
+
+#[test]
+fn bound_type_comparisons_pay_row_work_and_stop_when_budget_is_spent() {
+    use ker::termination::Unsupported;
+
+    fn gen(k: usize, len: usize) -> String {
+        let mut src = String::from("trait Boxed[x] { total fn touch(v: x) -> Int }\n");
+        for i in 0..len - 1 {
+            src.push_str(&format!("effect E{i:03} {{ ope{i:03}() -> Int }}\n"));
+        }
+        for i in 0..k {
+            src.push_str(&format!("effect Z{i:02} {{ opz{i:02}() -> Int }}\n"));
+        }
+        let shared_fwd: Vec<String> = (0..len - 1).map(|i| format!("E{i:03}")).collect();
+        let mut shared_rev = shared_fwd.clone();
+        shared_rev.reverse();
+        let mut rows = Vec::with_capacity(k);
+        for i in 0..k {
+            let mut r = if i % 2 == 0 {
+                shared_fwd.clone()
+            } else {
+                shared_rev.clone()
+            };
+            r.push(format!("Z{i:02}"));
+            rows.push(r.join(", "));
+        }
+        let bounds: Vec<String> = rows
+            .iter()
+            .map(|r| format!("Boxed[(a, () -> Int ! {{{r}}})]"))
+            .collect();
+        let last = rows.last().unwrap();
+        src.push_str(&format!(
+            "fn run(x: a, f: () -> Int ! {{{last}}}) -> Int\n\
+             where {}\n\
+             {{\n  touch((x, f))\n}}\n",
+            bounds.join(", ")
+        ));
+        src
+    }
+
+    let measure = |k: usize, len: usize| -> (CheckResult, u64) {
+        let src = gen(k, len);
+        let front = driver::load("bound_row_work.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "k={k} len={len}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        (res, run.used)
+    };
+
+    let row_work = |len: u64| -> u64 {
+        let log = u64::from(u64::BITS - (len.max(2) - 1).leading_zeros());
+        len + 2 * len * log + len + (len - 1)
+    };
+
+    let (res_small, units_small) = measure(2, 20);
+    assert!(res_small.is_accepted(), "len=20: {res_small:?}");
+    let (res_mid, units_mid) = measure(2, 80);
+    assert!(res_mid.is_accepted(), "len=80: {res_mid:?}");
+    let per_cmp_delta = row_work(80) - row_work(20);
+    // Two colliding bounds plus one matching call perform nine comparisons of
+    // length-`len` rows across `scheme_goals`, `link_duplicate_goals`, and
+    // `innermost_matching_frame`.
+    assert!(
+        units_mid.saturating_sub(units_small) >= 9 * per_cmp_delta,
+        "expected units to rise with all nine row comparisons: small={units_small}, mid={units_mid}, per_cmp_delta={per_cmp_delta}"
+    );
+
+    // A generated program with large types exceeds the unit limit during its
+    // row comparisons.
+    let (res_large, _) = measure(24, 128);
+    assert_eq!(
+        res_large.unsupported,
+        vec![Unsupported::new("too_large", 1)],
+        "expected too_large at k=24 len=128, got {res_large:?}"
+    );
+}
+
+#[test]
+fn bound_type_unequal_rows_pay_equal_units_across_label_orders() {
+    fn gen(order: usize) -> String {
+        let n = 31usize;
+        let mut src = String::from("trait Boxed[x] { total fn touch(v: x) -> Int }\n");
+        for i in 0..n {
+            src.push_str(&format!("effect E{i:02} {{ ope{i:02}() -> Int }}\n"));
+        }
+        src.push_str("effect Z0 { opz0() -> Int }\neffect Z1 { opz1() -> Int }\n");
+        let mut r0: Vec<String> = (0..n).map(|i| format!("E{i:02}")).collect();
+        r0.push("Z0".to_string());
+        let r1: Vec<String> = match order {
+            0 => {
+                let mut v: Vec<String> = (0..n).map(|i| format!("E{i:02}")).collect();
+                v.push("Z1".to_string());
+                v
+            }
+            1 => {
+                let mut v = vec!["Z1".to_string()];
+                for i in (0..n).rev() {
+                    v.push(format!("E{i:02}"));
+                }
+                v
+            }
+            _ => {
+                let mut v: Vec<String> = (0..n).step_by(2).map(|i| format!("E{i:02}")).collect();
+                v.push("Z1".to_string());
+                v.extend((1..n).step_by(2).map(|i| format!("E{i:02}")));
+                v
+            }
+        };
+        let s0 = r0.join(", ");
+        let s1 = r1.join(", ");
+        src.push_str(&format!(
+            "fn run(x: a, f: () -> Int ! {{{s1}}}) -> Int\n\
+             where Boxed[(a, () -> Int ! {{{s0}}})], Boxed[(a, () -> Int ! {{{s1}}})]\n\
+             {{\n  touch((x, f))\n}}\n"
+        ));
+        src
+    }
+
+    let mut units = Vec::new();
+    for order in 0..3 {
+        let src = gen(order);
+        let front = driver::load("unequal_row_order.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "order={order}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "order={order}: {res:?}");
+        units.push(run.used);
+    }
+    assert_eq!(
+        units[0], units[1],
+        "expected equal units for sorted vs reversed unequal rows: {units:?}"
+    );
+    assert_eq!(
+        units[1], units[2],
+        "expected equal units for reversed vs interleaved unequal rows: {units:?}"
+    );
+    let len = 32u64;
+    let sort_work = 2 * len * 5;
+    let min_work = 9 * (len + sort_work + len);
+    assert!(
+        units[0] >= min_work,
+        "expected row comparison work to be charged: got {}, min {min_work}",
+        units[0]
+    );
+}
+
+#[test]
+fn bound_type_comparisons_do_not_copy_wide_row_arguments() {
+    fn gen(k: usize, width: usize) -> String {
+        let mut src = String::from(
+            "trait Boxed[x] { total fn touch(v: x) -> Int }\n\
+             effect Tag[x] { tag_op(v: x) -> Int }\n",
+        );
+        for i in 0..k {
+            src.push_str(&format!("type D{i} = D{i}\n"));
+        }
+        let tail = vec!["Int"; width - 1].join(", ");
+        let bounds: Vec<String> = (0..k)
+            .map(|i| format!("Boxed[(a, () -> Int ! {{Tag[(D{i}, {tail})]}})]"))
+            .collect();
+        src.push_str(&format!(
+            "fn run(x: a) -> Int\nwhere {}\n{{ 0 }}\n",
+            bounds.join(", ")
+        ));
+        src
+    }
+
+    let measure = |width: usize| -> (u64, u64) {
+        let src = gen(48, width);
+        let front = driver::load("wide_row_arg.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "w={width}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "w={width}: {res:?}");
+        (run.requested, run.type_nodes)
+    };
+
+    let (req_narrow, nodes_narrow) = measure(16);
+    let (req_wide, nodes_wide) = measure(144);
+    let delta_req = req_wide.saturating_sub(req_narrow);
+    let delta_nodes = nodes_wide.saturating_sub(nodes_narrow);
+    assert!(delta_nodes > 0, "expected typed size to grow with width");
+    assert!(
+        delta_req <= 2_000 * delta_nodes,
+        "requested bytes rose faster than typed size: narrow=({req_narrow} B, {nodes_narrow} nodes), wide=({req_wide} B, {nodes_wide} nodes), delta_req={delta_req}, delta_nodes={delta_nodes}"
+    );
+}
+
+#[test]
+fn written_row_infer_matching_pays_per_type_node_and_skips_paired_candidates() {
+    use ker::termination::Unsupported;
+
+    fn gen(k: usize, width: usize, uses: usize, reverse_written: bool) -> String {
+        let mut src = String::from("effect Tag[x] { tag_op(v: x) -> Int }\n");
+        for i in 0..k {
+            src.push_str(&format!("type K{i} = K{i}\n"));
+        }
+        let prefix = vec!["Int"; width - 2].join(", ");
+        let settled: Vec<String> = (0..k).map(|i| format!("Tag[({prefix}, K{i}, Int)]")).collect();
+        let mut written: Vec<String> =
+            (0..k).map(|i| format!("Tag[({prefix}, K{i}, _)]")).collect();
+        if reverse_written {
+            written.reverse();
+        }
+        src.push_str(&format!("fn producer() -> Int ! {{{}}} {{ 0 }}\n", settled.join(", ")));
+        src.push_str(&format!(
+            "fn consumer() -> Int {{\n  let g: () -> Int ! {{{}}} = producer\n",
+            written.join(", ")
+        ));
+        for _ in 0..uses {
+            src.push_str("  let _ = g\n");
+        }
+        src.push_str("  0\n}\n");
+        src
+    }
+
+    let measure = |k: usize, width: usize, uses: usize, rev: bool| -> (CheckResult, u64) {
+        let src = gen(k, width, uses, rev);
+        let front = driver::load("written_row_work.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "k={k} w={width}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        (res, run.used)
+    };
+
+    let k = 16usize;
+    let uses = 16usize;
+    let (res_narrow, u_narrow) = measure(k, 6, uses, false);
+    assert!(res_narrow.is_accepted(), "w=6: {res_narrow:?}");
+    let (res_wide, u_wide) = measure(k, 30, uses, false);
+    assert!(res_wide.is_accepted(), "w=30: {res_wide:?}");
+    let delta = u_wide.saturating_sub(u_narrow);
+    let linear_delta = (uses * k * (30 - 6)) as u64;
+    // Units rise with K times the argument width per pairing.
+    assert!(
+        delta >= linear_delta,
+        "expected units to rise with K * width: narrow={u_narrow}, wide={u_wide}, delta={delta}, min={linear_delta}"
+    );
+    // Skipping already-paired candidates avoids re-walking them on each match.
+    assert!(
+        delta <= 2 * linear_delta,
+        "expected paired candidates to be skipped before walking types: narrow={u_narrow}, wide={u_wide}, delta={delta}"
+    );
+
+    // A generated program with large types stops with `too_large` once the
+    // type-node walk in `written_ty_matches_ty` spends the unit budget.
+    let mut big = String::from("effect Tag[x] { tag_op(v: x) -> Int }\n");
+    let big_k = 100usize;
+    let big_w = 32usize;
+    for i in 0..big_k {
+        big.push_str(&format!("type K{i} = K{i}\n"));
+    }
+    let big_prefix = vec!["Int"; big_w - 2].join(", ");
+    let big_settled: Vec<String> =
+        (0..big_k).map(|i| format!("Tag[({big_prefix}, K{i}, Int)]")).collect();
+    let big_written: Vec<String> =
+        (0..big_k).map(|i| format!("Tag[({big_prefix}, K{i}, _)]")).collect();
+    big.push_str(&format!(
+        "trait Runner[x] {{\n  fn run(v: x, f: () -> Int ! {{{}}}) -> Int\n}}\n\
+         impl Runner[Int] {{\n  fn run(v: Int, f: () -> Int ! {{{}}}) -> Int {{ 0 }}\n}}\n",
+        big_settled.join(", "),
+        big_written.join(", "),
+    ));
+    let front_big = driver::load("written_row_big.ker", &big, &driver::no_loader);
+    let checked_big = driver::check_labels_off(front_big);
+    assert!(checked_big.ok(), "big: {}", checked_big.render());
+    let (res_big, _) = termination::check_with_units(
+        &checked_big.resolved,
+        &checked_big.typed,
+        &checked_big.sources,
+        true,
+    );
+    assert_eq!(
+        res_big.unsupported,
+        vec![Unsupported::new("too_large", 1)],
+        "expected too_large for large written row pairing, got {res_big:?}"
+    );
+
+    // Label 0 is paired exactly (no `_`), leaving candidates 1 and 2 for the
+    // two `_` labels of the same effect `Tag`. Marks on the `_` labels must
+    // still land on candidates 1 and 2 in row order.
+    let accepted = "\
+effect Tag[x] { tag_op(v: x) -> Int }
+type A = A
+type B = B
+type C = C
+fn spin() -> Int { while false {}; 1 }
+fn ok_fn() -> Int { 1 }
+fn emit() {
+    let _ = tag_op((A, ok_fn))
+    let _ = tag_op((B, ok_fn))
+    tag_op((C, spin))
+}
+total fn run() -> Int ! { Tag[(A, () -> Int)], Tag[(B, total () -> Int)], Tag[(C, () -> Int)] } {
+    let g: () -> Int ! { Tag[(A, () -> Int)], Tag[(_, total () -> Int)], Tag[(_, () -> Int)] } = emit
+    g()
+}
+";
+    let (_, res_ok) = check_labels_off(accepted);
+    assert!(res_ok.is_accepted(), "expected accepted pairing, got {res_ok:?}");
+
+    let objected = "\
+effect Tag[x] { tag_op(v: x) -> Int }
+type A = A
+type B = B
+type C = C
+fn spin() -> Int { while false {}; 1 }
+fn ok_fn() -> Int { 1 }
+fn emit() {
+    let _ = tag_op((A, ok_fn))
+    let _ = tag_op((B, spin))
+    tag_op((C, ok_fn))
+}
+total fn run() -> Int ! { Tag[(A, () -> Int)], Tag[(B, total () -> Int)], Tag[(C, () -> Int)] } {
+    let g: () -> Int ! { Tag[(A, () -> Int)], Tag[(_, total () -> Int)], Tag[(_, () -> Int)] } = emit
+    g()
+}
+";
+    let (_, res_obj) = check_labels_off(objected);
+    assert!(res_obj.unsupported.is_empty(), "unexpected unsupported: {:?}", res_obj.unsupported);
+    assert_eq!(owner_names(&res_obj), vec!["run".to_string()]);
+}
+
+#[test]
+fn written_record_field_order_pays_equal_units() {
+    let measure = |row_rev: bool, written_rev: bool| -> u64 {
+        let r0 = if row_rev { "{ c: Int, b: Int, a: Int }" } else { "{ a: Int, b: Int, c: Int }" };
+        let r1 = if row_rev { "{ c: Int, b: Int, a: Bool }" } else { "{ a: Bool, b: Int, c: Int }" };
+        let w0 = if written_rev { "{ c: Int, b: _, a: Int }" } else { "{ a: Int, b: _, c: Int }" };
+        let src = format!(
+            "effect BoxRec[x] {{ box_op(v: x) -> Int }}\n\
+             trait Run[x] {{ fn run(g: () -> Int ! {{ BoxRec[{r0}], BoxRec[{r1}] }}) -> Int }}\n\
+             impl Run[Int] {{ fn run(g: () -> Int ! {{ BoxRec[{w0}], BoxRec[{r1}] }}) -> Int {{ 0 }} }}\n"
+        );
+        let front = driver::load("rec_field_order.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "row_rev={row_rev} written_rev={written_rev}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "row_rev={row_rev} written_rev={written_rev}: {res:?}");
+        run.used
+    };
+
+    let u_fwd_fwd = measure(false, false);
+    let u_fwd_rev = measure(false, true);
+    let u_rev_fwd = measure(true, false);
+    let u_rev_rev = measure(true, true);
+    assert_eq!(
+        u_fwd_fwd, u_fwd_rev,
+        "written record field order changed units: fwd={u_fwd_fwd}, rev={u_fwd_rev}"
+    );
+    assert_eq!(
+        u_fwd_fwd, u_rev_fwd,
+        "row record field order changed units: fwd={u_fwd_fwd}, rev={u_rev_fwd}"
+    );
+    assert_eq!(
+        u_fwd_fwd, u_rev_rev,
+        "both record field orders changed units: fwd={u_fwd_fwd}, both_rev={u_rev_rev}"
+    );
+}
+
+#[test]
+fn written_record_mismatch_does_not_copy_wide_fields() {
+    fn gen(k: usize, width: usize) -> String {
+        let mut src = String::from("effect Tag[x] { tag_op(v: x) -> Int }\n");
+        for i in 0..k {
+            src.push_str(&format!("type K{i} = K{i}\n"));
+        }
+        let wide = vec!["Int"; width].join(", ");
+        let settled: Vec<String> =
+            (0..k).map(|i| format!("Tag[{{ a: K{i}, z: ({wide}) }}]")).collect();
+        let written: Vec<String> = (0..k).map(|i| format!("Tag[{{ a: K{i}, z: _ }}]")).collect();
+        src.push_str(&format!(
+            "trait Run[x] {{\n  fn run(v: x, g: () -> Int ! {{{}}}) -> Int\n}}\n\
+             impl Run[Int] {{\n  fn run(v: Int, g: () -> Int ! {{{}}}) -> Int {{ 0 }}\n}}\n",
+            settled.join(", "),
+            written.join(", "),
+        ));
+        src
+    }
+
+    let measure = |width: usize| -> (u64, u64) {
+        let src = gen(64, width);
+        let front = driver::load("rec_wide_field.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "w={width}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "w={width}: {res:?}");
+        (run.requested, run.type_nodes)
+    };
+
+    let (req_narrow, nodes_narrow) = measure(8);
+    let (req_wide, nodes_wide) = measure(128);
+    let delta_req = req_wide.saturating_sub(req_narrow);
+    let delta_nodes = nodes_wide.saturating_sub(nodes_narrow);
+    assert!(delta_nodes > 0, "expected typed size to grow with width");
+    assert!(
+        delta_req <= 800 * delta_nodes,
+        "requested bytes rose faster than typed size: narrow=({req_narrow} B, {nodes_narrow} nodes), wide=({req_wide} B, {nodes_wide} nodes), delta_req={delta_req}, delta_nodes={delta_nodes}"
+    );
+}
+
+#[test]
+fn written_row_arg_matching_pays_for_row_walk() {
+    fn gen(row_len: usize, uses: usize) -> String {
+        let mut src = String::from("effect Wrap[e, x] { wrap_op(f: () -> x ! e) -> x }\n");
+        for i in 0..row_len {
+            src.push_str(&format!("effect E{i:02} {{ ope{i:02}() -> Int }}\n"));
+        }
+        let effs: Vec<String> = (0..row_len).map(|i| format!("E{i:02}")).collect();
+        let row = effs.join(", ");
+        src.push_str(&format!(
+            "fn consumer(f: () -> Int ! {{{row}}}) -> Int {{\n\
+               let p = fn() {{ wrap_op(f) }}\n"
+        ));
+        for i in 0..uses {
+            src.push_str(&format!("  let g{i}: () -> Int ! {{ Wrap[_, _] }} = p\n"));
+        }
+        src.push_str("  0\n}\n");
+        src
+    }
+
+    let measure = |row_len: usize| -> u64 {
+        let src = gen(row_len, 16);
+        let front = driver::load("written_row_arg.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "len={row_len}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "len={row_len}: {res:?}");
+        run.used
+    };
+
+    let u_small = measure(4);
+    let u_large = measure(44);
+    let delta = u_large.saturating_sub(u_small);
+    // Each of the 16 annotated bindings matches `WrittenArg::Row` of length
+    // `row_len`, paying for resolving the written row and walking the settled
+    // row (`2 * row_len`).
+    let min_delta = 16 * 2 * (44 - 4);
+    assert!(
+        delta >= min_delta,
+        "expected units to rise with written row-argument length: small={u_small}, large={u_large}, delta={delta}, min={min_delta}"
+    );
+}
+
+#[test]
+fn written_type_matching_requested_bytes_scale_linearly_with_type_size() {
+    fn nested_tuple(depth: usize, width: usize, leaf: &str) -> String {
+        let tail = vec!["Int"; width - 1].join(", ");
+        let mut s = leaf.to_string();
+        for _ in 0..depth {
+            s = format!("({s}, {tail})");
+        }
+        s
+    }
+
+    let measure = |depth: usize| -> u64 {
+        let settled = nested_tuple(depth, 500, "Int");
+        let written = nested_tuple(depth, 500, "_");
+        let src = format!(
+            "effect Tag[x] {{ tag_op(v: x) -> Int }}\n\
+             fn producer() -> Int ! {{ Tag[{settled}] }} {{ 0 }}\n\
+             fn consumer() -> Int {{\n\
+               let g: () -> Int ! {{ Tag[{written}] }} = producer\n\
+               0\n\
+             }}\n"
+        );
+        let front = driver::load("written_ty_scale.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "depth={depth}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "depth={depth}: {res:?}");
+        run.requested
+    };
+
+    let req_n = measure(14);
+    let req_4n = measure(56);
+    assert!(
+        req_4n <= 5 * req_n,
+        "requested bytes at 4n exceeded 5x bytes at n: req_n={req_n}, req_4n={req_4n}"
+    );
+}
+
+#[test]
+fn written_record_with_rest_pays_exact_units() {
+    let exact_src = "\
+effect BoxRec[x] { box_op(v: x) -> Int }
+fn go(g: () -> Int ! { BoxRec[{ a: Int | r }] }) -> Int {
+    let h: () -> Int ! { BoxRec[{ a: Int | r }] } = g
+    0
+}
+";
+    let infer_src = "\
+effect BoxRec[x] { box_op(v: x) -> Int }
+fn go(g: () -> Int ! { BoxRec[{ a: Int | r }] }) -> Int {
+    let h: () -> Int ! { BoxRec[{ a: _ | r }] } = g
+    0
+}
+";
+
+    let measure = |src: &str| -> u64 {
+        let front = driver::load("rec_rest_exact.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "{res:?}");
+        run.used
+    };
+
+    let base_units = measure(exact_src);
+    let infer_units = measure(infer_src);
+    // Exact breakdown of the `WrittenTy::Record` match with `| r` (`{ a: _ | r }`)
+    // against `{ a: Int | r }`:
+    //   1 candidate check + 1 record node + 1 row label (`.a`) + 1 row tail read
+    //   + 1 written field (`a`) + 1 `a: _` match + 1 `zonk_ty_budgeted(r)` node
+    //   + 1 `pay_ty_nodes(rtail)` node = 8 units.
+    assert_eq!(
+        infer_units - base_units,
+        8,
+        "unexpected unit delta for written record with rest: base={base_units}, infer={infer_units}"
+    );
+}
+
+#[test]
+fn written_bound_equation_lookup_charges_subject_and_value_comparisons() {
+    fn gen(len: usize) -> String {
+        let mut src = String::from(
+            "type Wrap[a] = Wrap(a)\n\
+             trait Base[x] {\n\
+               type Item\n\
+               total fn base_touch(v: x) -> Int\n\
+             }\n\
+             trait Sub[x]: Base[x] {\n\
+               total fn sub_touch(v: x) -> Int\n\
+             }\n\
+             impl Base[Wrap[(Int, b)]] {\n\
+               type Item = (Int, b)\n\
+               total fn base_touch(v: Wrap[(Int, b)]) -> Int { 0 }\n\
+             }\n\
+             impl Base[Wrap[(String, b)]] {\n\
+               type Item = (String, b)\n\
+               total fn base_touch(v: Wrap[(String, b)]) -> Int { 0 }\n\
+             }\n\
+             impl Sub[Wrap[a]] where Base[Wrap[a]] {\n\
+               total fn sub_touch(v: Wrap[a]) -> Int { 0 }\n\
+             }\n",
+        );
+        for i in 0..len {
+            src.push_str(&format!("effect E{i:02} {{ ope{i:02}() -> Int }}\n"));
+        }
+        let row: String = (0..len).map(|i| format!("E{i:02}")).collect::<Vec<_>>().join(", ");
+        // Missing return type keeps `run` in inferred-scheme mode: `Sub[Wrap[...]]`
+        // reduces via the impl to `Base[Wrap[...]]` in `sc.bounds`, so `Sub` is
+        // absent from `sc_bound_buckets` while its `Base::Item = ...` equation
+        // remains in `sc_eq_buckets`.
+        src.push_str(&format!(
+            "fn run(x: a)\n\
+             where Sub[Wrap[(a, () -> Int ! {{{row}}})], Item = (a, () -> Int ! {{{row}}})]\n\
+             {{ 0 }}\n"
+        ));
+        src
+    }
+
+    let measure = |len: usize| -> u64 {
+        let src = gen(len);
+        let front = driver::load("bound_eq_lookup.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "len={len}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "len={len}: {res:?}");
+        run.used
+    };
+
+    let row_work = |len: u64| -> u64 {
+        let log = u64::from(u64::BITS - (len.max(2) - 1).leading_zeros());
+        3 * len + 2 * len * log + 1
+    };
+
+    let u_small = measure(16);
+    let u_large = measure(80);
+    let per_cmp_delta = row_work(80) - row_work(16);
+    let delta = u_large.saturating_sub(u_small);
+    // Five row comparisons of length `len`: subject and value in `sc_eq_buckets`,
+    // subject in `covered_bounds`, and subject and value in `covered_eqs`.
+    assert!(
+        delta >= 5 * per_cmp_delta,
+        "expected units to rise with all five equation-lookup comparisons: small={u_small}, large={u_large}, delta={delta}, min={}",
+        5 * per_cmp_delta
+    );
+}

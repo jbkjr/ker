@@ -1266,20 +1266,21 @@ fn pair_written_row<'w>(
 
     let mut index: HashMap<(EffectKey<'_>, Vec<Ty>), LabelSlots> =
         HashMap::with_capacity(labels.len());
+    let mut valid_labels = vec![false; labels.len()];
     for (i, (l, args)) in labels.iter().enumerate() {
         let mut erased = Vec::with_capacity(args.len());
         let mut valid = true;
         for a in args {
-            let za = zonk_ty(ctx.t, a);
-            if za.has_error() {
+            if a.has_error() {
                 valid = false;
                 break;
             }
-            erased.push(ctx.recorded(&za));
+            erased.push(ctx.recorded(a));
         }
         if !valid {
             continue;
         }
+        valid_labels[i] = true;
         let key = (effect_key(l), erased);
         match index.get_mut(&key) {
             Some(slots) => slots.push(i),
@@ -1320,11 +1321,21 @@ fn pair_written_row<'w>(
                     if !budget.step() {
                         return None;
                     }
+                    if !from_two_decls && paired[i].is_some() {
+                        continue;
+                    }
+                    if !valid_labels[i] {
+                        continue;
+                    }
                     let (_, args) = &labels[i];
                     if args.len() != wargs.len() {
                         continue;
                     }
-                    if args.iter().zip(wargs).all(|(a, wa)| written_arg_matches_ty(ctx, a, wa)) {
+                    if args
+                        .iter()
+                        .zip(wargs)
+                        .all(|(a, wa)| written_arg_matches_ty(ctx, a, wa, budget))
+                    {
                         total_matches += 1;
                         if first_unpaired.is_none() && paired[i].is_none() {
                             first_unpaired = Some(i);
@@ -1335,6 +1346,8 @@ fn pair_written_row<'w>(
                         if !from_two_decls && first_unpaired.is_some() {
                             break;
                         }
+                    } else if budget.over_limit() {
+                        return None;
                     }
                 }
                 first_unpaired?
@@ -1527,79 +1540,150 @@ fn row_expr_has_infer(rw: &RowExpr) -> bool {
         })
 }
 
-/// Check that a single written type or row argument `warg` matches `ty` with
-/// marks and function effect rows erased (`_` matches any type).
-fn written_arg_matches_ty(ctx: &QualCtx<'_>, ty: &Ty, warg: &WrittenArg) -> bool {
-    match warg {
-        WrittenArg::Ty(wty) => written_ty_matches_ty(ctx, ty, wty),
-        WrittenArg::Row(wt) => {
-            let zw = zonk_ty(ctx.t, wt);
-            let zt = zonk_ty(ctx.t, ty);
-            !zw.has_error() && !zt.has_error() && ctx.recorded(&zw) == ctx.recorded(&zt)
+/// Charge one budget unit per node of `ty`, stopping immediately when the
+/// budget is spent.
+fn pay_ty_nodes(ty: &Ty, budget: &super::graph::Budget) -> bool {
+    if !budget.step() {
+        return false;
+    }
+    match ty {
+        Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::RowEmpty | Ty::Error => true,
+        Ty::Con(_, args) | Ty::Tuple(args) => args.iter().all(|a| pay_ty_nodes(a, budget)),
+        Ty::Fn(ps, r, e) => {
+            ps.iter().all(|p| pay_ty_nodes(p, budget))
+                && pay_ty_nodes(r, budget)
+                && pay_ty_nodes(e, budget)
+        }
+        Ty::Record(r) => pay_ty_nodes(r, budget),
+        Ty::RowExt(_, args, rest) => {
+            args.iter().all(|a| pay_ty_nodes(a, budget)) && pay_ty_nodes(rest, budget)
         }
     }
 }
 
-/// Check that a written type `wty` matches `ty` with marks and function effect
-/// rows erased (`_` matches any non-error type).
-fn written_ty_matches_ty(ctx: &QualCtx<'_>, ty: &Ty, wty: &WrittenTy) -> bool {
-    let zt = zonk_ty(ctx.t, ty);
-    if zt.has_error() {
+/// Resolve `ty` through `Typed.subst`, paying one budget unit per variable
+/// binding followed and per visited type node before visiting it. Returns
+/// `None` when `budget` is spent.
+fn zonk_ty_budgeted(t: &Typed, ty: &Ty, budget: &super::graph::Budget) -> Option<Ty> {
+    t.subst.zonk_with(ty, &mut || if budget.step() { Ok(()) } else { Err(()) }).ok()
+}
+
+/// Check that a single written type or row argument `warg` matches an already
+/// zonked, error-free `ty` with marks and function effect rows erased (`_`
+/// matches any type), charging `budget` before visiting each type node.
+fn written_arg_matches_ty(
+    ctx: &QualCtx<'_>,
+    ty: &Ty,
+    warg: &WrittenArg,
+    budget: &super::graph::Budget,
+) -> bool {
+    match warg {
+        WrittenArg::Ty(wty) => written_ty_matches_ty(ctx, ty, wty, budget),
+        WrittenArg::Row(wt) => {
+            let Some(zw) = zonk_ty_budgeted(ctx.t, wt, budget) else {
+                return false;
+            };
+            if !pay_ty_nodes(ty, budget) {
+                return false;
+            }
+            !zw.has_error() && ctx.recorded(&zw) == ctx.recorded(ty)
+        }
+    }
+}
+
+/// Check that a written type `wty` matches an already zonked, error-free `ty`
+/// with marks and function effect rows erased (`_` matches any non-error type),
+/// charging `budget` one unit before visiting each type node.
+fn written_ty_matches_ty(
+    ctx: &QualCtx<'_>,
+    ty: &Ty,
+    wty: &WrittenTy,
+    budget: &super::graph::Budget,
+) -> bool {
+    if !budget.step() {
         return false;
     }
     match wty {
         WrittenTy::Var(wt) | WrittenTy::Opaque(wt) => {
-            let zw = zonk_ty(ctx.t, wt);
-            !zw.has_error() && ctx.recorded(&zw) == ctx.recorded(&zt)
+            let Some(zw) = zonk_ty_budgeted(ctx.t, wt, budget) else {
+                return false;
+            };
+            if !pay_ty_nodes(ty, budget) {
+                return false;
+            }
+            !zw.has_error() && ctx.recorded(&zw) == ctx.recorded(ty)
         }
         WrittenTy::Infer => true,
-        w if is_written_unit(w) => is_ty_unit(&zt),
-        WrittenTy::Tuple(ws) => match &zt {
+        w if is_written_unit(w) => is_ty_unit(ty),
+        WrittenTy::Tuple(ws) => match ty {
             Ty::Tuple(ts) if ts.len() == ws.len() => {
-                ts.iter().zip(ws).all(|(a, b)| written_ty_matches_ty(ctx, a, b))
+                ts.iter().zip(ws).all(|(a, b)| written_ty_matches_ty(ctx, a, b, budget))
             }
             _ => false,
         },
-        WrittenTy::Con(wc, wargs) => match &zt {
+        WrittenTy::Con(wc, wargs) => match ty {
             Ty::Con(c, args) if c == wc && args.len() == wargs.len() => {
-                args.iter().zip(wargs).all(|(a, wa)| written_arg_matches_ty(ctx, a, wa))
+                args.iter().zip(wargs).all(|(a, wa)| written_arg_matches_ty(ctx, a, wa, budget))
             }
             _ => false,
         },
-        WrittenTy::Fn { params: wp, ret: wr, .. } => match &zt {
+        WrittenTy::Fn { params: wp, ret: wr, .. } => match ty {
             Ty::Fn(ps, rt, _) if ps.len() == wp.len() => {
-                ps.iter().zip(wp).all(|(p, wp)| written_ty_matches_ty(ctx, p, wp))
-                    && written_ty_matches_ty(ctx, rt, wr)
+                ps.iter().zip(wp).all(|(p, wp)| written_ty_matches_ty(ctx, p, wp, budget))
+                    && written_ty_matches_ty(ctx, rt, wr, budget)
             }
             _ => false,
         },
-        WrittenTy::Record { fields, rest } => match &zt {
+        WrittenTy::Record { fields, rest } => match ty {
             Ty::Record(row) => {
-                let (rlabels, rtail) = row.row_parts();
+                let (rlabels, rtail) = row.row_parts_ref();
                 let mut rmap: BTreeMap<&str, &Ty> = BTreeMap::new();
-                for (label, args) in &rlabels {
-                    if args.len() != 1 || rmap.insert(label.as_str(), &args[0]).is_some() {
+                for (label, args) in rlabels {
+                    if !budget.step() {
+                        return false;
+                    }
+                    if args.len() != 1 || rmap.insert(label, &args[0]).is_some() {
                         return false;
                     }
                 }
+                if !budget.step() {
+                    return false;
+                }
+                let mut wmap: BTreeMap<&str, &WrittenTy> = BTreeMap::new();
                 for (name, wft) in fields {
+                    if !budget.step() {
+                        return false;
+                    }
+                    if wmap.insert(name.as_str(), wft).is_some() {
+                        return false;
+                    }
+                }
+                for (name, wft) in wmap {
                     let key = field_label(name);
                     let Some(ft) = rmap.remove(key.as_str()) else {
                         return false;
                     };
-                    if !written_ty_matches_ty(ctx, ft, wft) {
+                    if !written_ty_matches_ty(ctx, ft, wft, budget) {
                         return false;
                     }
                 }
                 match rest {
                     None => rmap.is_empty() && matches!(rtail, Ty::RowEmpty),
                     Some(wrest) => {
-                        let zw = zonk_ty(ctx.t, wrest);
+                        let Some(zw) = zonk_ty_budgeted(ctx.t, wrest, budget) else {
+                            return false;
+                        };
                         if zw.has_error() {
                             return false;
                         }
-                        let mut rem = rtail;
+                        if !pay_ty_nodes(rtail, budget) {
+                            return false;
+                        }
+                        let mut rem = rtail.clone();
                         for (label, ft) in rmap {
+                            if !budget.step() || !pay_ty_nodes(ft, budget) {
+                                return false;
+                            }
                             rem = Ty::RowExt(label.to_string(), vec![ft.clone()], Box::new(rem));
                         }
                         ctx.recorded(&zw) == ctx.recorded(&rem)

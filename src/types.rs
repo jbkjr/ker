@@ -511,18 +511,28 @@ impl Ty {
         }
     }
 
-    pub fn row_parts(&self) -> (Vec<(String, Vec<Ty>)>, Ty) {
+    /// Labels and tail of a (zonked) row, borrowed without copying arguments or
+    /// the tail.
+    pub(crate) fn row_parts_ref(&self) -> (Vec<(&str, &[Ty])>, &Ty) {
         let mut labels = Vec::new();
         let mut cur = self;
         loop {
             match cur {
                 Ty::RowExt(l, a, r) => {
-                    labels.push((l.clone(), a.clone()));
+                    labels.push((l.as_str(), a.as_slice()));
                     cur = r;
                 }
-                other => return (labels, other.clone()),
+                other => return (labels, other),
             }
         }
+    }
+
+    pub fn row_parts(&self) -> (Vec<(String, Vec<Ty>)>, Ty) {
+        let (labels, tail) = self.row_parts_ref();
+        (
+            labels.into_iter().map(|(l, a)| (l.to_string(), a.to_vec())).collect(),
+            tail.clone(),
+        )
     }
 }
 
@@ -1042,45 +1052,89 @@ impl Subst {
     /// nodes or deeper than [`MAX_TYPE_DEPTH`] is `Ty::Error` (and recorded,
     /// see [`Subst::take_too_large`]).
     pub fn zonk(&self, t: &Ty) -> Ty {
+        let Ok(z) = self.zonk_with(t, &mut || Ok::<(), std::convert::Infallible>(()));
+        z
+    }
+
+    /// Resolve `t` through the substitution with the same walk and limits as
+    /// [`Subst::zonk`], invoking `on_entry` once before each binding followed
+    /// and once before each node visited. Returns `Err(e)` when `on_entry`
+    /// stops the walk; a type past [`MAX_TYPE_NODES`] or [`MAX_TYPE_DEPTH`]
+    /// records the overflow and returns `Ok(Ty::Error)`.
+    #[inline]
+    pub(crate) fn zonk_with<E, F>(&self, t: &Ty, on_entry: &mut F) -> Result<Ty, E>
+    where
+        F: FnMut() -> Result<(), E>,
+    {
         let mut budget = MAX_TYPE_NODES;
-        match self.zonk_in(t, &mut budget, 0) {
-            Some(z) => z,
+        match self.zonk_in(t, &mut budget, 0, on_entry)? {
+            Some(z) => Ok(z),
             None => {
                 self.too_large.set(true);
-                Ty::Error
+                Ok(Ty::Error)
             }
         }
     }
 
-    fn zonk_in(&self, t: &Ty, budget: &mut usize, depth: usize) -> Option<Ty> {
+    fn zonk_in<E, F>(
+        &self,
+        t: &Ty,
+        budget: &mut usize,
+        depth: usize,
+        on_entry: &mut F,
+    ) -> Result<Option<Ty>, E>
+    where
+        F: FnMut() -> Result<(), E>,
+    {
+        on_entry()?;
         if let Ty::Var(v) = t {
             return match &self.bindings[*v as usize] {
-                Some(b) => self.zonk_in(b, budget, depth),
-                None => Some(t.clone()),
+                Some(b) => self.zonk_in(b, budget, depth, on_entry),
+                None => Ok(Some(t.clone())),
             };
         }
         if *budget == 0 || depth > MAX_TYPE_DEPTH {
-            return None;
+            return Ok(None);
         }
         *budget -= 1;
         let d = depth + 1;
-        let all = |xs: &[Ty], budget: &mut usize| -> Option<Vec<Ty>> { xs.iter().map(|x| self.zonk_in(x, budget, d)).collect() };
-        Some(match t {
+        let all = |xs: &[Ty], budget: &mut usize, on_entry: &mut F| -> Result<Option<Vec<Ty>>, E> {
+            let mut out = Vec::new();
+            for x in xs {
+                match self.zonk_in(x, budget, d, on_entry)? {
+                    Some(zx) => out.push(zx),
+                    None => return Ok(None),
+                }
+            }
+            Ok(Some(out))
+        };
+        Ok(Some(match t {
             Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::RowEmpty | Ty::Error => t.clone(),
-            Ty::Con(c, a) => Ty::Con(*c, all(a, budget)?),
+            Ty::Con(c, a) => match all(a, budget, on_entry)? {
+                Some(args) => Ty::Con(*c, args),
+                None => return Ok(None),
+            },
             Ty::Fn(p, r, e) => {
-                let p = all(p, budget)?;
-                let r = self.zonk_in(r, budget, d)?;
-                Ty::Fn(p, Box::new(r), Box::new(self.zonk_in(e, budget, d)?))
+                let Some(p) = all(p, budget, on_entry)? else { return Ok(None) };
+                let Some(r) = self.zonk_in(r, budget, d, on_entry)? else { return Ok(None) };
+                let Some(e) = self.zonk_in(e, budget, d, on_entry)? else { return Ok(None) };
+                Ty::Fn(p, Box::new(r), Box::new(e))
             }
-            Ty::Tuple(a) => Ty::Tuple(all(a, budget)?),
-            Ty::Record(r) => Ty::Record(Box::new(self.zonk_in(r, budget, d)?)),
+            Ty::Tuple(a) => match all(a, budget, on_entry)? {
+                Some(args) => Ty::Tuple(args),
+                None => return Ok(None),
+            },
+            Ty::Record(r) => match self.zonk_in(r, budget, d, on_entry)? {
+                Some(r) => Ty::Record(Box::new(r)),
+                None => return Ok(None),
+            },
             Ty::RowExt(l, a, r) => {
-                let a = all(a, budget)?;
+                let Some(a) = all(a, budget, on_entry)? else { return Ok(None) };
                 // A row tail continues the same row: no extra depth.
-                Ty::RowExt(l.clone(), a, Box::new(self.zonk_in(r, budget, depth)?))
+                let Some(r) = self.zonk_in(r, budget, depth, on_entry)? else { return Ok(None) };
+                Ty::RowExt(l.clone(), a, Box::new(r))
             }
-        })
+        }))
     }
 
     /// [`Subst::zonk`] for showing a type in a message: parts past
@@ -2170,5 +2224,217 @@ mod tests {
         let a = Ty::RowExt("A".into(), vec![], Box::new(r.clone()));
         let b = Ty::RowExt("B".into(), vec![], Box::new(r));
         assert!(s.unify(&a, &b).is_err());
+    }
+
+    #[test]
+    fn zonk_with_matches_zonk_and_counts_every_entry() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn pick(&mut self, n: usize) -> usize {
+                (self.next() as usize) % n
+            }
+        }
+
+        fn gen_ty(rng: &mut Rng, vars: &[Ty], depth: usize) -> Ty {
+            let max_kind = if depth >= 3 { 6 } else { 11 };
+            match rng.pick(max_kind) {
+                0 => Ty::int(),
+                1 => Ty::bool(),
+                2 => Ty::Rigid(rng.pick(4) as u32),
+                3 => Ty::Gen(rng.pick(4) as u32),
+                4 => Ty::Error,
+                5 => vars[rng.pick(vars.len())].clone(),
+                6 => {
+                    let n = rng.pick(3);
+                    let args = (0..n).map(|_| gen_ty(rng, vars, depth + 1)).collect();
+                    Ty::Con(TyCon::Array, args)
+                }
+                7 => {
+                    let n = rng.pick(4);
+                    let items = (0..n).map(|_| gen_ty(rng, vars, depth + 1)).collect();
+                    Ty::Tuple(items)
+                }
+                8 => {
+                    let n = rng.pick(3);
+                    let ps = (0..n).map(|_| gen_ty(rng, vars, depth + 1)).collect();
+                    let ret = gen_ty(rng, vars, depth + 1);
+                    let row = gen_row(rng, vars, depth + 1);
+                    Ty::Fn(ps, Box::new(ret), Box::new(row))
+                }
+                9 => Ty::Record(Box::new(gen_row(rng, vars, depth + 1))),
+                _ => gen_row(rng, vars, depth + 1),
+            }
+        }
+
+        fn gen_row(rng: &mut Rng, vars: &[Ty], depth: usize) -> Ty {
+            let labels = ["A", "B", ".a", ".b"];
+            let len = rng.pick(4);
+            let mut cur = match rng.pick(3) {
+                0 => Ty::RowEmpty,
+                1 => vars[rng.pick(vars.len())].clone(),
+                _ => Ty::Gen(rng.pick(3) as u32),
+            };
+            for _ in 0..len {
+                let name = labels[rng.pick(labels.len())].to_string();
+                let arg = gen_ty(rng, vars, depth + 1);
+                cur = Ty::RowExt(name, vec![arg], Box::new(cur));
+            }
+            cur
+        }
+
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut s = Subst::new();
+        let mut vars = Vec::new();
+        for _ in 0..16 {
+            vars.push(s.fresh_ty());
+        }
+        // Leave vars[0..4] unbound, chain vars[4] -> vars[5] -> vars[6] -> Tuple([vars[0], Int]),
+        // and bind vars[7..12] to generated non-cyclic types referencing lower-index variables.
+        s.bind_var(6, Ty::Tuple(vec![vars[0].clone(), Ty::int()]));
+        s.bind_var(5, vars[6].clone());
+        s.bind_var(4, vars[5].clone());
+        for i in 7..12 {
+            let rhs = gen_ty(&mut rng, &vars[..i], 1);
+            s.bind_var(i as u32, rhs);
+        }
+
+        // Build a DAG variable whose expansion exceeds MAX_TYPE_NODES.
+        let mut big = s.fresh_ty();
+        s.bind_var(
+            match big {
+                Ty::Var(v) => v,
+                _ => unreachable!(),
+            },
+            Ty::Tuple(vec![Ty::int(), Ty::int()]),
+        );
+        for _ in 0..16 {
+            let next = s.fresh_ty();
+            let v = match next {
+                Ty::Var(v) => v,
+                _ => unreachable!(),
+            };
+            s.bind_var(v, Ty::Tuple(vec![big.clone(), big.clone()]));
+            big = next;
+        }
+
+        // Build a deep chain exceeding MAX_TYPE_DEPTH.
+        let mut deep = Ty::int();
+        for _ in 0..(MAX_TYPE_DEPTH + 4) {
+            deep = Ty::Tuple(vec![deep]);
+        }
+
+        let mut cases: Vec<Ty> = Vec::with_capacity(320);
+        cases.push(vars[0].clone()); // unbound variable
+        cases.push(vars[4].clone()); // binding chain ending in tuple with unbound var
+        cases.push(big.clone()); // past MAX_TYPE_NODES
+        cases.push(deep); // past MAX_TYPE_DEPTH
+        for _ in 0..300 {
+            cases.push(gen_ty(&mut rng, &vars, 0));
+        }
+
+        for ty in &cases {
+            s.take_too_large();
+            let z_plain = s.zonk(ty);
+            let f_plain = s.take_too_large();
+            let Ok(z_with) = s.zonk_with(ty, &mut || Ok::<(), std::convert::Infallible>(()));
+            let f_with = s.take_too_large();
+            assert_eq!(z_with, z_plain);
+            assert_eq!(f_with, f_plain);
+        }
+
+        // Confirm `zonk` and `zonk_with` both set `too_large` on a type past MAX_TYPE_NODES.
+        s.take_too_large();
+        assert_eq!(s.zonk(&big), Ty::Error);
+        assert!(s.take_too_large());
+        let Ok(z_big) = s.zonk_with(&big, &mut || Ok::<(), std::convert::Infallible>(()));
+        assert_eq!(z_big, Ty::Error);
+        assert!(s.take_too_large());
+
+        // Hand-counted type: 4 bindings followed + 8 nodes visited = 12 entries.
+        let mut sc = Subst::new();
+        let v_free = sc.fresh_ty();
+        let v_leaf = sc.fresh_ty();
+        let v_chain_1 = sc.fresh_ty();
+        let v_chain_2 = sc.fresh_ty();
+        let v_root = sc.fresh_ty();
+        sc.bind_var(1, Ty::bool());
+        sc.bind_var(3, Ty::int());
+        sc.bind_var(2, v_chain_2);
+        let rec = Ty::Record(Box::new(Ty::RowExt(
+            ".a".into(),
+            vec![Ty::int()],
+            Box::new(Ty::RowEmpty),
+        )));
+        sc.bind_var(4, Ty::Tuple(vec![v_chain_1, v_leaf, v_free, rec]));
+
+        let expected = sc.zonk(&v_root);
+        let mut count = 0usize;
+        let full = sc.zonk_with(&v_root, &mut || {
+            count += 1;
+            Ok::<(), ()>(())
+        });
+        assert_eq!(full, Ok(expected.clone()));
+        assert_eq!(count, 12);
+
+        for limit in 0..count {
+            let mut left = limit;
+            let stopped = sc.zonk_with(&v_root, &mut || {
+                if left == 0 {
+                    Err(())
+                } else {
+                    left -= 1;
+                    Ok(())
+                }
+            });
+            assert_eq!(stopped, Err(()), "expected stop at limit={limit}");
+        }
+        let mut left = count;
+        let exact = sc.zonk_with(&v_root, &mut || {
+            if left == 0 {
+                Err(())
+            } else {
+                left -= 1;
+                Ok(())
+            }
+        });
+        assert_eq!(exact, Ok(expected));
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn zonk_resolves_row_tail_at_same_depth() {
+        let len = MAX_TYPE_DEPTH + 8;
+        let mut closed = Ty::RowEmpty;
+        for i in (0..len).rev() {
+            closed = Ty::RowExt(format!("L{i}"), vec![Ty::int()], Box::new(closed));
+        }
+
+        let mut s = Subst::new();
+        let z_closed = s.zonk(&closed);
+        assert_eq!(z_closed, closed);
+        assert!(!s.take_too_large());
+
+        let tail_var = s.fresh_erow();
+        let tail_id = match tail_var {
+            Ty::Var(v) => v,
+            _ => unreachable!(),
+        };
+        let mut open = tail_var;
+        for i in (0..len).rev() {
+            open = Ty::RowExt(format!("L{i}"), vec![Ty::int()], Box::new(open));
+        }
+        s.bind_var(tail_id, Ty::RowEmpty);
+
+        let z_open = s.zonk(&open);
+        assert_eq!(z_open, closed);
+        assert!(!s.take_too_large());
     }
 }
