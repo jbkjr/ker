@@ -1562,105 +1562,10 @@ fn pay_ty_nodes(ty: &Ty, budget: &super::graph::Budget) -> bool {
 }
 
 /// Resolve `ty` through `Typed.subst`, paying one budget unit per variable
-/// binding followed and per resolved type node before visiting it. Returns
+/// binding followed and per visited type node before visiting it. Returns
 /// `None` when `budget` is spent.
 fn zonk_ty_budgeted(t: &Typed, ty: &Ty, budget: &super::graph::Budget) -> Option<Ty> {
-    fn go(
-        t: &Typed,
-        ty: &Ty,
-        node_cap: &mut usize,
-        depth: usize,
-        budget: &super::graph::Budget,
-    ) -> Option<Result<Ty, ()>> {
-        let mut cur = ty;
-        while let Ty::Var(v) = cur {
-            match t.subst.binding(*v) {
-                Some(b) => {
-                    if !budget.step() {
-                        return None;
-                    }
-                    cur = b;
-                }
-                None => break,
-            }
-        }
-        if !budget.step() {
-            return None;
-        }
-        if *node_cap == 0 || depth > crate::types::MAX_TYPE_DEPTH {
-            return Some(Err(()));
-        }
-        *node_cap -= 1;
-        let d = depth + 1;
-        let out = match cur {
-            Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::RowEmpty | Ty::Error => cur.clone(),
-            Ty::Con(c, a) => {
-                let mut args = Vec::with_capacity(a.len());
-                for x in a {
-                    match go(t, x, node_cap, d, budget)? {
-                        Ok(zx) => args.push(zx),
-                        Err(()) => return Some(Err(())),
-                    }
-                }
-                Ty::Con(*c, args)
-            }
-            Ty::Tuple(a) => {
-                let mut args = Vec::with_capacity(a.len());
-                for x in a {
-                    match go(t, x, node_cap, d, budget)? {
-                        Ok(zx) => args.push(zx),
-                        Err(()) => return Some(Err(())),
-                    }
-                }
-                Ty::Tuple(args)
-            }
-            Ty::Fn(p, r, e) => {
-                let mut ps = Vec::with_capacity(p.len());
-                for x in p {
-                    match go(t, x, node_cap, d, budget)? {
-                        Ok(zx) => ps.push(zx),
-                        Err(()) => return Some(Err(())),
-                    }
-                }
-                let zr = match go(t, r, node_cap, d, budget)? {
-                    Ok(zr) => zr,
-                    Err(()) => return Some(Err(())),
-                };
-                let ze = match go(t, e, node_cap, d, budget)? {
-                    Ok(ze) => ze,
-                    Err(()) => return Some(Err(())),
-                };
-                Ty::Fn(ps, Box::new(zr), Box::new(ze))
-            }
-            Ty::Record(r) => {
-                let zr = match go(t, r, node_cap, d, budget)? {
-                    Ok(zr) => zr,
-                    Err(()) => return Some(Err(())),
-                };
-                Ty::Record(Box::new(zr))
-            }
-            Ty::RowExt(l, a, r) => {
-                let mut args = Vec::with_capacity(a.len());
-                for x in a {
-                    match go(t, x, node_cap, d, budget)? {
-                        Ok(zx) => args.push(zx),
-                        Err(()) => return Some(Err(())),
-                    }
-                }
-                let zr = match go(t, r, node_cap, depth, budget)? {
-                    Ok(zr) => zr,
-                    Err(()) => return Some(Err(())),
-                };
-                Ty::RowExt(l.clone(), args, Box::new(zr))
-            }
-        };
-        Some(Ok(out))
-    }
-    let mut node_cap = crate::types::MAX_TYPE_NODES;
-    match go(t, ty, &mut node_cap, 0, budget)? {
-        Ok(z) => Some(z),
-        Err(()) => Some(Ty::Error),
-    }
+    t.subst.zonk_with(ty, &mut || if budget.step() { Ok(()) } else { Err(()) }).ok()
 }
 
 /// Check that a single written type or row argument `warg` matches an already
