@@ -37,7 +37,7 @@ geometry = { path = "../geometry" }
 fixtures = { path = "../fixtures" }
 ```
 
-**Modules and paths.** A module is loaded when a `use` names it or a qualified path (`dep::geometry::area(s)`, `std::json::parse(t)`) goes through it. Loading a module does not import anything: only `use` puts names in scope, and only in the module that writes it. Because every top-level `let` of a loaded module is evaluated at start-up, nothing else is loaded, with one exception: a dependency's module that declares an `impl` of a trait or for a type it does not itself declare is loaded together with any module of that dependency, so the impl is never missing.
+**Modules and paths.** A module is loaded when a `use` names it or a qualified path (`dep::geometry::area(s)`, `std::json::parse(t)`) goes through it. A module's path can be at most 255 bytes, and a longer one names no module. Loading a module does not import anything: only `use` puts names in scope, and only in the module that writes it. Because every top-level `let` of a loaded module is evaluated at start-up, nothing else is loaded, with one exception: a dependency's module that declares an `impl` of a trait or for a type it does not itself declare is loaded together with any module of that dependency, so the impl is never missing.
 
 A qualified path starts at a module in scope and walks its exported submodules. `std` is always in scope, so `std::json::parse(t)` works without `use std::json`. Any other module is in scope once a `use` imports the module itself: after `use geometry`, the path `geometry::shapes::Circle` reaches the `pub` module `shapes` of `geometry` without a `use` of its own. `use geometry::{area}` imports `area`, not `geometry`, so `geometry::shapes::Circle` is then unbound.
 
