@@ -520,3 +520,51 @@ fn use_pkg_private_and_missing_item_over_limit() {
     assert_eq!(d.message, "This module path is 261 bytes long. A module's path can be at most 255 bytes.");
     assert_eq!(d.span, Span::new(0, 4 + miss_use.len()));
 }
+
+#[test]
+fn use_missing_module_within_limit_keeps_not_found_message() {
+    let p255 = make_path(&[], LIMIT);
+    let joined = p255.join("::");
+    let slashed = p255.join("/");
+    let c255 = driver::check(driver::load("entry.ker", &format!("use {joined}\n"), &driver::no_loader));
+    assert_eq!(c255.diagnostics.len(), 1, "{}", c255.render());
+    let d = &c255.diagnostics[0];
+    assert_eq!(d.code, "E_UNKNOWN_MODULE");
+    assert_eq!(d.message, format!("I can't find the module `{joined}` (looked for `{slashed}.ker`)."));
+    assert!(!d.message.contains("bytes long"));
+    assert_eq!(d.span, Span::new(0, 4 + LIMIT));
+
+    let c_short = driver::check(driver::load("entry.ker", "use a::b::c\n", &driver::no_loader));
+    assert_eq!(c_short.diagnostics.len(), 1, "{}", c_short.render());
+    let d = &c_short.diagnostics[0];
+    assert_eq!(d.code, "E_UNKNOWN_MODULE");
+    assert_eq!(d.message, "I can't find the module `a::b::c` (looked for `a/b/c.ker`).");
+    assert!(!d.message.contains("bytes long"));
+    assert_eq!(d.span, Span::new(0, 11));
+}
+
+#[test]
+fn kiface_template_module_path_limit_counts_utf8_bytes() {
+    let base = extract_kiface_from_source("lib", "lib", "pub fn f() -> Int { 1 }\n").unwrap();
+
+    // Three parts of 43 two-byte UTF-8 chars (`é`): 262 bytes, 133 chars, each part 86 bytes (<= 255).
+    let part43 = "é".repeat(43);
+    let over_utf8 = format!("{part43}::{part43}::{part43}");
+    assert_eq!(over_utf8.len(), 262);
+    assert_eq!(over_utf8.chars().count(), 133);
+    let mut bad = base.clone();
+    bad.templates[0].module = over_utf8;
+    let err = Kiface::decode(&bad.encode()).expect_err("262-byte UTF-8 template module path must fail");
+    assert_eq!(err.code, "E_KIFACE_CORRUPT");
+    assert!(err.message.contains("module path"), "{}", err.message);
+    assert!(!err.message.contains("name segment"), "{}", err.message);
+
+    // Same three-part shape at exactly 255 bytes (84 + 2 + 84 + 2 + 83 = 255 bytes, 130 chars) decodes.
+    let part42 = "é".repeat(42);
+    let part41a = format!("{}a", "é".repeat(41));
+    let at_utf8 = format!("{part42}::{part42}::{part41a}");
+    assert_eq!(at_utf8.len(), LIMIT);
+    let mut ok = base;
+    ok.templates[0].module = at_utf8;
+    assert!(Kiface::decode(&ok.encode()).is_ok());
+}
