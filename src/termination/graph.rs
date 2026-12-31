@@ -281,7 +281,7 @@ impl Budget {
         if self.0.byte_spent.get() {
             return true;
         }
-        if self.0.limit_requested == u64::MAX && self.0.limit_peak == u64::MAX {
+        if !self.has_byte_limits() {
             return false;
         }
         self.requested() > self.0.limit_requested || self.peak() > self.0.limit_peak

@@ -140,6 +140,12 @@ impl Typed {
         out
     }
 
+    /// Candidate impls of `tr` that can match `ty` under [`match_head`], in
+    /// `Resolved::impls` order.
+    pub fn impl_candidates(&self, tr: TraitId, ty: &Ty) -> Vec<ImplId> {
+        self.impl_index.candidates(tr, ty).collect()
+    }
+
     /// Find the instance of `tr` for a concrete (variable-free) type.
     pub fn instance_for(&self, r: &Resolved, tr: TraitId, ty: &Ty) -> Option<Instance> {
         let trait_info = r.trait_(tr);
@@ -168,8 +174,8 @@ impl Typed {
     }
 
     /// The user impl of `tr` whose head matches `ty`, if any.
-    pub(crate) fn explicit_instance(&self, r: &Resolved, tr: TraitId, ty: &Ty) -> Option<Instance> {
-        let (imp, m) = self.matching_head(r, tr, ty)?;
+    pub(crate) fn explicit_instance(&self, _r: &Resolved, tr: TraitId, ty: &Ty) -> Option<Instance> {
+        let (imp, m) = self.matching_head(tr, ty)?;
         let head = &self.impl_heads[&imp];
         let args = m.with_effects(head).into_iter().enumerate().map(|(i, a)| a.unwrap_or_else(|| unmentioned(head, i as u32, ty))).collect();
         Some(Instance::Impl(imp, args))
@@ -180,7 +186,7 @@ impl Typed {
     /// everything after it select an impl by this one rule. A head that has
     /// an error may be meant for any type that fits the rest of it, so it
     /// answers only where no other impl does.
-    pub(super) fn matching_head(&self, _r: &Resolved, tr: TraitId, ty: &Ty) -> Option<(ImplId, HeadMatch)> {
+    pub(super) fn matching_head(&self, tr: TraitId, ty: &Ty) -> Option<(ImplId, HeadMatch)> {
         let mut meant = None;
         for imp_id in self.impl_index.candidates(tr, ty) {
             let Some(head) = self.impl_heads.get(&imp_id) else { continue };

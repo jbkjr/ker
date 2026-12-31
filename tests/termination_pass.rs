@@ -13053,6 +13053,56 @@ test laws Tick for run
 }
 
 #[test]
+fn effect_law_eq_check_spends_real_unit_limit_and_reports_one_too_large() {
+    use ker::termination::Unsupported;
+
+    // A supertrait chain plus concrete `Eq` impls whose `where` clauses name
+    // the top trait spend the pass's real unit limit during the effect-law
+    // `Eq` check and report one `too_large` at line 1.
+    let mut src = String::from(
+        "trait Mark[a] { total fn mark(x: a) -> Int }\n\
+         impl Mark[() -> Int] { fn mark(f) { 1 } }\n\
+         trait S0[a] { total fn s0(x: a) -> Int }\n",
+    );
+    for i in 1..=220 {
+        src.push_str(&format!(
+            "trait S{i}[a] : S{}[a] {{ total fn s{i}(x: a) -> Int }}\n",
+            i - 1
+        ));
+    }
+    for j in 0..8 {
+        src.push_str(&format!(
+            "type K{j:02} = K{j:02}(Int)\n\
+             impl Eq[K{j:02}] where S220[K{j:02}] {{ fn eq(a, b) {{ true }} }}\n"
+        ));
+    }
+    src.push_str(
+        "effect Tick {\n\
+           tick() -> Int\n\
+           law first() { tick() } == { tick() }\n\
+           law second() { tick() } == { tick() }\n\
+         }\n\
+         fn run(body: () -> a ! {Tick | e}) -> a ! e {\n\
+           handle body() { tick() => resume(1) }\n\
+         }\n\
+         test laws Tick for run\n",
+    );
+
+    let front = driver::load("law_eq_real_limit.ker", &src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let (res, run) =
+        termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+    assert!(res.objections.is_empty(), "{res:?}");
+    assert_eq!(res.unsupported, vec![Unsupported::new("too_large", 1)]);
+    assert!(
+        run.used > run.limit,
+        "expected real unit limit exceeded: {run:?}"
+    );
+}
+
+#[test]
 fn allocation_order_independence_in_effect_law_eq_and_proof_nets() {
     use ker::termination::goals::{check_proof_nets, GoalState};
     use ker::termination::graph::Budget;
@@ -13156,6 +13206,250 @@ impl Tag[W2[a]] where Tag[W1[a]] { fn tag(x) { 1 } }
     let (cut_b, _) = run_pn(&pnb, midway);
     assert_eq!(cut_a, Err(Unsupported::new("too_large", 1)));
     assert_eq!(cut_b, Err(Unsupported::new("too_large", 1)));
+}
+
+#[test]
+fn check_proof_nets_met_entries_order_keeps_units_equal_across_runs() {
+    use ker::infer::{By, ProofStep, Reach, Role};
+    use ker::resolve::UseAt;
+    use ker::types::{Ty, TyCon};
+
+    // Each `"{w1 + w2}"` expression records both `UseAt::Expr` (`Add`) and
+    // `UseAt::Interp` (`Display`) on the same node id. With `met_entries`
+    // sorted by `(owner_key, rel_offset, at_tag, node_id)`, `UseAt::Expr`
+    // (root report) always precedes `UseAt::Interp` (non-root reachability
+    // query), so `use_reports` skips the query and total units match across
+    // ten runs.
+    let mut src = String::from(
+        "trait Mark[a] { total fn mark(x: a) -> Int }\n\
+         impl Mark[() -> Int] { fn mark(f) { 1 } }\n\
+         trait Pass[a] { total fn pass(x: a) -> a }\n\
+         trait C0[a] { total fn c0(x: a) -> Int }\n",
+    );
+    for i in 1..=8 {
+        src.push_str(&format!(
+            "trait C{i}[a] : C{}[a] {{ total fn c{i}(x: a) -> Int }}\n",
+            i - 1
+        ));
+    }
+    src.push_str(
+        "type W[a] = W(a)\n\
+         impl Add[W[a]] { fn add(a, b) { a } }\n\
+         impl Display[W[a]] { fn display(x) { \"w\" } }\n",
+    );
+    for j in 0..6 {
+        src.push_str(&format!(
+            "type D{j}[a] = D{j}(a)\n\
+             impl Pass[D{j}[a]] where C8[D{j}[a]] {{ fn pass(x) {{ x }} }}\n"
+        ));
+    }
+    src.push_str("fn go(k: () -> Int) -> String {\n  let w1 = W(k)\n  let w2 = W(k)\n");
+    for j in 0..6 {
+        src.push_str(&format!("  let s{j} = \"{{w1 + w2}}\"\n"));
+    }
+    src.push_str("  s0\n}\n");
+
+    let front = driver::load("cand_order.ker", &src, &driver::no_loader);
+    let mut checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let pass_tr = checked.resolved.traits.iter().find(|t| t.name == "Pass").unwrap().id;
+    let fn_ty = Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty));
+
+    let mut shared_ids: Vec<_> = checked
+        .typed
+        .proofs
+        .keys()
+        .filter(|&&(id, at)| {
+            at == UseAt::Expr && checked.typed.proofs.contains_key(&(id, UseAt::Interp))
+        })
+        .map(|&(id, _)| id)
+        .collect();
+    shared_ids.sort_by_key(|id| id.0);
+    assert_eq!(shared_ids.len(), 6, "expected 6 shared Expr/Interp proof nodes");
+
+    for (j, node_id) in shared_ids.into_iter().enumerate() {
+        let d_name = format!("D{j}");
+        let d_tid = checked.resolved.types.iter().find(|ti| ti.name == d_name).unwrap().id;
+        let d_imp = checked
+            .resolved
+            .impls
+            .iter()
+            .find(|imp| {
+                imp.trait_id == Some(pass_tr)
+                    && matches!(
+                        checked.typed.impl_heads.get(&imp.id).map(|sc| &sc.ty),
+                        Some(Ty::Con(TyCon::Adt(tid), _)) if *tid == d_tid
+                    )
+            })
+            .unwrap()
+            .id;
+        let carrying_d = Ty::Con(TyCon::Adt(d_tid), vec![fn_ty.clone()]);
+        checked
+            .typed
+            .proofs
+            .get_mut(&(node_id, UseAt::Expr))
+            .unwrap()
+            .steps
+            .push(ProofStep {
+                tr: pass_tr,
+                by: By::Impl(d_imp, carrying_d.clone()),
+                role: Role::Dict,
+                reach: Reach::Root,
+            });
+        checked
+            .typed
+            .proofs
+            .get_mut(&(node_id, UseAt::Interp))
+            .unwrap()
+            .steps
+            .push(ProofStep {
+                tr: pass_tr,
+                by: By::Impl(d_imp, carrying_d),
+                role: Role::Dict,
+                reach: Reach::Bound,
+            });
+    }
+
+    let mut runs = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let (res, run) = termination::check_with_units(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+        );
+        assert_eq!(res.unsupported.len(), 6, "{res:?}");
+        runs.push(run.used);
+    }
+    let first = runs[0];
+    assert!(
+        runs.iter().all(|&u| u == first),
+        "expected equal units across ten runs, got {runs:?}"
+    );
+}
+
+#[test]
+fn check_proof_nets_unmet_entries_order_keeps_counts_equal_across_runs() {
+    use ker::ast::NodeId;
+    use ker::infer::{By, ProofStep, Reach, Role, SiteProof};
+    use ker::resolve::UseAt;
+    use ker::types::{Ty, TyCon};
+
+    // One unmet proof site runs a deep supertrait search (large transient work
+    // set, small cached key) while many others insert large tuple keys into
+    // `marked_cache`. Sorting `unmet_entries` fixes peak live bytes across ten
+    // fresh runs.
+    let mut src = String::from(
+        "trait Mark[a] { total fn mark(x: a) -> Int }\n\
+         impl Mark[() -> Int] { fn mark(f) { 1 } }\n\
+         trait S0[a] { total fn s0(x: a) -> Int }\n",
+    );
+    for i in 1..=90 {
+        src.push_str(&format!(
+            "trait S{i}[a] : S{}[a] {{ total fn s{i}(x: a) -> Int }}\n",
+            i - 1
+        ));
+    }
+    src.push_str(
+        "trait Hold[a] { total fn hold_v(x: a) -> Int }\n\
+         type Big[a] = Big(a)\n\
+         impl Hold[Big[a]] { fn hold_v(x) { 1 } }\n\
+         type Seed = Seed(Int)\n\
+         impl Hold[Seed] where S90[Seed] { fn hold_v(x) { 1 } }\n\
+         fn anchor() -> Int { 0 }\n",
+    );
+
+    let mut runs = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let front = driver::load("unmet_order.ker", &src, &driver::no_loader);
+        let mut checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+
+        let anchor_def = checked.resolved.defs.iter().find(|d| d.name == "anchor").unwrap().id;
+        let hold_tr = checked.resolved.traits.iter().find(|t| t.name == "Hold").unwrap().id;
+        let seed_tid = checked.resolved.types.iter().find(|ti| ti.name == "Seed").unwrap().id;
+        let big_tid = checked.resolved.types.iter().find(|ti| ti.name == "Big").unwrap().id;
+        let seed_imp = checked
+            .resolved
+            .impls
+            .iter()
+            .find(|imp| {
+                imp.trait_id == Some(hold_tr)
+                    && matches!(
+                        checked.typed.impl_heads.get(&imp.id).map(|sc| &sc.ty),
+                        Some(Ty::Con(TyCon::Adt(tid), _)) if *tid == seed_tid
+                    )
+            })
+            .unwrap()
+            .id;
+        let big_imp = checked
+            .resolved
+            .impls
+            .iter()
+            .find(|imp| {
+                imp.trait_id == Some(hold_tr)
+                    && matches!(
+                        checked.typed.impl_heads.get(&imp.id).map(|sc| &sc.ty),
+                        Some(Ty::Con(TyCon::Adt(tid), _)) if *tid == big_tid
+                    )
+            })
+            .unwrap()
+            .id;
+
+        // Heavy transient search entry.
+        checked.typed.proofs.insert(
+            (NodeId(900_000), UseAt::Expr),
+            SiteProof {
+                def: Some(anchor_def),
+                default: None,
+                steps: vec![ProofStep {
+                    tr: hold_tr,
+                    by: By::Impl(seed_imp, Ty::Con(TyCon::Adt(seed_tid), vec![])),
+                    role: Role::Dict,
+                    reach: Reach::Root,
+                }],
+            },
+        );
+        // Distinct large-key entries kept live in `marked_cache`.
+        for k in 0..40usize {
+            let mut inner = Ty::Tuple(vec![Ty::int(); 12]);
+            for _ in 0..3 {
+                inner = Ty::Tuple(vec![inner.clone(), inner]);
+            }
+            let big_ty = Ty::Con(
+                TyCon::Adt(big_tid),
+                vec![Ty::Tuple(vec![inner, Ty::Tuple(vec![Ty::int(); k + 1])])],
+            );
+            checked.typed.proofs.insert(
+                (NodeId(900_001 + k as u32), UseAt::Expr),
+                SiteProof {
+                    def: Some(anchor_def),
+                    default: None,
+                    steps: vec![ProofStep {
+                        tr: hold_tr,
+                        by: By::Impl(big_imp, big_ty),
+                        role: Role::Dict,
+                        reach: Reach::Root,
+                    }],
+                },
+            );
+        }
+
+        let (res, run) = termination::check_with_units(
+            &checked.resolved,
+            &checked.typed,
+            &checked.sources,
+            true,
+        );
+        assert!(res.is_accepted(), "{res:?}");
+        runs.push((run.used, run.peak));
+    }
+    let first = runs[0];
+    assert!(
+        runs.iter().all(|&r| r == first),
+        "expected equal units and peak bytes across ten runs, got {runs:?}"
+    );
 }
 
 #[test]
@@ -16573,6 +16867,88 @@ fn use_bad(k: () -> Int) -> Int { run(k) }
 }
 
 #[test]
+fn impl_index_candidates_preserve_written_order() {
+    use ker::infer::Instance;
+    use ker::types::{Ty, TyCon};
+
+    let src = "\
+trait Tag[a] { total fn tag(x: a) -> Int }
+type Boxed[a] = Boxed(a)
+impl Tag[Boxed[Int]] { fn tag(x) { 1 } }
+impl Tag[(Int, Int)] { fn tag(x) { 2 } }
+impl Tag[Boxed[String]] { fn tag(x) { 3 } }
+impl Tag[(String, String)] { fn tag(x) { 4 } }
+impl Tag[Bool] { fn tag(x) { 5 } }
+fn main() -> Int { 0 }
+";
+    let front = driver::load("cand_impl_order.ker", src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let tag_tr = checked.resolved.traits.iter().find(|t| t.name == "Tag").unwrap().id;
+    let boxed_tid = checked.resolved.types.iter().find(|ti| ti.name == "Boxed").unwrap().id;
+    let tag_impls: Vec<_> = checked
+        .resolved
+        .impls
+        .iter()
+        .filter(|imp| imp.trait_id == Some(tag_tr))
+        .map(|imp| imp.id)
+        .collect();
+    assert_eq!(tag_impls.len(), 5);
+    let [imp_boxed_int, imp_tup_int, imp_boxed_str, imp_tup_str, imp_bool] =
+        [tag_impls[0], tag_impls[1], tag_impls[2], tag_impls[3], tag_impls[4]];
+
+    // Constructor lookup merges constructor and wildcard buckets in written order.
+    let boxed_cands =
+        checked.typed.impl_candidates(tag_tr, &Ty::Con(TyCon::Adt(boxed_tid), vec![Ty::int()]));
+    assert_eq!(boxed_cands, vec![imp_boxed_int, imp_tup_int, imp_boxed_str, imp_tup_str]);
+
+    // Wildcard lookup preserves written order.
+    let tup_cands = checked.typed.impl_candidates(tag_tr, &Ty::Tuple(vec![Ty::int(), Ty::int()]));
+    assert_eq!(tup_cands, vec![imp_tup_int, imp_tup_str]);
+
+    // Error lookup returns all impls of the trait in written order.
+    let err_cands = checked.typed.impl_candidates(tag_tr, &Ty::Error);
+    assert_eq!(err_cands, vec![imp_boxed_int, imp_tup_int, imp_boxed_str, imp_tup_str, imp_bool]);
+
+    // `instance_for` selects the first matching impl in written order when
+    // multiple heads fit `Boxed[Error]`.
+    let first_boxed = checked.typed.instance_for(
+        &checked.resolved,
+        tag_tr,
+        &Ty::Con(TyCon::Adt(boxed_tid), vec![Ty::Error]),
+    );
+    assert!(
+        matches!(first_boxed, Some(Instance::Impl(id, _)) if id == imp_boxed_int),
+        "expected first written Boxed impl {imp_boxed_int:?}, got {first_boxed:?}"
+    );
+
+    // When two impls overlap (coherence rejects the program), the first
+    // written impl still decides whether the termination pass objects.
+    let overlap_src = "\
+trait Run[a] { total fn run(x: a) -> Int }
+type Boxed[a] = Boxed(a)
+impl Run[Boxed[total () -> Int]] { fn run(x) { 1 } }
+impl Run[Boxed[a]] { fn run(x) { 1 } }
+fn go(f: () -> Int) -> Int { run(Boxed(f)) }
+";
+    let overlap_front = driver::load("overlap_order.ker", overlap_src, &driver::no_loader);
+    let overlap_checked = driver::check_labels_off(overlap_front);
+    assert!(!overlap_checked.ok(), "expected coherence error on overlapping impls");
+    let overlap_res = termination::check(
+        &overlap_checked.resolved,
+        &overlap_checked.typed,
+        &overlap_checked.sources,
+        true,
+    );
+    assert_eq!(
+        overlap_res.objections.iter().map(|o| o.owner_name()).collect::<Vec<_>>(),
+        vec!["go"],
+        "expected first written marked impl to trigger objection on `go`, got {overlap_res:?}"
+    );
+}
+
+#[test]
 fn byte_and_unit_counts_are_repeatable_across_runs() {
     // Env shape near a hash-table resize threshold with repeated local closures
     // inserting and removing parameters from `BodyWalker::env`.
@@ -17460,4 +17836,554 @@ fn same(a, b) { assert a == b; 1 }
     let (_, res) = check_labels_off(src);
     assert!(res.objections.is_empty(), "{res:?}");
     assert_eq!(res.unsupported, vec![Unsupported::new("derived_fn_instance", 6)]);
+}
+
+#[test]
+fn derived_var_adt_sort_allocates_no_scratch_buffer() {
+    use ker::alloc_meter::Count;
+    use ker::termination::goals::GoalState;
+    use ker::types::{Ty, TyCon};
+
+    // Covers 1,024, 1,025, and 1,026 distinct generic data types reached
+    // behind a derived `Show` goal (crossing the 4 KiB stack threshold for
+    // `Vec<TypeId>`). One hundred plain types keep payload tables past 1,024
+    // so only `reached_var_adts` crosses 1,024 -> 1,025 -> 1,026; sorting in
+    // place keeps the requested-byte delta smooth with no 4 KiB jump.
+    let mut src = String::from(
+        "trait Mark[a] { total fn mark(x: a) -> Int }\n\
+         impl Mark[() -> Int] { fn mark(f) { 1 } }\n",
+    );
+    for i in 0..1026 {
+        src.push_str(&format!("type A{i:04}[a] = A{i:04}(a)\n"));
+    }
+    for i in 0..100 {
+        src.push_str(&format!("type P{i:02}[a] = P{i:02}(a)\n"));
+    }
+    src.push_str("fn main() -> Int { 0 }\n");
+
+    let front = driver::load("var_adt_sort.ker", &src, &driver::no_loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let show_tr = checked.resolved.trait_named("Show").unwrap();
+    let mut tids = Vec::with_capacity(1026);
+    for i in 0..1026 {
+        let name = format!("A{i:04}");
+        let tid = checked.resolved.types.iter().find(|ti| ti.name == name).unwrap().id;
+        tids.push(tid);
+    }
+    let mut plain_tids = Vec::with_capacity(100);
+    for i in 0..100 {
+        let name = format!("P{i:02}");
+        let tid = checked.resolved.types.iter().find(|ti| ti.name == name).unwrap().id;
+        plain_tids.push(tid);
+    }
+
+    let measure = |distinct: usize| -> u64 {
+        let mut elems = Vec::with_capacity(1400);
+        for &tid in &tids[..distinct] {
+            elems.push(Ty::Con(TyCon::Adt(tid), vec![Ty::Rigid(0)]));
+        }
+        for _ in 0..100 {
+            elems.push(Ty::Rigid(0));
+        }
+        for &ptid in &plain_tids {
+            elems.push(Ty::Con(TyCon::Adt(ptid), vec![Ty::int()]));
+        }
+        while elems.len() < 1400 {
+            elems.push(Ty::Con(TyCon::Adt(tids[0]), vec![Ty::Rigid(0)]));
+        }
+        let ty = Ty::Tuple(elems);
+        let mut state = GoalState::new(&checked.resolved, &checked.typed);
+        let meter = Count::begin();
+        let res = state.may_run_marked(&checked.resolved, &checked.typed, show_tr, &ty);
+        let req = meter.requested();
+        drop(meter);
+        assert_eq!(res, Ok(false));
+        req
+    };
+
+    let req_1024 = measure(1024);
+    let req_1025 = measure(1025);
+    let req_1026 = measure(1026);
+    let delta_1025 = req_1025.saturating_sub(req_1024);
+    let delta_1026 = req_1026.saturating_sub(req_1025);
+    assert!(
+        delta_1025.abs_diff(delta_1026) < 2048,
+        "expected no heap scratch jump at 1025 types: req_1024={req_1024}, req_1025={req_1025} (+{delta_1025}), req_1026={req_1026} (+{delta_1026})"
+    );
+}
+
+#[test]
+fn contracts_not_walked_sorts_in_place_and_orders_equal_lines() {
+    use std::collections::HashSet;
+    use ker::alloc_meter::Count;
+    use ker::infer::LoopOwner;
+    use ker::termination::Unsupported;
+
+    // Covers 182 unwalked reports: 180 local functions (above the 170-entry
+    // 4 KiB stack threshold for `Vec<Unsupported>`) plus one contract and one
+    // type invariant on line 1 across two modules.
+    let lib_src = "pub struct S { n: Int } invariant n > 0\n";
+    let mut main_src = String::from("fn top(x: Int) -> Int requires x > 0 { x }\nuse lib\nfn host(x: Int) -> Int {\n");
+    for i in 0..180 {
+        main_src.push_str(&format!("  fn l{i:03}(y: Int) -> Int requires y > 0 {{ y }}\n"));
+    }
+    main_src.push_str("  x\n}\n");
+
+    let loader = driver::memory_loader(vec![("lib.ker".to_string(), lib_src.to_string())]);
+    let front = driver::load("main.ker", &main_src, &loader);
+    let checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let r = &checked.resolved;
+    let top_def = r.defs.iter().find(|d| d.name == "top").expect("top def").id;
+    let mut visited: HashSet<LoopOwner> = HashSet::new();
+    visited.insert(LoopOwner::Def(top_def));
+    for &binder in r.local_fns.keys() {
+        visited.insert(LoopOwner::LocalFn(binder));
+    }
+
+    for m in &r.modules {
+        let _ = checked.sources.get(m.source).line(0);
+    }
+
+    let meter = Count::begin();
+    let out = termination::contracts_not_walked(r, &checked.sources, &visited);
+    let peak = meter.peak();
+    drop(meter);
+
+    assert_eq!(out.len(), 182);
+    assert_eq!(
+        &out[..2],
+        &[
+            Unsupported::new("contract_not_walked", 1),
+            Unsupported::new("invariant_not_walked", 1),
+        ]
+    );
+    let vec_bytes = (out.capacity() * std::mem::size_of::<Unsupported>()) as u64;
+    let sort_scratch = (out.len() * std::mem::size_of::<Unsupported>()) as u64;
+    assert!(
+        peak < vec_bytes + sort_scratch / 2,
+        "expected in-place sort without a {sort_scratch}-byte scratch buffer (vec={vec_bytes}), got peak={peak}"
+    );
+}
+
+#[test]
+fn contracts_not_walked_local_fn_order_keeps_peak_equal_across_runs() {
+    use std::collections::{HashMap, HashSet};
+    use ker::alloc_meter::Count;
+    use ker::infer::LoopOwner;
+
+    // Two local functions whose enclosing functions differ in contract count:
+    // one inside a large-contract host with no unwalked contracts of its own,
+    // and one inside a contract-free host with unwalked contracts. Ordering
+    // `r.local_fns` entries before calling `Resolved::local_fn` keeps peak
+    // live bytes equal across ten fresh map hashers.
+    let mut src = String::from("fn big_host(x: Int) -> Int\n");
+    for _ in 0..80 {
+        src.push_str("  requires x >= 0\n");
+    }
+    src.push_str("{\n  fn big_local(y: Int) -> Int { y }\n  big_local(x)\n}\n");
+    src.push_str("fn rep_host(x: Int) -> Int {\n  fn rep_local(y: Int) -> Int\n");
+    for _ in 0..20 {
+        src.push_str("    requires y >= 0\n");
+    }
+    src.push_str("  { y }\n  rep_local(x)\n}\n");
+
+    let front = driver::load("local_fn_peak.ker", &src, &driver::no_loader);
+    let mut checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+    assert_eq!(checked.resolved.local_fns.len(), 2);
+
+    let mut visited: HashSet<LoopOwner> = HashSet::new();
+    for &binder in checked.resolved.local_fns.keys() {
+        visited.insert(LoopOwner::LocalFn(binder));
+    }
+
+    let entries: Vec<_> =
+        checked.resolved.local_fns.iter().map(|(&b, &d)| (b, d)).collect();
+    let mut peaks = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let rebuilt: HashMap<_, _> = entries.iter().copied().collect();
+        checked.resolved.local_fns = rebuilt;
+        let meter = Count::begin();
+        let out = termination::contracts_not_walked(&checked.resolved, &checked.sources, &visited);
+        let peak = meter.peak();
+        drop(meter);
+        assert_eq!(out.len(), 20);
+        peaks.push(peak);
+    }
+    let first = peaks[0];
+    assert!(
+        peaks.iter().all(|&p| p == first),
+        "expected equal peak bytes across ten map orders, got {peaks:?}"
+    );
+}
+
+#[test]
+fn any_diverge_label_in_typed_byte_counts_are_independent_of_map_order() {
+    use std::collections::HashMap;
+    use std::hash::Hash;
+    use ker::ast::NodeId;
+    use ker::ids::{DefId, ImplId, TraitId, TypeId};
+    use ker::infer::{
+        By, ProofStep, Reach, Role, SiteProof, Typed, WhereKey, WrittenBound, WrittenKey,
+        WrittenMethod, WrittenRow, WrittenTy,
+    };
+    use ker::resolve::UseAt;
+    use ker::span::Span;
+    use ker::termination::Unsupported;
+    use ker::types::{Scheme, Ty, DIVERGE};
+
+    fn scheme(ty: Ty) -> Scheme {
+        Scheme { kinds: vec![], names: vec![], ty, bounds: vec![], preds: vec![] }
+    }
+    fn wrow(ty: Ty) -> WrittenRow {
+        WrittenRow { labels: vec![], has_diverge: false, tail: Some(ty) }
+    }
+    fn wbound(ty: Ty) -> WrittenBound {
+        WrittenBound {
+            tr: TraitId(0),
+            ty,
+            written: WrittenTy::Infer,
+            span: Span::DUMMY,
+            equations: vec![],
+        }
+    }
+    fn wmethod(ty: Ty) -> WrittenMethod {
+        WrittenMethod {
+            params: vec![],
+            ret: WrittenTy::Opaque(ty),
+            row: None,
+            is_total: false,
+        }
+    }
+    fn proof(ty: Ty) -> SiteProof {
+        SiteProof {
+            def: None,
+            default: None,
+            steps: vec![ProofStep {
+                tr: TraitId(0),
+                by: By::Index(ty),
+                role: Role::Dict,
+                reach: Reach::Root,
+            }],
+        }
+    }
+    fn seed_and_rebuild<K: Eq + Hash + Clone, V: Clone>(
+        map: &mut HashMap<K, V>,
+        mut mk_key: impl FnMut(u32) -> K,
+        mut mk_val: impl FnMut(Ty) -> V,
+        init: bool,
+    ) {
+        if init {
+            let div_ty = Ty::RowExt(DIVERGE.into(), vec![], Box::new(Ty::RowEmpty));
+            map.insert(mk_key(0), mk_val(div_ty));
+            for k in 1..=12u32 {
+                let ty = Ty::Tuple(vec![Ty::int(); 16 * k as usize]);
+                map.insert(mk_key(k), mk_val(ty));
+            }
+        }
+        let entries: Vec<_> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        *map = entries.into_iter().collect();
+    }
+
+    // Table covering all twenty allocating map scans in `any_diverge_label_in_typed`.
+    // Each entry places one `Diverge` label and twelve unequal-size non-label entries
+    // in that map alone, leaving all earlier maps free of `Diverge`.
+    type MapUpdater = fn(&mut Typed, bool);
+    let cases: [(&str, MapUpdater); 20] = [
+        ("schemes", |t, init| seed_and_rebuild(&mut t.schemes, |k| DefId(u32::MAX - k), scheme, init)),
+        ("prop_collections", |t, init| seed_and_rebuild(&mut t.prop_collections, |k| DefId(u32::MAX - k), |ty| vec![ty], init)),
+        ("local_fn_schemes", |t, init| seed_and_rebuild(&mut t.local_fn_schemes, |k| NodeId(u32::MAX - k), scheme, init)),
+        ("generic_vars", |t, init| seed_and_rebuild(&mut t.generic_vars, |k| DefId(u32::MAX - k), |ty| vec![ty], init)),
+        ("default_generic_vars", |t, init| seed_and_rebuild(&mut t.default_generic_vars, |k| (TraitId(u32::MAX), k), |ty| vec![ty], init)),
+        ("invariant_vars", |t, init| seed_and_rebuild(&mut t.invariant_vars, |k| TypeId(u32::MAX - k), |ty| vec![ty], init)),
+        ("fn_rows", |t, init| seed_and_rebuild(&mut t.fn_rows, |k| DefId(u32::MAX - k), |ty| ty, init)),
+        ("written_types", |t, init| seed_and_rebuild(&mut t.written_types, |k| WrittenKey::FnRet(NodeId(u32::MAX - k)), WrittenTy::Opaque, init)),
+        ("written_rows", |t, init| seed_and_rebuild(&mut t.written_rows, |k| WrittenKey::FnRow(NodeId(u32::MAX - k)), wrow, init)),
+        ("written_where", |t, init| seed_and_rebuild(&mut t.written_where, |k| WhereKey::Fn(NodeId(u32::MAX - k)), |ty| vec![wbound(ty)], init)),
+        ("written_methods", |t, init| seed_and_rebuild(&mut t.written_methods, |k| (TraitId(u32::MAX), k), wmethod, init)),
+        ("written_impl_heads", |t, init| seed_and_rebuild(&mut t.written_impl_heads, |k| ImplId(u32::MAX - k), WrittenTy::Opaque, init)),
+        ("written_impl_assoc", |t, init| seed_and_rebuild(&mut t.written_impl_assoc, |k| (ImplId(u32::MAX), format!("k{k}")), WrittenTy::Opaque, init)),
+        ("extra_inst_args", |t, init| seed_and_rebuild(&mut t.extra_inst_args, |k| NodeId(u32::MAX - k), |ty| vec![ty], init)),
+        ("local_insts", |t, init| seed_and_rebuild(&mut t.local_insts, |k| NodeId(u32::MAX - k), |ty| vec![ty], init)),
+        ("for_items", |t, init| seed_and_rebuild(&mut t.for_items, |k| NodeId(u32::MAX - k), |ty| ty, init)),
+        ("method_schemes", |t, init| seed_and_rebuild(&mut t.method_schemes, |k| (TraitId(u32::MAX), k), scheme, init)),
+        ("impl_heads", |t, init| seed_and_rebuild(&mut t.impl_heads, |k| ImplId(u32::MAX - k), scheme, init)),
+        ("throw_conversions", |t, init| seed_and_rebuild(&mut t.throw_conversions, |k| NodeId(u32::MAX - k), |ty| vec![ty], init)),
+        ("proofs", |t, init| seed_and_rebuild(&mut t.proofs, |k| (NodeId(u32::MAX - k), UseAt::Expr), proof, init)),
+    ];
+
+    let src = "fn main() -> Int { 0 }\n";
+    for (name, update_map) in cases {
+        let front = driver::load("div_order.ker", src, &driver::no_loader);
+        let mut checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{name}: {}", checked.render());
+
+        let mut runs = Vec::with_capacity(10);
+        for i in 0..10 {
+            update_map(&mut checked.typed, i == 0);
+            let (res, run) = termination::check_with_units(
+                &checked.resolved,
+                &checked.typed,
+                &checked.sources,
+                true,
+            );
+            assert_eq!(
+                res.unsupported,
+                vec![Unsupported::new("leftover_diverge", 0)],
+                "{name}: expected leftover_diverge"
+            );
+            runs.push((run.used, run.requested, run.peak));
+        }
+        let first = runs[0];
+        assert!(
+            runs.iter().all(|&r| r == first),
+            "{name}: expected equal counts across ten map orders, got {runs:?}"
+        );
+    }
+}
+
+#[test]
+fn check_proof_nets_unmet_entries_order_by_owner_across_definition_orders() {
+    use ker::alloc_meter::Count;
+    use ker::ast::Stmt;
+    use ker::infer::{By, ProofStep, Reach, Role, SiteProof};
+    use ker::resolve::UseAt;
+    use ker::termination::goals::{check_proof_nets, GoalState};
+    use ker::types::{Ty, TyCon};
+
+    // Placing `a_fn` before or after `z_fn` flips their parser `NodeId` order
+    // while keeping `proof_owner_order_key` order (`a_fn` before `z_fn`).
+    // Sorting unmet proofs by owner first runs `a_fn`'s heavy transient search
+    // before `z_fn`'s large retained cache entries in both definition orders,
+    // keeping peak live bytes equal.
+    let mut hdr = String::from(
+        "trait Mark[a] { total fn mark(x: a) -> Int }\n\
+         impl Mark[() -> Int] { fn mark(f) { 1 } }\n\
+         trait S0[a] { total fn s0(x: a) -> Int }\n",
+    );
+    for i in 1..=90 {
+        hdr.push_str(&format!(
+            "trait S{i}[a] : S{}[a] {{ total fn s{i}(x: a) -> Int }}\n",
+            i - 1
+        ));
+    }
+    hdr.push_str(
+        "trait Hold[a] { total fn hold_v(x: a) -> Int }\n\
+         type Big[a] = Big(a)\n\
+         impl Hold[Big[a]] { fn hold_v(x) { 1 } }\n\
+         type Seed = Seed(Int)\n\
+         impl Hold[Seed] where S90[Seed] { fn hold_v(x) { 1 } }\n",
+    );
+    let fn_a = "fn a_fn() -> Int {\n  let a0 = 0\n  a0\n}\n";
+    let mut fn_z = String::from("fn z_fn() -> Int {\n");
+    for k in 0..40 {
+        fn_z.push_str(&format!("  let z{k} = {k}\n"));
+    }
+    fn_z.push_str("  z0\n}\n");
+
+    let run_order = |src: &str| -> (u32, u32, u64) {
+        let front = driver::load("unmet_owner_order.ker", src, &driver::no_loader);
+        let mut checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+
+        let a_def = checked.resolved.defs.iter().find(|d| d.name == "a_fn").unwrap().id;
+        let z_def = checked.resolved.defs.iter().find(|d| d.name == "z_fn").unwrap().id;
+        let let_ids = |def_id| -> Vec<ker::ast::NodeId> {
+            checked
+                .resolved
+                .fn_decl(def_id)
+                .unwrap()
+                .body
+                .stmts
+                .iter()
+                .filter_map(|s| match s {
+                    Stmt::Let { pat, .. } => Some(pat.id),
+                    _ => None,
+                })
+                .collect()
+        };
+        let a_id = let_ids(a_def)[0];
+        let z_ids = let_ids(z_def);
+        assert_eq!(z_ids.len(), 40);
+
+        let hold_tr = checked.resolved.traits.iter().find(|t| t.name == "Hold").unwrap().id;
+        let seed_tid = checked.resolved.types.iter().find(|ti| ti.name == "Seed").unwrap().id;
+        let big_tid = checked.resolved.types.iter().find(|ti| ti.name == "Big").unwrap().id;
+        let find_imp = |tid| {
+            checked
+                .resolved
+                .impls
+                .iter()
+                .find(|imp| {
+                    imp.trait_id == Some(hold_tr)
+                        && matches!(
+                            checked.typed.impl_heads.get(&imp.id).map(|sc| &sc.ty),
+                            Some(Ty::Con(TyCon::Adt(t), _)) if *t == tid
+                        )
+                })
+                .unwrap()
+                .id
+        };
+        let seed_imp = find_imp(seed_tid);
+        let big_imp = find_imp(big_tid);
+
+        checked.typed.proofs.clear();
+        checked.typed.proofs.insert(
+            (a_id, UseAt::Expr),
+            SiteProof {
+                def: Some(a_def),
+                default: None,
+                steps: vec![ProofStep {
+                    tr: hold_tr,
+                    by: By::Impl(seed_imp, Ty::Con(TyCon::Adt(seed_tid), vec![])),
+                    role: Role::Dict,
+                    reach: Reach::Root,
+                }],
+            },
+        );
+        for (k, &zid) in z_ids.iter().enumerate() {
+            let mut inner = Ty::Tuple(vec![Ty::int(); 12]);
+            for _ in 0..3 {
+                inner = Ty::Tuple(vec![inner.clone(), inner]);
+            }
+            let big_ty = Ty::Con(
+                TyCon::Adt(big_tid),
+                vec![Ty::Tuple(vec![inner, Ty::Tuple(vec![Ty::int(); k + 1])])],
+            );
+            checked.typed.proofs.insert(
+                (zid, UseAt::Expr),
+                SiteProof {
+                    def: Some(z_def),
+                    default: None,
+                    steps: vec![ProofStep {
+                        tr: hold_tr,
+                        by: By::Impl(big_imp, big_ty),
+                        role: Role::Dict,
+                        reach: Reach::Root,
+                    }],
+                },
+            );
+        }
+
+        let mut state = GoalState::new(&checked.resolved, &checked.typed);
+        let meter = Count::begin();
+        let res = check_proof_nets(&checked.resolved, &checked.typed, &checked.sources, &mut state);
+        let peak = meter.peak();
+        drop(meter);
+        assert_eq!(res, Ok(Vec::new()));
+        (a_id.0, z_ids[0].0, peak)
+    };
+
+    let (a_first_a, a_first_z, peak_az) = run_order(&format!("{hdr}{fn_a}{fn_z}"));
+    let (z_first_a, z_first_z, peak_za) = run_order(&format!("{hdr}{fn_z}{fn_a}"));
+    assert!(a_first_a < a_first_z && z_first_z < z_first_a);
+    assert_eq!(
+        peak_az, peak_za,
+        "expected equal peak bytes across definition orders: az={peak_az}, za={peak_za}"
+    );
+}
+
+#[test]
+fn check_proof_nets_met_entry_stops_after_first_report() {
+    use std::collections::HashSet;
+    use ker::ast::NodeId;
+    use ker::infer::{By, ProofStep, Reach, Role, SiteProof};
+    use ker::resolve::UseAt;
+    use ker::termination::goals::{check_proof_nets, GoalState, MetProof};
+    use ker::termination::graph::Budget;
+    use ker::termination::Unsupported;
+    use ker::types::{Ty, TyCon};
+
+    // Once one recorded impl proof for a met entry produces a report,
+    // `check_proof_nets` stops checking later proofs on that entry and spends
+    // zero budget units on a trailing non-root reachability query.
+    let mut src = String::from(
+        "trait Mark[a] { total fn mark(x: a) -> Int }\n\
+         impl Mark[() -> Int] { fn mark(f) { 1 } }\n\
+         trait C0[a] { total fn c0(x: a) -> Int }\n",
+    );
+    for i in 1..=12 {
+        src.push_str(&format!(
+            "trait C{i}[a] : C{}[a] {{ total fn c{i}(x: a) -> Int }}\n",
+            i - 1
+        ));
+    }
+    src.push_str(
+        "trait Pass[a] { total fn pass(x: a) -> a }\n\
+         type D[a] = D(a)\n\
+         impl Pass[D[a]] where C12[D[a]] { fn pass(x) { x } }\n\
+         fn go() -> Int { 0 }\n",
+    );
+
+    let front = driver::load("met_entry_break.ker", &src, &driver::no_loader);
+    let mut checked = driver::check_labels_off(front);
+    assert!(checked.ok(), "{}", checked.render());
+
+    let go_def_info = checked.resolved.defs.iter().find(|d| d.name == "go").unwrap();
+    let go_def = go_def_info.id;
+    let go_source = go_def_info.source;
+    let go_span = go_def_info.span;
+    let go_line = checked.sources.get(go_source).line(go_span.start);
+
+    let pass_tr = checked.resolved.traits.iter().find(|t| t.name == "Pass").unwrap().id;
+    let d_tid = checked.resolved.types.iter().find(|ti| ti.name == "D").unwrap().id;
+    let d_imp = checked
+        .resolved
+        .impls
+        .iter()
+        .find(|imp| {
+            imp.trait_id == Some(pass_tr)
+                && matches!(
+                    checked.typed.impl_heads.get(&imp.id).map(|sc| &sc.ty),
+                    Some(Ty::Con(TyCon::Adt(t), _)) if *t == d_tid
+                )
+        })
+        .unwrap()
+        .id;
+    let fn_ty = Ty::Fn(vec![], Box::new(Ty::int()), Box::new(Ty::RowEmpty));
+    let carrying_d = Ty::Con(TyCon::Adt(d_tid), vec![fn_ty]);
+    let site_key = (NodeId(900_000), UseAt::Expr);
+
+    checked.typed.proofs.clear();
+    checked.typed.proofs.insert(
+        site_key,
+        SiteProof {
+            def: Some(go_def),
+            default: None,
+            steps: vec![
+                ProofStep {
+                    tr: pass_tr,
+                    by: By::Impl(d_imp, carrying_d.clone()),
+                    role: Role::Dict,
+                    reach: Reach::Root,
+                },
+                ProofStep {
+                    tr: pass_tr,
+                    by: By::Impl(d_imp, carrying_d),
+                    role: Role::Dict,
+                    reach: Reach::Bound,
+                },
+            ],
+        },
+    );
+
+    let budget = Budget::new(1000);
+    let mut state = GoalState::with_budget(&checked.resolved, &checked.typed, budget.clone());
+    state.met_proofs.insert(
+        site_key,
+        MetProof { linked: HashSet::new(), source: go_source, span: go_span },
+    );
+
+    let res = check_proof_nets(&checked.resolved, &checked.typed, &checked.sources, &mut state);
+    assert_eq!(res, Ok(vec![Unsupported::new("derived_fn_instance", go_line)]));
+    assert_eq!(
+        budget.used(),
+        0,
+        "expected no reachability units spent after the first report, got {}",
+        budget.used()
+    );
 }

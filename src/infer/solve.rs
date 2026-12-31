@@ -373,7 +373,7 @@ impl Typed {
                             w.step(self.decls(r), &n, Step::Over);
                             continue;
                         }
-                    } else if !at_root && self.matching_head(r, field_tr, &n.ty).is_some() {
+                    } else if !at_root && self.matching_head(field_tr, &n.ty).is_some() {
                         if !sel.subs.contains(&(field_tr, n.ty.clone())) {
                             sel.subs.push((field_tr, n.ty.clone()));
                         }
@@ -1074,9 +1074,8 @@ impl<'r> Infer<'r> {
     /// `()`, as it is for the code that runs ([`Typed::explicit_instance`]).
     /// Each parameter of a head that has an error is an error.
     fn matching_impl(&mut self, tr: TraitId, t: &Ty, improve: bool) -> Result<Option<(ImplId, Vec<Ty>)>, ()> {
-        let r = self.r;
         let z = self.s.zonk(t);
-        if let Some((imp, m)) = self.out.matching_head(r, tr, &z) {
+        if let Some((imp, m)) = self.out.matching_head(tr, &z) {
             let head = &self.out.impl_heads[&imp];
             let (kinds, head_ty) = (head.kinds.clone(), head.ty.clone());
             if head_ty.has_error() {
@@ -1344,7 +1343,7 @@ impl<'r> Infer<'r> {
                         if let Some(top) = path.last_mut() {
                             top.ok = false;
                         }
-                        if let (Some(s), Some((i, _))) = (w.site, self.out.matching_head(self.r, w.tr, &key.1)) {
+                        if let (Some(s), Some((i, _))) = (w.site, self.out.matching_head(w.tr, &key.1)) {
                             log.push(ProofStep { tr: w.tr, by: By::Impl(i, key.1), role: s.role, reach: s.reach });
                         }
                         continue;
