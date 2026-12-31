@@ -748,6 +748,34 @@ fn hole_fill_offers_same_candidates_when_copy_name_exists() {
 }
 
 #[test]
+fn hole_fill_offers_same_candidates_when_names_start_with_the_copy_stem() {
+    // `kerd_fill_0` in the text makes the stem `kerd_fill_1`; the name
+    // `kerd_fill_10_0` starts with that stem but not with `kerd_fill_1_`.
+    let with_taken =
+        "fn kerd_fill_0() -> Int { 0 }\nfn kerd_fill_10_0() -> Int { 1 }\nfn f(x: Int) -> Int { ?h }\n";
+    let with_other =
+        "fn kerd_film_0() -> Int { 0 }\nfn kerd_film_10_0() -> Int { 1 }\nfn f(x: Int) -> Int { ?h }\n";
+    let fill_titles = |uri: &str, text: &str| -> Vec<String> {
+        let mut srv = server(None);
+        srv.handle(open(uri, 1, text));
+        actions(&mut srv, 72, uri, text)
+            .into_iter()
+            .map(|a| s(&a, "title").to_string())
+            .filter(|t| t.starts_with("Fill ?h"))
+            .collect()
+    };
+    let mut got: Vec<String> = fill_titles("file:///v12/fill_stem_taken.ker", with_taken)
+        .into_iter()
+        .map(|t| t.replace("kerd_fill_", "kerd_film_"))
+        .collect();
+    let mut want = fill_titles("file:///v12/fill_stem_other.ker", with_other);
+    assert!(want.iter().any(|t| t == "Fill ?h with `x` : Int"), "{want:?}");
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+}
+
+#[test]
 fn normalized_file_uris_update_workspace_folders_and_package_mode() {
     let t = Temp::new("uri-norm");
     // Part A: package-mode file opened through a `..` URI segment.
