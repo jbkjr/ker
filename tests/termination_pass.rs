@@ -20485,3 +20485,207 @@ total fn run() -> Int ! { Tag[(A, () -> Int)], Tag[(B, total () -> Int)], Tag[(C
     assert!(res_obj.unsupported.is_empty(), "unexpected unsupported: {:?}", res_obj.unsupported);
     assert_eq!(owner_names(&res_obj), vec!["run".to_string()]);
 }
+
+#[test]
+fn written_record_field_order_pays_equal_units() {
+    let measure = |row_rev: bool, written_rev: bool| -> u64 {
+        let r0 = if row_rev { "{ c: Int, b: Int, a: Int }" } else { "{ a: Int, b: Int, c: Int }" };
+        let r1 = if row_rev { "{ c: Int, b: Int, a: Bool }" } else { "{ a: Bool, b: Int, c: Int }" };
+        let w0 = if written_rev { "{ c: Int, b: _, a: Int }" } else { "{ a: Int, b: _, c: Int }" };
+        let src = format!(
+            "effect BoxRec[x] {{ box_op(v: x) -> Int }}\n\
+             trait Run[x] {{ fn run(g: () -> Int ! {{ BoxRec[{r0}], BoxRec[{r1}] }}) -> Int }}\n\
+             impl Run[Int] {{ fn run(g: () -> Int ! {{ BoxRec[{w0}], BoxRec[{r1}] }}) -> Int {{ 0 }} }}\n"
+        );
+        let front = driver::load("rec_field_order.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "row_rev={row_rev} written_rev={written_rev}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "row_rev={row_rev} written_rev={written_rev}: {res:?}");
+        run.used
+    };
+
+    let u_fwd_fwd = measure(false, false);
+    let u_fwd_rev = measure(false, true);
+    let u_rev_fwd = measure(true, false);
+    let u_rev_rev = measure(true, true);
+    assert_eq!(
+        u_fwd_fwd, u_fwd_rev,
+        "written record field order changed units: fwd={u_fwd_fwd}, rev={u_fwd_rev}"
+    );
+    assert_eq!(
+        u_fwd_fwd, u_rev_fwd,
+        "row record field order changed units: fwd={u_fwd_fwd}, rev={u_rev_fwd}"
+    );
+    assert_eq!(
+        u_fwd_fwd, u_rev_rev,
+        "both record field orders changed units: fwd={u_fwd_fwd}, both_rev={u_rev_rev}"
+    );
+}
+
+#[test]
+fn written_record_mismatch_does_not_copy_wide_fields() {
+    fn gen(k: usize, width: usize) -> String {
+        let mut src = String::from("effect Tag[x] { tag_op(v: x) -> Int }\n");
+        for i in 0..k {
+            src.push_str(&format!("type K{i} = K{i}\n"));
+        }
+        let wide = vec!["Int"; width].join(", ");
+        let settled: Vec<String> =
+            (0..k).map(|i| format!("Tag[{{ a: K{i}, z: ({wide}) }}]")).collect();
+        let written: Vec<String> = (0..k).map(|i| format!("Tag[{{ a: K{i}, z: _ }}]")).collect();
+        src.push_str(&format!(
+            "trait Run[x] {{\n  fn run(v: x, g: () -> Int ! {{{}}}) -> Int\n}}\n\
+             impl Run[Int] {{\n  fn run(v: Int, g: () -> Int ! {{{}}}) -> Int {{ 0 }}\n}}\n",
+            settled.join(", "),
+            written.join(", "),
+        ));
+        src
+    }
+
+    let measure = |width: usize| -> (u64, u64) {
+        let src = gen(48, width);
+        let front = driver::load("rec_wide_field.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "w={width}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "w={width}: {res:?}");
+        (run.requested, run.type_nodes)
+    };
+
+    let (req_narrow, nodes_narrow) = measure(8);
+    let (req_wide, nodes_wide) = measure(128);
+    let delta_req = req_wide.saturating_sub(req_narrow);
+    let delta_nodes = nodes_wide.saturating_sub(nodes_narrow);
+    assert!(delta_nodes > 0, "expected typed size to grow with width");
+    assert!(
+        delta_req <= 2_500 * delta_nodes,
+        "requested bytes rose faster than typed size: narrow=({req_narrow} B, {nodes_narrow} nodes), wide=({req_wide} B, {nodes_wide} nodes), delta_req={delta_req}, delta_nodes={delta_nodes}"
+    );
+}
+
+#[test]
+fn written_row_arg_matching_pays_for_row_walk() {
+    fn gen(row_len: usize, uses: usize) -> String {
+        let mut src = String::from("effect Wrap[e, x] { wrap_op(f: () -> x ! e) -> x }\n");
+        for i in 0..row_len {
+            src.push_str(&format!("effect E{i:02} {{ ope{i:02}() -> Int }}\n"));
+        }
+        let effs: Vec<String> = (0..row_len).map(|i| format!("E{i:02}")).collect();
+        let row = effs.join(", ");
+        src.push_str(&format!(
+            "fn consumer(f: () -> Int ! {{{row}}}) -> Int {{\n\
+               let p = fn() {{ wrap_op(f) }}\n"
+        ));
+        for i in 0..uses {
+            src.push_str(&format!("  let g{i}: () -> Int ! {{ Wrap[_, _] }} = p\n"));
+        }
+        src.push_str("  0\n}\n");
+        src
+    }
+
+    let measure = |row_len: usize| -> u64 {
+        let src = gen(row_len, 16);
+        let front = driver::load("written_row_arg.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "len={row_len}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "len={row_len}: {res:?}");
+        run.used
+    };
+
+    let u_small = measure(4);
+    let u_large = measure(44);
+    let delta = u_large.saturating_sub(u_small);
+    // Each of the 16 annotated bindings matches `WrittenArg::Row` of length
+    // `row_len`, paying for resolving the written row and walking the settled
+    // row (`2 * row_len`).
+    let min_delta = 16 * 2 * (44 - 4);
+    assert!(
+        delta >= min_delta,
+        "expected units to rise with written row-argument length: small={u_small}, large={u_large}, delta={delta}, min={min_delta}"
+    );
+}
+
+#[test]
+fn written_type_matching_requested_bytes_scale_linearly_with_type_size() {
+    fn nested_tuple(depth: usize, width: usize, leaf: &str) -> String {
+        let tail = vec!["Int"; width - 1].join(", ");
+        let mut s = leaf.to_string();
+        for _ in 0..depth {
+            s = format!("({s}, {tail})");
+        }
+        s
+    }
+
+    let measure = |depth: usize| -> u64 {
+        let settled = nested_tuple(depth, 500, "Int");
+        let written = nested_tuple(depth, 500, "_");
+        let src = format!(
+            "effect Tag[x] {{ tag_op(v: x) -> Int }}\n\
+             fn producer() -> Int ! {{ Tag[{settled}] }} {{ 0 }}\n\
+             fn consumer() -> Int {{\n\
+               let g: () -> Int ! {{ Tag[{written}] }} = producer\n\
+               0\n\
+             }}\n"
+        );
+        let front = driver::load("written_ty_scale.ker", &src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "depth={depth}: {}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "depth={depth}: {res:?}");
+        run.requested
+    };
+
+    let req_n = measure(14);
+    let req_4n = measure(56);
+    assert!(
+        req_4n <= 5 * req_n,
+        "requested bytes at 4n exceeded 5x bytes at n: req_n={req_n}, req_4n={req_4n}"
+    );
+}
+
+#[test]
+fn written_record_with_rest_pays_exact_units() {
+    let exact_src = "\
+effect BoxRec[x] { box_op(v: x) -> Int }
+fn go(g: () -> Int ! { BoxRec[{ a: Int | r }] }) -> Int {
+    let h: () -> Int ! { BoxRec[{ a: Int | r }] } = g
+    0
+}
+";
+    let infer_src = "\
+effect BoxRec[x] { box_op(v: x) -> Int }
+fn go(g: () -> Int ! { BoxRec[{ a: Int | r }] }) -> Int {
+    let h: () -> Int ! { BoxRec[{ a: _ | r }] } = g
+    0
+}
+";
+
+    let measure = |src: &str| -> u64 {
+        let front = driver::load("rec_rest_exact.ker", src, &driver::no_loader);
+        let checked = driver::check_labels_off(front);
+        assert!(checked.ok(), "{}", checked.render());
+        let (res, run) =
+            termination::check_with_units(&checked.resolved, &checked.typed, &checked.sources, true);
+        assert!(res.is_accepted(), "{res:?}");
+        run.used
+    };
+
+    let base_units = measure(exact_src);
+    let infer_units = measure(infer_src);
+    // Exact breakdown of the `WrittenTy::Record` match with `| r` (`{ a: _ | r }`)
+    // against `{ a: Int | r }`:
+    //   1 candidate check + 1 record node + 1 row label (`.a`) + 1 row tail read
+    //   + 1 written field (`a`) + 1 `a: _` match + 1 `zonk_ty_budgeted(r)` node
+    //   + 1 `pay_ty_nodes(rtail)` node = 8 units.
+    assert_eq!(
+        infer_units - base_units,
+        8,
+        "unexpected unit delta for written record with rest: base={base_units}, infer={infer_units}"
+    );
+}

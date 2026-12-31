@@ -1636,17 +1636,29 @@ fn written_ty_matches_ty(
         },
         WrittenTy::Record { fields, rest } => match ty {
             Ty::Record(row) => {
-                let (rlabels, rtail) = row.row_parts();
+                let (rlabels, rtail) = row.row_parts_ref();
                 let mut rmap: BTreeMap<&str, &Ty> = BTreeMap::new();
-                for (label, args) in &rlabels {
+                for (label, args) in rlabels {
                     if !budget.step() {
                         return false;
                     }
-                    if args.len() != 1 || rmap.insert(label.as_str(), &args[0]).is_some() {
+                    if args.len() != 1 || rmap.insert(label, &args[0]).is_some() {
                         return false;
                     }
                 }
+                if !budget.step() {
+                    return false;
+                }
+                let mut wmap: BTreeMap<&str, &WrittenTy> = BTreeMap::new();
                 for (name, wft) in fields {
+                    if !budget.step() {
+                        return false;
+                    }
+                    if wmap.insert(name.as_str(), wft).is_some() {
+                        return false;
+                    }
+                }
+                for (name, wft) in wmap {
                     let key = field_label(name);
                     let Some(ft) = rmap.remove(key.as_str()) else {
                         return false;
@@ -1664,10 +1676,10 @@ fn written_ty_matches_ty(
                         if zw.has_error() {
                             return false;
                         }
-                        if !pay_ty_nodes(&rtail, budget) {
+                        if !pay_ty_nodes(rtail, budget) {
                             return false;
                         }
-                        let mut rem = rtail;
+                        let mut rem = rtail.clone();
                         for (label, ft) in rmap {
                             if !budget.step() || !pay_ty_nodes(ft, budget) {
                                 return false;
