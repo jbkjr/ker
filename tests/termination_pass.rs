@@ -18754,7 +18754,7 @@ impl Pick[Int] { fn pick(x) { while false {}; x } }
         });
         let summaries = HashMap::new();
         let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
-        let way = ex.explain(&PendingWay { obj_index: 0, target: sink, seed, solved });
+        let way = ex.explain(&PendingWay { obj_index: 0, target: sink, seed, solved }).expect("way");
         assert_eq!(way.iter().map(|s| s.word).collect::<Vec<_>>(), vec!["while", "a key"]);
         assert_eq!(way[1].source, SourceId(entry.0));
     }
@@ -18951,7 +18951,7 @@ fn way_considers_every_reason_for_a_repeated_edge() {
     });
     let summaries = HashMap::new();
     let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
-    let way = ex.explain(&PendingWay { obj_index: 0, target: b, seed, solved });
+    let way = ex.explain(&PendingWay { obj_index: 0, target: b, seed, solved }).expect("way");
     assert_eq!(way.len(), 2);
     assert_eq!(way[1].word, "handed over");
 }
@@ -19118,7 +19118,7 @@ fn explainer_charges_unmatched_waiting_sink_entries() {
         let before = budget.used();
         let summaries = HashMap::new();
         let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
-        let way = ex.explain(&PendingWay { obj_index: 0, target, seed, solved });
+        let way = ex.explain(&PendingWay { obj_index: 0, target, seed, solved }).expect("way");
         assert_eq!(way.len(), 3);
         budget.used() - before
     };
@@ -19211,7 +19211,7 @@ fn explainer_charges_unmatched_settled_sinks() {
         let before = budget.used();
         let summaries = HashMap::new();
         let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
-        let way = ex.explain(&PendingWay { obj_index: 0, target, seed, solved });
+        let way = ex.explain(&PendingWay { obj_index: 0, target, seed, solved }).expect("way");
         assert_eq!(way.len(), 3);
         budget.used() - before
     };
@@ -19268,7 +19268,7 @@ fn explainer_charges_step_key_definition_walk() {
         let before = budget.used();
         let summaries = HashMap::new();
         let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
-        let way = ex.explain(&PendingWay { obj_index: 0, target: b, seed, solved });
+        let way = ex.explain(&PendingWay { obj_index: 0, target: b, seed, solved }).expect("way");
         assert_eq!(way.len(), 2);
         budget.used() - before
     };
@@ -19320,7 +19320,7 @@ fn explainer_charges_defs_indexing() {
         let before = budget.used();
         let summaries = HashMap::new();
         let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
-        let way = ex.explain(&PendingWay { obj_index: 0, target: b, seed, solved });
+        let way = ex.explain(&PendingWay { obj_index: 0, target: b, seed, solved }).expect("way");
         assert_eq!(way.len(), 2);
         budget.used() - before
     };
@@ -19397,7 +19397,7 @@ fn explainer_charges_stale_heap_pops() {
         let summaries = HashMap::new();
         let mut ex = Explainer::new(&c.resolved, &c.sources, &summaries, &budget);
         let target = if stop_at_t5 { t5 } else { u1 };
-        let way = ex.explain(&PendingWay { obj_index: 0, target, seed, solved });
+        let way = ex.explain(&PendingWay { obj_index: 0, target, seed, solved }).expect("way");
         assert_eq!(way.len(), if stop_at_t5 { 5 } else { 3 });
         budget.used() - before
     };

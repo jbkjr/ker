@@ -5,7 +5,7 @@
 //! by the judge to the objection's judged target, breaking equal-length ties
 //! from the last step backwards using only program locations and step words.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 use std::rc::Rc;
@@ -45,6 +45,10 @@ pub fn edge_word(why: EdgeWhy, entering: bool) -> &'static str {
         EdgeWhy::Summary(_, _) | EdgeWhy::Through { .. } => if entering { "into" } else { "out of" },
     }
 }
+
+/// Returned when the pass budget is spent during shortest-way search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spent(());
 
 /// One judged objection waiting for its shortest way from `seed` to `target`.
 pub struct PendingWay {
@@ -131,6 +135,11 @@ impl RevCursor {
         }
     }
 
+    /// Whether another expanded step remains to be yielded backwards.
+    fn has_next(&self) -> bool {
+        self.pending.is_some() || !self.stack.is_empty()
+    }
+
     /// Yield the next step backwards and the stack depth right after popping.
     fn next(&mut self, ex: &Explainer<'_>) -> Option<(Step, usize)> {
         if let Some((s, via)) = self.pending.take() {
@@ -169,6 +178,8 @@ pub struct Explainer<'a> {
     sources: &'a SourceMap,
     solved_summaries: &'a HashMap<ValueRef, (Rc<Solved>, CallableId)>,
     budget: &'a Budget,
+    /// Number of unit charges attempted through [`Self::pay`] on this explainer.
+    charges: Cell<u64>,
     /// Definitions sorted by `(source, start, Reverse(end), qualified)` with
     /// each entry carrying `(source, start, end, prefix_max_end, qualified)`,
     /// built lazily on the first equal-length tie comparison.
@@ -196,6 +207,7 @@ impl<'a> Explainer<'a> {
             sources,
             solved_summaries,
             budget,
+            charges: Cell::new(0),
             defs: OnceCell::new(),
             graphs: Vec::new(),
             graph_ids: DetHashMap::default(),
@@ -206,49 +218,62 @@ impl<'a> Explainer<'a> {
         }
     }
 
+    /// Charge one budget unit, failing with [`Spent`] when the budget runs out.
+    /// This is the sole site in this module that calls [`Budget::step`].
+    fn pay(&self) -> Result<(), Spent> {
+        self.charges.set(self.charges.get() + 1);
+        if self.budget.step() { Ok(()) } else { Err(Spent(())) }
+    }
+
+    /// Total number of unit charges attempted through [`Self::pay`].
+    #[doc(hidden)]
+    pub fn charges(&self) -> u64 {
+        self.charges.get()
+    }
+
     /// Sort resolved definitions once by `(source, start, Reverse(end), qualified)`
     /// with a per-file running maximum `end` so step keys find the innermost
-    /// enclosing definition, charging one budget unit per resolved definition.
-    fn defs(&self) -> &[DefSpan<'a>] {
-        self.defs.get_or_init(|| {
-            let mut defs = Vec::with_capacity(self.r.defs.len());
-            for d in &self.r.defs {
-                if !self.budget.step() {
-                    return Vec::new();
-                }
-                defs.push((d.source, d.span.start, d.span.end, 0usize, d.qualified.as_str()));
-            }
-            defs.sort_unstable_by(|a, b| {
-                (a.0, a.1, Reverse(a.2), a.4).cmp(&(b.0, b.1, Reverse(b.2), b.4))
-            });
-            let mut cur_source: Option<SourceId> = None;
-            let mut max_end = 0usize;
-            for entry in &mut defs {
-                max_end = if cur_source == Some(entry.0) { max_end.max(entry.2) } else { entry.2 };
-                cur_source = Some(entry.0);
-                entry.3 = max_end;
-            }
-            defs
-        })
+    /// enclosing definition. Stores nothing if the budget is spent.
+    fn defs(&self) -> Result<&[DefSpan<'a>], Spent> {
+        if let Some(defs) = self.defs.get() {
+            return Ok(defs.as_slice());
+        }
+        let mut defs = Vec::with_capacity(self.r.defs.len());
+        for d in &self.r.defs {
+            self.pay()?;
+            defs.push((d.source, d.span.start, d.span.end, 0usize, d.qualified.as_str()));
+        }
+        defs.sort_unstable_by(|a, b| {
+            (a.0, a.1, Reverse(a.2), a.4).cmp(&(b.0, b.1, Reverse(b.2), b.4))
+        });
+        let mut cur_source: Option<SourceId> = None;
+        let mut max_end = 0usize;
+        for entry in &mut defs {
+            max_end = if cur_source == Some(entry.0) { max_end.max(entry.2) } else { entry.2 };
+            cur_source = Some(entry.0);
+            entry.3 = max_end;
+        }
+        let _ = self.defs.set(defs);
+        Ok(self.defs.get().expect("defs just initialized").as_slice())
     }
 
     /// Assign `solved` a stable graph index and index all outgoing edges once,
-    /// charging one budget unit per indexed edge.
-    fn intern_graph(&mut self, solved: &Rc<Solved>) -> usize {
+    /// charging one unit before reading each recorded edge. Stores nothing if
+    /// the budget is spent before indexing finishes.
+    fn intern_graph(&mut self, solved: &Rc<Solved>) -> Result<usize, Spent> {
         if let Some(&id) = self.graph_ids.get(&solved.id) {
-            return id;
+            return Ok(id);
         }
         let mut out = vec![Vec::new(); solved.graph.len() as usize];
-        for (idx, edge) in solved.graph.all_edges() {
-            if !self.budget.step() {
-                break;
-            }
+        for idx in 0..solved.graph.all_edge_count() {
+            self.pay()?;
+            let edge = solved.graph.edge_at(idx);
             out[edge.from.index()].push(idx);
         }
         let id = self.graphs.len();
         self.graphs.push(OpenedGraph { solved: Rc::clone(solved), out });
         self.graph_ids.insert(solved.id, id);
-        id
+        Ok(id)
     }
 
     /// Open or reuse the shared search for `(graph, from)`, queuing `from` at 0.
@@ -272,22 +297,19 @@ impl<'a> Explainer<'a> {
 
     /// Tie-break key of one expanded step: innermost enclosing definition's
     /// qualified name (empty if outside every definition), offset from its
-    /// start, span length, word, file name, start in file. Charges one budget
-    /// unit for each enclosing definition inspected.
+    /// start, span length, word, file name, start in file.
     fn step_key(
         &self,
         source: SourceId,
         span: Span,
         word: &'static str,
-    ) -> (&'a str, usize, usize, &'static str, &'a str, usize) {
-        let defs = self.defs();
+    ) -> Result<(&'a str, usize, usize, &'static str, &'a str, usize), Spent> {
+        let defs = self.defs()?;
         let mut k =
             defs.partition_point(|&(s, start, _, _, _)| (s, start) <= (source, span.start));
         let mut found = ("", span.start);
         while let Some(j) = k.checked_sub(1) {
-            if !self.budget.step() {
-                break;
-            }
+            self.pay()?;
             let (s, start, end, max_end, name) = defs[j];
             if s != source || max_end <= span.start {
                 break;
@@ -298,32 +320,30 @@ impl<'a> Explainer<'a> {
             }
             k = j;
         }
-        (found.0, found.1, span.len(), word, self.sources.get(source).name.as_str(), span.start)
+        Ok((found.0, found.1, span.len(), word, self.sources.get(source).name.as_str(), span.start))
     }
 
     /// Compare two equal-length ways lazily from their last step backwards,
     /// stopping early once both cursors stand at the same stack state.
-    fn cmp_ways(&self, sa: usize, a: Via, sb: usize, b: Via) -> Ordering {
+    fn cmp_ways(&self, sa: usize, a: Via, sb: usize, b: Via) -> Result<Ordering, Spent> {
         let (mut ca, mut cb, mut common) =
             (RevCursor::from_via(sa, a), RevCursor::from_via(sb, b), 0);
         loop {
-            if !self.budget.step() {
-                return Ordering::Equal;
-            }
+            self.pay()?;
             if ca.pending.is_none()
                 && cb.pending.is_none()
                 && common == ca.stack.len()
                 && common == cb.stack.len()
             {
-                return Ordering::Equal;
+                return Ok(Ordering::Equal);
             }
             match (ca.next(self), cb.next(self)) {
                 (Some((a, low_a)), Some((b, low_b))) => {
-                    let ord = self
-                        .step_key(a.source, a.span, a.word)
-                        .cmp(&self.step_key(b.source, b.span, b.word));
+                    let ka = self.step_key(a.source, a.span, a.word)?;
+                    let kb = self.step_key(b.source, b.span, b.word)?;
+                    let ord = ka.cmp(&kb);
                     if ord != Ordering::Equal {
-                        return ord;
+                        return Ok(ord);
                     }
                     common = common.min(low_a).min(low_b);
                     while common < ca.stack.len()
@@ -333,9 +353,9 @@ impl<'a> Explainer<'a> {
                         common += 1;
                     }
                 }
-                (None, None) => return Ordering::Equal,
-                (None, Some(_)) => return Ordering::Less,
-                (Some(_), None) => return Ordering::Greater,
+                (None, None) => return Ok(Ordering::Equal),
+                (None, Some(_)) => return Ok(Ordering::Less),
+                (Some(_), None) => return Ok(Ordering::Greater),
             }
         }
     }
@@ -361,29 +381,53 @@ impl<'a> Explainer<'a> {
         )));
     }
 
+    /// Wake `waiter` for any already-settled sink nested in `(cg, cid)`, then
+    /// register `waiter` on `inner_s` for sinks settled later.
+    fn watch_sink(
+        &mut self,
+        cg: usize,
+        cid: CallableId,
+        inner_s: usize,
+        waiter: Waiter,
+    ) -> Result<(), Spent> {
+        for pos in 0..self.starts[inner_s].settled_sinks.len() {
+            self.pay()?;
+            let t = self.starts[inner_s].settled_sinks[pos];
+            if self.graphs[cg].solved.sinks.is_nested(cid, t) {
+                let icost = self.starts[inner_s].done[&t].0;
+                self.push_waiter(waiter, inner_s, t, icost);
+            }
+        }
+        self.starts[inner_s].waiting_sink.push((cid, waiter));
+        Ok(())
+    }
+
     /// Settle `(s, q)` at `cost`, wake waiters on `q` (and any nested sink if
     /// `q` is a sink), and expand outgoing edges: plain edges at `cost + 1`
     /// (filtering `EdgeWhy::Seed` edges leaving `MAY_LOOP` strictly to
     /// `want_seed`), and `Through` edges uniformly across local, earlier, and
     /// declared callables (+1 from `End::Loop`, +2 otherwise, matching any
     /// nested sink for `End::MustFinish`).
-    fn settle(&mut self, s: usize, q: QId, cost: u32, via: Option<Via>, want_seed: SeedInfo) {
+    fn settle(
+        &mut self,
+        s: usize,
+        q: QId,
+        cost: u32,
+        via: Option<Via>,
+        want_seed: SeedInfo,
+    ) -> Result<(), Spent> {
         self.starts[s].done.insert(q, (cost, via));
         let g = self.starts[s].graph;
         if let Some(waiters) = self.starts[s].waiting_node.remove(&q) {
-            for w in waiters {
-                if !self.budget.step() {
-                    return;
-                }
-                self.push_waiter(w, s, q, cost);
+            for pos in 0..waiters.len() {
+                self.pay()?;
+                self.push_waiter(waiters[pos], s, q, cost);
             }
         }
         if self.graphs[g].solved.sinks.is_any_sink(q) {
             self.starts[s].settled_sinks.push(q);
             for pos in 0..self.starts[s].waiting_sink.len() {
-                if !self.budget.step() {
-                    return;
-                }
+                self.pay()?;
                 let (cid, w) = self.starts[s].waiting_sink[pos];
                 if self.graphs[g].solved.sinks.is_nested(cid, q) {
                     self.push_waiter(w, s, q, cost);
@@ -391,9 +435,7 @@ impl<'a> Explainer<'a> {
             }
         }
         for pos in 0..self.graphs[g].out[q.index()].len() {
-            if !self.budget.step() {
-                return;
-            }
+            self.pay()?;
             let edge_idx = self.graphs[g].out[q.index()][pos];
             let e = self.graphs[g].solved.graph.edge_at(edge_idx);
             if e.to == QId::MAY_LOOP || self.starts[s].done.contains_key(&e.to) {
@@ -415,10 +457,7 @@ impl<'a> Explainer<'a> {
                     Some((inside, cid)) => {
                         let inside = Rc::clone(inside);
                         let cid = *cid;
-                        let cg = self.intern_graph(&inside);
-                        if self.budget.over_limit() {
-                            return;
-                        }
+                        let cg = self.intern_graph(&inside)?;
                         (cg, cid)
                     }
                     None => continue,
@@ -439,22 +478,11 @@ impl<'a> Explainer<'a> {
                     self.watch_node(inner_s, tq, waiter);
                 }
                 End::Around(tq) => self.watch_node(inner_s, tq, waiter),
-                End::MustFinish => {
-                    for pos in 0..self.starts[inner_s].settled_sinks.len() {
-                        if !self.budget.step() {
-                            return;
-                        }
-                        let t = self.starts[inner_s].settled_sinks[pos];
-                        if self.graphs[cg].solved.sinks.is_nested(cid, t) {
-                            let icost = self.starts[inner_s].done[&t].0;
-                            self.push_waiter(waiter, inner_s, t, icost);
-                        }
-                    }
-                    self.starts[inner_s].waiting_sink.push((cid, waiter));
-                }
+                End::MustFinish => self.watch_sink(cg, cid, inner_s, waiter)?,
                 End::Loop => unreachable!("Loop is never a use target"),
             }
         }
+        Ok(())
     }
 
     /// Queue `waiter` now if `tq` is settled in `inner_s`, else register it.
@@ -468,35 +496,39 @@ impl<'a> Explainer<'a> {
 
     /// Walk the settled way to `target` backwards without recursion and reverse
     /// it into forward order.
-    fn materialize(&self, s: usize, target: QId) -> Vec<Step> {
+    fn materialize(&self, s: usize, target: QId) -> Result<Vec<Step>, Spent> {
         let Some(via) = self.starts[s].done.get(&target).and_then(|x| x.1) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let (mut cursor, mut steps) = (RevCursor::from_via(s, via), Vec::new());
-        while let Some((step, _)) = cursor.next(self) {
-            if !self.budget.step() {
-                return Vec::new();
-            }
+        while cursor.has_next() {
+            self.pay()?;
+            let Some((step, _)) = cursor.next(self) else {
+                break;
+            };
             steps.push(step);
         }
         steps.reverse();
-        steps
+        Ok(steps)
     }
 
-    /// Pop one entry from the search heap, charging one budget unit.
-    fn pop_heap(&mut self) -> Option<(u32, usize, QId, Option<Via>)> {
-        if !self.budget.step() {
-            return None;
+    /// Pop one entry from the search heap, charging one budget unit before
+    /// popping. Returns `Ok(None)` when the heap is empty and `Err(Spent)` when
+    /// the budget runs out.
+    fn pop_heap(&mut self) -> Result<Option<(u32, usize, QId, Option<Via>)>, Spent> {
+        if self.heap.is_empty() {
+            return Ok(None);
         }
-        self.heap.pop().map(|Reverse(item)| item)
+        self.pay()?;
+        Ok(self.heap.pop().map(|Reverse(item)| item))
     }
 
     /// Find the shortest expanded way from `pending.seed` to `pending.target`.
-    /// Returns an empty vector if no way from `pending.seed` reaches
-    /// `pending.target` or if the budget is spent.
-    pub fn explain(&mut self, pending: &PendingWay) -> Vec<Step> {
+    /// Returns `Ok(Vec::new())` if no way from `pending.seed` reaches
+    /// `pending.target`, or `Err(Spent)` as soon as the budget runs out.
+    pub fn explain(&mut self, pending: &PendingWay) -> Result<Vec<Step>, Spent> {
         if self.budget.over_limit() {
-            return Vec::new();
+            return Err(Spent(()));
         }
         if self.active_seed != Some(pending.seed) {
             self.active_seed = Some(pending.seed);
@@ -504,19 +536,16 @@ impl<'a> Explainer<'a> {
             self.start_ids.clear();
             self.heap.clear();
         }
-        let g = self.intern_graph(&pending.solved);
-        if self.budget.over_limit() {
-            return Vec::new();
-        }
+        let g = self.intern_graph(&pending.solved)?;
         let first_search = self.open_search(g, QId::MAY_LOOP);
         let mut best_len = self.starts[first_search].done.get(&pending.target).map(|x| x.0);
 
         while let Some(&Reverse((cost, s, q, _))) = self.heap.peek() {
-            if self.budget.over_limit() || best_len.is_some_and(|limit| cost > limit) {
+            if best_len.is_some_and(|limit| cost > limit) {
                 break;
             }
-            let Some((_, _, _, via)) = self.pop_heap() else {
-                return Vec::new();
+            let Some((_, _, _, via)) = self.pop_heap()? else {
+                break;
             };
             let done = self.starts[s].done.contains_key(&q);
             let mut best_via = via;
@@ -524,16 +553,13 @@ impl<'a> Explainer<'a> {
                 if (nc, ns, nq) != (cost, s, q) {
                     break;
                 }
-                let Some((_, _, _, nvia)) = self.pop_heap() else {
-                    return Vec::new();
+                let Some((_, _, _, nvia)) = self.pop_heap()? else {
+                    break;
                 };
                 if !done {
                     if let (Some(cur), Some(cand)) = (best_via, nvia) {
-                        if self.cmp_ways(s, cand, s, cur) == Ordering::Less {
+                        if self.cmp_ways(s, cand, s, cur)? == Ordering::Less {
                             best_via = Some(cand);
-                        }
-                        if self.budget.over_limit() {
-                            return Vec::new();
                         }
                     }
                 }
@@ -541,29 +567,26 @@ impl<'a> Explainer<'a> {
             if done {
                 continue;
             }
-            self.settle(s, q, cost, best_via, pending.seed);
-            if self.budget.over_limit() {
-                return Vec::new();
-            }
+            self.settle(s, q, cost, best_via, pending.seed)?;
             if s == first_search && q == pending.target {
                 best_len = Some(best_len.map_or(cost, |l| l.min(cost)));
             }
         }
 
-        if self.budget.over_limit() || best_len.is_none() {
-            return Vec::new();
+        if best_len.is_none() {
+            return Ok(Vec::new());
         }
         self.materialize(first_search, pending.target)
     }
 
     /// Return the opened graph index assigned to `solved` (if interned).
-    pub(crate) fn graph_index(&self, solved: &Solved) -> Option<usize> {
+    pub fn graph_index(&self, solved: &Solved) -> Option<usize> {
         self.graph_ids.get(&solved.id).copied()
     }
 
     /// Format all edges, slots, and nested sinks of every opened graph for
     /// external breadth-first verification.
-    pub(crate) fn dump_graphs(&self, out: &mut Vec<String>) {
+    pub fn dump_graphs(&self, out: &mut Vec<String>) -> Result<(), Spent> {
         for (gid, og) in self.graphs.iter().enumerate() {
             for (cid, slot_qs) in og.solved.slots.iter().enumerate() {
                 for (si, &q) in slot_qs.iter().enumerate() {
@@ -622,5 +645,6 @@ impl<'a> Explainer<'a> {
                 }
             }
         }
+        Ok(())
     }
 }

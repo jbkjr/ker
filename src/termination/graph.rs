@@ -625,6 +625,11 @@ impl Graph {
         self.edges[n..].iter().map(|&(from, to, _)| (from, to))
     }
 
+    /// Total number of recorded edges (primary edges plus repeated-pair reasons).
+    pub fn all_edge_count(&self) -> usize {
+        self.edges.len() + self.way_log.as_ref().map_or(0, |log| log.extra_edges.len())
+    }
+
     /// Every recorded edge (including further reasons for repeated pairs),
     /// numbered across `edges` then `extra_edges`.
     pub fn all_edges(&self) -> impl Iterator<Item = (usize, Edge)> + '_ {

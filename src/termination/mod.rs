@@ -832,16 +832,18 @@ fn check_with_budget_body(
         let mut explainer = Explainer::new(r, sources, &ways_state.solved_summaries, budget);
         let mut ways_by_idx: Vec<Vec<Step>> = vec![Vec::new(); out.objections.len()];
         for pw in &ways_state.pending_ways {
-            ways_by_idx[pw.obj_index] = explainer.explain(pw);
-            if budget.over_limit() {
-                return (
-                    CheckResult {
-                        objections: Vec::new(),
-                        unsupported: vec![Unsupported::new("too_large", 1)],
-                        ways: Vec::new(),
-                    },
-                    had_way_state,
-                );
+            match explainer.explain(pw) {
+                Ok(way) => ways_by_idx[pw.obj_index] = way,
+                Err(_) => {
+                    return (
+                        CheckResult {
+                            objections: Vec::new(),
+                            unsupported: vec![Unsupported::new("too_large", 1)],
+                            ways: Vec::new(),
+                        },
+                        had_way_state,
+                    );
+                }
             }
         }
         let mut order: Vec<usize> = (0..out.objections.len()).collect();
@@ -853,7 +855,16 @@ fn check_with_budget_body(
             for (pi, pw) in ways_state.pending_ways.iter().enumerate() {
                 pw_by_idx[pw.obj_index] = Some(pi);
             }
-            explainer.dump_graphs(buf);
+            if explainer.dump_graphs(buf).is_err() {
+                return (
+                    CheckResult {
+                        objections: Vec::new(),
+                        unsupported: vec![Unsupported::new("too_large", 1)],
+                        ways: Vec::new(),
+                    },
+                    had_way_state,
+                );
+            }
             for (sorted_idx, &orig_idx) in order.iter().enumerate() {
                 if let Some(pi) = pw_by_idx[orig_idx] {
                     let pw = &ways_state.pending_ways[pi];
