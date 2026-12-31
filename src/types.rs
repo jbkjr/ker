@@ -1099,7 +1099,7 @@ impl Subst {
         *budget -= 1;
         let d = depth + 1;
         let all = |xs: &[Ty], budget: &mut usize, on_entry: &mut F| -> Result<Option<Vec<Ty>>, E> {
-            let mut out = Vec::with_capacity(xs.len());
+            let mut out = Vec::new();
             for x in xs {
                 match self.zonk_in(x, budget, d, on_entry)? {
                     Some(zx) => out.push(zx),
