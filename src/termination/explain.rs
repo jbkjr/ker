@@ -64,6 +64,15 @@ type Via = (usize, Option<(usize, QId)>);
 type Waiter = (usize, QId, usize, QId, u32);
 type HeapEntry = (u32, usize, QId, Option<Via>);
 type QueueItem = Reverse<HeapEntry>;
+
+/// Criterion for taking the top entry from the search heap without a closure.
+#[derive(Clone, Copy)]
+enum HeapWant {
+    /// Take the top entry when `limit` is `None` or its cost is at most `limit`.
+    Within(Option<u32>),
+    /// Take the top entry when its `(cost, start, node)` equals the given triple.
+    SameGroup(u32, usize, QId),
+}
 /// `(source, start, end, prefix_max_end, qualified)` for one resolved definition.
 type DefSpan<'a> = (SourceId, usize, usize, usize, &'a str);
 
@@ -591,8 +600,10 @@ impl<'a> Explainer<'a> {
     }
 
     /// Walk the settled way to `target` backwards without recursion and reverse
-    /// it into forward order.
+    /// it into forward order. Pays one unit before reading `target`'s settled
+    /// entry and one unit before each expanded step.
     fn materialize(&self, s: usize, target: QId) -> Result<Vec<Step>, Spent> {
+        self.pay()?;
         let Some(via) = self.starts[s].done.get(&target).and_then(|x| x.1) else {
             return Ok(Vec::new());
         };
@@ -608,14 +619,23 @@ impl<'a> Explainer<'a> {
         Ok(steps)
     }
 
-    /// Pop one entry from the search heap, charging one budget unit before
-    /// popping. Returns `Ok(None)` when the heap is empty and `Err(Spent)` when
-    /// the budget runs out.
-    fn pop_heap(&mut self) -> Result<Option<HeapEntry>, Spent> {
+    /// Look at the top entry of the search heap and take it out if it matches
+    /// `want`, leaving it in place otherwise. Returns `Ok(None)` without paying
+    /// when the heap is empty; otherwise pays one unit before reading the top
+    /// entry, whether it takes the entry or ends the loop.
+    fn take_heap(&mut self, want: HeapWant) -> Result<Option<HeapEntry>, Spent> {
         if self.heap.is_empty() {
             return Ok(None);
         }
         self.pay()?;
+        let &Reverse((cost, s, q, _)) = self.heap.peek().expect("heap checked non-empty");
+        let matches = match want {
+            HeapWant::Within(limit) => limit.is_none_or(|max| cost <= max),
+            HeapWant::SameGroup(wc, ws, wq) => (cost, s, q) == (wc, ws, wq),
+        };
+        if !matches {
+            return Ok(None);
+        }
         Ok(self.heap.pop().map(|Reverse(item)| item))
     }
 
@@ -634,24 +654,13 @@ impl<'a> Explainer<'a> {
         }
         let g = self.intern_graph(&pending.solved)?;
         let first_search = self.open_search(g, QId::MAY_LOOP);
+        self.pay()?;
         let mut best_len = self.starts[first_search].done.get(&pending.target).map(|x| x.0);
 
-        while let Some(&Reverse((cost, s, q, _))) = self.heap.peek() {
-            if best_len.is_some_and(|limit| cost > limit) {
-                break;
-            }
-            let Some((_, _, _, via)) = self.pop_heap()? else {
-                break;
-            };
+        while let Some((cost, s, q, via)) = self.take_heap(HeapWant::Within(best_len))? {
             let done = self.starts[s].done.contains_key(&q);
             let mut best_via = via;
-            while let Some(&Reverse((nc, ns, nq, _))) = self.heap.peek() {
-                if (nc, ns, nq) != (cost, s, q) {
-                    break;
-                }
-                let Some((_, _, _, nvia)) = self.pop_heap()? else {
-                    break;
-                };
+            while let Some((_, _, _, nvia)) = self.take_heap(HeapWant::SameGroup(cost, s, q))? {
                 if !done {
                     if let (Some(cur), Some(cand)) = (best_via, nvia) {
                         if self.cmp_ways(s, cand, s, cur)? == Ordering::Less {
@@ -682,18 +691,31 @@ impl<'a> Explainer<'a> {
 
     /// Format all edges, slots, and nested sinks of every opened graph for
     /// external breadth-first verification, paying one unit before reading each
-    /// graph, callable, slot, node, and edge.
+    /// graph, callable, slot, node, and edge. For each graph, writes all
+    /// callables' slots, then all callables' sinks, then all edges. If the
+    /// budget runs out, restores `out` to its entry length and returns `Err`.
     pub fn dump_graphs(&self, out: &mut Vec<String>) -> Result<(), Spent> {
+        let start_len = out.len();
+        if let Err(spent) = self.dump_graphs_into(out) {
+            out.truncate(start_len);
+            return Err(spent);
+        }
+        Ok(())
+    }
+
+    fn dump_graphs_into(&self, out: &mut Vec<String>) -> Result<(), Spent> {
         for gid in 0..self.graphs.len() {
             self.pay()?;
             let og = &self.graphs[gid];
-            for cid in 0..og.solved.slots.len() {
+            for (cid, slot_qs) in og.solved.slots.iter().enumerate() {
                 self.pay()?;
-                let slot_qs = &og.solved.slots[cid];
                 for (si, q) in slot_qs.iter().enumerate() {
                     self.pay()?;
                     out.push(format!("SLOT {gid} {cid} {si} {}", q.0));
                 }
+            }
+            for cid in 0..og.solved.slots.len() {
+                self.pay()?;
                 for q in 0..og.solved.graph.len() {
                     self.pay()?;
                     if og.solved.sinks.is_nested(CallableId(cid), QId(q)) {

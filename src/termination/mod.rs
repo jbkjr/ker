@@ -521,11 +521,16 @@ fn check_with_budget_inner(
     sources: &SourceMap,
     labels_off: bool,
     budget: Budget,
-    dump_edges: Option<&mut Vec<String>>,
+    mut dump_edges: Option<&mut Vec<String>>,
 ) -> CheckResult {
+    let dump_start = dump_edges.as_ref().map_or(0, |b| b.len());
     let _count_guard = budget.begin_count();
-    let (res, _) = check_with_budget_body(r, t, sources, labels_off, &budget, dump_edges);
+    let (res, _) =
+        check_with_budget_body(r, t, sources, labels_off, &budget, dump_edges.as_deref_mut());
     if budget.over_limit() {
+        if let Some(buf) = dump_edges {
+            buf.truncate(dump_start);
+        }
         return CheckResult {
             objections: Vec::new(),
             unsupported: vec![Unsupported::new("too_large", 1)],
