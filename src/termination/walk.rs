@@ -1073,10 +1073,13 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    /// Populate each of a property's inputs from `Arbitrary.arbitrary` and
-    /// meet the `Ord` goal for the key type of each generated collection in
-    /// `Typed.prop_collections`. Every input is generated because a type whose
-    /// arguments show no function can hold one in a field.
+    /// Populate each of a property's inputs from `Arbitrary.arbitrary`, and
+    /// for each collection in `Typed.prop_collections`, take a key from
+    /// `Arbitrary.arbitrary` for the key type and meet `Ord` at that key. A
+    /// collection inside a type with an `Arbitrary` impl of its own gets its
+    /// keys from that impl, which meets `Ord` where it builds the collection;
+    /// the key taken here is met as well. Every input is generated because a
+    /// type whose arguments show no function can hold one in a field.
     fn walk_prop_inputs(
         &mut self,
         def: DefId,
@@ -1126,7 +1129,15 @@ impl<'a> BodyWalker<'a> {
                 }
             };
             let prev_unsup = self.unsupported.len();
-            let key_qty = self.qualify(&key_ty, None, prop_span);
+            let key_qty = self.call_std_method(
+                "Arbitrary",
+                "arbitrary",
+                std::slice::from_ref(&key_ty),
+                &[(QTy::Plain, prop_span)],
+                None,
+                None,
+                prop_span,
+            );
             if self.unsupported.len() > prev_unsup {
                 return;
             }

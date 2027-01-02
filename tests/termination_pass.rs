@@ -8936,6 +8936,120 @@ test \"p\" (h: Holder) { true }
     }
 }
 
+const GENERATED_COLLECTION_KEY_PREAMBLE: &str = "\
+type KeyBox[t] = KeyBox(t)
+type Marker = Marker
+type Step[t] = Step
+impl Iterator[Step[t]] where Ord[t] {
+  type Item = Int
+  fn next(self) { None }
+}
+impl Iterable[Marker] {
+  type Item = Int
+  type Iter = Step[KeyBox[total () -> Int]]
+  fn iter(self) { Step }
+}
+impl Ord[KeyBox[total () -> Int]] {
+  fn cmp(x, y) { let KeyBox(f) = x; let _ = f(); Equal }
+}
+fn plain_fn() -> Int { 1 }
+impl Arbitrary[KeyBox[() -> Int]] where Iterable[Marker] {
+  fn arbitrary(size) { KeyBox(plain_fn) }
+}
+";
+
+#[test]
+fn generated_collection_dict_key_meets_ord_at_arbitrary_key() {
+    // The keys of a generated collection are what `Arbitrary.arbitrary` gives
+    // for the key type, and `Ord` of a generated collection's key is met at
+    // the generated key.
+    let src = format!(
+        "{GENERATED_COLLECTION_KEY_PREAMBLE}test \"p\" (d: Dict[KeyBox[() -> Int], Int]) {{ true }}\n"
+    );
+    assert_objection(&src, &["<test>"], Some(SeedKind::WrittenFn));
+}
+
+#[test]
+fn generated_collection_set_key_meets_ord_at_arbitrary_key() {
+    let src = format!(
+        "{GENERATED_COLLECTION_KEY_PREAMBLE}test \"p\" (s: Set[KeyBox[() -> Int]]) {{ true }}\n"
+    );
+    assert_objection(&src, &["<test>"], Some(SeedKind::WrittenFn));
+}
+
+#[test]
+fn generated_collection_key_accepts_total_fn_from_arbitrary() {
+    let src = "\
+type KeyBox[t] = KeyBox(t)
+type Marker = Marker
+type Step[t] = Step
+impl Iterator[Step[t]] where Ord[t] {
+  type Item = Int
+  fn next(self) { None }
+}
+impl Iterable[Marker] {
+  type Item = Int
+  type Iter = Step[KeyBox[total () -> Int]]
+  fn iter(self) { Step }
+}
+impl Ord[KeyBox[total () -> Int]] {
+  fn cmp(x, y) { let KeyBox(f) = x; let _ = f(); Equal }
+}
+total fn total_fn() -> Int { 1 }
+impl Arbitrary[KeyBox[total () -> Int]] where Iterable[Marker] {
+  fn arbitrary(size) { KeyBox(total_fn) }
+}
+test \"p\" (d: Dict[KeyBox[total () -> Int], Int]) { true }
+";
+    assert_accepted(src);
+}
+
+#[test]
+fn generated_collection_key_accepts_plain_data_keys() {
+    let src = "\
+type PlainKey = PlainKey(Int) derive(Eq, Ord, Arbitrary)
+test \"p\" (d: Dict[Int, Int], s: Set[Int], d2: Dict[PlainKey, Int], s2: Set[PlainKey]) { true }
+";
+    assert_accepted(src);
+}
+
+#[test]
+fn generated_collection_second_collection_key_meets_ord() {
+    let second_src = format!(
+        "{GENERATED_COLLECTION_KEY_PREAMBLE}test \"p\" (a: Dict[Int, Int], b: SortedDict[KeyBox[() -> Int], Int]) {{ true }}\n"
+    );
+    assert_objection(&second_src, &["<test>"], Some(SeedKind::WrittenFn));
+
+    let first_src = format!(
+        "{GENERATED_COLLECTION_KEY_PREAMBLE}test \"p\" (b: SortedDict[KeyBox[() -> Int], Int], a: Dict[Int, Int]) {{ true }}\n"
+    );
+    assert_objection(&first_src, &["<test>"], Some(SeedKind::WrittenFn));
+
+    let total_src = "\
+type KeyBox[t] = KeyBox(t)
+type Marker = Marker
+type Step[t] = Step
+impl Iterator[Step[t]] where Ord[t] {
+  type Item = Int
+  fn next(self) { None }
+}
+impl Iterable[Marker] {
+  type Item = Int
+  type Iter = Step[KeyBox[total () -> Int]]
+  fn iter(self) { Step }
+}
+impl Ord[KeyBox[total () -> Int]] {
+  fn cmp(x, y) { let KeyBox(f) = x; let _ = f(); Equal }
+}
+total fn total_fn() -> Int { 1 }
+impl Arbitrary[KeyBox[total () -> Int]] where Iterable[Marker] {
+  fn arbitrary(size) { KeyBox(total_fn) }
+}
+test \"p\" (a: Dict[Int, Int], b: SortedDict[KeyBox[total () -> Int], Int]) { true }
+";
+    assert_accepted(total_src);
+}
+
 #[test]
 fn trait_and_effect_laws_walk_as_plain_callables_and_name_their_law() {
     use ker::termination::judge::{CheckKind, OwnerKind};
