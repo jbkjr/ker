@@ -359,9 +359,9 @@ pub fn check_labels_off(front: Frontend) -> Checked {
 }
 
 /// The termination pass's stack. It takes more stack for each nested expression
-/// or statement than inference does, so on a stack of its own, larger than any
-/// that inference runs on, it does not overflow its stack on a program that
-/// inference took.
+/// or statement than inference does, so it gets a stack of its own, larger than
+/// the one `ker` runs inference on, and does not overflow it on a program that
+/// `ker`'s inference took.
 const TERMINATION_STACK_BYTES: usize = 256 << 20;
 
 type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
