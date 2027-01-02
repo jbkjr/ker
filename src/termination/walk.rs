@@ -1074,10 +1074,12 @@ impl<'a> BodyWalker<'a> {
     }
 
     /// Populate each of a property's inputs from `Arbitrary.arbitrary`, and
-    /// for each generated collection in `Typed.prop_collections`, generate the
-    /// key from `Arbitrary.arbitrary` for the key type and meet `Ord` at that
-    /// generated key. Every input is generated because a type whose arguments
-    /// show no function can hold one in a field.
+    /// for each collection in `Typed.prop_collections`, take a key from
+    /// `Arbitrary.arbitrary` for the key type and meet `Ord` at that key. A
+    /// collection inside a type with an `Arbitrary` impl of its own gets its
+    /// keys from that impl, which meets `Ord` where it builds the collection;
+    /// the key taken here is met as well. Every input is generated because a
+    /// type whose arguments show no function can hold one in a field.
     fn walk_prop_inputs(
         &mut self,
         def: DefId,

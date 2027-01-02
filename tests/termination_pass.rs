@@ -9014,6 +9014,43 @@ test \"p\" (d: Dict[Int, Int], s: Set[Int], d2: Dict[PlainKey, Int], s2: Set[Pla
 }
 
 #[test]
+fn generated_collection_second_collection_key_meets_ord() {
+    let second_src = format!(
+        "{GENERATED_COLLECTION_KEY_PREAMBLE}test \"p\" (a: Dict[Int, Int], b: SortedDict[KeyBox[() -> Int], Int]) {{ true }}\n"
+    );
+    assert_objection(&second_src, &["<test>"], Some(SeedKind::WrittenFn));
+
+    let first_src = format!(
+        "{GENERATED_COLLECTION_KEY_PREAMBLE}test \"p\" (b: SortedDict[KeyBox[() -> Int], Int], a: Dict[Int, Int]) {{ true }}\n"
+    );
+    assert_objection(&first_src, &["<test>"], Some(SeedKind::WrittenFn));
+
+    let total_src = "\
+type KeyBox[t] = KeyBox(t)
+type Marker = Marker
+type Step[t] = Step
+impl Iterator[Step[t]] where Ord[t] {
+  type Item = Int
+  fn next(self) { None }
+}
+impl Iterable[Marker] {
+  type Item = Int
+  type Iter = Step[KeyBox[total () -> Int]]
+  fn iter(self) { Step }
+}
+impl Ord[KeyBox[total () -> Int]] {
+  fn cmp(x, y) { let KeyBox(f) = x; let _ = f(); Equal }
+}
+total fn total_fn() -> Int { 1 }
+impl Arbitrary[KeyBox[total () -> Int]] where Iterable[Marker] {
+  fn arbitrary(size) { KeyBox(total_fn) }
+}
+test \"p\" (a: Dict[Int, Int], b: SortedDict[KeyBox[total () -> Int], Int]) { true }
+";
+    assert_accepted(total_src);
+}
+
+#[test]
 fn trait_and_effect_laws_walk_as_plain_callables_and_name_their_law() {
     use ker::termination::judge::{CheckKind, OwnerKind};
 
