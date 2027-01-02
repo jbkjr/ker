@@ -1295,6 +1295,10 @@ pub(crate) fn build_op_summary_solved(
     let Some(sc) = t.op_schemes.get(op.index()) else {
         return Err(Unsupported::new("missing_op_scheme", line));
     };
+    let np = eff.param_kinds.len();
+    if sc.kinds.len() < np {
+        return Err(Unsupported::new("malformed_op_scheme", line));
+    }
     let mut cg = Graph::with_budget(budget);
     cg.set_source(r.modules[eff.module].source);
     let sink = cg.fresh();
@@ -1319,7 +1323,6 @@ pub(crate) fn build_op_summary_solved(
     }
     let qret = declared_op_type(op, OpSlot::Result, &decl_args, &ctx, &mut cg)?;
 
-    let np = eff.param_kinds.len();
     let row = if np == 0 {
         Rc::new(ERow::default())
     } else {
